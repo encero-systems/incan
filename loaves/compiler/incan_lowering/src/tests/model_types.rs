@@ -19,15 +19,18 @@ use incan_semantics_core::{
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 
+use crate::compiler_record_adapters::checked_type_restorations;
+use crate::layout_types::native_source_type;
 use crate::library_model_arguments::library_model_arguments;
 use crate::models::model_type;
-use crate::native_type_identity::{argument_identities, constructor_index};
+use crate::native_type_identity::{argument_identities, constructor_index, declaration_rows_read, extend_enum_index};
 use crate::nominal_instances::{NominalInstance, close_layout, specialize_nominals_with_instances};
 use crate::nominal_records::{PlanDependencySource, RecordedLayouts, computed_layout_witnesses, unit_product_nominals};
 use crate::options::retain_carrier;
 use crate::plan_indices::table_position;
 use crate::program_context::synthetic_program_context;
 use crate::symbols::model_symbol;
+use crate::tests::input_access::source_enum;
 use crate::tests::test_rows::{SourceMutRow, run_source_mut_rows};
 
 fn identity(name: &str) -> CanonicalSymbolId {
@@ -71,6 +74,8 @@ pub(super) fn nominal(
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -94,9 +99,10 @@ pub(super) fn nominal(
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         derives: Vec::new(),
-        named_type_identities: Arc::new(named),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(named),
         type_parameters: Vec::new(),
         type_parameter_count: 0,
     }
@@ -109,6 +115,61 @@ fn resolved(declarations: &[NominalDeclaration], name: &str) -> Result<PlanType,
         &IncanType::Named(name.into()),
         "",
     )
+}
+
+/// Resolving a type reads no other declaration of an indexed table and restores no carrier it passes over. A row
+/// appended since the index was built is still found, and is the only row read.
+#[test]
+fn an_indexed_type_resolves_without_reading_the_other_declarations() -> Result<(), String> {
+    let mut module = BodyIrModule::declarations_only("app".into());
+    for name in ["First", "Second", "Third"] {
+        let owner = identity(name);
+        let declaration = nominal(owner.clone(), name, &[(&carrier_key(&owner)?, &owner)]);
+        module.nominal_declarations.push(declaration);
+    }
+    let mut shade = source_enum("Shade", Vec::new());
+    shade.canonical = CanonicalSymbolId {
+        kind: SemanticSourceTargetKind::Enum,
+        ..identity("Shade")
+    };
+    let shade_key = carrier_key(&shade.canonical)?;
+    module.enum_declarations.push(shade);
+    let mut constructors = constructor_index(&module.nominal_declarations);
+    extend_enum_index(&mut constructors, &module.enum_declarations);
+    let third = IncanType::Named(carrier_key(&identity("Third"))?);
+    let mut intrinsics: Vec<EnumDeclaration> = Vec::new();
+    for payload in [IncanType::Named(shade_key.clone()), third.clone()] {
+        let option = generic("Option".into(), vec![payload]);
+        retain_carrier(&constructors, &module, &mut intrinsics, &option, "src/main.incn")?;
+    }
+    let resolve = |module: &BodyIrModule, ty: &IncanType| {
+        let (nominals, enums) = (&module.nominal_declarations, &module.enum_declarations);
+        native_source_type(&constructors, nominals, enums, &[], ty, &intrinsics, "")
+    };
+    let read = || (declaration_rows_read(), checked_type_restorations());
+
+    let before = read();
+    let model = PlanType::Model(2, model_symbol("Third"));
+    assert!(resolve(&module, &third)? == model);
+    assert!(resolve(&module, &IncanType::Named(shade_key.clone()))? == PlanType::Enum(0, model_symbol(&shade_key)));
+    let PlanType::Enum(_, carrier) = resolve(&module, &generic("Option".into(), vec![third]))? else {
+        return Err("an option resolved to no carrier".into());
+    };
+    assert_eq!(carrier, intrinsics[1].name);
+    assert_eq!(
+        read(),
+        before,
+        "a settled lookup read declarations or restored carriers"
+    );
+
+    let fourth = identity("Fourth");
+    let key = carrier_key(&fourth)?;
+    module
+        .nominal_declarations
+        .push(nominal(fourth.clone(), "Fourth", &[(&key, &fourth)]));
+    assert!(resolve(&module, &IncanType::Named(key))? == PlanType::Model(3, model_symbol("Fourth")));
+    assert_eq!(read().0, before.0 + 1, "a lookup read more than the appended row");
+    Ok(())
 }
 
 /// Nested specializations survive a rebound source carrier; meaningful changes to arguments or fields still miss.
@@ -158,7 +219,8 @@ fn native_enum_layout_authenticates_its_variant_payload() -> Result<(), String> 
         .ok_or("missing native enum payload")?;
     let scope = native_nominal_module(&projected.canonical).ok_or("missing native declaration scope")?;
     let module = BodyIrModule::declarations_only(scope);
-    projected.named_type_identities = Arc::new(BTreeMap::from([(key.clone(), owner)]));
+    projected.named_type_identities =
+        incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(key.clone(), owner)]));
     assert!(module.is_well_formed_native_enum_declaration(&projected));
     projected.variants[0].fields = vec![IncanType::Named("Y".into())];
     assert!(!module.is_well_formed_native_enum_declaration(&projected));
@@ -264,8 +326,9 @@ fn native_layout_identity_comes_from_its_record() -> Result<(), String> {
     layout.field_identities = vec![field];
     layout.field_types = vec![IncanType::Named(carrier.clone())];
     layout.field_public = vec![true];
-    let bindings = Arc::new(BTreeMap::from([(carrier.clone(), owner)]));
-    layout.named_type_identities = Arc::new(BTreeMap::from([(carrier, identity("Other"))]));
+    let bindings = incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(carrier.clone(), owner)]));
+    layout.named_type_identities =
+        incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(carrier, identity("Other"))]));
     assert!(!declaration_module.is_well_formed_nominal_declaration(&layout));
     layout.named_type_identities = bindings;
     assert!(declaration_module.is_well_formed_nominal_declaration(&layout));
@@ -421,7 +484,7 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 close_layout(&NominalInstance {
                     declaration: template.clone(),
                     argument_identities: argument_identities(&declarations, &arguments),
-                    arguments,
+                    arguments: arguments.into(),
                     ancestors: Vec::new(),
                 })
             };

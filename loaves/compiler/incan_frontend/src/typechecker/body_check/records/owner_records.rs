@@ -6,6 +6,11 @@ use super::{
     StableDeclarationId, TypeChecker, placement, produce_local, restore, unsupported,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PHYSICAL_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TypeChecker {
     /// Return how many physical callable owners entered the body-check scope in the current test activation.
     #[cfg(test)]
@@ -122,7 +127,7 @@ impl TypeChecker {
         self.callable_final_record_reuse.insert(owner, fields);
     }
 
-    /// Activate a scalar body's final value and restore its native call signatures before Body IR is reused.
+    /// Activate a scalar body's final value and restore its native dependencies before Body IR is reused.
     pub(in crate::typechecker) fn select_callable_final_record(
         &mut self,
         program: &Program,
@@ -132,7 +137,7 @@ impl TypeChecker {
             .callable_final_record_reuse
             .remove(&owner)
             .ok_or(NodeBindingError::MissingOwner)?;
-        super::rust_artifact_admission::restore_callable_rust_calls(self, program, owner, &fields)?;
+        super::rust_artifact_admission::restore_callable_native_demands(self, program, owner, &fields)?;
         self.selected_final_records.insert(owner, Arc::new(fields));
         Ok(())
     }
@@ -152,6 +157,12 @@ impl TypeChecker {
         self.callable_declaration_reuse.contains_key(&owner)
     }
 
+    /// Count actual physical-input hashing on this test thread, including independent fresh checks.
+    #[cfg(test)]
+    pub(crate) fn computed_physical_input_digests() -> usize {
+        PHYSICAL_DIGESTS.with(std::cell::Cell::get)
+    }
+
     /// Fingerprint the current callable coordinates and checked native bindings before publishing its executable frame.
     pub fn graph_body_physical_inputs(&self, program: &Program, owner: Span) -> Option<[u8; 32]> {
         self.graph_body_inputs(program, owner, false).map(|value| value.0)
@@ -163,7 +174,9 @@ impl TypeChecker {
         self.completed_graph_body_digests.get(&owner).copied()
     }
 
-    /// The same native proof and its optional syntax-path-ordered coordinate map, built from one checkout of the facts.
+    /// The completed owner's native proof and optional syntax-path-ordered coordinates from the same activation.
+    /// A restored owner already authenticated these exact settled facts in `finish_graph_body_frames`; adding its
+    /// coordinates must not hash them again. A freshly checked owner still computes its publication proof here.
     pub fn graph_body_inputs(
         &self,
         program: &Program,
@@ -177,7 +190,9 @@ impl TypeChecker {
             self.available_final_record(owner)?,
         ];
         let positions = Positions::for_local(self, program, owner, local).ok()?;
-        let digest = positions.physical_inputs_in(&self.type_info, local, records, None)?;
+        let digest = self
+            .completed_graph_body_digest(owner)
+            .or_else(|| positions.physical_inputs_in(&self.type_info, local, records, None))?;
         let nodes = positions.nodes.physical_nodes();
         let geometry =
             if coordinates && nodes.len() <= incan_semantics_core::executable_representation::MAX_OWNER_COORDINATES {
@@ -209,8 +224,8 @@ impl TypeChecker {
         }
         let identity = if self.graph_body_records.ranked_owner().is_some() {
             program
-                .and_then(|program| SemanticNodeBindings::declaration(self, program, owner).ok())
-                .map(|nodes| nodes.owner().render_compact())
+                .and_then(|program| SemanticNodeBindings::identity(self, program, owner).ok())
+                .map(|identity| identity.render_compact())
         } else {
             // The regular checker already entered the callable's declared signature. Its stable identity
             // names this statement entry without walking the owner's syntax a second time.
@@ -229,30 +244,30 @@ impl TypeChecker {
     /// selected value.
     pub(in crate::typechecker) fn reuse_graph_body_record(
         &mut self,
-        program: &Program,
+        current: &mut DiagnosticPositions<'_>,
         owner: Span,
     ) -> Result<bool, NodeBindingError> {
-        if self.graph_body_records.ranked_owner().is_some() {
-            let Ok(header) = SemanticNodeBindings::declaration(self, program, owner) else {
-                return Ok(false);
-            };
-            if !self
-                .graph_body_records
-                .allows_ranked_summary(&header.owner().render_compact())
-            {
-                return Ok(false);
-            }
+        let program = current.program();
+        let ranked = self.graph_body_records.ranked_owner().is_some();
+        let identity = match SemanticNodeBindings::identity(self, program, owner) {
+            Ok(identity) => identity.render_compact(),
+            Err(_) if ranked => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if ranked && !self.graph_body_records.allows_ranked_summary(&identity) {
+            return Ok(false);
         }
-        let nodes = SemanticNodeBindings::new(self, program, owner)?;
-        let identity = nodes.owner().render_compact();
         let Some(selected) = self.graph_body_records.get(&identity)? else {
             return Ok(false);
         };
+        let nodes = SemanticNodeBindings::new(self, program, owner)?;
         // The invocation and the checker share the same authenticated row fields without copying the selected facts.
         let local_fields = selected.local;
         let final_fields = selected.final_value;
+        self.select_recorded_module_members(&local_fields.rows);
         let positions = Positions::for_decoded_local(self, program, owner, nodes, &local_fields, true)?;
         if !final_fields
+            .rows
             .iter()
             .any(|row| row.first().is_some_and(|tag| tag == "scope"))
         {
@@ -260,11 +275,18 @@ impl TypeChecker {
                 "final callable scope allocation is missing".into(),
             ));
         }
-        let restored = restore(self, &positions, program, owner, &final_fields)?;
+        let restored = restore(self, &positions, current, owner, &final_fields)?;
         if restored.binding.is_some() || !restored.defaults.is_empty() {
             return Err(NodeBindingError::InvalidField(
                 "body record carried declaration output".into(),
             ));
+        }
+        let local = &restored.view.local;
+        if !self.recorded_mut_arguments_hold(&local.mutation, &local.expressions) {
+            return Err(NodeBindingError::BaselineDifference("mut argument inputs".into()));
+        }
+        if !self.recorded_type_answers_hold(&local.protocols) {
+            return Err(NodeBindingError::BaselineDifference("value type inputs".into()));
         }
         let canonical = self
             .declaration_view()
@@ -285,12 +307,15 @@ impl TypeChecker {
                 frame.physical_inputs?,
                 frame.body.clone(),
                 frame.coordinates.clone(),
+                frame.meaning.clone(),
+                frame.native_meaning.clone(),
             ))
         });
-        let mut diagnostic_positions = DiagnosticPositions::new(program, self.symbols.declaration_origin());
-        self.reuse_checked_body(Arc::new(restored.view), &mut diagnostic_positions)
+        let layout = positions.bindings.scopes;
+        self.reuse_checked_body(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
         self.type_info.rust.checked_layouts.extend(restored.rust_layouts);
+        self.type_info.rust.checked_enums.extend(restored.rust_enums);
         match restored.ownership {
             Some(contract) => {
                 self.type_info
@@ -312,7 +337,7 @@ impl TypeChecker {
             .extend(restored.final_types.bindings);
         self.selected_local_records.insert(owner, local_fields);
         self.selected_final_records.insert(owner, final_fields);
-        if let Some(layout) = positions.scopes {
+        if let Some(layout) = layout {
             layout.install(&mut self.symbols);
             self.callable_scope_layouts.insert(owner, layout);
         }
@@ -325,7 +350,9 @@ impl TypeChecker {
     /// Compare in the same completed module phase that produced the frame. Earlier callables have not seen the
     /// declaration and scope identities of their later siblings during statement admission.
     pub(in crate::typechecker) fn finish_graph_body_frames(&mut self, program: &Program) {
-        for (owner, expected, mut body, coordinates) in std::mem::take(&mut self.pending_graph_frames) {
+        for (owner, expected, mut body, coordinates, meaning, native_meaning) in
+            std::mem::take(&mut self.pending_graph_frames)
+        {
             let Some(local) = self.checked_body(owner).map(|view| &view.local) else {
                 continue;
             };
@@ -361,7 +388,14 @@ impl TypeChecker {
                     )
                     .is_some())
             {
-                self.type_info.reused_callable_bodies.insert(owner, body);
+                self.type_info.reused_callable_bodies.insert(
+                    owner,
+                    crate::typechecker::SelectedCallableBody {
+                        body,
+                        meaning,
+                        native_meaning,
+                    },
+                );
             }
             if let Some(digest) = current {
                 self.completed_graph_body_digests.insert(owner, digest);

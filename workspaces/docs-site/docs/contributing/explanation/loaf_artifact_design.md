@@ -17,7 +17,9 @@ This is the artifact/index design supporting the accepted record. [DD-0013](../.
 | `<name>.incnchecked` | the archive of checked callable bodies |
 | `lib<name>.rlib` | the library unit, with compiled implementations and their crate-root exports |
 | `<name>.native.json` | the unit's native closure (`incan.native-closure/2`): the rlibs and search paths it links, each named from the Loaf's directory, the selected toolchain or the bakery, so every home that shares the bakery resolves it |
-| `<name>.incngraph` | the Loaf's checked declarations, references, calls and imports, with span-free identities and Loaf-relative paths in a versioned indexed-postcard artifact |
+| `<name>.incngraph` | the Loaf's checked declarations, references, calls, and imports, with span-free identities and Loaf-relative paths. Layout 9 has a leading origins row and one `crumb-columns/1` set with typed fields, dictionary-coded strings, interned raw digests, packed numbers, and an identity index. |
+
+Nested compiler-owned graph fields use typed Crumb cells. Registry keys and descriptors use descriptions from the checked registry owner, retaining collection element types and source field identities. Layout 8 remains readable through the same projection. Registry graphs from layout 8 stay in their original artifacts until a checked owner supplies the type descriptions for a new export.
 
 ### The index
 

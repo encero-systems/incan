@@ -471,9 +471,9 @@ enum Lookup with Index[str, int]:
     Empty
 
     def __getitem__(self, key: str) -> int:
-        return 0
+        return lookup_index(key)
 "#,
-        check: |_source, program| {
+        check: |source, program| {
             let en = require_enum_decl(&program.declarations[0])?;
 
             assert_eq!(en.name, "Lookup");
@@ -488,6 +488,10 @@ enum Lookup with Index[str, int]:
             assert_eq!(en.methods[0].node.receiver, Some(Receiver::Immutable));
             assert_eq!(en.methods[0].node.params.len(), 1);
             assert!(en.methods[0].node.body.is_some());
+            assert!(crate::ast_walk::any_spanned_expr_in_program(program, |expr, span| {
+                matches!(expr, crate::ast::Expr::Call(_, _, _))
+                    && source.get(span.start..span.end) == Some("lookup_index(key)")
+            }));
             Ok(())
         },
     },

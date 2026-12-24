@@ -2,8 +2,6 @@
 //!
 //! Incan's generated code is slower than this codec needs; the Incan twin measures the gap.
 
-#[path = "crumb/encoders.rs"]
-mod encoders;
 #[path = "crumb/layout.rs"]
 mod layout;
 #[path = "crumb/scalar_records.rs"]
@@ -11,12 +9,14 @@ mod scalar_records;
 #[path = "crumb/semantic.rs"]
 mod semantic;
 
-pub use encoders::{Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame};
-pub(crate) use encoders::{recorded_length, wide_count};
+pub use incan_crumb_codec::crumb::{
+    Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame,
+};
+pub(crate) use incan_crumb_codec::crumb::{recorded_length, wide_count};
 pub use layout::{EnvelopeLayout, column_envelope, row_envelope};
 pub use scalar_records::{ScalarRecordBatch, encode_scalar_records};
 pub use semantic::{
-    RowAdmission, RowRead, RowRequest, RowWrite, RowWriteRequest, SemanticCase, evaluate_semantic_case,
+    IndexedRowList, RowAdmission, RowRead, RowRequest, RowWrite, RowWriteRequest, SemanticCase, evaluate_semantic_case,
 };
 
 use crate::iter::nonnegative_count;

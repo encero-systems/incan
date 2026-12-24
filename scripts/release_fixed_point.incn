@@ -1,0 +1,170 @@
+"""Record the candidate selected for fixed point and admit its retained inputs after a release refusal."""
+
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result, required_items, required_text
+from release_git import command_text
+from release_helpers import host_target, read_json
+from release_receipts import INSTALLED_VERIFICATION_PHASE, RELEASE_RECEIPT
+from release_run import ReleasePaths, ReleaseRun
+from release_support import digest, installed_toolchain, same_bytes, write_json
+from release_verification import FIXED_POINT_SOURCE_TARGETS
+
+
+const CANDIDATE_SCHEMA: str = "incan.release-fixed-point-candidate/1"
+const CANDIDATE_RECORD: str = "fixed-point-candidate.json"
+
+
+pub model FixedPointCandidate:
+    """The producer driver, source, and existing source targets of the generation that was packed."""
+
+    pub source_sha: str
+    pub driver: Path
+    pub build_invocation: str
+    pub source_targets: list[str]
+
+    pub def write(self, output: Path) -> Result[None, str]:
+        """Publish the local proof inputs after the bundle is packed."""
+        value = JsonValue.object(
+            {
+                "schema": JsonValue.string(CANDIDATE_SCHEMA),
+                "source_sha": JsonValue.string(self.source_sha),
+                "driver": JsonValue.string(self.driver.0),
+                "build_invocation": JsonValue.string(self.build_invocation),
+                "source_targets": JsonValue.array([JsonValue.string(target) for target in self.source_targets]),
+            },
+        )
+        return write_json(output.joinpath(CANDIDATE_RECORD), value)
+
+    @staticmethod
+    pub def read(output: Path) -> Result[FixedPointCandidate, str]:
+        """Read a complete candidate record, naming it when it is missing or malformed."""
+        record = output.joinpath(CANDIDATE_RECORD)
+        if not record.is_file():
+            return Err(f"missing fixed-point candidate record: {record.0}")
+        return decode_candidate(read_json(record)?).map_err((error) => f"{record.0}: {error}")
+
+
+def decode_candidate(value: JsonValue) -> Result[FixedPointCandidate, str]:
+    """Decode the versioned selection and recognize target paths owned by the release."""
+    if required_text(value, "schema")? != CANDIDATE_SCHEMA:
+        return Err("unrecognized fixed-point candidate schema")
+    mut targets: list[str] = []
+    for item in required_items(value, "source_targets")?:
+        target = json_result(item.expect_str())?
+        if target not in FIXED_POINT_SOURCE_TARGETS:
+            return Err(f"unrecognized fixed-point source target: {target}")
+        targets.append(target)
+    return Ok(FixedPointCandidate(
+        source_sha=required_text(value, "source_sha")?,
+        driver=Path(required_text(value, "driver")?),
+        build_invocation=required_text(value, "build_invocation")?,
+        source_targets=targets,
+    ))
+
+
+pub def record_fixed_point_candidate(run: ReleaseRun, driver: Path) -> Result[None, str]:
+    """Record the selected proof driver and the source targets that have already been built."""
+    targets = [
+        str(target) for target in FIXED_POINT_SOURCE_TARGETS if run.paths.source.joinpath(target).is_dir()
+    ]
+    return FixedPointCandidate(
+        source_sha=run.options.source_sha,
+        driver=driver,
+        build_invocation=run.trace.invocation(),
+        source_targets=targets,
+    ).write(run.paths.output)
+
+
+pub def retained_fixed_point_candidate(paths: ReleasePaths, sha: str) -> Result[FixedPointCandidate, str]:
+    """
+    Admit a packed candidate before opening the proof phase.
+
+    1. Read the selected generation and check its SHA.
+    2. Require the retained work and candidate binaries.
+    3. Bind the lane Oven to the packed Oven and the original refusal.
+    4. Check the source checkout and the build home's selected driver.
+    """
+    selected = FixedPointCandidate.read(paths.output)?
+    if selected.source_sha != sha:
+        return Err(f"{CANDIDATE_RECORD} source SHA is {selected.source_sha}; expected {sha}")
+
+    require_kept_inputs(paths, selected)?
+    oven_sha = digest(paths.bundle.joinpath("incan"))?
+    lane_oven = paths.lane.joinpath("oven-bin/incan")
+    if digest(lane_oven)? != oven_sha:
+        return Err(f"{lane_oven.0} SHA-256 differs from bundle/incan")
+    require_packed_refusal(paths, selected, oven_sha)?
+    require_kept_source(paths.source, sha)?
+    require_kept_driver(paths.home, selected.driver)?
+    return Ok(selected)
+
+
+def require_kept_inputs(paths: ReleasePaths, selected: FixedPointCandidate) -> Result[None, str]:
+    """Name an absent lane, source target, build home, or executable before any proof work."""
+    if not paths.lane.is_dir():
+        return Err(f"missing fixed-point build lane: {paths.lane.0}")
+    if not paths.source.is_dir():
+        return Err(f"missing fixed-point source checkout: {paths.source.0}")
+    for target in selected.source_targets:
+        source_target = paths.source.joinpath(target)
+        if not source_target.is_dir():
+            return Err(f"missing fixed-point source target: {source_target.0}")
+    if not paths.home.is_dir():
+        return Err(f"missing fixed-point build home: {paths.home.0}")
+    for path in [
+        selected.driver,
+        paths.lane.joinpath("out/native-builds/toolchain-native"),
+        paths.lane.joinpath("oven-bin/incan"),
+        paths.bundle.joinpath("incan"),
+        paths.bundle.joinpath("toolchain.tar.zst"),
+    ]:
+        if not path.is_file():
+            return Err(f"missing fixed-point input: {path.0}")
+    return Ok(None)
+
+
+def require_packed_refusal(paths: ReleasePaths, selected: FixedPointCandidate, oven_sha: str) -> Result[None, str]:
+    """Require the original refusal after packing, before the proof could have changed the candidate."""
+    receipt = paths.output.joinpath(RELEASE_RECEIPT)
+    value = read_json(receipt)?
+    stopped = required_text(value, "phase")?
+    # A recorded selection already proves pack finished. The bundle phase can still refuse during its final reclaim.
+    if required_text(value, "outcome")? != "refused" or stopped not in ["bundle", INSTALLED_VERIFICATION_PHASE]:
+        return Err(f"{receipt.0}: expected a refusal after packing and before fixed point")
+    if required_text(value, "source_sha")? != selected.source_sha:
+        return Err(f"{receipt.0}: source SHA differs from {CANDIDATE_RECORD}")
+    if required_text(value, "host")? != host_target()?:
+        return Err(f"{receipt.0}: host differs from the current host")
+    artifacts = json_result(value.require("sha256"))?
+    if required_text(artifacts, "incan")? != oven_sha:
+        return Err(f"bundle/incan SHA-256 differs from {receipt.0}")
+    invocation = paths.output.joinpath("trace").joinpath(selected.build_invocation)
+    if Path(selected.build_invocation).name() != selected.build_invocation or not invocation.is_file():
+        return Err(f"missing build invocation trace: {invocation.0}")
+    return Ok(None)
+
+
+def require_kept_source(source: Path, sha: str) -> Result[None, str]:
+    """Require the original detached source and its tracked files, allowing generated targets."""
+    if not source.joinpath(".git").is_dir():
+        return Err(f"missing fixed-point source checkout metadata: {source.0}/.git")
+    head = command_text("git", ["-C", source.0, "rev-parse", "HEAD"])?.strip()
+    if head != sha:
+        return Err(f"{source.0} is at {head}; expected {sha}")
+    changes = command_text("git", [
+        "--no-optional-locks", "-C", source.0, "status", "--porcelain", "--untracked-files=no",
+    ])?
+    if changes.strip() != "":
+        return Err(f"fixed-point source checkout has tracked changes: {source.0}")
+    return Ok(None)
+
+
+def require_kept_driver(home: Path, driver: Path) -> Result[None, str]:
+    """Verify that the retained producer driver matches the driver selected in the build home."""
+    toolchain = installed_toolchain(home)?
+    manifest = toolchain.joinpath("toolchain.json")
+    installed = toolchain.joinpath(required_text(read_json(manifest)?, "driver")?)
+    if not same_bytes(driver, installed)?:
+        return Err(f"selected driver {driver.0} differs from the build home's driver {installed.0}")
+    return Ok(None)

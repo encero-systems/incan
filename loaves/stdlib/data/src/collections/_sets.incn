@@ -1,18 +1,25 @@
 """Insertion-ordered and sorted sets for `std.collections`."""
 
-from crate.collections._values import _value_index, _value_range
+from rust::incan_std_primitives::collections import list_get
+from rust::std::collections import HashMap
+from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _stable_order
 
 
 @derive(Clone)
-pub model OrderedSet[T with (Clone, Eq)]:
+pub model OrderedSet[T with (Clone, Eq, Hash)]:
     """
     Insertion-ordered set.
 
     Reinserting an existing value does not duplicate or move it. Iteration follows the order in which values were first
-    added.
+    added. Values need equality and hashing, as `set` values do, so each membership check or addition hashes the value
+    once, in expected O(1) time, and `from_iter()` hashes once per value. Removing a value moves each later value one
+    place, in O(n) time for n values.
     """
 
-    pub items: list[T] = []
+    # Values in first-insertion order, no two equal.
+    items: list[T] = []
+    # The position of each value in `items`.
+    positions: dict[T, int] = {}
 
     @staticmethod
     def __incan_new() -> Self:
@@ -22,7 +29,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
         Returns:
             An ordered set with no values.
         """
-        return OrderedSet(items=[])
+        return OrderedSet(items=[], positions={})
 
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
@@ -35,7 +42,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
         Returns:
             An ordered set containing the first occurrence of each value.
         """
-        mut out = OrderedSet(items=[])
+        mut out = OrderedSet[T]()
         for item in items:
             out.add(item)
         return out
@@ -49,14 +56,14 @@ pub model OrderedSet[T with (Clone, Eq)]:
         """
         return len(self.items)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate over stored values.
 
         Returns:
-            Values in insertion order.
+            An iterator over a snapshot of the values, in insertion order.
         """
-        return self.items
+        return _SnapshotIterator[T](values=self.items)
 
     def __contains__(self, value: T) -> bool:
         """
@@ -78,6 +85,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
             value: Value to add.
         """
         if not self.contains(value):
+            self.positions.insert(value.clone(), len(self.items))
             self.items.append(value)
 
     pub def remove(mut self, value: T) -> None:
@@ -88,8 +96,14 @@ pub model OrderedSet[T with (Clone, Eq)]:
             value: Value to remove.
         """
         index = self.index_of(value)
-        if index >= 0:
-            self.items.remove(index)
+        if index < 0:
+            return
+        _ = HashMap.remove(self.positions, value)
+        self.items.remove(index)
+        # Each later value moves one place toward the front.
+        for position in range(index, len(self.items)):
+            item: Borrowed[T] = list_get(self.items, position)
+            self.positions[item] -= 1
 
     pub def contains(self, value: T) -> bool:
         """
@@ -114,7 +128,9 @@ pub model OrderedSet[T with (Clone, Eq)]:
 
     pub def index_of(self, value: T) -> int:
         """Return the insertion position of `value`, or -1 when it is absent."""
-        return _value_index(self.items, value)
+        match self.positions.get(value):
+            Some(index) => return index
+            None => return -1
 
 
 @derive(Clone)
@@ -122,10 +138,13 @@ pub model SortedSet[T with (Clone, Ord)]:
     """
     Value-sorted set.
 
-    Values must implement `Ord`. Iteration and `to_list()` return values in sorted order.
+    Values must implement `Ord`. Iteration and `to_list()` return values in sorted order. Membership finds a value by
+    binary search in O(log n) comparisons. Adding and removing make the same O(log n) comparisons and then shift the
+    values after the position by one place.
     """
 
-    pub items: list[T] = []
+    # Values ascend, and no two are equal.
+    items: list[T] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -140,7 +159,10 @@ pub model SortedSet[T with (Clone, Ord)]:
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
         """
-        Create a sorted set from a list.
+        Create a sorted set from a list in O(n log n) comparisons.
+
+        1. Order the values with one stable sort.
+        2. Keep the first value of each run of equal values, as repeated `add()` calls would.
 
         Args:
             items: Values to insert.
@@ -148,9 +170,13 @@ pub model SortedSet[T with (Clone, Ord)]:
         Returns:
             A sorted set containing unique values in sorted order.
         """
-        mut out = SortedSet(items=[])
-        for item in items:
-            out.add(item)
+        # 1. The sort is stable, so each run of equal values stays in input order.
+        mut out = SortedSet[T]()
+        for position in _stable_order(items):
+            value = items[position]
+            # 2. Sorted order puts equal values next to each other, so only the last kept value can equal this one.
+            if not _holds_at(out.items, len(out.items) - 1, value):
+                out.items.append(value)
         return out
 
     def __len__(self) -> int:
@@ -162,14 +188,14 @@ pub model SortedSet[T with (Clone, Ord)]:
         """
         return len(self.items)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate over stored values.
 
         Returns:
-            Values in sorted order.
+            An iterator over a snapshot of the values, in sorted order.
         """
-        return self.items
+        return _SnapshotIterator[T](values=self.items)
 
     def __contains__(self, value: T) -> bool:
         """
@@ -190,10 +216,9 @@ pub model SortedSet[T with (Clone, Ord)]:
         Args:
             value: Value to add while preserving sorted order.
         """
-        if self.contains(value):
-            return
-        self.items.append(value)
-        self.bubble_value_left(len(self.items) - 1)
+        index = _lower_bound(self.items, value)
+        if not _holds_at(self.items, index, value):
+            _insert_at(self.items, index, value)
 
     pub def remove(mut self, value: T) -> None:
         """
@@ -220,7 +245,7 @@ pub model SortedSet[T with (Clone, Ord)]:
 
     pub def range(self, start: T, end: T) -> list[T]:
         """
-        Return values in a half-open range.
+        Return values in a half-open range in O(log n + k) time for k values.
 
         Args:
             start: Inclusive lower bound.
@@ -229,7 +254,9 @@ pub model SortedSet[T with (Clone, Ord)]:
         Returns:
             Values where `start <= value < end`, in sorted order.
         """
-        return _value_range(self.items, start, end)
+        first = _lower_bound(self.items, start)
+        stop = _lower_bound(self.items, end, first)
+        return self.items[first:stop]
 
     pub def to_list(self) -> list[T]:
         """
@@ -241,12 +268,8 @@ pub model SortedSet[T with (Clone, Ord)]:
         return self.items
 
     pub def index_of(self, value: T) -> int:
-        """Return the sorted position of `value`, found by a linear scan, or -1 when it is absent."""
-        return _value_index(self.items, value)
-
-    pub def bubble_value_left(mut self, start: int) -> None:
-        """Move the value at `start` left past every greater value, restoring sorted order after an append."""
-        mut index = start.clone()
-        while index > 0 and self.items[index] < self.items[index - 1]:
-            self.items.swap(index, index - 1)
-            index -= 1
+        """Return the sorted position of `value`, found by binary search, or -1 when it is absent."""
+        index = _lower_bound(self.items, value)
+        if _holds_at(self.items, index, value):
+            return index
+        return -1

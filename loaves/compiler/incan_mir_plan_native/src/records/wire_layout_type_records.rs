@@ -5,14 +5,16 @@
 //! together.
 
 use super::schema_layout_type_records::{
-    EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, NEVER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    APPLIED, CLOSURE, EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, HASHED_ITERATOR, LENDING_CLOSURE, LENDING_CLOSURE_REF,
+    NEVER, PARAMETER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 };
+use super::wire_sized_numeric::{read_sized_numeric, wire_sized_numeric};
 use crate::records::prelude::{
     Carrier, CheckedCallableParam, CheckedCallableParamKind, CheckedInputAccess, CheckedNumericType,
-    CheckedPrimitiveType, CheckedRuntimeBuiltin, CheckedType, ListLeaf, PlanType, SizedNumeric, TupleElement, Wire,
-    WireField, WirePositions, alternative, boolean_value, list, number, optional, read_list, read_optional, required,
-    text, unit, unsigned_value, wire_fields, wire_variant,
+    CheckedPrimitiveType, CheckedRuntimeBuiltin, CheckedType, ListLeaf, PlanType, TupleElement, Wire, WireField,
+    WirePositions, alternative, boolean_value, list, number, optional, read_list, read_optional, required, text, unit,
+    unsigned_value, wire_fields, wire_variant,
 };
 use crate::wire::revised_alternative;
 
@@ -446,6 +448,16 @@ fn decimal_digits(value: &Wire, role: &str) -> Result<u8, String> {
 /// Project one `StoredLayoutListLeaf` alternative onto its identity and positional payload.
 pub(crate) fn wire_list_leaf(value: &ListLeaf) -> Result<Wire, String> {
     Ok(match value {
+        ListLeaf::Parameter(index, name) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+            PARAMETER,
+            vec![Wire::integer(i64::from(*index)), Wire::Text(name.clone())],
+        ),
+        ListLeaf::Applied(path, args) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+            APPLIED,
+            vec![Wire::Text(path.clone()), list(args, wire_plan_type)?],
+        ),
         ListLeaf::Int => unit(b"\x0b_`\x80p\xc6"),
         ListLeaf::Float => unit(b"\x1ai<\x00\xc4\x0c"),
         ListLeaf::Bool => unit(b"I\xf4\x11\xf0\xa1\xa7"),
@@ -469,6 +481,16 @@ pub(crate) fn wire_list_leaf(value: &ListLeaf) -> Result<Wire, String> {
             vec![Wire::Text(field0.clone()), list(field1, wire_plan_type)?],
         ),
         ListLeaf::FunctionPointer(field0) => alternative(b"\xa7\x0a\xca\xf0X`", vec![list(field0, wire_plan_type)?]),
+        ListLeaf::Closure(signature) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+            CLOSURE,
+            vec![list(signature, wire_plan_type)?],
+        ),
+        ListLeaf::ExclusiveClosure(signature) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+            EXCLUSIVE_CLOSURE,
+            vec![list(signature, wire_plan_type)?],
+        ),
         ListLeaf::TypeToken(field0) => alternative(b"\xeb\x90\x0dwd\xd0", vec![list(field0, wire_plan_type)?]),
         ListLeaf::List(field0, field1) => alternative(
             b"o /T\xa7\xb2",
@@ -495,6 +517,14 @@ fn read_list_leaf_alternative(
     positions: &WirePositions,
 ) -> Result<ListLeaf, String> {
     Ok(match identity {
+        PARAMETER if fields.len() == 2 => ListLeaf::Parameter(
+            u32::try_from(number(&fields[0].value)?).map_err(|error| error.to_string())?,
+            text(&fields[1].value)?,
+        ),
+        APPLIED if fields.len() == 2 => ListLeaf::Applied(
+            text(&fields[0].value)?,
+            read_list(&fields[1].value, |item| read_plan_type(item, positions))?,
+        ),
         b"\x0b_`\x80p\xc6" if fields.is_empty() => ListLeaf::Int,
         b"\x1ai<\x00\xc4\x0c" if fields.is_empty() => ListLeaf::Float,
         b"I\xf4\x11\xf0\xa1\xa7" if fields.is_empty() => ListLeaf::Bool,
@@ -518,6 +548,12 @@ fn read_list_leaf_alternative(
         ),
         b"\xa7\x0a\xca\xf0X`" if fields.len() == 1 => {
             ListLeaf::FunctionPointer(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
+        }
+        b"\xe9\x0da}+U" if fields.len() == 1 => {
+            ListLeaf::Closure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
+        EXCLUSIVE_CLOSURE if fields.len() == 1 => {
+            ListLeaf::ExclusiveClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
         b"\xeb\x90\x0dwd\xd0" if fields.len() == 1 => {
             ListLeaf::TypeToken(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
@@ -544,6 +580,16 @@ fn read_list_leaf_alternative(
 /// Project one `StoredLayoutPlanType` alternative onto its identity and positional payload.
 pub(crate) fn wire_plan_type(value: &PlanType) -> Result<Wire, String> {
     Ok(match value {
+        PlanType::Applied(path, args) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+            APPLIED,
+            vec![Wire::Text(path.clone()), list(args, wire_plan_type)?],
+        ),
+        PlanType::Parameter(index, name) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+            PARAMETER,
+            vec![Wire::integer(i64::from(*index)), Wire::Text(name.clone())],
+        ),
         PlanType::Int => unit(b"\x0b_`\x80p\xc6"),
         PlanType::Float => unit(b"\x1ai<\x00\xc4\x0c"),
         PlanType::I8 => unit(b"1Fb\x8c\x11\x8c"),
@@ -699,7 +745,7 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
             b"\xff\x92\x01\x14t\x9f",
             vec![Wire::Text(field0.clone()), list(field1, wire_plan_type)?],
         ),
-        PlanType::Closure(field0) => alternative(b"\xe9\x0da}+U", vec![list(field0, wire_plan_type)?]),
+        PlanType::Closure(field0) => alternative(CLOSURE, vec![list(field0, wire_plan_type)?]),
         PlanType::NativeClosure(field0, field1, field2) => alternative(
             b"Y\x0f\xc7\xc6\x8e\x97",
             vec![
@@ -721,6 +767,8 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
         PlanType::ClosureRef(field0) => alternative(b"\x7f&q\xb2)\xed", vec![list(field0, wire_plan_type)?]),
         PlanType::ExclusiveClosure(types) => alternative(EXCLUSIVE_CLOSURE, vec![list(types, wire_plan_type)?]),
         PlanType::ExclusiveClosureRef(types) => alternative(EXCLUSIVE_CLOSURE_REF, vec![list(types, wire_plan_type)?]),
+        PlanType::LendingClosure(types) => alternative(LENDING_CLOSURE, vec![list(types, wire_plan_type)?]),
+        PlanType::LendingClosureRef(types) => alternative(LENDING_CLOSURE_REF, vec![list(types, wire_plan_type)?]),
         PlanType::BorrowingClosure(field0) => alternative(b"`\xa1v\x08\xb0\xf4", vec![list(field0, wire_plan_type)?]),
         PlanType::BorrowingClosureRef(field0) => {
             alternative(b"\xec\xdb\xa9E\xf7\xde", vec![list(field0, wire_plan_type)?])
@@ -751,6 +799,7 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
             vec![Wire::Boolean(*field0), list(field1, wire_plan_type)?],
         ),
         PlanType::Boxed(field0) => alternative(b"\x1e\x82j\xeb<\xa2", vec![list(field0, wire_plan_type)?]),
+        PlanType::HashedIterator(types) => alternative(HASHED_ITERATOR, vec![list(types, wire_plan_type)?]),
         _ => return Err("native-interface refuses an unsupported PlanType alternative".to_owned()),
     })
 }
@@ -768,6 +817,14 @@ fn read_plan_type_alternative(
     positions: &WirePositions,
 ) -> Result<PlanType, String> {
     Ok(match identity {
+        APPLIED if fields.len() == 2 => PlanType::Applied(
+            text(&fields[0].value)?,
+            read_list(&fields[1].value, |value| read_plan_type(value, positions))?,
+        ),
+        PARAMETER if fields.len() == 2 => PlanType::Parameter(
+            u32::try_from(number(&fields[0].value)?).map_err(|error| error.to_string())?,
+            text(&fields[1].value)?,
+        ),
         b"\x0b_`\x80p\xc6" if fields.is_empty() => PlanType::Int,
         b"\x1ai<\x00\xc4\x0c" if fields.is_empty() => PlanType::Float,
         b"1Fb\x8c\x11\x8c" if fields.is_empty() => PlanType::I8,
@@ -894,16 +951,16 @@ fn read_plan_type_alternative_1(
         ),
         b"\xaf\xd5\xff\xa5\xa9\x15" if fields.is_empty() => PlanType::RangeValue,
         b"\xda\x10<v\xc1;" if fields.len() == 2 => PlanType::ZipIterator(
-            read_tuple_element(&fields[0].value, positions)?,
-            read_tuple_element(&fields[1].value, positions)?,
+            read_tuple_element(&fields[0].value, positions)?.into(),
+            read_tuple_element(&fields[1].value, positions)?.into(),
         ),
         b"\xc8O\xb0\x89\x03!" if fields.len() == 2 => PlanType::ZipIteratorRef(
-            read_tuple_element(&fields[0].value, positions)?,
-            read_tuple_element(&fields[1].value, positions)?,
+            read_tuple_element(&fields[0].value, positions)?.into(),
+            read_tuple_element(&fields[1].value, positions)?.into(),
         ),
         b"|\x0a\x10\xd6\xf4\x8f" if fields.len() == 2 => PlanType::ZipIteratorMutRef(
-            read_tuple_element(&fields[0].value, positions)?,
-            read_tuple_element(&fields[1].value, positions)?,
+            read_tuple_element(&fields[0].value, positions)?.into(),
+            read_tuple_element(&fields[1].value, positions)?.into(),
         ),
         b"\x1a\xde`\xab\xe9?" if fields.len() == 2 => {
             PlanType::Generator(read_list_leaf(&fields[0].value, positions)?, number(&fields[1].value)?)
@@ -999,68 +1056,38 @@ fn read_plan_type_alternative_2(
         b"\x1e\x82j\xeb<\xa2" if fields.len() == 1 => {
             PlanType::Boxed(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
         }
+        HASHED_ITERATOR if fields.len() == 1 => {
+            PlanType::HashedIterator(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
         EXCLUSIVE_CLOSURE if fields.len() == 1 => {
             PlanType::ExclusiveClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
         EXCLUSIVE_CLOSURE_REF if fields.len() == 1 => {
             PlanType::ExclusiveClosureRef(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
+        LENDING_CLOSURE if fields.len() == 1 => {
+            PlanType::LendingClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
+        LENDING_CLOSURE_REF if fields.len() == 1 => {
+            PlanType::LendingClosureRef(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
         _ => return Err("unknown or incomplete StoredLayoutPlanType alternative".to_owned()),
-    })
-}
-
-/// Project one `StoredLayoutSizedNumeric` alternative onto its identity and positional payload.
-pub(crate) fn wire_sized_numeric(value: &SizedNumeric) -> Result<Wire, String> {
-    Ok(match value {
-        SizedNumeric::I8 => unit(b"1Fb\x8c\x11\x8c"),
-        SizedNumeric::I16 => unit(b"\xb9\xff?nq\xda"),
-        SizedNumeric::I32 => unit(b"\xbe-,\xd01}"),
-        SizedNumeric::I128 => unit(b"G\xeck\xdaM\xa3"),
-        SizedNumeric::U8 => unit(b"4s\xd3\x8a\x12A"),
-        SizedNumeric::U16 => unit(b"\xef\x09\xbc\x80\xcdb"),
-        SizedNumeric::U32 => unit(b"\x80\x07$\x86\xf2\xea"),
-        SizedNumeric::U64 => unit(b"\x84\xb8\x9e\x22ET"),
-        SizedNumeric::U128 => unit(b"\x0c\x80\x0d\xc4\xf9I"),
-        SizedNumeric::F32 => unit(b"\x82%Z\xeel\xcc"),
-        SizedNumeric::F64 => unit(b"\xa4M\x7ft\xc8)"),
-        SizedNumeric::ISize => unit(b"\xec|D\x91\xf6\x86"),
-        SizedNumeric::USize => unit(b"\xbaL\xadu\xa6Z"),
-    })
-}
-
-/// Read one `StoredLayoutSizedNumeric` alternative by its identity, requiring its exact payload arity.
-pub(crate) fn read_sized_numeric(value: &Wire, positions: &WirePositions) -> Result<SizedNumeric, String> {
-    let (identity, fields) = wire_variant(value)?;
-    read_sized_numeric_alternative(identity, fields, positions)
-}
-
-/// Restore one `StoredLayoutSizedNumeric` alternative from part 0 of its identity table.
-fn read_sized_numeric_alternative(
-    identity: &[u8],
-    fields: &[WireField],
-    _positions: &WirePositions,
-) -> Result<SizedNumeric, String> {
-    Ok(match identity {
-        b"1Fb\x8c\x11\x8c" if fields.is_empty() => SizedNumeric::I8,
-        b"\xb9\xff?nq\xda" if fields.is_empty() => SizedNumeric::I16,
-        b"\xbe-,\xd01}" if fields.is_empty() => SizedNumeric::I32,
-        b"G\xeck\xdaM\xa3" if fields.is_empty() => SizedNumeric::I128,
-        b"4s\xd3\x8a\x12A" if fields.is_empty() => SizedNumeric::U8,
-        b"\xef\x09\xbc\x80\xcdb" if fields.is_empty() => SizedNumeric::U16,
-        b"\x80\x07$\x86\xf2\xea" if fields.is_empty() => SizedNumeric::U32,
-        b"\x84\xb8\x9e\x22ET" if fields.is_empty() => SizedNumeric::U64,
-        b"\x0c\x80\x0d\xc4\xf9I" if fields.is_empty() => SizedNumeric::U128,
-        b"\x82%Z\xeel\xcc" if fields.is_empty() => SizedNumeric::F32,
-        b"\xa4M\x7ft\xc8)" if fields.is_empty() => SizedNumeric::F64,
-        b"\xec|D\x91\xf6\x86" if fields.is_empty() => SizedNumeric::ISize,
-        b"\xbaL\xadu\xa6Z" if fields.is_empty() => SizedNumeric::USize,
-        _ => return Err("unknown or incomplete StoredLayoutSizedNumeric alternative".to_owned()),
     })
 }
 
 /// Project one `StoredLayoutTupleElement` alternative onto its identity and positional payload.
 pub(crate) fn wire_tuple_element(value: &TupleElement) -> Result<Wire, String> {
     Ok(match value {
+        TupleElement::Parameter(index, name) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+            PARAMETER,
+            vec![Wire::integer(i64::from(*index)), Wire::Text(name.clone())],
+        ),
+        TupleElement::Applied(path, args) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+            APPLIED,
+            vec![Wire::Text(path.clone()), list(args, wire_plan_type)?],
+        ),
         TupleElement::Int => unit(b"\x0b_`\x80p\xc6"),
         TupleElement::Float => unit(b"\x1ai<\x00\xc4\x0c"),
         TupleElement::Numeric(field0) => alternative(b"6u-l\xd1G", vec![wire_sized_numeric(field0)?]),
@@ -1091,6 +1118,15 @@ pub(crate) fn wire_tuple_element(value: &TupleElement) -> Result<Wire, String> {
         TupleElement::FunctionPointer(field0) => {
             alternative(b"\xa7\x0a\xca\xf0X`", vec![list(field0, wire_plan_type)?])
         }
+        TupleElement::Closure(signature) | TupleElement::ExclusiveClosure(signature) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+            if matches!(value, TupleElement::Closure(_)) {
+                CLOSURE
+            } else {
+                EXCLUSIVE_CLOSURE
+            },
+            vec![list(signature, wire_plan_type)?],
+        ),
         TupleElement::Reference(field0, field1) => alternative(
             b"q\xbf\x90\x93_\xc2",
             vec![Wire::Boolean(*field0), list(field1, wire_plan_type)?],
@@ -1129,12 +1165,26 @@ fn read_tuple_element_alternative(
     positions: &WirePositions,
 ) -> Result<TupleElement, String> {
     Ok(match identity {
+        PARAMETER if fields.len() == 2 => TupleElement::Parameter(
+            u32::try_from(number(&fields[0].value)?).map_err(|error| error.to_string())?,
+            text(&fields[1].value)?,
+        ),
+        APPLIED if fields.len() == 2 => TupleElement::Applied(
+            text(&fields[0].value)?,
+            read_list(&fields[1].value, |item| read_plan_type(item, positions))?,
+        ),
         b"\x0b_`\x80p\xc6" if fields.is_empty() => TupleElement::Int,
         b"\x1ai<\x00\xc4\x0c" if fields.is_empty() => TupleElement::Float,
         b"6u-l\xd1G" if fields.len() == 1 => TupleElement::Numeric(read_sized_numeric(&fields[0].value, positions)?),
         b"I\xf4\x11\xf0\xa1\xa7" if fields.is_empty() => TupleElement::Bool,
         b"NTY`\xf1\xbf" if fields.is_empty() => TupleElement::Unit,
         NEVER if fields.is_empty() => TupleElement::Never,
+        CLOSURE if fields.len() == 1 => {
+            TupleElement::Closure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
+        EXCLUSIVE_CLOSURE if fields.len() == 1 => {
+            TupleElement::ExclusiveClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
         b"\xb2\xef#\x0e\x7fO" if fields.is_empty() => TupleElement::String,
         b"o /T\xa7\xb2" if fields.len() == 2 => {
             TupleElement::List(read_list_leaf(&fields[0].value, positions)?, number(&fields[1].value)?)

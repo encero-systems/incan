@@ -25,8 +25,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 continue;
             }
             let first_temporary = self.locals.len();
+            self.insert_dependent_storage_drops(out, scope, hir_span(stmt.span), true);
             self.lower_stmt_into(stmt, scope, out);
             self.insert_statement_temporary_drops(out, scope, first_temporary, None, hir_span(stmt.span));
+            self.insert_dependent_storage_drops(out, scope, hir_span(stmt.span), false);
             if self.input_paths_checked && !super::conditional_inputs::reaches_join(std::slice::from_ref(stmt)) {
                 break;
             }
@@ -137,6 +139,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     span,
                 });
             }
+            ast::Statement::If(if_stmt) if if_stmt.with_context => {
+                self.lower_restriction_suite(if_stmt, scope, span, out)
+            }
             ast::Statement::If(if_stmt) => self.lower_if(if_stmt, scope, span, out),
             ast::Statement::Loop(loop_stmt) => {
                 self.lower_input_loop(false, |builder| builder.lower_loop_stmt(loop_stmt, scope, span, out))
@@ -183,6 +188,55 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             other => self.push_unsupported_stmt(unsupported_stmt_label(other), span, out),
         }
+    }
+
+    /// Give the native restriction guard ordinary block ownership, including every terminating edge.
+    fn lower_restriction_suite(
+        &mut self,
+        suite: &ast::IfStmt,
+        parent: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) {
+        use incan_lang::lang::stdlib::RESTRICTION_GUARD_TYPE;
+        use incan_semantics_core::IncanType;
+
+        let scope = self.new_scope(Some(parent), span);
+        let mut stmts = Vec::new();
+        let ast::Condition::Expr(context) = &suite.condition else {
+            self.push_unsupported_stmt("invalid context manager".into(), span, out);
+            return;
+        };
+        let ast::Expr::MethodCall(_, _, _, args) = &context.node else {
+            self.push_unsupported_stmt("invalid context manager".into(), span, out);
+            return;
+        };
+        let Some(arguments) = self.lower_restriction_arguments(args, context.span, scope, &mut stmts) else {
+            self.push_unsupported_stmt("context manager has no checked restriction".into(), span, out);
+            return;
+        };
+
+        let bindings = self.bindings.clone();
+        self.push_call_temp(
+            bir::Callee::Helper(bir::HelperOp::BuildRestriction),
+            arguments,
+            IncanType::RustInteropPath(RESTRICTION_GUARD_TYPE.into()),
+            scope,
+            span,
+            true,
+            &mut stmts,
+        );
+        self.lower_block_into(&suite.then_body, scope, &mut stmts);
+        self.insert_scope_drops(&mut stmts, scope);
+        self.bindings = bindings;
+        out.push(bir::Statement {
+            kind: bir::StatementKind::If {
+                cond: bir::Operand::Constant(bir::Constant::Bool(true)),
+                then_block: bir::Block { scope, stmts },
+                else_block: None,
+            },
+            span,
+        });
     }
 
     /// Lower a return value with the declared return destination and retain its owned boundary.

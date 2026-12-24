@@ -9,8 +9,8 @@
 //! per column, and each column has a type. A column whose values the checker can enumerate (`bool`, `Option`, `Result`,
 //! a source enum, a tuple, a model or class) is split into its constructors and each constructor's payload becomes new
 //! columns; a column of an open scalar type (`int`, `str`, ...) matched by literals keeps only the rows that match any
-//! value there. A column the checker cannot enumerate, or a head pattern it cannot place, is assumed covered, so the
-//! walk never refuses a match the build would accept.
+//! value there. Unsupported pattern or type information defers coverage. Reaching the analysis budget is a separate
+//! outcome and requires a catch-all for an otherwise unsettled full match.
 
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use super::TypeChecker;
 use super::match_::borrowed_pattern_subject;
 
-/// Deepest payload nesting the walk follows before it assumes the remaining columns covered.
+/// Deepest constructor nesting the matrix can inspect before proof is deferred.
 const MAX_COVERAGE_DEPTH: usize = 32;
 
 /// One row of the coverage matrix: the sub-pattern an arm still has to match in each column.
@@ -31,6 +31,41 @@ const MAX_COVERAGE_DEPTH: usize = 32;
 /// `None` is a wildcard the walk introduced for a payload the arm did not spell (a wildcard row specialized to a
 /// constructor, or a payload position the pattern left out).
 pub(super) type CoverageRow<'p> = Vec<Option<&'p Pattern>>;
+
+/// Result of checking coverage of this matrix's full subject domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CoverageProof {
+    /// Every possible value is covered.
+    Exhaustive,
+    /// A known constructor or literal leaves a possible value unmatched.
+    Gap,
+    /// The pattern or subject lacks a constructor classification in this checker.
+    Opaque,
+    /// The matrix reached its analysis budget before classifying a known nested domain.
+    Budget,
+}
+
+impl CoverageProof {
+    /// Full matches preserve admission on opaque domains. A gap or a budget exit needs applicable fallback proof.
+    pub(super) fn accepts_match(self) -> bool {
+        matches!(self, Self::Exhaustive | Self::Opaque)
+    }
+
+    /// Reachability and narrowing require positive proof on every represented path.
+    pub(super) fn proves_exhaustive(self) -> bool {
+        self == Self::Exhaustive
+    }
+
+    /// Combine disjoint constructor branches, retaining a concrete gap before either kind of deferred proof.
+    fn and(self, branch: Self) -> Self {
+        match (self, branch) {
+            (Self::Gap, _) | (_, Self::Gap) => Self::Gap,
+            (Self::Budget, _) | (_, Self::Budget) => Self::Budget,
+            (Self::Opaque, _) | (_, Self::Opaque) => Self::Opaque,
+            (Self::Exhaustive, Self::Exhaustive) => Self::Exhaustive,
+        }
+    }
+}
 
 /// How a head pattern names one constructor of a column's type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +231,7 @@ impl TypeChecker {
             || matches!(
                 subject_ty,
                 ResolvedType::Named(name) | ResolvedType::Generic(name, _)
-                    if matches!(self.lookup_type_info(name), Some(TypeInfo::Enum(_)))
+                    if matches!(self.lookup_semantic_type_info(name), Some(TypeInfo::Enum(_)))
             );
         if !enforced {
             return None;
@@ -215,31 +250,31 @@ impl TypeChecker {
             .collect()
     }
 
-    /// Whether `rows` together match every value of the column types `columns`.
-    ///
-    /// With no columns left, any remaining row matches. Otherwise the head column is dropped when every head matches
-    /// anything, split into its constructors when the checker can enumerate them, or reduced to the rows that match
-    /// any value when it is an open scalar column matched by literals. When none of those applies (a type the checker
-    /// cannot enumerate, a head it cannot place, a nesting deeper than `MAX_COVERAGE_DEPTH`) the rows are assumed to
-    /// cover it: this check may only refuse what the build would refuse.
-    pub(super) fn coverage_rows_exhaustive(
-        &self,
-        rows: Vec<CoverageRow<'_>>,
-        columns: &[ResolvedType],
-        depth: usize,
-    ) -> bool {
-        let Some((column, rest)) = columns.split_first() else {
-            return !rows.is_empty();
-        };
-        if depth > MAX_COVERAGE_DEPTH {
-            return true;
+    /// Classify coverage once so match acceptance, control flow and union narrowing can require the right proof.
+    pub(super) fn match_payload_coverage(&self, rows: Vec<CoverageRow<'_>>, columns: &[ResolvedType]) -> CoverageProof {
+        self.coverage_rows(rows, columns, 0)
+    }
+
+    /// Walk the remaining pattern matrix. A wildcard-only row supplies independent proof even at the depth limit.
+    fn coverage_rows(&self, rows: Vec<CoverageRow<'_>>, columns: &[ResolvedType], depth: usize) -> CoverageProof {
+        if rows.is_empty() {
+            return CoverageProof::Gap;
         }
+        let Some((column, rest)) = columns.split_first() else {
+            return CoverageProof::Exhaustive;
+        };
         let rows = expand_coverage_heads(rows);
+        if rows.iter().any(|row| row.iter().copied().all(coverage_head_is_wild)) {
+            return CoverageProof::Exhaustive;
+        }
+        if depth > MAX_COVERAGE_DEPTH {
+            return CoverageProof::Budget;
+        }
 
         // ---- Every head matches anything: the column decides nothing ----
         if rows.iter().all(coverage_row_head_is_wild) {
             let tails: Vec<CoverageRow<'_>> = rows.into_iter().map(|row| row.into_iter().skip(1).collect()).collect();
-            return self.coverage_rows_exhaustive(tails, rest, depth + 1);
+            return self.coverage_rows(tails, rest, depth + 1);
         }
 
         let (column, _) = borrowed_pattern_subject(column);
@@ -249,14 +284,14 @@ impl TypeChecker {
                 .iter()
                 .all(|row| coverage_row_head_is_wild(row) || matches!(row_head(row), Some(Pattern::Literal(_))));
             if !coverage_column_is_open_scalar(column) || !literal_heads_only {
-                return true;
+                return CoverageProof::Opaque;
             }
             let defaults: Vec<CoverageRow<'_>> = rows
                 .into_iter()
                 .filter(coverage_row_head_is_wild)
                 .map(|row| row.into_iter().skip(1).collect())
                 .collect();
-            return self.coverage_rows_exhaustive(defaults, rest, depth + 1);
+            return self.coverage_rows(defaults, rest, depth + 1);
         };
 
         // ---- Enumerable column: every constructor's payload must be covered ----
@@ -269,14 +304,19 @@ impl TypeChecker {
                 })
         });
         if !every_head_is_placed {
-            return true;
+            return CoverageProof::Opaque;
         }
-        column_constructors.iter().all(|constructor| {
+        let mut result = CoverageProof::Exhaustive;
+        for constructor in &column_constructors {
             let specialized = self.specialize_coverage_rows(&rows, constructor);
             let mut payload_columns = constructor.fields.clone();
             payload_columns.extend_from_slice(rest);
-            self.coverage_rows_exhaustive(specialized, &payload_columns, depth + 1)
-        })
+            result = result.and(self.coverage_rows(specialized, &payload_columns, depth + 1));
+            if result == CoverageProof::Gap {
+                break;
+            }
+        }
+        result
     }
 
     /// Specialize one row to a constructor: its payload sub-patterns followed by the rest of the row.
@@ -353,7 +393,7 @@ impl TypeChecker {
             }
             (CoverageKey::Record(type_name), Pattern::Constructor(name, args)) => {
                 let (_, written) = Self::split_pattern_constructor_name(name.node.as_str());
-                if written != type_name.as_str() {
+                if !self.source_type_names_same_declaration(written, type_name) {
                     return None;
                 }
                 let mut payload: CoverageRow<'p> = vec![None; width];
@@ -448,7 +488,7 @@ impl TypeChecker {
             ResolvedType::Generic(name, args) => (name.as_str(), args.as_slice()),
             _ => return None,
         };
-        match self.lookup_type_info(type_name)? {
+        match self.lookup_semantic_type_info(type_name)? {
             TypeInfo::Enum(info) => {
                 let substitution = type_param_subst_map(&info.type_params, type_args);
                 let variants: Vec<CoverageConstructor> = info

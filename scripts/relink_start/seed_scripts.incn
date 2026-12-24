@@ -1,0 +1,97 @@
+"""Run release entry points on the same installed source selection as stock relink."""
+
+from rust::std::env import args
+from rust::std::process import Command, exit
+from rust::std::time import Instant
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
+from options import RelinkLocation, relink_location
+from projection import prepare_seed_scripts
+from relink_seed_search import SEED_SOURCE_OPTION, manifest_field
+from relink_seed_selection import select_seed_source
+from toolchain_location import selected_generation
+
+
+pub def installed(home: Path) -> Result[Path, str]:
+    """Find the installation selected by this home, including legacy homes."""
+    return Ok(home.joinpath(selected_generation(home.0, "")?))
+
+
+pub def run_seed_script(entry: str) -> None:
+    """Forward the public entry's arguments and return the seed program's status."""
+    arguments = [argument for argument in args()]
+    match relink_location().and_then((location) => seed_script(location, "run", entry, ["--"] + arguments[1:])):
+        Ok(code) => exit(code)
+        Err(reason) =>
+            write_stderr(f"{reason}\n")
+            exit(1)
+
+
+# Programs a release has the seed build from this checkout with the seed's own shipped standard Loaves: the contract
+# runner of the reference census, and the archive unpacker of the pinned C toolchain.
+const SEED_BUILT_PROGRAMS: FrozenList[str] = [
+    "workspaces/contracts/src/main.incn",
+    "scripts/archive_unpack/src/main.incn",
+]
+
+
+pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
+    """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
+    started = Instant.now()
+    if entry in SEED_BUILT_PROGRAMS:
+        if action != "check":
+            return Err(f"--seed-scripts only checks {entry}; the release builds it")
+        return check_seed_built(location, entry)
+    program = match entry:
+        "scripts/release.incn" => "scripts/release_program.incn"
+        "scripts/oven_tests.incn" => "scripts/oven_test_program.incn"
+        _ => return Err(f"--seed-scripts has no entry {entry}")
+    make_directory(location.lane)?
+    held = io_result(location.lane.joinpath("seed-scripts").lock_exclusive())?
+    home = location.helper_home.clone()
+    toolchain = installed(home)?
+    platform = toolchain.joinpath("platform")
+    mut seed = ""
+    if not platform.joinpath("loaf.toml").is_file():
+        manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+        previous = required_text(manifest, "name")?
+        candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
+        explicit = seed_source_option(entry, arguments)?
+        seed = select_seed_source(location.repo, home, explicit, previous, candidate, true)?
+    project = location.lane.joinpath("seed-script-source")
+    prepare_seed_scripts(location.repo, project, platform, seed)?
+    mut command = Command.new(home.joinpath("bin/incan").0)
+    command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
+    command.env(SEED_SOURCE_OPTION, seed)
+    command.args([action, project.joinpath(program).0]).args(arguments)
+    if entry == "scripts/release.incn" and action == "run":
+        command.env("INCAN_RELEASE_SEED_PROJECTION_NS", str(int(started.elapsed().as_nanos())))
+    status = command.status().map_err((error) => f"cannot start {entry} with the seed toolchain: {error}")?
+    _ = held
+    return Ok(status.code().unwrap_or(1))
+
+
+def check_seed_built(location: RelinkLocation, entry: str) -> Result[i32, str]:
+    """Check a program the release has the seed build from this checkout, with the seed's shipped standard Loaves."""
+    home = location.helper_home.clone()
+    stdlib = installed(home)?.joinpath("stdlib")
+    mut command = Command.new(home.joinpath("bin/incan").0)
+    command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env("INCAN_STDLIB", stdlib.0)
+    command.args(["check", location.repo.joinpath(entry).0])
+    status = command.status().map_err((error) => f"cannot check {entry} with the seed toolchain: {error}")?
+    return Ok(status.code().unwrap_or(1))
+
+
+def seed_source_option(entry: str, arguments: list[str]) -> Result[str, str]:
+    """Keep the caller's explicit release seed through Platform projection and final pin admission."""
+    mut selected = get_or(SEED_SOURCE_OPTION, "")
+    if entry != "scripts/release.incn":
+        return Ok(selected)
+    for index in range(len(arguments)):
+        if arguments[index] == "--seed-source":
+            if index + 1 >= len(arguments):
+                return Err("--seed-source needs a full lowercase source commit")
+            selected = str(arguments[index + 1])
+    return Ok(selected)

@@ -1,5 +1,6 @@
 """Development executables keep link objects in the bakery and link installed carriers from the home."""
 
+from bakery_registration import Registration
 from rust::std::env import current_exe
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -279,8 +280,7 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
         require_old_bakery(Path(old_reader), store, true)?
         after = store_result(snapshot(store))?
         assert after.digest == variants.digest and after.generation == variants.generation
-    # The standalone index retains both variants even after the only project registration is superseded.
-    retire_program_registration(store, unit.project_root, second.identity)?
+    # The project registration retains both variants through collection; the standalone index alone retains neither.
     _ = collect(store, 0)?
 
     first_restored = restore_into(store, first, root.joinpath("first"), launcher_payload)?
@@ -587,6 +587,13 @@ def captured_link(
                     group.append(transaction)
             if len(group) > 0:
                 _ = store_result(commit_group(group))?
+            if let Some(registration) = produced.registration:
+                # The request retains the warning unit with its executable, as the engine does.
+                mut retained = [linked.identity]
+                if linked.warnings != "":
+                    retained.append(linked.warnings)
+                let committed: Borrowed[Registration] = registration.as_ref()
+                committed.commit(retained)?
             return Ok(linked)
 
 
@@ -625,7 +632,7 @@ pub def test_a_development_executable_is_its_own_unit_in_each_home_that_links_it
     # 2. One home, one unit.
     assert linked_in(key, Path("/homes/a"))?.digest == first.digest
     # 3. The current home selects; static linkage keeps the ordinary identity.
-    current = home()?.absolute().map_err((error) => error.message())?
+    current = io_result(home()?.absolute())?
     assert linkage_key(key, true)?.digest == linked_in(key, current)?.digest
     assert linkage_key(key, false)?.digest == key.digest
     return Ok(None)

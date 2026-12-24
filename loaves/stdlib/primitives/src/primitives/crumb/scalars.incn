@@ -1,7 +1,7 @@
 """Exact floating-point normalization without logical conversion through host floats."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
 
 
 pub def float64_bits(width: int, bits: bytes, mut budget: Budget) -> Result[bytes, CrumbError]:

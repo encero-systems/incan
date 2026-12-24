@@ -20,7 +20,7 @@ from pub::incan_platform.error_text import io_result
 from bootstrap_source_activation import source_for
 from closure_sources import IssuedManifest, LockedSource, SourceIndex, archive_digest, stage_issued_manifests
 from intake import ManifestReader
-from files import json_text, read_json
+from files import json_text, read, read_json
 from home_paths import TOOLCHAIN
 from json_fields import required_items, required_text
 from loaf_local_graph import (
@@ -32,9 +32,9 @@ from loaf_local_graph import (
     local_facets,
 )
 from lock_format import (
-    LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock,
+    LockDependency, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
 )
-from project_lock import LockCommand, LockResult, relative_path, root_project, selected_mode
+from project_lock import LockCommand, LockResult, reconcile_source_lock, relative_path, root_project, selected_mode
 from publication import publish
 from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
@@ -43,6 +43,7 @@ from rust_activation import DependencyDomain, TargetConfiguration
 from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
+from error_text import json_result
 
 pub const TARGET_SOURCES: str = "INCAN_TARGET_SOURCES"
 const PLAN_SCHEMA: str = "incan.target-sources/1"
@@ -96,7 +97,7 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
         Some(value) => value
     # 1. The selected target's configuration decides every active edge; host-domain edges see the build host's.
     toolchain = load_toolchain()?
-    identity = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
+    stamp = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
     configuration = target_configuration(rust_compiler(toolchain))?
     work = io_result(TemporaryDirectory.try_new())?
     scratch = io_result(work.path().resolve())?
@@ -108,16 +109,18 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
     mode = selected_mode(previous, command.mode)
     selected = activate_target_sources(root, configuration, mode, manifests)?
     # 2. A changed lock is published with the archive demands it makes.
-    lock = carrier_lock(root, identity, configuration, mode, selected)?
-    changed = match previous:
-        None => true
-        Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
+    mut lock = carrier_lock(root, stamp, configuration, mode, selected)?
+    changed = reconcile_source_lock(path, previous, lock, stamp.identity, command.check)?
+    if command.check:
+        return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=false))
     if changed:
         write_lock(path, lock)?
     mut report = issued_source_resolution(lock)?
     if let Some(upstream) = plan.upstream:
         report = release_resolution(report, lock, toolchain.registry_units, configuration.triple, upstream)?
-    publish(root.joinpath("source-resolution.json"), report)?
+    resolution = root.joinpath("source-resolution.json")
+    if not resolution.is_file() or read(resolution)? != report:
+        publish(resolution, report)?
     return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=changed))
 
 
@@ -128,7 +131,7 @@ def release_resolution(report: str, lock: OvenLock, closure: str, target: str, u
     for profile in ["debug", "release"]:
         reuse: ReleaseRegistryReuse = release_registry_reuse(lock, registry, upstream, target, profile)?
         roots[profile] = JsonValue.array([JsonValue.string(entry) for entry in reuse.root_entries()])
-    document = JsonValue.parse(report).and_then((value) => value.expect_object()).map_err((error) => error.message())?
+    document = json_result(JsonValue.parse(report).and_then((value) => value.expect_object()))?
     mut fields = document.clone()
     fields["reused_roots"] = JsonValue.object(roots)
     return json_text(JsonValue.object(fields))
@@ -137,7 +140,7 @@ def release_resolution(report: str, lock: OvenLock, closure: str, target: str, u
 def carrier_lock(
     root: Path, toolchain: LockToolchain, configuration: TargetConfiguration, mode: str, selected: IssuedSourceGraph,
 ) -> Result[OvenLock, str]:
-    """The root and every selected issued source, each bound to the triple its domain compiles for."""
+    """The root and selected sources bound to their domain triples, ready for the shared lock comparator to seal."""
     mut by_key: Dict[str, LocalFacet] = {}
     for facet in selected.facets:
         by_key[facet.key()] = facet
@@ -174,9 +177,7 @@ def carrier_lock(
     match root_entry:
         None => return Err(f"{root.0}: the target source lock has no root")
         Some(entry) =>
-            mut lock = OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=[entry] + entries)
-            lock.graph = graph_identity(lock)?
-            return Ok(lock)
+            return Ok(OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=[entry] + entries))
 
 
 def positive_decimal(text: str) -> bool:

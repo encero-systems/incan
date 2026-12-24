@@ -1,0 +1,121 @@
+# behavior: a consumer binds keywords and reflects the same callable signatures across the package boundary
+# expect-stdout:
+#   hel
+#   he
+#   hell
+#   3
+#   3
+#   hell
+#   he
+#   slice_published
+#   Limit a published string.
+#   The prefix can be empty.
+#   Input text.
+#   The requested prefix.
+#   positional_only keyword_only false
+#   slice
+#   str
+#   1 T
+#   false 1
+#   int int
+
+from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
+from std.reflection import SignatureInfo
+
+
+def slice(text: str, /, *, limit: int = 4) -> str:
+    """Limit a local string."""
+    return text[:limit]
+
+
+def count(*values: int, **options: str) -> int:
+    return len(values) + len(options)
+
+
+def identity[T](value: T) -> T:
+    return value
+
+
+def describe_view(value: Callable[(text: str, /) -> str]) -> None:
+    signature = value.__signature__()
+    println(f"{signature.name.is_some()} {len(signature.parameters)}")
+
+
+def describe_generic[T, F with Callable[(value: T) -> T]](value: T, callback: F) -> None:
+    signature = callback.__signature__()
+    println(f"{signature.parameters[0].value_type.name} {signature.returns.name}")
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def default_width() -> int:
+    println("evaluated default")
+    return 3
+
+
+model Formatter:
+    width: int
+
+    def format(mut self, text: str, *, limit: int = default_width()) -> str:
+        """Format the caller's text."""
+        self.width = limit
+        return text[:limit]
+
+
+def make_formatter() -> Formatter:
+    println("evaluated receiver")
+    return Formatter(width=1)
+
+
+def show_published(signature: SignatureInfo) -> None:
+    if let Some(name) = signature.name:
+        println(name)
+    if let Some(doc) = signature.doc:
+        if let Some(summary) = doc.summary:
+            println(summary)
+        if let Some(description) = doc.description:
+            println(description)
+        println(doc.parameters[0].description)
+        if let Some(result) = doc.returns:
+            println(result.description)
+    first = signature.parameters[0]
+    second = signature.parameters[1]
+    assert signature.identity.is_some()
+    assert first.parent == signature.identity
+    println(f"{first.kind} {second.kind} {second.required}")
+
+
+def check_method(signature: SignatureInfo, access: str) -> None:
+    assert signature.identity.is_some()
+    assert signature.doc.is_some()
+    if let Some(receiver) = signature.receiver:
+        assert receiver.source == "bound"
+        assert receiver.access == access
+    else:
+        assert false, "expected a bound receiver"
+
+
+def main() -> None:
+    println(render_through(slice))
+    holder = Holder(render=slice)
+    println(holder.render("hello", limit=2))
+    println(holder.render("hello"))
+    println(count_through(count))
+    counter = Counter(count=count)
+    println(counter.count(1, 2, label="example"))
+    println(render_default(slice))
+    println(render_default(slice_published))
+    show_published(slice_published.__signature__())
+    local = slice.__signature__()
+    if let Some(name) = local.name:
+        println(name)
+    assert local.doc.is_some()
+    println(local.returns.name)
+    generic = identity.__signature__()
+    println(f"{len(generic.type_parameters)} {generic.returns.name}")
+    describe_view(slice)
+    describe_generic(2, double)
+    check_method(counter.kind.__signature__(), "read")
+    check_method(make_formatter().format.__signature__(), "mutate")

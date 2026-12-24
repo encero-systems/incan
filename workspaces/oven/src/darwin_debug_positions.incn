@@ -1,0 +1,178 @@
+"""Link authored debug rows for a Darwin executable without linking its machine code again."""
+
+from rust::object::read::archive import ArchiveFile
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+from loaf.dwarf_line_program import LineAnchor
+from loaf.files import make_directory, write
+from loaf.macho_debug_object import authored_debug_object
+from loaf.mach64_layout import little_u32
+
+const XCRUN: str = "/usr/bin/xcrun"
+const MACHO_MAGIC: int = 4277009103
+const LINK_INPUTS: str = "/link-inputs/sha256/"
+
+
+class DebugArchive:
+    """Hold only the current authenticated archive across successive object members."""
+
+    path: str = ""
+    data: bytes = b""
+
+    pub def open(mut self, path: str) -> Result[None, str]:
+        """Borrow an already selected archive or open its native content-addressed bytes."""
+        if self.path == path:
+            return Ok(None)
+        location = Path(path)
+        data = io_result(location.read_bytes())?
+        if location.name() != hexlify(sha256.digest(data)) + ".a":
+            return Err(f"{path}: debug-map archive differs from its link-input digest")
+        self.path = path
+        self.data = data
+        return Ok(None)
+
+    pub def member(self, selected: str) -> Result[bytes, str]:
+        """Read only the exact archive member recorded in the executable's OSO inventory."""
+        archive = ArchiveFile.parse(self.data.as_slice()).map_err((error) => error.to_string())?
+        if archive.is_thin():
+            return Err("Darwin debug-map archive cannot be thin")
+        mut members = archive.members()
+        while let Some(entry) = members.next():
+            member = entry.map_err((error) => error.to_string())?
+            name = str(from_utf8(member.name()).map_err((error) => str(error))?)
+            if name == selected:
+                offset, size = member.file_range()
+                start = int(offset)
+                stop = start + int(size)
+                if start < 0 or stop > len(self.data):
+                    return Err(f"{self.path}: invalid debug object member")
+                return Ok(self.data[start:stop])
+        return Err(f"{self.path}: no debug object member {selected}")
+
+
+pub def write_authored_debug_bundle(
+    store: Path, image: Path, positions: Dict[str, list[LineAnchor]], scratch: Path, bundle: Path,
+) -> Result[bool, str]:
+    """
+    Prepare a dSYM with authored line rows that still match the executable's native addresses and UUID.
+
+    1. Read the linker-recorded object inventory from the selected executable.
+    2. Prepare private authored rows for the selected archive members.
+    3. Run the existing platform debug linker over those members.
+    """
+    # 1. Keep the platform's symbol addresses and executable UUID exactly as it recorded them.
+    dump = debug_tool(["--dump-debug-map", image.0])?
+    # 2. Translate only archive members that contain selected Incan source files.
+    rewritten, changed = remap_inventory(store, dump, scratch, positions)?
+    if not changed:
+        return Ok(false)
+    inputs = scratch.joinpath("debug-inventory")
+    make_directory(inputs)?
+    inventory = inputs.joinpath(image.name())
+    write(inventory, rewritten)?
+    # 3. The debug linker consumes copied records and has no compiler input or executable output.
+    _ = debug_tool(["-y", "--no-object-timestamp", "-o", bundle.0, inventory.0])?
+    return Ok(true)
+
+
+pub def retire_link_debug_map(image: Path) -> Result[None, str]:
+    """Keep the authored dSYM as the debugger's source after using the native link inventory."""
+    result = Command.new(XCRUN).args(["strip", "-S", image.0]).output().map_err((error) => str(error))?
+    if not result.status.success():
+        errors = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+        return Err(f"strip native debug map: {errors}")
+    return Ok(None)
+
+
+def remap_inventory(
+    store: Path, dump: str, scratch: Path, positions: Dict[str, list[LineAnchor]],
+) -> Result[tuple[str, bool], str]:
+    """Keep the original address inventory and replace only object filenames with changed line data."""
+    archives = store.joinpath("native-shared/link-inputs/sha256")
+    mut archive = DebugArchive()
+    mut lines: list[str] = []
+    mut changed = 0
+    for line in dump.split("\n"):
+        if let Some((path, member)) = archive_member(line, archives)?:
+            archive.open(path)?
+            if let Some(positioned) = authored_debug_object(archive.member(member)?, positions)?:
+                directory = scratch.joinpath(str(changed))
+                make_directory(directory)?
+                object = directory.joinpath(member)
+                io_result(object.write_bytes(positioned))?
+                quoted = object.0.replace("'", "''")
+                lines.append(f"  - filename:        '{quoted}'")
+                changed += 1
+                continue
+        lines.append(line)
+    return Ok(("\n".join(lines), changed > 0))
+
+
+def archive_member(line: str, archives: Path) -> Result[Option[tuple[str, str]], str]:
+    """Recognize the selected linker's content-named archive member in the platform's debug map."""
+    prefix = "  - filename:"
+    if not line.startswith(prefix):
+        return Ok(None)
+    quoted = line[len(prefix):].strip()
+    if not quoted.startswith("'") or not quoted.endswith("'"):
+        return Ok(None)
+    path = quoted[1:len(quoted) - 1].replace("''", "'")
+    if not path.startswith(archives.0 + "/") or not path.endswith(")"):
+        return Ok(None)
+    parts = path.split(".a(")
+    if len(parts) != 2:
+        return Err("Darwin debug map has a malformed native archive member")
+    member = parts[1][:len(parts[1]) - 1]
+    archive = parts[0] + ".a"
+    if member == "" or Path(member).name() != member or Path(archive).parent().parent() != archives:
+        return Err("Darwin debug map member is outside its admitted archive")
+    return Ok(Some((archive, member)))
+
+
+pub def debug_map_link_inputs(image: Path) -> Result[list[str], str]:
+    """
+    The content names of the link inputs a Mach-O executable's debug map names, an archive member by its archive.
+    Any other file has no debug map.
+    """
+    if not macho_image(image)?:
+        return Ok([])
+    mut names: list[str] = []
+    for line in debug_tool(["--dump-debug-map", image.0])?.split("\n"):
+        if let Some(name) = mapped_link_input(line):
+            names.append(name)
+    return Ok(names)
+
+
+def macho_image(path: Path) -> Result[bool, str]:
+    """Whether a file starts with the 64-bit Mach-O magic."""
+    file = io_result(path.open("rb"))?
+    match file.read_exact(4):
+        Ok(header) => return Ok(little_u32(header, 0)? == MACHO_MAGIC)
+        Err(_) => return Ok(false)
+
+
+def mapped_link_input(line: str) -> Option[str]:
+    """The content-named object or archive one debug map filename names, under whichever Bakery linked it."""
+    if not line.startswith("  - filename:"):
+        return None
+    parts = line.split(LINK_INPUTS)
+    if len(parts) != 2:
+        return None
+    shard = parts[1][:3]
+    name = parts[1][3:69]
+    if shard != name[:2] + "/" or not (name.endswith(".o") or name.endswith(".a")):
+        return None
+    return Some(name)
+
+
+def debug_tool(arguments: list[str]) -> Result[str, str]:
+    """Run the Darwin debug linker or its inventory reader without invoking the native compiler."""
+    output = Command.new(XCRUN).arg("dsymutil").args(arguments).output().map_err((error) => str(error))?
+    if not output.status.success():
+        errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+        return Err(f"dsymutil: {errors}")
+    return Ok(str(from_utf8(output.stdout).map_err((error) => str(error))?))

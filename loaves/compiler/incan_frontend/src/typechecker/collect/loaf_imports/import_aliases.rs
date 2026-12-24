@@ -1,6 +1,7 @@
 //! Symbol kind and resolved type remapping through import aliases.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use incan_lang::interop::metadata::split_top_level_rust_args;
 
@@ -30,9 +31,67 @@ impl ImportAliases for HashMap<String, String> {
     }
 }
 
+/// The selected Loaf's immutable spellings and any higher-priority consumer scope.
+#[derive(Clone, Debug, Default)]
+pub(in crate::typechecker) struct ImportRemapping {
+    root: Arc<HashMap<String, String>>,
+    foreign: Arc<HashMap<String, String>>,
+    spellings: Vec<Arc<HashMap<String, String>>>,
+}
+
+impl ImportRemapping {
+    /// Share the selected Loaf's root and foreign names, keeping foreign-name priority on collisions.
+    pub(in crate::typechecker) fn compiled(
+        root: Arc<HashMap<String, String>>,
+        foreign: Arc<HashMap<String, String>>,
+    ) -> Self {
+        Self {
+            root,
+            foreign,
+            spellings: Vec::new(),
+        }
+    }
+
+    /// Apply a declaring module's or current import's spellings ahead of shared Loaf spellings.
+    pub(in crate::typechecker) fn with_spelling(mut self, spelling: HashMap<String, String>) -> Self {
+        if !spelling.is_empty() {
+            self.spellings.push(Arc::new(spelling));
+        }
+        self
+    }
+}
+
+impl From<Arc<HashMap<String, String>>> for ImportRemapping {
+    /// Retain the single immutable scope of a standalone remapping pass.
+    fn from(root: Arc<HashMap<String, String>>) -> Self {
+        Self {
+            root,
+            ..Self::default()
+        }
+    }
+}
+
+impl ImportAliases for ImportRemapping {
+    /// Select the highest-priority input spelling without rewriting the replacement through lower-priority maps.
+    fn replacement(&self, name: &str) -> Option<String> {
+        self.spellings
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .or_else(|| self.foreign.get(name))
+            .or_else(|| self.root.get(name))
+            .cloned()
+    }
+
+    /// A completely empty view leaves the input type untouched.
+    fn is_empty(&self) -> bool {
+        self.spellings.is_empty() && self.foreign.is_empty() && self.root.is_empty()
+    }
+}
+
 /// A checked namespace can look up its nominal scope directly.
 struct CheckedNamespaceAliases<'scope> {
-    scope: &'scope std::collections::BTreeMap<String, CanonicalSymbolId>,
+    scope: &'scope incan_semantics_core::body_ir::IdentityScope,
     foreign: &'scope HashMap<String, String>,
 }
 
@@ -57,7 +116,7 @@ impl TypeChecker {
     pub(in crate::typechecker) fn remap_checked_namespace_aliases(
         &self,
         kind: &mut SymbolKind,
-        scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
+        scope: &incan_semantics_core::body_ir::IdentityScope,
         foreign: &HashMap<String, String>,
     ) {
         self.remap_symbol_kind_with_import_aliases(kind, &CheckedNamespaceAliases { scope, foreign });
@@ -220,7 +279,7 @@ impl TypeChecker {
         }
     }
 
-    /// Rewrite all resolved carrier types in one imported method signature and its generic or trait-target bounds.
+    /// Rewrite resolved carrier types in an imported method's signature, bounds and checked decorator applications.
     pub(in crate::typechecker::collect) fn remap_method_info_with_import_aliases(
         info: &mut MethodInfo,
         imported_type_aliases: &impl ImportAliases,
@@ -229,6 +288,11 @@ impl TypeChecker {
             Self::remap_resolved_type_with_import_aliases(&mut param.ty, imported_type_aliases);
         }
         Self::remap_resolved_type_with_import_aliases(&mut info.return_type, imported_type_aliases);
+        for application in &mut info.read_decorators {
+            for ty in application.type_arguments.iter_mut().chain([&mut application.result]) {
+                Self::remap_resolved_type_with_import_aliases(ty, imported_type_aliases);
+            }
+        }
         for bounds in info.type_param_bound_details.values_mut() {
             Self::remap_type_bounds_with_import_aliases(bounds, imported_type_aliases);
         }

@@ -14,7 +14,7 @@ from check_support import json_result, read, required_items, required_text
 from publish_build_toolchain import valid_digest
 from registry_checksums import REGISTRY_CHECKSUMS
 from release_archive_writer import PROJECT as ARCHIVE_WRITER_PROJECT
-from release_helpers import command_text, require_commit
+from release_git import command_text, require_commit
 from release_pin_graph import collect_changed_graphs, graph_refusals, place_changes, program_graph_record
 from release_programs import ReleaseProgram, bundle_programs
 from release_signer import SIGNED_ASSETS

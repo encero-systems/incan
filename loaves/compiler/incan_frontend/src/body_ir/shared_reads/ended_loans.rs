@@ -11,9 +11,11 @@
 //! payload, a loop item, a cursor, a view) that a later statement reads keeps the local to its scope.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{Candidate, IncanType, Signatures, bir, call_parameter};
 use crate::body_ir::liveness::own_operands;
+use crate::typechecker::{LendingPlaces, LendingSlot};
 
 /// Whether a call argument about to become a loan was its owner's transfer: the whole value of a source binding,
 /// read for the last time.
@@ -65,6 +67,7 @@ pub(super) fn drop_after_last_loans(
     body: &mut bir::Body,
     signatures: &Signatures,
     candidates: &HashSet<Candidate>,
+    places: &LendingPlaces<'_>,
     ended: &[(usize, bir::LocalId)],
 ) {
     if ended.is_empty() {
@@ -80,10 +83,11 @@ pub(super) fn drop_after_last_loans(
         destinations: HashMap::new(),
         visited: 0,
     };
-    flow.block(&mut body.block.stmts, false);
+    flow.block(&mut Arc::make_mut(&mut body.block).stmts, false);
+    let slots = flow.slots();
     let mut accepted: HashMap<usize, Vec<bir::LocalId>> = HashMap::new();
     for &(statement, local) in ended {
-        if flow.ends_with_call(statement, local) {
+        if flow.ends_with_call(statement, local, places, &slots) {
             let locals = accepted.entry(statement).or_default();
             if !locals.contains(&local) {
                 locals.push(local);
@@ -91,7 +95,7 @@ pub(super) fn drop_after_last_loans(
         }
     }
     if !accepted.is_empty() {
-        insert_drops(&mut body.block.stmts, &accepted, &mut 0);
+        insert_drops(&mut Arc::make_mut(&mut body.block).stmts, &accepted, &mut 0);
     }
 }
 
@@ -144,7 +148,7 @@ impl Flow<'_> {
                     };
                     let call_scoped = plain
                         && call_parameter(callee, index, self.signatures, self.candidates).is_some_and(|parameter| {
-                            parameter.shared_owner(self.candidates).is_some() && !parameter.result_holds_loan
+                            parameter.takes_loan(self.candidates) && !parameter.result_holds_loan
                         });
                     head.reads.extend(read_of(read, call_scoped));
                 }
@@ -202,65 +206,102 @@ impl Flow<'_> {
         (head, tail)
     }
 
-    /// Whether the loan `statement` makes of `local` is the last use of its storage: the call is in this frame, its
-    /// result is stored elsewhere, and no statement after it names the local or a holder of it.
-    fn ends_with_call(&self, statement: usize, local: bir::LocalId) -> bool {
+    /// Index use positions and transfers through executable slots once. These links carry loans through lowered
+    /// temporaries and payloads. Checked source aliases and owned carriers come from `LendingPlaces`.
+    fn slots(&self) -> HashMap<LendingSlot<'_>, SlotUses<'_>> {
+        let mut slots = HashMap::<_, SlotUses<'_>>::new();
+        let key = |local| LendingSlot::for_local(local, self.locals);
+        for (position, entry) in self.entries.iter().enumerate() {
+            if let Some(local) = entry.dropped {
+                slots
+                    .entry(key(local))
+                    .or_insert_with(|| SlotUses::new(local))
+                    .last_drop = Some(position);
+            }
+            for &local in &entry.writes {
+                slots
+                    .entry(key(local))
+                    .or_insert_with(|| SlotUses::new(local))
+                    .last_access = Some(position);
+            }
+            for read in &entry.reads {
+                let slot = slots
+                    .entry(key(read.local))
+                    .or_insert_with(|| SlotUses::new(read.local));
+                slot.last_access = Some(position);
+                if !read.call_scoped && read.fact != bir::OwnershipFact::Clone {
+                    let borrows = matches!(
+                        read.fact,
+                        bir::OwnershipFact::Borrow | bir::OwnershipFact::MutBorrow | bir::OwnershipFact::Unknown
+                    );
+                    slot.links.extend(
+                        entry
+                            .writes
+                            .iter()
+                            .copied()
+                            .filter(|&written| self.holds_storage(written))
+                            .map(|written| LoanLink {
+                                destination: key(written),
+                                borrows,
+                            }),
+                    );
+                }
+            }
+        }
+        slots
+    }
+
+    /// A drop can follow the call when it executes in this frame and no later use still reaches the owned place.
+    fn ends_with_call(
+        &self,
+        statement: usize,
+        local: bir::LocalId,
+        places: &LendingPlaces<'_>,
+        slots: &HashMap<LendingSlot<'_>, SlotUses<'_>>,
+    ) -> bool {
         let Some(&position) = self.positions.get(&statement) else {
             return false;
         };
         if self.deferred.contains(&statement) || self.destinations.get(&statement) == Some(&local) {
             return false;
         }
-        // A later statement that names the local itself is on another path, or gives it a new value; either way its
-        // storage stays to its scope.
-        let holders = self.holders(local);
-        !self.entries[position + 1..].iter().any(|entry| {
-            entry.dropped.is_some_and(|dropped| holders.contains(&dropped))
-                || entry
-                    .reads
-                    .iter()
-                    .any(|read| read.local == local || holders.contains(&read.local))
-                || entry
-                    .writes
-                    .iter()
-                    .any(|&written| written == local || holders.contains(&written))
-        })
-    }
-
-    /// Every local that may hold a loan of `local`'s storage: one written by a statement that borrows the local
-    /// beyond a call, or that reads another holder without copying its value out.
-    fn holders(&self, local: bir::LocalId) -> HashSet<bir::LocalId> {
-        let mut holders = HashSet::new();
-        loop {
-            let before = holders.len();
-            for entry in &self.entries {
-                let held = entry.reads.iter().any(|read| {
-                    !read.call_scoped
-                        && if read.local == local {
-                            matches!(
-                                read.fact,
-                                bir::OwnershipFact::Borrow
-                                    | bir::OwnershipFact::MutBorrow
-                                    | bir::OwnershipFact::Unknown
-                            )
-                        } else {
-                            holders.contains(&read.local) && read.fact != bir::OwnershipFact::Clone
-                        }
-                });
-                if held {
-                    holders.extend(
-                        entry
-                            .writes
-                            .iter()
-                            .copied()
-                            .filter(|&written| written != local && self.holds_storage(written)),
-                    );
-                }
+        let owner = bir::Place::from_local(local);
+        let owner_slot = LendingSlot::for_local(local, self.locals);
+        let mut pending = Vec::new();
+        let mut visited = HashSet::from([owner_slot]);
+        for (&slot, uses) in slots {
+            if !places.retains(&owner, uses.local, self.locals) {
+                continue;
             }
-            if holders.len() == before {
-                return holders;
+            if uses.last_access.is_some_and(|last| last > position)
+                || (slot != owner_slot && uses.last_drop.is_some_and(|last| last > position))
+            {
+                return false;
+            }
+            visited.insert(slot);
+            pending.extend(
+                uses.links
+                    .iter()
+                    .filter(|link| slot != owner_slot || link.borrows)
+                    .map(|link| link.destination),
+            );
+        }
+        while let Some(slot) = pending.pop() {
+            if visited.insert(slot)
+                && let Some(uses) = slots.get(&slot)
+            {
+                if uses
+                    .last_access
+                    .into_iter()
+                    .chain(uses.last_drop)
+                    .any(|last| last > position)
+                {
+                    return false;
+                }
+                pending.extend(uses.links.iter().map(|link| link.destination));
             }
         }
+        true
     }
 
     /// Whether a local's type can hold a loan at all.
@@ -271,9 +312,35 @@ impl Flow<'_> {
     }
 }
 
+/// One executable store that either borrows its input or passes along a loan already held by it.
+struct LoanLink<'a> {
+    destination: LendingSlot<'a>,
+    borrows: bool,
+}
+
+/// The last accesses to a physical slot and the executable stores that may carry its loans further.
+struct SlotUses<'a> {
+    local: bir::LocalId,
+    last_access: Option<usize>,
+    last_drop: Option<usize>,
+    links: Vec<LoanLink<'a>>,
+}
+
+impl SlotUses<'_> {
+    /// Start indexing an executable slot before visiting its accesses.
+    fn new(local: bir::LocalId) -> Self {
+        Self {
+            local,
+            last_access: None,
+            last_drop: None,
+            links: Vec::new(),
+        }
+    }
+}
+
 /// Whether a value of this type can hold a loan: a reference always can; a scalar, text, bytes, and a tuple or
 /// builtin collection of such values own all they reach. Any other type may wrap a reference.
-fn holds_loan(ty: &IncanType) -> bool {
+pub(super) fn holds_loan(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(_) | IncanType::RefMut(_) => true,
         IncanType::Primitive(_) => false,
@@ -286,40 +353,35 @@ fn holds_loan(ty: &IncanType) -> bool {
 }
 
 /// Insert the accepted drops, numbering statements as `Flow::block` did, and remove a later drop of the same local
-/// from the same list: every path that reaches it has already run the new one.
+/// from the same list: every path that reaches it has already run the new one. A removed drop still takes its number,
+/// so the calls after it keep theirs.
 fn insert_drops(
     statements: &mut Vec<bir::Statement>,
     accepted: &HashMap<usize, Vec<bir::LocalId>>,
     visited: &mut usize,
 ) {
-    let mut index = 0;
-    while index < statements.len() {
+    let mut ended = HashSet::new();
+    let mut kept = Vec::with_capacity(statements.len());
+    for mut statement in std::mem::take(statements) {
         let ordinal = *visited;
         *visited += 1;
-        for (nested, _) in nested_lists(&mut statements[index].kind) {
+        if matches!(statement.kind, bir::StatementKind::Drop { local } if ended.contains(&local)) {
+            continue;
+        }
+        for (nested, _) in nested_lists(&mut statement.kind) {
             insert_drops(nested, accepted, visited);
         }
-        let span = statements[index].span;
+        let span = statement.span;
+        kept.push(statement);
         for &local in accepted.get(&ordinal).into_iter().flatten() {
-            index += 1;
-            statements.insert(
-                index,
-                bir::Statement {
-                    kind: bir::StatementKind::Drop { local },
-                    span,
-                },
-            );
-            let mut later = index + 1;
-            while later < statements.len() {
-                if matches!(statements[later].kind, bir::StatementKind::Drop { local: dropped } if dropped == local) {
-                    statements.remove(later);
-                } else {
-                    later += 1;
-                }
-            }
+            ended.insert(local);
+            kept.push(bir::Statement {
+                kind: bir::StatementKind::Drop { local },
+                span,
+            });
         }
-        index += 1;
     }
+    *statements = kept;
 }
 
 /// The statement lists inside one statement, in the order the call walk enters them, each with whether it is a closure

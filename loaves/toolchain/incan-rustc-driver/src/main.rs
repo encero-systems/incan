@@ -6,17 +6,22 @@ extern crate rustc_ast;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
+extern crate rustc_errors;
+extern crate rustc_expand;
 extern crate rustc_feature;
 extern crate rustc_hir;
 extern crate rustc_index;
 extern crate rustc_infer;
 extern crate rustc_interface;
+extern crate rustc_lexer;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+extern crate rustc_parse;
 extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_symbol_mangling;
+extern crate rustc_target;
 extern crate rustc_trait_selection;
 extern crate thin_vec;
 
@@ -56,30 +61,52 @@ mod generic_layouts;
 mod generic_loans;
 mod identity;
 mod library_exports;
+mod library_native_reuse;
 mod model_debug;
 mod model_emit;
 mod native_attributes;
+mod native_callable_traits;
 mod native_crates;
+mod native_declarations;
 mod native_loans;
+mod native_macro_reach;
 mod native_plan_report;
+mod native_requirements;
 mod native_search;
 mod native_shared;
+mod native_signatures;
 mod native_timing;
 mod native_trait_bridges;
+mod open_methods;
+mod open_traits;
 mod panic_hooks;
 mod plan;
 mod program_entries;
 mod retained_result_loans;
+mod rust_caller;
+mod rust_caller_blocking;
+mod rust_caller_callback;
+mod rust_caller_defaults;
+mod rust_caller_demand;
+mod rust_caller_open;
+mod rust_caller_references;
+mod rust_caller_result;
+mod rust_caller_standard;
+mod rust_caller_traits;
 mod rust_codegraph;
 mod rust_facts;
 mod rust_graph_bodies;
 mod rust_graph_records;
 mod rust_imports;
 mod rust_record_export;
+mod rust_source_reach;
+mod rust_source_scope;
 mod rustc_process;
+mod shape_metadata;
 mod shared_callables;
 mod signature_lifetimes;
 mod spans;
+mod static_native_names;
 mod statics;
 mod terminators;
 mod test_batch;
@@ -87,6 +114,7 @@ mod test_cases;
 mod test_conftest;
 mod test_entries;
 mod test_groups;
+mod test_planning;
 mod test_unit;
 mod types;
 mod union_debug;
@@ -107,7 +135,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [--captured-sources DIRECTORY] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --codegraph-store-rows GRAPH | --read-codegraph-store-rows INPUT ROOT FIELDS_JSON [legacy] | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -116,7 +144,8 @@ const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT 
 /// settled dependency closure (`--dependencies`), write Rust facts (`--rust-abi`, `--rust-library-records`), format
 /// source with the unit's vocabulary (`--fmt`), discover authored files (`--source-files`), explain a stable diagnostic
 /// (`--explain`), or export and read checked graphs (`--codegraph`, `--read-codegraph`, `--read-codegraph-origins`,
-/// `--rust-codegraph` and `--rust-compile-codegraph`), or write the editor's Loaf index (`--editor-loaves`).
+/// `--codegraph-store-rows`, `--read-codegraph-store-rows`, `--rust-codegraph` and `--rust-compile-codegraph`), or
+/// write the editor's Loaf index (`--editor-loaves`).
 ///
 /// The shared opt-in invocation sink is initialized before dispatch; disabled tracing uses the ordinary logging filter.
 /// A command that fails prints its error as [`report`] does and exits with that status.
@@ -148,12 +177,14 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
             })
         },
     );
-    incan_frontend::loaf_index::install_directory_reader(|path, top, seal, prefix, maximum| {
+    incan_frontend::loaf_index::install_directory_reader(|path, top, seal, prefixes, member, ordinary, maximum| {
         let answer = incan_worker_host_native::read_directory(
             path,
             top,
             seal,
-            prefix,
+            prefixes,
+            member,
+            ordinary,
             i64::try_from(maximum).map_err(|error| {
                 format!("directory read limit {maximum} does not fit a signed 64-bit count: {error}")
             })?,
@@ -183,8 +214,14 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         #[cfg(unix)]
         Some("--resident") => worker::serve(&args[1..]),
+        Some("--test-plan") => test_planning::request(&args[1..]),
         Some("--unit") => frontend::compile(&args[1..]),
         Some("--rustc-handoff") => rustc_process::serve(&args[1..]),
+        Some("--select-native-carriers") => native_shared::governed::select(&args[1..]),
+        Some("--produce-native-carrier") => native_shared::governed::carrier(&args[1..], false),
+        Some("--publish-native-carrier") => native_shared::governed::carrier(&args[1..], true),
+        #[cfg(unix)]
+        Some("--rustc-handoff-worker") => rustc_process::serve_worker(&args[1..]),
         Some("--source-interface") => frontend::source_interface(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),
         Some("--compiler-records") => compiler_records::export(&args[1..]),
@@ -199,11 +236,19 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--read-codegraph") => codegraph::read(&args[1..]),
         Some("--read-codegraph-origins") => codegraph::read_origins(&args[1..]),
         Some("--reencode-codegraph") => codegraph::reencode(&args[1..]),
+        Some("--codegraph-store-rows") => codegraph::store_rows(&args[1..]),
+        Some("--read-codegraph-store-rows") => codegraph::read_store_rows(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
+        Some("--rust-caller-references") => rust_caller::references(&args[1..]),
+        Some("--rust-caller-exports") => rust_caller::exports(&args[1..]),
+        Some("--rust-caller-eligibility") => rust_caller::eligibility(&args[1..]),
+        Some("--rust-caller-open-demand") => rust_caller_demand::inventory(&args[1..]),
+        Some("--rust-caller-standard") => rust_caller_standard::projection(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
+        Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
         Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
-        Some("--rust-imports") => rust_imports::export(&args[1..]),
+        Some("--rust-imports") => rust_imports::export(&args[1..], false),
         Some("--prepare-rust-records") => rust_record_export::prepare(&args[1..]),
         Some("--rust-record-demand") => rust_record_export::demand(&args[1..]),
         Some("--emit-model") => model_emit::emit(&args[1..]),
@@ -267,13 +312,22 @@ fn identity_reply(
     const PLAN_ONLY: &str = "incan.driver-capabilities/1";
     const WITH_LIBRARY_LOCAL: &str = "incan.driver-capabilities/2";
     const WITH_PROVIDER_COUNT: &str = "incan.driver-capabilities/3";
+    const WITH_PAGED_PLAN_SELECTION: &str = "incan.driver-capabilities/4";
+    const WITH_NATIVE_LIBRARY_REUSE: &str = "incan.driver-capabilities/5";
     const PLAN_PROFILE: &str = "incan.plan-module-selection-sha256/1";
     const LIBRARY_LOCAL_PROFILE: &str = "incan.library-local-compiled-body-rows/1";
     let (sysroot, protocol) = match arguments {
         [sysroot] => (sysroot, None),
         [sysroot, option, protocol]
             if option == "--capabilities"
-                && matches!(protocol.as_str(), PLAN_ONLY | WITH_LIBRARY_LOCAL | WITH_PROVIDER_COUNT) =>
+                && matches!(
+                    protocol.as_str(),
+                    PLAN_ONLY
+                        | WITH_LIBRARY_LOCAL
+                        | WITH_PROVIDER_COUNT
+                        | WITH_PAGED_PLAN_SELECTION
+                        | WITH_NATIVE_LIBRARY_REUSE
+                ) =>
         {
             (sysroot, Some(protocol.as_str()))
         }
@@ -281,10 +335,18 @@ fn identity_reply(
     };
     let target = verify(Path::new(sysroot))?;
     match protocol {
-        Some(protocol @ (WITH_LIBRARY_LOCAL | WITH_PROVIDER_COUNT)) => {
+        Some(
+            protocol @ (WITH_LIBRARY_LOCAL
+            | WITH_PROVIDER_COUNT
+            | WITH_PAGED_PLAN_SELECTION
+            | WITH_NATIVE_LIBRARY_REUSE),
+        ) => {
             let checker = internal_models_native::checker_records::CHECKER_PROFILE;
             let mut reply = format!("{protocol}\n{target}\n{PLAN_PROFILE}\n{LIBRARY_LOCAL_PROFILE}\n{checker}\n");
-            if protocol == WITH_PROVIDER_COUNT {
+            if matches!(
+                protocol,
+                WITH_PROVIDER_COUNT | WITH_PAGED_PLAN_SELECTION | WITH_NATIVE_LIBRARY_REUSE
+            ) {
                 reply.push_str(&internal_models::provider_body_count_profile());
                 reply.push('\n');
             }
@@ -303,6 +365,7 @@ mod identity_reply_tests {
     /// The exact capability protocol belongs only to an explicitly requested, verified sysroot.
     #[test]
     fn verified_identity_emits_the_requested_plan_selection_profile() -> Result<(), Box<dyn std::error::Error>> {
+        let checker_profile = internal_models_native::CHECKER_PROFILE;
         let arguments = ["/verified/sysroot", "--capabilities", "incan.driver-capabilities/1"].map(str::to_owned);
         let verify = |path: &Path| {
             assert_eq!(path, Path::new("/verified/sysroot"));
@@ -324,11 +387,14 @@ mod identity_reply_tests {
             identity_reply(&modern, verify)
                 .as_deref()
                 .unwrap_or("rejected capability request"),
-            concat!(
-                "incan.driver-capabilities/2\naarch64-apple-darwin\n",
-                "incan.plan-module-selection-sha256/1\n",
-                "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/25\n"
+            format!(
+                concat!(
+                    "incan.driver-capabilities/2\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n"
+                ),
+                checker_profile
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -341,15 +407,54 @@ mod identity_reply_tests {
             identity_reply(&counted, verify)
                 .as_deref()
                 .unwrap_or("rejected capability request"),
-            concat!(
-                "incan.driver-capabilities/3\naarch64-apple-darwin\n",
-                "incan.plan-module-selection-sha256/1\n",
-                "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/25\n",
-                "incan.checked-body-counts/2\n"
+            format!(
+                concat!(
+                    "incan.driver-capabilities/3\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n",
+                    "incan.checked-body-counts/2\n"
+                ),
+                checker_profile
             )
         );
-        let unknown = [sysroot, capability, "incan.driver-capabilities/4".into()];
+        let paged = [
+            sysroot.clone(),
+            capability.clone(),
+            "incan.driver-capabilities/4".into(),
+        ];
+        assert_eq!(
+            identity_reply(&paged, verify)?,
+            format!(
+                concat!(
+                    "incan.driver-capabilities/4\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n",
+                    "incan.checked-body-counts/2\n"
+                ),
+                checker_profile
+            )
+        );
+        let native_reuse = [
+            sysroot.clone(),
+            capability.clone(),
+            "incan.driver-capabilities/5".into(),
+        ];
+        assert_eq!(
+            identity_reply(&native_reuse, verify)?,
+            format!(
+                concat!(
+                    "incan.driver-capabilities/5\naarch64-apple-darwin\n",
+                    "incan.plan-module-selection-sha256/1\n",
+                    "incan.library-local-compiled-body-rows/1\n",
+                    "{}\n",
+                    "incan.checked-body-counts/2\n"
+                ),
+                checker_profile
+            )
+        );
+        let unknown = [sysroot, capability, "incan.driver-capabilities/6".into()];
         let verified = std::cell::Cell::new(false);
         let malformed = identity_reply(&unknown, |_| {
             verified.set(true);
@@ -529,11 +634,15 @@ fn checked_bodies_report(
 /// With `--editor-document`, which needs `--format json`, the report also carries the editor document of the unit's
 /// root module (`incan.editor-document/1`).
 ///
+/// With `--captured-sources DIRECTORY`, every module the capture read is checked from the bytes the engine staged
+/// there, as a build reads them, so the report and its receipt describe the captured bytes; a module without a staged
+/// copy is read from disk.
+///
 /// With `--graph-body-output PATH`, a program check publishes the graph bodies and checker report before
-/// certification. This request accepts captured source input and uses the ordinary text result.
+/// certification and uses the ordinary text result.
 pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn std::error::Error>> {
     native_timing::observe_frontend(false);
-    let [path, sysroot, rest @ ..] = arguments else {
+    let [path, _sysroot, rest @ ..] = arguments else {
         return Err(USAGE.into());
     };
     let (format, rest) = match rest {
@@ -564,20 +673,17 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
     }
     let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    unit.captured_sources = captured_sources.map(Path::to_path_buf);
     let dependencies = frontend::dependencies_with_check_products(&unit, options, true)?;
     if dependencies.requests_graph_body_output() {
         if format != DiagnosticOutputFormat::Text || bodies_report.is_some() || retain_editor_modules || editor_document
         {
             return Err("checked graph output is a separate program product from diagnostic and editor reports".into());
         }
-        unit.captured_sources = captured_sources.map(Path::to_path_buf);
         frontend::publish_checked_program(unit, dependencies, resident)?;
         certify_check(certificate);
         println!("✓ Type check passed!");
         return Ok(0);
-    }
-    if captured_sources.is_some() {
-        return Err("captured sources require checked graph output".into());
     }
     let rust = dependencies.rust_facts();
     let decoded_before = frontend::decoded_pages::decodes();

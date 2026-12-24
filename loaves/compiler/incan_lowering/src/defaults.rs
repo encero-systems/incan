@@ -1,26 +1,52 @@
 //! Defaulted parameter slots: the representations a call slot may own or borrow.
 
 use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign};
-use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, NominalDeclaration,
-    Operand as SourceOperand,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParam, CallableParamDefault, DefaultComputation,
+    LoafCallable, NominalDeclaration, Operand as SourceOperand,
 };
+use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
+use crate::default_storage::default_local_count;
 use crate::explicit_arguments::{argument_access, parameter_accesses, reference_contract};
 use crate::frame::{
     Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
 };
-use crate::layout_types::native_source_type;
+use crate::helper_sites::HelperSite;
+use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
 use crate::mutable_parameters::exclusive_referent;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
-/// Evaluate each omitted field in the frame that declares it. Parent-first layout preserves the slot on that frame.
+/// Render the authored expressions of this declaration's default slots from the source already held by the compiler.
+/// The same slot facts drive omitted Incan calls; Rust documentation uses their source ranges without evaluating them.
+pub fn default_parameter_docs(body: &Body, source: &str) -> Vec<String> {
+    body.params
+        .iter()
+        .filter_map(|parameter| {
+            let span = match &parameter.default {
+                CallableParamDefault::Source(computation) => computation.span,
+                CallableParamDefault::Unsupported { span, .. } => *span,
+                _ => return None,
+            };
+            let expression = source.get(span.start..span.end)?;
+            let name = &parameter.name;
+            let mut doc = format!("Incan default for `{name}`:\n\n");
+            for line in expression.lines() {
+                doc.push_str("    ");
+                doc.push_str(line);
+                doc.push('\n');
+            }
+            Some(doc)
+        })
+        .collect()
+}
+
+/// Evaluate each omitted field in its declaring frame, transporting the result into the owner's exact storage.
 pub fn model_default_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -32,18 +58,18 @@ pub fn model_default_arguments(
     let program = builder.program.clone();
     let declaration = &program.nominals[index];
     let mut types = Vec::with_capacity(declaration.field_types.len());
-    for ty in &declaration.field_types {
-        types.push(native_source_type(
+    for (slot, _) in declaration.field_types.iter().enumerate() {
+        types.push(stored_field_type(
             builder.constructors(),
             builder.nominals(),
             builder.enums(),
             &builder.unions,
-            ty,
+            declaration,
+            slot,
             &builder.intrinsics,
-            "",
         )?);
     }
-    let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;
+    let mut operands = written_operands(builder, binding, elements, &types, span, true, &[], None)?;
     for slot in omitted_slots(binding, types.len())? {
         let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
             .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
@@ -110,12 +136,68 @@ pub fn default_arguments(
         return Err("invalid Body IR default parameter frame length".into());
     }
     let accesses = parameter_accesses(&call.body.params, call.parameter_offset)?;
-    let mut operands = written_operands(builder, binding, elements, types, span, call.owned, &accesses)?;
+    let mut operands = written_operands(
+        builder,
+        binding,
+        elements,
+        types,
+        span,
+        call.owned,
+        &accesses,
+        Some(call.parameter_offset),
+    )?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = index + call.parameter_offset;
         operands[index] = evaluate_default(module, builder, call.body, parameter, &types[index], span, call.owned)?;
     }
     Ok(operands)
+}
+
+/// Use the declared open method's existing default computations, with local types closed in the caller's binder scope.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_method_arguments(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    binding: &ArgumentBinding,
+    elements: &[ArgumentElement],
+    types: &[PlanType],
+    parameters: &[CallableParam],
+    span: &SourceSpan,
+    local_types: &[IncanType],
+    native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
+) -> Result<Vec<Operand>, String> {
+    let accesses = parameters
+        .iter()
+        .map(|parameter| parameter.input_access)
+        .collect::<Vec<_>>();
+    let mut operands = written_operands(builder, binding, elements, types, span, false, &accesses, Some(1))?;
+    for index in omitted_slots(binding, types.len())? {
+        let parameter = &parameters[index];
+        let computation = checked_computation(&parameter.default)?;
+        operands[index] = evaluate_computation(
+            module,
+            builder,
+            computation,
+            local_types,
+            &native,
+            parameter.input_access,
+            &types[index],
+            span,
+            false,
+        )?;
+    }
+    Ok(operands)
+}
+
+/// Read the declaration-owned computation or preserve the precise refusal attached during checking.
+fn checked_computation(default: &CallableParamDefault) -> Result<&DefaultComputation, String> {
+    match default {
+        CallableParamDefault::Source(computation) => Ok(computation),
+        CallableParamDefault::Unsupported { description, .. } => {
+            Err(format!("unsupported Body IR default: {description}"))
+        }
+        _ => Err("unsupported Body IR unavailable defaulted parameter".into()),
+    }
 }
 
 /// Fill a compiled Loaf call's slots from its declaration-owned defaults, evaluating statements in their own frame.
@@ -149,9 +231,20 @@ pub fn library_default_arguments(
     if defaults.len() != types.len() + parameter_offset {
         return Err("unsupported Body IR stdlib call omitting an argument its record has no default for".into());
     }
-    let mut operands = written_operands(builder, binding, elements, types, span, true, &[])?;
+    let mut operands = written_operands(
+        builder,
+        binding,
+        elements,
+        types,
+        span,
+        true,
+        &[],
+        Some(parameter_offset),
+    )?;
     for index in omitted_slots(binding, types.len())? {
-        operands[index] = library_default(builder, &defaults[index + parameter_offset], &types[index], span)?;
+        operands[index] = builder.at_helper_site(HelperSite::Default(index + parameter_offset), |builder| {
+            library_default(builder, &defaults[index + parameter_offset], &types[index], span)
+        })?;
     }
     Ok(operands)
 }
@@ -166,6 +259,7 @@ fn written_operands(
     span: &SourceSpan,
     owned: bool,
     accesses: &[IncanInputAccess],
+    call_offset: Option<usize>,
 ) -> Result<Vec<Operand>, String> {
     let (bindings, defaults) = match binding {
         ArgumentBinding::Resolved {
@@ -200,7 +294,10 @@ fn written_operands(
             return Err("unsupported Body IR spread ArgumentElement".into());
         };
         let access = argument_access(accesses, types.len(), slot)?;
-        operands[slot] = call_argument_operand(builder, value, &types[slot], span, owned, access)?;
+        let site = call_offset.map_or(HelperSite::Input(slot), |offset| HelperSite::CallInput(slot + offset));
+        operands[slot] = builder.at_helper_site(site, |builder| {
+            call_argument_operand(builder, value, &types[slot], span, owned, access)
+        })?;
     }
     Ok(operands)
 }
@@ -231,7 +328,7 @@ fn omitted_slots(binding: &ArgumentBinding, count: usize) -> Result<Vec<usize>, 
 }
 
 /// Pass a stdlib default, which a crate-call record holds only as a closed constant with no statements to run.
-fn library_default(
+pub(crate) fn library_default(
     builder: &mut Builder,
     default: &CallableParamDefault,
     ty: &PlanType,
@@ -264,8 +361,8 @@ fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
 ///
-/// With `owned`, the result moves into the slot that stores it. A reference parameter lends fresh default storage
-/// through the invocation that receives it.
+/// With `owned`, the result moves into the slot that stores it. A callable adapter may own the value an inferred
+/// shared parameter will borrow. A reference parameter lends fresh default storage through its invocation.
 pub fn evaluate_default(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -275,43 +372,94 @@ pub fn evaluate_default(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let access = body.params[index].input_access;
+    let parameter = body.params.get(index).ok_or("invalid Body IR default parameter slot")?;
+    evaluate_default_input(module, builder, body, index, (ty, parameter.input_access), span, owned)
+}
+
+/// Open the issued default computation using its already selected parameter ABI and access.
+pub(crate) fn evaluate_default_input(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+    index: usize,
+    (ty, access): (&PlanType, IncanInputAccess),
+    span: &SourceSpan,
+    owned: bool,
+) -> Result<Operand, String> {
+    let parameter = body.params.get(index).ok_or("invalid Body IR default parameter slot")?;
+    builder.at_helper_site(HelperSite::Default(index), |builder| {
+        let recorded = builder.program.recorded.clone();
+        let computation = recorded.source_default(body, index, checked_computation(&parameter.default)?)?;
+        evaluate_computation(
+            module,
+            builder,
+            &computation,
+            body.locals.iter().map(|local| &local.ty),
+            |builder, ty| {
+                native_source_type(
+                    builder.constructors(),
+                    builder.nominals(),
+                    builder.enums(),
+                    &builder.unions,
+                    ty,
+                    &builder.intrinsics,
+                    "",
+                )
+            },
+            access,
+            ty,
+            span,
+            owned,
+        )
+    })
+}
+
+/// Evaluate one checked default using fresh caller-local storage and the declaration's slot passing policy.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_computation<'a>(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    computation: &DefaultComputation,
+    local_types: impl IntoIterator<Item = &'a IncanType>,
+    native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
+    access: IncanInputAccess,
+    ty: &PlanType,
+    span: &SourceSpan,
+    owned: bool,
+) -> Result<Operand, String> {
+    let access = match access {
+        IncanInputAccess::InferredShared if owned && reference_contract(ty).is_err() => IncanInputAccess::Inferred,
+        access => access,
+    };
     if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
-    let recorded = builder.program.recorded.clone();
-    let computation = match &body.params[index].default {
-        CallableParamDefault::Source(computation) => recorded.source_default(body, index, computation)?,
-        CallableParamDefault::Unsupported { description, .. } => {
-            return Err(format!("unsupported Body IR default: {description}"));
-        }
-        _ => return Err("unsupported Body IR unavailable defaulted parameter".into()),
-    };
     let incoming = builder.owned.clone();
     let saved = builder.local_offset;
-    // Body IR owns these local types; reserve a distinct copy of that frame in the caller.
+    // A default owns only its referenced prefix, never the ordinary supplier body's later locals.
     let offset = plan_index(builder.locals.len());
     builder.locals.push(Local {
         ty: PlanType::Unit,
         span: span.clone(),
     });
-    for local in &body.locals {
-        let ty = native_source_type(
-            builder.constructors(),
-            builder.nominals(),
-            builder.enums(),
-            &builder.unions,
-            &local.ty,
-            &builder.intrinsics,
-            "",
-        )?;
+    let required = default_local_count(computation);
+    let mut supplied = 0;
+    for local in local_types.into_iter().take(required) {
+        let ty = native(builder, local)?;
         builder.locals.push(Local { ty, span: span.clone() });
+        supplied += 1;
+    }
+    if supplied != required {
+        return Err(format!(
+            "default argument in {} at {}:{}:{} requires {required} checked local slots, but its supplier provides {supplied}; report this compiler error with the default's declaration",
+            builder.name, span.file, span.line, span.column,
+        ));
     }
     builder.local_offset = offset;
     // The computation runs for this construction or call, so its statements report that site.
     let anchor = builder.anchor.replace(span.clone());
-    for statement in &computation.stmts {
-        lower_statement(module, builder, statement)?;
+    for (index, statement) in computation.stmts.iter().enumerate() {
+        lower_statement(module, builder, statement, index)?;
         if builder.closed[builder.current] {
             builder.anchor = anchor;
             builder.local_offset = saved;

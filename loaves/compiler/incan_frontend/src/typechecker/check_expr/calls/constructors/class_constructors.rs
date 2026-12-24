@@ -1,10 +1,52 @@
 //! Model and class constructor calls, constructor field bindings, and HTML, JSON-query and extractor constructors.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
 use super::{
     CallArg, CanonicalSymbolId, ConstructorFieldBinding, Expr, FieldInfo, Literal, ResolvedType, Span, Spanned,
     SurfaceTypeId, SymbolKind, TypeArgumentOrigin, TypeChecker, TypeInfo, errors, substitute_resolved_type,
     surface_types,
 };
+
+/// A named argument's declaration and exact layout slot, selected before expression checking borrows the checker.
+struct SelectedConstructorField<'a> {
+    name: String,
+    metadata: Cow<'a, FieldInfo>,
+    slot: Option<usize>,
+}
+
+/// The part of a checked model or class declaration one constructor needs. Only named argument selections carry
+/// field metadata. Missing required names and defaulted slots describe the remainder.
+pub(in crate::typechecker::check_expr::calls) struct ConstructorFields<'a> {
+    selected: Vec<Option<SelectedConstructorField<'a>>>,
+    missing: Vec<String>,
+    defaulted_slots: Vec<usize>,
+    field_count: usize,
+}
+
+impl ConstructorFields<'_> {
+    /// Move an independently usable plan across the mutable checker boundary. Only selected fields are copied when
+    /// the declaration itself still belongs to the checker.
+    fn own_selected(self) -> ConstructorFields<'static> {
+        ConstructorFields {
+            selected: self
+                .selected
+                .into_iter()
+                .map(|field| {
+                    field.map(|field| SelectedConstructorField {
+                        name: field.name,
+                        metadata: Cow::Owned(field.metadata.into_owned()),
+                        slot: field.slot,
+                    })
+                })
+                .collect(),
+            missing: self.missing,
+            defaulted_slots: self.defaulted_slots,
+            field_count: self.field_count,
+        }
+    }
+}
 
 impl TypeChecker {
     /// Retain an executable constructor binding without changing contextual types or legacy call facts.
@@ -75,6 +117,79 @@ impl TypeChecker {
         self.type_info.calls.body_ir_constructor_types.insert(span, carrier);
     }
 
+    /// Select only the written fields from the caller's nominal declaration. Leave field layout and each unchanged
+    /// type borrowed. Missing and defaulted fields retain their existing diagnostic and layout ordering.
+    pub(in crate::typechecker::check_expr::calls) fn select_constructor_fields<'a>(
+        &self,
+        type_info: &'a TypeInfo,
+        args: &[CallArg],
+    ) -> Option<ConstructorFields<'a>> {
+        let (fields, field_order) = match type_info {
+            TypeInfo::Model(model) => (&model.fields, &model.field_order),
+            TypeInfo::Class(class) => (&class.fields, &class.field_order),
+            _ => return None,
+        };
+        let field_count = field_order.len();
+        if args.iter().any(|arg| matches!(arg, CallArg::Positional(_))) {
+            return Some(ConstructorFields {
+                selected: Vec::new(),
+                missing: Vec::new(),
+                defaulted_slots: Vec::new(),
+                field_count,
+            });
+        }
+        let mut slots_by_name = HashMap::with_capacity(field_count);
+        for (slot, name) in field_order.iter().enumerate() {
+            slots_by_name.entry(name.as_str()).or_insert(slot);
+        }
+        let selected = args
+            .iter()
+            .map(|arg| {
+                let CallArg::Named(written, _) = arg else {
+                    return None;
+                };
+                let (name, metadata) = self.resolve_field_info(fields, &written.node, true, true)?;
+                let slot = slots_by_name.get(name.as_str()).copied();
+                Some(SelectedConstructorField {
+                    name,
+                    metadata: Cow::Borrowed(metadata),
+                    slot,
+                })
+            })
+            .collect::<Vec<_>>();
+        let names = selected
+            .iter()
+            .flatten()
+            .map(|field| field.name.as_str())
+            .collect::<HashSet<_>>();
+        let missing = fields
+            .iter()
+            .filter(|(name, info)| !info.has_default && !names.contains(name.as_str()))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let defaulted_slots = field_order
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, name)| (!names.contains(name.as_str())).then_some(slot))
+            .collect();
+        Some(ConstructorFields {
+            selected,
+            missing,
+            defaulted_slots,
+            field_count,
+        })
+    }
+
+    /// Take only selected fields from the checker-owned declaration before the argument pass can change scope.
+    pub(in crate::typechecker::check_expr::calls) fn select_local_constructor_fields(
+        &self,
+        owner: &str,
+        args: &[CallArg],
+    ) -> Option<ConstructorFields<'static>> {
+        self.select_constructor_fields(self.lookup_type_info(owner)?, args)
+            .map(ConstructorFields::own_selected)
+    }
+
     /// Validate model/class constructor arguments against the selected declaration, including RFC 017 coercions for
     /// typed field initializers. The ordered fields belong to that same declaration; module-qualified owners need not
     /// have a lexical type binding.
@@ -82,12 +197,12 @@ impl TypeChecker {
         &mut self,
         type_name: &str,
         display_name: &str,
-        fields: &std::collections::HashMap<String, FieldInfo>,
-        field_order: &[String],
+        fields: ConstructorFields<'_>,
+        context_bindings: Option<&HashMap<String, ResolvedType>>,
         args: &[CallArg],
         call_span: Span,
     ) -> ResolvedType {
-        // v0.1: only named args for model/class constructors (stable field ordering not guaranteed).
+        // Model and class constructors bind explicitly named fields.
         if args.iter().any(|a| matches!(a, CallArg::Positional(_))) {
             // Typecheck argument expressions regardless, so type errors in expressions still show up.
             self.check_call_args(args);
@@ -101,29 +216,34 @@ impl TypeChecker {
         // Track provided fields and validate existence/duplicates/type compatibility.
         let errors_before_fields = self.errors.len();
         let mut field_arguments: Vec<(&Spanned<Expr>, ResolvedType)> = Vec::new();
-        let mut provided: std::collections::HashMap<String, Span> = std::collections::HashMap::new();
+        let mut provided = HashSet::new();
         let mut type_bindings: std::collections::HashMap<String, ResolvedType> = std::collections::HashMap::new();
         let is_class = matches!(self.lookup_type_info(type_name), Some(TypeInfo::Class(_)));
-        // Canonical field bound by each written argument, in written source order, for #1158's Body IR binding fact.
-        // `None` marks an argument this check already rejected, which keeps the recorded binding fail-closed.
-        let mut bound_fields: Vec<Option<String>> = Vec::with_capacity(args.len());
-        for arg in args {
+        let mut bound_slots = Vec::with_capacity(args.len());
+        for (arg, selected) in args.iter().zip(fields.selected) {
             let CallArg::Named(field_name, expr) = arg else {
-                // Positional arguments already returned above, so this is a `*`/`**` spread: a written argument that
-                // resolves to no single field. Recording `None` keeps `bound_fields` aligned with `args` and makes
-                // the fail-closed guard below actually fire, rather than silently recording a shorter binding.
-                bound_fields.push(None);
+                self.refuse_constructor_unpack(display_name, arg);
+                bound_slots.push(None);
                 continue;
             };
 
-            let Some((canonical_name, field_info)) = self.resolve_field_info(fields, &field_name.node, true, true)
+            let Some(SelectedConstructorField {
+                name: canonical_name,
+                metadata,
+                slot,
+            }) = selected
             else {
-                bound_fields.push(None);
+                bound_slots.push(None);
                 // Still typecheck the expression exactly once so nested diagnostics are preserved.
                 self.check_expr(expr);
                 self.errors
                     .push(errors::missing_field(display_name, &field_name.node, field_name.span));
                 continue;
+            };
+            let field_info = metadata.as_ref();
+            let field_ty = match context_bindings {
+                Some(bindings) => Cow::Owned(substitute_resolved_type(&field_info.ty, bindings)),
+                None => Cow::Borrowed(&field_info.ty),
             };
 
             if let Some(identity) = field_info.identity.clone() {
@@ -131,23 +251,31 @@ impl TypeChecker {
             }
             self.record_body_ir_constructor_field_requirement(type_name, field_info, field_name.span);
 
-            let field_value_ty = self
-                .explicit_ownership_value_type(&field_info.ty)
-                .unwrap_or_else(|| field_info.ty.clone());
-            let value_ty = self.check_expr_with_expected(expr, Some(&field_value_ty));
-            self.record_value_destination_if_compatible(expr.span, &value_ty, &field_info.ty);
+            let owned_view = self.explicit_ownership_value_type(&field_ty);
+            let field_value_ty = owned_view.as_ref().unwrap_or(&field_ty);
+            let callable = self.constructor_field_callable(type_name, &canonical_name, &type_bindings);
+            let expected = if matches!(field_value_ty, ResolvedType::TypeVar(_)) {
+                callable.as_ref().unwrap_or(field_value_ty)
+            } else {
+                field_value_ty
+            };
+            let (value_ty, collection) = self.check_stored_collection_value(expr, Some(expected), |checker| {
+                checker.check_expr_with_expected(expr, Some(expected))
+            });
+            self.attach_stored_collection(collection, field_info.identity.as_ref(), display_name);
+            self.record_value_destination_if_compatible(expr.span, &value_ty, &field_ty);
 
-            if provided.contains_key(&canonical_name) {
+            if provided.contains(&canonical_name) {
                 self.errors.push(errors::duplicate_field_in_call(
                     self.diagnostic_nominal_name(type_name),
                     canonical_name.as_str(),
                     expr.span,
                 ));
-                bound_fields.push(None);
+                bound_slots.push(None);
                 continue;
             }
-            provided.insert(canonical_name.clone(), expr.span);
-            bound_fields.push(Some(canonical_name.clone()));
+            provided.insert(canonical_name.clone());
+            bound_slots.push(slot);
 
             if self.private_field_is_inaccessible(type_name, field_info) {
                 let error =
@@ -156,29 +284,42 @@ impl TypeChecker {
                 continue;
             }
 
-            self.infer_type_param_bindings(&field_info.ty, &value_ty, &mut type_bindings);
-            field_arguments.push((expr, field_info.ty.clone()));
+            self.infer_type_param_bindings(&field_ty, &value_ty, &mut type_bindings);
 
-            if !self.types_compatible(&value_ty, &field_value_ty)
-                && !self.record_validated_newtype_field_coercion_if_possible(
-                    &value_ty,
-                    &field_value_ty,
-                    &canonical_name,
-                    expr.span,
-                )
-            {
-                self.errors.push(errors::field_type_mismatch(
-                    &field_name.node,
-                    &self.diagnostic_type(&field_value_ty),
-                    &self.diagnostic_type(&value_ty),
-                    expr.span,
-                ));
+            if callable.is_some() && matches!(value_ty, ResolvedType::Function(..)) {
+                self.note_checked_callable_storage(expr.span);
             }
+
+            self.check_constructor_field_compatibility(
+                field_info,
+                (field_name, &canonical_name),
+                (expr, &value_ty),
+                field_value_ty,
+                display_name,
+            );
+            field_arguments.push((expr, field_ty.into_owned()));
         }
 
-        // Enforce required fields (those without defaults) are present.
-        if self.require_constructor_fields(display_name, fields, &provided, call_span) {
-            self.record_constructor_field_binding_for_lowering(field_order, &bound_fields, &provided, call_span);
+        // A body binding needs every written field and every required slot to resolve.
+        if fields.missing.is_empty() {
+            if let Some(argument_slots) = bound_slots.into_iter().collect::<Option<Vec<_>>>() {
+                self.type_info.record_constructor_field_binding(
+                    call_span,
+                    ConstructorFieldBinding {
+                        argument_slots,
+                        defaulted_slots: fields.defaulted_slots,
+                        field_count: fields.field_count,
+                    },
+                );
+            }
+        } else {
+            for name in &fields.missing {
+                self.errors.push(errors::missing_required_constructor_field(
+                    display_name,
+                    name,
+                    call_span,
+                ));
+            }
         }
 
         // ---- Fields that bind one type parameter bind it to one type (#1561) ----
@@ -190,6 +331,65 @@ impl TypeChecker {
             errors_before_fields,
             call_span,
         )
+    }
+
+    /// Check storage for a bound constructor field after its value type and inference effects have been retained.
+    /// This is the field-initialization boundary that admits the checked validated-newtype conversion.
+    fn check_constructor_field_compatibility(
+        &mut self,
+        field_info: &FieldInfo,
+        (field_name, canonical_name): (&Spanned<String>, &str),
+        (expr, value_ty): (&Spanned<Expr>, &ResolvedType),
+        expected: &ResolvedType,
+        display_name: &str,
+    ) {
+        let stored_callable = field_info
+            .identity
+            .as_ref()
+            .is_some_and(|identity| self.check_stored_callable_field(expr, value_ty, expected, identity, display_name));
+        if !stored_callable
+            && !self.types_compatible(value_ty, expected)
+            && !self.record_validated_newtype_field_coercion_if_possible(value_ty, expected, canonical_name, expr)
+        {
+            self.errors.push(errors::field_type_mismatch(
+                &field_name.node,
+                &self.diagnostic_type(expected),
+                &self.diagnostic_type(value_ty),
+                expr.span,
+            ));
+        }
+    }
+
+    /// Check the operand of an unsupported unpack before refusing its use in a named-field constructor.
+    fn refuse_constructor_unpack(&mut self, constructor: &str, arg: &CallArg) {
+        let (unpack, operand) = match arg {
+            CallArg::PositionalUnpack(operand) => ("*", operand),
+            CallArg::KeywordUnpack(operand) => ("**", operand),
+            _ => return, // Ordinary positional arguments are diagnosed before field binding.
+        };
+        self.check_expr(operand);
+        self.errors
+            .push(errors::call_unpack_without_rest(constructor, unpack, operand.span));
+    }
+
+    /// Recover the callable obligation of the field's own binder, even when constructor context closed its type.
+    fn constructor_field_callable(
+        &self,
+        owner: &str,
+        name: &str,
+        bindings: &std::collections::HashMap<String, ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let declared = self.declared_nominal_bounds(owner)?;
+        let field = match self.lookup_semantic_type_info(owner)? {
+            TypeInfo::Model(model) => model.fields.get(name),
+            TypeInfo::Class(class) => class.fields.get(name),
+            _ => None,
+        }?;
+        let ResolvedType::TypeVar(binder) = &field.ty else {
+            return None;
+        };
+        let (_, bounds) = declared.iter().find(|(name, _)| name == binder)?;
+        self.source_callable_signature(bounds, bindings)
     }
 
     /// The refusal of a written field the constructor's caller cannot see: a class names the field's declaring owner,
@@ -211,29 +411,6 @@ impl TypeChecker {
         } else {
             self.private_field_error(type_name, field_info, &field_name.node, field_name.span)
         }
-    }
-
-    /// Report each required field, one without a default, the constructor call does not supply. Returns whether every
-    /// required field was supplied.
-    fn require_constructor_fields(
-        &mut self,
-        display_name: &str,
-        fields: &std::collections::HashMap<String, FieldInfo>,
-        provided: &std::collections::HashMap<String, Span>,
-        call_span: Span,
-    ) -> bool {
-        let mut every_required_field_supplied = true;
-        for (field_name, info) in fields {
-            if !info.has_default && !provided.contains_key(field_name) {
-                every_required_field_supplied = false;
-                self.errors.push(errors::missing_required_constructor_field(
-                    display_name,
-                    field_name,
-                    call_span,
-                ));
-            }
-        }
-        every_required_field_supplied
     }
 
     /// Finish checked field inference and retain concrete executable owner facts before caller context is applied.
@@ -389,56 +566,6 @@ impl TypeChecker {
             .insert(span, (identity.clone(), owner));
     }
 
-    /// Record the resolved argument-to-field binding for one `model`/`class` construction, for Body IR lowering.
-    ///
-    /// Declared field order lives in the symbol table (`ModelInfo::field_order` / `ClassInfo::field_order`), which
-    /// Body IR lowering cannot reach — it holds only a [`TypeCheckInfo`](crate::typechecker::TypeCheckInfo)
-    /// reference. Without this fact, lowering would have to re-resolve field aliases and re-derive field order from
-    /// AST spelling, duplicating a decision this check has already made.
-    ///
-    /// Deliberately fail-closed: nothing is recorded unless every written argument resolved to exactly one declared
-    /// field and every declared field is either supplied or defaulted. A partial binding is worse than none, because
-    /// lowering would represent a construction the source never validly expressed; with no fact recorded, lowering
-    /// refuses by name instead. An argument spread records `None` for the same reason -- it is a written argument
-    /// that supplies an unknown set of fields, so it must suppress the fact rather than shorten it.
-    ///
-    /// A recorded binding means the *field binding* is resolvable, not that the construction is otherwise valid: a
-    /// private-field or field-type violation is diagnosed separately and leaves the binding recorded. That is safe
-    /// because lowering only consumes these facts after a clean check.
-    pub(super) fn record_constructor_field_binding_for_lowering(
-        &mut self,
-        field_order: &[String],
-        bound_fields: &[Option<String>],
-        provided: &std::collections::HashMap<String, Span>,
-        call_span: Span,
-    ) {
-        let mut argument_slots = Vec::with_capacity(bound_fields.len());
-        for bound in bound_fields {
-            let Some(field_name) = bound.as_deref() else {
-                return;
-            };
-            let Some(slot) = field_order.iter().position(|declared| declared == field_name) else {
-                return;
-            };
-            argument_slots.push(slot);
-        }
-
-        let defaulted_slots: Vec<usize> = field_order
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, field_name)| (!provided.contains_key(field_name)).then_some(slot))
-            .collect();
-
-        self.type_info.record_constructor_field_binding(
-            call_span,
-            ConstructorFieldBinding {
-                argument_slots,
-                defaulted_slots,
-                field_count: field_order.len(),
-            },
-        );
-    }
-
     /// Retain a module-selected class's complete zero-argument default binding from its checked declaration.
     /// Canonical call identity, nongeneric owner and a default on every declared field are mandatory. Missing or
     /// inconsistent field metadata grants no binding; source and legacy constructor tables remain untouched.
@@ -511,7 +638,10 @@ impl TypeChecker {
             },
         };
         if is_string {
-            self.type_info.record_body_ir_native_constructor(span, owner.clone());
+            let native = incan_semantics_core::body_ir::native_nominal_item(owner)
+                .and_then(|path| self.rust_public_item_identity(&path))
+                .unwrap_or_else(|| owner.clone());
+            self.type_info.record_body_ir_native_constructor(span, native);
             self.type_info
                 .calls
                 .body_ir_native_argument_types

@@ -1,7 +1,21 @@
-"""Independent Crumb rows for compiler-produced checker records and Body IR. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
+"""Independent compiler rows and canonical sidecar addresses; the existing Crumb codecs use internal_models_native."""
 
 pub from rust::internal_models_native import (
     CompiledBodyOutput,
     encode_compiled_body_rows,
     decode_compiled_body_row,
 )
+
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+
+
+pub def compiled_owner_row_suffix(module: Borrowed[str], identity: Borrowed[str]) -> str:
+    """Address an existing owner row independently of its position, without changing its encoded record."""
+    address = str(len(module)) + ":" + module + identity
+    return ".owner-" + hexlify(sha256.digest(address.encode("utf-8"))) + ".crumb"
+
+
+pub def compiled_namespace_row_suffix(module: Borrowed[str]) -> str:
+    """Address an existing namespace row by its exact logical module under the same bounded row protocol."""
+    return ".namespace-" + hexlify(sha256.digest(module.encode("utf-8"))) + ".crumb"

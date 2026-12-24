@@ -7,8 +7,8 @@
 //! The flags a local holds are read with `checked_values::partial_flags`.
 
 use incan_mir_plan_native::{
-    Constant, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
-    place as plan_place,
+    Constant, EnumDeclaration, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -18,6 +18,7 @@ use incan_semantics_core::body_ir::{
 use crate::builtins::list_call;
 use crate::call_arguments::call_argument_operand;
 use crate::frame::{Builder, drop_owned, forget_owned, literal, read_place, temporary, track_rvalue_moves};
+use crate::helper_sites::HelperSite;
 use crate::list_values::list_borrow;
 use crate::lists::{list_element, list_parameter_type};
 use crate::plan_indices::table_position;
@@ -32,8 +33,12 @@ pub fn default_flags(parameters: &[CallableParam]) -> Vec<bool> {
         .collect()
 }
 
-/// Insert a `bool` supplied flag before each input whose parameter carries a default.
-pub fn with_supplied_flags(signature: &[PlanType], flags: &[bool]) -> Result<Vec<PlanType>, String> {
+/// Use the direct closure ABI for defaults, peeling an erased signature's presence slot before adding its flag.
+pub fn with_supplied_flags(
+    intrinsics: &[EnumDeclaration],
+    signature: &[PlanType],
+    flags: &[bool],
+) -> Result<Vec<PlanType>, String> {
     if signature.len() != flags.len() + 1 {
         return Err("invalid Body IR partial callable signature".into());
     }
@@ -41,6 +46,10 @@ pub fn with_supplied_flags(signature: &[PlanType], flags: &[bool]) -> Result<Vec
     for (flag, input) in flags.iter().zip(signature) {
         if *flag {
             expanded.push(PlanType::Bool);
+            if let Some((_, payload)) = crate::callable_optionals::optional_slot_layout(intrinsics, input) {
+                expanded.push(payload.clone());
+                continue;
+            }
         }
         expanded.push(input.clone());
     }
@@ -87,14 +96,9 @@ pub fn partial_call_operands(
             return Err("unsupported Body IR named or spread ArgumentElement".into());
         };
         let ty = &signature[positions[slot]];
-        values[slot] = Some(call_argument_operand(
-            builder,
-            value,
-            ty,
-            span,
-            false,
-            IncanInputAccess::Inferred,
-        )?);
+        values[slot] = Some(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+            call_argument_operand(builder, value, ty, span, false, IncanInputAccess::Inferred)
+        })?);
     }
     assemble_inputs(builder, values, signature, flags, &positions, span)
 }
@@ -150,13 +154,13 @@ fn placeholder(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Resul
         PlanType::Float => Ok(literal(Constant::Float(0.0), span)),
         PlanType::Bool => Ok(literal(Constant::Bool(false), span)),
         PlanType::String => {
-            let text = owned_literal(builder, "", span);
+            let text = owned_literal(builder, "", span)?;
             Ok(read_place(text, true, span))
         }
         PlanType::ListRef(leaf, depth) => {
             // A list parameter is a view, so the placeholder views an empty list the caller owns until its scope ends.
             let empty = temporary(builder, PlanType::List(leaf.clone(), *depth), span);
-            empty_list(builder, &empty, leaf, *depth, span);
+            empty_list(builder, &empty, leaf, *depth, span)?;
             list_borrow(builder, empty, false, span)
         }
         _ => Err("unsupported Body IR omitted partial parameter of this type".into()),
@@ -164,7 +168,13 @@ fn placeholder(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Resul
 }
 
 /// Store a new empty list in `output`, which owns it from then on; it allocates nothing until an item is added.
-fn empty_list(builder: &mut Builder, output: &Place, leaf: &ListLeaf, depth: i64, span: &SourceSpan) {
+fn empty_list(
+    builder: &mut Builder,
+    output: &Place,
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let ty = PlanType::List(leaf.clone(), depth);
     list_call(
         builder,
@@ -175,7 +185,7 @@ fn empty_list(builder: &mut Builder, output: &Place, leaf: &ListLeaf, depth: i64
         Vec::new(),
         output.clone(),
         span,
-    );
+    )
 }
 
 /// Bind a parameter that carries a default from its supplied flag: the passed value, or else its preset or default.
@@ -196,7 +206,10 @@ pub fn bind_defaulted_parameter(
 ) -> Result<(), String> {
     let slot = table_position(destination);
     if list_parameter_type(&lifted.locals[slot].ty, false) != ty {
-        return Err("invalid Body IR closure argument type".into());
+        return Err(format!(
+            "invalid Body IR default argument type: expected {:?}, found {ty:?}",
+            lifted.locals[slot].ty
+        ));
     }
     lifted.locals[slot].ty = ty.clone();
     let mut holder = -1;
@@ -220,7 +233,7 @@ pub fn bind_defaulted_parameter(
     if let PlanType::ListRef(leaf, depth) = &ty
         && holder >= 0
     {
-        empty_list(lifted, &plan_place(holder, span), leaf, *depth, span);
+        empty_list(lifted, &plan_place(holder, span), leaf, *depth, span)?;
     }
     lifted.finish(TerminatorKind::Goto(joined), span);
     lifted.select(omitted);
@@ -229,7 +242,9 @@ pub fn bind_defaulted_parameter(
         lifted.owned.push(flag_slot + 1);
         drop_owned(lifted, flag_slot + 1, span);
     }
-    let value = default_value(module, lifted, parameter, &ty, span)?;
+    let value = lifted.at_helper_site(HelperSite::Default(parameter.local.index()), |lifted| {
+        default_value(module, lifted, parameter, &ty, span)
+    })?;
     // The preset's copy or the computed default moves into the parameter, so it needs no drop of its own.
     track_rvalue_moves(lifted, &RvalueKind::Use(value.clone()));
     if holder >= 0 {
@@ -303,11 +318,14 @@ fn default_value(
             Ok(read_place(source, false, span))
         }
         CallableParamDefault::Source(computation) => {
-            for statement in &computation.stmts {
-                lower_statement(module, lifted, statement)?;
+            for (index, statement) in computation.stmts.iter().enumerate() {
+                lower_statement(module, lifted, statement, index)?;
             }
             call_argument_operand(lifted, &computation.result, ty, span, false, IncanInputAccess::Inferred)
         }
-        _ => Err("unsupported Body IR partial parameter default".into()),
+        CallableParamDefault::Unsupported { description, .. } => {
+            Err(format!("unsupported Body IR partial parameter default: {description}"))
+        }
+        CallableParamDefault::Required => Err("unsupported Body IR partial parameter default".into()),
     }
 }

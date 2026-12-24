@@ -17,7 +17,7 @@ from graph_incan import (
     prepared_unit,
     publish_prepared_graph,
 )
-from graph_queries import nested, text
+from graph_queries import text
 from bakery import bakery, bind_selected_library, find, library_fact, reached
 from bakery_records import Fact
 from view_directory import repair_view, restore_recorded_view
@@ -31,7 +31,7 @@ from publication import publish
 from observation import file_metadata, note_variable, settle_watched_publication, trace
 from rust_activation import DependencyDomain
 from rust_bakery import stored_library
-from rust_units import build_dependencies, compile_rust_library
+from rust_units import build_dependencies, compile_library, compile_rust_library
 from rust_metadata_admission import (
     RustAdmissions, RustMetadataInputs, admitted_rust_libraries, published_local_rust_library,
 )
@@ -40,6 +40,7 @@ from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output
 from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
 from rust_manifest import rust_facet
+from rust_library_item_paths import mixed_rust_graph
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from toml_fields import optional_strings, read_manifest
@@ -103,6 +104,7 @@ def native_units(
     3. A preparation cached under that key is read back.
     4. Otherwise prepare the native libraries, and cache what that built under the key.
     """
+    validate_native_sources([facet.project for facet in facets], request.source_pass)?
     # 1. The libraries Oven's last build recorded are the only ones an Incan edge may bind without building.
     previous = read_receipt(receipt_path(root, request))?
     # 2. Key the dependency preparation independently of the observed root publication.
@@ -144,7 +146,10 @@ def complete_native_units(
         key = facet.key()
         if key not in complete:
             return Ok(None)
-        if not Path(complete[key].directory).joinpath(f"{declared.crate_name}.incngraph").is_file():
+        graph = match declared.mixed:
+            true => mixed_rust_graph(Path(complete[key].artifact))
+            false => Path(complete[key].directory).joinpath(f"{declared.crate_name}.incngraph")
+        if not graph.is_file():
             return Ok(None)
     return Ok(Some(complete))
 
@@ -173,7 +178,7 @@ def native_inputs(
         NATIVE_DOMAIN, driver, toolchain.sysroot, registry, request.profile, str(rust_iteration(request.profile)),
     ]
     for facet in facets:
-        inputs = inputs + [str(facet.features), facet.domain.value()] + tree_inputs(Path(facet.project))?
+        inputs = inputs + [str(facet.features), facet.domain.value()] + tree_inputs(Path(facet.project), request.source_pass)?
         for selected in facet.registry:
             artifact = request.registry.artifact_for(registry_selection(selected)?, facet.domain.value())?
             inputs.append(artifact_identity(Path(artifact))?)
@@ -213,6 +218,7 @@ pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Re
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
         manifests=unit.manifests,
+        source_pass=unit.source_pass,
     )
     admissions = admitted_rust_libraries(request, facets)?
     built = admissions.built
@@ -289,7 +295,7 @@ def prepare_project_graph(
         project=root.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_source_registry(registry, root, facets, profile, toolchain.native_closures)?,
+        registry=selected_source_registry(registry, facets, profile, toolchain.native_closures)?,
         features=features.features,
         default_features=features.default_features,
         all_features=features.all_features,
@@ -414,7 +420,7 @@ def root_native_publication(
         if facet.project != root.0 or facet.domain != DependencyDomain.Target or facet.key() in built:
             continue
         declared = rust_facet(facet.project, false, request.manifests)?
-        if declared.kind == "" or missing_native_link(facet, built) is not None:
+        if declared.kind == "" or declared.mixed or missing_native_link(facet, built) is not None:
             return Ok(None)
         output = rust_output(root, request.profile)
         if let Some(library) = published_local_rust_library(facet, declared, output, request, built)?:
@@ -438,7 +444,6 @@ def build_native_units(
     2. The project's own Rust facet supplies its current published library when it needs no native build.
     3. Every other Rust facet asks the ordinary bakery route after the units it links, which must exist already.
     """
-    validate_native_sources(facets)?
     mut built: Dict[str, BuiltUnit] = {}
     # The libraries built for the graph; `linking` adds the registry's and the toolchain's directories.
     mut search: list[str] = []
@@ -459,7 +464,9 @@ def build_native_units(
         # 3. Every Rust producer asks the ordinary bakery route after the libraries it links are ready.
         require_native_links(facet, declared.package, built)?
         output = rust_output(root, request.profile)
-        unit = compile_rust_library(facet, declared, output, request, built, search)?
+        unit = match declared.mixed:
+            true => compile_library(facet, declared, output, request, built, search, dependency=true)?
+            false => compile_rust_library(facet, declared, output, request, built, search)?
         built[facet.key()] = unit
         search.append(unit.directory)
     return Ok(built)
@@ -657,7 +664,10 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
         if not directory.joinpath(name).is_file():
             return Err(f"{package}: incomplete compiled Loaf")
     # 2. The selected package names the same declaration set for its Incan and native facets.
-    manifest = read_library_header(directory.joinpath(f"{artifact_stem(package)}.incnlib"))?
+    manifest = read_library_header(
+        directory.joinpath(f"{artifact_stem(package)}.incnlib"),
+        ["name", "version", "contract_metadata.provider.active_features"],
+    )?
     if text(manifest, "name") != package or text(manifest, "version") != version:
         return Err(f"{package}: compiled Loaf identity differs from the selected dependency")
     if not directory.joinpath(f"{artifact_stem(package)}.incnrecords").is_file():
@@ -670,9 +680,8 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
 
 def active_features(manifest: JsonValue) -> Result[list[str], str]:
     """The features a compiled Loaf's manifest records as active in its provider metadata."""
-    provider = nested(nested(manifest, "contract_metadata"), "provider")
     mut active: list[str] = []
-    if let Some(value) = provider.get("active_features"):
+    if let Some(value) = manifest.get("contract_metadata.provider.active_features"):
         for item in array_value(value)?:
             active.append(string_value(item)?)
     return Ok(active)
@@ -736,7 +745,7 @@ def checked_units(
                         continue
                 None => pass
         # 2. Any other facet with an Incan library is checked from source, against the interfaces checked before it.
-        if published_only and own:
+        if own and (published_only or declared.mixed and not metadata_only):
             continue
         source = library_source(Path(facet.project), request.manifests)?
         if not source.is_file():

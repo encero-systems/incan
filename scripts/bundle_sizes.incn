@@ -1,0 +1,210 @@
+"""
+Each component of a toolchain bundle, compressed on its own, against the figures of the previous line.
+
+The components are the archive itself, its top-level trees and each standard Loaf. A component is its subtree as an
+uncompressed tar, compressed with zstd at level 3, so a figure moves with the content of that component alone. The
+recorded figures live in `bundle-sizes.tsv` beside `build-toolchain.comic`: one row per line, target and component. A
+line's end-of-line release adds its own row set from the release's `bundle-sizes-record.tsv`.
+
+There is no ceiling: a component that grew is named with both figures, and the release goes on.
+
+Run `incan run scripts/bundle_sizes.incn -- ARCHIVE TARGET OUT` to measure an archive alone; `incan test
+scripts/test_bundle_sizes.incn` proves the comparison.
+"""
+
+from rust::std::process import exit
+from std.compression import zstd
+from std.environ import args
+from std.fs import Path
+from pub::incan_platform.directory_retention import remove_retained_tree
+from check_support import io_result, make_directory, read, write, write_stderr
+from release_git import command_text
+from release_support import TOOLCHAIN_VERSION, native_generations
+
+pub const RECORDS: str = "bundle-sizes.tsv"
+pub const RECORD_HEADER: str = "line\ttarget\tcomponent\tbytes\n"
+pub const ARCHIVE_COMPONENT: str = "archive"
+const LOAVES: str = "loaves"
+const TREES: FrozenList[str] = ["bin", "compiler-record-store", "compiler-records", "loaves", "native", "registry", "rust-abi"]
+const ZSTD_LEVEL: int = 3
+
+
+pub model ComponentSize:
+    """One component and its compressed bytes."""
+
+    pub component: str
+    pub bytes: int
+
+
+pub model MeasuredBundle:
+    """Sizes and native generation names observed in the same archive extraction."""
+
+    pub sizes: list[ComponentSize]
+    pub native_generations: list[str]
+
+
+pub model Comparison:
+    """One component against the previous line's figure; `previous` is -1 when that line has no such component."""
+
+    pub component: str
+    pub bytes: int
+    pub previous: int
+
+
+def main() -> None:
+    """Measure one archive and compare it with the recorded figures of this checkout."""
+    arguments = args().unwrap_or([])
+    if len(arguments) != 4:
+        write_stderr("usage: bundle_sizes.incn ARCHIVE TARGET OUT\n")
+        exit(2)
+    match report_bundle_sizes(Path(arguments[1]), arguments[2], Path(RECORDS), Path(arguments[3])):
+        Ok(_) => exit(0)
+        Err(message) =>
+            write_stderr(message + "\n")
+            exit(1)
+
+
+pub def report_bundle_sizes(archive: Path, target: str, records: Path, output: Path) -> Result[list[str], str]:
+    """
+    Measure `archive`, write its rows and the comparison into `output`, and return the native generations it carries.
+
+    1. Unpack the archive once into a scratch directory of `output`, which goes when the figures are written.
+    2. Compare with the last line before this one that the records hold for `target`.
+    """
+    make_directory(output)?
+    scratch = output.joinpath("bundle-size-scratch")
+    measured = measure_bundle(archive, scratch)
+    removed = remove_retained_tree(scratch.0)
+    bundle = measured?
+    removed?
+    recorded = parse_records(read(records)?)?
+    previous_line = previous_line_of(recorded, target, TOOLCHAIN_VERSION)
+    compared = compare(bundle.sizes, recorded, target, previous_line)
+    write(output.joinpath("bundle-sizes-record.tsv"), record_rows(bundle.sizes, target, TOOLCHAIN_VERSION))?
+    write(output.joinpath("bundle-sizes.tsv"), comparison_rows(compared, previous_line))?
+    grown = grown_lines(compared, previous_line)
+    write(output.joinpath("bundle-sizes.txt"), "".join([line + "\n" for line in grown]))?
+    for line in grown:
+        println(line)
+    return Ok(bundle.native_generations)
+
+
+pub def measure_bundle(archive: Path, scratch: Path) -> Result[MeasuredBundle, str]:
+    """Measure the archive and each component, and identify the native generations from the extracted tree."""
+    tree = scratch.joinpath("tree")
+    make_directory(tree)?
+    unpacked = scratch.joinpath("toolchain.tar")
+    mut source = io_result(archive.open("rb"))?
+    mut target = io_result(unpacked.open("wb"))?
+    zstd.decompress_stream(source, target).map_err((error) => f"cannot unpack {archive.0}: {error.message()}")?
+    _ = command_text("tar", ["-xf", unpacked.0, "-C", tree.0])?
+    io_result(unpacked.unlink())?
+    mut sizes = [ComponentSize(component=ARCHIVE_COMPONENT, bytes=file_bytes(archive)?)]
+    for name in TREES:
+        if tree.joinpath(name).exists():
+            sizes.append(ComponentSize(component=name, bytes=compressed_tree_bytes(tree, name, scratch)?))
+    if tree.joinpath(LOAVES).is_dir():
+        for loaf in sorted([entry.name() for entry in io_result(tree.joinpath(LOAVES).iterdir())?]):
+            relative = f"{LOAVES}/{loaf}"
+            sizes.append(ComponentSize(component=relative, bytes=compressed_tree_bytes(tree, relative, scratch)?))
+    return Ok(MeasuredBundle(sizes=sizes, native_generations=native_generations(tree)?))
+
+
+def compressed_tree_bytes(tree: Path, relative: str, scratch: Path) -> Result[int, str]:
+    """One subtree as an uncompressed tar, compressed at the bundle's zstd level; only the count stays."""
+    plain = scratch.joinpath("component.tar")
+    packed = scratch.joinpath("component.tar.zst")
+    _ = command_text("tar", ["-cf", plain.0, "-C", tree.0, relative])?
+    mut source = io_result(plain.open("rb"))?
+    mut target = io_result(packed.open("wb"))?
+    zstd.compress_stream(source, target, Some(ZSTD_LEVEL)).map_err(
+        (error) => f"cannot compress {relative}: {error.message()}",
+    )?
+    size = file_bytes(packed)?
+    io_result(plain.unlink())?
+    io_result(packed.unlink())?
+    return Ok(size)
+
+
+def file_bytes(path: Path) -> Result[int, str]:
+    """The size of one file in bytes."""
+    return io_result(path.stat().and_then((metadata) => metadata.size()))
+
+
+def count_text(text: str) -> bool:
+    """Whether `text` spells a byte count: digits only, at least one."""
+    if text == "":
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true
+
+
+pub def parse_records(text: str) -> Result[list[tuple[str, str, ComponentSize]], str]:
+    """Rows of (line, target, component size) in file order, after the header."""
+    mut rows: list[tuple[str, str, ComponentSize]] = []
+    for line in text.split("\n")[1:]:
+        if line == "":
+            continue
+        fields = line.split("\t")
+        if len(fields) != 4 or not count_text(fields[3]):
+            return Err(f"{RECORDS} has a malformed row: {line}")
+        rows.append((fields[0], fields[1], ComponentSize(component=fields[2], bytes=int(fields[3]))))
+    return Ok(rows)
+
+
+pub def previous_line_of(rows: list[tuple[str, str, ComponentSize]], target: str, current: str) -> str:
+    """The last line recorded for `target` before `current`, or empty when none is."""
+    mut previous = ""
+    for row in rows:
+        line, row_target, _ = row
+        if row_target == target and line != current:
+            previous = line
+    return previous
+
+
+pub def compare(
+    sizes: list[ComponentSize], rows: list[tuple[str, str, ComponentSize]], target: str, previous_line: str,
+) -> list[Comparison]:
+    """Each measured component beside its figure on the previous line."""
+    mut earlier: Dict[str, int] = {}
+    for row in rows:
+        line, row_target, size = row
+        if line == previous_line and row_target == target:
+            earlier[size.component] = size.bytes
+    mut compared: list[Comparison] = []
+    for size in sizes:
+        mut previous = -1
+        if size.component in earlier:
+            previous = earlier[size.component]
+        compared.append(Comparison(component=size.component, bytes=size.bytes, previous=previous))
+    return compared
+
+
+pub def record_rows(sizes: list[ComponentSize], target: str, line: str) -> str:
+    """This release's figures in the recorded form, ready to append at the line's end."""
+    return "".join([f"{line}\t{target}\t{size.component}\t{size.bytes}\n" for size in sizes])
+
+
+pub def comparison_rows(compared: list[Comparison], previous_line: str) -> str:
+    """The release evidence: each component, its bytes and the previous line's, empty where there is none."""
+    mut text = f"component\tbytes\tprevious_line\tprevious_bytes\n"
+    for item in compared:
+        mut previous = ""
+        if item.previous >= 0:
+            previous = str(item.previous)
+        text += f"{item.component}\t{item.bytes}\t{previous_line}\t{previous}\n"
+    return text
+
+
+pub def grown_lines(compared: list[Comparison], previous_line: str) -> list[str]:
+    """One line for each component larger than on the previous line, with both figures."""
+    mut lines: list[str] = []
+    for item in compared:
+        if item.previous >= 0 and item.bytes > item.previous:
+            lines.append(
+                f"bundle component {item.component} grew from {item.previous} bytes on {previous_line} "
+                + f"to {item.bytes} bytes",
+            )
+    return lines

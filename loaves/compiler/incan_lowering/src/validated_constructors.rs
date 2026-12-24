@@ -1,14 +1,16 @@
 //! Generated `Validate` constructors: construct one checked model, then return its validator's `Result`. These are
 //! the validated-constructor steps of the Incan `callable_calls` module.
 
-use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
-use incan_semantics_core::CanonicalSymbolId;
+use incan_mir_plan_native::{
+    CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, BoundArgument, CallableParamDefault, NamedCallableTarget,
     Place as SourcePlace, ValidatedConstructor,
 };
+use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
-use crate::callable_calls::emit_selected_body_call;
+use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
 use crate::calls::instantiated_external_call;
 use crate::classes::{frame_type, function_name};
 use crate::closures::return_representation;
@@ -57,11 +59,75 @@ pub fn lower_validated_constructor(
             builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value), span));
             let callee = CalleeKind::Planned(function_name(module, &body));
             let operands = vec![read_place(receiver, true, span)];
-            emit_selected_body_call(module, builder, &body, callee, operands, destination, span)?;
+            emit_selected_body_call(module, builder, (&body).into(), callee, operands, destination, span)?;
         }
-        None => lower_compiled_validator(module, builder, owner, &contract.validator, value, destination, span)?,
+        None => {
+            lower_compiled_validator(module, builder, owner, &contract.validator, value, destination, span)?;
+        }
     }
     Ok(true)
+}
+
+/// Invoke the existing checked final-state validator after stored fields have been restored.
+pub(super) fn call_stored_validator(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    owner: usize,
+    validator: &CanonicalSymbolId,
+    value: &Place,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    call_validator(module, builder, owner, validator, value, &None, span)
+}
+
+/// Share the exact validator slot between construction and reconstruction.
+fn call_validator(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    owner: usize,
+    validator: &CanonicalSymbolId,
+    value: &Place,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let Some(body) = validated_method_body(module, builder, owner, validator)? else {
+        return lower_compiled_validator(module, builder, owner, validator, value.clone(), destination, span);
+    };
+    let receiver_type = frame_type(
+        builder.constructors(),
+        builder.nominals(),
+        builder.enums(),
+        &body.locals[0],
+        &builder.intrinsics,
+        "",
+    )?;
+    require_validated_receiver(owner, &receiver_type)?;
+    let receiver = temporary(builder, receiver_type, span);
+    builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value.clone()), span));
+    crate::explicit_arguments::validate_source_input_call(module, builder, (&body).into())?;
+    let result = return_representation(
+        &body,
+        native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            &body.return_type,
+            &builder.intrinsics,
+            "",
+        )?,
+    )?;
+    let output = call_destination(builder, destination, result.clone(), span)?;
+    let callee = CalleeKind::Planned(function_name(module, &body));
+    lower_callable_result(
+        builder,
+        callee,
+        vec![read_place(receiver, true, span)],
+        output.clone(),
+        result,
+        span,
+    )?;
+    Ok(output)
 }
 
 /// Resolve a generated constructor only through its checked receiver layout and retained exact identity.
@@ -289,6 +355,42 @@ fn require_validated_receiver(owner: usize, receiver_type: &PlanType) -> Result<
     }
 }
 
+/// Select the one compiled validator and construct its call declaration with the emitter's storage rules.
+pub(crate) fn compiled_validator(
+    module: &BodyIrModule,
+    owner: usize,
+    identity: &CanonicalSymbolId,
+    span: &SourceSpan,
+    mut resolve: impl FnMut(&IncanType) -> Result<PlanType, String>,
+) -> Result<Option<ExternalFunction>, String> {
+    let mut candidates = module
+        .loaf_callables
+        .iter()
+        .filter(|candidate| candidate.canonical == *identity);
+    let Some(callable) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some() {
+        return Err("invalid Body IR validated constructor with multiple compiled validators".into());
+    }
+    if callable.parameters.len() != 1 || !callable.type_parameters.is_empty() {
+        return Err("unsupported Body IR compiled Validate signature".into());
+    }
+    let receiver = resolve(&callable.parameters[0])?;
+    require_validated_receiver(owner, &receiver)?;
+    let frame = callable
+        .declaration_frame()
+        .ok_or("invalid Body IR compiled Validate declaration frame")?;
+    let return_type = return_representation(frame, resolve(&callable.return_type)?)?;
+    Ok(Some(ExternalFunction {
+        path: callable.item.clone(),
+        parameters: vec![receiver],
+        return_type,
+        type_arguments: Vec::new(),
+        span: span.clone(),
+    }))
+}
+
 /// Call a dependency model's compiled validator through its producer-authenticated callable record.
 fn lower_compiled_validator(
     module: &BodyIrModule,
@@ -298,21 +400,8 @@ fn lower_compiled_validator(
     value: Place,
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
-) -> Result<(), String> {
-    let mut candidates = module
-        .loaf_callables
-        .iter()
-        .filter(|candidate| candidate.canonical == *identity);
-    let Some(callable) = candidates.next() else {
-        return Err("unsupported Body IR validated constructor without one validator body or callable".into());
-    };
-    if candidates.next().is_some() {
-        return Err("invalid Body IR validated constructor with multiple compiled validators".into());
-    }
-    if callable.parameters.len() != 1 || !callable.type_parameters.is_empty() {
-        return Err("unsupported Body IR compiled Validate signature".into());
-    }
-    let resolve = |builder: &Builder, ty| {
+) -> Result<Place, String> {
+    let declaration = compiled_validator(module, owner, identity, span, |ty| {
         native_source_type(
             builder.constructors(),
             builder.nominals(),
@@ -322,28 +411,23 @@ fn lower_compiled_validator(
             &builder.intrinsics,
             "",
         )
+    })?
+    .ok_or("unsupported Body IR validated constructor without one validator body or callable")?;
+    let [receiver_type] = declaration.parameters.as_slice() else {
+        return Err("invalid Body IR compiled Validate receiver".into());
     };
-    let receiver_type = resolve(builder, &callable.parameters[0])?;
-    require_validated_receiver(owner, &receiver_type)?;
     let receiver = temporary(builder, receiver_type.clone(), span);
     builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value), span));
-    let mut result = resolve(builder, &callable.return_type)?;
-    let Some(frame) = callable.declaration_frame() else {
-        return Err("invalid Body IR compiled Validate declaration frame".into());
-    };
-    result = return_representation(frame, result)?;
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    let Some(path) = callable.rust_path() else {
-        return Err("invalid Body IR compiled Validate native identity".into());
-    };
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
     instantiated_external_call(
         builder,
-        &path,
-        Vec::new(),
-        vec![receiver_type],
-        result,
+        &declaration.path,
+        declaration.type_arguments,
+        declaration.parameters,
+        declaration.return_type,
         vec![read_place(receiver, true, span)],
-        output,
+        output.clone(),
         span,
-    )
+    )?;
+    Ok(output)
 }

@@ -1,8 +1,9 @@
 [project]
 name = "internal_models_bindings"
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.16"
 description = "Public names of the existing Crumb and platform items used by compiler record models"
 private = true
 
 [dependencies]
 incan_platform = { path = "../../platform" }
+incan_publication_codec = { path = "../../kernel/incan_publication_codec" }

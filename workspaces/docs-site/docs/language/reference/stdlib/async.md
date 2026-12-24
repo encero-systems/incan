@@ -124,7 +124,11 @@ from std.async.task import JoinHandle, TaskJoinError, spawn, spawn_blocking, yie
 | --- | --- |
 | `spawn[T with (Send, Static), TaskFuture with RuntimeFuture[T]](task: TaskFuture) -> JoinHandle[T]` | Starts an async task. The task is durable once spawned. |
 | `spawn_blocking[T with (Send, Static), TaskFn with RuntimeFnOnce[T]](task: TaskFn) -> JoinHandle[T]` | Schedules a no-argument callable on the blocking pool. Once work starts, it cannot be cancelled. |
+| `spawn[T with (Send, Static), TaskFuture with RuntimeFuture[T]](task: TaskFuture, caps: Restriction) -> JoinHandle[T]` | Starts a task with the supplied authority limit. The limit follows the task across suspension and into its descendants. |
+| `spawn_blocking[T with (Send, Static), TaskFn with RuntimeFnOnce[T]](task: TaskFn, caps: Restriction) -> JoinHandle[T]` | Applies the supplied authority limit for the blocking call and its descendants. |
 | `async yield_now() -> None` | Yields to the runtime scheduler. The wait is cancel-safe. |
+
+Import `Restriction` and `host` from `std.runtime`. Construct a restriction with a capability and that declaration's named scope values, such as `Restriction(host.env.read, key="APP_MODE")`. The restriction intersects the task's inherited authority in every run mode.
 
 ### `JoinHandle[T]`
 

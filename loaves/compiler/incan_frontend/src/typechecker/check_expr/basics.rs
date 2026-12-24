@@ -12,15 +12,6 @@ use incan_semantics_core::SemanticSourceTargetKind;
 
 use super::{GenericPartialTarget, TypeChecker};
 
-/// Return whether a metadata-free Rust import path follows Rust's constant naming convention.
-fn rust_path_last_segment_looks_like_const(path: &str) -> bool {
-    let segment = path.rsplit("::").next().unwrap_or(path).trim_start_matches("r#");
-    segment
-        .chars()
-        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
-        && segment.chars().any(|ch| ch.is_ascii_uppercase())
-}
-
 impl TypeChecker {
     /// Resolve an identifier to its type, including type-receiver `Self` in an owning method, and materialize
     /// source-defined prelude values before reporting an unknown name.
@@ -63,7 +54,7 @@ impl TypeChecker {
             self.materialize_implicit_prelude_value(name, span);
         }
         let Some(sym_id) = self.symbols.lookup(name) else {
-            self.errors.push(errors::unknown_symbol(name, span));
+            self.report_unknown_value(name, span);
             return ResolvedType::Unknown;
         };
         if let Err(failure) = self.resolve_qualified_name(&[name.to_string()]) {
@@ -97,6 +88,21 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         };
         self.resolve_identifier_symbol(name, sym_id, span, source_target)
+    }
+
+    /// Report an unresolved value, pointing to an enclosing chain's pattern when it bound this spelling.
+    pub(in crate::typechecker) fn report_unknown_value(&mut self, name: &str, span: Span) {
+        let mut error = errors::unknown_symbol(name, span);
+        if let Some((_, binding)) = self
+            .statement_blocks
+            .branch_pattern_names
+            .iter()
+            .rev()
+            .find(|(bound, _)| bound == name)
+        {
+            error = error.with_related_span(*binding, format!("`{name}` exists only in this branch's body"));
+        }
+        self.errors.push(error);
     }
 
     /// Validate a resolved binding's ordinary value surface before type dispatch. Retain the source target at its
@@ -211,11 +217,14 @@ impl TypeChecker {
             SymbolKind::Function(info) => {
                 if self.decorator_callable_span == Some(span) {
                     self.decorator_callable_type_params = info.type_params.clone();
+                    self.decorator_callable_result_dependency = info.result_dependency;
                 }
                 if !info.type_params.is_empty() {
-                    // A local partial instantiates the generic function it names (RFC 084); anywhere else a generic
-                    // function is not a value.
-                    if !self.is_generic_partial_target_span(span) && self.decorator_callable_span != Some(span) {
+                    // A partial instantiates the function, and reflection can describe its still-open declaration.
+                    if !self.is_generic_partial_target_span(span)
+                        && self.decorator_callable_span != Some(span)
+                        && self.signature_query_receiver != Some(span)
+                    {
                         self.errors.push(errors::generic_function_reference(name, span));
                         return ResolvedType::Unknown;
                     }
@@ -263,7 +272,7 @@ impl TypeChecker {
                     return self.finish_identifier_read(
                         span,
                         IdentKind::Value,
-                        ResolvedType::TypeToken(Box::new(ResolvedType::Trait(identity))),
+                        ResolvedType::TypeToken(Box::new(ResolvedType::Trait(identity.into()))),
                         source_target,
                     );
                 }
@@ -358,7 +367,6 @@ impl TypeChecker {
             Some(meta) if matches!(meta.kind, incan_lang::interop::RustItemKind::Constant { .. }) => {
                 IdentKind::RustValue
             }
-            None if rust_path_last_segment_looks_like_const(info.path.as_str()) => IdentKind::RustValue,
             _ => IdentKind::RustImport,
         };
         let ty = match &info.metadata {

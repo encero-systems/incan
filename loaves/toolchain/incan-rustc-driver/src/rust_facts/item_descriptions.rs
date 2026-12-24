@@ -1,25 +1,72 @@
 //! Rust item, type, alias, signature, trait bound, trait implementation, trait and module descriptions.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rustc_middle::ty::fast_reject::{SimplifiedType, TreatParams, simplify_type};
+
 use super::{
-    DefId, DefKind, HashSet, RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait,
+    DefId, DefKind, HashMap, HashSet, RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait,
     RustItemKind, RustItemMetadata, RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind,
     RustModuleInfo, RustParam, RustPayloadCarrier, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo,
     RustTypeMetadataCompleteness, RustTypeShape, RustVariantInfo, RustVisibility, Ty, TyCtxt, TypeFoldable, TypeFolder,
     display, macro_forms, resolve, sym, ty, visible_path,
 };
 use incan_lang::interop::metadata::{
-    RustImplPredicateEvidence, RustNativePredicate, RustNativePredicateRequirement, RustSizeEvidence,
+    RustImplPredicateEvidence, RustImplTemplate, RustNativePredicate, RustNativePredicateRequirement, RustSizeEvidence,
 };
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::InferCtxtExt};
 
+thread_local! {
+    static IMPL_TEMPLATES: RefCell<ImplTemplates> = RefCell::new(ImplTemplates::default());
+}
+
+/// The checked template and the definitions its signature contributes to each reader's reachability walk.
+struct ImplTemplate {
+    value: RustImplementedTrait,
+    dependencies: HashSet<DefId>,
+}
+
+/// Session-owned projections and shared native receiver buckets, released together after extraction.
+#[derive(Default)]
+struct ImplTemplates {
+    templates: HashMap<DefId, ImplTemplate>,
+    candidates: HashMap<Option<SimplifiedType>, Rc<[DefId]>>,
+    reused: usize,
+}
+
+/// Scope template reuse to the rustc session and public naming projection that produced it.
+pub(super) struct ImplTemplateScope(ImplTemplates);
+
+impl ImplTemplateScope {
+    /// Start a fresh memo before any owners or traits request candidate implementations.
+    pub(super) fn enter() -> Self {
+        Self(IMPL_TEMPLATES.with_borrow_mut(std::mem::take))
+    }
+}
+
+impl Drop for ImplTemplateScope {
+    /// Release the templates with their native identities, restoring any enclosing extraction.
+    fn drop(&mut self) {
+        let completed = IMPL_TEMPLATES.with(|active| active.replace(std::mem::take(&mut self.0)));
+        tracing::debug!(
+            target: "incan::invocation",
+            projected_templates = completed.templates.len(),
+            reused_templates = completed.reused,
+            "Rust extraction implementation templates",
+        );
+    }
+}
+
 /// Fold signature constants under their declaring item's environment without normalizing aliases or opaque types.
 /// Concrete array lengths must cross the metadata boundary as values; unresolved generic constants stay explicit.
 pub(super) struct SignatureConstants<'tcx> {
     tcx: TyCtxt<'tcx>,
-    environment: ty::TypingEnv<'tcx>,
+    item: DefId,
+    environment: Option<ty::TypingEnv<'tcx>>,
 }
 
 impl<'tcx> TypeFolder<TyCtxt<'tcx>> for SignatureConstants<'tcx> {
@@ -30,8 +77,14 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for SignatureConstants<'tcx> {
 
     /// Evaluate a constant when its declaration environment proves it, preserving unsupported generic expressions.
     fn fold_const(&mut self, value: ty::Const<'tcx>) -> ty::Const<'tcx> {
+        if matches!(value.kind(), ty::ConstKind::Value(_)) {
+            return value;
+        }
+        let environment = *self
+            .environment
+            .get_or_insert_with(|| ty::TypingEnv::non_body_analysis(self.tcx, self.item));
         self.tcx
-            .try_normalize_erasing_regions(self.environment, ty::Unnormalized::new_wip(value))
+            .try_normalize_erasing_regions(environment, ty::Unnormalized::new_wip(value))
             .unwrap_or(value)
     }
 }
@@ -40,7 +93,8 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for SignatureConstants<'tcx> {
 pub(super) fn signature_display<'tcx>(tcx: TyCtxt<'tcx>, item: DefId, value: Ty<'tcx>) -> String {
     let value = value.fold_with(&mut SignatureConstants {
         tcx,
-        environment: ty::TypingEnv::non_body_analysis(tcx, item),
+        item,
+        environment: None,
     });
     display(tcx, value)
 }
@@ -525,48 +579,74 @@ fn projected_bounds(
 
 /// Retain candidate impl templates once per nominal owner. Predicates remain explicit: a blanket impl is never
 /// unconditional trait evidence, and rustc verifies the selected closed trait reference before native emission.
-/// Primitive filtering considers the same owned and borrowed receivers used to collect candidates.
+/// Unresolved associated outputs retain their defining trait rather than a speculative owner implementation census.
+///
+/// rustc's candidates for a borrowed receiver are every impl on any reference, so each is kept only when it can apply
+/// to the owner or a borrow of it, with the owner's own parameters left open. An impl for `&Owner`, a blanket impl
+/// over `&T` or `T` whose conditions may hold, and an impl for one instantiation of a generic owner stay.
 pub(super) fn trait_impls<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner: Ty<'tcx>,
     named: &mut HashSet<DefId>,
 ) -> Vec<RustImplementedTrait> {
+    // An associated output has no nominal Self yet. Its alias target and defining trait census answer the closed
+    // consumer query; solving it here enumerates unrelated impls and recursively evaluates open type computations.
+    match owner.peel_refs().kind() {
+        ty::Alias(_, alias) if let ty::Projection { def_id } = alias.kind => {
+            named.insert(tcx.parent(def_id));
+            return Vec::new();
+        }
+        ty::Param(_) => return Vec::new(),
+        _ => {}
+    }
     let mut implementations = HashSet::new();
     let receivers = [
         owner,
         Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, owner),
         Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, owner),
     ];
-    for trait_id in tcx
-        .all_traits_including_private()
-        .filter(|id| tcx.visibility(*id).is_public())
-    {
-        for receiver in receivers {
-            tcx.for_each_relevant_impl(trait_id, receiver, |implementation| {
-                implementations.insert(implementation);
-            });
-        }
+    for receiver in receivers {
+        implementations.extend(relevant_implementations(tcx, receiver).iter().copied());
     }
     let mut implementations = implementations.into_iter().collect::<Vec<_>>();
     sort_trait_implementations(tcx, &mut implementations);
+    // The structural comparison rejects most impls on other references before any inference context is built.
+    let shapes = ty::fast_reject::DeepRejectCtxt::relate_infer_infer(tcx);
     implementations
         .into_iter()
         .filter_map(|implementation| {
             if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
                 return None;
             }
-            if matches!(
-                owner.kind(),
-                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str | ty::Slice(_)
-            ) && !receivers
-                .into_iter()
-                .any(|receiver| concrete_impl_may_apply(tcx, implementation, receiver))
-            {
+            let self_type = tcx.type_of(implementation).instantiate_identity().skip_normalization();
+            let applies = receivers.into_iter().any(|receiver| {
+                shapes.types_may_unify(receiver, self_type) && concrete_impl_may_apply(tcx, implementation, receiver)
+            });
+            if !applies {
                 return None;
             }
             trait_impl_template(tcx, implementation, named)
         })
         .collect()
+}
+
+/// Discover candidates once per rustc receiver bucket. `for_each_relevant_impl` uses exactly this rigid simplified
+/// key; generic arguments remain the responsibility of the subsequent per-owner native applicability check.
+/// Shared slices avoid copying the candidate payload for every alias, and the extraction scope releases them.
+fn relevant_implementations<'tcx>(tcx: TyCtxt<'tcx>, receiver: Ty<'tcx>) -> Rc<[DefId]> {
+    let key = simplify_type(tcx, receiver, TreatParams::AsRigid);
+    IMPL_TEMPLATES.with_borrow_mut(|memo| {
+        Rc::clone(memo.candidates.entry(key).or_insert_with(|| {
+            let mut candidates = Vec::new();
+            for trait_id in tcx
+                .all_traits_including_private()
+                .filter(|id| tcx.visibility(*id).is_public())
+            {
+                tcx.for_each_relevant_impl(trait_id, receiver, |implementation| candidates.push(implementation));
+            }
+            candidates.into()
+        }))
+    })
 }
 
 /// Extract one positive implementation for both owner and trait ABIs. Const binders, associated definitions and
@@ -580,15 +660,34 @@ pub(super) fn trait_impl_template(
     if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
         return None;
     }
-    recorded_impl_template(tcx, implementation, named)
+    Some(recorded_impl_template(tcx, implementation, named))
 }
 
-/// Read an explicit impl without interpreting polarity. Auto-trait evidence retains polarity beside this template.
+/// Share the checked template with each owner while preserving the dependencies that owner reads.
 pub(super) fn recorded_impl_template(
     tcx: TyCtxt<'_>,
     implementation: DefId,
     named: &mut HashSet<DefId>,
-) -> Option<RustImplementedTrait> {
+) -> RustImplementedTrait {
+    IMPL_TEMPLATES.with_borrow_mut(|memo| {
+        let template = match memo.templates.entry(implementation) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                memo.reused += 1;
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut dependencies = HashSet::new();
+                let value = describe_impl_template(tcx, implementation, &mut dependencies);
+                entry.insert(ImplTemplate { value, dependencies })
+            }
+        };
+        named.extend(template.dependencies.iter().copied());
+        template.value.clone()
+    })
+}
+
+/// Read an explicit impl without interpreting polarity. Auto-trait evidence retains polarity beside this template.
+fn describe_impl_template(tcx: TyCtxt<'_>, implementation: DefId, named: &mut HashSet<DefId>) -> RustImplementedTrait {
     let reference = tcx
         .impl_trait_ref(implementation)
         .instantiate_identity()
@@ -609,7 +708,7 @@ pub(super) fn recorded_impl_template(
         .collect();
     named.insert(reference.def_id);
     let id = tcx.def_path_hash(implementation);
-    Some(RustImplementedTrait {
+    RustImplTemplate {
         definition: Some(format!(
             "{}::{:016x}{:016x}",
             tcx.crate_name(implementation.krate),
@@ -637,7 +736,8 @@ pub(super) fn recorded_impl_template(
         bounds: projected_bounds(tcx, implementation, named, false),
         predicate_evidence: Some(impl_predicate_evidence(tcx, implementation)),
         associated_type_bindings,
-    })
+    }
+    .into()
 }
 
 /// Record static outlives obligations and flag clause forms whose identities the declaration row cannot express.
@@ -833,15 +933,42 @@ pub(super) fn sort_trait_implementations(tcx: TyCtxt<'_>, implementations: &mut 
         .sort_by_cached_key(|implementation| (tcx.def_path_str(*implementation), tcx.def_path_hash(*implementation)));
 }
 
-/// Eliminate impossible blanket candidates for scalar and unsized primitives. A slice element remains unconstrained
-/// during extraction, so applicable conditional templates survive for the checker to instantiate and rustc to verify.
-/// A reference retains its Sized carrier while its slice element remains an inference variable.
+/// Whether `implementation` can apply to `owner` for some instantiation of the owner's own parameters. A slice element
+/// remains unconstrained during extraction, so applicable conditional templates survive for the checker to instantiate
+/// and rustc to verify. A reference retains its Sized carrier while its slice element remains an inference variable.
 pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: DefId, owner: Ty<'tcx>) -> bool {
+    #[cfg(test)]
+    super::implementation_tests::note_question(tcx, implementation);
     use rustc_infer::infer::TyCtxtInferExt;
-    use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::InferCtxtExt};
+    use rustc_trait_selection::traits::{SelectionContext, TraitQueryMode};
     let (infcx, param_env) = tcx
         .infer_ctxt()
+        .with_next_trait_solver(false)
         .build_with_typing_env(ty::TypingEnv::fully_monomorphized());
+
+    // ---- Open owner binders ----
+    // The owner's parameters can be any type, constant or lifetime, so each becomes one inference variable.
+    let mut types = HashMap::new();
+    let mut constants = HashMap::new();
+    let owner = owner.fold_with(&mut ty::BottomUpFolder {
+        tcx,
+        ty_op: |value: Ty<'tcx>| match value.kind() {
+            ty::Param(parameter) => *types
+                .entry(parameter.index)
+                .or_insert_with(|| infcx.next_ty_var(rustc_span::DUMMY_SP)),
+            _ => value,
+        },
+        lt_op: |region: ty::Region<'tcx>| match region.kind() {
+            ty::ReEarlyParam(_) => tcx.lifetimes.re_erased,
+            _ => region,
+        },
+        ct_op: |value: ty::Const<'tcx>| match value.kind() {
+            ty::ConstKind::Param(parameter) => *constants
+                .entry(parameter.index)
+                .or_insert_with(|| infcx.next_const_var(rustc_span::DUMMY_SP)),
+            _ => value,
+        },
+    });
     // A slice template's element is not constrained yet. Retain impls that can apply to some element while still
     // rejecting impossible Sized blanket implementations on the unsized slice itself.
     let owner = match owner.kind() {
@@ -854,6 +981,8 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
         ),
         _ => owner,
     };
+
+    // ---- Owner and implementation relationship ----
     let ocx = ObligationCtxt::new(&infcx);
     let arguments = infcx.fresh_args_for_item(rustc_span::DUMMY_SP, implementation);
     let reference = tcx
@@ -864,13 +993,27 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
     if ocx.eq(&cause, param_env, reference.self_ty(), owner).is_err() {
         return false;
     }
+
+    // ---- Conditional native applicability ----
+    // Applicability is a may-hold query, not a proof of every existential input. Rustc's overlap check uses eight
+    // levels for its shallow probe too, so each predicate is first probed that deep: starting near the native limit
+    // lets the recursion guard return an overflow without emitting a diagnostic. An overflow there settles nothing,
+    // so that predicate alone is asked again at rustc's own limit, where an overflow is one rustc reports as well: the
+    // impl does not apply. The selected closed consumer still proves the retained predicates.
+    const APPLICABILITY_DEPTH: usize = 8;
+    let mut selection = SelectionContext::with_query_mode(&infcx, TraitQueryMode::Canonical);
     tcx.predicates_of(implementation)
         .instantiate(tcx, arguments)
         .into_iter()
         .all(|(clause, _)| {
-            let obligation =
+            let mut obligation =
                 rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause.skip_normalization());
-            infcx.predicate_may_hold(&obligation)
+            obligation.recursion_depth = tcx.recursion_limit().0.saturating_sub(APPLICABILITY_DEPTH);
+            let probed = selection.evaluate_root_obligation(&obligation).or_else(|_| {
+                obligation.recursion_depth = 0;
+                selection.evaluate_root_obligation(&obligation)
+            });
+            probed.is_ok_and(|result| result.may_apply())
         })
 }
 
@@ -906,10 +1049,21 @@ pub(super) fn note_named(ty: Ty<'_>, named: &mut HashSet<DefId>) {
 /// Retain a trait's bounds and associated signatures as API dependencies. The impl index keeps its candidate
 /// templates, but does not make every implementation's unrelated owner a reachable API type.
 pub(super) fn trait_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) -> RustTraitInfo {
+    let implementations = trait_implementations(tcx, def, &mut HashSet::new());
+    trait_info_with_implementations(tcx, def, named, implementations)
+}
+
+/// Share trait declaration projection with the mixed header reader, which uses resolved authored impl headers.
+pub(super) fn trait_info_with_implementations(
+    tcx: TyCtxt<'_>,
+    def: DefId,
+    named: &mut HashSet<DefId>,
+    implementations: Vec<RustImplementedTrait>,
+) -> RustTraitInfo {
     let definition = tcx.trait_def(def);
     RustTraitInfo {
         bounds: trait_bounds(tcx, def, named),
-        implementations: trait_implementations(tcx, def, &mut HashSet::new()),
+        implementations,
         is_auto_trait: Some(tcx.trait_is_auto(def)),
         compiler_provided: definition.has_auto_impl || tcx.trait_is_auto(def),
         implementation_templates_complete: !tcx.trait_is_auto(def)

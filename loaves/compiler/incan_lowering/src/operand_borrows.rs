@@ -1,9 +1,9 @@
 //! Operands lowered for their effects or as borrows: discarded values, text views and shared slices.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    assign as plan_assign,
+    ExternalFunction, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
+use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
     ArgumentElement, Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
     PlaceOperand,
@@ -13,22 +13,23 @@ use crate::array_views::borrow_array_slice;
 use crate::builtin_calls::assign_text_result;
 use crate::bytes_plan::bytes_literal;
 use crate::checked_values::{reference_value_read, scalar_operand, scalar_place};
-use crate::element_borrows::shared_element_place;
+use crate::element_borrows::{mutable_element_place, shared_element_place};
 use crate::element_places::is_element_place;
+use crate::explicit_arguments::reference_contract;
 use crate::formatting::{display_operand, display_plan_operand};
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, place_type, read_place, temporary, terminate_call, text_literal,
-    value_type,
+    Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type,
 };
+use crate::frame_runtime::ScalarFormatter;
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_values::value_operand;
 use crate::list_values::{checked_list_argument, has_slice_projection, list_borrow};
 use crate::lists::is_list;
 use crate::lists::{list_element, require_list_shape};
 use crate::numerics::numeric_carrier;
-use crate::plan_indices::plan_index;
-use crate::static_storage::read_static;
-use crate::strings::{emit_text_helper, text_helper_arity};
+use crate::static_observations::StaticObservation;
+use crate::static_storage::{read_static, snapshot_owns, static_carrier};
+use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::{owned_literal, owned_slice_text};
 
@@ -53,35 +54,85 @@ pub fn lower_discarded_operand(builder: &mut Builder, value: &SourceOperand, spa
     Ok(())
 }
 
-/// Pass literal slice text directly or borrow owned text through String's own as_str method.
+/// Pass baked text and existing slices directly, or borrow an owned string through its native view.
 pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
     match value {
-        SourceOperand::Constant(SourceConstant::Str(text)) => return Ok(text_literal(text, span)),
-        SourceOperand::Place(read) => {
+        SourceOperand::Constant(SourceConstant::Str(text) | SourceConstant::FrozenStr(text)) => {
+            return Ok(text_literal(text, span));
+        }
+        SourceOperand::Place(read) if read.place.global().is_none() && !is_element_place(builder, &read.place)? => {
             let place = scalar_place(builder, &read.place, span)?;
-            if place_type(&builder.locals, &place) == PlanType::StrRef {
-                return Ok(read_place(place, false, span));
+            match place_type(&builder.locals, &place) {
+                PlanType::StrRef => return Ok(read_place(place, false, span)),
+                PlanType::StaticText => return static_text_slice(builder, read_place(place, false, span), span),
+                PlanType::FrozenStr => return frozen_text_slice(builder, place, span),
+                _ => {}
             }
         }
         _ => {}
     }
     let reference = borrow_text_operand(builder, value, span)?;
-    Ok(string_reference_slice(builder, reference, span))
+    string_reference_slice(builder, reference, span)
 }
 
 /// Narrow a checked shared String to its native string slice without copying its text.
-pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Operand {
+pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::StrRef, span);
-    external_call(
+    builder.claim_declared(string_slice_declaration(span), span)?.emit(
         builder,
-        "alloc::string::String::as_str",
-        vec![PlanType::StringRef],
-        PlanType::StrRef,
         vec![reference],
         output.clone(),
         span,
-    );
-    read_place(output, false, span)
+    )?;
+    Ok(read_place(output, false, span))
+}
+
+/// Declare the native loan that exposes a checked String's contents as a string slice.
+pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "alloc::string::String::as_str".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::StringRef],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    }
+}
+
+/// View baked static text as an ordinary string slice without copying it; only the loan's lifetime narrows.
+pub(crate) fn static_text_slice(builder: &mut Builder, text: Operand, span: &SourceSpan) -> Result<Operand, String> {
+    let declaration = ExternalFunction {
+        path: "core::convert::AsRef::as_ref".into(),
+        type_arguments: vec![PlanType::NativeStr, PlanType::NativeStr],
+        parameters: vec![PlanType::StaticText],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    };
+    let output = temporary(builder, PlanType::StrRef, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![text], output.clone(), span)?;
+    Ok(read_place(output, false, span))
+}
+
+/// Borrow a frozen text wrapper in place and narrow it to its native slice.
+pub(crate) fn frozen_text_slice(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
+    let reference = crate::static_observations::borrow_observed_place(builder, place, span)?;
+    let output = temporary(builder, PlanType::StrRef, span);
+    builder
+        .claim_declared(frozen_string_slice_declaration(span), span)?
+        .emit(builder, vec![reference], output.clone(), span)?;
+    Ok(read_place(output, false, span))
+}
+
+/// Declare the native slice that borrows a frozen text wrapper in place.
+pub(crate) fn frozen_string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_std_primitives::frozen::FrozenStr::as_str".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    }
 }
 
 /// Borrow owned text or reuse a checked shared String reference without transferring its owner or adding a reference
@@ -94,7 +145,7 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
                 SourceConstant::Str(text) | SourceConstant::FrozenStr(text) => text,
                 _ => return Err("unsupported Body IR non-string text constant".into()),
             };
-            let owner = owned_literal(builder, text, span);
+            let owner = owned_literal(builder, text, span)?;
             return Ok(borrow_string(builder, owner, span));
         }
     };
@@ -117,19 +168,44 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
     borrow_text_storage(builder, place, span)
 }
 
+/// A checked text carrier that needs an owner before a native operation can borrow its `String`.
+pub(crate) enum TextBorrowConversion {
+    Slice,
+    Frozen(ScalarFormatter),
+}
+
+impl TextBorrowConversion {
+    /// Select only the carriers that materialize an owned string to provide the required loan.
+    pub(crate) fn for_storage(storage: &PlanType) -> Option<Self> {
+        match storage {
+            PlanType::StrRef => Some(Self::Slice),
+            PlanType::FrozenStr => ScalarFormatter::for_type(storage).map(Self::Frozen),
+            _ => None,
+        }
+    }
+
+    /// Materialize the precise selected owner while preserving the existing temporary lifetime.
+    fn materialize(self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
+        match self {
+            Self::Slice => {
+                let owner = owned_slice_text(builder, value, span)?;
+                builder.owned.push(owner.local);
+                Ok(owner)
+            }
+            Self::Frozen(formatter) => formatter.emit(builder, value, span),
+        }
+    }
+}
+
 /// Lend a local or a static snapshot as text using the same conversion for its checked carrier.
 fn borrow_text_storage(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
-    match place_type(&builder.locals, &place) {
+    let storage = place_type(&builder.locals, &place);
+    if let Some(conversion) = TextBorrowConversion::for_storage(&storage) {
+        let owner = conversion.materialize(builder, read_place(place, false, span), span)?;
+        return Ok(borrow_string(builder, owner, span));
+    }
+    match storage {
         PlanType::StringRef => Ok(read_place(place, false, span)),
-        PlanType::StrRef => {
-            let owner = owned_slice_text(builder, read_place(place, false, span), span);
-            builder.owned.push(owner.local);
-            Ok(borrow_string(builder, owner, span))
-        }
-        PlanType::FrozenStr => {
-            let owner = display_plan_operand(builder, read_place(place, false, span), span)?;
-            Ok(borrow_string(builder, owner, span))
-        }
         PlanType::String => Ok(borrow_string(builder, place, span)),
         ty => Err(unsupported_text_operand(builder, &ty, span)),
     }
@@ -161,9 +237,10 @@ fn borrow_element_text(
         return Ok(borrow_string(builder, owner, span));
     }
     let operand = value_operand(builder, value, span)?;
-    if value_type(builder, &operand)? == PlanType::FrozenStr {
-        // Match direct frozen text: copy its static wrapper, then provide the owned text view this helper expects.
-        let owner = display_plan_operand(builder, operand, span)?;
+    if let Some(conversion @ TextBorrowConversion::Frozen(_)) =
+        TextBorrowConversion::for_storage(&value_type(builder, &operand)?)
+    {
+        let owner = conversion.materialize(builder, operand, span)?;
         return Ok(borrow_string(builder, owner, span));
     }
     if let OperandKind::Move(owner) = &operand.kind {
@@ -185,45 +262,102 @@ fn borrow_string(builder: &mut Builder, owner: incan_mir_plan_native::Place, spa
 }
 
 /// Bind the retained string-helper identity and reuse a loop's scalar count when it already indexes this receiver.
-pub fn lower_text_helper(
+pub(crate) fn lower_text_helper(
     builder: &mut Builder,
-    name: &str,
-    result: PlanType,
+    helper: &CheckedTextHelper,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if plan_index(arguments.len()) != text_helper_arity(name) {
+    if arguments.len() != helper.arity() {
         return Err("invalid Body IR string helper arity".into());
     }
+    if let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one)
+        && arguments.iter().skip(1).all(|argument| match argument.as_one() {
+            Some(SourceOperand::Constant(_)) => true,
+            Some(SourceOperand::Place(read)) => {
+                read.place.local_id().is_some()
+                    && !read.place.projection.iter().any(|step| {
+                        matches!(
+                            step,
+                            incan_semantics_core::body_ir::PlaceElem::Index(_)
+                                | incan_semantics_core::body_ir::PlaceElem::Slice { .. }
+                        )
+                    })
+            }
+            None => false,
+        })
+        && read.fact == OwnershipFact::Borrow
+        && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
+        && observation.selected == PlanType::String
+    {
+        let incoming = builder.owned.clone();
+        let mut inputs = Vec::new();
+        for argument in arguments.iter().skip(1) {
+            let value = argument.as_one().ok_or("static text helper lost its ordinary input")?;
+            inputs.push((PlanType::StringRef, borrow_text_operand(builder, value, span)?));
+        }
+        let count = inputs.len();
+        let text = observation.emit(builder, helper.result().clone(), inputs, span, |frame, source| {
+            let mut inputs = vec![borrow_string(frame, source, span)];
+            for index in 0..count {
+                let slot = i64::try_from(index).map_err(|_| "static text helper input index exceeds native limits")?;
+                let slot = slot
+                    .checked_add(2)
+                    .ok_or("static text helper input index exceeds native limits")?;
+                inputs.push(read_place(incan_mir_plan_native::place(slot, span), false, span));
+            }
+            let answer = helper.emit(frame, inputs, span)?;
+            Ok(read_place(answer, snapshot_owns(helper.result()), span))
+        })?;
+        drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
+        return assign_text_helper_result(builder, helper.result(), text, destination, span);
+    }
     let incoming = builder.owned.clone();
-    let mut parameters = Vec::with_capacity(arguments.len());
     let mut operands = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        parameters.push(PlanType::StringRef);
         match argument.as_one() {
             Some(value) => operands.push(borrow_text_operand(builder, value, span)?),
             None => return Err("unsupported Body IR spread string helper argument".into()),
         }
     }
-    let mut helper = name;
-    if name == "length_text"
+    let mut cached = false;
+    if helper.measures_length()
         && let Some(receiver) = arguments.first().and_then(ArgumentElement::as_one)
         && let Some(positions) = crate::text_positions::borrow_source(builder, receiver, span)
     {
-        parameters.push(crate::text_positions::reference_type());
         operands.push(positions);
-        helper = "length_text_cached";
+        cached = true;
     }
-    let text = emit_text_helper(builder, helper, result.clone(), parameters, operands, span);
+    let text = if cached {
+        crate::text_reads::emit_text_read(
+            builder,
+            crate::text_reads::TextRead::Length.declare(true, span),
+            operands,
+            span,
+        )?
+    } else {
+        helper.emit(builder, operands, span)?
+    };
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
+    assign_text_helper_result(builder, helper.result(), text, destination, span)
+}
+
+/// Transfer one checked text helper's owned or scalar answer to its source destination, or drop a discarded owner.
+fn assign_text_helper_result(
+    builder: &mut Builder,
+    result: &PlanType,
+    text: Place,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     match destination {
         Some(place) => {
             let output = scalar_place(builder, place, span)?;
             forget_owned(builder, text.local);
             drop_owned(builder, output.local, span);
-            let owns_result = result == PlanType::String || is_list(&result);
+            let owns_result = *result == PlanType::String || is_list(result);
             let local = output.local;
             builder.emit(plan_assign(
                 output,
@@ -339,36 +473,55 @@ pub fn list_slice_view(
     if elements.len() != 1 {
         return Err("invalid Body IR native slice element arity".into());
     }
-    let (reference_type, method) = if mutable {
+    let parameter = value_type(builder, &reference)?;
+    if matches!(&parameter, PlanType::SliceRef(held) if held == elements) && !mutable {
+        return Ok(reference);
+    }
+    let declared = list_slice_declaration(parameter, elements, mutable, span)?;
+    emit_declared_slice_view(builder, reference, declared, mutable, span)
+}
+
+/// Emit the selected conversion of an existing vector loan to its declared slice view.
+pub(crate) fn emit_declared_slice_view(
+    builder: &mut Builder,
+    reference: Operand,
+    declared: ExternalFunction,
+    mutable: bool,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let output = temporary(builder, declared.return_type.clone(), span);
+    builder
+        .claim_declared(declared, span)?
+        .emit_unowned(builder, vec![reference], output.clone(), span)?;
+    Ok(read_place(output, mutable, span))
+}
+
+/// Declare the slice loan of a vector from its checked reference and exact element storage.
+pub(crate) fn list_slice_declaration(
+    parameter: PlanType,
+    elements: &[PlanType],
+    mutable: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let [item] = elements else {
+        return Err("invalid Body IR native slice element arity".into());
+    };
+    let (element, depth) = require_list_shape(&parameter, "unsupported Body IR native slice owner")?;
+    if depth < 1 || list_element(&element, depth) != *item {
+        return Err("unsupported Body IR native slice element mismatch".into());
+    }
+    let (return_type, path) = if mutable {
         (PlanType::SliceMutRef(elements.to_vec()), "core::convert::AsMut::as_mut")
     } else {
         (PlanType::SliceRef(elements.to_vec()), "core::convert::AsRef::as_ref")
     };
-    let parameter = value_type(builder, &reference)?;
-    if parameter == reference_type && !mutable {
-        return Ok(reference);
-    }
-    let (element, depth) = require_list_shape(&parameter, "unsupported Body IR native slice owner")?;
-    if depth < 1 || list_element(&element, depth) != elements[0] {
-        return Err("unsupported Body IR native slice element mismatch".into());
-    }
-    let output = temporary(builder, reference_type.clone(), span);
-    let arguments = vec![PlanType::List(element, depth), PlanType::NativeSlice(elements.to_vec())];
-    builder.externals.push(ExternalFunction {
-        path: method.to_string(),
-        type_arguments: arguments.clone(),
+    Ok(ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: vec![PlanType::List(element, depth), PlanType::NativeSlice(elements.to_vec())],
         parameters: vec![parameter],
-        return_type: reference_type,
+        return_type,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(method.to_string(), arguments),
-        vec![reference],
-        output.clone(),
-        span,
-    );
-    Ok(read_place(output, mutable, span))
+    })
 }
 
 /// Whether `referent` is the shared nominal reference to a value of type `actual`.
@@ -377,7 +530,7 @@ fn lends_shared_referent(actual: &PlanType, referent: &PlanType) -> bool {
         && shared_receiver_type(actual.clone()).is_ok_and(|reference| reference == *referent)
 }
 
-/// Borrow checked scalar or reference-value storage in place; only shared literal loans may create an owner.
+/// Borrow checked scalar or reference-value storage in place. Shared loans can also use literal or const storage.
 pub fn borrow_scalar_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -493,6 +646,9 @@ fn borrow_as_trait_object(
 }
 
 /// Retain a checked shared reference as the borrowed value when the native parameter expects that reference.
+/// A computed const of the exact copyable carrier lends its existing static load result. Indexed storage uses the
+/// existing checked accessors and reborrows their referent, so native generic loans reach the stored value without
+/// copying it or asking structural field projection to interpret a list index.
 fn scalar_borrow_owner(
     builder: &mut Builder,
     read: &PlaceOperand,
@@ -500,6 +656,39 @@ fn scalar_borrow_owner(
     mutable: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    if !mutable
+        && !snapshot_owns(referent)
+        && read.place.projection.is_empty()
+        && let Some(global) = read.place.global()
+        && global.identity.kind == SemanticSourceTargetKind::Const
+        && static_carrier(builder, global)? == *referent
+    {
+        let value = read_static(builder, &read.place, global, OwnershipFact::Copy, span)?;
+        return match value.kind {
+            OperandKind::Copy(place) => Ok(place),
+            _ => Err("invalid Body IR const copy without a place".into()),
+        };
+    }
+    if mutable && let Some(place) = crate::open_trait_fields::project(builder, &read.place, true, span)? {
+        return Ok(place);
+    }
+    if is_element_place(builder, &read.place)? {
+        let place = if mutable {
+            mutable_element_place(builder, &read.place, span)?
+        } else {
+            shared_element_place(builder, &read.place, span)?
+                .ok_or("unsupported Body IR scalar borrow without retained indexed storage")?
+        };
+        let actual = place_type(&builder.locals, &place);
+        if actual != *referent
+            && let Ok((held, writable)) = reference_contract(&actual)
+            && held == *referent
+            && (!mutable || writable)
+        {
+            return dereferenced_place(&place, held, span);
+        }
+        return Ok(place);
+    }
     if !mutable && let Some(value) = reference_value_read(builder, &read.place, read.fact, span)? {
         match value.kind {
             OperandKind::Copy(place) | OperandKind::Move(place) => {

@@ -1,0 +1,766 @@
+//! Native adapter fixtures and supported build profiles.
+
+use super::{PrivateOutput, UnitKind, debuginfo, native_incremental, optimization_level, split_debuginfo};
+use std::path::{Path, PathBuf};
+
+const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
+    if callback(3):
+        return callback(5)
+    return false
+
+pub def forward(callback: Callable[(int) -> bool]) -> bool:
+    return twice(callback)
+
+pub def read(value: Borrowed[int]) -> bool:
+    show: Callable[(int) -> bool] = (item) => value < item
+    if show(1):
+        return true
+    return twice(show)
+
+class Cart:
+    """Own the list the closure updates."""
+
+    pub items: list[str]
+
+pub def add_twice(mut cart: Cart) -> None:
+    """Call the same writable closure twice."""
+    mut items = cart.items
+    add: Callable[(str) -> None] = (item) => items.append(item)
+    add("plum")
+    add("fig")
+    println(cart.items)
+
+def call_twice(callback: Callable[(str) -> None]) -> None:
+    """Invoke the callback twice without retaining it."""
+    callback("plum")
+    callback("fig")
+
+pub def forward_twice(mut cart: Cart) -> None:
+    """Observe the list after the forwarded writable callable's final use."""
+    mut items = cart.items
+    add: Callable[(str) -> None] = (item) => items.append(item)
+    call_twice(add)
+    call_twice(add)
+    println(cart.items)
+
+pub def forward_in_one_arm(mut cart: Cart, flag: bool) -> None:
+    """Read the owner after forwarding on one continuing arm."""
+    mut items = cart.items
+    add: Callable[(str) -> None] = (item) => items.append(item)
+    if flag:
+        call_twice(add)
+        println(cart.items)
+
+def make_transform() -> Callable[(str) -> str]:
+    """Return a callable whose environment the caller owns."""
+    suffix = 1
+    return (item) => f"{item}-{suffix}"
+
+def after_mixed_capture() -> None:
+    """Mark the interval after the loan ends but before owner cleanup."""
+    println("after mixed capture")
+
+def after_mixed_scope() -> None:
+    """Mark the first statement after both local bindings have left scope."""
+    println("after mixed scope")
+
+pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
+    if flag:
+        transform = make_transform()
+        mut items = cart.items
+        add: Callable[(str) -> None] = (item) => items.append(transform(item))
+        add("plum")
+        println(cart.items)
+        after_mixed_capture()
+    after_mixed_scope()
+
+pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
+    transform = make_transform()
+    mut items = cart.items
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
+    if flag:
+        call_twice(add)
+        println(cart.items)
+    after_mixed_capture()
+
+pub def mixed_repeated(mut cart: Cart, count: int) -> None:
+    transform = make_transform()
+    mut items = cart.items
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
+    for _iteration in range(count):
+        call_twice(add)
+    add("final")
+    println(cart.items)
+    after_mixed_capture()
+
+def admit_update(callback: Callable[(str) -> None]) -> bool:
+    callback("guard")
+    return true
+
+pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
+    transform = make_transform()
+    mut items = cart.items
+    add: Callable[(str) -> None] = (item) => items.append(transform(item))
+    match flag:
+        true if admit_update(add) => println(cart.items)
+        _ => println(cart.items)
+    after_mixed_capture()
+
+pub def owned(limit: int) -> bool:
+    """Call an erased closure that captures an owned scalar."""
+    permits: Callable[(int) -> bool] = (item) => limit < item
+    return permits(5)
+"#;
+
+/// Compile direct writable, lent shared, and cloneable erased callable environments.
+#[test]
+fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
+    use incan_frontend::{lexer, parser, typechecker::TypeChecker};
+    use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
+
+    let source = CALLABLE_LENDING_SOURCE;
+    let directory = tempfile::tempdir()?;
+    let project = directory.path();
+    let file = project.join("src/lib.incn");
+    std::fs::create_dir(project.join("src"))?;
+    std::fs::write(
+        project.join("loaf.toml"),
+        "[project]\nname = \"callable_lending\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(&file, source)?;
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(super::fixture_prelude::selected()?);
+    checker
+        .check_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let providers = ProviderOperationCatalog::new();
+    let module = build_body_ir_module(
+        &program,
+        &[],
+        checker.type_info(),
+        &BodyIrContext {
+            modules: ContextModules::default(),
+            provider_operations: &providers,
+            registry_package: None,
+            library_package: None,
+            include_inline_tests: false,
+            stored_callable_contracts: None,
+        },
+    );
+    let inputs = SourceInputs {
+        sources: vec![source.to_owned()],
+        files: vec![file.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let UnitPlanning::Complete(Some(plan)) = unit_plan(
+        &[module],
+        &inputs,
+        0,
+        "library",
+        &mut Vec::new(),
+        &mut PlanAdmissions::default(),
+    )?
+    else {
+        return Err("missing native callable plan".into());
+    };
+    assert_callable_environments(&plan)?;
+    for name in ["mixed_direct", "mixed_forwarded", "mixed_repeated", "mixed_guard"] {
+        assert_mixed_callable_owner(&plan, name)?;
+    }
+    assert!(
+        plan.externals
+            .iter()
+            .any(|external| external.path == "incan_native_runtime::append_list"),
+        "missing the native list append"
+    );
+    let output = std::process::Command::new(native_fixture_oven()?)
+        .current_dir(project)
+        .arg("build")
+        .arg(&file)
+        .args(["--profile", "release"])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not build callable fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    assert!(
+        project
+            .join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib")
+            .is_file()
+    );
+    Ok(())
+}
+
+/// Identify the caller's owned payload and its copied view in the writable environment constructor.
+fn assert_mixed_callable_owner(plan: &crate::plan::Plan, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::{CalleeKind, OperandKind, PlanType, Projection, RvalueKind, StatementKind, TerminatorKind};
+
+    let frame = plan
+        .functions
+        .iter()
+        .find(|function| function.name == name)
+        .ok_or(name)?;
+    let prefix = format!("__incan_closure_{name}_");
+    let constructor = plan
+        .functions
+        .iter()
+        .find(|function| function.name.starts_with(&prefix) && function.name.ends_with("_new"))
+        .ok_or("missing mixed environment constructor")?;
+    assert!(
+        matches!(constructor.return_type, PlanType::ExclusiveClosure(_)),
+        "{name}"
+    );
+    assert!(
+        constructor
+            .parameters
+            .iter()
+            .any(|capture| crate::plan::exclusive_capture(&capture.ty)),
+        "{name}"
+    );
+    let slot = constructor
+        .parameters
+        .iter()
+        .position(|capture| matches!(capture.ty, PlanType::ClosureRef(_)))
+        .ok_or("mixed environment must borrow the callable owner")?;
+    let (view, environment, continued, cleanup) = frame
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let TerminatorKind::Call(callee, arguments, environment, continued, unwind) = &block.terminator.kind else {
+                return None;
+            };
+            let (CalleeKind::Planned(callee), crate::plan::Unwind::Cleanup(cleanup)) = (&callee.kind, unwind) else {
+                return None;
+            };
+            if callee != &constructor.name {
+                return None;
+            }
+            match &arguments.get(slot)?.kind {
+                OperandKind::Copy(view) => Some((view.local, environment.local, *continued, *cleanup)),
+                _ => None,
+            }
+        })
+        .ok_or("missing mixed environment call with borrowed capture and cleanup")?;
+    let owner = frame
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .find_map(|statement| match &statement.kind {
+            StatementKind::Assign(result, value) if result.local == view => match &value.kind {
+                RvalueKind::ClosureObject(owner) if owner.projection == Projection::Whole => Some(owner.local),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or("missing whole callable owner for mixed environment")?;
+    let owner_local = usize::try_from(owner)
+        .ok()
+        .and_then(|owner| frame.locals.get(owner))
+        .ok_or("missing callable owner local for mixed environment")?;
+    assert!(matches!(owner_local.ty, PlanType::Closure(_)), "{name}");
+    assert_mixed_callable_drops(frame, environment, owner, continued, cleanup)
+}
+
+/// Follow both constructor outcomes and all continuing paths. The owner outlives the loan on normal and call
+/// unwind edges, including the carried state across a loop backedge.
+fn assert_mixed_callable_drops(
+    frame: &crate::plan::Function,
+    environment: i64,
+    owner: i64,
+    continued: i64,
+    cleanup: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::{CalleeKind, OperandKind, Projection, RvalueKind, StatementKind, TerminatorKind, Unwind};
+
+    let mut pending = vec![
+        (continued, Some(environment), true, false),
+        (cleanup, None, true, false),
+    ];
+    let mut visited = std::collections::HashSet::new();
+    let mut saw_return = false;
+    let mut saw_unwind = false;
+    while let Some((index, mut environment_live, mut owner_live, mut marked)) = pending.pop() {
+        if !visited.insert((index, environment_live, owner_live, marked)) {
+            continue;
+        }
+        let block = usize::try_from(index)
+            .ok()
+            .and_then(|index| frame.blocks.get(index))
+            .ok_or("missing mixed closure block")?;
+        // The checked expression first initializes a temporary, then moves its environment to its binding.
+        for statement in &block.statements {
+            if let StatementKind::Assign(destination, value) = &statement.kind
+                && let RvalueKind::Use(operand) = &value.kind
+                && let OperandKind::Move(source) = &operand.kind
+                && Some(source.local) == environment_live
+            {
+                assert_eq!(source.projection, Projection::Whole);
+                assert_eq!(destination.projection, Projection::Whole);
+                environment_live = Some(destination.local);
+            }
+        }
+        match &block.terminator.kind {
+            TerminatorKind::Goto(target) => pending.push((*target, environment_live, owner_live, marked)),
+            TerminatorKind::SwitchBool(_, no, yes) => {
+                pending.push((*no, environment_live, owner_live, marked));
+                pending.push((*yes, environment_live, owner_live, marked));
+            }
+            TerminatorKind::AssertOverflow(_, _, _, _, target, unwind) => {
+                pending.push((*target, environment_live, owner_live, marked));
+                if let Unwind::Cleanup(target) = unwind {
+                    pending.push((*target, environment_live, owner_live, marked));
+                }
+            }
+            TerminatorKind::Call(callee, _, _, target, unwind) => {
+                if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_))
+                    || matches!(&callee.kind, CalleeKind::Planned(name) if name == "call_twice" || name == "admit_update")
+                {
+                    assert!(
+                        environment_live.is_some() && owner_live,
+                        "{} lost a live environment between calls",
+                        frame.name
+                    );
+                }
+                if matches!(&callee.kind, CalleeKind::Planned(name) if name == "after_mixed_capture") {
+                    assert!(
+                        environment_live.is_none() && owner_live,
+                        "{} bypassed mixed capture separation",
+                        frame.name
+                    );
+                    marked = true;
+                }
+                if matches!(&callee.kind, CalleeKind::Planned(name) if name == "after_mixed_scope") {
+                    assert!(
+                        marked && !owner_live,
+                        "{} keeps the callable beyond its scope",
+                        frame.name
+                    );
+                }
+                pending.push((*target, environment_live, owner_live, marked));
+                if let Unwind::Cleanup(target) = unwind {
+                    pending.push((*target, environment_live, owner_live, marked));
+                }
+            }
+            TerminatorKind::Drop(place, target, _) => {
+                if Some(place.local) == environment_live {
+                    assert!(owner_live, "{} destroys the loan out of order", frame.name);
+                    environment_live = None;
+                }
+                if place.local == owner {
+                    assert!(
+                        owner_live && environment_live.is_none() && (block.cleanup || marked),
+                        "{} destroys the callable owner outside its cleanup edge",
+                        frame.name
+                    );
+                    owner_live = false;
+                }
+                pending.push((*target, environment_live, owner_live, marked));
+            }
+            TerminatorKind::Return => {
+                assert!(
+                    marked && environment_live.is_none() && !owner_live,
+                    "{} misses normal cleanup",
+                    frame.name
+                );
+                saw_return = true;
+            }
+            TerminatorKind::UnwindResume => {
+                assert!(
+                    environment_live.is_none() && !owner_live,
+                    "{} misses unwind cleanup",
+                    frame.name
+                );
+                saw_unwind = true;
+            }
+            TerminatorKind::Unreachable => {}
+            _ => return Err(format!("unexpected mixed closure edge in {}", frame.name).into()),
+        }
+    }
+    assert!(saw_return && saw_unwind, "{} needs normal and unwind exits", frame.name);
+    Ok(())
+}
+
+/// Find the toolchain home of this test independently of its Oven executable.
+pub(super) fn native_fixture_home() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let selected_path = |variable| {
+        std::env::var_os(variable)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    };
+    selected_path("INCAN_HOME")
+        .or_else(|| {
+            ["HOME", "USERPROFILE"]
+                .into_iter()
+                .find_map(selected_path)
+                .map(|home| home.join(".incan"))
+        })
+        .ok_or_else(|| "no Incan home for the callable fixture".into())
+}
+
+/// Find the Oven entry that owns the test's selected installed generation.
+pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(engine) = std::env::var_os("OVEN_ENGINE_BINARY").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(engine).with_file_name("oven"));
+    }
+    Ok(native_fixture_home()?.join("bin/oven"))
+}
+
+/// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
+pub(crate) fn describe_native_fixture(source: &Path, profile: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let oven = native_fixture_oven()?;
+    let output = std::process::Command::new(&oven)
+        .arg("describe-unit")
+        .arg(source)
+        .args(["--unattended", "--profile", profile])
+        .output()
+        .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not build callable fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(output.stdout)
+}
+
+/// Check the actual native carriers and captures before compiling the fixture.
+fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::PlanType;
+
+    let helper = plan
+        .functions
+        .iter()
+        .find(|function| function.name == "twice")
+        .ok_or("missing call-only helper")?;
+    assert!(matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::LendingClosure(_))));
+    for owner in ["read", "forward"] {
+        let constructor_prefix = format!("__incan_borrowed_callable_{owner}_");
+        let envelope = plan
+            .functions
+            .iter()
+            .find(|function| function.name.starts_with(&constructor_prefix) && function.name.ends_with("_new"))
+            .ok_or_else(|| {
+                let names: Vec<_> = plan
+                    .functions
+                    .iter()
+                    .filter_map(|function| {
+                        function
+                            .name
+                            .starts_with("__incan_borrowed_callable_")
+                            .then_some(&function.name)
+                    })
+                    .collect();
+                format!("missing {owner} lending envelope among {names:?}")
+            })?;
+        assert!(
+            matches!(envelope.return_type, PlanType::LendingClosure(_)),
+            "{} has lending carrier {:?}",
+            envelope.name,
+            envelope.return_type
+        );
+        let [capture] = envelope.parameters.as_slice() else {
+            return Err(format!("{} has {} captures", envelope.name, envelope.parameters.len()).into());
+        };
+        assert!(
+            match owner {
+                "forward" => matches!(capture.ty, PlanType::ClosureRef(_)),
+                _ => matches!(capture.ty, PlanType::BorrowingClosureRef(_)),
+            },
+            "{} capture is {:?}",
+            envelope.name,
+            capture.ty
+        );
+    }
+    let write = plan
+        .functions
+        .iter()
+        .find(|function| function.name.starts_with("__incan_closure_add_twice_") && function.name.ends_with("_new"))
+        .ok_or("missing direct writable constructor")?;
+    assert!(matches!(write.return_type, PlanType::ExclusiveClosure(_)));
+    assert!(
+        matches!(write.parameters.as_slice(), [capture] if crate::plan::exclusive_capture(&capture.ty)),
+        "direct writable constructor must retain an exclusive capture"
+    );
+    assert!(plan.functions.iter().any(|function| {
+        function.name.starts_with("__incan_closure_owned_")
+            && function.name.ends_with("_new")
+            && matches!(function.return_type, PlanType::Closure(_))
+            && matches!(function.parameters.as_slice(), [capture] if capture.ty == PlanType::Int)
+    }));
+    Ok(())
+}
+
+/// Two builds of one program compile to the same private output whatever output each was asked for, so rustc's
+/// output filenames, an input of every codegen unit, are the same between edits; one compilation holds it at a
+/// time. Two builds of one library whose plans differ, as after an edit, keep one crate identity and one session:
+/// the library's whole-plan metadata stays out of rustc's crate identity.
+#[test]
+fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let arguments = |requested: &str| {
+        vec![
+            "incan-rustc-driver".to_owned(),
+            "-o".to_owned(),
+            requested.to_owned(),
+            "lib.incn".to_owned(),
+        ]
+    };
+    let prepare =
+        |args: &mut Vec<String>| native_incremental(args, "oven", "pinned-rustc", "target", Some(units.path()), &[]);
+    let (mut first, mut contender, mut second) = (
+        arguments("/staging/one/oven"),
+        arguments("/staging/contender/oven"),
+        arguments("/staging/two/oven"),
+    );
+    let held = prepare(&mut first)?.ok_or("the private output is free")?;
+    let incremental_arguments = |args: &[String]| {
+        args.iter()
+            .filter(|argument| argument.starts_with("incremental="))
+            .count()
+    };
+    assert_eq!(incremental_arguments(&first), 1);
+    assert!(prepare(&mut contender)?.is_none());
+    assert_eq!(contender[2], "/staging/contender/oven");
+    assert_eq!(
+        incremental_arguments(&contender),
+        0,
+        "a compilation without the native output lease must not write its predecessor's incremental root"
+    );
+    drop(held);
+    let _again = prepare(&mut second)?.ok_or("the private output is free again")?;
+    assert_eq!(first, second);
+    assert!(Path::new(&first[2]).starts_with(units.path()));
+    let library = |plan: &str| {
+        let mut args = arguments("/staging/library/liboven_project_library.rlib");
+        args.push(format!("-Cmetadata=incan-library-plan-{plan}"));
+        args
+    };
+    let (mut before, mut after) = (library("before-edit"), library("after-edit"));
+    let libraries = units.path().join("library");
+    drop(native_incremental(
+        &mut before,
+        "oven_project_library",
+        "pinned-rustc",
+        "target",
+        Some(&libraries),
+        &[],
+    )?);
+    drop(native_incremental(
+        &mut after,
+        "oven_project_library",
+        "pinned-rustc",
+        "target",
+        Some(&libraries),
+        &[],
+    )?);
+    assert_eq!(before, after, "an edited library changed its crate identity or session");
+    assert!(!before.iter().any(|argument| argument.starts_with("-Cmetadata=incan-")));
+    assert_eq!(
+        before
+            .iter()
+            .filter(|argument| argument.starts_with("metadata="))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+/// A contained compile keeps its state in the directory it was granted, wherever its exchange is: the session, the
+/// private output and the prefix that a debug map leaves out. One that was granted none compiles to its own exchange
+/// under the same crate identity, with no session.
+#[test]
+fn a_contained_program_keeps_its_native_state_only_in_its_granted_directory() -> Result<(), Box<dyn std::error::Error>>
+{
+    let granted = tempfile::tempdir()?;
+    let compile = |exchange: &str, state: Option<&Path>| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut args = vec![
+            "-o".to_owned(),
+            format!("{exchange}/out/products/hello"),
+            format!("-Clink-arg=-Wl,-oso_prefix,{exchange}/out/"),
+        ];
+        native_incremental(&mut args, "hello", "pinned-rustc", "target", state, &[])?;
+        Ok(args)
+    };
+    let kept = compile("/exchange/one", Some(granted.path()))?;
+    assert_eq!(
+        kept,
+        compile("/exchange/two", Some(granted.path()))?,
+        "a new exchange changed what rustc hashes"
+    );
+    let own = format!("{}/", granted.path().display());
+    assert!(kept[1].starts_with(&own));
+    assert_eq!(kept[2], format!("-Clink-arg=-Wl,-oso_prefix,{own}"));
+    assert_eq!(
+        kept.iter()
+            .filter(|argument| argument.starts_with(&format!("incremental={own}")))
+            .count(),
+        1
+    );
+    let without = compile("/exchange/one", None)?;
+    assert_eq!(without[1], "/exchange/one/out/products/hello");
+    assert_eq!(without[2], "-Clink-arg=-Wl,-oso_prefix,/exchange/one/out/");
+    assert!(!without.iter().any(|argument| argument.starts_with("incremental=")));
+    let identity = |args: &[String]| args.iter().find(|argument| argument.starts_with("metadata=")).cloned();
+    assert!(identity(&kept).is_some());
+    assert_eq!(identity(&kept), identity(&without));
+    Ok(())
+}
+
+/// Rustc links an edited object of an unchanged unit without a word. A session is therefore kept only while its
+/// finished files are the ones its last compile left; what a stopped compile left beside them does not count.
+#[test]
+fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let compile = |finish: Option<&str>| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
+        let session = held.incremental_session(units.path(), "oven", "abc", &[])?;
+        let finished = session.join("oven-crate/s-one-svh");
+        let kept = finished.join("unit.o").is_file();
+        held.session = Some(session);
+        std::fs::create_dir_all(&finished)?;
+        if let Some(object) = finish {
+            std::fs::write(finished.join("unit.o"), object)?;
+            held.record_session();
+        }
+        Ok(kept)
+    };
+    assert!(!compile(Some("object code"))?);
+    let session = std::fs::read_dir(units.path())?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .find(|name| name.ends_with(".rustc-incremental"))
+        .ok_or("the first compile left no session")?;
+    let object = units.path().join(&session).join("oven-crate/s-one-svh/unit.o");
+    let working = units.path().join(&session).join("oven-crate/s-two-working");
+    std::fs::create_dir(&working)?;
+    std::fs::write(working.join("unit.o"), b"half an object")?;
+    assert!(
+        compile(Some("object code"))?,
+        "a stopped compile took the finished session with it"
+    );
+
+    std::fs::write(&object, b"OBJECT CODE")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&object)?
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    assert!(!compile(Some("object code"))?, "an edited object was kept");
+    std::fs::File::options().write(true).open(&object)?.set_len(3)?;
+    assert!(!compile(Some("object code"))?, "a truncated object was kept");
+    std::fs::create_dir(units.path().join(&session).join("oven-crate/s-three-svh"))?;
+    std::fs::write(
+        units.path().join(&session).join("oven-crate/s-three-svh/unit.o"),
+        b"object",
+    )?;
+    assert!(!compile(Some("object code"))?, "a session no compile recorded was kept");
+
+    let private = units.path().join(".oven.abc.rustc-output");
+    std::fs::write(private.join(".sessions-v1"), b"\xff not a session")?;
+    assert!(
+        compile(Some("object code"))?,
+        "a damaged index took the finished session with it"
+    );
+    std::fs::remove_file(private.join(".session-files-v1"))?;
+    assert!(!compile(None)?, "a session without a record was kept");
+    Ok(())
+}
+
+/// The executable reaches the requested output, and the unit objects the development link already stored by
+/// content do not stay behind to be written again in place by the next build.
+#[test]
+fn a_private_output_publishes_its_executable_and_keeps_no_stored_objects() -> Result<(), Box<dyn std::error::Error>> {
+    let (units, staging) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
+    let mut arguments = vec!["-o".to_owned(), String::new()];
+    held.redirect(&mut arguments);
+    let executable = Path::new(&arguments[1]).to_path_buf();
+    std::fs::write(&executable, b"executable")?;
+    let object = executable.with_file_name("oven.unit.rcgu.o");
+    std::fs::write(&object, b"object")?;
+    let requested = staging.path().join("oven");
+    held.publish(&requested, true)?;
+    assert_eq!(std::fs::read(&requested)?, b"executable");
+    assert!(!executable.exists());
+    assert!(!object.exists());
+    Ok(())
+}
+
+/// A program's incremental session is named by the crates it links as well as by its crate and compiler: the same
+/// linked crates name the same session; a linked crate that changed, such as a Rust facet built under another
+/// `-C metadata`, names a new one, since rustc stops on a session naming a crate whose identity changed; and the
+/// session named for the earlier crates is removed.
+#[test]
+fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(), Box<dyn std::error::Error>> {
+    let (units, crates) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let library = crates.path().join("libfacet.rlib");
+    std::fs::write(&library, b"facet built under one metadata")?;
+    let linked = vec![("facet".to_owned(), library.clone())];
+    let legacy = units.path().join(".oven.abc.0000000000000000.rustc-incremental");
+    let working = legacy.join("crate/session-working");
+    std::fs::create_dir_all(&working)?;
+    let held =
+        PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("could not hold the fixture's private output")?;
+    let first = held.incremental_session(units.path(), "oven", "abc", &linked)?;
+    assert!(first.is_dir());
+    assert!(legacy.is_dir(), "the legacy session was still working");
+    std::fs::remove_dir(working)?;
+    let outside = units.path().join(".oven.abc.1111111111111111.rustc-incremental");
+    std::fs::create_dir(&outside)?;
+    assert_eq!(held.incremental_session(units.path(), "oven", "abc", &linked)?, first);
+    assert!(!legacy.exists(), "the indexed legacy session finished");
+    assert!(outside.is_dir(), "an entry outside the index was inspected");
+    std::fs::write(&library, b"facet built under another metadata")?;
+    let second = held.incremental_session(units.path(), "oven", "abc", &linked)?;
+    assert_ne!(second, first, "a changed linked crate kept the earlier session");
+    assert!(second.is_dir());
+    assert!(!first.exists(), "the session named for the earlier crates was kept");
+    Ok(())
+}
+
+/// Debug tests keep line tables. Other debug units retain full metadata, and release units emit none.
+#[test]
+fn debug_metadata_follows_unit_kind_and_profile() {
+    assert_eq!(debuginfo(UnitKind::Program, true), "2");
+    assert_eq!(debuginfo(UnitKind::Library, true), "2");
+    assert_eq!(debuginfo(UnitKind::Test, true), "line-tables-only");
+    for kind in [UnitKind::Program, UnitKind::Library, UnitKind::Test] {
+        assert_eq!(debuginfo(kind, false), "0");
+    }
+}
+
+/// Only Apple targets split a development executable's debug information: elsewhere the split names would make a
+/// warm and a cold build differ.
+#[test]
+fn split_debug_information_follows_the_target() {
+    assert_eq!(
+        split_debuginfo(UnitKind::Program, "2", "aarch64-apple-darwin"),
+        Some("unpacked")
+    );
+    assert_eq!(
+        split_debuginfo(UnitKind::Test, "line-tables-only", "x86_64-apple-darwin"),
+        Some("unpacked")
+    );
+    assert_eq!(
+        split_debuginfo(UnitKind::Program, "2", "x86_64-unknown-linux-gnu"),
+        None
+    );
+    assert_eq!(
+        split_debuginfo(UnitKind::Test, "line-tables-only", "aarch64-unknown-linux-gnu"),
+        None
+    );
+    assert_eq!(split_debuginfo(UnitKind::Program, "0", "aarch64-apple-darwin"), None);
+    assert_eq!(split_debuginfo(UnitKind::Library, "2", "aarch64-apple-darwin"), None);
+}
+
+/// Debug compilation remains fast while release compilation retains optimized native code.
+#[test]
+fn optimization_follows_unit_profile() {
+    assert_eq!(optimization_level(true), "0");
+    assert_eq!(optimization_level(false), "3");
+}

@@ -160,14 +160,14 @@ pub class ContextIndex:
             if row.kind == "declaration":
                 continue
             mut key = ""
-            for target in [row.target, row.declaration]:
-                if target in by_id:
-                    key = by_id[target]
+            if row.target in by_id:
+                key = by_id[row.target]
+            if row.declaration in by_id:
+                key = by_id[row.declaration]
             if key == "":
                 key = by_identity.get(row.logical).unwrap_or("")
             if key != "":
                 row.key = key
-                self.nodes[identifier] = row
         return Ok(None)
 
     pub def stable(self, identifier: str) -> str:
@@ -462,7 +462,7 @@ def index_row(record: JsonValue, offset: int, length: int, root: str) -> Result[
             fields = fields + [str(offset), str(length), source, target, relationship]
         return Ok("\t".join([escape(field) for field in fields]))
     mut bonus = 0
-    if text(record, "provenance") == "checked":
+    if text(record, "provenance") in ["checked", "rust_inspection"]:
         bonus += 20
     if text(record, "visibility") == "public":
         bonus += 10

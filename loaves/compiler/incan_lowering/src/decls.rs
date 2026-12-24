@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
 use incan_mir_plan_native::{
-    EnumDeclaration as PlanEnumDeclaration, FieldLifecycle, FieldMetadata, ModelDeclaration, Parameter, PlanType,
-    source_span,
+    EnumDeclaration as PlanEnumDeclaration, ExternalFunction, FieldLifecycle, FieldMetadata, ModelDeclaration,
+    Parameter, PlanType, SourceSpan, source_span,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, LifecycleMetadata, NominalDeclaration};
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -25,7 +25,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::plan_indices::plan_index;
 use crate::reflection_carriers::is_field_metadata_carrier;
-use crate::stored_types::stored_type;
+use crate::stored_types::{StoredTypeUnavailable, stored_type};
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::symbols::model_symbol;
 
@@ -200,8 +200,11 @@ fn lower_model_declaration(
             });
         }
     }
-    let (callable_name, callable_signature) =
-        callable_methods(constructors, module, owner, native_names, intrinsics, unions)?;
+    let (callable_name, callable_signature, _) = if native_names.contains(&declaration.name) {
+        callable_methods(constructors, module, owner, intrinsics, unions)?
+    } else {
+        (String::new(), Vec::new(), false)
+    };
     let mut view_lifetime_count = 0;
     if item.is_empty() {
         validate_marker_traits(declaration)?;
@@ -212,7 +215,9 @@ fn lower_model_declaration(
         model_symbol(&declaration.name),
         declaration.public || !item.is_empty(),
         fields,
-        declaration.field_public.clone(),
+        (0..declaration.field_public.len())
+            .map(|slot| native_field_public(declaration, slot))
+            .collect(),
         derives,
         source_span(file, 1, 1),
     );
@@ -234,6 +239,17 @@ fn lower_model_declaration(
     model.native_trait_adoptions = native_trait_adoptions(module, owner)?;
     model.unavailable_native_fields = unavailable_fields.iter().map(|slot| plan_index(*slot)).collect();
     Ok(model)
+}
+
+/// Keep validated newtype storage private at the Rust boundary. Body IR's source layout remains available to
+/// checked Incan construction and access, while Rust consumers cannot overwrite the validated native slot.
+pub(crate) fn native_field_public(declaration: &NominalDeclaration, slot: usize) -> bool {
+    let validated_newtype = declaration.canonical.kind == incan_semantics_core::SemanticSourceTargetKind::Newtype
+        && declaration
+            .newtype_predicates
+            .as_ref()
+            .is_none_or(|predicates| !predicates.is_empty());
+    declaration.field_public[slot] && !validated_newtype
 }
 
 /// The source derives a model's native layout keeps: never `Default` or `Validate`, which Lowering implements itself,
@@ -321,6 +337,9 @@ impl ViewLifetimeLayout {
                 self.index_type(owner, inner);
             }
             IncanType::Named(name) => self.record_dependency(name, owner),
+            IncanType::Generic { base, .. } if base == incan_semantics_core::MUTABLE_CALLABLE_STORAGE => {
+                self.seed(owner);
+            }
             IncanType::Generic { base, args } => {
                 if FROZEN.contains(&base.as_str()) {
                     return;
@@ -507,6 +526,12 @@ impl ViewLifetimeLayout {
                 }
             }
             IncanType::Named(name) => self.named(name, declarations, enums),
+            IncanType::Generic { base, .. } if base == incan_semantics_core::MUTABLE_CALLABLE_STORAGE => {
+                ViewLifetimeCount {
+                    count: 1,
+                    complete: true,
+                }
+            }
             IncanType::Generic { base, args } => {
                 let arguments_count = self.element_lifetimes(args, declarations, enums);
                 match ownership_mode(base) {
@@ -546,7 +571,7 @@ impl ViewLifetimeLayout {
 }
 
 /// Keep the five source-checked labels as ordinary plan data.
-fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle> {
+pub(super) fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle> {
     value.as_ref().map(|labels| FieldLifecycle {
         since: labels.since.clone(),
         retire_in: labels.retire_in.clone(),
@@ -556,35 +581,57 @@ fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle
     })
 }
 
-/// Retain checked visibility and defaults; derive stored selectors from each original typed field slot.
+/// Select the checked reflection-visible records and derive their stored selectors from the original typed slots.
 fn planned_field_metadata(
     module: &BodyIrModule,
     constructors: &ConstructorIndex,
     declaration: &NominalDeclaration,
 ) -> Option<Vec<FieldMetadata>> {
     let fields = declaration.reflection_metadata.as_ref()?;
+    let mut visible_slots = declaration.reflection_fields.as_ref()?.iter().copied().peekable();
+    let fields = fields
+        .iter()
+        .filter(|field| visible_slots.next_if_eq(&field.position).is_some());
     Some(
         fields
-            .iter()
-            .map(|field| FieldMetadata {
-                name: field.name.clone(),
-                record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
-                record_canonical: field.record_canonical,
-                renamed_from: field.renamed_from.clone(),
-                renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
-                position: plan_index(field.position),
-                default_is_empty: field.default_is_empty,
-                stored_type: declaration
-                    .field_types
-                    .get(field.position)
-                    .and_then(|ty| stored_type(module, constructors, ty)),
-                alias: field.alias.clone(),
-                description: field.description.clone(),
-                type_name: field.type_name.clone(),
-                has_default: field.has_default,
+            .map(|field| {
+                planned_field(
+                    field,
+                    declaration
+                        .field_types
+                        .get(field.position)
+                        .map(|ty| stored_type(module, constructors, ty)),
+                )
             })
             .collect(),
     )
+}
+
+/// Carry a checked field into either the public field table or the complete stored shape.
+pub(super) fn planned_field(
+    field: &incan_semantics_core::body_ir::FieldMetadata,
+    selection: Option<Result<String, StoredTypeUnavailable>>,
+) -> FieldMetadata {
+    let (stored_type, stored_identity_absence) = match selection {
+        Some(Ok(selector)) => (Some(selector), None),
+        Some(Err(StoredTypeUnavailable::MissingIdentity(cause))) => (None, Some(cause.detail().to_owned())),
+        _ => (None, None),
+    };
+    FieldMetadata {
+        name: field.name.clone(),
+        record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
+        record_canonical: field.record_canonical,
+        renamed_from: field.renamed_from.clone(),
+        renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
+        position: plan_index(field.position),
+        default_is_empty: field.default_is_empty,
+        stored_type,
+        stored_identity_absence,
+        alias: field.alias.clone(),
+        description: field.description.clone(),
+        type_name: field.type_name.clone(),
+        has_default: field.has_default,
+    }
 }
 
 /// The nominals a serde-deriving declaration's fields hold: those reached under Serialize, then Deserialize.
@@ -767,13 +814,22 @@ pub fn static_slot(
     declarations: &[incan_semantics_core::body_ir::StaticDeclaration],
     value: &incan_semantics_core::body_ir::GlobalPlace,
 ) -> Result<usize, String> {
+    static_slot_for(declarations, &value.identity, &value.ty)
+}
+
+/// Resolve one checked global receiver using the same cell identity as executable lowering.
+pub(crate) fn static_slot_for(
+    declarations: &[incan_semantics_core::body_ir::StaticDeclaration],
+    identity: &incan_semantics_core::CanonicalSymbolId,
+    ty: &incan_semantics_core::IncanType,
+) -> Result<usize, String> {
     declarations
         .iter()
-        .position(|declaration| declaration.canonical == value.identity && declaration.ty == value.ty)
+        .position(|declaration| &declaration.canonical == identity && &declaration.ty == ty)
         .ok_or_else(|| {
             format!(
                 "unsupported Body IR unretained global storage `{}`",
-                value.identity.declaration_name
+                identity.declaration_name
             )
         })
 }
@@ -782,7 +838,7 @@ pub fn static_slot(
 ///
 /// Literal lists and dictionaries use native guarded cells. The remaining carriers use runtime cells keyed by
 /// compiled unit and local slot.
-pub fn static_accessors(ty: &PlanType) -> Result<(&'static str, &'static str), String> {
+fn static_accessors(ty: &PlanType) -> Result<(&'static str, &'static str), String> {
     match ty {
         PlanType::Set(leaf) => {
             if *leaf == incan_mir_plan_native::ListLeaf::Int {
@@ -810,5 +866,38 @@ pub fn static_accessors(ty: &PlanType) -> Result<(&'static str, &'static str), S
             "incan_native_runtime::write_static_bool_in_unit",
         )),
         _ => Err("unsupported Body IR static carrier".into()),
+    }
+}
+
+/// A runtime scalar storage operation selected by a checked carrier, independent of the slot's lowered operands.
+pub(crate) struct ScalarCellOperation<'a> {
+    entry: &'static str,
+    carrier: &'a PlanType,
+    store: bool,
+}
+
+impl<'a> ScalarCellOperation<'a> {
+    /// Select the admitted runtime entry without allocating its signature. Linked Loaf exports reuse the same
+    /// carrier check and may complete the operation without needing this runtime entry.
+    pub(crate) fn select(carrier: &'a PlanType, store: bool) -> Result<Self, String> {
+        let (read, write) = static_accessors(carrier)?;
+        let entry = if store { write } else { read };
+        Ok(Self { entry, carrier, store })
+    }
+
+    /// Issue the native declaration shared by scalar emission and declaration preflight.
+    pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
+        let return_type = if self.store {
+            PlanType::Unit
+        } else {
+            self.carrier.clone()
+        };
+        ExternalFunction {
+            path: self.entry.into(),
+            type_arguments: Vec::new(),
+            parameters: vec![PlanType::U64, PlanType::Int, self.carrier.clone()],
+            return_type,
+            span: span.clone(),
+        }
     }
 }

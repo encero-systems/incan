@@ -190,7 +190,10 @@ pub fn api_type_alias_markdown(alias: &ApiTypeAlias) -> String {
             "pub type {}{} = {}",
             alias.name,
             format_type_params(&alias.type_alias.type_params),
-            format_type_ref(&alias.type_alias.target)
+            alias
+                .target_surface_type_name
+                .clone()
+                .unwrap_or_else(|| format_type_ref(&alias.type_alias.target))
         ),
         "public type alias",
         Vec::new(),
@@ -299,6 +302,7 @@ pub fn format_api_function_signature(function: &ApiFunction) -> String {
         &function.type_params,
         &function.params,
         &function.return_type,
+        function.return_surface_type_name.as_deref(),
         function.ownership.as_ref(),
     )
 }
@@ -310,6 +314,7 @@ pub(super) fn format_function_signature(
     type_params: &[TypeParamExport],
     params: &[ParamExport],
     return_type: &TypeRef,
+    return_surface: Option<&str>,
     ownership: Option<&crate::library_manifest::OwnershipExport>,
 ) -> String {
     let prefix = if is_async { "async def" } else { "def" };
@@ -317,7 +322,7 @@ pub(super) fn format_function_signature(
         "{prefix} {name}{}({}) -> {}{}",
         format_type_params(type_params),
         format_params(params),
-        format_type_ref(return_type),
+        return_surface.map_or_else(|| format_type_ref(return_type), str::to_owned),
         format_result_source(ownership, params)
     )
 }
@@ -338,7 +343,10 @@ pub fn format_api_method_signature(owner: &str, method: &ApiMethod) -> String {
         method.name,
         format_type_params(&method.type_params),
         params.join(", "),
-        format_type_ref(&method.return_type),
+        method
+            .return_surface_type_name
+            .clone()
+            .unwrap_or_else(|| format_type_ref(&method.return_type)),
         format_result_source(method.ownership.as_ref(), &method.params)
     )
 }
@@ -419,14 +427,82 @@ pub fn format_type_bound(bound: &TypeBoundExport) -> String {
 }
 
 /// Format a checked API parameter list.
+pub(crate) fn format_signature_parameters(params: &[TypeRef], mut render: impl FnMut(&TypeRef) -> String) -> String {
+    let mut entries = Vec::with_capacity(params.len());
+    let mut accepts_named_only = false;
+    for (index, parameter) in params.iter().enumerate() {
+        let TypeRef::SignatureParam {
+            name,
+            kind,
+            has_default,
+            is_mut,
+            inner,
+        } = parameter
+        else {
+            entries.push(render(parameter));
+            continue;
+        };
+        let prefix = match kind {
+            ParamKindExport::RestPositional => {
+                accepts_named_only = true;
+                "*"
+            }
+            ParamKindExport::RestKeyword => "**",
+            ParamKindExport::KeywordOnly if !accepts_named_only => {
+                entries.push("*".to_owned());
+                accepts_named_only = true;
+                ""
+            }
+            _ => "",
+        };
+        let name = name.as_ref().map_or_else(String::new, |name| format!("{name}: "));
+        let mutable = if *is_mut { "mut " } else { "" };
+        let default = if *has_default { " = ..." } else { "" };
+        entries.push(format!("{prefix}{mutable}{name}{}{default}", render(inner)));
+        if *kind == ParamKindExport::PositionalOnly
+            && !matches!(
+                params.get(index + 1),
+                Some(TypeRef::SignatureParam {
+                    kind: ParamKindExport::PositionalOnly,
+                    ..
+                })
+            )
+        {
+            entries.push("/".to_owned());
+        }
+    }
+    entries.join(", ")
+}
+
+/// Format a checked declaration's parameter list, including its materializable defaults.
 pub fn format_params(params: &[ParamExport]) -> String {
-    params.iter().map(format_param).collect::<Vec<_>>().join(", ")
+    let positional_end = params
+        .iter()
+        .rposition(|param| param.kind == ParamKindExport::PositionalOnly);
+    let mut previous = None;
+    let mut entries = Vec::with_capacity(params.len());
+    for (index, param) in params.iter().enumerate() {
+        if param.kind == ParamKindExport::KeywordOnly
+            && !matches!(
+                previous,
+                Some(ParamKindExport::KeywordOnly | ParamKindExport::RestPositional)
+            )
+        {
+            entries.push("*".to_owned());
+        }
+        entries.push(format_param(param));
+        if positional_end == Some(index) {
+            entries.push("/".to_owned());
+        }
+        previous = Some(param.kind);
+    }
+    entries.join(", ")
 }
 
 /// Format one checked API parameter, spelling its `mut` marker when the function type carries one.
 pub fn format_param(param: &ParamExport) -> String {
     let prefix = match param.kind {
-        ParamKindExport::Normal => "",
+        ParamKindExport::Normal | ParamKindExport::PositionalOnly | ParamKindExport::KeywordOnly => "",
         ParamKindExport::RestPositional => "*",
         ParamKindExport::RestKeyword => "**",
     };
@@ -453,7 +529,7 @@ pub fn format_type_ref(ty: &TypeRef) -> String {
         TypeRef::Function { params, return_type } => {
             format!(
                 "({}) -> {}",
-                params.iter().map(format_type_ref).collect::<Vec<_>>().join(", "),
+                format_signature_parameters(params, format_type_ref),
                 format_type_ref(return_type)
             )
         }
@@ -473,6 +549,7 @@ pub fn format_type_ref(ty: &TypeRef) -> String {
             format_type_ref(inner)
         ),
         TypeRef::MutParam { inner } => format!("mut {}", format_type_ref(inner)),
+        TypeRef::SignatureParam { .. } => format_signature_parameters(std::slice::from_ref(ty), format_type_ref),
         TypeRef::Ownership { mode, inner } => format!("{}[{}]", mode.as_str(), format_type_ref(inner)),
         TypeRef::RustPath { path } => format!("rust::{path}"),
         TypeRef::NativeUnion(native) => native

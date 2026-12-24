@@ -22,6 +22,7 @@ from driver_command import driver_command
 from files import make_directory, parse_json, read_json
 from json_fields import required_items, required_text
 from loaf_local_graph import unique
+from pub::incan_platform.native_source_evidence import fingerprint as source_fingerprint
 from observation import Ledger, trace
 from publication import publish_binary
 from source_graph_records import decode_scopes, encode_scopes
@@ -33,6 +34,7 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record
 
 const GRAPH_SCHEMA: str = "incan.oven.source-graph/2"
+const SOURCE_PROGRAM: str = "source-program"
 # The scopes one record keeps: a unit is asked for under its description before and after preparation.
 const RECORDED_SCOPES: int = 4
 
@@ -51,11 +53,13 @@ pub model SourceGraph:
 
 pub def graph_keyed(unit: UnitDescription) -> bool:
     """
-    Whether a unit is keyed by its source graph: a program or test unit compiled from its own entry alone.
+    Whether collection supplies the exact source inputs for a program, test, or generated shared project library.
 
     Additional program entries, vocabulary, contract models and C inputs read sources the entry's collection does not,
     so those units keep every source under their roots in their identity.
     """
+    if shared_library_graph(unit):
+        return true
     return (
         unit.kind in ["program", "test"]
         and len(unit.program_entries) == 0
@@ -66,6 +70,21 @@ pub def graph_keyed(unit: UnitDescription) -> bool:
         and len(unit.c_headers) == 0
         and len(unit.cloves) == 0
     )
+
+
+def shared_library_graph(unit: UnitDescription) -> bool:
+    """The generated shared project library uses the ordinary collection with no vocabulary root."""
+    return unit.kind == "library" and unit.program_checks and not unit.vocabulary and unit.vocab_entry is None
+
+
+def collection_scope(unit: UnitDescription, scope: str, mut project: Ledger) -> Result[str, str]:
+    """Invalidate a library graph when its candidate root paths change, without hashing excluded test contents."""
+    if not shared_library_graph(unit):
+        return Ok(scope)
+    files = project.sources(Path(unit.source_root), true)?
+    excluded = set(unit.excluded_sources)
+    candidates = [path for path in files if path not in excluded]
+    return Ok(scope + " " + source_fingerprint(sorted(candidates))?)
 
 
 pub def source_graph(
@@ -83,27 +102,28 @@ pub def source_graph(
     3. Otherwise the compiler collects the graph again, and it is recorded with the digests of what it read. A compiler
        that cannot report a graph leaves the unit on the listing, which covers every file the graph could name.
     """
-    # 1. Only a plain program or test unit is collected from its entry alone.
+    # 1. Use the collection's entry policy; a library also needs its current root inventory.
     if not graph_keyed(unit):
         return Ok(None)
+    selected_scope = collection_scope(unit, scope, project)?
     location = unit_graph_location(unit)
     # 2. Unchanged reads and still-absent lookups collect the same graph, and so do edits that keep each surface.
     for entry in recorded_entries(location):
-        if required_text(entry, "scope").unwrap_or("") != scope:
+        if required_text(entry, "scope").unwrap_or("") != selected_scope:
             continue
         if let Some(changed) = changed_reads(entry, project)?:
             graph = recorded_source_graph(entry)
             if len(changed) == 0:
                 return Ok(Some(graph))
             if surfaces_kept(unit, toolchain, location, graph, changed)?:
-                retain(location, scope, graph, project)?
+                retain(location, selected_scope, graph, project)?
                 return Ok(Some(graph))
         break
     # 3. The compiler names what its collection reads.
     match discovered(unit, toolchain, location)?:
         None => return Ok(None)
         Some(graph) =>
-            retain(location, scope, graph, project)?
+            retain(location, selected_scope, graph, project)?
             return Ok(Some(graph))
 
 
@@ -126,28 +146,35 @@ def unit_graph_location(unit: UnitDescription) -> Path:
     mut kind = unit.kind.clone()
     if kind == "program" and unit.package != "":
         if unit.project_library is None:
-            kind = "source-program"
+            kind = SOURCE_PROGRAM
         else:
             kind = "linked-program"
     return graph_location(unit.project_root, unit.profile, kind, unit.source)
 
 
 pub def recorded_reach(source: Path, profile: str) -> Option[SourceGraph]:
+    """Read the recorded source-only program reach after native selection."""
+    _, reach = recorded_program_reach(source, profile)
+    return reach
+
+
+pub def recorded_program_reach(source: Path, profile: str) -> tuple[bool, Option[SourceGraph]]:
     """
-    Every file the recorded graphs of the program at `source` read and every absent path they probed, under each
-    scope of its source-only graph. Without a readable record, the request captures the source root.
+    Find whether the program is standalone and which paths its recorded compiler graph read or probed absent.
 
     The program's project is the directory of the nearest `loaf.toml`, else the file's own, as its description
     finds it. A capture checks these paths itself, so their recorded digests are not consulted here.
     """
     mut project = source.parent()
-    mut kind = "program"
+    mut standalone = true
     for candidate in manifest_candidates(source):
         if candidate.is_file():
             project = candidate.parent()
-            kind = "source-program"
+            standalone = false
             break
-    return recorded_graph_reach(graph_location(project.0, profile, kind, source.0))
+    # Standalone units also have a package name derived from their source stem.
+    graph = recorded_graph_reach(graph_location(project.0, profile, SOURCE_PROGRAM, source.0))
+    return (standalone, graph)
 
 
 pub def recorded_linked_reach(project: Path, source: Path, profile: str) -> Option[SourceGraph]:
@@ -180,7 +207,7 @@ pub def recorded_imports(
     """
     if not graph_keyed(unit):
         return Ok(None)
-    match recorded_graph(unit_graph_location(unit), scope, project)?:
+    match recorded_graph(unit_graph_location(unit), collection_scope(unit, scope, project)?, project)?:
         Some(graph) => return Ok(graph.imports)
         None => return Ok(None)
 
@@ -329,6 +356,10 @@ def discovered(unit: UnitDescription, toolchain: Toolchain, location: Path) -> R
     match parse_json(decoded(output)):
         Ok(parsed) => report = parsed
         Err(_) => return Ok(None)
+    if shared_library_graph(unit):
+        # The previous compiler reports just the entry of a library. Only a library census can authorize its reach.
+        if let Err(_) = required_items(report, "roots"):
+            return unavailable(unit)
     mut read: list[str] = []
     mut absent: list[str] = []
     match (required_items(report, "read"), required_items(report, "absent")):

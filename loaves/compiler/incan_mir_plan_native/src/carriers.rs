@@ -7,14 +7,16 @@
 //! once, after the last append.
 
 use crate::body::{
-    BasicBlock, Callee, CalleeKind, Constant, FrozenValue, Operand, OperandKind, Place, Projection, RvalueKind,
-    StatementKind, TerminatorKind,
+    Callee, CalleeKind, Constant, FrozenValue, Operand, OperandKind, Place, Projection, RvalueKind, StatementKind,
+    TerminatorKind,
 };
+use crate::body_uses::NativeBodyUseIndex;
 use crate::nominal::{NominalKind, NominalRemap, folding_remap, remap_element, remap_leaf, remap_type, remap_types};
 use crate::plan::{
     EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericEnumDeclaration, GenericLayoutType,
     GenericModelDeclaration, ModelDeclaration, Plan, ZipCarrier,
 };
+use crate::types::PlanType;
 
 /// Name every carrier by its place in the plan's enum table, after the `sources` source enums.
 ///
@@ -32,16 +34,8 @@ pub fn fold_carrier_positions(mut plan: Plan, sources: i64) -> Result<Plan, Stri
             target: remap_type(&carrier.target, &mut remap)?,
         };
     }
-    fold_tables(
-        plan.functions
-            .iter_mut()
-            .filter(|slot| !slot.keeps_placement())
-            .map(FunctionSlot::make_mut),
-        &mut plan.models,
-        &mut plan.enums,
-        &mut plan.externals,
-        &mut remap,
-    )?;
+    fold_positioned_slots(&mut plan.functions, &mut remap)?;
+    fold_declaration_tables(&mut plan.models, &mut plan.enums, &mut plan.externals, &mut remap)?;
     for declaration in &mut plan.generic_models {
         fold_generic_model(declaration, &mut remap)?;
     }
@@ -59,7 +53,11 @@ pub fn fold_inventories(
     externals: &mut [ExternalFunction],
     sources: i64,
 ) -> Result<(), String> {
-    fold_tables(functions, models, enums, externals, &mut folding_remap(sources))
+    let mut remap = folding_remap(sources);
+    for function in functions {
+        fold_function(function, &mut remap, None)?;
+    }
+    fold_declaration_tables(models, enums, externals, &mut remap)
 }
 
 /// Fold the ordinary inventory, retaining slots whose checked products carry no nominal positions.
@@ -70,29 +68,61 @@ pub fn fold_function_slots(
     externals: &mut [ExternalFunction],
     sources: i64,
 ) -> Result<(), String> {
-    fold_tables(
-        functions
-            .iter_mut()
-            .filter(|slot| !slot.keeps_placement())
-            .map(FunctionSlot::make_mut),
-        models,
-        enums,
-        externals,
-        &mut folding_remap(sources),
-    )
+    let mut remap = folding_remap(sources);
+    fold_positioned_slots(functions, &mut remap)?;
+    fold_declaration_tables(models, enums, externals, &mut remap)
 }
 
-/// Fold every function, model, enum and external of a unit in place through one fold.
-fn fold_tables<'a>(
-    functions: impl IntoIterator<Item = &'a mut Function>,
+/// Place one requested native frame against the unit's already settled source enum prefix.
+pub fn fold_native_frame(function: &mut Function, source_enums: i64) -> Result<(), String> {
+    fold_function(function, &mut folding_remap(source_enums), None)
+}
+
+/// Place one checked executable and its external ABI equations. Index the selected effects during the same
+/// carrier fold so the native consumer can verify them without traversing the executable again.
+pub fn fold_native_product(
+    mut function: Function,
+    externals: &mut [ExternalFunction],
+    source_enums: i64,
+) -> Result<FunctionSlot, String> {
+    let mut remap = folding_remap(source_enums);
+    let mut uses = NativeBodyUseIndex::default();
+    fold_function(&mut function, &mut remap, Some(&mut uses))?;
+    for external in externals {
+        fold_external(external, &mut remap)?;
+    }
+    let slot = FunctionSlot::from(function);
+    slot.attach_native_uses(uses);
+    Ok(slot)
+}
+
+/// Place a declared ABI type independently of a native executable.
+pub fn fold_native_type(ty: &PlanType, source_enums: i64) -> Result<PlanType, String> {
+    remap_type(ty, &mut folding_remap(source_enums))
+}
+
+/// Place a declared callee against the same source enum prefix as its callable and executable.
+pub fn fold_native_callee(callee: &mut Callee, source_enums: i64) -> Result<(), String> {
+    fold_callee(callee, &mut folding_remap(source_enums))
+}
+
+/// Index the declaration uses during ordinary native placement, leaving a retained immutable placement untouched.
+fn fold_positioned_slots(functions: &mut [FunctionSlot], remap: &mut NominalRemap) -> Result<(), String> {
+    for slot in functions.iter_mut().filter(|slot| !slot.keeps_placement()) {
+        let mut uses = NativeBodyUseIndex::default();
+        fold_function(slot.make_mut(), remap, Some(&mut uses))?;
+        slot.attach_native_uses(uses);
+    }
+    Ok(())
+}
+
+/// Fold the ordered layout and external declarations after the unit's source enum prefix settles.
+fn fold_declaration_tables(
     models: &mut [ModelDeclaration],
     enums: &mut [EnumDeclaration],
     externals: &mut [ExternalFunction],
     remap: &mut NominalRemap,
 ) -> Result<(), String> {
-    for function in functions {
-        fold_function(function, remap)?;
-    }
     for model in models.iter_mut() {
         fold_model(model, remap)?;
     }
@@ -177,12 +207,19 @@ fn fold_layout(ty: &GenericLayoutType, remap: &mut NominalRemap) -> Result<Gener
         GenericLayoutType::SharedReference(referent) => {
             GenericLayoutType::SharedReference(Box::new(fold_layout(referent, remap)?))
         }
+        GenericLayoutType::CallableView(signature, exclusive) => {
+            GenericLayoutType::CallableView(collect(signature, |element| fold_layout(element, remap))?, *exclusive)
+        }
         GenericLayoutType::Parameter(_) => ty.clone(),
     })
 }
 
 /// Fold every carrier position in a function's signature, locals, blocks, loans and future callee.
-fn fold_function(function: &mut Function, remap: &mut NominalRemap) -> Result<(), String> {
+fn fold_function(
+    function: &mut Function,
+    remap: &mut NominalRemap,
+    mut uses: Option<&mut NativeBodyUseIndex>,
+) -> Result<(), String> {
     for parameter in &mut function.parameters {
         parameter.ty = remap_type(&parameter.ty, remap)?;
     }
@@ -190,8 +227,23 @@ fn fold_function(function: &mut Function, remap: &mut NominalRemap) -> Result<()
     for local in &mut function.locals {
         local.ty = remap_type(&local.ty, remap)?;
     }
-    for block in &mut function.blocks {
-        fold_block(block, remap)?;
+    let has_parameters = !function.parameters.is_empty();
+    let open = !function.open_parameters.is_empty();
+    for (position, block) in function.blocks.iter_mut().enumerate() {
+        let mut uses = uses.as_deref_mut();
+        for (index, statement) in block.statements.iter_mut().enumerate() {
+            if let StatementKind::Assign(target, value) = &mut statement.kind {
+                fold_place(target, remap)?;
+                fold_rvalue(&mut value.kind, remap)?;
+            }
+            if let Some(uses) = uses.as_deref_mut() {
+                uses.note_statement(position, index, &statement.kind);
+            }
+        }
+        fold_terminator(&mut block.terminator.kind, remap)?;
+        if let Some(uses) = uses {
+            uses.note_exit(position, &block.terminator.kind, has_parameters, open);
+        }
     }
     for loan in &mut function.generic_loans {
         loan.ty = remap_type(&loan.ty, remap)?;
@@ -200,17 +252,6 @@ fn fold_function(function: &mut Function, remap: &mut NominalRemap) -> Result<()
         fold_callee(callee, remap)?;
     }
     Ok(())
-}
-
-/// Fold only from the assignment and terminator fields that can name a carrier.
-fn fold_block(block: &mut BasicBlock, remap: &mut NominalRemap) -> Result<(), String> {
-    for statement in &mut block.statements {
-        if let StatementKind::Assign(target, value) = &mut statement.kind {
-            fold_place(target, remap)?;
-            fold_rvalue(&mut value.kind, remap)?;
-        }
-    }
-    fold_terminator(&mut block.terminator.kind, remap)
 }
 
 /// Fold the places, operands and callee a terminator holds while preserving control-flow edges.
@@ -248,6 +289,7 @@ fn fold_callee(callee: &mut Callee, remap: &mut NominalRemap) -> Result<(), Stri
         | CalleeKind::CallClosureOnce(types)
         | CalleeKind::CallBorrowingClosure(types)
         | CalleeKind::CallExclusiveClosure(types)
+        | CalleeKind::CallLendingClosure(types)
         | CalleeKind::CloneClosure(types)
         | CalleeKind::InstallPanicHook(types) => *types = remap_types(types, remap)?,
         CalleeKind::SpawnGenerator(_, leaf, _)
@@ -297,6 +339,7 @@ fn fold_rvalue(kind: &mut RvalueKind, remap: &mut NominalRemap) -> Result<(), St
         }
         RvalueKind::Array(operands)
         | RvalueKind::Model(_, operands)
+        | RvalueKind::OpenModel(_, operands)
         | RvalueKind::Tuple(operands)
         | RvalueKind::Range(operands) => fold_operands(operands, remap)?,
         RvalueKind::Enum(owner, _, operands) => {

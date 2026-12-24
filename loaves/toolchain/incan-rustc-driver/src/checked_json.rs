@@ -4,11 +4,13 @@ use crate::{
     ast_build::{RUST_CONVERT_TRY_FROM_SYMBOL, ident},
     declarations,
     error::PlanError,
-    plan::{Carrier, ModelDeclaration, Plan, PlanType},
+    native_declarations::DeclarationInputs,
+    plan::{Carrier, ModelDeclaration, PlanType},
 };
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::traits::{self, TraitId};
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, decode_incan_symbol_identity};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, decode_emitted_symbol};
 use rustc_ast as ast;
 use rustc_span::{Span, Symbol};
 use thin_vec::{ThinVec, thin_vec};
@@ -77,7 +79,7 @@ fn name_token(name: &str, span: Span) -> ast::tokenstream::AttrTokenTree {
 }
 
 /// Require a unique owned-string root and the exact standard Result carrying this model before injecting a header.
-pub(crate) fn validate_roots(plan: &Plan) -> Result<(), PlanError> {
+pub(crate) fn validate_roots(plan: &DeclarationInputs<'_>) -> Result<(), PlanError> {
     for (index, model) in plan
         .models
         .iter()
@@ -100,7 +102,7 @@ pub(crate) fn validate_roots(plan: &Plan) -> Result<(), PlanError> {
 
 /// Source conversion authenticates its checked SDK trait and planned root. Source trait calls already dispatch to
 /// that Incan root; this contract grants no Rust trait header, unlike serde's native String ingress.
-pub(crate) fn validate_source_roots(plan: &Plan) -> Result<(), PlanError> {
+pub(crate) fn validate_source_roots(plan: &DeclarationInputs<'_>) -> Result<(), PlanError> {
     for (index, model) in plan.models.iter().enumerate() {
         if model.string_conversion_root.is_empty() && model.string_conversion_trait.is_empty() {
             continue;
@@ -126,21 +128,24 @@ fn is_source_conversion_trait(path: &str) -> bool {
     let Some((_, item)) = path.split_once("::") else {
         return false;
     };
-    let Ok(Some(identity)) = decode_incan_symbol_identity(item) else {
+    let Ok(Some(identity)) = decode_emitted_symbol(item) else {
         return false;
     };
     identity.kind == SemanticSourceTargetKind::Trait
         && identity.namespace == SymbolNamespace::OrdinaryLexical
-        && identity.scope_discriminant.is_none()
+        && matches!(
+            identity.location,
+            incan_semantics_core::stable_identity::StableDeclarationLocation::ModuleLevel
+        )
         && identity.declaration_name == traits::as_str(TraitId::TryFrom)
         && matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
-            if library == "incan_stdlib_primitives" && module_path == &["traits", "convert"])
-        && incan_semantics_core::body_ir::loaf_item_path(&identity).as_deref() == Some(path)
+            if library == STDLIB_PRIMITIVES_LOAF && module_path == &["traits", "convert"])
+        && incan_semantics_core::body_ir::loaf_symbol_path(&identity).as_deref() == Some(path)
 }
 
-/// Share only the owned input and standard Result geometry; each header policy validates its own selection first.
+/// Share only the owned input and standard Result geometry. The forwarding root has crate-local access to the slot.
 fn validate_string_root(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     index: usize,
     model: &ModelDeclaration,
     name: &str,
@@ -151,22 +156,19 @@ fn validate_string_root(
         reason: reason.into(),
     };
     let owner = i64::try_from(index).map_err(|_| invalid())?;
-    let mut roots = plan.functions.iter().filter(|function| function.name == name);
-    let root = roots.next().ok_or_else(invalid)?;
-    if roots.next().is_some()
-        || !model.library_item.is_empty()
+    // The preflight caller checked that every callable name is unique before it admits conversion roots.
+    let root = plan.function(name).ok_or_else(invalid)?;
+    if !model.library_item.is_empty()
         || model.fields.len() != 1
         || model.fields[0].name != "0"
-        || model.field_public != [true]
+        || model.field_public.len() != 1
         || root.parameters.len() != 1
         || root.parameters[0].ty != PlanType::String
-        || root.locals.len() < 2
-        || root.locals[0].ty != root.return_type
-        || root.locals[1].ty != PlanType::String
+        || root.leading_slots != [Some(root.return_type), Some(&PlanType::String)]
     {
         return Err(invalid());
     }
-    let PlanType::Enum(result_index, result_name) = &root.return_type else {
+    let PlanType::Enum(result_index, result_name) = root.return_type else {
         return Err(invalid());
     };
     let result = usize::try_from(*result_index)

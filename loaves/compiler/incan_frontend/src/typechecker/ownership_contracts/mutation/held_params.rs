@@ -161,7 +161,7 @@ impl TypeChecker {
             Expr::Call(callee, _, args) if self.callee_constructs_a_value(callee) => {
                 self.refuse_mut_params_passed_in(args);
             }
-            Expr::MethodCall(base, variant, _, args) if self.names_an_enum_variant(base, variant) => {
+            Expr::MethodCall(base, variant, _, args) if self.names_enum_variant(base, variant) => {
                 self.refuse_mut_params_passed_in(args);
             }
             Expr::Match(scrutinee, arms) => {
@@ -216,18 +216,7 @@ impl TypeChecker {
                         )
                     })
             }
-            Expr::Field(base, variant) => self.names_an_enum_variant(base, variant),
-            _ => false,
-        }
-    }
-
-    /// Return whether `base.variant` names a variant of an enum, which `Wrap.Held(...)` constructs.
-    pub(super) fn names_an_enum_variant(&self, base: &Spanned<Expr>, variant: &str) -> bool {
-        match &base.node {
-            Expr::Ident(name) => self.lookup_symbol(name).is_some_and(|symbol| match &symbol.kind {
-                SymbolKind::Type(TypeInfo::Enum(info)) => info.variants.iter().any(|known| known == variant),
-                _ => false,
-            }),
+            Expr::Field(base, variant) => self.names_enum_variant(base, variant),
             _ => false,
         }
     }
@@ -289,16 +278,27 @@ impl TypeChecker {
     /// The call counts unless every declaration it may run only reads its receiver ([`Self::method_receiver_change`]):
     /// a method the checker cannot classify, including one it cannot resolve, may change the receiver, so an argument
     /// for the parameter is never silently copied when it would matter. A method of a `Generator` advances it.
+    /// A selected Rust signature supplies the passing mode of the authored place through its first dereference, if any.
     pub(in crate::typechecker) fn note_mut_param_method_call(
         &mut self,
         receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         method: &str,
+        span: Span,
     ) {
         if place_root_name(receiver).is_none_or(|root| self.view_source_of(root).is_none()) {
             return;
         }
-        match self.method_receiver_change(receiver_ty, method, receiver.span) {
+        let native_receiver = self.type_info.rust.checked_calls.get(&span).and_then(|call| {
+            let first = call.receiver_adjustments.first().unwrap_or(call);
+            first.has_receiver.then_some(first.parameters.first()).flatten()
+        });
+        let change = match native_receiver.map(|parameter| &parameter.ty) {
+            Some(ResolvedType::Ref(_)) => ReceiverChange::Reads,
+            Some(ResolvedType::RefMut(_)) => ReceiverChange::Changes,
+            _ => self.method_receiver_change(receiver_ty, method, receiver.span),
+        };
+        match change {
             ReceiverChange::Reads => {}
             ReceiverChange::Changes => self.note_place_change(receiver, true),
             ReceiverChange::Unknown => self.note_place_change(receiver, false),

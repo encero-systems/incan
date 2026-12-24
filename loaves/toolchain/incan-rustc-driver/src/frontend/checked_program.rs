@@ -10,6 +10,8 @@ use super::{
     validate_module_declarations,
 };
 use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
 mod attempt;
 pub(super) mod executable_diagnostics;
@@ -17,6 +19,7 @@ mod inheritance;
 mod library_sources;
 mod resident_layouts;
 mod source_metadata;
+pub(super) use attempt::CollectedAttempt;
 use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
 pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata};
@@ -24,8 +27,8 @@ pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata}
 /// Recover the declaration that supplies each generated member reachable from the program.
 ///
 /// Checked bodies retain the checker's ownership facts. A whole admitted namespace retains its package roots and
-/// Body IR but drops transient type information. The linked value enum already admitted for one of those roots
-/// supplies the exact owner of its generated `from_value` member.
+/// Body IR but drops transient type information. Its authenticated package roots already supply the nominal
+/// declarations for generated storage shapes and value-enum constructors.
 fn retained_generated_member_owners<'a>(
     modules: &[ParsedModule],
     analysis: &'a CompilationAnalysis,
@@ -40,10 +43,33 @@ fn retained_generated_member_owners<'a>(
             remember_generated_member_owner(&mut owners, member.clone(), owner)?;
         }
     }
-    for declaration in linked.iter().flat_map(|module| &module.value_enum_declarations) {
-        let owner = &declaration.canonical;
-        let member = owner.generated_member("from_value", SemanticSourceTargetKind::Method);
-        remember_generated_member_owner(&mut owners, member, owner)?;
+    let shape = magic_methods::as_str(MagicMethodId::Shape);
+    for module in linked {
+        let stored_owners = module
+            .nominal_declarations
+            .iter()
+            .map(|declaration| &declaration.canonical)
+            .filter(|identity| {
+                matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Newtype
+                )
+            })
+            .chain(
+                module
+                    .enum_declarations
+                    .iter()
+                    .map(|declaration| &declaration.canonical),
+            );
+        for owner in stored_owners {
+            let member = owner.generated_member(shape, SemanticSourceTargetKind::Method);
+            remember_generated_member_owner(&mut owners, member, owner)?;
+        }
+        for declaration in &module.value_enum_declarations {
+            let owner = &declaration.canonical;
+            let member = owner.generated_member("from_value", SemanticSourceTargetKind::Method);
+            remember_generated_member_owner(&mut owners, member, owner)?;
+        }
     }
     Ok(owners)
 }
@@ -105,10 +131,14 @@ fn retained_body_call_requirements<'a>(
         } else {
             for body in &module.bodies {
                 super::namespace_preparation::find_checked_call(&body.block.stmts, &mut |callee, _| {
-                    if let Callee::Function(CallableTarget::Named(target)) = callee
-                        && let Some(identity) = &target.canonical
-                    {
-                        retain(identity);
+                    match callee {
+                        Callee::Function(CallableTarget::Named(target)) => {
+                            if let Some(identity) = &target.canonical {
+                                retain(identity);
+                            }
+                        }
+                        Callee::ProviderOperation(plan) => retain(&plan.operation),
+                        _ => {}
                     }
                     None::<()>
                 });
@@ -133,39 +163,62 @@ pub(super) fn retain_native_type_identities(modules: &mut [BodyIrModule], native
             .iter_mut()
             .flat_map(|module| module.bodies.iter_mut())
             .map(|body| &mut body.named_type_identities),
-        &identities,
+        identities,
     );
 }
 
-/// Add each missing identity to the bodies' shared identity maps. A map that already names every identity is kept,
-/// and the maps that were one shared map stay one shared extension: this runs again on every runtime resolution, and
-/// a private copy per body of a module-wide map multiplied the checked program.
+/// Extend each existing allocation once and share its incoming native bindings with every other checked scope.
 fn extend_shared_identities<'a>(
     maps: impl Iterator<Item = &'a mut incan_semantics_core::body_ir::SharedIdentities>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: BTreeMap<String, CanonicalSymbolId>,
 ) {
-    // Keyed by the shared map's address; holding the original keeps that address from being reused while it is a key.
-    let mut extended = std::collections::HashMap::new();
-    for map in maps {
-        if identities.keys().all(|name| map.contains_key(name)) {
-            continue;
-        }
-        // A map no other body or copy holds is extended in place.
-        if let Some(owned) = std::sync::Arc::get_mut(map) {
-            for (name, identity) in identities {
-                owned.entry(name.clone()).or_insert_with(|| identity.clone());
-            }
-            continue;
-        }
-        let (_, shared) = extended.entry(std::sync::Arc::as_ptr(map)).or_insert_with(|| {
-            let mut copy = map.as_ref().clone();
-            for (name, identity) in identities {
-                copy.entry(name.clone()).or_insert_with(|| identity.clone());
-            }
-            (std::sync::Arc::clone(map), std::sync::Arc::new(copy))
-        });
-        *map = std::sync::Arc::clone(shared);
+    use incan_semantics_core::body_ir::IdentityScope;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    if identities.is_empty() {
+        return;
     }
+    let incoming = Arc::new(identities);
+    // Retaining the originals keeps their addresses valid while they are memo keys.
+    let mut extended = HashMap::new();
+    let mut native_tables = HashMap::new();
+    for scope in maps {
+        let (_, shared) = extended.entry(Arc::as_ptr(scope)).or_insert_with(|| {
+            if incoming.keys().all(|name| scope.contains_key(name)) {
+                return (Arc::clone(scope), Arc::clone(scope));
+            }
+            let native = match scope.native_bindings() {
+                None => Arc::clone(&incoming),
+                Some(previous) => {
+                    let (_, combined) = native_tables.entry(Arc::as_ptr(previous).addr()).or_insert_with(|| {
+                        let combined = combine_native_identities(previous, &incoming);
+                        (Arc::clone(previous), combined)
+                    });
+                    Arc::clone(combined)
+                }
+            };
+            (Arc::clone(scope), IdentityScope::with_native(scope, native))
+        });
+        scope.clone_from(shared);
+    }
+}
+
+/// Keep earlier native choices when one runtime resolution brings additional names into the same unit.
+fn combine_native_identities(
+    previous: &std::sync::Arc<BTreeMap<String, CanonicalSymbolId>>,
+    incoming: &BTreeMap<String, CanonicalSymbolId>,
+) -> std::sync::Arc<BTreeMap<String, CanonicalSymbolId>> {
+    if incoming.keys().all(|name| previous.contains_key(name)) {
+        return std::sync::Arc::clone(previous);
+    }
+    let mut combined = previous.as_ref().clone();
+    for (name, identity) in incoming {
+        if !combined.contains_key(name) {
+            combined.insert(name.clone(), identity.clone());
+        }
+    }
+    std::sync::Arc::new(combined)
 }
 
 /// Retain canonical declarations for calls introduced by native lowering.
@@ -186,7 +239,7 @@ pub(super) fn runtime_declarations(
 > {
     let mut bindings = Vec::new();
     let mut scopes = Vec::new();
-    for package in ["incan_native_runtime", "incan_stdlib_primitives"] {
+    for package in ["incan_native_runtime", STDLIB_PRIMITIVES_LOAF] {
         if let Some(local) = local.filter(|manifest| manifest.name == package) {
             bindings.extend(incan_frontend::library_manifest::executable_surface::runtime_bindings(
                 local,
@@ -214,12 +267,11 @@ pub(super) fn runtime_declarations(
 /// relative to the file, so they resolve in the same project-relative namespace as authored imports.
 pub(crate) fn collect_test_entries(
     path: &Path,
-    sources: Vec<(PathBuf, String)>,
+    sources: &std::collections::HashMap<PathBuf, String>,
     session: &CompilationSession,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let segments = incan_driver::modules::entry_module_segments(session, path);
-    let overlay: std::collections::HashMap<PathBuf, String> = sources.into_iter().collect();
-    incan_driver::modules::collect_document_modules(path.to_path_buf(), session, segments, &overlay)
+    incan_driver::modules::collect_document_modules(path.to_path_buf(), session, segments, sources)
 }
 
 /// Merge lowering witnesses from independent accepted products while refusing disagreement for one compiler owner.
@@ -302,25 +354,92 @@ pub(super) fn checked_modules(
     rust: &RustFactsSetup,
     resident: bool,
     receipt: &RefusalReceipt,
-    mut graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
+    graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
     graph_body_output: Option<PathBuf>,
     collect_codegraph: bool,
     inspection: bool,
 ) -> Result<CheckedProgram, String> {
+    check_collected_modules(
+        unit,
+        rust,
+        resident,
+        receipt,
+        graph_body_records,
+        graph_body_output,
+        collect_codegraph,
+        inspection,
+        None,
+        None,
+    )
+}
+
+/// Open the ordinary compilation's authored modules before Rust expansion. The resulting session keeps the
+/// parsed modules, source captures, and admitted dependencies for the body checker.
+pub(super) fn collect_mixed_sources(
+    unit: &UnitDescription,
+    rust: &RustFactsSetup,
+    resident: bool,
+    receipt: &RefusalReceipt,
+    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+    test_layout: Option<&crate::test_unit::TestLayout>,
+) -> Result<CollectedAttempt, String> {
+    attempt::collect_mixed_sources(
+        &AttemptRequest {
+            unit,
+            rust,
+            resident,
+            receipt,
+            graph_body_output: None,
+            rust_lookup_capture: None,
+            collect_codegraph: false,
+            inspection: false,
+            checked_metadata: false,
+            test_layout,
+        },
+        graph_body_records,
+    )
+}
+
+/// Check retained source modules against the same dependency inputs as ordinary compilation. If checked records
+/// reopen a module, the next attempt keeps the same resolved Rust header set.
+pub(super) fn check_collected_modules(
+    unit: &UnitDescription,
+    rust: &RustFactsSetup,
+    resident: bool,
+    receipt: &RefusalReceipt,
+    mut graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
+    graph_body_output: Option<PathBuf>,
+    collect_codegraph: bool,
+    inspection: bool,
+    collected: Option<CollectedAttempt>,
+    test_layout: Option<&crate::test_unit::TestLayout>,
+) -> Result<CheckedProgram, String> {
+    // A library's owner census has no Rust lookup rows; a library compiled with records publishes them as a
+    // program does.
+    let records = unit.kind != UnitKind::Library || !graph_body_records.is_empty();
+    let rust_lookup_capture = (graph_body_output.is_some() && records && unit.graph_rust_records.is_some())
+        .then(incan_frontend::loaf_index::RustLookupCapture::default);
     let request = AttemptRequest {
         unit,
         rust,
         resident,
         receipt,
         graph_body_output,
+        rust_lookup_capture,
         collect_codegraph,
         inspection,
         checked_metadata: false,
+        test_layout,
     };
     let mut prior_body_evaluations = 0usize;
+    let mut collected = collected.map(|sources| sources.bind_local_headers(rust));
     loop {
-        let (attempt, warnings) = capture_warning_output(|| checked_attempt(&request, &graph_body_records));
-        if !matches!(&attempt, Ok(CheckedAttempt::Reopen(..))) {
+        let (attempt, warnings) =
+            capture_warning_output(|| checked_attempt(&request, &graph_body_records, collected.take()));
+        if !matches!(
+            &attempt,
+            Ok(CheckedAttempt::Reopen(..) | CheckedAttempt::ReopenNamespaces(..))
+        ) {
             for warning in warnings {
                 emit_warning_output(warning);
             }
@@ -329,6 +448,10 @@ pub(super) fn checked_modules(
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
                 return Ok(program);
+            }
+            CheckedAttempt::ReopenNamespaces(sources, body_evaluations) => {
+                prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
+                graph_body_records.reopen_namespace_headers(sources)?;
             }
             CheckedAttempt::Reopen(changes, current, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
@@ -342,14 +465,17 @@ pub(super) fn checked_modules(
 /// Move the texts that the checker read from this capture after lowering has finished with source diagnostics.
 pub(super) fn take_captured_texts(program: &mut CheckedProgram) -> BTreeMap<String, String> {
     let mut captured = std::mem::take(&mut program.captured_source_paths);
-    if captured.is_empty() {
+    let documentation = &program.native_documentation;
+    if captured.is_empty() && documentation.is_empty() {
         return BTreeMap::new();
     }
     program
         .files
         .iter()
         .zip(&mut program.sources)
-        .filter_map(|(file, text)| captured.remove(file).then(|| (file.clone(), std::mem::take(text))))
+        .filter_map(|(file, text)| {
+            (captured.remove(file) || documentation.contains_key(file)).then(|| (file.clone(), std::mem::take(text)))
+        })
         .collect()
 }
 
@@ -417,6 +543,13 @@ pub(super) struct RetainedNamespaceBody {
     callables: std::ops::Range<usize>,
     entry_union_count: Option<usize>,
     rust_layouts: AuthoredRustLayouts,
+}
+
+impl RetainedNamespaceBody {
+    /// Identify the authored module whose full decoded body returns to the resident checker.
+    pub(super) fn authored_offset(&self) -> usize {
+        self.offset
+    }
 }
 
 /// A restored module can return its exact compiled Body IR once planning drops the invocation's native context.
@@ -681,7 +814,7 @@ pub(super) fn rust_value_modules(
 mod shared_identity_tests {
     use super::{BTreeMap, CanonicalSymbolId, SemanticSourceTargetKind, extend_shared_identities};
     use incan_semantics_core::HirSourceSpan;
-    use incan_semantics_core::body_ir::SharedIdentities;
+    use incan_semantics_core::body_ir::{IdentityScope, SharedIdentities};
     use std::sync::Arc;
 
     /// One canonical model identity for a fixture map entry.
@@ -698,29 +831,52 @@ mod shared_identity_tests {
     /// is kept as it is, so a repeated runtime resolution adds no private copy per body.
     #[test]
     fn shared_identity_maps_stay_shared_when_extended() -> Result<(), Box<dyn std::error::Error>> {
-        let module_wide: SharedIdentities = Arc::new(BTreeMap::from([("Owned".to_owned(), identity("Owned"))]));
-        let complete: SharedIdentities = Arc::new(BTreeMap::from([("Native".to_owned(), identity("Native"))]));
+        let module_wide: SharedIdentities =
+            IdentityScope::share(BTreeMap::from([("Owned".to_owned(), identity("Owned"))]));
+        let complete: SharedIdentities =
+            IdentityScope::share(BTreeMap::from([("Native".to_owned(), identity("Native"))]));
         let mut maps = vec![
             Arc::clone(&module_wide),
             Arc::clone(&module_wide),
             Arc::clone(&complete),
+            IdentityScope::share(BTreeMap::from([("Other".to_owned(), identity("Other"))])),
         ];
         let native = BTreeMap::from([("Native".to_owned(), identity("Native"))]);
 
-        extend_shared_identities(maps.iter_mut(), &native);
+        extend_shared_identities(maps.iter_mut(), native);
 
-        let [first, second, kept] = &maps[..] else {
-            return Err("the fixture holds three maps".into());
+        let [first, second, kept, other] = &maps[..] else {
+            return Err("the fixture holds four maps".into());
         };
         assert!(
             Arc::ptr_eq(first, second),
             "bodies that shared one map received private copies"
         );
         assert!(first.contains_key("Owned") && first.contains_key("Native"));
+        let first_native = first.get("Native").ok_or("missing first native identity")?;
+        let other_native = other.get("Native").ok_or("missing other native identity")?;
+        assert!(std::ptr::eq(first_native, other_native));
+        let original_native = first_native.clone();
         assert!(
             Arc::ptr_eq(kept, &complete),
             "a map that already named every identity was copied"
         );
+        extend_shared_identities(
+            maps.iter_mut(),
+            BTreeMap::from([
+                ("Native".to_owned(), identity("Rebound")),
+                ("Next".to_owned(), identity("Next")),
+            ]),
+        );
+        let [first, second, kept, other] = &maps[..] else {
+            return Err("the fixture holds four maps".into());
+        };
+        assert!(Arc::ptr_eq(first, second));
+        assert_eq!(first.get("Native"), Some(&original_native));
+        assert_eq!(kept.get("Native"), complete.get("Native"));
+        let first_next = first.get("Next").ok_or("missing first follow-up identity")?;
+        let other_next = other.get("Next").ok_or("missing other follow-up identity")?;
+        assert!(std::ptr::eq(first_next, other_next));
         Ok(())
     }
 }
@@ -798,6 +954,10 @@ mod tests {
         let (callables, start) = retain_linked_loaf_declarations(&mut modules, 1, 1);
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
+            pending_graph_output: None,
+            native_meanings: Default::default(),
+            signature_documentation: None,
+            native_documentation: Default::default(),
             body_evaluations: 0,
             rebound_calls: Default::default(),
             retained_namespaces: vec![
@@ -833,6 +993,7 @@ mod tests {
                 package_versions: Default::default(),
                 diagnostics: Default::default(),
                 layout_admissions: Default::default(),
+                checked_callables: Default::default(),
                 package: String::new(),
                 layout_modules: Vec::new(),
             },
@@ -841,10 +1002,12 @@ mod tests {
             sources: Vec::new(),
             files: Vec::new(),
             captured_source_paths: Default::default(),
+            authored_declaration_sources: Default::default(),
             reached_loaves: Default::default(),
             manifest: None,
             graph: None,
             tests: Vec::new(),
+            capabilities: Vec::new(),
         };
         return_retained_namespaces(&mut program, &GraphBodyRecords::default());
         assert!(program.modules[2].loaf_callables.is_empty());

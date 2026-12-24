@@ -76,7 +76,7 @@ fn assert_metadata_publication(
     Ok(())
 }
 
-/// Admit the real SDK metadata declaration before checking a source helper that obtains it without an import.
+/// Admit the SDK-shaped metadata fixture before checking a source helper that obtains it without an import.
 fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModule), Box<dyn std::error::Error>> {
     use crate::api_metadata::{
         CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
@@ -87,8 +87,8 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     use crate::loaf_index::LoafIndex;
     use std::sync::Arc;
 
-    let sdk = include_str!("../../../../../stdlib/primitives/src/primitives/reflection.incn");
-    let facade = include_str!("../../../../../stdlib/primitives/src/reflection.incn");
+    let sdk = include_str!("../../../tests/fixtures/field_metadata/field_info.incn");
+    let facade = include_str!("../../../tests/fixtures/field_metadata/reflection_facade.incn");
     let tokens = crate::lexer::lex(sdk).map_err(|errors| format!("{errors:?}"))?;
     let declaration = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let tokens = crate::lexer::lex(facade).map_err(|errors| format!("{errors:?}"))?;
@@ -101,7 +101,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         (vec!["reflection".to_owned()], &facade),
     ] {
         let mut declaring = TypeChecker::new();
-        declaring.set_current_package_identity(Some("incan_stdlib_primitives".into()));
+        declaring.set_current_package_identity(Some("std/primitives".into()));
         declaring.set_current_module_path(Some(module_path.clone()));
         if module_path == owner_path {
             declaring
@@ -123,16 +123,19 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;
-    let mut manifest = LibraryManifest::new("incan_stdlib_primitives", "0.6.0");
-    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
-        "incan_stdlib_primitives",
-        &api,
-        &checked_exports,
-    )?;
+    let mut manifest = LibraryManifest::new("std/primitives", "0.6.0");
+    manifest
+        .contract_metadata
+        .identity_graph
+        .extend_checked_api_exports("std/primitives", &api, &checked_exports)?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join("incan_stdlib_primitives.incnlib"))?;
-    let entry = LoafIndex::standard("incan_stdlib_primitives", directory.path())?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem("std/primitives"))),
+    )?;
+    let entry = LoafIndex::standard("std/primitives", directory.path())?;
     let mut checker = TypeChecker::new();
     checker.set_current_package_identity(Some("metadata".into()));
     checker.set_current_module_path(Some(Vec::new()));
@@ -150,6 +153,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         registry_package: None,
         library_package: Some("metadata"),
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     Ok((facts, module))

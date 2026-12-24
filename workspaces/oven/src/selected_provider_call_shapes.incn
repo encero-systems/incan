@@ -1,5 +1,7 @@
 """Select checked interop witnesses from the same provider Facts the ordinary executable links."""
 
+from rust::incan_authority import SymbolOrigin
+from rust::incan_semantics_core import decode_checked_declaration_identity
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::internal_models import CompiledBodyDependencyRead
@@ -10,18 +12,19 @@ from compiler_source_projection import SourceFamily
 from compiler_graph_records import decode_record_key
 from provider_call_shapes import provider_call_shape_digest, read_provider_call_shapes
 from unit import UnitDescription
+from unit_freshness import fingerprint
 from pub::incan_platform.error_text import store_result
 
 
 pub model ProviderCallShape:
-    """A checked provider owner and the digest of its canonical interop fields."""
+    """One exact provider binding or checked interop witness."""
 
     pub key: RecordKey
     pub digest: bytes
 
 
 pub model ProviderCallShapeSelection:
-    """Captured shape values and prior values a narrower capture cannot reuse."""
+    """Selected provider bindings and call shapes, with any shapes a narrower capture cannot reuse."""
 
     pub values: Dict[str, ProviderCallShape] = {}
     pub uncaptured: Dict[str, RecordKey] = {}
@@ -31,10 +34,10 @@ pub def selected_provider_call_shapes(
     unit: UnitDescription, modules: Borrowed[Dict[str, tuple[str, str]]],
 ) -> Result[ProviderCallShapeSelection, str]:
     """Read each reached immutable member once and bind its owners to this request's authored source identities."""
-    mut shapes: Dict[str, ProviderCallShape] = {}
-    if len(unit.provider_call_shapes) == 0 or len(modules) == 0:
-        return Ok(ProviderCallShapeSelection())
     origin = source_origin(unit)
+    mut shapes = selected_provider_bindings(unit, origin)?
+    if len(unit.provider_call_shapes) == 0 or len(modules) == 0:
+        return Ok(ProviderCallShapeSelection(values=shapes))
     mut layouts: set[str] = set()
     for loaf in unit.loaves:
         if loaf.dir in layouts or loaf.dir not in unit.provider_call_shapes:
@@ -55,6 +58,23 @@ pub def selected_provider_call_shapes(
                 return Err(f"selected providers publish two checked call shapes for {loaf.name}:{module}:{owner.identity}")
             shapes[slot] = ProviderCallShape(key=key, digest=provider_call_shape_digest(owner)?)
     return Ok(ProviderCallShapeSelection(values=shapes))
+
+
+def selected_provider_bindings(unit: UnitDescription, origin: str) -> Result[Dict[str, ProviderCallShape], str]:
+    """Record each selected package's aliases and declaring registry once, independently of its artifact bytes."""
+    mut aliases: Dict[str, list[str]] = {}
+    for loaf in unit.loaves:
+        if loaf.is_dependency():
+            registry = loaf.registry_id.unwrap_or("")
+            if loaf.name not in aliases:
+                aliases[loaf.name] = []
+            aliases[loaf.name].append(f"{loaf.key}\t{registry}")
+    mut records: Dict[str, ProviderCallShape] = {}
+    for package in aliases.keys():
+        key = provider_binding_key(origin, package)
+        digest = fingerprint(sorted(aliases[package]))?.encode("utf-8")
+        records[encode_record_key(key)?] = ProviderCallShape(key=key, digest=digest)
+    return Ok(records)
 
 
 def captured_provider_module(
@@ -98,6 +118,14 @@ pub def stage_provider_call_shapes(
             continue
         stage_delete(prepared, previous)
         changed.append(key)
+    bindings = f"{SourceFamily.ProviderBinding.value()}\t{IDENTITY_PROFILE}\t{origin}\t"
+    for previous in store_result(keys_with_prefix(selected, bindings))?:
+        if previous not in shapes.values:
+            removed = decode_record_key(previous).map_err(
+                (_) => "the selected graph contains a malformed provider binding key",
+            )?
+            stage_delete(prepared, previous)
+            changed.append(removed)
     for slot in shapes.values.keys():
         shape = shapes.values[slot]
         if store_result(get(selected, slot))? != Some(shape.digest):
@@ -106,18 +134,38 @@ pub def stage_provider_call_shapes(
     return Ok(changed)
 
 
-pub def dependency_call_shape_key(
+pub def dependency_provider_keys(
     shapes: Borrowed[ProviderCallShapeSelection], origin: str, dependency: CompiledBodyDependencyRead,
-) -> Result[Option[RecordKey], str]:
-    """Use the selected witness only for the exact package, module and checked declaration reported by the caller."""
+) -> Result[list[RecordKey], str]:
+    """Bind the selected package and the exact declaration shape a checked owner consumed."""
+    mut reads: list[RecordKey] = []
     if let Some(package) = dependency.package:
+        binding = provider_binding_key(origin, package)
+        if encode_record_key(binding)? in shapes.values:
+            reads.append(binding)
         key = provider_call_shape_key(origin, package, dependency.module, dependency.identity)
         slot = encode_record_key(key)?
         if slot in shapes.uncaptured:
             return Err(f"checked dependency {package}:{dependency.module}:{dependency.identity} is outside the current capture")
         if slot in shapes.values:
-            return Ok(Some(key))
-    return Ok(None)
+            reads.append(key)
+    return Ok(reads)
+
+
+pub def namespace_provider_bindings(origin: str, roots: Borrowed[list[str]]) -> Result[list[RecordKey], str]:
+    """Name the package bindings required by the checked namespace's canonical roots, including nominal layouts."""
+    mut packages: set[str] = set()
+    for root in roots:
+        if let Some(identity) = decode_checked_declaration_identity(root).map_err((error) => str(error))?:
+            match identity.origin:
+                SymbolOrigin.Package(library=library, module_path=_path) => packages.add(library)
+                _ => pass
+    return Ok([provider_binding_key(origin, package) for package in sorted([name for name in packages])])
+
+
+def provider_binding_key(origin: str, package: str) -> RecordKey:
+    """Name one canonical provider's binding in its consumer's graph."""
+    return body_key(SourceFamily.ProviderBinding.value(), origin, package, "package", "")
 
 
 pub def provider_call_shape_key(origin: str, package: str, module: str, identity: str) -> RecordKey:

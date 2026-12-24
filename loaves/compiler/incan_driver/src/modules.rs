@@ -16,6 +16,7 @@ use crate::diagnostics::{CliDiagnosticFailure, render_module_warnings};
 use crate::error::CliResult;
 use crate::session::CompilationSession;
 use crate::sources::{read_captured_source, read_source_for_diagnostics};
+use crate::unit::UnitKind;
 use incan_frontend::ast::{Declaration, ImportKind, ImportPath, Program};
 use incan_frontend::module::{
     MissingSourceModule, SourceModuleImportResolution, SourceModuleRef, canonicalize_source_module_segments,
@@ -110,6 +111,41 @@ pub struct SourceGraphReads {
     pub surfaces: Vec<SourceFileSurface>,
 }
 
+/// Unique unsuccessful lookups in discovery order, retained even if collection returns a diagnostic.
+struct AbsentSourcePaths<'a> {
+    positions: HashMap<PathBuf, usize>,
+    output: &'a mut Vec<PathBuf>,
+}
+
+impl<'a> AbsentSourcePaths<'a> {
+    /// Own the partially gathered records until this traversal ends.
+    fn new(output: &'a mut Vec<PathBuf>) -> Self {
+        let mut positions = HashMap::with_capacity(output.len());
+        for path in output.drain(..) {
+            let position = positions.len();
+            positions.entry(path).or_insert(position);
+        }
+        Self { positions, output }
+    }
+
+    /// Record the path's first observation alongside the per-source path that will remain in its surface.
+    fn observe(&mut self, path: &Path) {
+        if !self.positions.contains_key(path) {
+            self.positions.insert(path.to_path_buf(), self.positions.len());
+        }
+    }
+}
+
+impl Drop for AbsentSourcePaths<'_> {
+    /// Move the unique paths back into the receipt without sorting them or copying path buffers.
+    fn drop(&mut self) {
+        self.output.resize_with(self.positions.len(), PathBuf::new);
+        for (path, position) in self.positions.drain() {
+            self.output[position] = path;
+        }
+    }
+}
+
 /// What one source file contributes to its graph's collection: the module file each of its imports resolves to, in
 /// import order, and every path those lookups probed and found absent, in lookup order. Another generation of the file
 /// with the same surface (and the same Rust crate requests) collects the same graph, so a graph whose edited files kept
@@ -162,7 +198,7 @@ pub fn source_file_surface(
         session,
         base_dir,
         &HashMap::new(),
-        &mut SourceGraphReads::default(),
+        None,
     )?;
     Ok((collected.surface, collected.module))
 }
@@ -184,20 +220,48 @@ pub fn collect_library_modules_detailed_with_vocabulary_source(
     selected_vocabulary_source: Option<&Path>,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let seeds = library_source_seeds(&path, session, selected_vocabulary_source).map_err(CliDiagnosticFailure::from)?;
+    collect_seeded_library(path, session, seeds, &mut SourceGraphReads::default())
+}
+
+/// Report library roots and source reads from the same collection that supplies modules to the checker.
+/// A failed collection retains the reads and probes made before the diagnostic.
+pub fn collect_library_source_graph(
+    path: PathBuf,
+    session: &CompilationSession,
+    selected_vocabulary_source: Option<&Path>,
+) -> (
+    Vec<PathBuf>,
+    SourceGraphReads,
+    Result<Vec<ParsedModule>, CliDiagnosticFailure>,
+) {
+    let seeds = match library_source_seeds(&path, session, selected_vocabulary_source) {
+        Ok(seeds) => seeds,
+        Err(error) => return (Vec::new(), SourceGraphReads::default(), Err(error.into())),
+    };
+    let roots = seeds.iter().map(|(file, _, _)| file.clone()).collect();
+    let mut reads = SourceGraphReads::default();
+    let collected = collect_seeded_library(path, session, seeds, &mut reads);
+    (roots, reads, collected)
+}
+
+/// Follow imports from the selected roots and preserve the library entry at the checker's final position.
+fn collect_seeded_library(
+    path: PathBuf,
+    session: &CompilationSession,
+    seeds: Vec<(PathBuf, String, Vec<String>)>,
+    reads: &mut SourceGraphReads,
+) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let seeds = seeds
         .into_iter()
-        .map(|(source_file, module_name, path_segments)| {
-            (source_file.to_string_lossy().to_string(), module_name, path_segments)
-        })
+        .map(|(file, module_name, path_segments)| (file.to_string_lossy().into_owned(), module_name, path_segments))
         .collect();
-    let mut modules = collect_modules_detailed_from_seeds(
-        path.clone(),
-        session,
-        seeds,
-        &HashMap::new(),
-        &mut SourceGraphReads::default(),
-    )?;
+    collect_modules_detailed_from_seeds(path, session, seeds, &HashMap::new(), reads)
+        .map(|modules| entry_last(modules, &entry_path))
+}
+
+/// Keep the selected library entry last, as checked library publication expects.
+fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> Vec<ParsedModule> {
     if let Some(entry_index) = modules.iter().position(|module| {
         module
             .file_path
@@ -208,7 +272,7 @@ pub fn collect_library_modules_detailed_with_vocabulary_source(
         let entry = modules.remove(entry_index);
         modules.push(entry);
     }
-    Ok(modules)
+    modules
 }
 
 /// Return whether a root `main.incn` or `lib.incn` is the package entrypoint not selected by this build.
@@ -227,11 +291,8 @@ fn is_unselected_package_entrypoint(source_root: &Path, source_file: &Path, sele
 /// Key one source file by identity rather than by the spelling used to reach it.
 ///
 /// Module collection dedupes visited files, records dependency edges, and correlates the topological sort by a
-/// string key. That key has to name the file, not the path a caller happened to spell: the resolver canonicalizes
-/// every local import it locates, so a module reached through an import always arrives under its canonical path,
-/// while a seed arrives under whatever the caller wrote. When the two disagree, as they do for an entry spelled
-/// through a symlink whose import cycle reaches back into it, the entry would be collected twice under one module
-/// identity (#1557).
+/// string key. The resolver already supplies the physical key for each resolved import. Explicit seeds need the
+/// same observation so a cycle that returns to the target of a symlinked entry still reaches the entry once (#1557).
 ///
 /// A path that cannot be canonicalized keeps its spelling, which is the only identity it has; the file is read next
 /// and reports the real failure. A module's [`ParsedModule::file_path`] keeps the spelling it was reached by, so
@@ -241,8 +302,16 @@ pub(crate) fn source_identity_key(path: &str) -> String {
     canonical_source_identity(path).unwrap_or_else(|| path.to_owned())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Exact physical observations by this test thread, independent of tracing's process-wide callsite interest.
+    static SOURCE_IDENTITY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Make one physical observation. Callers can preserve the authored spelling when no canonical path is available.
 fn canonical_source_identity(path: &str) -> Option<String> {
+    #[cfg(test)]
+    SOURCE_IDENTITY_QUERIES.with(|queries| queries.set(queries.get() + 1));
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::source_identity_key", input = path).entered();
     fs::canonicalize(path)
@@ -250,16 +319,16 @@ fn canonical_source_identity(path: &str) -> Option<String> {
         .map(|canonical| canonical.to_string_lossy().into_owned())
 }
 
-/// Reuse a successful observation for this spelling within one collection. A failed query can be observed again.
-fn observe_source_identity(path: &str, observed: &mut HashMap<String, String>) -> String {
+/// Reuse an observed import target or record the physical identity of an explicit seed.
+fn observe_source_identity(path: &str, observed: &mut HashMap<String, String>) -> (String, bool) {
     if let Some(identity) = observed.get(path) {
-        return identity.clone();
+        return (identity.clone(), true);
     }
     let Some(identity) = canonical_source_identity(path) else {
-        return path.to_owned();
+        return (path.to_owned(), false);
     };
     observed.insert(path.to_owned(), identity.clone());
-    identity
+    (identity, false)
 }
 
 /// Collect one source graph from explicit seed modules through an already-resolved compilation session.
@@ -278,46 +347,54 @@ fn collect_modules_detailed_from_seeds(
     let base_dir = path.parent().unwrap_or(Path::new("."));
     let mut modules = Vec::new();
     let mut observed_identities = HashMap::new();
+    let mut absent = AbsentSourcePaths::new(&mut reads.absent);
     // Each admitted identity keeps its module's discovery position for ordering.
     let mut id_by_key = HashMap::new();
     let mut dependency_edges: HashMap<String, HashSet<String>> = HashMap::new();
     while let Some((file_path, module_name, path_segments)) = to_process.pop() {
-        let file_key = observe_source_identity(&file_path, &mut observed_identities);
+        let (file_key, observed_import) = observe_source_identity(&file_path, &mut observed_identities);
         let std::collections::hash_map::Entry::Vacant(discovery) = id_by_key.entry(file_key.clone()) else {
             continue;
         };
         discovery.insert(modules.len());
+        let physical_import_path = (observed_import && file_key != file_path).then(|| PathBuf::from(&file_key));
         let dependencies = dependency_edges.entry(file_key).or_default();
 
         reads.read.push(PathBuf::from(&file_path));
-        let collected = collect_file(
+        let mut collected = collect_file(
             &file_path,
             module_name,
             path_segments,
             session,
             base_dir,
             open_sources,
-            reads,
+            Some(&mut absent),
         )?;
-        for (dep_path_str, dep_name, dep_segments) in collected.seeds {
-            let dep_key = observe_source_identity(&dep_path_str, &mut observed_identities);
-            if !id_by_key.contains_key(&dep_key) {
-                to_process.push((dep_path_str, dep_name, dep_segments));
+        collected.module.physical_import_path = physical_import_path;
+        for (resolved, dep_segments) in collected.seeds {
+            let dep_path = resolved.file_path.to_string_lossy().into_owned();
+            let dep_key = observed_identities
+                .entry(dep_path.clone())
+                .or_insert_with(|| resolved.physical_path.to_string_lossy().into_owned());
+            if !id_by_key.contains_key(dep_key) {
+                to_process.push((dep_path, dep_segments.join("_"), dep_segments));
             }
-            dependencies.insert(dep_key);
+            dependencies.insert(dep_key.clone());
         }
         reads.surfaces.push(collected.surface);
         modules.push(collected.module);
     }
 
-    Ok(order_source_modules(modules, &dependency_edges, &id_by_key))
+    let modules = order_source_modules(modules, &dependency_edges, &id_by_key);
+    session.publish_vocabulary_replies(&path, &modules);
+    Ok(modules)
 }
 
 /// One source file as module collection reads it: its parsed module, the collection seed of each module its imports
 /// resolve to (in import order) and its surface.
 struct CollectedFile {
     module: ParsedModule,
-    seeds: Vec<(String, String, Vec<String>)>,
+    seeds: Vec<(SourceModuleRef, Vec<String>)>,
     surface: SourceFileSurface,
 }
 
@@ -360,32 +437,16 @@ fn collect_file(
     session: &CompilationSession,
     base_dir: &Path,
     open_sources: &HashMap<PathBuf, String>,
-    reads: &mut SourceGraphReads,
+    mut absent: Option<&mut AbsentSourcePaths<'_>>,
 ) -> Result<CollectedFile, CliDiagnosticFailure> {
-    let source = collected_source(file_path, session, open_sources)?;
+    let ParsedSource {
+        source,
+        mut ast,
+        document_tokens,
+        native_trivia,
+        gated_exports,
+    } = parse_collected_source(file_path, &path_segments, session, open_sources)?;
     let file_path_obj = Path::new(&file_path);
-    let (mut ast, gated_exports) =
-        match session
-            .parse_source_unprojected(file_path_obj, &source, true)
-            .and_then(|unprojected| {
-                let gated = incan_frontend::library_exports::gated_public_exports(&unprojected, &path_segments);
-                session.project_parsed_program(unprojected).map(|ast| (ast, gated))
-            }) {
-            Ok((a, gated)) => {
-                // Surface non-fatal parser warnings immediately, so they reach the user whichever command ran. They
-                // are collected for machine-readable reports later, off the retained AST, by the typecheck pass.
-                render_module_warnings(&file_path, &source, &a.warnings);
-                (a, gated)
-            }
-            Err(errs) => {
-                return Err(CliDiagnosticFailure::from_errors(
-                    file_path,
-                    source,
-                    errs,
-                    diagnostics::DiagnosticPhase::Parse,
-                ));
-            }
-        };
 
     let current_base = file_path_obj.parent().unwrap_or(base_dir);
     respell_project_library_imports(&mut ast, current_base, session);
@@ -406,11 +467,11 @@ fn collect_file(
         {
             resolved.resolution = SourceModuleImportResolution::Local(module_ref);
         }
-        for absent in resolved.probed {
-            if !reads.absent.contains(&absent) {
-                reads.absent.push(absent.clone());
+        for probe in resolved.probed {
+            if let Some(paths) = absent.as_deref_mut() {
+                paths.observe(&probe);
             }
-            surface.absent.push(absent);
+            surface.absent.push(probe);
         }
         let module_ref = match resolved.resolution {
             SourceModuleImportResolution::Local(module_ref) => module_ref,
@@ -439,15 +500,13 @@ fn collect_file(
             }
             SourceModuleImportResolution::Stdlib { .. } | SourceModuleImportResolution::External => continue,
         };
-        let dep_path_str = module_ref.file_path.to_string_lossy().to_string();
         let dep_segments = if module_ref.in_source_root {
             canonicalize_source_module_segments(&module_ref.path_segments)
         } else {
             alternate_module_segments(session, &module_ref.file_path, &module_ref.path_segments)
         };
-        let dep_name = dep_segments.join("_");
         surface.modules.push(module_ref.file_path.clone());
-        seeds.push((dep_path_str, dep_name, dep_segments));
+        seeds.push((module_ref, dep_segments));
     }
     drop(import_reads);
     // Every import of a module no file defines is refused here, each once, before checking binds its names.
@@ -466,7 +525,10 @@ fn collect_file(
             name: module_name,
             path_segments,
             file_path: PathBuf::from(file_path),
+            physical_import_path: None,
             source_positions,
+            document_tokens,
+            native_trivia,
             source,
             ast,
             gated_exports,
@@ -474,6 +536,52 @@ fn collect_file(
         seeds,
         surface,
     })
+}
+
+/// One parsed source before its imports and physical identity are attached.
+struct ParsedSource {
+    source: String,
+    ast: Program,
+    native_trivia: Vec<incan_frontend::ast::Span>,
+    document_tokens: Option<std::sync::Arc<Vec<incan_frontend::lexer::Token>>>,
+    gated_exports: Vec<incan_frontend::library_manifest::ProviderFactRequirement>,
+}
+
+/// Parse one observed source under its compilation session, retaining the native trivia and unprojected export gates.
+fn parse_collected_source(
+    file_path: &str,
+    segments: &[String],
+    session: &CompilationSession,
+    open_sources: &HashMap<PathBuf, String>,
+) -> Result<ParsedSource, CliDiagnosticFailure> {
+    let source = collected_source(file_path, session, open_sources)?;
+    let mut native_trivia = Vec::new();
+    let trivia = (session.unit().kind == UnitKind::Library).then_some(&mut native_trivia);
+    let mut document_tokens = session.document_tokens_requested(Path::new(file_path)).then(Vec::new);
+    let projected = session
+        .parse_source_with_trivia(Path::new(file_path), &source, true, trivia, document_tokens.as_mut())
+        .and_then(|parsed| {
+            let gated = incan_frontend::library_exports::gated_public_exports(&parsed, segments);
+            session.project_parsed_program(parsed).map(|ast| (ast, gated))
+        });
+    match projected {
+        Ok((ast, gated)) => {
+            render_module_warnings(file_path, &source, &ast.warnings);
+            Ok(ParsedSource {
+                source,
+                ast,
+                native_trivia,
+                document_tokens: document_tokens.map(std::sync::Arc::new),
+                gated_exports: gated,
+            })
+        }
+        Err(errors) => Err(CliDiagnosticFailure::from_errors(
+            file_path,
+            source,
+            errors,
+            diagnostics::DiagnosticPhase::Parse,
+        )),
+    }
 }
 
 /// Generated vocabulary adapters can import an entry outside the authored source root.
@@ -525,7 +633,7 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
         ) else {
             continue;
         };
-        let file = canonical(&module_ref.file_path);
+        let file = module_ref.physical_path;
         if !file.starts_with(&root)
             || excluded.contains(&file)
             || is_unselected_package_entrypoint(&root, &file, &entry)
@@ -808,10 +916,10 @@ impl SourceModuleImports {
         })
     }
 
-    /// Resolve each checked module's full import closure once. Only providers reachable from one of those
-    /// modules need checker lookup tables when their authenticated namespace supplies the compiled body.
-    pub(crate) fn checker_dependencies(&self, restored: &[bool]) -> (Vec<&[usize]>, Vec<bool>) {
-        let mut needed = vec![false; self.direct.len()];
+    /// Resolve each checked module's full import closure and record its last checker reader in collected order.
+    /// An authenticated namespace needs a checker lookup table only when a source check reads it.
+    pub(crate) fn checker_dependencies(&self, restored: &[bool]) -> (Vec<&[usize]>, Vec<Option<usize>>) {
+        let mut last_readers = vec![None; self.direct.len()];
         let closures = restored
             .iter()
             .enumerate()
@@ -821,12 +929,12 @@ impl SourceModuleImports {
                 }
                 let dependencies = self.dependencies(index);
                 for &provider in dependencies {
-                    needed[provider] = true;
+                    last_readers[provider] = Some(index);
                 }
                 dependencies
             })
             .collect();
-        (closures, needed)
+        (closures, last_readers)
     }
 
     /// Borrow one module's transitive local imports in collected order, excluding the requesting module on back edges.
@@ -859,7 +967,7 @@ pub fn module_key_index(modules: &[ParsedModule]) -> HashMap<String, usize> {
 /// Public signatures in a directly imported module may reference types from that module's own imports, so the
 /// typechecker needs the transitive source-module dependency closure rather than just the immediate import list. This
 /// helper preserves stable module ordering by returning dependencies in collected-module index order. Bare sibling
-/// paths and absolute `crate.*` paths are both local source-module edges and must contribute to the same closure.
+/// paths and absolute `loaf.*` paths are both local source-module edges and must contribute to the same closure.
 ///
 /// A standard package (`own_standard_package`) also reaches its own modules through their `std.*` spelling. Use this
 /// inside per-module loops to avoid rebuilding the module key map on every iteration.
@@ -918,7 +1026,7 @@ fn reachable_imports<I: Iterator<Item = usize>>(
         .collect()
 }
 
-/// Collect immediate local source dependencies for one collected module from bare and absolute `crate.*` imports.
+/// Collect immediate local source dependencies for one collected module from bare and absolute `loaf.*` imports.
 /// The owning closure walk supplies the same collected-module index and filters its own back edges.
 fn direct_local_dep_indexes(
     modules: &[ParsedModule],
@@ -1045,6 +1153,7 @@ pub fn register_module_path_segments(checker: &mut typechecker::TypeChecker, mod
 mod retained_namespace_tests {
     use super::SourceModuleImports;
 
+    /// The last source reader excludes whole restored modules and includes every member reached through a cycle.
     #[test]
     fn source_checker_demands_transitive_providers_and_partial_cycles_only() {
         // 0 and 1 import one another, 2 imports 1, and 3 is an unrelated source module.
@@ -1054,189 +1163,17 @@ mod retained_namespace_tests {
             peers: std::sync::OnceLock::new(),
             direct,
         };
-        let (closures, needed) = imports.checker_dependencies(&[true, true, false, true]);
+        let (closures, last_readers) = imports.checker_dependencies(&[true, true, false, true]);
         assert_eq!(closures, [vec![], vec![], vec![0, 1], vec![]]);
-        assert_eq!(needed, [true, true, false, false]);
-        let (closures, needed) = imports.checker_dependencies(&[false, false, true, true]);
+        assert_eq!(last_readers, [Some(2), Some(2), None, None]);
+        let (closures, last_readers) = imports.checker_dependencies(&[false, false, true, true]);
         assert_eq!(closures, [vec![1], vec![0], vec![], vec![]]);
-        assert_eq!(needed, [true, true, false, false]);
-        let (closures, needed) = imports.checker_dependencies(&[true; 4]);
+        assert_eq!(last_readers, [Some(1), Some(0), None, None]);
+        let (closures, last_readers) = imports.checker_dependencies(&[true; 4]);
         assert!(closures.iter().all(|closure| closure.is_empty()));
-        assert_eq!(needed, [false; 4]);
+        assert_eq!(last_readers, [None; 4]);
     }
 }
 
 #[cfg(test)]
-mod source_surface_tests {
-    use std::collections::HashMap;
-    use std::fs;
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tracing::Subscriber;
-    use tracing::span::{Attributes, Id};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-    use super::{
-        SourceFileSurface, collect_document_modules, collect_source_graph_reads, source_file_surface,
-        source_identity_key,
-    };
-    use crate::session::CompilationSession;
-    use crate::unit::UnitDescription;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    /// Count actual physical source-identity lookups in just this collection.
-    struct SourceIdentityQueries(Arc<AtomicUsize>);
-
-    impl<S: Subscriber> Layer<S> for SourceIdentityQueries {
-        fn on_new_span(&self, attributes: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
-            if attributes.metadata().name() == "incan_driver::source_identity_key" {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// A program unit whose entry is `src/main.incn` under `project`, reaching no Loaf.
-    fn unit(project: &Path) -> Result<UnitDescription, Box<dyn std::error::Error>> {
-        Ok(serde_json::from_value(serde_json::json!({
-            "schema": "incan.unit/1",
-            "source": project.join("src/main.incn"),
-            "project_root": project,
-            "source_root": project.join("src"),
-            "package": "app",
-            "version": "0.1.0",
-            "profile": "debug",
-            "declared_features": [],
-            "active_features": [],
-            "loaves": [],
-            "rust_crates": [],
-            "contract_models": [],
-            "c_headers": [],
-            "externs": [],
-            "search": [],
-            "rust_abi": [],
-        }))?)
-    }
-
-    /// The surface a collection recorded for the file named `name`.
-    fn recorded<'a>(surfaces: &'a [SourceFileSurface], name: &str) -> Result<&'a SourceFileSurface, String> {
-        surfaces
-            .iter()
-            .find(|surface| surface.path.ends_with(name))
-            .ok_or_else(|| format!("the collection recorded no surface for {name}"))
-    }
-
-    /// A file's surface is what its graph's collection found for it: the modules its imports resolved to and the paths
-    /// their lookups probed. Collecting the one file again finds the same surface, also after an edit that keeps its
-    /// imports, and a different one after an edit that changes them.
-    #[test]
-    fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let sources = root.path().join("src");
-        fs::create_dir_all(&sources)?;
-        fs::write(
-            sources.join("main.incn"),
-            "from helper import value\nfrom helper import value as same_value\n\ndef main() -> None:\n    println(\"one\")\n",
-        )?;
-        fs::write(sources.join("helper.incn"), "def value() -> int:\n    return 1\n")?;
-        fs::write(sources.join("other.incn"), "def thing() -> int:\n    return 0\n")?;
-        let unit = unit(root.path())?;
-        let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
-        let identity_queries = Arc::new(AtomicUsize::new(0));
-        let observer = tracing_subscriber::registry().with(SourceIdentityQueries(Arc::clone(&identity_queries)));
-        let (reads, collected) =
-            tracing::subscriber::with_default(observer, || collect_source_graph_reads(unit.source.clone(), &session));
-        collected.map_err(|failure| failure.render_human())?;
-        assert_eq!(reads.surfaces.len(), reads.read.len());
-        let helper = recorded(&reads.surfaces, "helper.incn")?.clone();
-        let entry = recorded(&reads.surfaces, "main.incn")?;
-        assert_eq!(entry.modules.len(), 2);
-        assert!(entry.modules[0].ends_with("helper.incn"));
-        assert_eq!(entry.modules[0], entry.modules[1]);
-        assert!(helper.modules.is_empty());
-        let lookups = identity_queries.load(Ordering::Relaxed);
-        assert!(
-            (1..=reads.read.len()).contains(&lookups),
-            "collection read {} distinct sources and queried {lookups} physical identities",
-            reads.read.len()
-        );
-        let collect =
-            |path: &Path| source_file_surface(path.to_path_buf(), &session).map_err(|failure| failure.render_human());
-        assert_eq!(collect(&helper.path)?.0, helper);
-        fs::write(&helper.path, "def value() -> int:\n    return 2\n")?;
-        assert_eq!(collect(&helper.path)?.0, helper, "a body edit changed the surface");
-        fs::write(
-            &helper.path,
-            "from other import thing\n\ndef value() -> int:\n    return thing()\n",
-        )?;
-        let changed = collect(&helper.path)?.0;
-        assert_ne!(changed, helper, "a new import kept the surface");
-        assert!(changed.modules[0].ends_with("other.incn"));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_entry_symlink_keeps_its_spelling_and_canonical_cycle() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let sources = root.path().join("src");
-        fs::create_dir_all(&sources)?;
-        let main = sources.join("main.incn");
-        let helper = sources.join("helper.incn");
-        let entry = sources.join("entry.incn");
-        fs::write(
-            &main,
-            "from helper import value\n\ndef run() -> int:\n    return value()\n",
-        )?;
-        fs::write(
-            &helper,
-            "from main import run\n\ndef value() -> int:\n    return run()\n",
-        )?;
-        std::os::unix::fs::symlink(&main, &entry)?;
-        let session = CompilationSession::for_formatting(&unit(root.path())?).map_err(|error| error.message)?;
-
-        let (reads, modules) = collect_source_graph_reads(entry.clone(), &session);
-        let modules = modules.map_err(|failure| failure.render_human())?;
-        let helper = helper.canonicalize()?;
-        assert_eq!(reads.read, [entry.clone(), helper.clone()]);
-        assert_eq!(
-            recorded(&reads.surfaces, "helper.incn")?.modules,
-            [main.canonicalize()?]
-        );
-        assert_eq!(modules.len(), 2);
-        assert_eq!(modules[0].file_path, helper);
-        assert_eq!(modules[1].file_path, entry);
-        assert_eq!(modules[1].path_segments, ["entry"]);
-        Ok(())
-    }
-
-    #[test]
-    fn an_open_document_without_a_file_keeps_its_path_and_missing_read_error() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let sources = root.path().join("src");
-        fs::create_dir_all(&sources)?;
-        let entry = sources.join("./virtual.incn");
-        assert!(entry.canonicalize().is_err());
-        assert_eq!(source_identity_key(&entry.to_string_lossy()), entry.to_string_lossy());
-        fs::write(sources.join("helper.incn"), "def value() -> int:\n    return 1\n")?;
-        let session = CompilationSession::for_formatting(&unit(root.path())?).map_err(|error| error.message)?;
-        let collect = |buffers: &HashMap<_, _>| {
-            collect_document_modules(entry.clone(), &session, vec!["virtual".into()], buffers)
-        };
-        let buffers = HashMap::from([(
-            entry.clone(),
-            "from helper import value\n\ndef run() -> int:\n    return value()\n".into(),
-        )]);
-        let modules = collect(&buffers).map_err(|failure| failure.render_human())?;
-        assert_eq!(modules.len(), 2);
-        assert!(modules[0].file_path.ends_with("helper.incn"));
-        assert_eq!(modules[1].file_path.as_os_str(), entry.as_os_str());
-        let Err(failure) = collect(&HashMap::new()) else {
-            return Err("collection read a missing file with no open buffer".into());
-        };
-        assert!(failure.render_human().contains("virtual.incn"));
-        Ok(())
-    }
-}
+pub(crate) mod source_surface_tests;

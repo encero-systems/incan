@@ -3,9 +3,7 @@
 //! `mut` local is lent to an exclusive parameter; a local borrow takes a reference to its value. Plans are proven in
 //! the Incan spelling: the Rust spelling is refused before lowering.
 
-use super::{
-    AbiV0RuntimeRequirement, BodyIrContext, IncanType, ProviderOperationCatalog, TypeChecker, bir, checked_seed,
-};
+use super::{AbiV0RuntimeRequirement, BodyIrContext, IncanType, ProviderOperationCatalog, TypeChecker, bir};
 use std::collections::BTreeMap;
 
 /// The native spellings of a shared and an exclusive borrow, padded to the width of the explicit ones.
@@ -37,10 +35,14 @@ fn spelled(template: &str, (shared, exclusive): (&str, &str)) -> String {
 
 /// Check and build one library module's Body IR. A refused Rust reference spelling is set aside, so the plans of both
 /// spellings can be compared.
-fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
+pub(super) fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     if let Err(errors) = checker.check_test_program(&program) {
         let errors: Vec<_> = errors
             .iter()
@@ -58,6 +60,7 @@ fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error:
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     Ok(crate::body_ir::build_body_ir_module(&program, &[], &facts, &context))
 }
@@ -70,14 +73,30 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
 /// Check, build and lower one library module into its unit plan.
 pub(super) fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let module = body_ir_module(source)?;
+    lower_modules(source, std::slice::from_ref(&module))
+}
+
+/// Lower already checked modules, including linked-storage fixtures, through the ordinary unit planner.
+pub(super) fn lower_modules(
+    source: &str,
+    modules: &[bir::BodyIrModule],
+) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let inputs = incan_lowering::SourceInputs {
-        sources: vec![source.to_owned()],
-        files: vec!["app.incn".to_owned()],
+        sources: modules.iter().map(|_| source.to_owned()).collect(),
+        files: (0..modules.len())
+            .map(|index| {
+                if index == 0 {
+                    "app.incn".into()
+                } else {
+                    format!("producer{index}.incn")
+                }
+            })
+            .collect(),
         ..Default::default()
     };
     let mut published = Vec::new();
     let plan = match incan_lowering::unit_plan(
-        std::slice::from_ref(&module),
+        modules,
         &inputs,
         0,
         "library",
@@ -172,16 +191,33 @@ async def tally(mut cart: Cart) -> int:
     return len(cart.items)
 
 async def observe(mut cart: Cart) -> int:
+    if true:
+        await pause()
     return await tally(cart)
 "#;
     let plans = planned(source)?;
     let tally = function(&plans, "__incan_async_body_tally")?;
     assert!(tally.contains("ModelMutRef(") && tally.contains("Await("), "{tally}");
-    let (_, future) = plans
+    let constructors: Vec<_> = plans
         .iter()
-        .find(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
+        .filter(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
+        .collect();
+    assert_eq!(constructors.len(), 2);
+    let (name, future) = constructors
+        .into_iter()
+        .find(|(_, plan)| plan.contains("ModelMutRef("))
         .ok_or("missing ordinary caller's tally future constructor")?;
-    assert!(future.contains("ModelMutRef("), "{future}");
+    let edited = planned(&source.replace("if true:", "if false:"))?;
+    assert_eq!(
+        edited
+            .iter()
+            .filter(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        [name],
+        "folding away an earlier request changed the later checked helper identity"
+    );
+    assert_eq!(function(&edited, name)?, future);
     // The async runtime requirement is read off the bodies that need it: every async body records it, and an ordinary
     // function records none.
     let module = body_ir_module(&format!(
@@ -319,17 +355,87 @@ fn owned_values_are_lent_to_borrows() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// A builtin list or dict method through a borrow plans on the value the borrow names, in both spellings: `append`
-/// through an exclusive borrow, `count`, `keys` and `len` through a shared one.
+/// Builtin collection, text, and bytes operations plan through the checked reference in either borrow spelling.
 #[test]
 fn builtin_methods_through_borrows_plan_on_their_referent() -> Result<(), Box<dyn std::error::Error>> {
-    let template = "def grow(mut items: {borrow_mut:list[int]}) -> None:\n    items.append(1)\n\ndef size(items: {borrow:list[int]}) -> int:\n    return items.count(1) + len(items)\n\ndef names(table: {borrow:dict[str, int]}) -> int:\n    return len(table.keys())\n";
+    let template = r#"def grow(mut items: {borrow_mut:list[int]}) -> None:
+    items.append(1)
+
+def size(items: {borrow:list[int]}) -> int:
+    return items.count(1) + len(items)
+
+def names(table: {borrow:dict[str, int]}) -> int:
+    return len(table.keys())
+
+def text(word: {borrow:str}) -> str:
+    return word.upper()
+
+def text_length(word: {borrow:str}) -> int:
+    return len(word)
+"#;
     for spelling in [NATIVE, EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
-        for name in ["grow", "size", "names"] {
+        for name in ["grow", "size", "names", "text"] {
             let plan = function(&plans, name)?;
             assert!(!plan.contains("nsupported"), "{name}: {plan}");
         }
+        let length = function(&plans, "text_length")?;
+        assert!(length.contains("length_text"), "{length}");
+    }
+    let bytes = planned(
+        r#"def byte_width(data: Borrowed[bytes]) -> int:
+    alias: Borrowed[bytes] = data
+    return len(alias.as_slice()) + len((alias.as_slice())) + len(alias[:2])
+"#,
+    )?;
+    let plan = function(&bytes, "byte_width")?;
+    assert!(!plan.contains("nsupported"), "{plan}");
+    Ok(())
+}
+
+/// `len()` of a borrowed model measures the model it borrows through that model's length hook, as calling the hook
+/// does, for a shared and an exclusive borrow.
+#[test]
+fn length_of_a_borrowed_model_calls_its_length_hook() -> Result<(), Box<dyn std::error::Error>> {
+    let template = r#"model Bag:
+    pub items: list[int]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+def measured(bag: {borrow:Bag}) -> int:
+    return len(bag)
+
+def measured_mut(mut bag: {borrow_mut:Bag}) -> int:
+    return len(bag)
+"#;
+    let plans = planned(&spelled(template, EXPLICIT))?;
+    let hook = "__len__";
+    let encoded = format!(
+        "_method_{}_{}_",
+        hook.len(),
+        hook.bytes().map(|byte| byte.to_string()).collect::<Vec<_>>().join("_")
+    );
+    let hook = plans
+        .keys()
+        .find(|name| name.contains(&encoded))
+        .ok_or("missing planned length hook")?;
+    for name in ["measured", "measured_mut"] {
+        let plan = function(&plans, name)?;
+        assert!(plan.contains(hook.as_str()), "{name}: {plan}");
+    }
+    Ok(())
+}
+
+/// An unannotated local bound to a borrowed collection or byte input names that input's reference, so it plans like
+/// the input itself instead of taking a reference to the reference.
+#[test]
+fn a_local_bound_to_a_borrowed_input_names_its_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def size(values: Borrowed[list[int]]) -> int:\n    alias = values\n    again = alias\n    return len(again) + len(alias)\n\ndef keys(table: Borrowed[dict[str, int]]) -> int:\n    alias = table\n    return len(alias)\n\ndef has(seen: Borrowed[set[int]]) -> bool:\n    alias = seen\n    return 1 in alias\n\ndef width(data: Borrowed[bytes]) -> int:\n    alias = data\n    return len(alias)\n";
+    let plans = planned(source)?;
+    for name in ["size", "keys", "has", "width"] {
+        let plan = function(&plans, name)?;
+        assert!(!plan.contains("nsupported"), "{name}: {plan}");
     }
     Ok(())
 }
@@ -340,7 +446,7 @@ fn builtin_methods_through_borrows_plan_on_their_referent() -> Result<(), Box<dy
 /// a local exclusive reborrow written through.
 #[test]
 fn explicit_route_shapes_plan_through_borrow_parameters() -> Result<(), Box<dyn std::error::Error>> {
-    let template = "class Counter:\n    pub value: int\n    pub open: bool\n\n    pub def bump(mut self) -> Result[Reference[Self], str] from self:\n        if not self.open:\n            return Err(\"closed\")\n        self.value += 1\n        return Ok(self)\n\nclass Entry:\n    pub key: str\n    pub size: int\n\ndef bump_twice(mut counter: {borrow_mut:Counter}) -> Result[int, str]:\n    mut view = counter.bump()?\n    view.value += 1\n    return Ok(view.value)\n\ndef key_of(entry: Borrowed[Entry]) -> Borrowed[str] from entry.key:\n    return entry.key\n\ndef measured(key: {borrow:str}) -> int:\n    return len(key)\n\ndef describe(entry: {borrow:Entry}) -> int:\n    return measured(key_of(entry)) + entry.size\n\ndef exclusive_capture(mut counter: {borrow_mut:Counter}) -> int:\n    read: () -> int = () => counter.value\n    seen = read()\n    counter.value += 2\n    return seen + counter.value\n\ndef stored(value: {borrow:int}) -> int:\n    match value:\n        1 => return 10\n        _ => return 20\n\ndef update(mut value: {borrow_mut:str}) -> int:\n    mut view: {borrow_mut:str} = value\n    length = len(view)\n    view = f\"{view}!\"\n    return length\n";
+    let template = "class Counter:\n    pub value: int\n    pub open: bool\n\n    pub def bump(mut self) -> Result[Reference[Self], str] from self:\n        if not self.open:\n            return Err(\"closed\")\n        self.value += 1\n        return Ok(self)\n\nclass Entry:\n    pub key: str\n    pub size: int\n\ndef bump_twice(mut counter: {borrow_mut:Counter}) -> Result[int, str]:\n    mut view = counter.bump()?\n    view.value += 1\n    return Ok(view.value)\n\ndef key_of(entry: Borrowed[Entry]) -> Borrowed[str] from entry.key:\n    return entry.key\n\ndef measured(key: {borrow:str}) -> int:\n    return len(key)\n\ndef describe(entry: {borrow:Entry}) -> int:\n    return measured(key_of(entry)) + entry.size\n\ndef exclusive_capture(mut counter: {borrow_mut:Counter}) -> int:\n    read: Callable[() -> int] = () => counter.value\n    seen = read()\n    counter.value += 2\n    return seen + counter.value\n\ndef stored(value: {borrow:int}) -> int:\n    match value:\n        1 => return 10\n        _ => return 20\n\ndef update(mut value: {borrow_mut:str}) -> int:\n    mut view: {borrow_mut:str} = value\n    length = len(view)\n    view = f\"{view}!\"\n    return length\n";
     for spelling in [EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
         for name in ["bump_twice", "describe", "exclusive_capture", "stored", "update"] {
@@ -355,32 +461,32 @@ class Cart:
 
 def add_twice(mut cart: Cart) -> None:
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     add("plum")
     add("fig")
     println(cart.items)
 
-def call_twice(callback: (str) -> None) -> None:
+def call_twice(callback: Callable[(str) -> None]) -> None:
     callback("plum")
     callback("fig")
 
 def forward_twice(mut cart: Cart) -> None:
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     call_twice(add)
     println(cart.items)
 
 def show_twice(cart: Cart) -> None:
     items = cart.items
-    show: (str) -> None = (item) => println(f"{item}: {len(items)}")
+    show: Callable[(str) -> None] = (item) => println(f"{item}: {len(items)}")
     call_twice(show)
 
 def count_items(mut cart: Cart) -> int:
     items = cart.items
-    count: () -> int = () => len(items)
+    count: Callable[() -> int] = () => len(items)
     return count()
 "#;
-    let (_, _, module) = checked_seed(source)?;
+    let (_, _, module) = super::seed::checked_callable_seed(source)?;
     for (name, expected) in [
         ("count_items", bir::OwnershipFact::Borrow),
         ("add_twice", bir::OwnershipFact::MutBorrow),
@@ -431,7 +537,7 @@ def count_items(mut cart: Cart) -> int:
     assert!(!forwarded.contains("nsupported"), "{forwarded}");
     let helper = function(&plans, "call_twice")?;
     assert!(!helper.contains("nsupported"), "{helper}");
-    assert_eq!(helper.matches("CallExclusiveClosure").count(), 2, "{helper}");
+    assert_eq!(helper.matches("CallLendingClosure").count(), 2, "{helper}");
     let forwarded_shared = function(&plans, "show_twice")?;
     assert!(!forwarded_shared.contains("nsupported"), "{forwarded_shared}");
     let shared = function(&plans, "count_items")?;
@@ -494,9 +600,9 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
 
 /// A read-only list parameter, inferred or `Borrowed`, is lent as a slice of its caller's list. Length, indexing, a
 /// field of an element, iteration and comprehension, membership, `count` and `index`, equality, `join`, and lending the
-/// slice on to another slice input read it in place; returning, storing or cloning it copies its elements. A caller
-/// lends an owned list, a list field and a stored list element through their slice views. A `mut` list and a byte
-/// string keep their vector reference.
+/// slice on to another slice input read it in place; cloning it copies its elements. A list the body returns or stores
+/// is taken owned instead (`stored_collection_inputs`). A caller lends an owned list, a list field and a stored list
+/// element through their slice views. A `mut` list and a byte string keep their vector reference.
 #[test]
 fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -574,10 +680,15 @@ def measure(data: bytes) -> int:
         );
     }
     assert!(!function(&plans, "forward")?.contains("AsRef"));
-    for name in ["keep", "copied", "packed"] {
+    let copied = function(&plans, "copied")?;
+    assert!(
+        copied.contains("Local(ty=SliceRef([Int])") && copied.contains("[]::to_vec"),
+        "{copied}"
+    );
+    for name in ["keep", "packed"] {
         let plan = function(&plans, name)?;
         assert!(
-            plan.contains("Local(ty=SliceRef([Int])") && plan.contains("[]::to_vec"),
+            !plan.contains("SliceRef") && !plan.contains("[]::to_vec") && !plan.contains("clone_list"),
             "{name}: {plan}"
         );
     }
@@ -601,7 +712,7 @@ def measure(data: bytes) -> int:
 /// forwarder that lends each vector's slice view, and the decorated frame itself still lends a slice.
 #[test]
 fn slice_lending_items_reach_vector_pointers_through_forwarders() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def logged(f: (list[int]) -> int) -> (list[int]) -> int:\n    return f\n\n@logged\ndef size(values: list[int]) -> int:\n    return len(values)\n";
+    let source = "def logged(f: Callable[(list[int]) -> int]) -> Callable[(list[int]) -> int]:\n    return f\n\n@logged\ndef size(values: list[int]) -> int:\n    return len(values)\n";
     let plans = planned(source)?;
     let (_, forwarder) = plans
         .iter()

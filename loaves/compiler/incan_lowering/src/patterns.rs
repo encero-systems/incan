@@ -2,21 +2,34 @@
 
 use incan_lang::numeric_strings::parse_float_string;
 use incan_mir_plan_native::{
-    BinaryOp, Carrier, Constant, FieldProjection, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
-    assign as plan_assign, carrier_position,
+    BinaryOp, Carrier, Constant, ExternalFunction, FieldProjection, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, assign as plan_assign, carrier_position,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, NominalPatternTarget, OwnershipFact, Pattern};
 
 use crate::enums::pattern_variant;
-use crate::frame::{Builder, appended_field, drop_owned, external_call, literal, place_type, read_place, temporary};
+use crate::frame::{Builder, appended_field, literal, place_type, read_place, temporary, text_literal};
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::models::stored_steps;
 use crate::numerics::numeric_constant;
+use crate::operand_borrows::string_reference_slice;
 use crate::options::{intrinsic_pattern, variant_condition};
 use crate::plan_indices::{plan_index, table_position};
-use crate::text_plan::owned_literal;
 use crate::tuples::{is_tuple_type, tuple_fields};
 use crate::unions::union_pattern_slot;
+
+pub(crate) const TEXT_PATTERN_EQUAL: &str = "incan_std_primitives::strings::str_eq";
+
+/// Bind pattern equality to the primitive's exact borrowed string specialization.
+pub(crate) fn text_pattern_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: TEXT_PATTERN_EQUAL.to_owned(),
+        type_arguments: vec![PlanType::StrRef, PlanType::StrRef],
+        parameters: vec![PlanType::StrRef, PlanType::StrRef],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
+}
 
 /// Inspect a stored shared enum reference without moving its owner or losing a preceding payload projection.
 pub fn enum_pattern_place(builder: &mut Builder, source: Place, span: &SourceSpan) -> Place {
@@ -309,7 +322,7 @@ pub fn nominal_field(
     Err("invalid Body IR nominal pattern field".into())
 }
 
-/// Compare an exact primitive literal carrier, borrowing strings through the existing equality runtime.
+/// Compare an exact primitive literal carrier. Both owned strings and Rust string slices compare as borrowed text.
 fn literal_test(
     builder: &mut Builder,
     source: &Place,
@@ -318,10 +331,7 @@ fn literal_test(
 ) -> Result<Place, String> {
     let ty = place_type(&builder.locals, source);
     if let SourceConstant::Str(text) = value {
-        if ty != PlanType::String {
-            return Err("invalid Body IR string pattern carrier".into());
-        }
-        return Ok(text_literal_test(builder, source, text, span));
+        return text_literal_test(builder, source, ty, text, span);
     }
     let (constant, expected) = match value {
         SourceConstant::Int(number) => (Constant::Int(*number), PlanType::Int),
@@ -359,36 +369,31 @@ fn literal_test(
     Ok(result)
 }
 
-/// Borrow both strings for equality and keep the materialized literal in the frame's owner ledger.
-fn text_literal_test(builder: &mut Builder, source: &Place, text: &str, span: &SourceSpan) -> Place {
-    let value = owned_literal(builder, text, span);
-    builder.owned.push(value.local);
-    let source_reference = temporary(builder, PlanType::StringRef, span);
-    let value_reference = temporary(builder, PlanType::StringRef, span);
-    builder.emit(plan_assign(
-        source_reference.clone(),
-        RvalueKind::Borrow(source.clone()),
-        span,
-    ));
-    builder.emit(plan_assign(
-        value_reference.clone(),
-        RvalueKind::Borrow(value.clone()),
-        span,
-    ));
+/// Test literal text as slices, keeping the scrutinee in its original storage for subsequent arms and bindings.
+fn text_literal_test(
+    builder: &mut Builder,
+    source: &Place,
+    ty: PlanType,
+    text: &str,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let slice = match ty {
+        PlanType::StrRef => read_place(source.clone(), false, span),
+        PlanType::String => {
+            let reference = temporary(builder, PlanType::StringRef, span);
+            builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source.clone()), span));
+            string_reference_slice(builder, read_place(reference, false, span), span)?
+        }
+        PlanType::StringRef => string_reference_slice(builder, read_place(source.clone(), false, span), span)?,
+        _ => return Err("invalid Body IR string pattern carrier".into()),
+    };
     let result = temporary(builder, PlanType::Bool, span);
-    external_call(
+    let declaration = text_pattern_declaration(span);
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        "incan_native_runtime::equal_text",
-        vec![PlanType::StringRef, PlanType::StringRef],
-        PlanType::Bool,
-        vec![
-            read_place(source_reference, false, span),
-            read_place(value_reference, false, span),
-        ],
+        vec![slice, text_literal(text, span)],
         result.clone(),
         span,
-    );
-    // Release the literal before branching: a rejected earlier tuple field never initializes later literals.
-    drop_owned(builder, value.local, span);
-    result
+    )?;
+    Ok(result)
 }

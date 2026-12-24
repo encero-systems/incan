@@ -1,5 +1,9 @@
 //! Registry artifacts and definitions, class layouts and field defaults, and newtype construction.
 
+use std::sync::Arc;
+
+use incan_semantics_core::registry_value_types::RegistryValueTypes;
+
 use super::{
     CanonicalSymbolId, CheckedParamDefault, ClassInfo, Expr, FunctionBindingInfo, HashMap, NewtypePrimitiveConstraint,
     ResolvedType, SemanticRegistrySubjectKind, SemanticRegistryValue, Spanned, Visibility,
@@ -43,6 +47,28 @@ pub struct RegistryDefinitionInfo {
     pub subjects: Vec<SemanticRegistrySubjectKind>,
     /// Whether dependency consumers may inspect this registry through a published package artifact.
     pub is_public: bool,
+}
+
+impl RegistryDefinitionInfo {
+    /// Combine proven registry subjects with the owning static's resolved signature, including nominal carriers.
+    pub(in crate::typechecker) fn from_static_type(
+        ty: &ResolvedType,
+        subjects: Vec<SemanticRegistrySubjectKind>,
+        is_public: bool,
+    ) -> Option<Self> {
+        let ResolvedType::Generic(_, arguments) = ty else {
+            return None;
+        };
+        let [key_type, descriptor_type] = arguments.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            key_type: key_type.clone(),
+            descriptor_type: descriptor_type.clone(),
+            subjects,
+            is_public,
+        })
+    }
 }
 
 /// A public registry definition imported from the source module that owns its `Registry.define(...)` declaration.
@@ -89,6 +115,8 @@ pub struct RegistryDescriptionInfo {
     pub registry_name: String,
     /// Canonical definition selected for this description.
     pub registry: RegistryDescriptionRegistry,
+    /// Storage evidence from the checked registry and nominal type definitions.
+    pub owner_types: Option<Arc<RegistryValueTypes>>,
     pub key: SemanticRegistryValue,
     pub descriptor: SemanticRegistryValue,
     pub subject_kind: SemanticRegistrySubjectKind,
@@ -112,6 +140,8 @@ pub struct RegistryDescriptionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegistryExplicitEntryInfo {
     pub registry_name: String,
+    /// Storage evidence from the checked registry and nominal type definitions.
+    pub owner_types: Option<Arc<RegistryValueTypes>>,
     pub key: SemanticRegistryValue,
     pub descriptor: SemanticRegistryValue,
     pub subject_kind: SemanticRegistrySubjectKind,
@@ -194,11 +224,6 @@ pub enum ClassFieldDefaultInfo {
 /// One compiler-checked newtype construction plan shared by lowering and generated bridges.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewtypeConstructionInfo {
-    /// Derives lowering adds automatically, beyond `Copy` for a `Copy` underlying type: `Debug` unless the underlying
-    /// type is known to lack it, and `Clone` when the underlying type implements it (#1754).
-    ///
-    /// The checker's derive relation decides both, so a newtype implements what the checker says it does.
-    pub automatic_derives: Vec<String>,
     /// Declared type parameters in source order.
     pub type_params: Vec<String>,
     /// Resolved wrapped value type, including references to the declared type parameters.

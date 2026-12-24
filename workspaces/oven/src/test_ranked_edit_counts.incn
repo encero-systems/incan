@@ -9,6 +9,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import encode_record_key
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.resident_processes import remove_resident_scratch
+from benchmark_graph_frames import require_graph_read_budget
 from json_fields import required_items, required_text
 from compiler_graph_records import OutputSlots, reusable_family_records
 from compiler_plan_values import LOWERING_PROFILE
@@ -146,6 +147,7 @@ def verify_ranked_project(
     assert actual == expected, f"{origin}: warm evaluations {actual:?}, expected {expected:?}"
     assert proof_count(report, "native_interface_evaluations")? == 1
     assert proof_count(report, "native_bakes")? == 1
+    println(f"{origin}: ranked evaluations {actual:?}, native interface 1, native bake 1")
     return Ok(None)
 
 
@@ -187,6 +189,7 @@ def verify_profile(
     warm_proof, warm_output = run_edit(binary, source, store, profile)?
     if verify_reads:
         require_carried_demand_read(warm_proof)?
+        require_graph_read_budget(warm_proof, store, profile)?
     warm = selected_products(store)?
     executable = root.joinpath("target/incan").joinpath(profile).joinpath("bin/main")
     warm_payload = read_bytes(executable)?
@@ -233,6 +236,7 @@ def verify_profile(
     observed = [proof_count(warm_proof, name)? for name in names]
     assert observed == dirty, f"{profile}: warm evaluations {observed}, cold pair's dirty counts {dirty}"
     assert proof_count(warm_proof, "native_bakes")? == interface_dirty, f"{profile}: native bake count differs"
+    println(f"{profile}: ranked evaluations {observed:?}, native bakes {interface_dirty}")
     return Ok(None)
 
 

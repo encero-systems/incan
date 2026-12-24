@@ -74,10 +74,9 @@ fn input_statements_supported(body: &[Spanned<Statement>], conditionals: bool) -
         Statement::If(branch) if conditionals => {
             matches!(branch.condition, Condition::Expr(_))
                 && input_statements_supported(&branch.then_body, true)
-                && branch
-                    .elif_branches
-                    .iter()
-                    .all(|(_, body)| input_statements_supported(body, true))
+                && branch.elif_branches.iter().all(|(condition, body)| {
+                    matches!(condition, Condition::Expr(_)) && input_statements_supported(body, true)
+                })
                 && branch
                     .else_body
                     .as_ref()
@@ -209,16 +208,11 @@ impl TypeCheckInfo {
 }
 
 impl CheckedInputBody<'_> {
-    /// Local aliases preserve existing storage. Owned locals use their exact initializer relationship; a whole
-    /// non-Copy owner may transfer, while projected transfers still require partial-drop obligations.
+    /// Local aliases preserve existing storage. Owned locals use their exact initializer relationship: a whole
+    /// non-Copy owner may transfer, and so may a field of a local the frame owns, whose other fields keep their
+    /// scope-exit drop (DD-0018). Any other projected transfer is refused.
     fn validate_local_storage(&self) -> Result<(), &'static str> {
-        for (local, mode) in self
-            .facts
-            .protocols
-            .explicit_local_modes
-            .iter()
-            .filter(|(_, mode)| &mode.owner == self.canonical_owner())
-        {
+        for (local, mode) in self.facts.protocols.explicit_local_modes.of(self.canonical_owner()) {
             if mode.mode == incan_lang::lang::types::ownership::OwnershipMode::Owned {
                 let initializer = self
                     .graph
@@ -233,7 +227,7 @@ impl CheckedInputBody<'_> {
                     && initializer
                         .source
                         .as_ref()
-                        .is_some_and(|source| !source.projection.is_empty())
+                        .is_some_and(|source| !source.projection.is_empty() && !owned_local_field(source))
                 {
                     return Err("explicit projected transfer requires checked drop obligations");
                 }
@@ -332,9 +326,10 @@ impl CheckedInputBody<'_> {
                 }
                 if argument.access == IncanInputAccess::Owned
                     && !copy
-                    && argument.source.as_ref().is_some_and(|source| {
-                        !source.projection.is_empty() && !self.reinitialized_pattern_projection(source)
-                    })
+                    && argument
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| !source.projection.is_empty() && !owned_local_field(source))
                 {
                     return Err("explicit projected transfer requires checked drop obligations");
                 }
@@ -342,25 +337,17 @@ impl CheckedInputBody<'_> {
         }
         Ok(())
     }
+}
 
-    /// A whole loop-pattern owner is freshly replaced before every body execution. Its exact field transfer may
-    /// therefore finish this iteration without leaving partially moved storage live into the next poll.
-    fn reinitialized_pattern_projection(&self, source: &super::flow::Place) -> bool {
-        let super::flow::Root::Binding(identity) = &source.root else {
-            return false;
-        };
-        identity.kind == SemanticSourceTargetKind::Local
-            && source
-                .projection
-                .iter()
-                .all(|projection| matches!(projection, super::flow::Projection::Field(_)))
-            && self.graph.nodes.iter().any(|node| {
-                matches!(&node.event,
-                    super::flow::Event::Access {
-                        place,
-                        access: super::flow::Access::Replace,
-                        through: None,
-                    } if place.root == source.root && place.projection.is_empty())
-            })
-    }
+/// Whether a transfer reads stored fields of a local the frame owns, not of a parameter, a receiver or a temporary.
+///
+/// The source graph records the transfer as a move of that field place, so a later read of the field or of the
+/// whole local meets the move, a loop-pattern local is replaced before each pass, and the local's remaining fields
+/// keep its scope-exit drop, which rustc elaborates (DD-0018).
+fn owned_local_field(source: &super::flow::Place) -> bool {
+    matches!(&source.root, super::flow::Root::Binding(identity) if identity.kind == SemanticSourceTargetKind::Local)
+        && source
+            .projection
+            .iter()
+            .all(|projection| matches!(projection, super::flow::Projection::Field(_)))
 }

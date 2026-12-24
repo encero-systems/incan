@@ -108,7 +108,7 @@ fn plan_package_versions_are_authenticated() -> Result<(), String> {
     assert_eq!(package.name, "contracts");
     assert_eq!(package.version, "1.4.0");
     assert_eq!(path, &vec!["traits".to_owned()]);
-    let wrapper = generic("Wrapper".into(), vec![IncanType::Trait(native.clone())]);
+    let wrapper = generic("Wrapper".into(), vec![IncanType::Trait(native.clone().into())]);
     let nested = authored_plan_checked_type(&wrapper, "src/main.incn", &source_files, &versions)?;
     let CheckedType::Generic(_, arguments) = &nested else {
         return Err("a generic stays generic".into());
@@ -169,13 +169,20 @@ fn native_types() -> Vec<IncanType> {
             pointee: boxed(IncanType::NativeCChar),
         },
         IncanType::NativeCChar,
-        IncanType::Trait(readable()),
+        IncanType::Trait(readable().into()),
     ]
 }
 
 /// Convert every native type alternative and back, keeping each nested control.
 #[test]
 fn all_native_checked_types_convert() -> Result<(), String> {
+    let token = IncanType::Trait(readable().into());
+    let retained = token.clone();
+    let (IncanType::Trait(identity), IncanType::Trait(shared)) = (&token, &retained) else {
+        return Err("missing checked trait identity".into());
+    };
+    assert!(std::ptr::eq(&**identity, &**shared));
+
     let authored: Vec<CheckedType> = native_types()
         .iter()
         .map(|ty| checked_type(ty, "src/main.incn", "1.4.0"))
@@ -235,10 +242,10 @@ fn expanded_canonical_identity_round_trips() -> Result<(), String> {
 #[test]
 fn plan_facts_use_authored_records() -> Result<(), String> {
     let authored = canonical_symbol_id(&readable(), "src/main.incn", "1.4.0");
-    let PlanType::Trait(retained) = PlanType::Trait(authored.clone()) else {
+    let PlanType::Trait(retained) = PlanType::Trait(authored.clone().into()) else {
         return Err("a trait plan type keeps its identity".to_string());
     };
-    assert!(authored == retained);
+    assert!(authored == *retained);
     let semantic = CheckedType::Generic(
         "Result".into(),
         vec![

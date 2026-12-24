@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use super::derive_support::NATIVE_TUPLE_HASH_ARITY;
 use super::{
     CallArg, CallableParam, CanonicalSymbolId, CollectionTypeId, CompileError, DeriveId, DeriveSupport, DerivedMember,
     DictEntry, Expr, HashMap, HashRemedy, HashedCollectionRole, ListEntry, ParamKind, ResolvedType, Span, Spanned,
@@ -140,6 +141,7 @@ impl TypeChecker {
             }
             (Type::Ref(inner) | Type::RefMut(inner), _) => self.refuse_unhashable_collection_keys(inner, None),
             (Type::MutParam(inner), _) => self.refuse_unhashable_collection_keys(inner, resolved),
+            (Type::SignatureParameter(parameter), _) => self.refuse_unhashable_collection_keys(&parameter.ty, resolved),
             _ => {}
         }
     }
@@ -189,7 +191,13 @@ impl TypeChecker {
             && let Some(symbol) = self.lookup_symbol(name)
             && let SymbolKind::RustItem(info) = &symbol.kind
         {
-            return (RustCollectionFamily::for_canonical_path(Self::normalize_rust_namespace_path(&info.path))
+            let selected = info
+                .metadata
+                .clone()
+                .or_else(|| self.rust_item_metadata_for_path(&info.path));
+            return (selected
+                .as_deref()
+                .and_then(incan_lang::interop::RustItemMetadata::collection_family)
                 == Some(RustCollectionFamily::HashMap))
             .then_some(HashedCollectionRole::DictKey);
         }
@@ -547,6 +555,12 @@ impl TypeChecker {
     /// Choose the remedy for the type that lacks `Eq` or `Hash`: a declared type adds derives, unless it defines
     /// `__eq__`, whose custom equality provides neither; a builtin cannot take derives.
     pub(super) fn hash_remedy(&self, ty: &ResolvedType) -> HashRemedy {
+        if matches!(ty, ResolvedType::Tuple(items) if items.len() > NATIVE_TUPLE_HASH_ARITY)
+            || matches!(ty, ResolvedType::Generic(name, args)
+                if collection_type_id(name) == Some(CollectionTypeId::Tuple) && args.len() > NATIVE_TUPLE_HASH_ARITY)
+        {
+            return HashRemedy::TupleArity(NATIVE_TUPLE_HASH_ARITY);
+        }
         let (ResolvedType::Named(name) | ResolvedType::Generic(name, _)) = ty else {
             return HashRemedy::Builtin;
         };

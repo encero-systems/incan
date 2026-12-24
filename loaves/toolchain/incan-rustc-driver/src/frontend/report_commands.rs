@@ -20,6 +20,8 @@ pub(crate) fn publish_checked_program(
         dependencies.graph_body_records(),
         dependencies.graph_body_output,
         false,
+        None,
+        None,
     )?;
     checked_program::return_retained_namespaces(&mut program, &dependencies.graph_body_records);
     dependencies.graph_body_records.settle_namespace_retention();
@@ -51,6 +53,8 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         dependencies.graph_body_records(),
         dependencies.graph_body_output,
         dependencies.collect_codegraph,
+        None,
+        None,
     )?;
     let linked_static_exports = prepare_native_executable_surface(&program)?
         .map_or_else(Arc::default, |surface| Arc::new(surface.fragments.linked_statics));
@@ -66,9 +70,10 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         None,
         Arc::default(),
         None,
-        &mut RuntimePlanRecords::default(),
         &mut PlanAdmissions::default(),
         &dependencies.graph_body_records,
+        &dependencies.externs,
+        &mut crate::rust_caller_open::OpenCallables::default(),
     )?;
     let native_runtime = native_runtime_operations(&plan, &program.dependencies.origins);
     // The dependency inspection's roots come from checked source and final planning, independently of the
@@ -89,7 +94,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
             };
             tracing::trace!(
                 target: "incan::invocation", phase = "dependency_root", source = %source.display(), loaf = %library,
-                identity = %incan_semantics_core::encode_incan_symbol_identity(identity), runtime,
+                identity = %incan_semantics_core::encode_checked_declaration_identity(identity), runtime,
             );
             roots += 1;
         }

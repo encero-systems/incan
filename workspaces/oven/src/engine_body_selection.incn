@@ -3,10 +3,12 @@
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, get
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
-from compiler_body_values import reached_body_owners, select_body_inventory_except
+from compiler_body_values import ReachedBodyOwners, reached_body_owners, select_body_inventory_except
 from compiler_captured_sources import PreparedSourceInputs, prepare_captured_source_inputs, source_origin
 from compiler_graph_records import EditReaders, select_edit_readers
 from compiler_plan_values import LOWERING_PROFILE
+from compiler_signature_documentation import SignatureDocSelection
+from compiler_source_projection import PlanReading, source_family
 from engine_capture import CapturedInput
 from graph_read_demands import note_graph_demand
 from engine_overlay import is_editor_view
@@ -34,10 +36,21 @@ pub model BodySelection:
     """A request view's checked-body records for one prepared unit, selected before the compiler checks it."""
 
     pub reading: BodyReading
-    pub invalid: list[str]
+    pub invalid: ReachedBodyOwners
     pub reached: EditReaders
     pub provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection()
     pub recheck_provider_callers: bool = false
+
+
+pub def body_graph_view(view: str, ready: Borrowed[UnitDescription]) -> Result[str, str]:
+    """Name the graph whose prior body and Rust lookup readers authorize this request."""
+    mut graph_view = str(HOME_VIEW)
+    if is_editor_view(view):
+        graph_view = view
+    else:
+        if let Some(library) = ready.project_library:
+            graph_view = f"linked-{fingerprint([view, library])?}"
+    return Ok(graph_view)
 
 
 pub def body_reading(
@@ -49,6 +62,8 @@ pub def body_reading(
     retain_projections: bool = false,
     validated: bool = false,
     trust_mark: bool = false,
+    pinned: Option[Snapshot] = None,
+    documents: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[BodyReading, str]:
     """
     Stage source changes against the graph that owns this request's checked bodies. An editor reads its own view.
@@ -56,14 +71,10 @@ pub def body_reading(
     graph supplies ordinary source builds and checks. The writer generation is one input to the projections. With
     `trust_mark`, a unit without the mark (`trust_mark_key`) is staged and selected as a validated request is.
     """
-    mut graph_view = str(HOME_VIEW)
-    if is_editor_view(view):
-        graph_view = view
-    else:
-        if let Some(library) = ready.project_library:
-            graph_view = f"linked-{fingerprint([view, library])?}"
     reading = begin_work()
-    graph = store_result(admission.open(graph_view))?
+    graph = match pinned:
+        Some(selected) => selected
+        None => store_result(admission.open(body_graph_view(view, ready)?))?
     record_work(Operation.EngineSelect, "graph-snapshot", reading)
     mut unmarked = false
     if trust_mark and not validated:
@@ -72,7 +83,7 @@ pub def body_reading(
         unmarked = store_result(get(graph, mark))? is None
     projecting = begin_work()
     projected = prepare_captured_source_inputs(
-        graph, begin(graph), ready, inputs, record_writer, retain_projections, validated or unmarked,
+        graph, begin(graph), ready, inputs, record_writer, retain_projections, validated or unmarked, documents,
     )?
     record_work(Operation.EngineSelect, "captured-sources", projecting)
     return Ok(BodyReading(graph=graph, projected=projected, unmarked=unmarked))
@@ -86,6 +97,8 @@ pub def select_bodies(
     listing_refusals: bool,
     record_writer: str,
     validated: bool = false,
+    pinned: Option[Snapshot] = None,
+    documents: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[BodySelection, str]:
     """
     Select the checked bodies a build reuses from the request's captured source and selected library shapes.
@@ -95,6 +108,7 @@ pub def select_bodies(
     """
     mut reading = body_reading(
         admission, view, ready, inputs, record_writer, retain_projections=true, validated=validated, trust_mark=true,
+        pinned=pinned, documents=documents,
     )?
     origin = source_origin(ready)
     selecting = begin_work()
@@ -111,14 +125,20 @@ pub def select_bodies(
         [CHECKER_PROFILE, LOWERING_PROFILE],
         not listing_refusals and not validated and not reading.unmarked,
     )?
-    mut invalid: list[str] = []
+    mut invalid = ReachedBodyOwners()
     if listing_refusals:
-        invalid = [record.identity for record in select_body_inventory_except(reading.graph, CHECKER_PROFILE, origin, [])?]
+        invalid.checking = [
+            record.identity for record in select_body_inventory_except(reading.graph, CHECKER_PROFILE, origin, [])?
+        ]
     else:
         invalid = reached_body_owners(reached.direct, CHECKER_PROFILE)
-    recheck_provider_callers = not listing_refusals and len(changed_shapes) > 0 and len(reached_body_owners(
-        [input for input in reached.direct if input.input in changed_shapes], CHECKER_PROFILE,
-    )) > 0
+    # A change the plans read but a hit keeps (`PlanReading.RecheckedOnHit`) rechecks the checked readers it reaches.
+    rechecked = [
+        key for key in reading.projected.keys if source_family(key)?.plan_reading() == PlanReading.RecheckedOnHit
+    ]
+    recheck_provider_callers = not listing_refusals and len(rechecked) > 0 and len(reached_body_owners(
+        [input for input in reached.direct if input.input in rechecked], CHECKER_PROFILE,
+    ).checking) > 0
     record_work(Operation.EngineSelect, "edit-readers", selecting)
     return Ok(BodySelection(reading=reading, invalid=invalid, reached=reached, provider_shapes=provider_shapes,
         recheck_provider_callers=recheck_provider_callers))

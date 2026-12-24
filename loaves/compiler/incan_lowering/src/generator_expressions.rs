@@ -7,9 +7,10 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{GeneratorBody, Operand as SourceOperand, Rvalue, StatementKind};
 
 use crate::closures::closure_capture_type;
-use crate::frame::{Builder, read_place, temporary, terminate_call, value_type};
-use crate::generators::{generator_element, generator_runtime_call, generator_shape};
-use crate::lists::{is_builtin_iteration, is_owned_list, list_element, list_shape};
+use crate::frame::{Builder, read_place, temporary, value_type};
+use crate::generators::{generator_element, generator_shape};
+use crate::lists::{is_builtin_iteration, is_owned_list, list_element};
+use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
 
 /// Return the Body IR local the deferred body polls each first-source item into.
@@ -88,96 +89,97 @@ fn polled_item(kind: &StatementKind, iterator: i64) -> Result<i64, String> {
 /// Lists and sets yield their owned snapshots, and builtin `zip` over lists yields its snapshot's pairs.
 pub fn source_generator(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let ty = value_type(builder, &value)?;
-    match &ty {
-        PlanType::Set(leaf) => {
-            let result = PlanType::Generator(leaf.clone(), 0);
-            let element = generator_element(leaf, 0);
-            return owned_source(builder, "set_generator", element, ty.clone(), result, value, span);
-        }
-        PlanType::ZipIterator(left, right) => {
-            let result = PlanType::Generator(ListLeaf::Tuple(vec![left.clone(), right.clone()]), 0);
-            let output = temporary(builder, result.clone(), span);
-            let path = "incan_native_runtime::zip_lists_generator";
-            let types = vec![tuple_element_type(left), tuple_element_type(right)];
-            builder.externals.push(ExternalFunction {
-                path: path.into(),
-                type_arguments: types.clone(),
-                parameters: vec![ty.clone()],
-                return_type: result,
-                span: span.clone(),
-            });
-            terminate_call(
-                builder,
-                CalleeKind::Instantiated(path.into(), types),
-                vec![value],
-                output.clone(),
-                span,
-            );
-            builder.owned.push(output.local);
-            return Ok(read_place(output, true, span));
-        }
-        _ => {}
-    }
-    if let Some((leaf, depth)) = generator_shape(&ty) {
-        if ty != PlanType::Generator(leaf, depth) {
-            return Err("unsupported Body IR borrowed generator expression source".into());
-        }
-        return Ok(value);
-    }
-    let Some((leaf, depth)) = list_shape(&ty) else {
-        return Err("unsupported Body IR generator expression source".into());
+    let declaration = match ty {
+        PlanType::Generator(..) => return Ok(value),
+        PlanType::Set(..) => set_source_declaration(ty, span)?,
+        PlanType::ZipIterator(..) => zip_source_declaration(ty, span)?,
+        PlanType::List(..) => list_source_declaration(ty, span)?,
+        _ => return Err("unsupported Body IR generator expression source".into()),
     };
-    if ty != PlanType::List(leaf.clone(), depth) {
-        return Err("unsupported Body IR borrowed generator expression source".into());
-    }
-    let result = PlanType::Generator(leaf.clone(), depth - 1);
-    let element = list_element(&leaf, depth);
-    owned_source(builder, "list_generator", element, ty, result, value, span)
-}
-
-/// Wrap one owned collection snapshot in its runtime generator, owned by the frame until the chain consumes it.
-fn owned_source(
-    builder: &mut Builder,
-    name: &str,
-    element: PlanType,
-    ty: PlanType,
-    result: PlanType,
-    value: Operand,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    let output = temporary(builder, result.clone(), span);
-    generator_runtime_call(
-        builder,
-        name,
-        element,
-        vec![ty],
-        result,
-        vec![value],
-        output.clone(),
-        span,
-    );
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![value], output.clone(), span)?;
     builder.owned.push(output.local);
     Ok(read_place(output, true, span))
 }
 
-/// Read the item type the source generator yields to each step.
-pub fn source_item(builder: &Builder, source: &Operand) -> Result<PlanType, String> {
-    match generator_shape(&value_type(builder, source)?) {
-        Some((leaf, depth)) => Ok(generator_element(&leaf, depth)),
-        None => Err("invalid native generator expression source".into()),
+/// Declare the lazy native cursor over one independently owned vector.
+pub(crate) fn list_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let PlanType::List(leaf, depth) = &ty else {
+        return Err("unsupported Body IR borrowed generator expression source".into());
+    };
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::list_generator".into(),
+        type_arguments: vec![list_element(leaf, *depth)],
+        return_type: PlanType::Generator(leaf.clone(), depth - 1),
+        parameters: vec![ty],
+        span: span.clone(),
+    })
+}
+
+/// Declare the lazy cursor over an owned set.
+pub(crate) fn set_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let PlanType::Set(leaf) = &ty else {
+        return Err("checked generator source is not an owned set".into());
+    };
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::set_generator".into(),
+        type_arguments: vec![generator_element(leaf, 0)],
+        return_type: PlanType::Generator(leaf.clone(), 0),
+        parameters: vec![ty],
+        span: span.clone(),
+    })
+}
+
+/// Declare the lazy cursor that transfers an already evaluated zip of two lists.
+pub(crate) fn zip_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let PlanType::ZipIterator(left, right) = &ty else {
+        return Err("checked generator source is not an owned list zip".into());
+    };
+    Ok(ExternalFunction {
+        path: "incan_native_runtime::zip_lists_generator".into(),
+        type_arguments: vec![tuple_element_type(left), tuple_element_type(right)],
+        return_type: PlanType::Generator(ListLeaf::Tuple(vec![(**left).clone(), (**right).clone()]), 0),
+        parameters: vec![ty],
+        span: span.clone(),
+    })
+}
+
+/// A compiled step value and the checked ABI that selects its exact native chain.
+pub(crate) struct GeneratorStepInput {
+    pub(crate) item: PlanType,
+    pub(crate) captures: bool,
+    pub(crate) operand: Operand,
+}
+
+/// Read the first or later clause's checked item storage, and verify that the source can supply it.
+pub(crate) fn checked_step_item(builder: &Builder, binding: i64, source: &Operand) -> Result<PlanType, String> {
+    let checked = builder
+        .locals
+        .get(table_position(binding + 1 + builder.local_offset))
+        .ok_or("unsupported Body IR generator expression item binding")?;
+    let Some((leaf, depth)) = generator_shape(&value_type(builder, source)?) else {
+        return Err("invalid native generator expression source".into());
+    };
+    if checked.ty != generator_element(&leaf, depth) {
+        return Err("unsupported Body IR generator expression item binding".into());
     }
+    Ok(checked.ty.clone())
 }
 
 /// Name the runtime chain family for a first-source item the step takes by value.
 ///
-/// A tuple, owned list, or model item uses the chain generic over its item, preserving the step's by-value ownership.
+/// Sized numerics, decimals, tuples, owned lists and models use the generic item chain, preserving exact storage and
+/// the step's by-value ownership.
 fn item_family(item: &PlanType) -> Result<&'static str, String> {
     match item {
         PlanType::Int => Ok("int"),
         PlanType::Float => Ok("float"),
         PlanType::Bool => Ok("bool"),
         PlanType::String => Ok("str"),
-        PlanType::Tuple(_) | PlanType::Model(..) => Ok("item"),
+        PlanType::Tuple(_) | PlanType::Model(..) | PlanType::Decimal => Ok("item"),
+        _ if numeric_carrier(item) => Ok("item"),
         _ if is_owned_list(item) => Ok("item"),
         _ => Err(
             "unsupported Body IR generator expression item outside scalars, text, tuples, owned lists and models"
@@ -186,13 +188,15 @@ fn item_family(item: &PlanType) -> Result<&'static str, String> {
     }
 }
 
-/// Admit reusable step captures: Copy scalars and function pointers, or owned text, list, callable and zip snapshots.
+/// Admit reusable step captures: Copy numeric values, including decimals, and function pointers, or owned text, list,
+/// callable and zip snapshots.
 ///
 /// Owned values are cloned out of the environment for each call, because the step runs once per item. A zip clone
 /// preserves both cursors without polling; borrowed zip handles and arbitrary generators remain refused.
 pub fn step_capture_type(ty: &PlanType) -> bool {
     match ty {
         PlanType::Model(..) => false,
+        PlanType::Decimal => true,
         PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ZipIterator(..) => true,
         PlanType::Tuple(elements) => {
             // Destructured loop items remain bound as a tuple in each nested step. Only scalar Copy tuples cross here.
@@ -235,102 +239,65 @@ pub fn step_pointer(builder: &mut Builder, step: &str, signature: Vec<PlanType>,
 /// holding captures in its boxed environment, goes through the chain that takes any callable of the item. A tuple or
 /// owned list item's step goes through the callable chain generic over the item, preserving a boxed environment's
 /// exact by-value signature as well as a capture-free function pointer.
-pub fn construct_chain(
+pub(crate) fn construct_chain(
     builder: &mut Builder,
     source: Operand,
-    step: Operand,
+    step: GeneratorStepInput,
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let item = source_item(builder, &source)?;
-    let family = item_family(&item)?;
+    let GeneratorStepInput {
+        item,
+        captures,
+        operand: step,
+    } = step;
     let result = builder.locals[table_position(output.local)].ty.clone();
-    let callable = value_type(builder, &step)?;
     let source_type = value_type(builder, &source)?;
+    let declaration = chain_declaration(item, captures, source_type, result, span)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![source, step], output, span)
+}
+
+/// Declare a native chain from its checked item, adapter and output carriers.
+pub(crate) fn chain_declaration(
+    item: PlanType,
+    captures: bool,
+    source: PlanType,
+    result: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let family = item_family(&item)?;
     let Some((leaf, depth)) = generator_shape(&result) else {
         return Err("unsupported Body IR generator expression type".into());
     };
     let element = generator_element(&leaf, depth);
     let signature = vec![item.clone(), result.clone()];
-    if family == "item" {
-        if callable != PlanType::FunctionPointer(signature.clone()) && callable != PlanType::Closure(signature) {
-            return Err("invalid Body IR compound generator step signature".into());
-        }
-        let types = vec![item, element, callable.clone()];
-        let path = "incan_native_runtime::item_callable_step_generator";
-        return instantiated_chain(
-            builder,
-            path,
-            types,
-            source_type,
-            callable,
-            result,
-            source,
-            step,
-            output,
-            span,
-        );
-    }
-    if callable == PlanType::FunctionPointer(signature) && family != "str" {
-        let name = format!("{family}_step_generator");
-        let parameters = vec![source_type, callable];
-        generator_runtime_call(
-            builder,
-            &name,
-            element,
-            parameters,
-            result,
-            vec![source, step],
-            output,
-            span,
-        );
-        return Ok(());
-    }
-    let path = format!("incan_native_runtime::{family}_callable_step_generator");
-    let types = vec![element, callable.clone()];
-    instantiated_chain(
-        builder,
-        &path,
-        types,
-        source_type,
-        callable,
-        result,
-        source,
-        step,
-        output,
-        span,
-    )
-}
-
-/// Declare and call one chain constructor instantiated over its item, element and callable types.
-#[allow(clippy::too_many_arguments)] // The chain's path, instantiation, both inputs with their types, result and span.
-fn instantiated_chain(
-    builder: &mut Builder,
-    path: &str,
-    types: Vec<PlanType>,
-    source_type: PlanType,
-    callable: PlanType,
-    result: PlanType,
-    source: Operand,
-    step: Operand,
-    output: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    builder.externals.push(ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: types.clone(),
-        parameters: vec![source_type, callable],
+    let callable = if captures {
+        PlanType::Closure(signature)
+    } else {
+        PlanType::FunctionPointer(signature)
+    };
+    let (path, type_arguments) = if family == "item" {
+        (
+            "incan_native_runtime::item_callable_step_generator".to_owned(),
+            vec![item, element, callable.clone()],
+        )
+    } else if !captures && family != "str" {
+        (format!("incan_native_runtime::{family}_step_generator"), vec![element])
+    } else {
+        (
+            format!("incan_native_runtime::{family}_callable_step_generator"),
+            vec![element, callable.clone()],
+        )
+    };
+    Ok(ExternalFunction {
+        path,
+        type_arguments,
+        parameters: vec![source, callable],
         return_type: result,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_owned(), types),
-        vec![source, step],
-        output,
-        span,
-    );
-    Ok(())
+    })
 }
 
 /// Build a step's return value: a generator over its one accepted element, or an empty one for a filtered item.
@@ -338,40 +305,40 @@ fn instantiated_chain(
 /// The value moves straight into the return slot, so it never joins the frame's owners.
 pub fn step_result(builder: &mut Builder, accepted: Option<Operand>, span: &SourceSpan) -> Result<Operand, String> {
     let result = builder.locals[0].ty.clone();
-    let Some((leaf, depth)) = generator_shape(&result) else {
-        return Err("invalid native generator expression step result".into());
-    };
-    let element = generator_element(&leaf, depth);
-    let output = temporary(builder, result.clone(), span);
-    match accepted {
-        Some(value) => {
-            if value_type(builder, &value)? != element {
-                return Err("unsupported Body IR generator expression element coercion".into());
-            }
-            let parameters = vec![element.clone()];
-            generator_runtime_call(
-                builder,
-                "once_generator",
-                element,
-                parameters,
-                result,
-                vec![value],
-                output.clone(),
-                span,
-            );
-        }
-        None => {
-            generator_runtime_call(
-                builder,
-                "empty_generator",
-                element,
-                Vec::new(),
-                result,
-                Vec::new(),
-                output.clone(),
-                span,
-            );
-        }
+    let declaration = step_result_declaration(result, accepted.is_some(), span)?;
+    if let Some(value) = &accepted
+        && declaration.parameters.as_slice() != [value_type(builder, value)?]
+    {
+        return Err("unsupported Body IR generator expression element coercion".into());
     }
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    builder.claim_declared(declaration, span)?.emit_result(
+        builder,
+        accepted.into_iter().collect(),
+        output.clone(),
+        span,
+    )?;
     Ok(read_place(output, true, span))
+}
+
+/// Declare the one-item or empty result of a checked generator expansion.
+pub(crate) fn step_result_declaration(
+    result: PlanType,
+    accepted: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let (leaf, depth) = generator_shape(&result).ok_or("invalid native generator expression step result")?;
+    let element = generator_element(&leaf, depth);
+    Ok(ExternalFunction {
+        path: if accepted {
+            "incan_native_runtime::once_generator"
+        } else {
+            "incan_native_runtime::empty_generator"
+        }
+        .into(),
+        parameters: if accepted { vec![element.clone()] } else { Vec::new() },
+        type_arguments: vec![element],
+        return_type: result,
+        span: span.clone(),
+    })
 }

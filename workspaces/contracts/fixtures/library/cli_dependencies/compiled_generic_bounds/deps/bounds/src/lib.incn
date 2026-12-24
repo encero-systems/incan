@@ -1,5 +1,5 @@
-from std.traits.callable import Callable1
-from std.traits.callable import Callable1 as Mapper
+from std.traits.callable import Callable
+from std.traits.callable import Callable as Mapper
 
 
 pub model Holder[V]:
@@ -32,14 +32,14 @@ pub model Selector with Picker:
         return self.id
 
 
-pub def apply[F with Mapper[int, int]](f: F, value: int) -> int:
+pub def apply[F with Mapper[Callable[(int) -> int]]](f: F, value: int) -> int:
     return f(value)
 
 
 pub trait Failing[E]:
     def failure(self) -> E
 
-    def describe[F with Clone, Describe with (Clone, Callable1[E, F])](self, f: Describe) -> F:
+    def describe[F with Clone, Describe with (Clone, Callable[(E) -> F])](self, f: Describe) -> F:
         return f(self.failure())
 
 
@@ -60,6 +60,11 @@ pub trait Labeled:
     def decorated(self) -> str:
         """Call the receiver's selected implementation from the inherited default."""
         return f"<{self.text()}>"
+
+    @staticmethod
+    def metadata() -> int:
+        """Return the same associated default from a provider or a consumer adopter."""
+        return 42
 
     def set(mut self, value: str) -> None:
         """Replace the receiver's label."""
@@ -92,7 +97,7 @@ pub trait NumberSource[E]:
     def integer(mut self) -> Result[int, E]
 
 
-pub trait Reconstruct:
+pub trait Reconstruct with WalkValue:
     """Reconstruct an adopter through an associated implementation."""
 
     @staticmethod

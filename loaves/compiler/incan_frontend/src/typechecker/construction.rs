@@ -19,6 +19,12 @@ impl TypeChecker {
         self.graph_body_records = records;
     }
 
+    /// Share the nominal bindings of every checker of one unit, so that their modules' scopes hold each equal binding
+    /// once.
+    pub fn set_nominal_name_pool(&mut self, pool: super::NominalNamePool) {
+        self.nominal_name_pool = pool;
+    }
+
     /// Set the declared Rust crate names from `loaf.toml [rust-dependencies]` for checked direct imports and derives.
     pub fn set_declared_crate_names(&mut self, names: HashSet<String>) {
         self.declared_crate_names = Some(names);
@@ -27,6 +33,8 @@ impl TypeChecker {
     /// Set the compiled Loaves this program imports from: its dependencies and the standard packages (DD-0007).
     pub fn set_loaves(&mut self, loaves: Arc<LoafIndex>) {
         self.loaves = loaves;
+        *self.view_type_cache.get_mut() = Default::default();
+        *self.rust_public_path_inventory.get_mut() = Default::default();
     }
 
     /// Name dependency bindings whose manifests are unavailable because unattended preparation stopped before
@@ -48,6 +56,7 @@ impl TypeChecker {
     pub fn set_current_module_path(&mut self, path: Option<Vec<String>>) {
         self.symbols.set_module_path(path.clone().unwrap_or_default());
         self.current_module_path = path;
+        self.borrow_layout_source_revision = Default::default();
     }
 
     /// Set the defining package for declarations checked for a compiled-library artifact.
@@ -68,6 +77,14 @@ impl TypeChecker {
         self.record_package_identity = identity;
     }
 
+    /// Preserve the source unit's reason for lacking a persistent namespace in its checked declarations.
+    pub fn set_record_identity_absence(
+        &mut self,
+        absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
+    ) {
+        self.record_identity_absence = absence;
+    }
+
     /// Return accumulated non-fatal diagnostics (warnings/lints) from the last check.
     pub fn warnings(&self) -> &[CompileError] {
         &self.warnings
@@ -83,7 +100,15 @@ impl TypeChecker {
     pub fn into_type_info(mut self) -> TypeCheckInfo {
         if std::env::var_os("INCAN_BODY_IR_FREE_BASELINE").is_some() {
             self.type_info.body_ir_baseline_inputs = Some(self.body_ir_baseline_inputs());
+        } else {
+            // Frozen native signatures have already consumed the declaration binders and defaults.
+            self.type_info.rust.owner_parameters = Default::default();
         }
+        // The module has settled all symbolic result values into its terminal expression and binding types.
+        self.type_info.expressions.body_ir_open_calls = Vec::new();
+        self.type_info.expressions.body_ir_open_values = Default::default();
+        self.type_info.expressions.body_ir_open_bindings = Default::default();
+        self.type_info.expressions.body_ir_empty_collection_requirements = Default::default();
         self.type_info
     }
 

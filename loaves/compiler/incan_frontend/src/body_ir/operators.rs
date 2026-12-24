@@ -106,10 +106,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }) else {
             return value;
         };
-        let local = self
-            .local_enum_declarations
-            .values()
-            .any(|declaration| declaration.canonical == *identity);
+        let local = self.declarations.enumeration(identity).is_some();
         let loaf = super::is_loaf_identity(identity) && identity.kind == SemanticSourceTargetKind::Enum;
         if !local && !loaf {
             return value;
@@ -134,53 +131,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
-        let lhs_ty = self.resolve_ty(lhs.span);
-        let rhs_ty = self.resolve_ty(rhs.span);
         let result_ty = self.resolve_ty(span);
 
-        // Legacy represents membership as a receiver-first method call, negating it for `not in`.
-        if let Some(dispatch) = self.type_info.resolved_operator_call(span)
-            && dispatch.kind == ResolvedOperatorKind::Contains
-        {
-            return self.lower_resolved_membership(&dispatch.method, lhs, op, rhs, result_ty, span, scope, out);
-        }
-
-        // A user-defined operator is a method call, not a primitive operation. The typechecker already resolved
-        // which dunder this spelling dispatches to, so lowering follows that decision rather than falling through
-        // to the primitive operator set -- which would represent `a + b` on two `Vec2` values as machine addition.
-        if let Some(dispatch) = self.type_info.resolved_operator_call(span)
-            && dispatch.kind == ResolvedOperatorKind::Binary
-        {
-            let method = dispatch.method.clone();
-            if op == ast::BinaryOp::Eq
-                && let Some(lowered) = self.bind_checked_operator_input(lhs, rhs, span, scope, out)
-            {
-                return match lowered {
-                    Ok((receiver, mut operands, binding)) => {
-                        operands.insert(0, bir::ArgumentElement::One(receiver));
-                        let mut target = self.checked_operator_target(&method, 1, span);
-                        target.binding = binding;
-                        self.push_call_temp(
-                            bir::Callee::Method(target),
-                            operands,
-                            result_ty,
-                            scope,
-                            hir_span_value,
-                            false,
-                            out,
-                        )
-                    }
-                    Err(reason) => self.unsupported_operand(reason, scope, hir_span_value, out),
-                };
+        if let Some(dispatch) = self.type_info.resolved_operator_call(span) {
+            match dispatch.kind {
+                ResolvedOperatorKind::Contains => {
+                    return self.lower_resolved_membership(&dispatch.method, lhs, op, rhs, result_ty, span, scope, out);
+                }
+                ResolvedOperatorKind::Binary => {
+                    let method = dispatch.method.clone();
+                    return self.lower_resolved_binary(&method, lhs, op, rhs, result_ty, span, scope, out);
+                }
+                _ => {}
             }
-            return self.lower_operator_dispatch(&method, lhs, &[rhs], result_ty, span, scope, out);
         }
 
+        let lhs_ty = self.resolve_ty(lhs.span);
+        let rhs_ty = self.resolve_ty(rhs.span);
         // RFC 164: an operator reads a borrowed operand through its borrow; the operation is on the borrowed values.
-        let (lhs_ty, rhs_ty) = (
-            borrowed_text_view(op, borrowed_operand_view(&lhs_ty)),
-            borrowed_text_view(op, borrowed_container_view(op, &rhs_ty)),
-        );
+        let (lhs_ty, rhs_ty) = (operator_operand_view(op, &lhs_ty), operator_operand_view(op, &rhs_ty));
         if !Self::binary_op_is_supported(op, &lhs_ty, &rhs_ty) {
             return self.unsupported_operand(format!("binary operator {op:?}"), scope, hir_span_value, out);
         }
@@ -195,8 +164,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let lhs_checked = self.resolve_ty(lhs.span);
         let rhs_checked = self.resolve_ty(rhs.span);
         let (lhs_ty, rhs_ty) = (
-            borrowed_text_view(op, borrowed_operand_view(&lhs_checked)),
-            borrowed_text_view(op, borrowed_container_view(op, &rhs_checked)),
+            operator_operand_view(op, &lhs_checked),
+            operator_operand_view(op, &rhs_checked),
         );
         // RFC 164: a list or set of shared borrows is probed with the shared borrow itself, as the checker compares it.
         let borrow_probe = membership_probes_a_borrow(op, &lhs_checked, &rhs_ty);
@@ -211,12 +180,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.lower_collection_comparison_operand(lhs, scope, out),
                 self.lower_collection_comparison_operand(rhs, scope, out),
             )
+        } else if matches!(op, ast::BinaryOp::In | ast::BinaryOp::NotIn)
+            && is_string_like(&lhs_ty)
+            && self
+                .type_info
+                .resolved_identity(rhs.span)
+                .and_then(|identity| self.declarations.constant(identity))
+                .is_some_and(|constant| matches!(constant, bir::Constant::FrozenAggregate(..)))
+        {
+            // A baked collection read cannot change the probe's storage between its read and the lookup.
+            (
+                self.lower_text_comparison_operand(lhs, false, scope, out),
+                self.lower_binary_operand(rhs, scope, out),
+            )
         } else if is_string_like(&lhs_ty)
             && is_string_like(&rhs_ty)
             && matches!(string_helper_for_binop(op), Some(helper) if !matches!(helper, bir::HelperOp::StrConcat))
         {
+            let keep_static_place = self.text_comparison_has_local_rhs(rhs);
             (
-                self.lower_text_comparison_operand(lhs, matches!(rhs.node, ast::Expr::Literal(_)), scope, out),
+                self.lower_text_comparison_operand(lhs, keep_static_place, scope, out),
                 self.lower_text_comparison_operand(rhs, true, scope, out),
             )
         } else {
@@ -237,6 +220,44 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             hir_span_value,
             out,
         )
+    }
+
+    /// Materialize a checked binary method's receiver and argument binding before calling it.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_resolved_binary(
+        &mut self,
+        method: &str,
+        lhs: &ast::Spanned<ast::Expr>,
+        op: ast::BinaryOp,
+        rhs: &ast::Spanned<ast::Expr>,
+        result_ty: IncanType,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let hir_span_value = hir_span(span);
+        if op == ast::BinaryOp::Eq
+            && let Some(lowered) = self.bind_checked_operator_input(lhs, rhs, span, scope, out)
+        {
+            return match lowered {
+                Ok((receiver, mut operands, binding)) => {
+                    operands.insert(0, bir::ArgumentElement::One(receiver));
+                    let mut target = self.checked_operator_target(method, 1, span);
+                    target.binding = binding;
+                    self.push_call_temp(
+                        bir::Callee::Method(target),
+                        operands,
+                        result_ty,
+                        scope,
+                        hir_span_value,
+                        false,
+                        out,
+                    )
+                }
+                Err(reason) => self.unsupported_operand(reason, scope, hir_span_value, out),
+            };
+        }
+        self.lower_operator_dispatch(method, lhs, &[rhs], result_ty, span, scope, out)
     }
 
     /// Call the checked membership method on the right operand, then invert its result for `not in`.
@@ -265,8 +286,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         value
     }
 
-    /// Borrow local text and a static read with no later effect between the read and comparison. Other projected
-    /// values keep their evaluation-point snapshot. The comparison never transfers the compared owner.
+    /// Prove a later text operand cannot execute source code or acquire a static guard. Resolve identifiers through
+    /// the same checked place boundary as their read, so a live static alias is never mistaken for a local value.
+    fn text_comparison_has_local_rhs(&mut self, expression: &ast::Spanned<ast::Expr>) -> bool {
+        match &expression.node {
+            ast::Expr::Literal(_) => true,
+            ast::Expr::Ident(name) if !self.type_info.rust.checked_constants.contains_key(&expression.span) => {
+                let ty = self.resolve_ty(expression.span);
+                self.place_for_name(name, expression.span, &ty)
+                    .is_some_and(|place| place.global().is_none())
+            }
+            _ => false,
+        }
+    }
+
+    /// Borrow local text for comparison or a baked membership probe. A static read can be lent when no later effect
+    /// intervenes. Other projected values keep their evaluation-point snapshot.
     fn lower_text_comparison_operand(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
@@ -851,17 +886,40 @@ pub(super) fn read_through_scalar_borrow(checked: &IncanType, operand: bir::Oper
     }
 }
 
-/// The type concatenation reads from a borrowed text operand (RFC 164): `+` joins the text a borrow names into owned
-/// text, as the string helper reads any text operand by reference. Other operators keep the operand's type.
-fn borrowed_text_view(op: ast::BinaryOp, ty: IncanType) -> IncanType {
+/// The type an operator reads from one operand (RFC 164). Every operator reads a borrowed Copy scalar through its
+/// borrow. Comparison and membership only observe the value a borrow names, so they read a borrowed collection, text
+/// or byte buffer through its borrow too: an explicit `Borrowed[list[int]]` input compares and probes as an ordinary
+/// read-only input does. Concatenation joins the text a borrow names into owned text. Any other operand keeps its
+/// checked type.
+fn operator_operand_view(op: ast::BinaryOp, ty: &IncanType) -> IncanType {
+    let observes = matches!(
+        op,
+        ast::BinaryOp::Eq
+            | ast::BinaryOp::NotEq
+            | ast::BinaryOp::Lt
+            | ast::BinaryOp::LtEq
+            | ast::BinaryOp::Gt
+            | ast::BinaryOp::GtEq
+            | ast::BinaryOp::In
+            | ast::BinaryOp::NotIn
+    );
     match ty {
         IncanType::Ref(inner) | IncanType::RefMut(inner)
-            if op == ast::BinaryOp::Add && matches!(inner.as_ref(), IncanType::Primitive(IncanPrimitiveType::Str)) =>
+            if observes && observed_through_borrow(inner)
+                || op == ast::BinaryOp::Add
+                    && matches!(inner.as_ref(), IncanType::Primitive(IncanPrimitiveType::Str)) =>
         {
-            *inner
+            inner.as_ref().clone()
         }
-        other => other,
+        _ => borrowed_operand_view(ty),
     }
+}
+
+/// Whether comparison and membership read a borrowed referent in place: a builtin collection, text or bytes.
+fn observed_through_borrow(referent: &IncanType) -> bool {
+    super::primitives::builtin_collection_id(referent).is_some()
+        || is_string_like(referent)
+        || matches!(referent, IncanType::Primitive(IncanPrimitiveType::Bytes))
 }
 
 /// Whether membership probes a list or set of shared borrows with a shared borrow, which it compares as it holds it.
@@ -877,17 +935,4 @@ fn membership_probes_a_borrow(op: ast::BinaryOp, probe: &IncanType, container: &
 /// Whether a borrowed referent is a Copy scalar an operator or an owned use reads through its reference.
 pub(super) fn borrowed_scalar(referent: &IncanType) -> bool {
     numeric_carrier_id(referent).is_some() || matches!(referent, IncanType::Primitive(IncanPrimitiveType::Bool))
-}
-
-/// The type membership probes on its right: a borrowed collection is probed through its borrow (RFC 164), so
-/// `"a" in names` asks the borrowed dictionary. Other operators read the right operand as any operand.
-fn borrowed_container_view(op: ast::BinaryOp, ty: &IncanType) -> IncanType {
-    match (op, ty) {
-        (ast::BinaryOp::In | ast::BinaryOp::NotIn, IncanType::Ref(inner) | IncanType::RefMut(inner))
-            if super::primitives::builtin_collection_id(inner).is_some() =>
-        {
-            inner.as_ref().clone()
-        }
-        _ => borrowed_operand_view(ty),
-    }
 }

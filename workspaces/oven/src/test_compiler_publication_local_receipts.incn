@@ -12,6 +12,7 @@ from pub::internal_models.records import (
     encode_record_key,
 )
 from compiler_graph_records import EditCutoff, evaluation_record_key, publish_evaluation
+from compiler_evaluation_history import RETAINED_PREFIX
 from compiler_publication_local_receipts import PublicationLocalReceipts
 from graph_read_demands import begin_graph_demands, finish_graph_demands
 from pub::incan_platform.error_text import io_result, store_io_result, store_result
@@ -48,13 +49,17 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
         (Some(spans), Some(lowering)) =>
             expected = encode_read_receipt(receipt)?
             assert encode_read_receipt(spans.as_ref())? == expected
-            assert encode_read_receipt(lowering.as_ref())? == expected
+            assert encode_read_receipt(lowering.receipt.as_ref())? == expected
+            assert lowering.root == published.receipt_root, "lowering lost the root that names its local receipt"
         _ => return Err("one publication stage did not receive its local receipt")
+    missing = evaluation_record_key(CHECKER_PROFILE, encode_record_key(missing_key)?)
+    # A miss in the current view reads the one row that would name a generation still holding the evaluation.
     assert [(entry.role, entry.key) for entry in demands] == [
         ("evaluation", published.evaluation_key),
         ("receipt-frame", published.receipt_key),
         ("evaluation-value", published.value_key),
-        ("evaluation", evaluation_record_key(CHECKER_PROFILE, encode_record_key(missing_key)?)),
+        ("evaluation", missing),
+        ("retained-evaluation", RETAINED_PREFIX + missing),
         ("evaluation", published.evaluation_key),
     ], "publication changed the sequence of semantic demands"
     for entry in demands:
@@ -79,7 +84,9 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     replacement = checked_receipt(changed, new_key, dependency)?
     updated = publish_evaluation(changed, "local-publication", rank, b"new local product", replacement)?
     match local_receipts.for_lowering(updated.snapshot, new_key, EditCutoff())?:
-        Some(current) => assert encode_read_receipt(current.as_ref())? == encode_read_receipt(replacement)?
+        Some(current) =>
+            assert encode_read_receipt(current.receipt.as_ref())? == encode_read_receipt(replacement)?
+            assert current.root == updated.receipt_root, "a newly selected local receipt has another root"
         None => return Err("the newly published local version was not selected")
 
     malformed = store_result(commit(put(begin(updated.snapshot), updated.evaluation_key, b"invalid evaluation")))?
@@ -88,7 +95,7 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     mut first_selection = PublicationLocalReceipts.open(Some(graph), true)
     match first_selection.for_spans(graph, key, active):
         Ok(_) => return Err("span selection accepted a physically damaged frame")
-        Err(reason) => assert "frame does not match its digest" in reason, reason
+        Err(reason) => assert "value does not match its digest" in reason, reason
     return Ok(None)
 
 

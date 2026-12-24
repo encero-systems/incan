@@ -90,7 +90,7 @@ model_with_omissions! { Body {
     is_async: 0x4e13cb86ec33,
 } default [nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes] }
 
-model_with_omissions! { BodyIrModule {
+module_projection! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
     entrypoint_effects: 0x515c29b485ab,
     string_conversion_contract: 0x50568e7e9b8d,
@@ -171,6 +171,7 @@ model! { CallableParam {
     default: 0x37a8eec1ce19,
     mutable: 0x1da805f3d03b,
     native_owned: 0xa6cbca317c1a,
+    native_vector: 0x016671f4b5f6,
     input_access: 0x2b237b58d072,
 } }
 
@@ -186,6 +187,7 @@ model! { CallableRepresentation {
     closure_holding_locals: 0xcd2fc30d93e4,
     closure_holding_parameters: 0x6febe5519866,
     closure_holding_return: 0xc10aac4db07f,
+    callable_result_dependency: 0x82dc9b07a663,
 } }
 
 sum! { CallableTarget {
@@ -255,6 +257,13 @@ model! { CheckedOwnedInitializer {
     assignment: 0xce7a7c10b0df,
 } }
 
+model! { CheckedRename {
+    names: 0xaeb24056810d,
+    package: 0xbc4a71180870,
+    registry: 0x872491a30d60,
+    lifecycle: 0xf31168c67a14,
+} }
+
 model! { ClassInheritance {
     parent: 0xe47125968b3b,
     methods: 0x3f3867313a9d,
@@ -318,16 +327,19 @@ model! { ConstructorTarget {
     binding: 0x80f70afeef3c,
 } }
 
-model! { DecoratedBinding {
-    original_body: 0xff7755c9334b,
-    initializer: 0xf9d7a792ac66,
-    initialization: 0x05fd548cb946,
+model! { DecoratedBindingRow {
+    frame: 0x9dff50df08c6,
+    storage: 0x49a25f9feefa,
+    application: 0x1fe289205936,
+    frame_scope: 0x093c63f0e426,
 } }
 
-sum! { DecoratedInitialization {
-    ModuleStorage = 0x3b5d8515afe5,
-    PerInstantiation = 0xdbe7375de591,
-    PerInvocation = 0x31bdb5284fc5,
+model! { DecoratorApplication {
+    return_type: 0x407ddf95ec74,
+    locals: 0xe9e8d4b193cf,
+    scopes: 0x56b3669c3a19,
+    block: 0x496aca80e4d8,
+    callable_representation: 0x341a2ec3997c,
 } }
 
 model! { DefaultComputation {
@@ -355,7 +367,9 @@ sum! { EntrypointEffect {
 } }
 
 model_with_omissions! { EnumDeclaration {
+    renamed_from: 0xcd457f2e581d,
     record_package_identity: 0x64508989d4cc,
+    record_identity_absence: 0xcf8d49c7b510,
     native_item: 0xf12fd2a70b90,
     direct_declaration_id: 0xa6b05d0bcaad,
     canonical: 0x0deeb8fa1dbb,
@@ -369,6 +383,7 @@ model_with_omissions! { EnumDeclaration {
 } default [linked_layout_witness] }
 
 model! { EnumVariantDeclaration {
+    renamed_from: 0xcd457f2e581d,
     direct_declaration_id: 0xa6b05d0bcaad,
     canonical: 0x0deeb8fa1dbb,
     name: 0x82a3537ff0db,
@@ -541,6 +556,7 @@ sum! { HelperOp {
     NewtypeSumAdd = 0xcfef0332a350,
     NewtypeSumExtract = 0x88619c6e6023,
     CallableName = 0xef2a85512645,
+    BuildRestriction = 0x54861889ea48,
     RaiseValueError = 0x9625db3f8ea0,
     TextCodecEncodingValid = 0xf2110dafbf90,
     TextCodecErrorsValid = 0x249203949f1f,
@@ -663,6 +679,7 @@ model! { LocalDecl {
     name: 0x82a3537ff0db,
     identity: 0x689f6a627384,
     ty: 0x4f9db7f8e506,
+    inferred_loan: 0xe9e53606142e,
     origin: 0x181fdd46fc4a,
     scope: 0x5f161c914988,
     span: 0x37a0025aa1f2,
@@ -742,13 +759,21 @@ sum! { NewtypeDeserialize {
     Checked = 0x0efd92a33590 (arg0: 0xcc1d0de5a773),
 } }
 
+model! { NewtypePredicate {
+    operation: 0x9bf5a24e4aa7,
+    limit: 0x55ea09e5715d,
+    description: 0xc9046f7a37ad,
+} }
+
 sum! { NewtypeStringConversion {
     Unselected = 0x26118cfc7e5b,
     Automatic = 0xd461a493a375,
 } }
 
 model_with_omissions! { NominalDeclaration {
+    renamed_from: 0xcd457f2e581d,
     record_package_identity: 0x64508989d4cc,
+    record_identity_absence: 0xcf8d49c7b510,
     trait_adoptions: 0x812fff9c3cf4,
     native_item: 0xf12fd2a70b90,
     class_inheritance: 0xa979b0141676,
@@ -771,6 +796,7 @@ model_with_omissions! { NominalDeclaration {
     method_partial_defaults: 0x5be2c1333222,
     display_method: 0xfd6f8ea7fde2,
     newtype_deserialize: 0x720330582318,
+    newtype_predicates: 0xfeb3fedce86f,
     newtype_string_conversion: 0x7fb111cf2a56,
     derives: 0xa88fe6ec6115,
     named_type_identities: 0x1e61b087a864,
@@ -900,6 +926,7 @@ model! { ProviderOperationInput {
     written_position: 0x4e4e06b077a7,
     ty: 0x4f9db7f8e506,
     span: 0x37a0025aa1f2,
+    scope_dimension: 0xfa00afc294c1,
 } }
 
 model! { ProviderOperationPlan {
@@ -916,6 +943,12 @@ model! { RaceArm {
     binding: 0x80f70afeef3c,
     body: 0x230d8358dc8e,
     result: 0xf6a214f7a5fc,
+} }
+
+sum! { RecordIdentityAbsence {
+    Script = 0x102acc10e67a,
+    UnscopedPackage = 0xc9e3698de3e0,
+    MissingRegistryId = 0x8a90eb1d7531,
 } }
 
 model! { RecordPackageIdentity {
@@ -1117,6 +1150,7 @@ sum! { TypeMetadataOperation {
     ClassName = 0x44f64edac626,
     FieldCount = 0xa78acb8eebb4,
     Fields = 0x616f48c1db19,
+    SignatureTypeDisplay = 0x42b06f7cc6d5,
 } }
 
 model! { TypeMetadataTarget {

@@ -31,6 +31,32 @@ impl SymbolTable {
         self.current_scope = self.scopes.len() - 1;
     }
 
+    /// Enter a scope whose generic binders are exposed as substitutable signature variables.
+    pub(crate) fn enter_signature_scope(&mut self, kind: ScopeKind) {
+        self.enter_scope(kind);
+        self.scopes[self.current_scope].signature_binders = true;
+    }
+
+    /// Retain an implicit import in the surrounding lexical scope when a collected signature discovers it.
+    /// Signature scopes hold only generic binders. Later declarations and bound inference must still see an
+    /// ambient or qualified trait discovered while collecting the signature.
+    pub(crate) fn define_implicit_import_binding(
+        &mut self,
+        symbol: Symbol,
+        identity: Option<CanonicalSymbolId>,
+    ) -> SymbolId {
+        let mut scope = self.current_scope;
+        while self.scopes[scope].signature_binders
+            && let Some(parent) = self.scopes[scope].parent
+        {
+            scope = parent;
+        }
+        let signature = std::mem::replace(&mut self.current_scope, scope);
+        let id = self.define_import_binding(symbol, identity);
+        self.current_scope = signature;
+        id
+    }
+
     /// Exit the current scope, invalidating nominal facts when a module type's lexical shadow disappears.
     pub fn exit_scope(&mut self) {
         if let Some(parent) = self.scopes[self.current_scope].parent {
@@ -140,6 +166,21 @@ impl SymbolTable {
         )
     }
 
+    /// Replay one dependency row in source collection order. A nested symbol keeps its provider scope as
+    /// historical metadata. Its ended lexical scope is not available for lookup in the consumer.
+    pub(crate) fn replay_dependency_symbol(&mut self, symbol: Symbol, identity: Option<CanonicalSymbolId>) {
+        if symbol.scope == 0 {
+            self.define_import_binding(symbol, identity);
+            return;
+        }
+        let id = self.symbols.len();
+        self.push_symbol(symbol);
+        if let Some(identity) = identity {
+            self.set_identity(id, Some(identity));
+        }
+        self.dependency_interface_symbol_ids.insert(id);
+    }
+
     /// Define a source alias carrying its target's identity without classifying the binding as an import.
     ///
     /// Aliases and imports both preserve a resolved declaration identity, but only syntactic imports participate in
@@ -215,7 +256,7 @@ impl SymbolTable {
     /// keep their own span-keyed identities on `FunctionBindingInfo`.
     pub fn clear_identity(&mut self, id: SymbolId) {
         self.invalidate_nominal_symbol(id);
-        self.identities.remove(&id);
+        self.set_identity(id, None);
     }
 
     /// Attach a later-proven import-resolution identity to the import binding it proves.
@@ -231,7 +272,7 @@ impl SymbolTable {
         };
         if self.import_bindings.contains(&id) && !self.identities.contains_key(&id) {
             self.invalidate_nominal_symbol(id);
-            self.identities.insert(id, identity.clone());
+            self.set_identity(id, Some(identity.clone()));
         }
     }
 
@@ -330,31 +371,31 @@ impl SymbolTable {
             BindingIdentity::Target(identity) => identity,
         };
         if let Some(identity) = identity {
-            self.identities.insert(id, identity);
+            self.set_identity(id, Some(identity));
         }
         if is_import {
             self.import_bindings.insert(id);
         }
 
         let name = symbol.name.clone();
-        self.symbols.push(symbol);
+        self.push_symbol(symbol);
 
         if self.minting_builtins {
             self.scopes[self.current_scope].symbols.insert(name, id);
             return id;
         }
         if let Some(bindings) = &mut self.dependency_interface_bindings {
-            // The dependency view has no collision keys, so it must apply the member-binding rule by mode: a variant's
-            // bare spelling defers to a lexical binding of the same name exactly as it does in a consumer scope.
-            // Letting the variant overwrite the binding hid a dependency's derivable trait behind its own exported
-            // enum variant, so the trait bound and the module derive resolved to nothing (#1429).
-            if mode == BindingDefinitionMode::PreserveExistingLookup {
-                bindings.entry(name).or_insert(id);
-            } else {
-                bindings.insert(name, id);
-            }
             self.dependency_interface_symbol_ids.insert(id);
-            return id;
+            // Signature binders still belong to their lexical scope. Only module bindings enter the dependency view.
+            if self.current_scope == 0 {
+                // The view has no collision keys. A variant's bare spelling still defers to existing lookup (#1429).
+                if mode == BindingDefinitionMode::PreserveExistingLookup {
+                    bindings.entry(name).or_insert(id);
+                } else {
+                    bindings.insert(name, id);
+                }
+                return id;
+            }
         }
 
         let key = self.binding_key(id);

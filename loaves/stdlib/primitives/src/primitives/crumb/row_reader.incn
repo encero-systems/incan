@@ -1,16 +1,16 @@
 """Admit finite Crumb envelopes completely, through the native codec, before exposing records or field views."""
 
 from rust::incan_std_primitives::crumb import RowAdmission, RowRequest
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.descriptions import Description, DescriptionMode
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.metadata_values import encode
-from crate.primitives.crumb.records import RowRecord
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.row_values import build_metadata, build_value, refusal, settle
-from crate.primitives.crumb.types import NominalKind
-from crate.primitives.crumb.values import Value
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.metadata_values import encode
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.row_values import build_metadata, build_value, refusal, settle
+from loaf.primitives.crumb.types import NominalKind
+from loaf.primitives.crumb.values import Value
+from loaf.primitives.views import MappedView
 
 
 pub class RowSet:
@@ -60,6 +60,12 @@ pub class RowSet:
         mut read = self.native.read_record(index, bytes_left, elements_left, budget.depth_allowance())
         settle(read, budget)?
         return Ok(RowRecord(key=self.native.key(index), value=build_value(read)?))
+
+    pub def selector(self, index: int) -> Result[bytes, BinaryError]:
+        """Return the closed type of an admitted row without materializing its fields."""
+        if index < 0 or index >= self.len():
+            return Err(failure(BinaryFailure.InvalidSelector, 0))
+        return Ok(self.native.key(index))
 
     pub def field_view(
         self,
@@ -129,12 +135,10 @@ def admit(
 ) -> Result[tuple[RowSet, int], BinaryError]:
     """Hand the native codec the view's bytes, each supplied description D-encoded, and the registered kinds."""
     mut request = RowRequest.from_view(view.0, require_sealed, exact)
-    # Encoding the caller's own descriptions is boundary work, not the request's, so it has its own allowance.
-    mut boundary = Budget
-        .create(bytes=9223372036854775807, elements=9223372036854775807, depth=9223372036854775807)
-        .map_err((e) => primitive(e, 0))?
+    # Native admission receives only the allowance left after preparing the caller's descriptions.
     for description in supplied:
-        request.supply(encode(description.metadata, boundary).map_err((e) => primitive(e, 0))?)
+        budget.charge_elements(1).map_err((e) => primitive(e, 0))?
+        request.supply(encode(description.metadata, budget).map_err((e) => primitive(e, 0))?)
     for registration in registry.registered():
         request.register(registration.kind, registration.shape == NominalKind.Record)
     bytes_left, elements_left = budget.codec_allowance()

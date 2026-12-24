@@ -1,6 +1,6 @@
 """Encoding-neutral logical records shared by row and column physical layouts."""
 
-from crate.primitives.crumb.values import Value
+from loaf.primitives.crumb.values import Value
 
 
 pub model RowRecord:

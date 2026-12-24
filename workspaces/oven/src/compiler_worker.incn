@@ -3,8 +3,11 @@ Submit each compilation to an idle driver in the home's pool for its immutable c
 """
 
 from rust::std::io import Error as IoError, Write, stderr, stdout
+from rust::std::mem import drop
+from rust::std::ops import Deref
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio, id
+from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from std.environ import get_or
@@ -28,15 +31,18 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import issuing_oven, resident_directory, set_environment, status_code, wait_for_command
+from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
+from exit_status import status_code
+from native_macro_handoff import capture_native_macro_handoff, prepare_detached_native_handoff
+from pub::incan_platform.children import ChildTerminal
 from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
 from request_directory import working_directory
-from request_environment import environment_value, seed_driver_selected, temporary_root
+from request_environment import environment_value, temporary_root
 from unit_freshness import compiler_fingerprint, fingerprint
 from driver_command import driver_command
-from compiler_plan_values import canonical_digest
+from compiler_plan_frames import canonical_digest
 from compiler_environment_inputs import COMPILER_REQUEST_INPUTS
 from c_interop_target import selected_abi_clang
 from engine_wire import joined
@@ -44,6 +50,7 @@ from compiler_launch import compiler_launch_environment
 from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 from trace_adapter import worker_retired, worker_waited
+from pub::incan_platform.error_text import io_result
 
 # The engine's working budget takes three of the four shares of effective memory.
 const MEMORY_SHARES: int = 4
@@ -64,6 +71,67 @@ pub model Completion:
     pub exited: bool
     pub output: bytes
     pub error: bytes
+
+
+pub model TestWorker:
+    """The slot and descriptor that own a parsed test census until the runner settles it."""
+
+    endpoint: Endpoint
+    slot: FileLock
+    lease: Path
+
+    @staticmethod
+    pub def held(endpoint: Endpoint, slot: FileLock, lease: Path) -> TestWorker:
+        """Keep the live compiler's slot exclusively associated with this test request."""
+        return TestWorker(endpoint=endpoint, slot=slot, lease=lease)
+
+    pub def compile(self, toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32], str]:
+        """Submit the claimed unit to its census worker if that worker still exists."""
+        if let Some(mut connection) = attach_worker(self.endpoint)?:
+            code, handoff = submit_compilation(toolchain, arguments, connection, self.endpoint, self.lease.0)?
+            return Ok(Some(settle_compilation(toolchain, code, handoff)?))
+        return Ok(None)
+
+    pub def demand(self, toolchain: Toolchain, descriptor: Path) -> Result[Option[Completion], str]:
+        """Collect exact Rust imports from the held miss's once-staged test layout."""
+        if let Some(mut connection) = attach_worker(self.endpoint)?:
+            capturing = capture_for(toolchain)?
+            reply = submit_compilation(
+                capturing, ["--test-plan", "demand", descriptor.0], connection, self.endpoint, self.lease.0,
+            )
+            return Ok(Some(capture_completion(capturing, reply)?))
+        return Ok(None)
+
+    pub def finish(self, toolchain: Toolchain) -> Result[None, str]:
+        """Release retained parsing state and verify its observations before launching tests."""
+        if let Some(mut connection) = attach_worker(self.endpoint)?:
+            capturing = capture_for(toolchain)?
+            reply = submit_compilation(capturing, ["--test-plan", "finish"], connection, self.endpoint)
+            relay_console(capturing.console, toolchain.console)?
+            code, _ = reply?
+            if code != 0:
+                return Err("the test census could not be settled")
+        return Ok(None)
+
+
+pub def open_test_worker(
+    toolchain: Toolchain, lease: Path, listing: bool,
+) -> Result[tuple[Option[Rc[TestWorker]], Option[Completion]], str]:
+    """Collect cases in a reserved worker and retain its slot only when a run can consume the parsed draft."""
+    connected = connection_for(toolchain)
+    match connected:
+        Err(_) => return Ok((None, None))
+        Ok(found) =>
+            mut connection, endpoint, slot = found
+            capturing = capture_for(toolchain)?
+            step = match listing:
+                true => "list"
+                false => "census"
+            reply = submit_compilation(capturing, ["--test-plan", step, lease.0], connection, endpoint)
+            completion = capture_completion(capturing, reply)?
+            if completion.code != 0 or listing:
+                return Ok((None, Some(completion)))
+            return Ok((Some(Rc.new(TestWorker.held(endpoint, slot, lease))), Some(completion)))
 
 
 pub def served_resident(arguments: list[str]) -> bool:
@@ -97,7 +165,9 @@ pub def compile_resident(toolchain: Toolchain, arguments: list[str]) -> Result[O
             return compiled
 
 
-pub def captured_resident(toolchain: Toolchain, arguments: list[str]) -> Result[Option[Completion], str]:
+pub def captured_resident(
+    toolchain: Toolchain, arguments: list[str], test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[Option[Completion], str]:
     """
     Run a served invocation through the shared worker and return its completion with the exact bytes it wrote,
     relaying nothing; `None` keeps the cold path when startup is unavailable.
@@ -116,13 +186,10 @@ pub def captured_resident(toolchain: Toolchain, arguments: list[str]) -> Result[
             return Ok(None)
         Ok(capturing) =>
             # 2. Only a failure before submission permits the original single-process path.
-            compiled = compile_at(capturing, arguments)
+            compiled = compile_at(capturing, arguments, test_worker)
             # 3. A completed request hands its bytes to the caller; any other ending shows them here.
             match compiled:
-                Ok(Some(code)) =>
-                    output = collected(Path(f"{capturing.console}.out"))?
-                    error = collected(Path(f"{capturing.console}.err"))?
-                    return Ok(Some(Completion(code=code, exited=true, output=output, error=error)))
+                Ok(Some(code)) => return Ok(Some(capture_completion(capturing, Ok((code, "")))?))
                 Ok(None) =>
                     relay_console(capturing.console)?
                     return Ok(None)
@@ -141,9 +208,12 @@ pub def activate_record(toolchain: Toolchain, request: RecordMessage, snapshot_a
     connecting = begin()
     found_connection = connection_for(toolchain)
     record(Operation.WorkerConnect, toolchain.driver, connecting)
-    connected_socket, generation, _slot, retirements = found_connection?
+    connected_socket, endpoint, _slot = found_connection?
+    generation = endpoint.generation
+    retirements = retirement_receipts(endpoint)
     mut connected = connected_socket.clone()
     clock = begin()
+    connected.watch_peer("compiler worker")?
     connected.send(activation_frame(record_frame(request, generation)?, "", "", snapshot_authority.0, {})?)?
     received = connected.receive()
     observe_retirements(retirements)?
@@ -261,17 +331,25 @@ def report_cold(toolchain: Toolchain, reason: str) -> Result[None, str]:
     return console_result(stream.write_all(message))
 
 
-def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32], str]:
-    """
-    Run an invocation through a shared worker, or return `None` before submission for the cold path.
+def capture_completion(toolchain: Toolchain, compiled: Result[tuple[i32, str], str]) -> Result[Completion, str]:
+    """Withdraw the captured streams, including when a submitted request fails to reply."""
+    output = collected(Path(f"{toolchain.console}.out"))?
+    error = collected(Path(f"{toolchain.console}.err"))?
+    code, _ = compiled?
+    return Ok(Completion(code=code, exited=true, output=output, error=error))
 
-    1. Select and connect the worker for this compiler and environment.
-    2. Submit the ordinary compiler arguments and this request's console paths and working directory.
-    3. Read its completion; a submitted request is never replayed after a transport failure.
-    4. A worker that retired with this reply is not dialed again: the next request starts a fresh one.
-    5. A worker over its footprint ceiling answered with its rustc handoff instead; rustc runs here, in a fresh process.
+
+def compile_at(
+    toolchain: Toolchain, arguments: list[str], test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[Option[i32], str]:
     """
-    # 1. Unsupported observations and failed startup retain the existing one-process compilation path.
+    1. Submit to a reserved test worker while it still serves the census.
+    2. Otherwise select the ordinary worker and submit the complete compiler arguments.
+    3. Return its status or execute its native handoff after releasing the ordinary slot.
+    """
+    if let Some(worker) = test_worker:
+        if let Some(code) = worker.deref().compile(toolchain, arguments)?:
+            return Ok(Some(code))
     connecting = begin()
     found_connection = connection_for(toolchain)
     record(Operation.WorkerConnect, toolchain.driver, connecting)
@@ -281,40 +359,47 @@ def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32]
             report_cold(toolchain, reason)?
             return Ok(None)
         Ok(found) =>
-            # The slot stays held until this request completes, so no other caller queues behind it.
-            connected_socket, generation, slot, retirements = found
-            mut connected = connected_socket.clone()
-            # 2. Once submission begins, failure cannot silently run the same compilation twice.
-            clock = begin()
-            directory = working_directory()?
-            frame = compile_frame(
-                generation,
-                arguments,
-                directory,
-                f"{toolchain.console}.out",
-                f"{toolchain.console}.err",
-                toolchain.retire_worker,
-            )
-            context = compiler_request_inputs(toolchain)?
-            connected.send(activation_frame(frame?, issuing_oven()?, temporary_root()?, "", context)?)?
-            observe_plan_module_dispatch(arguments, "worker", generation)
-            # 3. A completed request grants only its actual exit code, never a retained checking result.
-            received = connected.receive()
-            observe_retirements(retirements)?
-            reply = read_completion(received?, generation)?
-            record(Operation.DriverRequest, invocation_key(arguments), clock)
-            # 4. Retirement is an ordinary completion: the worker withdrew its endpoint before it replied.
-            if reply.retired:
-                trace("compiler worker: retired after its request")
-            elif toolchain.retire_worker:
-                return Err("compiler worker did not honor the requested activation lifetime")
-            # 5. The handoff is this request's native compilation, so it runs exactly once, after the worker's heap is gone.
-            if reply.reason != "":
-                return Err(reply.reason)
-            if reply.handoff != "":
-                trace("compiler worker: rustc handed to a fresh process")
-                return Ok(Some(rustc_from_handoff(toolchain, reply.handoff)?))
-            return Ok(Some(status_code(reply.status)))
+            mut connection, endpoint, slot = found
+            code, handoff = submit_compilation(toolchain, arguments, connection, endpoint)?
+            drop(slot)
+            return Ok(Some(settle_compilation(toolchain, code, handoff)?))
+
+
+def submit_compilation(
+    toolchain: Toolchain, arguments: list[str], mut connected: Connection, endpoint: Endpoint, lease: str = "",
+) -> Result[tuple[i32, str], str]:
+    """Send exactly one invocation to the caller's held slot. A submitted request is never replayed."""
+    clock = begin()
+    generation = endpoint.generation
+    frame = compile_frame(
+        generation, arguments, working_directory()?, f"{toolchain.console}.out", f"{toolchain.console}.err",
+        toolchain.retire_worker,
+    )?
+    mut context = compiler_request_inputs(toolchain)?
+    if lease != "":
+        context["INCAN_INTERNAL_TEST_CENSUS"] = JsonValue.string(lease)
+    connected.watch_peer("compiler worker")?
+    connected.send(activation_frame(frame, issuing_oven()?, temporary_root()?, "", context)?)?
+    observe_plan_module_dispatch(arguments, "worker", generation)
+    received = connected.receive()
+    observe_retirements(retirement_receipts(endpoint))?
+    reply = read_completion(received?, generation)?
+    record(Operation.DriverRequest, invocation_key(arguments), clock)
+    if reply.retired:
+        trace("compiler worker: retired after its request")
+    elif toolchain.retire_worker:
+        return Err("compiler worker did not honor the requested activation lifetime")
+    if reply.reason != "":
+        return Err(reply.reason)
+    return Ok((status_code(reply.status), reply.handoff))
+
+
+def settle_compilation(toolchain: Toolchain, code: i32, handoff: str) -> Result[i32, str]:
+    """Finish the native continuation after its lowering request has settled."""
+    if handoff == "":
+        return Ok(code)
+    trace("compiler worker: rustc handed off after lowering")
+    return rustc_from_handoff(toolchain, handoff)
 
 
 pub def observe_plan_module_dispatch(arguments: Borrowed[list[str]], route: str, generation: str = "-") -> None:
@@ -361,6 +446,10 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     request's console sinks, and return the status it exits with; a process ended by a signal has status one. The
     handoff is removed even when that process could not start.
     """
+    packet = Path(path)
+    if let Some(code) = macro_handoff_status(toolchain, packet)?:
+        return Ok(code)
+    prepare_detached_native_handoff(packet)?
     mut command = driver_command(toolchain)?
     command.arg("--rustc-handoff").arg(path)
     command.stdin(Stdio.null())
@@ -369,23 +458,33 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     clock = begin()
     ended = wait_for_command(command, toolchain.driver)
     record(Operation.DriverSpawn, path, clock)
-    discard_file(Path(path))
     status = ended?
+    if status.success():
+        if let Some(code) = macro_handoff_status(toolchain, packet)?:
+            return Ok(code)
+    discard_file(packet)
     match status.code():
         Some(code) => return Ok(code)
         None => return Ok(1)
 
 
-def connection_for(toolchain: Toolchain) -> Result[tuple[Connection, str, FileLock, Path], str]:
+pub def macro_handoff_status(toolchain: Toolchain, packet: Path) -> Result[Option[i32], str]:
+    """Relay the typed terminal and original streams of the process that owned the selected macro reach."""
+    if let Some(result) = capture_native_macro_handoff(toolchain, packet)?:
+        write_console(result.stdout, "out", toolchain.console)?
+        write_console(result.stderr, "err", toolchain.console)?
+        match result.terminal:
+            ChildTerminal.Exited(code) => return Ok(Some(status_code(code)))
+            _ => return Ok(Some(1))
+    return Ok(None)
+
+
+def connection_for(toolchain: Toolchain) -> Result[tuple[Connection, Endpoint, FileLock], str]:
     """
     1. Derive the home pool and immutable launch selection without consulting the request's console.
     2. Prefer a listening idle worker in any existing slot, independent of this command's jobs limit.
     3. Open an unclaimed slot when they are all busy. The home memory budget handles admission.
     """
-    # The 0.6.0-dev.14 seed's driver reads no activation header, so while a release still selects it, compilations
-    # take the cold path. From dev.16 on, once the dev.15 bundle is the seed, its driver serves them here.
-    if seed_driver_selected():
-        return Err("the release's seed driver reads no activation header")
     # 1. Keep all sockets under the same prefix so shutdown finds the whole home's pool.
     environment = compiler_launch_environment(toolchain)?
     generation = launch_generation(toolchain, compiler_fingerprint(toolchain)?, environment)?
@@ -399,9 +498,8 @@ def connection_for(toolchain: Toolchain) -> Result[tuple[Connection, str, FileLo
     mut connected = match idle:
         Some(connection) => connection
         None => start_connection(toolchain, endpoint, environment)?
-    connected.watch_peer("compiler worker")?
     trace_boundary("worker_connected")
-    return Ok((connected, generation, held, retirement_receipts(endpoint)))
+    return Ok((connected, endpoint, held))
 
 
 model CompilerPool:
@@ -420,7 +518,7 @@ model CompilerPool:
         mut slot = 0
         while true:
             endpoint = self.endpoint(slot)?
-            if let Some(held) = Path(endpoint.lock).try_lock_exclusive().map_err((error) => error.message())?:
+            if let Some(held) = io_result(Path(endpoint.lock).try_lock_exclusive())?:
                 if let Some(connected) = attach_worker(endpoint)?:
                     return Ok((endpoint, held, Some(connected)))
                 if let Some(reused) = self.idle_after(slot + 1)?:
@@ -436,7 +534,7 @@ model CompilerPool:
             endpoint = self.endpoint(slot)?
             if not Path(endpoint.lock).is_file():
                 return Ok(None)
-            if let Some(held) = Path(endpoint.lock).try_lock_exclusive().map_err((error) => error.message())?:
+            if let Some(held) = io_result(Path(endpoint.lock).try_lock_exclusive())?:
                 if let Some(connected) = attach_worker(endpoint)?:
                     return Ok(Some((endpoint, held, connected)))
             slot += 1
@@ -572,7 +670,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     command.current_dir(directory.0)
     settings = Path(f"{endpoint.ready}.retention")
     write(settings, json_text(JsonValue.array([
-        JsonValue.string(directory.joinpath("worker-retention").0),
+        JsonValue.string(directory.joinpath("worker-retention").joinpath(endpoint.generation).0),
         JsonValue.int(retention_budget()?),
         JsonValue.string(endpoint.lock),
         JsonValue.string(retirement_receipts(endpoint).0),

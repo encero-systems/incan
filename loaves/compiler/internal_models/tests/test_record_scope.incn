@@ -5,7 +5,7 @@ from canonical_record_controls import canonical_record_controls
 from records import (
     AbsentFact, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection, RecordSource,
     ReadFault, ReadScope, RevisionEvidence, SelectedFact, ReadReceipt, ReadWitness,
-    PayloadSelection, MemberSelection, PreparationEvidence,
+    PayloadSelection, MemberFact, MemberSelection, PreparationEvidence,
 )
 
 from record_service import (
@@ -145,13 +145,26 @@ def empty_controls(scope: ReadScope, payload: RecordRequest) -> None:
         Err(fault) => assert false, f"the reads were refused: {fault:?}"
     members = MemberSelection(selector="candidates", order="canonical", lower="", upper="", continuation="end")
     request = RecordRequest(key=payload.key, selection=RecordSelection.Members(members))
-    found = SelectedFact(
+    substituted = SelectedFact(
         evidence=RevisionEvidence(scope=scope, request=request, revision="revision", semantic_digest="semantic"),
-        value=b"", selection_digest="empty-members",
+        value=b"", selection_digest="value-instead-of-members",
     )
-    mut reads = RecordReads.start(scope, preparation(), [request])
-    assert_found(reads.read(Source.returning(RecordRead.Found(found)), request), found)
-    match reads.finish():
+    mut wrong_reply = RecordReads.start(scope, preparation(), [request])
+    reply = wrong_reply.read(Source.returning(RecordRead.Found(substituted)), request)
+    assert_fault(reply, ReadFault.SelectionMismatch)
+    assert refused(wrong_reply.finish(), ReadFault.SelectionMismatch)
+
+    empty_members = MemberFact(
+        scope=scope, request=request, value=b"", membership_digest="empty-members", continuation="end",
+    )
+    mut member_reads = RecordReads.start(scope, preparation(), [request])
+    match member_reads.read(Source.returning(RecordRead.Members(empty_members)), request):
+        RecordRead.Members(found) =>
+            assert found.value == b""
+            assert found.membership_digest == "empty-members"
+            assert found.continuation == "end"
+        _ => assert false, "member read did not return membership evidence"
+    match member_reads.finish():
         Ok(receipt) =>
             assert len(receipt.witnesses) == 1
             assert receipt.response_bytes == 0

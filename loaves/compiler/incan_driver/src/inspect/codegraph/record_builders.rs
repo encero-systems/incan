@@ -1,5 +1,7 @@
 //! Import, containment, export and diagnostic records, declaration summaries, and display helpers.
 
+use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+
 use super::{
     BTreeMap, BTreeSet, CodegraphCanonicalSymbolId, CodegraphContainmentRecord, CodegraphDiagnosticRecord,
     CodegraphDiagnosticRelatedDeclaration, CodegraphDiagnosticRelatedSpan, CodegraphExportRecord,
@@ -448,10 +450,11 @@ pub(super) fn import_item_display(item: &ImportItem) -> String {
 
 /// Parse the source-path spelling retained by a checked public `from` import.
 pub(super) fn codegraph_source_import_path(path: &str) -> Option<Vec<String>> {
-    let mut segments = path.split("::").map(str::to_string).collect::<Vec<_>>();
-    if segments.first().is_some_and(|segment| segment == "crate") {
-        segments.remove(0);
-    }
+    let path = match path.split_once("::") {
+        Some((LOAF_IMPORT_ROOT, tail)) => tail,
+        _ => path,
+    };
+    let segments = path.split("::").map(str::to_string).collect::<Vec<_>>();
     (!segments.is_empty() && !segments.iter().any(|segment| segment == ".." || segment.is_empty())).then_some(segments)
 }
 
@@ -501,7 +504,7 @@ pub(super) fn registry_subject_path(identity: &str) -> Option<Vec<String>> {
 pub(super) fn import_path_display(path: &ImportPath) -> String {
     let mut parts = Vec::new();
     if path.is_absolute {
-        parts.push("crate".to_string());
+        parts.push(LOAF_IMPORT_ROOT.to_string());
     }
     for _ in 0..path.parent_levels {
         parts.push("..".to_string());
@@ -590,7 +593,7 @@ pub(super) fn source_span(module: &ParsedModule, span: Span) -> CodegraphSourceS
     let (start_line, start_column) = (start_position.line, start_position.column);
     let (end_line, end_column) = (end_position.line, end_position.column);
     CodegraphSourceSpan {
-        file: path_string(&module.file_path),
+        file: path_string(module.source_anchor()),
         start,
         end,
         start_line,

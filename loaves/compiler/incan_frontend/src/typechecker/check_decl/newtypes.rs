@@ -1,15 +1,17 @@
 //! Newtype declaration checking.
 
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     CallableMarkerOwner, DerivedKind, DerivedMember, Expr, HashMap, InteropAdapterKind, InteropDirection, NewtypeDecl,
-    ParamKind, Program, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
-    StoredTypeParamOwner, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, errors,
+    ParamKind, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, StoredTypeParamOwner,
+    Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, errors,
 };
 
 impl TypeChecker {
     /// Validate a `newtype` or `rusttype` declaration: its parameters, derives, underlying type, adopted traits,
     /// checked construction hooks, and member bodies.
-    pub(super) fn check_newtype(&mut self, nt: &NewtypeDecl, program: Option<&Program>) {
+    pub(super) fn check_newtype(&mut self, nt: &NewtypeDecl, mut positions: Option<&mut DiagnosticPositions<'_>>) {
         self.symbols.enter_scope(ScopeKind::Block);
 
         for param in &nt.type_params {
@@ -27,7 +29,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&nt.type_params);
         self.refuse_unsupported_callable_markers(
             &nt.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "newtype",
                 name: &nt.name,
             },
@@ -97,7 +99,13 @@ impl TypeChecker {
             .collect::<Vec<_>>();
         for method in active_newtype_methods {
             if method.node.body.is_some() {
-                self.check_method_with_owner_type_params(&method.node, method.span, &nt.name, &nt.type_params, program);
+                self.check_method_with_owner_type_params(
+                    &method.node,
+                    method.span,
+                    &nt.name,
+                    &nt.type_params,
+                    positions.as_deref_mut(),
+                );
             }
         }
         self.check_method_partials(&nt.name, &nt.method_partials);
@@ -213,13 +221,7 @@ impl TypeChecker {
                 self.errors.push(errors::unknown_symbol(trait_name, trait_ref.span));
             }
         }
-        let derive_adoption_span = Self::first_derive_span(&nt.decorators);
-        for adoption in self.collect_derive_trait_adoption_infos(derives) {
-            let Some(resolved) = self.resolve_collected_trait_adoption(&adoption, derive_adoption_span) else {
-                continue;
-            };
-            resolved_trait_adoptions.push(resolved);
-        }
+        self.append_derived_trait_adoptions(&nt.name, &nt.decorators, derives, &mut resolved_trait_adoptions);
         self.record_body_ir_trait_adoptions(&nt.name, &resolved_trait_adoptions);
         self.refuse_awaitable_adoptions(&nt.name, &resolved_trait_adoptions);
         self.refuse_pub_on_trait_implementations(&nt.name, &nt.traits, &nt.methods);
@@ -334,6 +336,14 @@ impl TypeChecker {
 
         if let Some(info) = newtype_info {
             self.enforce_trait_abstract_methods(
+                &nt.name,
+                trait_name,
+                &trait_info,
+                trait_args,
+                adoption_span,
+                &info.method_overloads,
+            );
+            self.enforce_trait_default_method_overrides(
                 &nt.name,
                 trait_name,
                 &trait_info,

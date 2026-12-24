@@ -44,9 +44,66 @@ def take(node: Node, dictionary: Dictionary) -> str:
         if name == "take" {
             assert_eq!(
                 body.params[0].input_access,
-                incan_semantics_core::IncanInputAccess::InferredShared,
-                "an immutable subject borrows at entry before matching its payload: {body:#?}"
+                incan_semantics_core::IncanInputAccess::Inferred,
+                "transferring the complete non-Copy payload keeps its subject owned: {body:#?}"
             );
+        }
+    }
+    assert_matched_caller_copies()?;
+    Ok(())
+}
+
+/// Compare actual native copies for last-use, retained, loop and field callers. A one-string carrier has no extra
+/// owned data to copy, so taking it saves its dead caller's payload clone without increasing the other callers' data
+/// copies. A wider carrier whose second string stays unused is lent; explicit ownership demonstrates why copying the
+/// whole wider value would cost more. Literal construction is excluded by the native copy counter.
+fn assert_matched_caller_copies() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::IncanInputAccess::{Inferred, InferredShared};
+
+    let source = include_str!("../../../tests/fixtures/ownership/matched_payload_callers.incn");
+    let module = super::lent_reads::settled(source)?;
+    for (name, access) in [("take_node_inferred", Inferred), ("take_wide_inferred", InferredShared)] {
+        let body = super::lent_reads::body(&module, name)?;
+        assert_eq!(body.params[0].input_access, access, "{name}: {body:#?}");
+        assert_eq!(body.params[1].input_access, InferredShared, "{name}: {body:#?}");
+    }
+    let plan = super::borrowed_plans::lowered(source)?;
+    for (mode, counts) in [
+        ("node_inferred", [0, 0, 1, 1, 1]),
+        ("node_shared", [1, 0, 0, 0, 0]),
+        ("wide_inferred", [1, 0, 0, 0, 0]),
+        ("wide_shared", [1, 0, 0, 0, 0]),
+        ("wide_owned", [1, 0, 1, 1, 1]),
+    ] {
+        for (frame, expected) in ["take", "dead", "retained", "loop", "field"].into_iter().zip(counts) {
+            let name = format!("{frame}_{mode}");
+            assert_eq!(
+                super::consumed_payloads::native_clone_calls(&plan, &name)?,
+                expected,
+                "{name}"
+            );
+            let function = plan
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .ok_or("missing caller")?;
+            let carrier_copies = function
+                .blocks
+                .iter()
+                .filter(|block| {
+                    matches!(
+                        &block.terminator.kind,
+                        incan_mir_plan_native::TerminatorKind::Call(callee, ..)
+                            if matches!(callee.kind, incan_mir_plan_native::CalleeKind::CloneEnum(..))
+                    )
+                })
+                .count();
+            let carrier_expected = if frame != "take" && matches!(mode, "node_inferred" | "wide_owned") {
+                expected
+            } else {
+                0
+            };
+            assert_eq!(carrier_copies, carrier_expected, "whole carrier: {name}");
         }
     }
     Ok(())
@@ -102,11 +159,11 @@ def text_message(error: str, text: str) -> str:
 def field_dependent(field: Field, outcome: Result[int, str]) -> Result[int, str]:
     return outcome.map_err((error) => text_message(error, field.shape.identity))
 
-def invoke(callback: Callable[str, str]) -> str:
+def invoke(callback: Callable[(str) -> str]) -> str:
     return callback("invalid")
 
 class Runner:
-    pub def map_err(self, callback: Callable[str, str]) -> str:
+    pub def map_err(self, callback: Callable[(str) -> str]) -> str:
         return callback("invalid")
 
 def direct(field: Field) -> str:
@@ -115,7 +172,7 @@ def direct(field: Field) -> str:
 def method(field: Field, runner: Runner) -> str:
     return runner.map_err((error) => f"{field.shape.identity}: {error}")
 
-def advance(mut cursor: Cursor, callback: Callable[(), int]) -> int:
+def advance(mut cursor: Cursor, callback: Callable[() -> int]) -> int:
     cursor.take()
     return callback()
 
@@ -124,11 +181,13 @@ def overlap(mut cursor: Cursor) -> int:
 
 "#;
 
-/// An immediate error callback borrows the input it only observes, without turning a stored closure into an alias.
+/// An immediate error callback, and a closure its body only calls, borrow the input they only observe, one that stores
+/// only a copied field included. A callback that consumes its capture, or whose capture overlaps a changed argument,
+/// keeps it owned.
 #[test]
 fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn std::error::Error>> {
     let source = ERROR_CALLBACK_SOURCE;
-    let (_, _, mut module) = checked_seed(source)?;
+    let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
     super::shared_reads::retain_modules(
         std::slice::from_mut(&mut module),
         crate::body_ir::ContextModules::default(),
@@ -164,17 +223,23 @@ fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn s
         let Some(bir::Operand::Place(capture)) = captures.first() else {
             return Err("missing captured source place".into());
         };
-        if matches!(name, "parser" | "read_field" | "direct" | "method") {
+        if matches!(
+            name,
+            "parser" | "read_field" | "direct" | "method" | "retained" | "field_dependent"
+        ) {
             assert_eq!(capture.fact, bir::OwnershipFact::Borrow, "{name}: {body:#?}");
             assert!(!capture.last_use);
         } else {
             assert_ne!(
                 capture.fact,
                 bir::OwnershipFact::Borrow,
-                "stored or consuming closure changed: {body:#?}"
+                "consuming or overlapping closure changed: {body:#?}"
             );
         }
-        if matches!(name, "read_field" | "direct" | "method") {
+        if matches!(
+            name,
+            "read_field" | "direct" | "method" | "retained" | "field_dependent"
+        ) {
             assert_eq!(
                 body.params[0].input_access,
                 incan_semantics_core::IncanInputAccess::InferredShared,
@@ -280,6 +345,7 @@ pub(super) fn assert_declared_record_namespace() -> Result<(), Box<dyn std::erro
             registry_package: None,
             library_package: Some("example/catalog"),
             include_inline_tests: false,
+            stored_callable_contracts: None,
         };
         let seed = super::build_module_seed(&program, &["records".to_owned()], &facts, &context);
         let model = seed
@@ -416,7 +482,14 @@ def main() -> Result[None, str]:
             ],
         }
     );
-    let decoded: bir::Body = postcard::from_bytes(&postcard::to_allocvec(body)?)?;
+    let decoded = incan_semantics_core::executable_representation::decode_module(
+        &incan_semantics_core::executable_representation::encode_module(&seed)?,
+    )?;
+    let decoded = decoded
+        .bodies
+        .into_iter()
+        .find(|candidate| candidate.canonical == body.canonical)
+        .ok_or("publication lost the generic feed body")?;
     assert_eq!(decoded.checked_input_profile, body.checked_input_profile);
     let mut stripped = decoded;
     stripped

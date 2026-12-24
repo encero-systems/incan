@@ -1,4 +1,4 @@
-from crate.report_again import from_source_root
+from loaf.report_again import from_source_root
 
 def message() -> str:
     """Identify this alternate entry's own declaration."""

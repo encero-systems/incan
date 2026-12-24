@@ -1,24 +1,39 @@
 //! Native foundations required by the Incan-authored primitive standard package.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(
+    incan_unstable_library,
+    feature(fn_traits, ptr_metadata, rustc_attrs, tuple_trait, unboxed_closures)
+)]
 
+pub mod authority;
+// The seed builds the stable primitives closure. The candidate admits this module with its declared Rust features.
+#[cfg(incan_unstable_library)]
+#[doc(hidden)]
+pub mod callable;
 pub mod channel;
 pub mod collections;
 pub mod crumb;
+pub mod directory;
 pub mod errors;
 pub mod file;
 pub mod frozen;
+mod image_load;
 pub mod iter;
+#[doc(hidden)]
+pub mod json;
 pub mod locking;
 pub mod mapping;
 pub mod num;
 mod positions;
+pub mod race;
 pub mod reflection;
+pub mod runtime;
 pub mod strings;
 pub mod sync;
 pub mod task;
 pub mod time;
-pub mod unicode_names;
+pub use incan_crumb_codec::unicode_names;
 pub mod validation;
 
 pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTypeClassName};
@@ -27,5 +42,9 @@ pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTyp
 ///
 /// These are toolchain-locked implementation details rather than user-facing standard-library API.
 pub mod __private {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
+    pub use crate::image_load::main_executable_load_bias;
+    #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+    pub use crate::image_load::main_executable_slide;
     pub use tokio;
 }

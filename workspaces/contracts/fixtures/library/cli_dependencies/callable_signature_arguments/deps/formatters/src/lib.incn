@@ -1,0 +1,41 @@
+pub type Renderer = Callable[(text: str, /, *, limit: int = ...) -> str]
+
+
+pub model Holder:
+    pub render: Renderer
+
+
+pub def render_through[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:
+    return renderer("hello", limit=3)
+
+
+pub def render_default[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:
+    return renderer("hello")
+
+
+pub def slice_published(text: str, /, *, limit: int = 2) -> str:
+    """
+    Limit a published string.
+
+    The prefix can be empty.
+
+    Args:
+        text: Input text.
+        limit: Maximum length.
+
+    Returns:
+        str: The requested prefix.
+    """
+    return text[:limit]
+
+
+pub model Counter:
+    pub count: Callable[(*values: int, **options: str) -> int]
+
+    pub def kind(self) -> str:
+        """Describe the kind of counter."""
+        return "counter"
+
+
+pub def count_through[F with Callable[(*values: int, **options: str) -> int]](mut count: F) -> int:
+    return count(1, 2, label="example")

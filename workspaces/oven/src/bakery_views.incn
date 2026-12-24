@@ -9,6 +9,7 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from bakery_records import Fact, encode_fact, layout_fact_text
 from files import read_bytes, read_json
+from home_paths import installed
 from json_fields import required_text
 from observation import file_metadata
 from publication import publish_binary
@@ -79,9 +80,12 @@ pub def write_view(directory: Path, selection: ViewSelection) -> Result[None, st
 
 
 pub def read_view(directory: Path, observe: bool = false) -> Result[Option[ViewSelection], str]:
-    """Read the selected generation and, when requested, observe present and absent selection files."""
+    """Read a Bakery selection and, when requested, observe present and absent selection files."""
     path = directory.joinpath(VIEW_RECORD)
     if view_exists(path, observe)?:
+        # A pack's portable producer receipts own installed artifacts, including those from older packs.
+        if installed(directory):
+            return Ok(None)
         data = read_bytes(path)?
         fields = decode_graph_row(data, VIEW_ROW, view_description(), 4)?
         legacy = match fields[VIEW_LEGACY_FIELD].value:
@@ -98,7 +102,7 @@ pub def read_view(directory: Path, observe: bool = false) -> Result[Option[ViewS
         identity = text(fields[VIEW_IDENTITY_FIELD].value)?
         return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=legacy)))
     previous = directory.joinpath(LEGACY_VIEW)
-    if not view_exists(previous, observe)?:
+    if not view_exists(previous, observe)? or installed(directory):
         return Ok(None)
     document = read_json(previous)?
     identity = required_text(document, "identity")?

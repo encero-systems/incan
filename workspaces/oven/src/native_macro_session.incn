@@ -1,0 +1,64 @@
+"""
+Keep the rustc state of a governed unit between its compiles.
+
+The folder is the unit's scratch: it stays when the compiler that wrote it retires, only a compile with the same macros
+and the same compiler can read it, and it is never an output. What leaves a compile is admitted by its digest, with or
+without it. A governed macro can write wherever its compiler can, so a compile is granted the one folder that belongs to
+its unit, its macros and its compiler, and nothing beside it.
+
+Each unit has one directory in its project's `target/incan/units`. It holds that unit's lock and one folder for the
+macros and compiler of its last compile. Another macro set or compiler starts in its own empty folder and removes the
+earlier one; `target` takes the rest with it.
+"""
+
+from std.fs import Path
+from std.fs.locking import FileLock
+from files import make_directory
+from observation import query_status, trace
+from pub::incan_platform.error_text import io_result
+from unit_freshness import fingerprint
+
+
+pub model MacroSession:
+    """One unit's rustc state for one request: no other request compiles that unit into it meanwhile."""
+
+    pub directory: Path
+    held: FileLock
+
+    @staticmethod
+    pub def claim(units: Path, name: str, unit: list[str], authority: list[str]) -> Result[Option[MacroSession], str]:
+        """
+        Hold the state that the unit `unit` of the crate `name` keeps in `units` under `authority`, its macros and its
+        compiler. While another request holds the unit there is none: that compile runs without earlier state and
+        leaves none.
+        """
+        owner = units.joinpath(f".{name}.{fingerprint([name] + unit)?[:16]}.macro-session")
+        make_directory(owner)?
+        directory = owner.joinpath(fingerprint(authority)?)
+        match io_result(owner.joinpath("session").try_lock_exclusive())?:
+            None =>
+                trace(f"native macro session busy: {owner.0}")
+                return Ok(None)
+            Some(held) =>
+                make_directory(directory)?
+                return Ok(Some(MacroSession(directory=directory, held=held)))
+
+    pub def grant(self) -> Result[str, str]:
+        """Name the folder and the file object a compiler process is granted, by which a retained one is reused."""
+        match query_status(self.directory, required=true)?:
+            Some(found) => return Ok(f"{self.directory.0} {found.device}:{found.inode}")
+            None => return Err(f"native macro session disappeared: {self.directory.0}")
+
+    pub def retire_others(self) -> None:
+        """
+        Remove what earlier macros or an earlier compiler left for this unit. The caller has reaped the compiler that
+        was granted it. A folder that cannot be removed is out of every later grant, so it never fails a build.
+        """
+        match self.directory.parent().iterdir():
+            Err(error) => trace(f"cannot list native macro sessions: {error.message()}")
+            Ok(entries) =>
+                for entry in entries:
+                    if entry.name() != self.directory.name() and entry.is_dir() and not entry.is_symlink():
+                        match entry.remove_tree():
+                            Ok(_) => trace(f"native macro session retired: {entry.0}")
+                            Err(error) => trace(f"cannot retire native macro session: {error.message()}")

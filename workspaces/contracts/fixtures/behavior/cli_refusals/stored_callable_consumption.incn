@@ -1,0 +1,34 @@
+# behavior: shared callable views refuse a closure that consumes its captured owner at each storage boundary
+# expect-exit: 1
+# expect-stderr-contains:
+#   Callable field 'callback' requires a read-only receiver, but this carrier has a consuming receiver
+#   Callable list element requires a read-only receiver, but this carrier has a consuming receiver
+#   Callable dict value requires a read-only receiver, but this carrier has a consuming receiver
+#   Callable return requires a read-only receiver, but this carrier has a consuming receiver
+
+from rust::std::sync import Mutex
+from std.traits.callable import Callable
+
+
+model Holder:
+    callback: Callable[() -> bool]
+
+
+def take(resource: Owned[Mutex[int]]) -> bool:
+    return resource.is_poisoned()
+
+
+def mixed(use_resource: bool) -> Callable[() -> bool]:
+    resource = Mutex.new(0)
+    if use_resource:
+        return () => take(resource)
+    return () => false
+
+
+def main() -> None:
+    field_resource = Mutex.new(0)
+    list_resource = Mutex.new(0)
+    dict_resource = Mutex.new(0)
+    field = Holder(callback=() => take(field_resource))
+    items: list[Callable[() -> bool]] = [() => take(list_resource)]
+    entries: dict[int, Callable[() -> bool]] = {0: () => take(dict_resource)}

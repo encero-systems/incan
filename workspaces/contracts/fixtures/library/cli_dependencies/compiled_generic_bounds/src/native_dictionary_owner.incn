@@ -1,0 +1,16 @@
+"""Exercise the published Dictionary as the argument of an inferred native owner."""
+
+from rust::std::rc import Rc
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.description_dictionary import admit_dictionary
+from std.primitives.crumb.registrations import KindRegistry
+
+
+pub def check_native_dictionary_owner() -> Result[bool, CrumbError]:
+    """The inferred Rc retains the standard Loaf's Dictionary through strong_count."""
+    mut budget = Budget.create(bytes=1024, elements=16, depth=4)?
+    registry = KindRegistry.create([], budget)?
+    admitted = admit_dictionary([], registry, budget)?
+    dictionary = Rc.new(admitted)
+    return Ok(Rc.strong_count(dictionary) == 1usize)

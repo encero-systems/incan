@@ -278,7 +278,7 @@ fn rust_method_call_rejects_missing_required_arguments_after_receiver() {
         is_unsafe: false,
     };
 
-    let _ = checker.validate_rust_method_call("rust::regex::Regex.is_match", &sig, &[], &[], false, span);
+    let _ = checker.validate_rust_method_call("rust::regex::Regex.is_match", &sig, &[], &[], span);
 
     assert!(
         checker
@@ -317,7 +317,7 @@ fn rust_method_call_rejects_type_mismatch_after_receiver() {
     let args = [CallArg::Positional(arg_expr)];
     let arg_types = [ResolvedType::Int];
 
-    let _ = checker.validate_rust_method_call("rust::regex::Regex.is_match", &sig, &args, &arg_types, false, span);
+    let _ = checker.validate_rust_method_call("rust::regex::Regex.is_match", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.iter().any(|error| {
@@ -337,7 +337,12 @@ fn rust_lookup_preserving_method_accepts_string_probe_for_ref_string_param() {
     let span = Span::new(0, 1);
     let sig = RustFunctionSig {
         receiver_contract: None,
-        bounds: Vec::new(),
+        bounds: vec![incan_lang::interop::RustTraitBound {
+            self_type: "K".into(),
+            path: "core::borrow::Borrow".into(),
+            type_arguments: vec!["String".into()],
+            associated_type_bindings: Vec::new(),
+        }],
         type_params: Vec::new(),
         params: vec![
             RustParam {
@@ -357,14 +362,7 @@ fn rust_lookup_preserving_method_accepts_string_probe_for_ref_string_param() {
     let args = [CallArg::Positional(arg_expr)];
     let arg_types = [ResolvedType::Str];
 
-    let _ = checker.validate_rust_method_call(
-        "rust::std::collections::HashMap.get",
-        &sig,
-        &args,
-        &arg_types,
-        true,
-        span,
-    );
+    let _ = checker.validate_rust_method_call("rust::std::collections::HashMap.get", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.is_empty(),
@@ -386,7 +384,12 @@ fn rust_lookup_preserving_method_accepts_string_probe_for_generic_ref_param() {
     let span = Span::new(0, 1);
     let sig = RustFunctionSig {
         receiver_contract: None,
-        bounds: Vec::new(),
+        bounds: vec![incan_lang::interop::RustTraitBound {
+            self_type: "K".into(),
+            path: "core::borrow::Borrow".into(),
+            type_arguments: vec!["Q".into()],
+            associated_type_bindings: Vec::new(),
+        }],
         type_params: Vec::new(),
         params: vec![
             RustParam {
@@ -406,14 +409,7 @@ fn rust_lookup_preserving_method_accepts_string_probe_for_generic_ref_param() {
     let args = [CallArg::Positional(arg_expr)];
     let arg_types = [ResolvedType::Str];
 
-    let _ = checker.validate_rust_method_call(
-        "rust::std::collections::HashMap.get",
-        &sig,
-        &args,
-        &arg_types,
-        true,
-        span,
-    );
+    let _ = checker.validate_rust_method_call("rust::std::collections::HashMap.get", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.is_empty(),
@@ -446,8 +442,10 @@ fn rust_arg_boundary_accepts_rusttype_from_interop_target() {
             traits: Vec::new(),
             trait_adoptions: Vec::new(),
             derives: Vec::new(),
-            rust_builtin_derives: Vec::new(),
+            stored_borrows: None,
+            builtin_derives: Vec::new(),
             derive_list_complete: false,
+            automatic_derives_listed: false,
             method_aliases: HashMap::new(),
             methods: HashMap::new(),
             method_overloads: HashMap::new(),
@@ -644,8 +642,10 @@ fn validate_rust_function_call_records_interop_coercion_for_rusttype_target() {
             traits: Vec::new(),
             trait_adoptions: Vec::new(),
             derives: Vec::new(),
-            rust_builtin_derives: Vec::new(),
+            stored_borrows: None,
+            builtin_derives: Vec::new(),
             derive_list_complete: false,
+            automatic_derives_listed: false,
             method_aliases: HashMap::new(),
             methods: HashMap::new(),
             method_overloads: HashMap::new(),
@@ -716,14 +716,7 @@ fn validate_rust_method_call_records_by_value_generic_param_shape() {
         is_unsafe: false,
     };
 
-    let _ = checker.validate_rust_method_call(
-        "rust::demo::FileDescriptorSet.decode",
-        &sig,
-        &args,
-        &arg_types,
-        false,
-        span,
-    );
+    let _ = checker.validate_rust_method_call("rust::demo::FileDescriptorSet.decode", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.is_empty(),
@@ -768,7 +761,7 @@ fn validate_rust_method_call_records_owned_string_param_shape() {
         is_unsafe: false,
     };
 
-    let _ = checker.validate_rust_method_call("rust::demo::Value.string", &sig, &args, &arg_types, false, span);
+    let _ = checker.validate_rust_method_call("rust::demo::Value.string", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.is_empty(),
@@ -807,14 +800,7 @@ fn validate_rust_method_call_records_by_value_impl_trait_param_shape() {
         is_unsafe: false,
     };
 
-    let _ = checker.validate_rust_method_call(
-        "rust::demo::FileDescriptorSet.decode",
-        &sig,
-        &args,
-        &arg_types,
-        false,
-        span,
-    );
+    let _ = checker.validate_rust_method_call("rust::demo::FileDescriptorSet.decode", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.is_empty(),
@@ -882,7 +868,7 @@ fn validate_rust_method_call_records_borrowed_slice_callback_displays_issue835()
         is_unsafe: false,
     };
 
-    let _ = checker.validate_rust_method_call("rust::demo::Device.run", &sig, &args, &[callback_ty], false, span);
+    let _ = checker.validate_rust_method_call("rust::demo::Device.run", &sig, &args, &[callback_ty], span);
 
     assert!(
         checker.errors.is_empty(),
@@ -914,8 +900,10 @@ fn validate_rust_method_call_records_interop_coercion_for_rusttype_target() {
             traits: Vec::new(),
             trait_adoptions: Vec::new(),
             derives: Vec::new(),
-            rust_builtin_derives: Vec::new(),
+            stored_borrows: None,
+            builtin_derives: Vec::new(),
             derive_list_complete: false,
+            automatic_derives_listed: false,
             method_aliases: HashMap::new(),
             methods: HashMap::new(),
             method_overloads: HashMap::new(),
@@ -946,14 +934,7 @@ fn validate_rust_method_call_records_interop_coercion_for_rusttype_target() {
         is_unsafe: false,
     };
 
-    let _ = checker.validate_rust_method_call(
-        "rust::demo::EmailService.set_email",
-        &sig,
-        &args,
-        &arg_types,
-        false,
-        span,
-    );
+    let _ = checker.validate_rust_method_call("rust::demo::EmailService.set_email", &sig, &args, &arg_types, span);
 
     assert!(
         checker.errors.is_empty(),

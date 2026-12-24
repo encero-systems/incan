@@ -59,10 +59,9 @@
 use std::collections::{HashMap, HashSet};
 
 pub use canonical_rebinding::{
-    CallRebindings, DependencyCallTargets, apply_body_call_rebindings, apply_default_call_rebindings,
-    retained_dependency_call_targets,
+    CallRebindings, apply_body_call_rebindings, apply_default_call_rebindings, retained_dependency_call_targets,
 };
-pub use context_modules::{ContextModules, ContextModulesIter};
+pub use context_modules::ContextModules;
 pub use free_function_baseline::verify_module as verify_free_function_inputs;
 pub use nominal_carriers::{linked_enum_item, linked_model_item, publish_linked_layout};
 pub(crate) use nominal_carriers::{retain_published_frame, retain_published_module};
@@ -70,6 +69,7 @@ pub use primitive_adapter_requirements::required as required_primitive_adapters;
 pub use settled_call_inputs::needs_call_witness;
 pub use settled_call_inputs::{SettledCallError, SettledCallInputs, SettledCallRead};
 pub use source_comparison::required_published_defaults as required_comparison_defaults;
+pub use unit_declarations::{SourceContext, SourceModules, UnitDeclarations};
 
 use incan_lang::lang::keywords::KeywordId;
 use incan_semantics_core::SurfaceFeatureKey;
@@ -104,6 +104,8 @@ pub struct BodyIrContext<'a> {
     pub library_package: Option<&'a str>,
     /// Whether this compilation is a test unit and therefore owns executable bodies from `module tests:`.
     pub include_inline_tests: bool,
+    /// Storage guarantees settled once across every checked module in the declaring unit.
+    pub stored_callable_contracts: Option<&'a crate::typechecker::StoredCallableContracts>,
 }
 
 /// Return every checked registry helper required by generated registrations and explicit subject materialization.
@@ -215,7 +217,7 @@ pub fn selected_body_identities(type_info: &TypeCheckInfo) -> HashSet<CanonicalS
     type_info
         .reused_callable_bodies
         .values()
-        .filter_map(|body| body.canonical.clone())
+        .filter_map(|selected| selected.body.canonical.clone())
         .collect()
 }
 
@@ -227,9 +229,9 @@ fn body_is_selected(body: &bir::Body, selected: &HashSet<CanonicalSymbolId>) -> 
 }
 
 /// The declarations-only Body IR one member of an import cycle contributes to the other members' context before its
-/// own bodies are lowered: its model, nominal and enum layouts under the module identity [`build_body_ir_module`]
-/// gives it. A caller lowering a cycle adds every not-yet-lowered member's declarations to the context of each member,
-/// so no member depends on the order the cycle's bodies are lowered in.
+/// own bodies are lowered. Its layouts and checked constant values use the same canonical identities as
+/// [`build_body_ir_module`]. A caller lowering a cycle adds each pending member's declarations to the context before
+/// lowering any body that reads them.
 pub fn build_cycle_declarations(
     program: &ast::Program,
     module_path: &[String],
@@ -261,25 +263,6 @@ type FunctionDefaultSources = HashMap<String, Vec<FunctionDefaultSource>>;
 /// small source-local map long enough to attach the chosen declaration identity to each named call.
 type LocalFunctionDeclarations = HashMap<String, Vec<ast::Span>>;
 
-/// Source-local checked models and classes with canonical layouts.
-///
-/// Unsupported inheritance and member binding forms never enter this constructor registry; checked field aliases select
-/// canonical storage. Computed properties contribute getter bodies rather than layout fields.
-type LocalNominalDeclarations = HashMap<String, bir::NominalDeclaration>;
-
-/// Source-local fieldless normal enums whose canonical unit variants are retained for direct comparison.
-///
-/// This map exists only while lowering. The executor receives `BodyIrModule::fieldless_enum_declarations` and
-/// revalidates exact enum/member identities there, so a source spelling never selects an imported or aliased enum.
-type LocalFieldlessEnumDeclarations = HashMap<String, bir::FieldlessEnumDeclaration>;
-
-/// Source-local RFC 032 value enums whose canonical scalar members are retained for direct execution.
-///
-/// This map is lowering-only. The executor receives `BodyIrModule::value_enum_declarations` and verifies retained
-/// enum/member identities there, so imports, aliases, ordinary enums, and non-retained same-spelling forms never
-/// become direct runtime targets.
-type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
-
 /// Borrowed module facts shared by every body lowerer.
 ///
 /// These facts are collected once from checked source and remain frontend-only: emitted Body IR carries only the
@@ -287,24 +270,14 @@ type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
 /// individual lowering helper's parameter surface as profiles add one bounded source-local fact at a time.
 #[derive(Clone, Copy)]
 struct BodyIrLoweringFacts<'type_info, 'source> {
-    /// Checked deferred callable bodies enter the same module inventory as named functions.
-    /// Canonical provider-owned immutable method signatures available at the checked consumer boundary.
-    published_methods: &'source [published_methods::PublishedMethod],
     /// Validated source-local model constant values, without static initialization semantics.
     model_constants: &'source HashMap<CanonicalSymbolId, model_constants::ModelConstant>,
-    /// Checked local and published payload layouts indexed by their exact declaring identity.
-    local_enum_declarations: &'source HashMap<CanonicalSymbolId, bir::EnumDeclaration>,
-    /// Return carriers and parameter defaults borrowed from selected callable declarations.
-    published_callables: &'source collect::PublishedCallables<'source>,
-    /// Checked provider-method newtype results; conflicting declarations retain an explicit denial.
-    published_newtype_returns: &'source HashMap<CanonicalSymbolId, Option<collect::PublishedNewtypeReturn>>,
-    /// Exact checked provider storage types; a conflicting declaration records `None` and cannot authorize a global
-    /// place.
-    published_storage_types: &'source HashMap<CanonicalSymbolId, Option<IncanType>>,
-    published_constants: &'source HashMap<CanonicalSymbolId, bir::Constant>,
+    /// Parsed docs of source declarations actually selected by signature queries in this module.
+    signature_docstrings: &'source signature_reflection::SourceDocstrings,
+    /// The layouts, constants and callables that a body selects by identity, from this module and its context.
+    declarations: &'source visible_declarations::VisibleDeclarations<'source>,
     type_info: &'type_info TypeCheckInfo,
-    /// Checked provider type names that cannot be distinguished from an ambient builtin by a bare signature leaf.
-    runtime_type_conflicts: &'source std::collections::BTreeSet<String>,
+    stored_callable_contracts: Option<&'source crate::typechecker::StoredCallableContracts>,
     /// Project-aware entry points retain selected pattern carriers before source aliases are erased.
     retain_nominal_carriers: bool,
     function_default_sources: &'source FunctionDefaultSources,
@@ -314,14 +287,22 @@ struct BodyIrLoweringFacts<'type_info, 'source> {
     local_receiver_methods: &'source [LocalReceiverMethod],
     /// Checked literal presets whose calls retain their complete arguments before source facts leave the frontend.
     local_trait_partials: &'source [trait_partials::LocalTraitPartial],
-    local_nominal_declarations: &'source LocalNominalDeclarations,
-    local_fieldless_enum_declarations: &'source LocalFieldlessEnumDeclarations,
-    local_value_enum_declarations: &'source LocalValueEnumDeclarations,
     module_identity: &'source str,
     /// Invocation-owned package name for checked explicit subjects; absence remains a named refusal.
     registry_package: Option<&'source str>,
     /// Provider operations this compilation admits, keyed by canonical identity rather than by any spelling.
     provider_operations: &'source ProviderOperationCatalog,
+}
+
+impl BodyIrLoweringFacts<'_, '_> {
+    /// Select a callable result using its checked declaration's settled guarantee.
+    fn retain_stored_return(&self, identity: Option<&CanonicalSymbolId>, ty: &mut IncanType) {
+        if let Some(contracts) = self.stored_callable_contracts
+            && let Some(identity) = identity
+        {
+            contracts.select_result_type(identity, ty);
+        }
+    }
 }
 
 /// Source facts a synthesized local partial needs for one target parameter.
@@ -383,27 +364,18 @@ struct BodyBuilder<'type_info, 'source> {
     lowering_facts: BodyIrLoweringFacts<'type_info, 'source>,
     /// Owned native payload and iterator-item locals whose exact carrier replaces an opaque pattern placeholder.
     native_enum_payload_bindings: HashSet<bir::LocalId>,
-    /// Provider-owned method records; the Incan consumer receives their selected identity rather than names to
-    /// resolve.
-    published_methods: &'source [published_methods::PublishedMethod],
     /// Checked model constant trees materialized afresh at each read.
     model_constants: &'source HashMap<CanonicalSymbolId, model_constants::ModelConstant>,
-    /// The same retained layouts used to close constructor destinations and pattern payload facts.
-    local_enum_declarations: &'source HashMap<CanonicalSymbolId, bir::EnumDeclaration>,
-    /// Return carriers and parameter defaults borrowed from selected callable declarations.
-    published_callables: &'source collect::PublishedCallables<'source>,
-    /// Exact provider-method return layouts, selected only by a checked method identity.
-    published_newtype_returns: &'source HashMap<CanonicalSymbolId, Option<collect::PublishedNewtypeReturn>>,
-    /// Owning declaration types for imported storage, selected only by the checked global identity.
-    published_storage_types: &'source HashMap<CanonicalSymbolId, Option<IncanType>>,
-    /// Immutable values decoded from the selected package representation, indexed by canonical declaration.
-    published_constants: &'source HashMap<CanonicalSymbolId, bir::Constant>,
+    /// The layouts, constants and callables that a body selects by identity, from this module and its context.
+    declarations: &'source visible_declarations::VisibleDeclarations<'source>,
     type_info: &'type_info TypeCheckInfo,
     /// A source ownership proof is retained only for this exact callable. Nested evaluators start without it;
     /// invalid or incomplete evidence refuses the body before ordinary lowering can choose repair copies.
     input_body: Result<Option<crate::typechecker::CheckedInputBody<'type_info>>, &'static str>,
     /// Canonical whole owners authenticated by complete source-access coverage before branch lowering.
     input_transfer_subjects: std::collections::BTreeSet<CanonicalSymbolId>,
+    /// The argument roots checked Rust calls take as native vectors (`vector_views`).
+    vector_view_sources: Vec<bir::LocalId>,
     /// Complete source path coverage permits omitting a structurally unreachable statement suffix.
     input_paths_checked: bool,
     /// Actual whole non-Copy Owned initializer assignments retained for staged conditional cleanup.
@@ -435,8 +407,6 @@ struct BodyBuilder<'type_info, 'source> {
     input_if_scopes: Vec<bir::ScopeId>,
     /// Statement loops whose exit states are joined for authenticated whole owners, innermost last.
     input_loops: Vec<conditional_inputs::InputLoop>,
-    /// Canonical provider context that requires an explicit refusal for ambiguous bare builtin spellings.
-    runtime_type_conflicts: &'source std::collections::BTreeSet<String>,
     /// Project-aware entry points retain selected pattern carriers before source aliases are erased.
     retain_nominal_carriers: bool,
     /// Source defaults for top-level partial targets, retained only until they lower into Body IR.
@@ -449,12 +419,6 @@ struct BodyBuilder<'type_info, 'source> {
     local_receiver_methods: &'source [LocalReceiverMethod],
     /// Source-local checked trait targets and effect-free preset values, consumed only while producing call facts.
     local_trait_partials: &'source [trait_partials::LocalTraitPartial],
-    /// Checked local and selected package models, used to retain exact constructor identity and layout.
-    local_nominal_declarations: &'source LocalNominalDeclarations,
-    /// Checked local and selected package fieldless enums, used to retain exact unit-member target identities.
-    local_fieldless_enum_declarations: &'source LocalFieldlessEnumDeclarations,
-    /// Checked local and selected package value enums, used to retain exact member target identity.
-    local_value_enum_declarations: &'source LocalValueEnumDeclarations,
     /// Owning module identity used to construct a source-span declaration identity without consulting a backend.
     module_identity: &'source str,
     /// Invocation-owned package name, consumed only by checked registry subject materialization.
@@ -494,6 +458,8 @@ struct BodyBuilder<'type_info, 'source> {
     /// The evaluated place a compound field or index assignment writes, keyed by the read duplicated by the parser.
     /// Reusing it keeps the receiver and any index in written order.
     compound_place_target: Option<CompoundPlaceTarget>,
+    /// Iteration locals backed by exclusive element references in native lowering.
+    borrowed_iteration_items: HashSet<bir::LocalId>,
     /// Active normalized loop scopes for checked transfers and loop-local storage.
     loop_scopes: Vec<bir::ScopeId>,
     /// Active conditional bodies that constrain checked explicit transfers.
@@ -509,6 +475,9 @@ struct BodyBuilder<'type_info, 'source> {
     field_transfer_candidates: HashSet<(bir::LocalId, CanonicalSymbolId)>,
     /// Unguarded carrier bindings whose payload may transfer once the carrier is dead along the selected arm.
     pattern_transfer_candidates: HashSet<bir::LocalId>,
+    /// The candidates whose carrier is an input. Whether the frame owns that input is settled with the shared reads,
+    /// so the liveness pass records only that nothing reads the carrier after the payload.
+    input_payload_candidates: HashSet<bir::LocalId>,
     /// Checked derived Clone calls whose source tree contains only effect-free storage.
     unobservable_clone_calls: HashSet<HirSourceSpan>,
     /// `mut` parameters of non-`Copy` type: the callee borrows the caller's value (#2022), so it never drops one.
@@ -589,6 +558,7 @@ mod newtype_ingress;
 mod newtype_sum;
 mod validation_errors;
 
+mod bound_method_values;
 mod closures;
 mod conditional_inputs;
 mod input_access;
@@ -615,6 +585,7 @@ pub(crate) mod runtime_nominals;
 mod runtime_storage;
 mod rust_calls;
 mod rust_values;
+mod signature_reflection;
 mod source_comparison;
 mod type_metadata;
 
@@ -645,7 +616,9 @@ mod carrier_projection;
 mod collect;
 mod collection_context;
 mod context_modules;
+mod declaration_index;
 mod decorated_bindings;
+pub(crate) use decorated_bindings::{DecoratorApplication, replacement_storage, wrapper as decorated_wrapper};
 mod entrypoint_effects;
 mod free_function_baseline;
 mod model_constants;
@@ -658,6 +631,7 @@ mod result_channels;
 mod returned_views;
 mod settled_call_inputs;
 mod static_aliases;
+mod stored_callable_reads;
 mod union_layouts;
 pub use union_layouts::reaches_union;
 
@@ -677,6 +651,9 @@ mod places_and_ownership;
 mod text_codecs;
 mod trait_returns;
 mod trait_values;
+mod unit_declarations;
+mod vector_views;
+mod visible_declarations;
 mod work;
 
 mod primitives;
@@ -713,6 +690,8 @@ pub use provider_ops::{ProviderCatalogError, ProviderOperationCatalog};
 #[cfg(test)]
 mod representation_tests;
 
+// These predecessor passes compare the ABI and representation of independently built Body IR seeds.
+// Retire an oracle once retained snapshots and semantic cases cover its specific compatibility boundary.
 #[cfg(test)]
 #[path = "body_ir/baselines/union_layouts.rs"]
 mod legacy_union_layouts;

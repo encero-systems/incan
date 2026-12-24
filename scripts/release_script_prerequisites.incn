@@ -1,0 +1,116 @@
+"""Check the installed tools, checkout inputs and host capabilities named by the release-script inventory."""
+
+from rust_release_pin import RUST_RELEASE
+from rust::std::env::consts import OS
+from rust::std::fs import metadata
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::process import id
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.probes import process_table
+from pub::incan_platform.rust_std_dispatch import darwin_std_member
+from release_git import command_text
+from release_helpers import manifest_string, read_json
+from release_processes import process_identities
+from release_support import verification_toolchain
+from rust_std_dispatch import require_rust_std_dispatch
+
+pub model PrerequisiteCheck:
+    """Resolve declarations against the exact checkout, candidate launcher and PATH the gate gives its children."""
+
+    pub root: Path
+    pub oven: Path
+    pub search: str
+
+    pub def require(self, name: str) -> Result[str, str]:
+        """Return the resolved input or a diagnostic suitable for attaching to its inventory row."""
+        if name.startswith("tool:"):
+            return require_executable(name[5:], self.search)
+        if name.startswith("file:"):
+            path = self.root.joinpath(name[5:])
+            if not path.is_file():
+                return Err(f"missing file {path.0}")
+            return Ok(path.0)
+        if name.startswith("directory:"):
+            path = self.root.joinpath(name[10:])
+            if not path.is_dir():
+                return Err(f"missing directory {path.0}")
+            return Ok(path.0)
+        match name:
+            "installed-incan" => return require_executable(self.oven.0, self.search)
+            "process-identities" => return require_process_identities()
+            "gnu-timeout" => return require_gnu_timeout(self.search)
+            "installed-clippy" =>
+                installed = self.installed_generation()?
+                manifest = read_json(installed.joinpath("toolchain.json"))?
+                sysroot = installed.joinpath(manifest_string(manifest, "sysroot")?)
+                return require_executable(sysroot.joinpath("bin/clippy-driver").0, self.search)
+            "installed-darwin-dispatcher" =>
+                installed = self.installed_generation()?
+                require_rust_std_dispatch(installed)?
+                return Ok(installed.0)
+            "rustup-dispatch-sysroot" => return require_rustup_sysroot(self.search)
+            "xcode-link-tools" => return require_xcode(self.search)
+            _ => return Err(f"unknown prerequisite {name}")
+
+    def installed_generation(self) -> Result[Path, str]:
+        """Use the same installed generation resolver as the release verifier."""
+        return verification_toolchain(self.oven.parent().parent())
+
+
+def require_executable(name: str, search: str) -> Result[str, str]:
+    """Resolve a fixed executable or use the same search path as the test jobs."""
+    if name == "":
+        return Err("empty executable name")
+    paths = match name.startswith("/"):
+        true => [name]
+        false => [Path(directory).joinpath(name).0 for directory in search.split(":")]
+    for path in paths:
+        if let Ok(info) = metadata(path):
+            mode = int(info.permissions().mode())
+            if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
+                return Ok(path)
+    return Err(f"{name} must be executable")
+
+
+def require_process_identities() -> Result[str, str]:
+    """Check that the host's custody probes can name this process and its own group."""
+    pid = int(id())
+    identities = process_identities()?
+    if pid in identities and identities[pid].group > 0 and pid in [record.pid for record in process_table()?]:
+        if OS == "macos":
+            return Ok("BSD ps and libproc")
+        return Ok("/proc")
+    return Err("the process census did not identify this process and its group")
+
+
+def require_gnu_timeout(search: str) -> Result[str, str]:
+    """The example fixtures invoke timeout by name and expect GNU's signal and exit-status contract."""
+    timeout = require_executable("timeout", search)?
+    if "GNU coreutils" not in command_text(timeout, ["--version"])?:
+        return Err(f"{timeout} must be GNU timeout")
+    return Ok(timeout)
+
+
+def require_rustup_sysroot(search: str) -> Result[str, str]:
+    """Check the pinned stock Rust compiler and dylib used by the independent Darwin fixture."""
+    rustup = require_executable("rustup", search)?
+    sysroot = Path(command_text(rustup, ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
+    _ = require_executable(sysroot.joinpath("bin/rustc").0, search)?
+    _ = darwin_std_member(sysroot.0)?
+    return Ok(sysroot.0)
+
+
+def require_xcode(search: str) -> Result[str, str]:
+    """Verify that Xcode resolves the same tools and SDK inputs used for native links and dispatcher inspection."""
+    xcrun = require_executable("xcrun", search)?
+    mut checked = [xcrun]
+    for tool in ["clang", "ld", "nm", "otool"]:
+        path = command_text(xcrun, ["--find", tool])?.strip()
+        checked.append(require_executable(path, search)?)
+    mut selected = get_or("SDKROOT", "")
+    if selected == "":
+        selected = command_text(xcrun, ["--sdk", "macosx", "--show-sdk-path"])?.strip()
+    _ = read_json(Path(selected).joinpath("SDKSettings.json"))?
+    checked.append(selected)
+    return Ok(", ".join(checked))

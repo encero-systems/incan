@@ -6,21 +6,32 @@
 use super::nominal_type_param_bounds::NominalBoundTable;
 use super::{
     Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
-    DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
-    PartialProjectionInfo, Program, PropertyInfo, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol,
-    SymbolKind, SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget, TypeChecker, TypeInfo, ownership_contracts,
+    DependencyRegistryDefinitions, ExportedSymbol, FunctionOverloadInfo, HashMap, ImportPath, MethodReadDecorator,
+    PartialProjectionInfo, Program, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol, SymbolKind,
+    SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget, TypeChecker, TypeInfo, ownership_contracts,
 };
 #[cfg(test)]
 use super::{CompileError, ResolvedType};
 
 mod checked_namespace;
+mod compiled_bases;
+mod interface_releases;
+pub use interface_releases::DependencyInterfaceRelease;
+use interface_releases::InterfaceState;
 mod provider_instances;
+mod provider_partitions;
+mod reexports;
+mod source_layouts;
+use provider_partitions::ProviderFacts;
+use source_layouts::{ProviderLayouts, append_layouts, merge_layouts, provider_layouts, provider_transitive_semantics};
 #[cfg(test)]
 mod restored_provider_tests;
 mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
-pub(crate) use checked_namespace::{CheckedCellProjection, callable_projection};
+pub(crate) use checked_namespace::{
+    CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
+};
 pub use checked_namespace::{
     CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value,
     executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,
@@ -29,13 +40,19 @@ pub use checked_namespace::{
 use serde::Serialize;
 use stable_encoding::stable_encode;
 
-use super::transitive_layouts::{built_table, ready_layouts, ready_tables};
+use super::transitive_layouts::{LayoutWrites, built_table};
 
 type ImportedFunctionSignatures =
     HashMap<CanonicalSymbolId, Result<Option<incan_semantics_core::stable_identity::DeclarationSignature>, ()>>;
 
 /// Schema version for the complete dependency-interface snapshot compared by the shadow oracle.
-pub const MODULE_DEPENDENCY_INTERFACE_SNAPSHOT_VERSION: u32 = 6;
+pub const MODULE_DEPENDENCY_INTERFACE_SNAPSHOT_VERSION: u32 = 7;
+
+/// One immutable preparation per Loaf key. The entry handle keeps the map lock outside the preparation itself.
+type LoafPreparations<T> = Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::OnceLock<Arc<T>>>>>>;
+
+/// A compiled library's published ownership contracts by callable, or why its manifest supplies none.
+type ExportedContracts = Result<Vec<(CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract)>, String>;
 
 /// Build-scoped immutable preparations shared by the fresh checkers of one collected module graph.
 ///
@@ -43,16 +60,20 @@ pub const MODULE_DEPENDENCY_INTERFACE_SNAPSHOT_VERSION: u32 = 6;
 /// diagnostics produced by a source module, or a merged source dependency closure.
 #[derive(Clone, Debug, Default)]
 pub struct DependencyInterfacePreparationCache {
-    pub(super) foreign_remappings: Arc<std::sync::Mutex<HashMap<String, Arc<PreparedForeignRemapping>>>>,
+    /// Immutable compiled tables for each exact dependency set selected in this module graph.
+    compiled_bases: compiled_bases::CompiledBases,
+    pub(super) foreign_remappings: LoafPreparations<PreparedForeignRemapping>,
     /// Each compiled library's nominal public types with their canonical spellings and admitted identities.
-    pub(super) canonical_remappings: Arc<std::sync::Mutex<HashMap<String, Arc<[CanonicalTypeEntry]>>>>,
+    pub(super) canonical_remappings: LoafPreparations<PreparedCanonicalRemapping>,
     /// Each compiled Loaf's install record, by Loaf key: what installing it reads of it.
     pub(super) install_records:
         Arc<std::sync::Mutex<HashMap<String, Arc<crate::library_manifest::install_record::LoafInstallRecord>>>>,
     /// Exact imported function signatures reached by this build, including missing or conflicting evidence.
     pub(super) imported_function_signatures: Arc<std::sync::Mutex<ImportedFunctionSignatures>>,
+    /// Each compiled library's published ownership contracts, or why its manifest supplies none.
+    pub(super) exported_contracts: LoafPreparations<ExportedContracts>,
     /// Each compiled Loaf's nominal type origins, by Loaf key, for the foreign preparations that reach it.
-    pub(super) type_origins: Arc<std::sync::Mutex<HashMap<String, Arc<LoafTypeOrigins>>>>,
+    pub(super) type_origins: LoafPreparations<LoafTypeOrigins>,
     /// How often each compiled library's canonical type remapping was evaluated by the checkers sharing this cache.
     #[cfg(test)]
     pub(super) canonical_evaluations: Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>,
@@ -65,6 +86,24 @@ pub struct DependencyInterfacePreparationCache {
     /// Whether the checkers sharing this cache build each deferred layout when they install it.
     #[cfg(test)]
     pub(super) eager_layouts: bool,
+}
+
+/// Share one preparation with other readers of the same admitted Loaf key. Work for different keys never holds
+/// the inventory lock and may proceed independently.
+pub(super) fn prepare_loaf_value<T>(
+    inventory: &LoafPreparations<T>,
+    key: &str,
+    build: impl FnOnce() -> Arc<T>,
+) -> Arc<T> {
+    let entry = {
+        let mut inventory = inventory.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inventory.get(key) {
+            Arc::clone(entry)
+        } else {
+            Arc::clone(inventory.entry(key.to_owned()).or_default())
+        }
+    };
+    Arc::clone(entry.get_or_init(build))
 }
 
 #[cfg(test)]
@@ -155,6 +194,15 @@ pub(super) struct CanonicalTypeEntry {
     pub(super) identity: PublicLibraryTypeIdentity,
 }
 
+/// Immutable root spellings and ordered identities selected from a compiled Loaf's install record.
+#[derive(Debug)]
+pub(in crate::typechecker) struct PreparedCanonicalRemapping {
+    /// Exact declaration identities to install in record order.
+    pub(in crate::typechecker) entries: Vec<CanonicalTypeEntry>,
+    /// Shared source-to-canonical substitutions for the Loaf root.
+    pub(in crate::typechecker) spellings: Arc<HashMap<String, String>>,
+}
+
 /// One compiled Loaf's prepared foreign nominal remapping and the effects its installation replays.
 #[derive(Clone, Debug)]
 pub(super) struct PreparedForeignRemapping {
@@ -203,8 +251,7 @@ pub struct ModuleDependencyInterface {
     /// Bounds of exact nominal declarations, shared from a fresh check or projected from the existing checked API.
     nominal_type_param_bounds: NominalBoundTable,
     /// Provider-owned declaration scopes used to interpret nominal signatures.
-    declaration_nominal_scopes:
-        Arc<HashMap<CanonicalSymbolId, Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>>>,
+    declaration_nominal_scopes: Arc<HashMap<CanonicalSymbolId, Arc<super::nominal_names::DeclarationScope>>>,
     /// Carrier spellings contributed by the retained provider declaration scopes.
     retained_nominal_carriers: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
     /// Original provider callable templates.
@@ -213,8 +260,12 @@ pub struct ModuleDependencyInterface {
     /// types and access obligations as a caller in the provider's own module.
     input_contracts:
         Arc<std::collections::BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>>,
+    /// Read-time applications published by the exact completed source module check.
+    method_read_decorators: Option<Arc<HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>>>,
     /// Closed ownership defaults include any private constructor reached by a public declaration.
     constructor_defaults: Arc<HashMap<CanonicalSymbolId, Vec<Option<ownership_contracts::defaults::DefaultValue>>>>,
+    /// What the provider's private nominal declarations store, by the carrier key a public signature names them with.
+    private_borrows: Arc<std::collections::BTreeMap<String, crate::ownership_metadata::StoredBorrows>>,
     /// Source re-export links published by the provider.
     member_reexports: Arc<HashMap<String, DependencyMemberReexport>>,
     /// Public-library re-export links needed only by Body IR checking.
@@ -230,24 +281,25 @@ pub struct ModuleDependencyInterface {
     /// Provider-qualified native derive paths.
     trait_rust_derive_paths: Arc<HashMap<String, Vec<String>>>,
     /// Provider-owned nominal layouts retained for transitive signature lookup.
-    transitive_public_types: Arc<HashMap<String, Vec<TypeInfo>>>,
+    transitive_public_types: Arc<HashMap<String, Vec<TransitiveLayout<TypeInfo>>>>,
     /// Provider-owned trait layouts retained for transitive signature lookup.
-    transitive_public_traits: Arc<HashMap<String, Vec<TraitInfo>>>,
+    transitive_public_traits: Arc<HashMap<String, Vec<TransitiveLayout<TraitInfo>>>>,
     /// Compiled libraries whose semantic interfaces provider signatures reference.
     compiled_libraries: Arc<[String]>,
-    /// Checked identities for compiled-library types referenced by provider signatures.
+    /// Checked identities for compiled-library types referenced by provider signatures, other than those that the
+    /// provider's own dependencies or a library in [`Self::compiled_libraries`] supply.
     public_library_type_identities: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
     /// Historical provider symbols retained in declaration order for checker-wide semantic scans.
     symbol_rows: Arc<[(Symbol, Option<CanonicalSymbolId>)]>,
-    /// Deterministic semantic receipt for all provider-owned tables.
-    snapshot: std::sync::OnceLock<ModuleDependencyInterfaceSnapshot>,
+    /// Deferred receipt and external registrations for this installed interface.
+    state: InterfaceState,
 }
 
 impl ModuleDependencyInterface {
     /// Render the shadow-comparison receipt only when a caller requests it.
     /// Both fresh and restored providers already have the immutable lookup tables used by ordinary checking.
     pub fn snapshot(&self) -> &ModuleDependencyInterfaceSnapshot {
-        self.snapshot.get_or_init(|| {
+        self.state.snapshot.get_or_init(|| {
             let mut installed = TypeChecker::new();
             installed.install_dependency_interface(self);
             installed.dependency_interface_snapshot_for(
@@ -298,6 +350,8 @@ pub struct DependencyInterfaceTableSnapshot {
 
 /// Exact state contributed while one provider was collected inside its component builder.
 struct ProviderCollectionReceipt {
+    /// Ready layouts of this source provider. The component and the sealed interface share their immutable cells.
+    layouts: ProviderLayouts,
     symbol_range: std::ops::Range<usize>,
     compiled_libraries: Vec<String>,
     public_library_type_identities: HashMap<String, PublicLibraryTypeIdentity>,
@@ -354,6 +408,7 @@ impl TypeChecker {
             map_table("retained_nominal_carriers", &self.retained_nominal_carriers),
             map_table("declaration_callables", &self.declaration_callables),
             map_table("constructor_defaults", &self.constructor_defaults.0),
+            shared_map_table("private_borrows", &self.private_storage.dependencies),
             map_table("input_contracts", &self.dependency_input_contracts),
             nested_table("member_reexports", &self.dependency_member_reexports),
             nested_table("body_ir_pub_reexports", &self.body_ir_dependency_pub_reexports),
@@ -406,7 +461,13 @@ impl TypeChecker {
         exports: Arc<[ExportedSymbol]>,
         public_only: bool,
     ) -> Arc<ModuleDependencyInterface> {
-        self.seal_module_dependency_interface(module_name, module_ast, exports, public_only, None, true)
+        self.dependency_exports
+            .insert(module_name.to_string(), Arc::clone(&exports));
+        let module_path = self.prepare_current_provider_seal(module_name, module_ast, public_only);
+        let facts = provider_partitions::partition(self, std::slice::from_ref(&module_path), &[])
+            .pop()
+            .unwrap_or_default();
+        self.seal_module_dependency_interface(module_name, module_path, exports, public_only, None, facts)
     }
 
     /// Collect and seal every member of one dependency component exactly once.
@@ -439,6 +500,9 @@ impl TypeChecker {
             self.dependency_exports.insert((*name).to_string(), Arc::clone(exports));
         }
         self.predeclare_dependency_interfaces(&programs, public_only);
+        let source = self.collected_source_layouts();
+        self.transitive_pub_types = source.types.into_iter().collect();
+        self.transitive_pub_traits = source.traits.into_iter().collect();
         let mut receipts = Vec::with_capacity(modules.len());
         {
             let _trace = tracing::trace_span!(
@@ -448,13 +512,13 @@ impl TypeChecker {
                 public_only,
             )
             .entered();
-            for (name, program, _) in modules {
+            for (index, (name, program, _)) in modules.iter().enumerate() {
                 let start = self.symbols.all_symbols().len();
-                let (source_types, source_traits) = self.collected_source_semantics();
-                self.transitive_pub_types = ready_tables(source_types);
-                self.transitive_pub_traits = ready_tables(source_traits);
+                // The last provider's live layout state already has the required lifetime.
+                self.component_layout_writes = (index + 1 < modules.len()).then(LayoutWrites::default);
                 self.public_library_type_identities.clear();
                 self.cached_pub_libraries.clear();
+                self.registered_libraries.forget();
                 self.foreign_pub_type_remappings.clear();
                 self.pub_library_declaration_scopes.clear();
                 if public_only {
@@ -462,201 +526,178 @@ impl TypeChecker {
                 } else {
                     self.import_module_all(program, name);
                 }
-                let mut compiled_libraries = self.cached_pub_libraries.iter().cloned().collect::<Vec<_>>();
+                let mut compiled_libraries = self.cached_pub_libraries.keys().cloned().collect::<Vec<_>>();
                 compiled_libraries.sort();
+                let layouts = self.provider_layouts(name);
+                if let Some(writes) = self.component_layout_writes.take() {
+                    writes.restore(self);
+                    append_layouts(&mut self.transitive_pub_types, &layouts.types);
+                    append_layouts(&mut self.transitive_pub_traits, &layouts.traits);
+                }
                 receipts.push(ProviderCollectionReceipt {
+                    layouts,
                     symbol_range: start..self.symbols.all_symbols().len(),
                     compiled_libraries,
-                    public_library_type_identities: self
-                        .public_library_type_identities
-                        .iter()
-                        .map(|(name, identity)| (name.clone(), identity.clone()))
-                        .collect(),
+                    public_library_type_identities: self.public_library_type_identities.published(),
                 });
             }
         }
         self.refresh_dependency_member_symbols(&programs, public_only);
+        let paths: Vec<_> = modules
+            .iter()
+            .map(|(name, _, _)| self.provider_seal_path(name))
+            .collect();
+        let symbol_ranges: Vec<_> = receipts.iter().map(|receipt| receipt.symbol_range.clone()).collect();
+        let partitions = provider_partitions::partition(self, &paths, &symbol_ranges);
         modules
             .iter()
+            .zip(paths)
             .zip(receipts)
-            .map(|((name, program, exports), receipt)| {
+            .zip(partitions)
+            .map(|((((name, _, exports), path), receipt), facts)| {
                 self.seal_module_dependency_interface(
                     name,
-                    program,
+                    path,
                     Arc::clone(exports),
                     public_only,
                     Some(receipt),
-                    false,
+                    facts,
                 )
             })
             .collect()
     }
 
-    /// Reconstruct only source-provider nominal layouts before collecting one component member's compiled imports.
-    ///
-    /// Compiled-library caches publish bare, canonical and carrier keys, so key spelling cannot separate them from
-    /// source layouts. The module-keyed direct source tables are the authoritative source-only boundary.
-    fn collected_source_semantics(&self) -> (HashMap<String, Vec<TypeInfo>>, HashMap<String, Vec<TraitInfo>>) {
-        let mut types = HashMap::new();
-        let mut traits = HashMap::new();
-        for (module_name, symbols) in &self.dependency_direct_member_symbols {
-            let identities = self
-                .dependency_direct_member_identities
-                .get(module_name)
-                .cloned()
-                .unwrap_or_default();
-            let (module_types, module_traits) = provider_transitive_semantics(symbols, &identities);
-            extend_semantic_cache(&mut types, &module_types);
-            extend_semantic_cache(&mut traits, &module_traits);
+    /// Reconstruct the existing source-only inventory once before component collection starts. Compiled Loaf
+    /// aliases and carrier keys share the live lookup maps but have no direct source member row here.
+    fn collected_source_layouts(&self) -> ProviderLayouts {
+        let mut collected = ProviderLayouts::default();
+        for name in self.dependency_direct_member_symbols.keys() {
+            let layouts = self.provider_layouts(name);
+            merge_layouts(&mut collected.types, layouts.types);
+            merge_layouts(&mut collected.traits, layouts.traits);
         }
-        (types, traits)
+        collected
     }
 
-    /// Seal one provider from the current cache state, optionally retaining an exact collection-owned symbol range.
+    /// Project this provider's ready layouts from the direct members under which it was collected.
+    fn provider_layouts(&self, name: &str) -> ProviderLayouts {
+        let Some(symbols) = self.dependency_direct_member_symbols.get(name) else {
+            return ProviderLayouts::default();
+        };
+        let empty = HashMap::new();
+        let identities = self
+            .dependency_direct_member_identities
+            .get(name)
+            .map(Arc::as_ref)
+            .unwrap_or(&empty);
+        provider_layouts(symbols, identities)
+    }
+
+    /// Seal one provider from its selected fact partition and directly keyed dependency tables.
     fn seal_module_dependency_interface(
-        &mut self,
+        &self,
         module_name: &str,
-        module_ast: &Program,
+        module_path: Vec<String>,
         exports: Arc<[ExportedSymbol]>,
         public_only: bool,
-        mut collection: Option<ProviderCollectionReceipt>,
-        rebuild_provider_cache: bool,
+        collection: Option<ProviderCollectionReceipt>,
+        facts: ProviderFacts,
     ) -> Arc<ModuleDependencyInterface> {
-        self.dependency_exports
-            .insert(module_name.to_string(), Arc::clone(&exports));
-        let module_path = self.prepare_provider_seal(module_name, module_ast, public_only, rebuild_provider_cache);
         let direct_member_identities = cached_entry(self.dependency_direct_member_identities.get(module_name));
         let nominal_type_param_bounds = self.provider_nominal_type_param_bounds(direct_member_identities.values());
         let direct_member_symbols = cached_entry(self.dependency_direct_member_symbols.get(module_name));
-        let (transitive_public_types, transitive_public_traits) =
-            provider_transitive_semantics(&direct_member_symbols, &direct_member_identities);
-        let public_library_type_identities = match &mut collection {
-            Some(receipt) => std::mem::take(&mut receipt.public_library_type_identities),
-            None => self
-                .public_library_type_identities
-                .iter()
-                .map(|(name, identity)| (name.clone(), identity.clone()))
-                .collect(),
-        };
-        let compiled_libraries = collection
-            .as_ref()
-            .map(|receipt| receipt.compiled_libraries.clone())
-            .unwrap_or_else(|| {
-                let mut libraries = self.cached_pub_libraries.iter().cloned().collect::<Vec<_>>();
+        let (compiled_libraries, public_library_type_identities, layouts) = match collection {
+            Some(receipt) => (
+                receipt.compiled_libraries,
+                receipt.public_library_type_identities,
+                receipt.layouts,
+            ),
+            None => {
+                let mut libraries = self.cached_pub_libraries.keys().cloned().collect::<Vec<_>>();
                 libraries.sort();
-                libraries
-            });
-        let owned_identity = |identity: &CanonicalSymbolId| identity_owned_by(identity, &module_path);
-        let qualified = |key: &String| key_owned_by(key, &module_path);
-        let symbol_rows = self
-            .symbols
-            .dependency_interface_symbols()
-            .filter(|(id, _, identity)| {
-                collection
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.symbol_range.contains(id))
-                    || identity.is_some_and(&owned_identity)
-            })
-            .map(|(_, symbol, identity)| (symbol.clone(), identity.cloned()))
-            .collect::<Vec<_>>();
+                (
+                    libraries,
+                    self.public_library_type_identities.published(),
+                    provider_layouts(&direct_member_symbols, &direct_member_identities),
+                )
+            }
+        };
         Arc::new(ModuleDependencyInterface {
             module_name: module_name.to_string(),
-            module_path: module_path.clone(),
+            module_path,
             public_only,
             exports,
             member_symbols: cached_entry(self.dependency_member_symbols.get(module_name)),
             member_type_aliases: cached_entry(self.dependency_member_type_aliases.get(module_name)),
             registry_definitions: self.dependency_registry_definitions.get(module_name).cloned(),
-            registry_consts: Arc::new(selected_entries(&self.dependency_registry_consts, owned_identity)),
-            const_witnesses: Arc::new(selected_entries(&self.dependency_const_witnesses, owned_identity)),
-            member_keys: Arc::new(self.provider_member_keys(collection.is_none(), owned_identity)),
+            registry_consts: Arc::new(facts.registry_consts),
+            const_witnesses: Arc::new(facts.const_witnesses),
+            member_keys: Arc::new(facts.member_keys),
             member_partial_projections: cached_entry(self.dependency_member_partial_projections.get(module_name)),
             direct_member_symbols,
             direct_member_type_aliases: cached_entry(self.dependency_direct_member_type_aliases.get(module_name)),
             direct_member_identities,
             nominal_type_param_bounds,
-            declaration_nominal_scopes: Arc::new(selected_entries(&self.declaration_nominal_scopes, owned_identity)),
-            retained_nominal_carriers: Arc::new(selected_entries(&self.retained_nominal_carriers, owned_identity)),
-            declaration_callables: Arc::new(selected_entries(&self.declaration_callables, owned_identity)),
-            constructor_defaults: Arc::new(selected_entries(&self.constructor_defaults.0, owned_identity)),
-            input_contracts: Arc::new(selected_entries(&self.dependency_input_contracts, |identity| {
-                provider_input_contract(identity, &module_path)
-            })),
+            declaration_nominal_scopes: Arc::new(facts.declaration_nominal_scopes),
+            retained_nominal_carriers: Arc::new(facts.retained_nominal_carriers),
+            declaration_callables: Arc::new(facts.declaration_callables),
+            constructor_defaults: Arc::new(facts.constructor_defaults),
+            private_borrows: cached_entry(self.private_storage.dependencies.get(module_name)),
+            input_contracts: Arc::new(facts.input_contracts),
+            method_read_decorators: (!facts.method_read_decorators.is_empty())
+                .then(|| Arc::new(facts.method_read_decorators)),
             member_reexports: cached_entry(self.dependency_member_reexports.get(module_name)),
             body_ir_pub_reexports: cached_entry(self.body_ir_dependency_pub_reexports.get(module_name)),
             direct_member_partial_projections: cached_entry(
                 self.dependency_direct_member_partial_projections.get(module_name),
             ),
-            derivable_modules: Arc::new(selected_entries(&self.dependency_derivable_modules, qualified)),
-            derivable_trait_identities: Arc::new(selected_entries(
-                &self.dependency_derivable_trait_identities,
-                qualified,
-            )),
-            module_traits: Arc::new(selected_entries(&self.dependency_module_traits, qualified)),
-            trait_rust_derive_paths: Arc::new(selected_entries(&self.dependency_trait_rust_derive_paths, qualified)),
-            transitive_public_types: Arc::new(transitive_public_types),
-            transitive_public_traits: Arc::new(transitive_public_traits),
+            derivable_modules: Arc::new(facts.derivable_modules),
+            derivable_trait_identities: Arc::new(facts.derivable_trait_identities),
+            module_traits: Arc::new(facts.module_traits),
+            trait_rust_derive_paths: Arc::new(facts.trait_rust_derive_paths),
+            transitive_public_types: Arc::new(layouts.types),
+            transitive_public_traits: Arc::new(layouts.traits),
             compiled_libraries: Arc::from(compiled_libraries),
             public_library_type_identities: Arc::new(public_library_type_identities),
-            symbol_rows: Arc::from(symbol_rows),
-            snapshot: std::sync::OnceLock::new(),
+            symbol_rows: Arc::from(facts.symbol_rows),
+            state: Default::default(),
         })
     }
 
-    /// The keys a provider publishes for its own methods. A provider checked here publishes the keys its check gave
-    /// them; one only collected inside its import cycle has none of its own, so it carries the ones installed for it.
-    fn provider_member_keys(
-        &self,
-        checked: bool,
-        owned: impl Fn(&CanonicalSymbolId) -> bool,
-    ) -> std::collections::BTreeMap<CanonicalSymbolId, String> {
-        let mut keys: std::collections::BTreeMap<_, _> = selected_entries(&self.dependency_member_keys, &owned);
-        if checked {
-            keys.extend(
-                self.own_method_keys()
-                    .filter(|(member, _)| owned(member))
-                    .map(|(member, key)| (member.clone(), key)),
-            );
-        }
-        keys
+    /// Use the registered dependency path when present and otherwise the current module's path or name.
+    fn provider_seal_path(&self, module_name: &str) -> Vec<String> {
+        self.dependency_module_path_segments
+            .get(module_name)
+            .cloned()
+            .or_else(|| self.current_module_path.clone())
+            .unwrap_or_else(|| vec![module_name.to_string()])
     }
 
-    /// Rebuild the provider's dependency caches when asked and return the module path its interface is sealed under:
-    /// the registered dependency path, else the current module's path, else the bare module name. A rebuilt provider
-    /// also publishes its own checked input contracts as dependency facts.
-    fn prepare_provider_seal(
+    /// Build the current checked module's dependency tables and publish its own checked input contracts before
+    /// selecting that provider's partition.
+    fn prepare_current_provider_seal(
         &mut self,
         module_name: &str,
         module_ast: &Program,
         public_only: bool,
-        rebuild_provider_cache: bool,
     ) -> Vec<String> {
-        if rebuild_provider_cache {
-            self.register_dependency_derivable_metadata(module_name, module_ast);
-            self.cache_dependency_direct_member_symbols(module_name, module_ast, public_only);
-            self.cache_dependency_registry_definitions(module_name, module_ast, public_only);
-            self.cache_dependency_registry_consts(module_ast, true);
-            self.cache_dependency_member_symbols(module_name, module_ast, public_only);
-            self.cache_dependency_adoption_traits();
-        }
-        let module_path = self
-            .dependency_module_path_segments
-            .get(module_name)
-            .cloned()
-            .or_else(|| self.current_module_path.clone())
-            .unwrap_or_else(|| vec![module_name.to_string()]);
-        if rebuild_provider_cache {
-            // The provider's own checker holds its contracts as checked declaration facts, not as dependency facts.
-            let provided = self
-                .type_info
-                .declarations
-                .ownership_contracts
-                .iter()
-                .filter(|(identity, _)| provider_input_contract(identity, &module_path))
-                .map(|(identity, contract)| (identity.clone(), contract.clone()))
-                .collect::<Vec<_>>();
-            self.dependency_input_contracts.extend(provided);
-        }
+        self.register_dependency_derivable_metadata(module_name, module_ast);
+        self.cache_dependency_direct_member_symbols(module_name, module_ast, public_only);
+        self.cache_dependency_registry_definitions(module_name, module_ast, public_only);
+        self.cache_dependency_registry_consts(module_ast, true);
+        self.cache_dependency_member_symbols(module_name, module_ast, public_only);
+        self.cache_dependency_adoption_traits();
+        let module_path = self.provider_seal_path(module_name);
+        let provided = self
+            .type_info
+            .declarations
+            .ownership_contracts
+            .iter()
+            .filter(|(identity, _)| provider_input_contract(identity, &module_path))
+            .map(|(identity, contract)| (identity.clone(), contract.clone()));
+        self.dependency_input_contracts.extend(provided);
+        let own = Arc::clone(&self.private_storage.own);
+        self.private_storage.install(module_name, own);
         module_path
     }
 
@@ -672,54 +713,11 @@ impl TypeChecker {
         )
         .entered();
         self.clear_dependency_interface_tables();
+        self.install_compiled_dependency_base(interfaces);
         for interface in interfaces {
             self.install_dependency_interface(interface);
         }
         self.refresh_installed_dependency_reexports();
-    }
-
-    /// Materialize source re-export symbols after every retained provider is installed.
-    fn refresh_installed_dependency_reexports(&mut self) {
-        for _ in 0..Self::MAX_REEXPORT_DEPTH {
-            let pending = self
-                .dependency_member_reexports
-                .iter()
-                .flat_map(|(module_name, links)| {
-                    let base = self
-                        .dependency_module_path_segments
-                        .get(module_name)
-                        .cloned()
-                        .unwrap_or_else(|| vec![module_name.clone()]);
-                    links.iter().map(move |(name, link)| {
-                        (
-                            module_name.clone(),
-                            base.clone(),
-                            name.clone(),
-                            link.target_module.clone(),
-                            link.target_name.clone(),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            let mut changed = false;
-            for (module_name, base, name, target_module, target_name) in pending {
-                if self
-                    .dependency_member_symbols
-                    .get(&module_name)
-                    .is_some_and(|symbols| symbols.contains_key(&name))
-                {
-                    continue;
-                }
-                let Some(kind) = self.dependency_reexported_member_symbol(&base, &target_module, &target_name) else {
-                    continue;
-                };
-                Arc::make_mut(self.dependency_member_symbols.entry(module_name).or_default()).insert(name, kind);
-                changed = true;
-            }
-            if !changed {
-                break;
-            }
-        }
     }
 
     /// Clear only the dependency-owned tables replaced by an exact interface selection.
@@ -731,15 +729,19 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();
         self.dependency_direct_member_identities.clear();
         self.declaration_nominal_scopes.clear();
         self.retained_nominal_carriers.clear();
+        self.nominal_scope_index = Default::default();
         self.declaration_callables.clear();
         self.constructor_defaults.clear();
+        self.private_storage.clear_dependencies();
         self.dependency_input_contracts.clear();
+        self.dependency_method_read_decorators.clear();
         self.dependency_member_reexports.clear();
         self.body_ir_dependency_pub_reexports.clear();
         self.dependency_direct_member_partial_projections.clear();
@@ -751,6 +753,7 @@ impl TypeChecker {
         self.transitive_pub_traits.clear();
         self.public_library_type_identities.clear();
         self.cached_pub_libraries.clear();
+        self.registered_libraries.forget();
     }
 
     /// Install one sealed provider while preserving the selected closure's stable order.
@@ -778,12 +781,15 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), *value)),
         );
-        self.dependency_member_keys.extend(
-            interface
-                .member_keys
-                .iter()
-                .map(|(member, key)| (member.clone(), key.clone())),
-        );
+        for (member, key) in interface.member_keys.iter() {
+            if let Some(previous) = self.dependency_member_keys.insert(member.clone(), key.clone())
+                && previous != *key
+            {
+                self.dependency_members_by_record_key.remove(&previous);
+            }
+            self.dependency_members_by_record_key
+                .insert(key.clone(), member.clone());
+        }
         self.dependency_member_partial_projections
             .insert(name.clone(), Arc::clone(&interface.member_partial_projections));
         self.dependency_direct_member_symbols
@@ -804,12 +810,9 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), Arc::clone(value))),
         );
-        self.retained_nominal_carriers.extend(
-            interface
-                .retained_nominal_carriers
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        for (identity, key) in interface.retained_nominal_carriers.iter() {
+            self.admit_nominal_carrier(identity, key);
+        }
         self.declaration_callables.extend(
             interface
                 .declaration_callables
@@ -822,12 +825,18 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        self.private_storage
+            .install(&name, Arc::clone(&interface.private_borrows));
         self.dependency_input_contracts.extend(
             interface
                 .input_contracts
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        if let Some(chains) = &interface.method_read_decorators {
+            self.dependency_method_read_decorators
+                .extend(chains.iter().map(|(method, chain)| (method.clone(), chain.clone())));
+        }
         self.dependency_member_reexports
             .insert(name.clone(), Arc::clone(&interface.member_reexports));
         self.body_ir_dependency_pub_reexports
@@ -865,27 +874,12 @@ impl TypeChecker {
 
     /// Restore the published layouts and declaration identities that the selected provider reexports.
     fn install_transitive_provider_facts(&mut self, interface: &ModuleDependencyInterface) {
-        for (name, values) in interface.transitive_public_types.iter() {
-            self.transitive_pub_types
-                .entry(name.clone())
-                .or_default()
-                .extend(ready_layouts(values));
+        append_layouts(&mut self.transitive_pub_types, &interface.transitive_public_types);
+        append_layouts(&mut self.transitive_pub_traits, &interface.transitive_public_traits);
+        for (name, identity) in interface.public_library_type_identities.iter() {
+            self.public_library_type_identities
+                .install(name.clone(), identity.clone());
         }
-        for (name, values) in interface.transitive_public_traits.iter() {
-            self.transitive_pub_traits
-                .entry(name.clone())
-                .or_default()
-                .extend(ready_layouts(values));
-        }
-        for library in interface.compiled_libraries.iter() {
-            self.cache_transitive_pub_export_semantics(library);
-        }
-        self.public_library_type_identities.extend(
-            interface
-                .public_library_type_identities
-                .iter()
-                .map(|(name, identity)| (name.clone(), identity.clone())),
-        );
     }
 
     /// Install selected interfaces without collecting any provider declaration from source again.
@@ -903,7 +897,7 @@ impl TypeChecker {
         for interface in interfaces {
             self.symbols.begin_dependency_interface_bindings();
             for (symbol, identity) in interface.symbol_rows.iter() {
-                self.symbols.define_import_binding(symbol.clone(), identity.clone());
+                self.symbols.replay_dependency_symbol(symbol.clone(), identity.clone());
             }
             self.symbols.finish_dependency_interface_bindings();
         }
@@ -931,8 +925,12 @@ impl TypeChecker {
             .get(module_name)
             .cloned()
             .unwrap_or_default();
-        let (transitive_public_types, transitive_public_traits) =
-            provider_transitive_semantics(&direct_member_symbols, &direct_member_identities);
+        let (transitive_public_types, transitive_public_traits) = provider_transitive_semantics(
+            &direct_member_symbols,
+            &direct_member_identities,
+            |value| value,
+            |value| value,
+        );
         let tables = vec![
             ordered_module_table("public_exports", module_name, &self.dependency_exports),
             nested_module_table("member_symbols", module_name, &self.dependency_member_symbols),
@@ -981,6 +979,9 @@ impl TypeChecker {
             filtered_map_table("constructor_defaults", &self.constructor_defaults.0, |identity| {
                 identity_owned_by(identity, &module_path)
             }),
+            filtered_shared_map_table("private_borrows", &self.private_storage.dependencies, |module| {
+                module == module_name
+            }),
             filtered_map_table("input_contracts", &self.dependency_input_contracts, |identity| {
                 provider_input_contract(identity, &module_path)
             }),
@@ -1028,38 +1029,6 @@ impl TypeChecker {
     }
 }
 
-/// Reconstruct one provider's retained transitive type and trait contributions from its direct checked members.
-fn provider_transitive_semantics(
-    symbols: &HashMap<String, SymbolKind>,
-    identities: &HashMap<String, CanonicalSymbolId>,
-) -> (HashMap<String, Vec<TypeInfo>>, HashMap<String, Vec<TraitInfo>>) {
-    let mut types = HashMap::<String, Vec<TypeInfo>>::new();
-    let mut traits = HashMap::<String, Vec<TraitInfo>>::new();
-    for (name, symbol) in symbols {
-        match symbol {
-            SymbolKind::Type(info) if !matches!(info, TypeInfo::TypeAlias | TypeInfo::Builtin) => {
-                types.entry(name.clone()).or_default().push(info.clone());
-                if let Some(carrier) = identities
-                    .get(name)
-                    .and_then(incan_semantics_core::body_ir::nominal_carrier_key)
-                {
-                    types.entry(carrier).or_insert_with(|| vec![info.clone()]);
-                }
-            }
-            SymbolKind::Trait(info) => traits.entry(name.clone()).or_default().push(info.clone()),
-            _ => {}
-        }
-    }
-    (types, traits)
-}
-
-/// Merge retained semantic entries while preserving their collection order.
-fn extend_semantic_cache<T: Clone>(target: &mut HashMap<String, Vec<T>>, source: &HashMap<String, Vec<T>>) {
-    for (name, entries) in source {
-        target.entry(name.clone()).or_default().extend(entries.iter().cloned());
-    }
-}
-
 /// Whether a canonical declaration belongs to the exact source module being sealed.
 fn identity_owned_by(identity: &CanonicalSymbolId, module_path: &[String]) -> bool {
     match &identity.origin {
@@ -1077,38 +1046,19 @@ fn provider_input_contract(identity: &CanonicalSymbolId, module_path: &[String])
     ) && identity_owned_by(identity, module_path)
 }
 
-/// Whether a module-qualified metadata key belongs to the exact provider path.
-fn key_owned_by(key: &str, module_path: &[String]) -> bool {
-    let exact = module_path.join(".");
-    key == exact || key.strip_prefix(&exact).is_some_and(|suffix| suffix.starts_with('.'))
-}
-
 /// A cached per-module dependency entry, or the empty entry for a module the cache has not seen.
 fn cached_entry<T: Clone + Default>(entry: Option<&T>) -> T {
     entry.cloned().unwrap_or_default()
-}
-
-/// Copy the entries whose key `keep` selects into a new collection, as a sealed interface retains only the provider's
-/// own facts.
-fn selected_entries<'entry, K: Clone + 'entry, V: Clone + 'entry, C: FromIterator<(K, V)>>(
-    entries: impl IntoIterator<Item = (&'entry K, &'entry V)>,
-    keep: impl Fn(&K) -> bool,
-) -> C {
-    entries
-        .into_iter()
-        .filter(|(key, _)| keep(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 /// Render one module's value from a module-keyed map.
 fn module_table<V: Serialize>(
     name: &'static str,
     module_name: &str,
-    values: &HashMap<String, V>,
+    values: &impl ModuleEntry<V>,
 ) -> DependencyInterfaceTableSnapshot {
     let entries = values
-        .get(module_name)
+        .module_entry(module_name)
         .map(|value| vec![stable_encode(&(module_name, value))])
         .unwrap_or_default();
     DependencyInterfaceTableSnapshot { name, entries }
@@ -1118,10 +1068,10 @@ fn module_table<V: Serialize>(
 fn nested_module_table<V: Serialize>(
     name: &'static str,
     module_name: &str,
-    values: &HashMap<String, Arc<HashMap<String, V>>>,
+    values: &impl ModuleEntry<Arc<HashMap<String, V>>>,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .get(module_name)
+        .module_entry(module_name)
         .into_iter()
         .flat_map(|members| members.iter())
         .map(|(member, value)| stable_encode(&(member, value)))
@@ -1163,11 +1113,11 @@ fn filtered_map_table<K: Serialize, V: Serialize>(
 /// Encode selected map values through their shared inner value rather than pointer identity.
 fn filtered_shared_map_table<K: Serialize, V: Serialize>(
     name: &'static str,
-    values: &HashMap<K, Arc<V>>,
+    values: &impl MapEntries<K, Arc<V>>,
     include: impl Fn(&K) -> bool,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .iter()
+        .entries()
         .filter(|(key, _)| include(key))
         .map(|(key, value)| stable_encode(&(key, value.as_ref())))
         .collect::<Vec<_>>();
@@ -1178,10 +1128,10 @@ fn filtered_shared_map_table<K: Serialize, V: Serialize>(
 /// Encode a complete map through each shared value's structural contents rather than pointer identity.
 fn shared_map_table<K: Serialize, V: Serialize>(
     name: &'static str,
-    values: &HashMap<K, Arc<V>>,
+    values: &impl MapEntries<K, Arc<V>>,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .iter()
+        .entries()
         .map(|(key, value)| stable_encode(&(key, value.as_ref())))
         .collect::<Vec<_>>();
     entries.sort();
@@ -1221,10 +1171,10 @@ fn map_table<K: Serialize, V: Serialize>(
 /// Render a module-keyed map whose inner maps also need deterministic ordering.
 fn nested_table<V: Serialize>(
     name: &'static str,
-    values: &HashMap<String, Arc<HashMap<String, V>>>,
+    values: &impl MapEntries<String, Arc<HashMap<String, V>>>,
 ) -> DependencyInterfaceTableSnapshot {
     let mut entries = values
-        .iter()
+        .entries()
         .flat_map(|(module, members)| {
             members
                 .iter()
@@ -1262,6 +1212,26 @@ trait MapEntries<K, V> {
         V: 'a;
 }
 
+/// A point lookup shared by local maps and layered module inventories.
+trait ModuleEntry<V> {
+    /// Borrow the selected module's value without scanning the inventory.
+    fn module_entry(&self, name: &str) -> Option<&V>;
+}
+
+impl<V> ModuleEntry<V> for HashMap<String, V> {
+    /// Read the ordinary module map.
+    fn module_entry(&self, name: &str) -> Option<&V> {
+        self.get(name)
+    }
+}
+
+impl<V> ModuleEntry<V> for crate::nominal_inventory::NominalInventory<V> {
+    /// Read the visible module binding from its local or shared dependency layer.
+    fn module_entry(&self, name: &str) -> Option<&V> {
+        self.get(name)
+    }
+}
+
 impl<K, V> MapEntries<K, V> for HashMap<K, V> {
     /// Iterates the hash map itself, in its arbitrary order.
     fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a K, &'a V)>
@@ -1278,6 +1248,16 @@ impl<K, V> MapEntries<K, V> for std::collections::BTreeMap<K, V> {
     fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a K, &'a V)>
     where
         K: 'a,
+        V: 'a,
+    {
+        self.iter()
+    }
+}
+
+impl<V> MapEntries<String, V> for crate::nominal_inventory::NominalInventory<V> {
+    /// Iterate visible local and shared dependency values without materializing a merged map.
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a String, &'a V)>
+    where
         V: 'a,
     {
         self.iter()

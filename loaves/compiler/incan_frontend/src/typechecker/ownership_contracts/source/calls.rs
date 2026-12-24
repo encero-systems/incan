@@ -26,7 +26,7 @@ mod two_phase;
 mod views;
 
 use evaluation::{CallResultShape, CallSite, empty_invocation};
-use two_phase::{Reservation, ReservedSlot};
+use two_phase::Reservation;
 
 /// A checked argument's written position, expression, and declaration slot.
 type WrittenInput<'a> = (usize, (&'a Spanned<Expr>, Option<usize>));
@@ -65,8 +65,8 @@ impl Builder<'_> {
                 self.builtin_read_call(None, Some(builtin), arguments, span, incoming)
             };
         }
-        if self.carrier_constructor(callee) {
-            return self.carrier_construction(arguments, span, incoming);
+        if let Some(variant) = super::super::builtins::carrier_constructor(&self.checker.type_info, callee) {
+            return self.carrier_construction(variant, arguments, span, incoming);
         }
         if self.selected_constructor_fields(span).is_some() {
             return self.model_construction(callee, arguments, span, incoming);
@@ -107,7 +107,20 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if let Some(closure) = self.bound_method_local(callee) {
+            return self.closure_call(&closure, callee, arguments, span, incoming);
+        }
         if self.selected_callable_bound_input(span) {
+            if let Some(access) = self
+                .checker
+                .type_info
+                .resolved_operator_call(span)
+                .and_then(|call| super::super::callable_receiver_access(call.kind))
+                && let Some(place) = self.optional_place(callee)?
+            {
+                let incoming = self.access_place_expression(callee, place, incoming, access)?;
+                return self.apply_call(None, arguments, span, incoming);
+            }
             let mut operands = Vec::new();
             let mut dependencies = Vec::new();
             let incoming = self.builtin_read_operand(callee, incoming, &mut operands, &mut dependencies)?;
@@ -155,7 +168,10 @@ impl Builder<'_> {
     /// observes its argument under either settled passing mode. Explicit or noncopyable slots need a selected
     /// input contract and cannot use this projection.
     fn checked_copy_callable(&self, callee: &Spanned<Expr>) -> bool {
-        let Some(ResolvedType::Function(parameters, _)) = self.checker.type_info.expr_type(callee.span) else {
+        let Some(ty) = self.checker.type_info.expr_type(callee.span) else {
+            return false;
+        };
+        let ResolvedType::Function(parameters, _) = ty.stored_callable_signature().unwrap_or(ty) else {
             return false;
         };
         parameters.iter().all(|parameter| {
@@ -171,7 +187,7 @@ impl Builder<'_> {
         self.checker
             .type_info
             .resolved_operator_call(span)
-            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::Call)
+            .is_some_and(|call| call.kind.is_callable())
             && self
                 .checker
                 .type_info
@@ -276,25 +292,40 @@ impl Builder<'_> {
                 && !self.transparent_selected_call_argument(value)
                 && !self.builtin_list_concat_argument(value)
             {
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: "a non-Copy builtin method argument needs checked ownership transfer materialization"
-                        .into(),
-                })?;
                 let slot = operation
-                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index))
-                    .ok_or(Unavailable {
-                        span: value.span,
-                        reason: "builtin method store has no checked argument slot".into(),
-                    })?;
+                    .and_then(|method| builtin_input(method, self.checker.type_info.expr_type(receiver.span), index));
+                let settles_store = matches!(slot, Some(BuiltinInput::Store(_))) && self.builtin_store_owner(value);
+                let slot = slot.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "builtin method store has no checked argument slot".into(),
+                })?;
                 incoming = match slot {
-                    BuiltinInput::Store(destination) => self.stored_value(value, destination, incoming)?,
+                    BuiltinInput::Store(destination) => {
+                        let outgoing = self.stored_value(value, destination, incoming)?;
+                        if settles_store {
+                            self.record_builtin_store(value, &outgoing);
+                        }
+                        outgoing
+                    }
                     BuiltinInput::Extend(element) => self.extend_stored_values(value, element, incoming)?,
                     BuiltinInput::Observe => self.expression(value, incoming, false)?,
                 };
                 continue;
             }
             incoming = self.expression(value, incoming, false)?;
+        }
+        for (index, argument) in arguments.iter().enumerate() {
+            if matches!(
+                operation.and_then(|method| builtin_input(
+                    method,
+                    self.checker.type_info.expr_type(receiver.span),
+                    index
+                )),
+                Some(BuiltinInput::Store(_) | BuiltinInput::Extend(_))
+            ) && let CallArg::Positional(value) = argument
+            {
+                incoming = self.store_held_value(value, &place.place, false, incoming)?;
+            }
         }
         let access = if writes { Access::Write } else { Access::Read };
         let incoming = self.event(
@@ -647,7 +678,7 @@ impl Builder<'_> {
             let start_node = self.graph.nodes.len();
             incoming = self.event(incoming, Event::Nothing, receiver.span);
             incoming = if self.checker.type_info.native_value_receiver(span) {
-                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation)?
+                self.evaluate_native_value_receiver(receiver, start_node, incoming, &mut invocation)?
             } else {
                 let tracking = (&mut invocation, &mut reservations);
                 self.evaluate_borrowed_receiver(
@@ -686,6 +717,7 @@ impl Builder<'_> {
             });
         }
         incoming = self.complete_invocation(span, invocation, &reservations, incoming)?;
+        incoming = self.retain_mutable_inputs(receiver, arguments, span, incoming)?;
         if selected_result_map_err {
             self.require_retained_map_err(receiver, arguments, span)?;
         }
@@ -794,7 +826,7 @@ impl Builder<'_> {
             return false;
         };
         let expected_origin = SymbolOrigin::Package {
-            library: "incan_stdlib_system".to_string(),
+            library: "std/system".to_string(),
             module_path: vec!["fs".to_string(), "path".to_string()],
         };
         let canonical_member = call.callee.namespace == SymbolNamespace::Member
@@ -872,26 +904,25 @@ impl Builder<'_> {
             && !self.checker.type_holds_native_loan(result)
     }
 
-    /// Whether the selected call at `span` returns fresh storage: an ordinary call without parameters, or an Explicit
-    /// call whose contract declares an owned result with no result source.
-    fn independent_source_call_result(&self, span: Span) -> bool {
+    /// Determine whether the selected source call produces a value that can back an invocation-local borrow.
+    /// The call itself still has to evaluate and retain all checked receiver and argument accesses.
+    fn independent_source_call_result(&self, span: Span, result: &ResolvedType) -> bool {
         self.checker
             .type_info
             .protocols
             .explicit_input_calls
             .get(&span)
             .is_some_and(|call| {
+                let Ok(contract) = self.selected_call_contract(call) else {
+                    return false;
+                };
+                let explicitly_owned = call.kind == super::super::InputCallKind::Explicit
+                    && contract.is_some_and(|contract| contract.result_source.is_none())
+                    && crate::ownership_metadata::owned_result(contract).is_ok_and(|result| result.is_some());
                 (call.kind == super::super::InputCallKind::Ordinary && call.parameters.is_empty())
-                    || (call.kind == super::super::InputCallKind::Explicit
-                        && self
-                            .selected_call_contract(call)
-                            .ok()
-                            .and_then(|contract| crate::ownership_metadata::owned_result(contract).ok())
-                            .flatten()
-                            .is_some()
-                        && self
-                            .selected_call_contract(call)
-                            .is_ok_and(|contract| contract.is_some_and(|contract| contract.result_source.is_none())))
+                    || explicitly_owned
+                    || (self.closed_source_call_result(call, contract, result)
+                        && !self.checker.type_holds_native_loan(result))
             })
     }
 
@@ -951,7 +982,7 @@ impl Builder<'_> {
             .is_some();
         let fresh_projection =
             super::call_results::call_result_projection(&self.checker.type_info, expression).is_some();
-        let independent_source_result = self.independent_source_call_result(expression.span);
+        let independent_source_result = self.independent_source_call_result(expression.span, ty);
         let independent_callable_result = self.checker.held_function_result_has_no_loan(expression.span, ty);
         let standard_path_join_result = match &expression.node {
             Expr::MethodCall(inner_receiver, _, _, inner_arguments) => self

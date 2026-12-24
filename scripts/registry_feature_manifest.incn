@@ -3,7 +3,8 @@
 from std.fs import Path
 from std.toml import TomlValue
 from pub::incan_registry_contract import DEFAULT_FEATURE
-from release_helpers import command_text
+from release_git import command_text
+from check_support import toml_result
 
 
 pub def source_defines_default(archive: Path, label: str) -> Result[bool, str]:
@@ -16,9 +17,9 @@ pub def source_defines_default(archive: Path, label: str) -> Result[bool, str]:
 
 pub def manifest_defines_default(raw: str) -> Result[bool, str]:
     """Distinguish a valid manifest without a default feature from missing or malformed source evidence."""
-    document = TomlValue.parse(raw).map_err((error) => error.message())?
-    project = document.get_value("project").and_then((entry) => entry.as_table()).map_err((error) => error.message())?
+    document = toml_result(TomlValue.parse(raw))?
+    project = toml_result(document.get_value("project").and_then((entry) => entry.as_table()))?
     if "features" not in project:
         return Ok(false)
-    features = project["features"].as_table().map_err((error) => error.message())?
+    features = toml_result(project["features"].as_table())?
     return Ok(DEFAULT_FEATURE in features)

@@ -8,6 +8,7 @@ use super::{
     trait_bounds,
 };
 use crate::typechecker::check_expr::uncallable_values::callee_spelling;
+use incan_semantics_core::body_ir::TraitImplementation;
 
 impl TypeChecker {
     /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
@@ -272,6 +273,79 @@ impl TypeChecker {
         Some(result)
     }
 
+    /// Resolve a generated method against the primitive trait's actual checked signature.
+    pub(super) fn resolve_generated_stored_method(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver_ty: &ResolvedType,
+        receiver_surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        use incan_lang::lang::{magic_methods, stdlib};
+        use magic_methods::MagicMethodId;
+
+        let protocol = match (call.method, receiver_surface) {
+            (stdlib::CRUMBLE_METHOD, MemberBindingSurface::Instance)
+            | (stdlib::FROM_CRUMB_METHOD, MemberBindingSurface::Type) => stdlib::CRUMB_TRAIT,
+            (method, surface) => match (magic_methods::from_str(method)?, surface) {
+                (MagicMethodId::Walk, MemberBindingSurface::Instance) => stdlib::WALK_TRAIT,
+                (MagicMethodId::Reconstruct, MemberBindingSurface::Type) => stdlib::RECONSTRUCT_TRAIT,
+                _ => return None,
+            },
+        };
+        let (receiver, shared_receiver) = match receiver_ty {
+            ResolvedType::Ref(inner) => (inner.as_ref(), true),
+            ResolvedType::RefMut(inner) => (inner.as_ref(), false),
+            _ => (receiver_ty, false),
+        };
+        let owner = self.generated_stored_owner(receiver, protocol)?;
+        let adoption = Self::generated_stored_bound(protocol);
+        let prepass = SourceMethodPrepass {
+            method: call.method,
+            receiver_surface,
+            type_args: call.type_args,
+            args: call.args,
+            span: call.span,
+            receiver_ty: receiver,
+            expected_return_ty: call.expected_return_ty,
+            shared_receiver,
+        };
+        let errors_before = self.errors.len();
+        let result = self.resolve_unambiguous_adopted_trait_method_without_arg_prepass(&[adoption], &prepass)?;
+        if protocol == stdlib::CRUMB_TRAIT && self.errors.len() == errors_before {
+            self.retain_generated_crumb_default(owner, call.span);
+        }
+        Some(result)
+    }
+
+    /// Retain the checked adoption of this exact default so the ordinary trait lowering can instantiate its body.
+    /// Only an accepted automatic Crumb call reaches this path, and the same owner needs each slot at most once.
+    fn retain_generated_crumb_default(&mut self, receiver: &str, span: Span) {
+        let Some(owner) = self.type_info.checked_nominal_identity(receiver).cloned() else {
+            return;
+        };
+        let Some(method) = self.type_info.resolved_identity(span).cloned() else {
+            return;
+        };
+        let implementation = TraitImplementation {
+            owner,
+            implementation: method.clone(),
+            method,
+            slot_arguments: Vec::new(),
+            type_arguments: Vec::new(),
+        };
+        if !self
+            .type_info
+            .declarations
+            .checked_standard_implementations
+            .contains(&implementation)
+        {
+            self.push_candidate_value(
+                |checker| &mut checker.type_info.declarations.checked_standard_implementations,
+                implementation,
+            );
+        }
+    }
+
     /// Apply established builtin receiver policies in order after native, trait-Self and enum dispatch declined.
     pub(super) fn check_builtin_receiver_method_call(
         &mut self,
@@ -371,7 +445,6 @@ impl TypeChecker {
     pub(super) fn check_method_receiver_use(&mut self, call: &MethodCallSite<'_>, base_ty: &ResolvedType) {
         self.reject_mutating_call_through_immutable_self(call.base, base_ty, call.method, call.span);
         self.refuse_mutating_call_through_read_only_binding(call.base, base_ty, call.method, call.span);
-        self.note_mut_param_method_call(call.base, base_ty, call.method);
         self.record_mutable_receiver_method_call(base_ty, call.method, call.span);
         if let Some(selection) = Self::compiler_builtin_method_selection(base_ty, call.method) {
             self.note_lazy_result_member(selection.operation);
@@ -542,9 +615,8 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
-    /// Call the callable a nominal receiver stores in a field named like the call, when its type declares no method of
-    /// that name: `self.callback(value)` reads the field and calls the value, as `(self.callback)(value)` does (#2948).
-    /// The field's identity at the call marks it, so Body IR calls the stored value rather than selecting a method.
+    /// Resolve a field call as a call of the checked field value. A function signature uses the held-value binder.
+    /// A generic or nominal callable uses the same invocation hook and receiver access as a parenthesized field.
     pub(super) fn check_stored_callable_call(
         &mut self,
         call: &MethodCallSite<'_>,
@@ -566,7 +638,10 @@ impl TypeChecker {
             Some(TypeInfo::Class(class)) => class.fields.get(call.method).map(|field| field.ty.clone()),
             _ => None,
         }?;
-        if !matches!(stored, ResolvedType::Function(..)) {
+        if !matches!(stored, ResolvedType::Function(..))
+            && stored.stored_callable_signature().is_none()
+            && !self.is_user_operator_receiver(&stored)
+        {
             // A field whose type cannot be called is refused as a call of that field (#3847).
             let field = callee_spelling(&call.base.node).map(|base| format!("{base}.{}", call.method));
             return self
@@ -576,13 +651,31 @@ impl TypeChecker {
         if !call.type_args.is_empty() {
             return None;
         }
-        let ResolvedType::Function(params, result) =
-            self.resolve_nominal_field_type(&type_name, Some(&type_args), call.method, call.span)?
-        else {
+        let stored = self.resolve_nominal_field_type(&type_name, Some(&type_args), call.method, call.span)?;
+        let signature = stored.stored_callable_signature().unwrap_or(&stored);
+        let ResolvedType::Function(params, result) = signature else {
+            if self.is_user_operator_receiver(&stored) {
+                let field = self.type_info.references.resolved_identities.remove(&call.span)?;
+                self.type_info.references.stable_declaration_contexts.remove(&call.span);
+                let receiver = Spanned::new(
+                    Expr::Field(Box::new(call.base.clone()), call.method.to_owned()),
+                    call.span,
+                );
+                let first_error = self.errors.len();
+                let result = self.resolve_call_dunder(&receiver, &stored, call.args, arg_types, call.span);
+                if self.errors.len() == first_error {
+                    self.type_info
+                        .calls
+                        .body_ir_stored_callable_fields
+                        .insert(call.span, field);
+                    self.retain_callable_bound_input_call(&receiver, call.span);
+                }
+                return Some(result.unwrap_or(ResolvedType::Unknown));
+            }
             return None;
         };
         let mut type_bindings = std::collections::HashMap::new();
-        let value_params = self.function_value_parameters(&params);
+        let value_params = self.function_value_parameters(params);
         let first_error = self.errors.len();
         self.validate_callable_arg_bindings(
             "<callable>",
@@ -592,7 +685,14 @@ impl TypeChecker {
             &mut type_bindings,
             call.span,
         );
-        let final_params = Self::substitute_callable_params(&params, &type_bindings);
+        let final_params = Self::substitute_callable_params(params, &type_bindings);
+        if self.errors.len() == first_error {
+            let storage = (
+                stored.stored_callable_signature().is_some(),
+                stored.stored_callable_requires_mut(),
+            );
+            self.record_stored_field_call(call.base, call.span, call.span, Some(storage));
+        }
         if self.errors.len() == first_error
             && final_params
                 .iter()
@@ -602,7 +702,7 @@ impl TypeChecker {
         }
         self.type_info
             .record_call_site_callable_params_for_dispatch(call.span, &final_params);
-        Some(substitute_resolved_type(&result, &type_bindings))
+        Some(substitute_resolved_type(result, &type_bindings))
     }
 }
 

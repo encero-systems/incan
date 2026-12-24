@@ -1,0 +1,300 @@
+"""Publish an owner's checked Crumb rows and select them through an immutable Bakery generation."""
+
+from std.fs import File, Path
+from std.json import JsonValue
+from std.primitives.crumb.budget import Budget as CrumbBudget
+from std.primitives.crumb.framing import Reader as CrumbReader, encode_native_unsigned
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.values import Value
+from std.primitives.locking import LockGuard
+from std.primitives.views import MappedFile
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import (
+    Snapshot, Transaction, begin_compared, get, keys_with_prefix, stage_delete, stage_put,
+)
+from pub::incan_platform.store.historical_views import historical_view
+from pub::incan_platform.store.record_index import RecordIndex
+from pub::incan_platform.store.record_journal import RecordJournal
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::internal_models.graph_crumb_fields import items, number, text, tuple_items
+from bakery import bakery, claim
+from error_text import binary_result, crumb_result, json_result
+from files import json_text, parse_json, read, write
+from graph_store_legacy import LEGACY_DIRECTORY, LEGACY_ORIGINS, legacy_origins, legacy_rows
+from graph_store_ranges import (
+    HEADER_ROW, ROW_PREFIX, ordered_keys, required_data, row_key, stage_ranges, stored_address,
+)
+from store_path_conversion import store_path, snapshot
+from driver_command import driver_command
+from toolchain import Toolchain
+from unit_freshness import fingerprint
+
+pub const ROWS_ENTRY: str = "unit.incnrows"
+const COLLECTION: str = "incan.codegraph/1"
+const ORIGINS: str = "incan.codegraph/9\torigins"
+const ARTIFACT: str = "incan.codegraph/1\tartifact"
+const EXPORT: str = "incan.codegraph/1\texport"
+
+
+pub def owner_view(owner: str) -> Result[str, str]:
+    """Select the same journal and row inventory across an owner's builds and edits."""
+    return Ok("codegraph-" + fingerprint([COLLECTION, owner])?)
+
+
+pub def claim_owner(owner: str) -> Result[LockGuard, str]:
+    """Hold an owner from its final input validation until its checked publication is visible."""
+    return claim(bakery()?, owner_view(owner)?)
+
+
+def address_shape() -> StoreRow:
+    """Match the driver's typed transfer selectors and export ordinal."""
+    return StoreRow.define(b"cgaadr\x00", "incan.codegraph.transfer-address/9", [
+        ("position", "i64"), ("kind", "string"), ("id", "string"), ("identity", "string"),
+    ])
+
+
+def export_shape() -> StoreRow:
+    """Bind the owner selection to the identity of its recoverable sealed export."""
+    return StoreRow.define(b"cgexpo\x00", "incan.codegraph.selected-export/1", [("identity", "string")])
+
+
+def native_answer(toolchain: Toolchain, arguments: list[str]) -> Result[bytes, str]:
+    """Run only the graph codec, forwarding a refusal before any result is published."""
+    mut command = driver_command(toolchain)?
+    command.args(arguments)
+    result = command.output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(result.stderr.decode("utf-8", "strict").map_err((error) => str(error))?)
+    return Ok(result.stdout)
+
+
+pub def prepare_rows(
+    selected: Snapshot, graph: Path, identity: str, original: str, toolchain: Toolchain,
+) -> Result[Transaction, str]:
+    """Stage rows and their journal against the owner's view for the same publication that seals their export."""
+    transport = native_answer(toolchain, ["--codegraph-store-rows", graph.0])?
+    mut transaction = begin_compared(selected)
+    stage_graph(selected, transaction, transport)?
+    stage_put(transaction, ARTIFACT, original.encode("utf-8"))
+    stage_put(transaction, EXPORT, store_result(export_shape().encode(EXPORT, [Value.Text(identity)]))?)
+    return Ok(transaction)
+
+
+pub def selected_export(selected: Snapshot) -> Result[Option[str], str]:
+    """Name the sealed export whose missing location can still be recovered from this selection."""
+    if let Some(raw) = store_result(get(selected, EXPORT))?:
+        fields = store_result(export_shape().decode(EXPORT, raw))?
+        match fields[0]:
+            Value.Text(identity) => return Ok(Some(identity))
+            _ => return Err("invalid selected checked graph export")
+    return Ok(None)
+
+
+pub def row_location(selected: Snapshot, original: str) -> str:
+    """Encode the exact selected generation, index and portable graph digest for its binding."""
+    return f"{selected.view}\t{selected.generation}\t{selected.digest}\t{selected.index}\t{original}\n"
+
+
+pub def recover_location(selected: Snapshot, original: str) -> Result[Option[str], str]:
+    """Recover the location of a selected export after its sealed artifact also matches."""
+    if store_result(get(selected, ARTIFACT))? == Some(original.encode("utf-8")):
+        return Ok(Some(row_location(selected, original)))
+    return Ok(None)
+
+
+def stage_graph(selected: Snapshot, mut transaction: Transaction, transfer: bytes) -> Result[None, str]:
+    """
+    Replace the graph's rows, ranges and selectors in one compared publication.
+    1. Admit the binary transfer and stage its rows once in producer order.
+    2. Compare the data keys and canonical index with their live predecessors.
+    3. Stage the new order ranges and observe the stable row keys.
+    """
+    # 1. The transfer owns one origins record followed by an address and payload for each exported row.
+    mut budget = crumb_result(CrumbBudget.create(len(transfer) * 2, len(transfer), 1))?
+    mut input = CrumbReader.from_bytes(transfer)
+    origins = crumb_result(input.read_frame(budget))?
+    shape = address_shape()
+    mut selectors: dict[str, str] = {}
+    mut ranges: dict[str, list[Value]] = {}
+    mut observed: set[str] = set()
+    mut position = 0
+    while input.remaining() > 0:
+        address = crumb_result(input.read_frame(budget))?
+        payload = crumb_result(input.read_frame(budget))?
+        cells = store_result(shape.decode("checked graph transfer", address))?
+        kind = text(cells[1])?
+        id = text(cells[2])?
+        identity = text(cells[3])?
+        if number(cells[0])? != position or not typed_row(payload):
+            return Err("invalid checked graph transfer position or payload")
+        key = checked_row_key(position, kind, id)?
+        if key in observed or (identity != "" and (kind != "declaration" or identity in selectors)):
+            return Err(f"duplicate checked graph key or selector {key}")
+        observed.add(key)
+        stage_put(transaction, key, payload)
+        if position != 0:
+            if kind not in ranges:
+                ranges[kind] = []
+            ranges[kind].append(stored_address(position, id))
+        if identity != "":
+            selectors[identity] = key
+        position += 1
+    if position == 0:
+        return Err("the checked graph publisher produced no header")
+
+    # 2. The prior index enumerates keys and mappings without opening their data rows.
+    for key in store_result(keys_with_prefix(selected, ROW_PREFIX))?:
+        if key not in observed:
+            stage_delete(transaction, key)
+            observed.add(key)
+    mut index = RecordIndex.open(selected, COLLECTION)
+    store_result(index.replace_all(selectors))?
+    store_result(index.stage(transaction))?
+
+    # 3. An older pinned selection keeps its historical directory and origins.
+    for key in store_result(keys_with_prefix(selected, COLLECTION + "\t"))?:
+        if key == LEGACY_DIRECTORY or key == LEGACY_ORIGINS:
+            stage_delete(transaction, key)
+    stage_ranges(selected, transaction, ranges)?
+    store_result(RecordJournal.open(selected, COLLECTION).observe(transaction, observed))?
+    stage_put(transaction, ORIGINS, origins)
+    return Ok(None)
+
+
+def checked_row_key(position: int, kind: str, id: str) -> Result[str, str]:
+    """Admit selectors before they become keys in the shared data and range namespaces."""
+    if position == 0:
+        if kind == "header" and id == "":
+            return Ok(HEADER_ROW)
+    elif kind != "" and kind != "header" and "/" not in kind and "\t" not in kind and id != "":
+        return Ok(row_key(kind, id))
+    return Err(f"invalid checked graph address at position {position}")
+
+
+def typed_row(payload: bytes) -> bool:
+    """Distinguish a layout-9 column record from the historical row wrapper."""
+    return payload[:7] == b"CRMB\x02\x01\x00"
+
+
+pub def open_rows(entry: Path) -> Result[Snapshot, str]:
+    """Read and retain the exact committed view named by a published graph handle."""
+    match retained_rows(entry)?:
+        Some(selected) => return Ok(selected)
+        None => return Err(f"codegraph publication expired: {entry.0}")
+
+
+pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
+    """
+    Reopen the publication through its retained root, or classify a collected root as a cache miss. A historical root
+    is admitted and leased in one step under the Bakery's lifecycle gate, so collection cannot expire it in between.
+    """
+    fields = location(entry)?
+    store = bakery()?
+    current = store_result(snapshot(store, fields[0]))?
+    digest = fields[4].encode("utf-8")
+    if current.index == fields[3]:
+        if store_result(get(current, ARTIFACT))? == Some(digest):
+            return Ok(Some(current))
+        return Err(f"codegraph publication selects a different artifact: {entry.0}")
+    generation = json_result(parse_json(fields[1])?.expect_int())?
+    held = match store_result(historical_view(store_path(store), generation, fields[2], fields[0]))?:
+        Some(selected) => selected
+        None => return Ok(None)
+    if held.index != fields[3] or store_result(get(held, ARTIFACT))? != Some(digest):
+        return Err(f"codegraph publication selects a different artifact: {entry.0}")
+    return Ok(Some(held))
+
+
+def location(entry: Path) -> Result[list[str], str]:
+    """Admit the location and artifact content identity captured when rows were published."""
+    fields = read(entry)?.strip().split("\t")
+    if len(fields) != 5 or not fields[0].startswith("codegraph-") or fields[3] == "" or len(fields[4]) != 64:
+        return Err(f"invalid codegraph publication {entry.0}")
+    return Ok(fields)
+
+
+pub def artifact_digest(entry: Path) -> Result[str, str]:
+    """Preserve the public snapshot identity of the compiler's exact export."""
+    data = required_data(open_rows(entry)?, ARTIFACT)?
+    return data.decode("utf-8", "strict").map_err((error) => str(error))
+
+
+pub def project_rows(
+    entry: Path, root: Path, group: str, fields: str, toolchain: Toolchain, identity: str = "",
+) -> Result[str, str]:
+    """Project the requested kinds or exact identity from one admitted owner snapshot."""
+    selected = open_rows(entry)?
+    if group == "origins":
+        match store_result(get(selected, ORIGINS))?:
+            None => return legacy_origins(selected)
+            Some(raw) => return checked_origins(raw)
+    temporary = io_result(TemporaryDirectory.try_new())?
+    input = temporary.path().joinpath("records")
+    header = required_data(selected, HEADER_ROW)?
+    projection = match fields == "":
+        true => "{}"
+        false => fields
+    mut arguments = ["--read-codegraph-store-rows", input.0, root.0, projection]
+    if typed_row(header):
+        write_selected(input, selected, header, group, identity)?
+    else:
+        write(input, "\n".join(legacy_rows(selected, header, COLLECTION, group, identity)?))?
+        arguments.append("legacy")
+    return rendered(toolchain, arguments)
+
+
+def checked_origins(raw: bytes) -> Result[str, str]:
+    """Render the portable origins field in the established lexical order without starting a driver."""
+    mut budget = crumb_result(CrumbBudget.create(268435456, max([1048576, len(raw) * 2]), 128))?
+    backing = MappedFile.owned(raw)?
+    view = match backing.view(0, backing.len()):
+        Some(found) => found
+        None => return Err("invalid checked graph origins backing")
+    registry = crumb_result(KindRegistry.create([], budget))?
+    rows = binary_result(read_rows(view, [], registry, false, budget))?
+    if rows.len() != 1 or rows.key(0) != b"cgorig\x00" or rows.record_field_count(0) != 3:
+        return Err("invalid checked graph origins record")
+    origins = binary_result(rows.read_field(0, b"origin", budget))?
+    mut lines: list[str] = []
+    for origin in items(origins)?:
+        cells = tuple_items(origin, 2)?
+        segments = [JsonValue.string(text(segment)?) for segment in items(cells[1])?]
+        lines.append(json_text(JsonValue.object({
+            "kind": JsonValue.string("package"),
+            "library": JsonValue.string(text(cells[0])?),
+            "module_path": JsonValue.array(segments),
+        }))?)
+    return Ok("\n".join(sorted(lines)))
+
+
+def rendered(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
+    """Decode only the driver's public projection as text."""
+    result = native_answer(toolchain, arguments)?
+    return result.decode("utf-8", "strict").map_err((error) => str(error))
+
+
+def write_selected(
+    input: Path, selected: Snapshot, header: bytes, group: str, identity: str,
+) -> Result[None, str]:
+    """Write the header and just the authenticated data records selected by the range or exact index."""
+    target = io_result(input.open("wb"))?
+    # Reuse the framing allowance across the request; this only charges encoded length prefixes.
+    mut budget = crumb_result(CrumbBudget.create(9223372036854775807, 9223372036854775807, 1))?
+    write_frame(target, header, budget)?
+    if identity != "":
+        if let Some(record) = store_result(RecordIndex.open(selected, COLLECTION).lookup(identity))?:
+            write_frame(target, record.binding.value, budget)?
+    else:
+        for key in ordered_keys(selected, group)?:
+            write_frame(target, required_data(selected, key)?, budget)?
+    return Ok(None)
+
+
+def write_frame(target: File, payload: bytes, mut budget: BorrowedMut[CrumbBudget]) -> Result[None, str]:
+    """Stream a length and its immutable payload without constructing a second copy of the complete selection."""
+    length = crumb_result(encode_native_unsigned(len(payload).saturating_resize[u128](), budget))?
+    _ = io_result(target.write_bytes(length))?
+    _ = io_result(target.write_bytes(payload))?
+    return Ok(None)

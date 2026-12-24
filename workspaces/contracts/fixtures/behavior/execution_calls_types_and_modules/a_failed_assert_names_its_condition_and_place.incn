@@ -1,0 +1,21 @@
+# behavior: a failed `assert` without a message names its condition and the authored place of the assert, and the program stops after its earlier output
+# expect-stdout:
+#   before
+# expect-stderr-contains:
+#   AssertionError: assert value == 2
+#   .incn:15:5
+# expect-exit: 101
+
+"""A failed assert reports what it asserted and where."""
+
+
+def check(value: int) -> None:
+    """Assert the value this program never has."""
+    println("before")
+    assert value == 2
+    println("after")
+
+
+def main() -> None:
+    """Fail the check."""
+    check(1)

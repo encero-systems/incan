@@ -4,6 +4,12 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
+def constant[T]() -> int:
+    """Return a value without materializing the type argument."""
+    return 42
+
+
 pub def main() -> None:
+    assert constant[Option[Option[int]]]() == 42
     result = add(1, 2)
     println(result)

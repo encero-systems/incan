@@ -1,43 +1,63 @@
 """Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
 
-from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, rename, set_permissions
+from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, read_link, rename, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import id
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest
 from std.tempfile import TemporaryDirectory
-from bakery import bakery, payload_current
-from bakery_records import Fact, FactFile
+from authored_library_archive import AuthoredLibraryArchive, authored_library_archive
+from bakery import bakery, claim, payload_current
+from bakery_records import Fact, FactFile, layout_claim
 from bakery_views import ViewSelection, observed_file_digest, read_view, remember_file_digest, write_view
 from files import make_directory, read_json
+from home_paths import installed
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
+from publication import place
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
 from store_path_conversion import payload_intact, payload_path
-from unit_publication import record_path, record_verified_payload, source_origins
+from unit_publication import record_path, record_verified_payload, source_origins, verified_payload
 from view_lock import read_view_lock, write_view_lock
 
 const OPEN_FILE: u32 = 420
 const OPEN_PROGRAM: u32 = 493
 const PRIVATE_DIRECTORY: u32 = 448
 const RECORD_SUFFIX: str = ".oven-unit"
+# The authored archive one library layout publishes for every consumer view, beside its filename bindings.
+const AUTHORED_BINDINGS: str = ".authored-archive"
 
 
 pub def view_directory(store: Path, fact: Fact, destination: Path, prefix: str = "") -> Result[bool, str]:
     """Make a whole-unit or prefix view. Return whether this call replaced the destination."""
+    return publish_directory_view(store, fact, destination, prefix, false)
+
+
+pub def view_test_dependencies(store: Path, fact: Fact, destination: Path) -> Result[bool, str]:
+    """Bind read-only dependencies in verifier-owned scratch, keeping intact views and independent mutable evidence."""
+    canonical = io_result(store.resolve())?
+    return publish_directory_view(canonical, fact, destination, "", true)
+
+
+def publish_directory_view(
+    store: Path, fact: Fact, destination: Path, prefix: str, link_test_inputs: bool,
+) -> Result[bool, str]:
+    """Publish the selected placement under the standard view lock and work observation."""
     clock = begin_work()
     held = write_view_lock(destination)?
-    viewed = view_unit_directory(store, fact, destination, prefix)
+    viewed = view_unit_directory(store, fact, destination, prefix, link_test_inputs)
     record_work(Operation.BakeryView, destination.0, clock)
     return viewed
 
 
-def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str = "") -> Result[bool, str]:
+def view_unit_directory(
+    store: Path, fact: Fact, destination: Path, prefix: str = "", link_test_inputs: bool = false,
+) -> Result[bool, str]:
     """
     Make the directory `destination` a view of a whole unit, or of its files below `prefix`.
 
@@ -49,6 +69,11 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
     mut files = fact.files.clone()
     if prefix != "":
         files = [file for file in fact.files if file.path.startswith(prefix + "/")]
+    mut archive: Option[AuthoredLibraryArchive] = None
+    if prefix == "" and not link_test_inputs:
+        archive = authored_library_archive(fact)?
+    if let Some(authored) = archive:
+        files = [file for file in files if not authored.replaces(file)]
     mut same_identity = prefix != ""
     if prefix == "":
         if let Some(selection) = read_view(destination)?:
@@ -57,9 +82,13 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
         same_identity
         and not destination.is_symlink()
         and destination.is_dir()
-        and all_same(store, files, destination, prefix)
+        and all_same(store, files, destination, prefix, link_test_inputs)
     ):
-        return Ok(false)
+        if let Some(authored) = archive:
+            if authored.current(destination):
+                return Ok(false)
+        else:
+            return Ok(false)
     # 2. Only the publisher can write the copies before their receipts are bound.
     scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
     private = scratch.path()
@@ -69,11 +98,20 @@ def view_unit_directory(store: Path, fact: Fact, destination: Path, prefix: str 
     for file in files:
         target = staged.joinpath(relative_to(file.path, prefix))
         make_directory(target.parent())?
-        clone(payload_path(store, file.digest), target, file.program)?
+        source = payload_path(store, file.digest)
+        if link_test_inputs and test_dependency_input(file):
+            if not payload_current(store, file):
+                return Err(f"{source.0}: cannot bind an unverified test dependency")
+            io_result(target.symlink_to(source))?
+        else:
+            clone(source, target, file.program)?
     if prefix == "":
         write_view(staged, ViewSelection(identity=fact.identity))?
     admit_views(files, staged, prefix, Some(destination))?
     retain_directory_files(files, staged, prefix)?
+    if let Some(authored) = archive:
+        authored.publish(payload_path(store, authored.archive.digest), staged, staged)?
+        admit_view(staged.joinpath(authored.archive.path), Some(destination.joinpath(authored.archive.path)))?
     # 3. A directory move leaves its members' verified stamps intact.
     swap_in(staged, destination)?
     return Ok(true)
@@ -99,6 +137,8 @@ def retain_directory_files(files: list[FactFile], staged: Path, prefix: str) -> 
         if is_record(file):
             continue
         path = staged.joinpath(relative_to(file.path, prefix))
+        if path.is_symlink():
+            continue
         if let Some(info) = query_status(path, required=true)?:
             tick = max([info.modified_ns, info.changed_ns])
             if tick > newest:
@@ -126,6 +166,89 @@ pub def replace_view_directory(staged: Path, destination: Path) -> Result[None, 
     held = write_view_lock(destination)?
     return swap_in(staged, destination)
 
+
+pub def link_dependency_view(destination: Path, bindings: Path, fact: Borrowed[Fact]) -> Result[None, str]:
+    """
+    Keep the consumer's local selection while linking its artifacts to the Bakery's shared library. A view in
+    another Bakery still reads the project selection and can establish whether it owns that unit.
+    """
+    held = write_view_lock(destination)?
+    sources = member_sources(fact, bindings)?
+    if let Some(selected) = read_view(destination)?:
+        if selected.identity == fact.identity and linked_members(destination, sources):
+            return Ok(None)
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
+    staged = scratch.path().joinpath("library")
+    make_directory(staged)?
+    for root, files in sources:
+        for file in files:
+            target = staged.joinpath(file.path)
+            make_directory(target.parent())?
+            # A record is copied, so the view can bind it to its own file generation.
+            if is_record(file):
+                clone(root.joinpath(file.path), target, false)?
+            else:
+                io_result(target.symlink_to(root.joinpath(file.path)))?
+    write_view(staged, ViewSelection(identity=fact.identity.clone()))?
+    return swap_in(staged, destination)
+
+
+def member_sources(fact: Borrowed[Fact], bindings: Path) -> Result[list[tuple[Path, list[FactFile]]], str]:
+    """
+    Group a library's members by the immutable directory a consumer view links them from: the layout's filename
+    bindings, and the shared authored archive that replaces the native archive and its record.
+    """
+    match authored_library_archive(fact)?:
+        None => return Ok([(bindings, fact.files.clone())])
+        Some(authored) =>
+            bound = [file for file in fact.files if not authored.replaces(file)]
+            derived = [file for file in fact.files if authored.replaces(file)]
+            return Ok([(bindings, bound), (shared_authored_archive(authored, bindings)?, derived)])
+
+
+def shared_authored_archive(authored: AuthoredLibraryArchive, bindings: Path) -> Result[Path, str]:
+    """
+    Publish a library's authored archive once beside its shared bindings, and return the directory that holds it.
+
+    The archive depends only on the library's members, so every consumer view links this one publication.
+    `bindings` is the layout `<bakery>/libraries/<layout>` that `bind_library` completed; that layout's claim orders the
+    archive's publishers, and the archive leaves with the layout.
+    """
+    directory = bindings.joinpath(AUTHORED_BINDINGS)
+    if authored.current(directory):
+        return Ok(directory)
+    held = claim(bindings.parent().parent(), layout_claim(bindings.name()))?
+    # The publisher this claim waited for may have finished the archive.
+    if authored.current(directory):
+        return Ok(directory)
+    make_directory(directory)?
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-archive-", "", Some(directory)))?
+    authored.publish(bindings.joinpath(authored.archive.path), bindings, scratch.path())?
+    staged = scratch.path().joinpath(authored.archive.path)
+    target = directory.joinpath(authored.archive.path)
+    place(staged, target)?
+    place(record_path(staged), record_path(target))?
+    admit_view(target)?
+    return Ok(directory)
+
+
+def linked_members(destination: Path, sources: Borrowed[list[tuple[Path, list[FactFile]]]]) -> bool:
+    """Keep an unchanged project view only when its files still reach the selected immutable bindings."""
+    for root, files in sources:
+        for file in files:
+            path = destination.joinpath(file.path)
+            if is_record(file):
+                if not path.is_file():
+                    return false
+            else:
+                if not path.is_symlink():
+                    return false
+                match (path.resolve(), root.joinpath(file.path).resolve()):
+                    (Ok(found), Ok(expected)) =>
+                        if found.0 != expected.0:
+                            return false
+                    _ => return false
+    return true
 
 def swap_in(staged: Path, destination: Path) -> Result[None, str]:
     """Replace the directory while its exclusive hold excludes every other reader or maker."""
@@ -197,23 +320,45 @@ def matched_view_stamp(source: Path, view: Path, digest: str, just_published: bo
     return Some(stamp)
 
 
-def all_same(store: Path, files: list[FactFile], view: Path, prefix: str) -> bool:
-    """Whether a directory view still holds an unchanged clone of each of the unit's files."""
+def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_test_inputs: bool) -> bool:
+    """Keep verified writable members, and accept verified links only in private test dependency views."""
     for file in files:
         target = view.joinpath(relative_to(file.path, prefix))
+        source = payload_path(store, file.digest)
         if is_record(file):
             if not target.is_file():
                 return false
-        elif not same_file(payload_path(store, file.digest), target, file.digest):
+        elif target.is_symlink():
+            if not link_test_inputs or not test_dependency_input(file):
+                return false
+            match read_link(target.0):
+                Ok(link) =>
+                    if str(link.to_string_lossy().into_owned()) != source.0 or not payload_current(store, file):
+                        return false
+                Err(_) => return false
+        elif not same_file(source, target, file.digest):
             return false
     return true
 
 
+def test_dependency_input(file: FactFile) -> bool:
+    """Select private test dependencies that readers can bind to a sealed archive, graph, or checked body."""
+    return not file.program and (
+        file.path.endswith(".rlib")
+        or file.path.endswith(".incngraph")
+        or file.path.endswith(".incngraph.rustabi")
+        or file.path.endswith(".incnchecked")
+    )
+
+
 pub def restore_recorded_view(artifact: Path) -> Result[bool, str]:
-    """Restore one present, changed payload view from the Bakery digest named by its producer record."""
+    """Validate an installed payload or restore a changed Bakery member from its recorded digest."""
     record = record_path(artifact)
     if not artifact.is_file() or not record.is_file():
         return Ok(false)
+    if installed(artifact.parent()):
+        _ = verified_payload(artifact)?
+        return Ok(true)
     document = read_json(record)?
     digest = required_text(document, "payload")?
     store = bakery()?
@@ -239,12 +384,26 @@ pub def repair_view(store: Path, fact: Fact, directory: Path) -> Result[None, st
     if directory.is_symlink():
         _ = view_unit_directory(store, fact, directory)?
         return Ok(None)
-    for file in fact.files:
+    archive = authored_library_archive(fact)?
+    mut files = fact.files.clone()
+    if let Some(authored) = archive:
+        files = [file for file in files if not authored.replaces(file)]
+    for file in files:
         target = directory.joinpath(file.path)
         if is_record(file) and target.is_file():
             continue
         view_file(store, file, target)?
-    return admit_views(fact.files, directory, "")
+    admit_views(files, directory, "")?
+    if let Some(authored) = archive:
+        if not authored.current(directory):
+            scratch = io_result(TemporaryDirectory.try_new_with(".oven-archive-", "", Some(directory.parent())))?
+            authored.publish(payload_path(store, authored.archive.digest), directory, scratch.path())?
+            staged = scratch.path().joinpath(authored.archive.path)
+            target = directory.joinpath(authored.archive.path)
+            place(staged, target)?
+            place(record_path(staged), record_path(target))?
+            admit_view(target)?
+    return Ok(None)
 
 
 pub def view_file(store: Path, file: FactFile, destination: Path) -> Result[str, str]:

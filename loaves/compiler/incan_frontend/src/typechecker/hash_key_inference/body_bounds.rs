@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
 use incan_lang::lang::operators::OperatorId;
 use incan_lang::lang::surface::clone_methods;
 use incan_lang::lang::traits::{self, TraitId};
@@ -15,6 +16,8 @@ use crate::symbols::{FunctionInfo, ResolvedType, SymbolKind, TypeBoundInfo, reso
 use crate::typechecker::nominal_type_param_bounds::builtin_bound;
 use crate::typechecker::signature_bounds::SignatureBounds;
 
+mod append_copies;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Capability {
     Clone,
@@ -25,6 +28,7 @@ enum Capability {
     Hash,
     Arithmetic(usize),
     SameTypeOperator(&'static str),
+    Invoke(CallableReceiver),
 }
 
 impl Capability {
@@ -51,6 +55,11 @@ impl Capability {
             Self::Eq => TraitId::Eq,
             Self::Hash => TraitId::Hash,
             Self::SameTypeOperator(name) => return operator_requirement_bound(name),
+            Self::Invoke(access) => {
+                let mut bound = builtin_bound(access.requirement());
+                bound.inferred = true;
+                return bound;
+            }
             Self::Arithmetic(index) => {
                 let mut bound = arithmetic[index].clone();
                 bound.type_args = vec![
@@ -97,7 +106,7 @@ impl BodyBounds {
                 .entry(target.callable.clone())
                 .and_modify(|candidate| *candidate = None)
                 .or_insert(Some(index));
-            for (position, parameter) in target.generic_params.iter().enumerate() {
+            for (position, parameter) in target.body_binders().enumerate() {
                 for bound in &parameter.bounds {
                     let is_binder = |argument: &Spanned<Type>| matches!(&argument.node, Type::Simple(name) if name == &parameter.name);
                     let homogeneous = match bound.type_args.as_slice() {
@@ -132,6 +141,9 @@ impl BodyBounds {
         parameter: &str,
         bound: &TypeBoundInfo,
     ) -> Option<Capability> {
+        if let Some(access) = CallableReceiver::from_requirement(&bound.name) {
+            return Some(Capability::Invoke(access));
+        }
         if bound.type_args.is_empty() {
             if let Some(operator) = inferred_operator(bound) {
                 return Some(Self::operator_capability(operator));
@@ -204,7 +216,12 @@ impl BodyBounds {
             let Some(identity) = checker.hash_key_callable_identity(&target.callable) else {
                 continue;
             };
-            let parameter = &target.generic_params[position].name;
+            let Some(parameter) = target.body_binders().nth(position).map(|param| &param.name) else {
+                continue;
+            };
+            if position >= target.generic_params.len() && capability != Capability::Clone {
+                continue;
+            }
             let bound = capability.bound(parameter, &self.arithmetic);
             if checker
                 .callable_signature_bounds
@@ -304,7 +321,9 @@ impl BodyScan<'_, '_> {
         if let Some(binder) = operand_binder(left)
             && Some(binder) == operand_binder(right)
         {
-            let parameter = &self.targets[self.index].generic_params[binder.1];
+            let Some(parameter) = self.targets[self.index].generic_params.get(binder.1) else {
+                return;
+            };
             if !self.checker.operator_has_declared_bound(parameter, op, operator) {
                 self.bounds
                     .direct
@@ -337,9 +356,11 @@ impl BodyScan<'_, '_> {
         args: &[CallArg],
         env: &HashMap<String, ResolvedType>,
     ) {
-        if env.contains_key(name)
-            || self.forward_local(&HashKeyCallable::Function(name.to_owned()), explicit, args, env)
-        {
+        if let Some(value) = env.get(name) {
+            self.observe_callable_value(name, value);
+            return;
+        }
+        if self.forward_local(&HashKeyCallable::Function(name.to_owned()), explicit, args, env) {
             return;
         }
         if let Some(id) = self.checker.symbols.lookup(name)
@@ -349,6 +370,32 @@ impl BodyScan<'_, '_> {
         {
             self.forward_import(identity, info, explicit, args, env);
         }
+    }
+
+    /// Record the receiver permission used by a signature-bound invocation on an open type.
+    fn observe_callable_value(&mut self, name: &str, ty: &ResolvedType) {
+        let Some(binder) = self.binder(ty) else {
+            return;
+        };
+        let target = &self.targets[self.index];
+        let parameter = &target.generic_params[binder.1];
+        if parameter
+            .bounds
+            .iter()
+            .any(|bound| callable_receiver(&bound.name).is_some())
+            || !parameter
+                .bounds
+                .iter()
+                .any(|bound| self.checker.is_written_callable_bound(&bound.name, bound))
+        {
+            return;
+        }
+        let access = if target.writable_params.contains(&name) {
+            CallableReceiver::Mutable
+        } else {
+            CallableReceiver::Shared
+        };
+        self.bounds.direct.insert((binder, Capability::Invoke(access)));
     }
 
     /// Resolve a source receiver or module before attaching a forwarding edge. A bare generic clone is a direct use.
@@ -405,8 +452,7 @@ impl BodyScan<'_, '_> {
             return None;
         };
         self.targets[self.index]
-            .generic_params
-            .iter()
+            .body_binders()
             .position(|param| &param.name == name)
             .map(|position| (self.index, position))
     }
@@ -463,7 +509,9 @@ impl BodyScan<'_, '_> {
                 continue;
             };
             for bound in bounds {
-                if (project_source || inferred_operator(bound).is_some())
+                if (project_source
+                    || inferred_operator(bound).is_some()
+                    || CallableReceiver::from_requirement(&bound.name).is_some())
                     && let Some(capability) = self.bounds.capability_for_bound(self.checker, parameter, bound)
                 {
                     self.bounds.direct.insert((reader, capability));

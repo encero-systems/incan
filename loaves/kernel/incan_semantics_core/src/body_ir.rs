@@ -60,11 +60,14 @@ mod bodies;
 mod callable_values;
 mod callees;
 mod enum_declarations;
+mod identity_scopes;
 mod locals_and_places;
 mod module_declarations;
 mod nominal_declarations;
 mod operations;
 mod patterns_and_formats;
+mod returned_callable_captures;
+pub use returned_callable_captures::CallableResultDependency;
 mod statements;
 mod values;
 
@@ -85,13 +88,17 @@ pub use callees::{
     CallableTarget, Callee, CheckedBridgeCall, CheckedBridgeOperation, CheckedForeignCall, ConstructorTarget,
     LoafTraitCall, LocalCallableTarget, MethodTarget, NamedCallableTarget, ProviderActivation, ProviderActivationState,
     ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation, TypeMetadataOperation,
-    TypeMetadataTarget,
+    TypeMetadataTarget, callable_slot_owner, is_callable_trait_identity, is_local_standard_clone_slot,
 };
 pub use enum_declarations::{
     CallableRepresentation, ClassMethodImplementation, EnumDeclaration, EnumVariantDeclaration,
     FieldlessEnumDeclaration, FieldlessEnumVariantDeclaration, MethodPartialDefaults, NewtypeDeserialize,
     NewtypeStringConversion, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration,
     native_enum_declaration, native_enum_variant,
+};
+pub use identity_scopes::{
+    EncodedIdentityScope, IdentityBase, IdentityBindings, IdentityScope, NominalBindingPool, NominalLookup,
+    PooledBindings, SharedIdentities,
 };
 pub use locals_and_places::{
     GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, Operand, Place, PlaceElem, PlaceOperand,
@@ -101,11 +108,11 @@ pub use module_declarations::{
     ConstantDeclaration, DecoratedBinding, DecoratedInitialization, EntrypointEffect, LINKED_STATIC_ACCESSOR_PREFIX,
     LinkedStaticAccessors, LinkedStaticGuardAccessors, LoafCallable, NativeCallableParameter, NativeUnionDeclaration,
     RuntimeCallableBinding, StaticDeclaration, StaticInitializer, StringConversionContract, StringConversionSelection,
-    TypeAliasDeclaration, loaf_crate_name, loaf_item_path,
+    TypeAliasDeclaration, loaf_crate_name, loaf_item_path, loaf_symbol_path,
 };
 use nominal_declarations::is_rust_identifier;
 pub use nominal_declarations::{
-    ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX,
+    ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX, NewtypePredicate,
     NominalDeclaration, PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation,
     TraitTypeArgument, ValidatedConstructor, constructed_rust_field_items, constructed_rust_items, held_rust_items,
     native_carrier_nominal, native_nominal_item, native_nominal_module, native_opaque_name, native_opaque_nominal,
@@ -242,7 +249,7 @@ pub fn class_callable_identity(owner: &CanonicalSymbolId, implementation: &Canon
     let mut member = owner.generated_member(implementation.declaration_name.clone(), implementation.kind.clone());
     let mut digest = Sha256::new();
     digest.update(b"incan.class-receiver-abi/1\0");
-    digest.update(crate::encode_incan_symbol_identity(implementation));
+    digest.update(crate::encode_checked_declaration_identity(implementation));
     if let Some(expansion) = owner.declaration_span.expansion {
         digest.update(b"\0owner-expansion\0");
         digest.update(expansion);
@@ -370,9 +377,6 @@ impl BodyIrModule {
 #[cfg(test)]
 mod tests;
 
-/// Checked nominal bindings shared by executable bodies and declaration layouts.
-pub type SharedIdentities = std::sync::Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>;
-
 /// Point bodies whose identity maps are equal at one shared map. A module's bodies are built from the same
 /// module-wide checked bindings, so most of them carry equal maps, and each map can be large; sharing keeps one
 /// allocation per distinct map rather than one per body. Contents, and so every encoded body record, are unchanged.
@@ -380,8 +384,7 @@ pub fn share_equal_identity_maps(bodies: &mut [Body]) {
     use std::hash::{Hash, Hasher};
     let mut distinct: std::collections::HashMap<u64, Vec<SharedIdentities>> = std::collections::HashMap::new();
     // Bodies built from their module's shared map arrive already shared; recognize those without hashing the map.
-    let mut kept: std::collections::HashSet<*const std::collections::BTreeMap<String, CanonicalSymbolId>> =
-        std::collections::HashSet::new();
+    let mut kept = std::collections::HashSet::new();
     for body in bodies {
         if kept.contains(&std::sync::Arc::as_ptr(&body.named_type_identities)) {
             continue;
@@ -403,19 +406,17 @@ pub fn share_equal_identity_maps(bodies: &mut [Body]) {
     }
 }
 
-/// Serialize [`SharedIdentities`] as the map itself, so the published representation is unchanged.
-mod shared_identities {
-    use super::{CanonicalSymbolId, SharedIdentities};
+/// Encode shared Body IR values in the same form as their owned payloads.
+mod shared_value {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::collections::BTreeMap;
-
-    /// Writes the identity map the shared handle points to, exactly as an unshared map would be written.
-    pub fn serialize<S: Serializer>(value: &SharedIdentities, serializer: S) -> Result<S::Ok, S::Error> {
+    use std::sync::Arc;
+    /// Write the value without including its allocation or sharing information.
+    pub fn serialize<T: Serialize, S: Serializer>(value: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error> {
         value.as_ref().serialize(serializer)
     }
 
-    /// Reads a plain identity map into a handle of its own; `share_equal_identity_maps` later merges equal ones.
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SharedIdentities, D::Error> {
-        BTreeMap::<String, CanonicalSymbolId>::deserialize(deserializer).map(std::sync::Arc::new)
+    /// Restore the original wire value into one new shared owner.
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<T>, D::Error> {
+        T::deserialize(deserializer).map(Arc::new)
     }
 }

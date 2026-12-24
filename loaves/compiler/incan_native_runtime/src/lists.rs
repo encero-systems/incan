@@ -4,8 +4,7 @@ use std::cmp::Ordering;
 
 use incan_std_primitives::collections::__private::list_pop;
 use incan_std_primitives::collections::{
-    list_concat, list_contains, list_count, list_extend, list_get, list_get_mut, list_index, list_remove, list_repeat,
-    list_slice, normalize_list_index,
+    list_concat, list_extend, list_get, list_get_mut, list_remove, list_repeat, list_slice, normalize_list_index,
 };
 
 use crate::integer_helpers::int_length;
@@ -68,24 +67,14 @@ pub fn clone_list<T: Clone>(values: &Vec<T>) -> Vec<T> {
     values.clone()
 }
 
-/// Membership with the list's element equality.
-pub fn contains_list<T: PartialEq>(values: &Vec<T>, value: T) -> bool {
-    list_contains(values, &value)
-}
-
-/// Count matching elements.
-pub fn count_list<T: PartialEq>(values: &Vec<T>, value: T) -> i64 {
-    list_count(values, &value)
-}
-
-/// The first matching position, or the legacy missing-value error.
-pub fn index_list<T: PartialEq>(values: &Vec<T>, value: T) -> i64 {
-    list_index(values, &value)
-}
-
 /// Append a copy of the other list's elements.
 pub fn extend_list<T: Clone>(values: &mut Vec<T>, other: &Vec<T>) {
     list_extend(values, other);
+}
+
+/// Move every element of an owned list onto the end of another, in order, copying none.
+pub fn move_into_list<T>(values: &mut Vec<T>, mut other: Vec<T>) {
+    values.append(&mut other);
 }
 
 /// Remove the last element, or raise the empty-list error.

@@ -17,6 +17,8 @@ pub struct ModelDecl {
     pub decorators: Vec<Spanned<Decorator>>,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
+    /// Authored rename history of the model declaration.
+    pub rename: Option<RenameMetadata>,
     // Traits adopted by this model via `with TraitA, TraitB[T]`.
     pub traits: Vec<Spanned<TraitBound>>,
     /// Docstring at the start of the model body (surface `"""..."""`), when present.
@@ -63,6 +65,25 @@ pub struct LifecycleMetadata {
     pub message: Option<Spanned<String>>,
     pub by: Option<Spanned<String>>,
     pub issue: Option<Spanned<String>>,
+}
+
+/// Authored rename metadata on a model, enum or enum variant, before name and namespace checking.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RenameMetadata {
+    /// Earlier names in authored order.
+    pub names: Vec<Spanned<String>>,
+    /// Whether the names were written as a list, including a one-item list.
+    pub names_were_list: bool,
+    /// Whether the rename was written as a nested block.
+    pub was_block: bool,
+    /// Earlier scoped package, admissible only on a declaration.
+    pub package: Option<Spanned<String>>,
+    /// Earlier registry ID, admissible only on a declaration.
+    pub registry: Option<Spanned<String>>,
+    /// Optional descriptive labels from the block.
+    pub lifecycle: Option<LifecycleMetadata>,
+    /// Span of the rename key for errors on the whole fact.
+    pub span: Span,
 }
 
 /// Checked-safe lifecycle facts attached to a member that used to be public.
@@ -260,6 +281,9 @@ pub struct NewtypeDecl {
     pub type_params: Vec<TypeParam>,
     /// `true` when declared as `type X = rusttype Y`, RFC 041.
     pub is_rusttype: bool,
+    /// Preserve the source spelling of a constrained scalar declared without the `newtype` keyword.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_constrained_scalar: bool,
     pub underlying: Spanned<Type>,
     /// Traits adopted by this newtype/rusttype via `with TraitA, TraitB[T]`.
     pub traits: Vec<Spanned<TraitBound>>,
@@ -324,6 +348,8 @@ pub struct EnumDecl {
     pub decorators: Vec<Spanned<Decorator>>,
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
+    /// Authored rename history of the enum declaration.
+    pub rename: Option<RenameMetadata>,
     /// Backing value type for RFC 032 value enums (`enum Name(str):` / `enum Name(int):`).
     pub value_type: Option<Spanned<ValueEnumType>>,
     /// Traits adopted by this enum via `with TraitA, TraitB[T]`.
@@ -356,6 +382,8 @@ pub enum ValueEnumLiteral {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct VariantDecl {
     pub name: Ident,
+    /// Authored rename history of the variant within its enum.
+    pub rename: Option<RenameMetadata>,
     pub fields: Vec<Spanned<Type>>,
     pub value: Option<Spanned<ValueEnumLiteral>>,
 }
@@ -497,6 +525,41 @@ pub enum ParamKind {
     RestPositional,
     /// Keyword rest capture: `**name: T`, bound inside the function as `Dict[str, T]`.
     RestKeyword,
+    /// A fixed parameter supplied by position, before `/`.
+    PositionalOnly,
+    /// A fixed parameter supplied by keyword, after `*` or `*args`.
+    KeywordOnly,
+}
+
+impl ParamKind {
+    /// Fixed slots bind one argument and may have an omission contract.
+    pub fn is_fixed(self) -> bool {
+        matches!(self, Self::Normal | Self::PositionalOnly | Self::KeywordOnly)
+    }
+
+    /// Whether this fixed slot is part of the positional argument sequence.
+    pub fn accepts_position(self) -> bool {
+        matches!(self, Self::Normal | Self::PositionalOnly)
+    }
+
+    /// Whether this fixed slot can be addressed by its declaration name.
+    pub fn accepts_keyword(self) -> bool {
+        matches!(self, Self::Normal | Self::KeywordOnly)
+    }
+
+    /// A named-only group uses a bare star unless a preceding positional rest slot already opened it.
+    pub fn starts_bare_keyword_group(self, previous: Option<Self>) -> bool {
+        self == Self::KeywordOnly && !matches!(previous, Some(Self::KeywordOnly | Self::RestPositional))
+    }
+
+    /// Return the written prefix shared by function declarations and function signatures.
+    pub fn rest_prefix(self) -> &'static str {
+        match self {
+            Self::Normal | Self::PositionalOnly | Self::KeywordOnly => "",
+            Self::RestPositional => "*",
+            Self::RestKeyword => "**",
+        }
+    }
 }
 
 // ============================================================================

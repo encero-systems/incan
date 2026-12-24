@@ -15,12 +15,12 @@ from pub::incan_platform.store.files import StoreError
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.payloads import (
+    PayloadInput,
     payload_intact as platform_payload_intact,
     payload_path as platform_payload_path,
     pin_payload as platform_pin_payload,
     prepare_payloads as platform_prepare_payloads,
     put_payload as platform_put_payload,
-    put_payloads as platform_put_payloads,
 )
 from pub::incan_platform.store.repair import (
     quarantine_payload as platform_quarantine_payload,
@@ -94,17 +94,12 @@ pub def put_payload(root: Union[Path, StorePath], source: Path) -> Result[Prepar
     return platform_put_payload(store_path(root), store_path(source))
 
 
-pub def put_payloads(root: Union[Path, StorePath], sources: list[Path]) -> Result[list[PreparedPayload], StoreError]:
-    """Install Oven paths as canonical platform payloads behind one drive flush, in order."""
-    return platform_put_payloads(store_path(root), [store_path(source) for source in sources])
-
-
 pub def prepare_payloads(
     root: Union[Path, StorePath],
-    sources: list[Path],
+    sources: list[PayloadInput],
 ) -> Result[list[PreparedPayload], StoreError]:
-    """Prepare Oven paths for a platform transaction."""
-    return platform_prepare_payloads(store_path(root), [store_path(source) for source in sources])
+    """Prepare sources with any authenticated producer receipts for a platform transaction."""
+    return platform_prepare_payloads(store_path(root), sources)
 
 
 pub def payload_intact(root: Union[Path, StorePath], digest: str) -> bool:
@@ -133,7 +128,7 @@ pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
 
 pub def collect_records(
     root: Path,
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     payloads: bool = true,
 ) -> Result[Reclaimed, StoreError]:
     """Collect unreachable records while Oven supplies the owning payload codec."""

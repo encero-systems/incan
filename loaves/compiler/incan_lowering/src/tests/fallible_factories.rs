@@ -2,7 +2,6 @@
 //! type arguments; a spelling alone, a member outside the standard trait or a foreign return selects none.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use incan_mir_plan_native::PlanType;
 use incan_semantics_core::body_ir::{
@@ -19,7 +18,7 @@ use crate::native_type_identity::ConstructorIndex;
 
 fn collection() -> SymbolOrigin {
     SymbolOrigin::Package {
-        library: "incan_stdlib_primitives".into(),
+        library: "std/primitives".into(),
         module_path: vec!["derives".into(), "collection".into()],
     }
 }
@@ -52,6 +51,8 @@ fn carrier(name: &str, arguments: Vec<IncanType>) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: format!("incan_stdlib_primitives::derives::collection::{name}"),
         class_inheritance: None,
@@ -68,6 +69,7 @@ fn carrier(name: &str, arguments: Vec<IncanType>) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         reflection_metadata: None,
         comparison_equality: None,
@@ -110,7 +112,7 @@ fn standard_module(trait_origin: SymbolOrigin, member_span: (usize, usize)) -> (
     let mut body = empty_body("take");
     body.canonical = Some(slot.clone());
     body.return_type = IncanType::Named("TakeFallibleIterator".into());
-    body.named_type_identities = Arc::new(BTreeMap::from([(
+    body.named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::from([(
         "TakeFallibleIterator".to_owned(),
         declaration.canonical.clone(),
     )]));
@@ -178,7 +180,7 @@ fn a_return_of_another_carrier_refuses_and_an_unbound_return_selects_none() -> R
     module.nominal_declarations[0] = carrier("MapFallibleIterator", Vec::new());
     assert!(fallible_factory(&constructors, &module, &target, &result(), &[]).is_err());
     let (mut unbound, target) = standard_module(collection(), (200, 300));
-    unbound.bodies[0].named_type_identities = Arc::new(BTreeMap::new());
+    unbound.bodies[0].named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::new());
     assert_eq!(
         fallible_factory(&constructors, &unbound, &target, &result(), &[])?,
         None

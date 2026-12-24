@@ -1,7 +1,12 @@
-__derives__ = [Encode]
+__derives__ = [Encode, Label]
 
 
 @rust.derive("Debug")
 pub trait Encode:
     def tag(self) -> str:
         return "encoded"
+
+
+pub trait Label:
+    def label(self) -> str:
+        return "labeled"

@@ -50,7 +50,7 @@ impl TypeChecker {
             }
             Expr::Index(base, index) => self.check_index(base, index, expr.span),
             Expr::Slice(base, slice) => self.check_slice(base, slice, expr.span),
-            Expr::Field(base, field) => self.check_field(base, field, expr.span),
+            Expr::Field(base, field) => self.check_field(base, field, expr.span, None),
             Expr::MethodCall(base, method, type_args, args) => {
                 let errors_before = self.errors.len();
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
@@ -105,6 +105,7 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
+        self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
@@ -196,6 +197,7 @@ impl TypeChecker {
     /// Option literal meaning. Calls record their `mut` arguments as [`Self::check_expr`] does.
     pub fn check_expr_with_expected(&mut self, expr: &Spanned<Expr>, expected: Option<&ResolvedType>) -> ResolvedType {
         let errors_before = self.errors.len();
+        let expected = expected.map(|ty| ty.stored_callable_signature().unwrap_or(ty));
         self.refuse_mut_params_held_in(expr);
         let literal_destination = self.contextual_literal_destination(expr, expected);
         let expected = literal_destination.as_ref().or(expected);
@@ -279,6 +281,12 @@ impl TypeChecker {
                 self.leave_namespace_positions(namespace_positions);
                 ty
             }
+            (Expr::Field(base, field), Some(expected_ty @ ResolvedType::Generic(..))) => {
+                let namespace_positions = self.enter_namespace_positions(expr);
+                let ty = self.check_field(base, field, expr.span, Some(expected_ty));
+                self.leave_namespace_positions(namespace_positions);
+                ty
+            }
             (Expr::Tuple(items), Some(ResolvedType::Unit)) if items.is_empty() => {
                 self.errors.push(errors::type_mismatch(
                     keywords::as_str(keywords::KeywordId::None),
@@ -346,6 +354,7 @@ impl TypeChecker {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
         }
         self.record_expr_type(expr.span, ty.clone());
+        self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);

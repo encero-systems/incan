@@ -7,13 +7,15 @@ from std.json import JsonValue
 from std.io import BytesIO, Endian, IoError
 from scratch import scratch_directory
 from pub::incan_platform.store import EXPECT_ABSENT, Snapshot, begin, commit, durable_syncs, get, put, read_counts, segments
+from pub::incan_platform.store.collection import collect_records
 from pub::incan_platform.store.failure_kind import StoreFailure
-from store_path_conversion import oven_path, payload_path, put_payload, snapshot
+from store_path_conversion import oven_path, payload_path, put_payload, snapshot, store_path
 from sealed_local_records import local_receipt, read_local_receipt
 from sealed_set import (
     MANIFEST_ENTRIES_PART,
     MANIFEST_ORIGIN_PART,
     MANIFEST_PROFILE_PART,
+    AdmissionLimits,
     ExternalReference,
     Profile,
     Record,
@@ -31,6 +33,46 @@ from error_text import hash_result, json_result
 from files import json_text, read_bytes
 from json_fields import array_value
 from pub::incan_platform.error_text import io_result, store_result
+
+
+def prove_admission_limits(base: Path, transport: Path, root: str, profile: Profile) -> Result[None, str]:
+    """Refuse the same envelope under three insufficient reservations before selecting any root."""
+    for name, limits in [
+        ("metadata", AdmissionLimits(working_bytes=512)),
+        ("members", AdmissionLimits(members=1)),
+        ("staging", AdmissionLimits(staging_bytes=1)),
+    ]:
+        destination = base.joinpath("limited-" + name)
+        match admit(destination, transport, root, profile, limits):
+            Ok(_) => return Err(f"sealed {name} limit installed a partial selection")
+            Err(error) => assert error.kind == StoreFailure.Busy, error.message()
+        assert not destination.joinpath("CURRENT").exists()
+    return Ok(None)
+
+
+def prove_collection_limits(base: Path, home: Path, retained: str) -> Result[None, str]:
+    """Refuse an insufficient mark allowance before sweeping, then account for the admitted working bound."""
+    orphan = base.joinpath("unretained-native")
+    io_result(orphan.write_bytes(b"unretained native file"))?
+    digest = unretained_payload(home, orphan)?
+    before = inventory(home.joinpath("payloads"))?
+    match collect_records(store_path(home), payload_references, working_bytes=32768):
+        Ok(_) => return Err("collection crossed its 32,768-byte working limit")
+        Err(error) => assert error.kind == StoreFailure.Resource, error.message()
+    assert inventory(home.joinpath("payloads"))? == before
+
+    report = store_result(collect_records(store_path(home), payload_references, working_bytes=1048576))?
+    assert report.mark_peak_bytes > 32768
+    assert report.mark_peak_bytes <= 1048576
+    assert not payload_path(home, digest).exists()
+    assert payload_path(home, retained).exists()
+    return Ok(None)
+
+
+def unretained_payload(home: Path, payload: Path) -> Result[str, str]:
+    """Install an object and release its preparation guard before collection."""
+    staged = store_result(put_payload(home, payload))?
+    return Ok(staged.digest)
 
 
 pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result[None, str]:
@@ -65,6 +107,7 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     assert store_result(export_set(second, spec, right))? == root
     assert inventory(left)? == inventory(right)?
     store_result(verify(left, root, profile))?
+    prove_admission_limits(base, left, root, profile)?
 
     # 2. Ownership remains separate even when all the value bytes are shared.
     home = base.joinpath("home")
@@ -110,6 +153,7 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     # 4. Damage and invalid identities are errors before any publication.
     prove_refusals(base, source, first, spec, left, home, root, payload)?
     assert inventory(home)? == before
+    prove_collection_limits(base, home, payload)?
     return Ok(None)
 
 
@@ -369,7 +413,11 @@ def write_value(root: Path, key: str, value: bytes) -> Result[Snapshot, str]:
 
 
 def inventory(directory: Path, prefix: str = "") -> Result[list[str], str]:
-    """Sorted relative filenames and full digests, so a no-op cannot hide any new or changed file."""
+    """
+    Sorted relative filenames and full digests of durable entries, so a no-op cannot hide any new or changed file.
+
+    A `.<name>.incan.lock` file registers a live reader or writer and ends with it. It is not stored state.
+    """
     if not directory.is_dir():
         return Ok([])
     mut entries: list[str] = []
@@ -377,6 +425,8 @@ def inventory(directory: Path, prefix: str = "") -> Result[list[str], str]:
         name = prefix + entry.name()
         if entry.is_dir():
             entries.extend(inventory(entry, name + "/")?)
+        elif entry.name().startswith(".") and entry.name().endswith(".incan.lock"):
+            continue
         else:
             digest = hexlify(hash_result(file_digest(entry, "sha256"))?)
             entries.append(f"{name} {digest}")
@@ -543,13 +593,14 @@ pub def test_a_sealed_set_installs_all_its_new_objects_behind_one_drive_flush() 
     """
     Every object a set brings is synced and renamed into place, and its directories ordered, before one drive flush
     covers them all; the commit that selects the set adds its own. The stored bytes are the transported bytes.
+    The collector's publication lock protects the batch without opening a preparation lease for every digest.
     """
     scratch = scratch_directory()?
     base = scratch.path()
     profile = Profile(identity="test/1", schema="bytes/1", codec="raw/1")
     source = base.joinpath("source")
     mut payloads: list[str] = []
-    for index in range(6):
+    for index in range(257):
         file = base.joinpath(f"native-{index}")
         io_result(file.write_bytes(f"native file {index}".encode("utf-8")))?
         payloads.append(store_result(put_payload(source, file))?.digest)
@@ -562,6 +613,7 @@ pub def test_a_sealed_set_installs_all_its_new_objects_behind_one_drive_flush() 
     _ = store_result(admit(home, exported, root, profile))?
     made = durable_syncs() - flushes
     assert made <= 2, f"admitting {len(payloads) + 1} objects flushed the drive {made} times"
+    assert not home.joinpath("payload-leases").exists(), "sealed admission opened per-digest preparation leases"
     for digest in payloads:
         stored = payload_path(home, digest)
         assert hexlify(hash_result(file_digest(stored, "sha256"))?) == digest

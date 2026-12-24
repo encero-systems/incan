@@ -24,13 +24,13 @@ def argument() -> int:
     return 3
 
 
-def table() -> list[(int) -> int]:
+def table() -> list[Callable[(int) -> int]]:
     println("table")
     return [add_one]
 
 
 model Operations:
-    handlers: list[(int) -> int]
+    handlers: list[Callable[(int) -> int]]
 
     def pick[T](self, value: T) -> T:
         return value
@@ -49,7 +49,7 @@ def operations() -> Operations:
 
 pub async def main() -> None:
     """Run each bracket reading and assert the results of its enclosing expressions."""
-    fs: list[() -> int] = [three]
+    fs: list[Callable[() -> int]] = [three]
     position = 0
     println(fs[0]())
     println(fs[position]())
@@ -57,17 +57,17 @@ pub async def main() -> None:
     println(fs[:1][0]())
     println((fs[0])())
     println(table()[slot()](argument()))
-    by_name: dict[str, () -> int] = {"first": three}
+    by_name: dict[str, Callable[() -> int]] = {"first": three}
     println(by_name["first"]())
     pair = (three, three)
     println(pair[0]())
-    nested: list[list[() -> int]] = [fs]
+    nested: list[list[Callable[() -> int]]] = [fs]
     println(nested[0][0]())
     println(operations().handlers[slot()](argument()))
     println(Operations(handlers=[add_one]).apply(3))
     println(provider.HANDLERS[0]())
     println(provider.select[slot_type](3))
-    let three: list[() -> int] = [provider.three]
+    let three: list[Callable[() -> int]] = [provider.three]
     println(three[0]())
 
     check_expression_positions()
@@ -92,7 +92,7 @@ def check_expression_positions() -> None:
         Some(value) => assert value == 7
         None => assert false
     if provider.select[bool](true):
-        select: (int) -> int = (value) => provider.select[int](value)
+        select: Callable[(int) -> int] = (value) => provider.select[int](value)
         assert select(7) == 7
         assert [provider.select[int](value) for value in [7]] == [7]
     else:

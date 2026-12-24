@@ -224,7 +224,12 @@ impl BodyBuilder<'_, '_> {
                     let source = super::parameter_types::physical_type_argument(self.resolve_ty(expression.span));
                     let through_borrow = matches!(&source, IncanType::Ref(inner) | IncanType::RefMut(inner)
                         if super::parameter_types::physical_type_argument(inner.as_ref().clone()) == ty);
-                    if source != ty && !through_borrow {
+                    // A checked inferred callable input keeps the frame's carrier for its existing invocation loan.
+                    let callable = ty.callable_view_signature();
+                    let same_callable = argument.access == IncanInputAccess::Inferred
+                        && matches!(callable, IncanType::Function { .. })
+                        && source.callable_view_signature() == callable;
+                    if source != ty && !through_borrow && !same_callable {
                         return Err("explicit source-place input cannot coerce or copy its owner".into());
                     }
                     let place = self.lower_expr_to_place(expression, scope, out);
@@ -255,6 +260,16 @@ impl BodyBuilder<'_, '_> {
                 return Err("explicit input parameter was materialized twice".into());
             }
         }
+        Self::bind_lowered_input_args(invocation.parameters, lowered, argument_count, declaration_order)
+    }
+
+    /// Build the native slot binding after all supplied arguments have evaluated in checked source order.
+    fn bind_lowered_input_args(
+        parameters: &[super::CallableParam],
+        lowered: Vec<Option<(bir::Operand, usize)>>,
+        argument_count: usize,
+        declaration_order: bool,
+    ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
         let mut operands = Vec::with_capacity(argument_count);
         let mut bindings = Vec::with_capacity(argument_count);
         let mut defaulted_slots = Vec::new();
@@ -264,11 +279,7 @@ impl BodyBuilder<'_, '_> {
                     operands.push(bir::ArgumentElement::One(operand));
                     bindings.push(bir::BoundArgument { slot, written_position });
                 }
-                None if invocation
-                    .parameters
-                    .get(slot)
-                    .is_some_and(|parameter| parameter.has_default) =>
-                {
+                None if parameters.get(slot).is_some_and(|parameter| parameter.has_default) => {
                     defaulted_slots.push(slot);
                 }
                 None => return Err("explicit input call omits a required selected parameter".into()),
@@ -409,12 +420,12 @@ impl BodyBuilder<'_, '_> {
     }
 
     /// Borrow in place or transfer the actual owner. Conditional whole transfers require authenticated subjects
-    /// and statement-if or statement-loop state joins; other conditional or partial transfers remain refused without
-    /// repair clones.
+    /// and statement-if or statement-loop state joins; a partial transfer takes one stored field out of a model the
+    /// frame owns. Other conditional or partial transfers remain refused without repair clones.
     pub(super) fn explicit_place_operand(
         &mut self,
         place: bir::Place,
-        _ty: &IncanType,
+        ty: &IncanType,
         access: IncanInputAccess,
         expression: &ast::Spanned<ast::Expr>,
     ) -> Result<bir::Operand, String> {
@@ -437,13 +448,18 @@ impl BodyBuilder<'_, '_> {
             IncanInputAccess::Exclusive => (bir::OwnershipFact::MutBorrow, false),
             IncanInputAccess::Owned if copy => (bir::OwnershipFact::Copy, false),
             IncanInputAccess::Owned => {
-                if !place.projection.is_empty() || !self.input_transfer_path_supported(local) {
+                // A stored field of a model the frame owns leaves it; the model keeps its scope-exit drop, which rustc
+                // elaborates to the fields left behind (DD-0018).
+                let field = !place.projection.is_empty() && self.field_may_leave_owner(&place, ty);
+                if (!place.projection.is_empty() && !field) || !self.input_transfer_path_supported(local) {
                     return Err("explicit projected or conditional transfer requires checked drop obligations".into());
                 }
                 if self.is_borrowed_parameter(local) || self.is_receiver_local(local) {
                     return Err("explicit transfer cannot consume an inferred borrowed parameter or receiver".into());
                 }
-                self.moved_out.insert(local);
+                if !field {
+                    self.moved_out.insert(local);
+                }
                 (bir::OwnershipFact::Move, true)
             }
             IncanInputAccess::Inferred if copy => (bir::OwnershipFact::Copy, false),

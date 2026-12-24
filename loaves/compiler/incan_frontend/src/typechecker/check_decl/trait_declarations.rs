@@ -1,10 +1,12 @@
 //! Trait declarations, trait conformance, and imported Rust trait newtype adoption.
 
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     Arc, CallableMarkerOwner, ClassDecl, DecoratorArg, DecoratorArgValue, DecoratorId, HashMap, HashSet, MethodDecl,
-    NewtypeDecl, Program, ResolvedType, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind,
-    SemanticSourceTargetKind, Span, StoredTypeParamOwner, Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, Type,
-    TypeChecker, TypeInfo, TypeParam, errors, resolve_decorator_id, rust_auto_trait,
+    NewtypeDecl, ResolvedType, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind, SemanticSourceTargetKind,
+    Span, StoredTypeParamOwner, Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, Type, TypeChecker, TypeInfo,
+    TypeParam, errors, resolve_decorator_id, rust_auto_trait,
 };
 
 impl TypeChecker {
@@ -86,7 +88,7 @@ impl TypeChecker {
 
     /// Validate a trait declaration, including required fields, abstract properties, defaults, and self-typed method
     /// bodies.
-    pub(super) fn check_trait(&mut self, tr: &TraitDecl, program: Option<&Program>) {
+    pub(super) fn check_trait(&mut self, tr: &TraitDecl, mut positions: Option<&mut DiagnosticPositions<'_>>) {
         self.symbols.enter_scope(ScopeKind::Trait);
 
         // Trait API annotations are collected before source names can be validated. Re-establish the trait's generic
@@ -106,7 +108,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&tr.type_params);
         self.refuse_unsupported_callable_markers(
             &tr.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "trait",
                 name: &tr.name,
             },
@@ -157,7 +159,7 @@ impl TypeChecker {
             .filter(|method| self.member_binding_is_active(method.span))
             .collect::<Vec<_>>();
         for method in active_trait_methods {
-            self.check_trait_method(&method.node, method.span, tr, program);
+            self.check_trait_method(&method.node, method.span, tr, positions.as_deref_mut());
         }
         self.check_method_partials(&tr.name, &tr.method_partials);
         let active_trait_properties = tr
@@ -191,7 +193,7 @@ impl TypeChecker {
         method: &MethodDecl,
         span: Span,
         tr: &TraitDecl,
-        program: Option<&Program>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
     ) {
         let index = self.body_checks.len();
         let (prepared, previous_seen) = self.check_declaration_owner(span, |checker| {
@@ -201,7 +203,7 @@ impl TypeChecker {
             let prepared = checker.prepare_method_declaration(method, span, ResolvedType::SelfType, &tr.type_params);
             (prepared, previous)
         });
-        self.check_prepared_method(method, span, prepared, program);
+        self.check_prepared_method(method, span, prepared, positions);
         #[cfg(test)]
         if method.body.is_some() {
             self.observe_body_local(span);

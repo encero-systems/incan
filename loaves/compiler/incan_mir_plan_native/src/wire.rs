@@ -20,6 +20,8 @@ use crate::SpanFile;
 
 /// The largest encoded plan or graph record, in bytes.
 pub(crate) const MAX_RECORD_BYTES: i64 = 67_108_864;
+/// The byte allowance of one graph record write: four times the record byte limit.
+pub(crate) const GRAPH_RECORD_BYTES: i64 = MAX_RECORD_BYTES * 4;
 /// Logical element allowance of one record operation.
 const ELEMENTS: i64 = 4_194_304;
 /// Nesting allowance of one record operation.
@@ -35,6 +37,7 @@ pub(crate) struct ShapeField {
 }
 
 /// One described enum alternative and its positional payload fields.
+#[derive(Clone, Copy)]
 pub(crate) struct ShapeVariant {
     pub identity: &'static [u8],
     pub name: &'static str,
@@ -138,11 +141,17 @@ impl Schema {
         })
     }
 
-    /// Select the added description by its enum selector, since different enums can share an alternative identity.
-    fn scoped_revision_mask(&self, selector: &[u8]) -> usize {
+    /// Select the earliest description admitting this member of this enum, where member identities can be shared.
+    fn scoped_revision_mask(&self, selector: &[u8], alternative: &[u8]) -> usize {
         self.scoped_revisions
             .iter()
-            .position(|revision| revision.shape.selector == selector)
+            .position(|revision| {
+                revision.shape.selector == selector
+                    && revision
+                        .alternatives
+                        .iter()
+                        .any(|variant| variant.identity == alternative)
+            })
             .map_or(0, |index| 1 << (self.revisions.len() + index))
     }
 
@@ -196,12 +205,21 @@ impl Schema {
             .map_or(&[], |revision| revision.alternatives)
     }
 
-    /// The complete profile used to authenticate a grouped value, including its recognized extensions.
-    pub(crate) fn profile_descriptions(&self) -> impl Iterator<Item = &[u8]> {
-        self.descriptions()
+    /// The profile used to authenticate a grouped value, omitting revisions introduced after that profile.
+    pub(crate) fn profile_descriptions<'a>(
+        &'a self,
+        includes_revision: impl Fn(&Shape, &[u8]) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a [u8]> {
+        let revisions = self
+            .revisions
             .iter()
-            .chain(self.revised_descriptions())
-            .map(Vec::as_slice)
+            .chain(self.scoped_revisions)
+            .zip(self.revised_descriptions())
+            .filter_map(move |(revision, description)| {
+                let newest = revision.alternatives.last()?.identity;
+                includes_revision(revision.shape, newest).then_some(description)
+            });
+        self.descriptions().iter().chain(revisions).map(Vec::as_slice)
     }
 
     /// The number of descriptions in the closure.
@@ -369,7 +387,7 @@ pub(crate) struct WireField {
 
 impl Wire {
     /// Borrow a positioned module's shared cell through the same accessor as an ordinary row.
-    fn resolved(&self) -> &Self {
+    pub(crate) fn resolved(&self) -> &Self {
         match self {
             Self::Shared(value) => value,
             value => value,
@@ -570,7 +588,7 @@ impl Budget {
     /// The graph record bound: four times the record byte limit, the shared element bound and nesting depth.
     fn graph() -> Self {
         Self {
-            bytes: MAX_RECORD_BYTES * 4,
+            bytes: GRAPH_RECORD_BYTES,
             elements: ELEMENTS,
             depth: DEPTH,
         }
@@ -698,7 +716,11 @@ fn settle(budget: &mut Budget, used: (i64, i64), category: &str, offset: i64) ->
 
 /// Write one row through the native writer under the graph record allowance, as `write_rows` does.
 pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<u8>, String> {
-    let mut budget = Budget::graph();
+    write_row_within(schema, key, value, Budget::graph())
+}
+
+/// Write one row under `budget`. A refusal at the allowance names what the writer charged and the allowance.
+fn write_row_within(schema: &Schema, key: &[u8], value: Wire, mut budget: Budget) -> Result<Vec<u8>, String> {
     let mut request = RowWriteRequest::new(false);
     request.record(key.to_vec());
     let mut revisions = 0;
@@ -706,12 +728,22 @@ pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<
     schema.write_descriptions(&mut request, revisions);
     request.allow(budget.bytes, budget.elements, budget.depth);
     let result = request.write();
-    budget
-        .charge_bytes(result.bytes_charged)
-        .map_err(|error| error.message())?;
-    budget
-        .charge_elements(result.elements_charged)
-        .map_err(|error| error.message())?;
+    let (charged, allowance) = (
+        (result.bytes_charged, result.elements_charged),
+        (budget.bytes, budget.elements),
+    );
+    let limited = move |error: CrumbError| {
+        format!(
+            "{} (charged {} bytes and {} elements of an allowance of {} bytes and {} elements)",
+            error.message(),
+            charged.0,
+            charged.1,
+            allowance.0,
+            allowance.1
+        )
+    };
+    budget.charge_bytes(result.bytes_charged).map_err(limited)?;
+    budget.charge_elements(result.elements_charged).map_err(limited)?;
     if result.category.is_empty() {
         return Ok(result.data);
     }
@@ -721,7 +753,7 @@ pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<
         } else {
             result.cause
         };
-        return Err(CrumbError::Limit(cause).message());
+        return Err(limited(CrumbError::Limit(cause)));
     }
     Err(format!("invalid Crumb input for {}", result.category))
 }
@@ -770,7 +802,7 @@ fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions
             append_alternative(request, identity, fields, schema, revisions);
         }
         Wire::RevisedEnum(identity, selector, fields) => {
-            *revisions |= schema.scoped_revision_mask(selector);
+            *revisions |= schema.scoped_revision_mask(selector, identity);
             append_alternative(request, identity.to_vec(), fields, schema, revisions);
         }
         Wire::Shared(value) => append(request, Rc::unwrap_or_clone(value), schema, revisions),
@@ -826,11 +858,31 @@ pub(crate) struct Dictionary {
 
 /// Admit one complete envelope against `schema`, as `crumb_rows.admit_rows` does, and copy its dictionary modes.
 pub(crate) fn admit_row(encoded: &[u8], schema: &Schema, maximum: i64) -> Result<(AdmittedRow, Dictionary), String> {
-    if record_length(encoded.len()) > maximum {
-        return Err("encoded Crumb rows exceed their byte boundary".to_owned());
+    require_row_length(encoded.len(), maximum)?;
+    admit_request(RowRequest::new(encoded.to_vec(), false, true), schema)
+}
+
+/// Admit owned report bytes without copying them into another request buffer.
+pub(crate) fn admit_owned_row(
+    encoded: Vec<u8>,
+    schema: &Schema,
+    maximum: i64,
+) -> Result<(AdmittedRow, Dictionary), String> {
+    require_row_length(encoded.len(), maximum)?;
+    admit_request(RowRequest::new(encoded, false, true), schema)
+}
+
+/// Reject oversized record input before allocating its backing.
+fn require_row_length(length: usize, maximum: i64) -> Result<(), String> {
+    if record_length(length) > maximum {
+        return Err("encoded Crumb rows exceed their byte boundary".into());
     }
+    Ok(())
+}
+
+/// Admit the request backing and account for its referenced description dictionary.
+fn admit_request(mut request: RowRequest, schema: &Schema) -> Result<(AdmittedRow, Dictionary), String> {
     let mut budget = Budget::graph();
-    let mut request = RowRequest::new(encoded.to_vec(), false, true);
     schema.supply(&mut request);
     request.allow(budget.bytes, budget.elements, budget.depth);
     let admission = request.admit();
@@ -952,20 +1004,7 @@ pub(crate) struct MappedAdmittedRow<'a> {
 impl MappedAdmittedRow<'_> {
     /// Project a required binary field's payload without creating a byte buffer.
     pub(crate) fn binary_view(&mut self, identity: &[u8]) -> Result<MappedView, String> {
-        let budget = &mut self.row.budget;
-        let field =
-            self.row
-                .admission
-                .binary_field_cell(0, identity.to_vec(), budget.bytes, budget.elements, budget.depth);
-        settle(
-            budget,
-            (field.bytes_charged, field.elements_charged),
-            &field.category,
-            field.offset,
-        )?;
-        if !field.present {
-            return Err("admitted binary field is absent".into());
-        }
+        let field = self.row.binary_field_extent(identity)?;
         let mut selected = self.view.clone();
         selected.0 = self
             .view
@@ -1025,6 +1064,31 @@ impl AdmittedRow {
             present: read.present,
             origin: read.origin,
             length: read.length,
+        })
+    }
+
+    /// Admit a required binary field's payload extent without materializing its contents.
+    pub(crate) fn binary_field_extent(&mut self, identity: &[u8]) -> Result<FieldCell, String> {
+        let field = self.admission.binary_field_cell(
+            0,
+            identity.to_vec(),
+            self.budget.bytes,
+            self.budget.elements,
+            self.budget.depth,
+        );
+        settle(
+            &mut self.budget,
+            (field.bytes_charged, field.elements_charged),
+            &field.category,
+            field.offset,
+        )?;
+        if !field.present {
+            return Err("admitted binary field is absent".into());
+        }
+        Ok(FieldCell {
+            present: true,
+            origin: field.origin,
+            length: field.length,
         })
     }
 
@@ -1124,9 +1188,25 @@ fn build_fields(read: &mut RowRead, count: usize) -> Result<Vec<WireField>, Stri
 
 /// Write one plan-profile row under its root selector, refusing a row past the record byte limit.
 pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec<u8>, String> {
-    let encoded = write_row(schema, key, value)?;
+    write_wire_within(key, schema, value, GRAPH_RECORD_BYTES)
+}
+
+/// Write one plan-profile row with `bytes` as the writer's byte allowance; a refusal names the sizes it met.
+pub(crate) fn write_wire_within(key: &[u8], schema: &Schema, value: Wire, bytes: i64) -> Result<Vec<u8>, String> {
+    let encoded = write_row_within(
+        schema,
+        key,
+        value,
+        Budget {
+            bytes,
+            ..Budget::graph()
+        },
+    )?;
     if record_length(encoded.len()) > MAX_RECORD_BYTES {
-        return Err("native plan wire exceeds its byte limit".to_owned());
+        return Err(format!(
+            "native plan wire exceeds its byte limit ({} bytes written, limit {MAX_RECORD_BYTES})",
+            encoded.len()
+        ));
     }
     Ok(encoded)
 }

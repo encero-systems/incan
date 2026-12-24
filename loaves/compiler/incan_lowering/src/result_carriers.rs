@@ -5,8 +5,8 @@ use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_mir_plan_native::{
-    Carrier, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign, carrier_position,
-    place as plan_place,
+    Carrier, EnumDeclaration, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
+    assign as plan_assign, carrier_position, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -15,6 +15,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::assignments::assignment_place;
+use crate::call_arguments::call_argument_operand;
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_place, target_read};
 use crate::element_borrows::indexed_reference_operand;
@@ -25,14 +26,18 @@ use crate::formatting::display_plan_operand;
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary, track_rvalue_moves, value_type};
 use crate::frozen_plan::frozen_literal;
 use crate::layout_types::{carrier_name, shared_receiver_type};
+use crate::list_iteration::list_root_place;
 use crate::list_methods::{argument_place, call_destination};
 use crate::list_values::{indexed_read, value_operand};
 use crate::lists::is_exclusive_borrow;
 use crate::model_lists::structural_prefix;
+use crate::mutable_parameters::exclusive_referent;
 use crate::options::{
-    carrier_layout, lower_carrier_method_plan, none_operand, propagate_result, replace_owned_destination,
+    CarrierSource, PayloadAccess, carrier_layout, is_shared_loan, lower_carrier_method_plan, none_operand,
+    propagate_result, replace_owned_destination,
 };
 use crate::plan_indices::{plan_index, table_position};
+use crate::slice_inputs::{read_only_list_slot, slice_argument};
 use crate::statements::{carrier_payload, is_nominal_type};
 use crate::static_observations::StaticObservation;
 
@@ -55,6 +60,18 @@ pub fn typed_carrier_operand(
     }
     if let SourceOperand::Constant(SourceConstant::None) = operand {
         return none_operand(builder, ty, span);
+    }
+    if let PlanType::Closure(signature) = ty
+        && let SourceOperand::Place(read) = operand
+        && read.fact == OwnershipFact::Borrow
+        && read.place.global().is_none()
+        && !is_element_place(builder, &read.place)?
+    {
+        let source = scalar_place(builder, &read.place, span)?;
+        if matches!(place_type(&builder.locals, &source), PlanType::Closure(held) | PlanType::ClosureRef(held) if held == *signature)
+        {
+            return crate::callable_values::cloned_closure(builder, source, signature, span);
+        }
     }
     if let SourceOperand::Place(read) = operand
         && read.fact == OwnershipFact::Copy
@@ -125,10 +142,10 @@ pub fn retained_reference_value(
     {
         return Ok(None);
     }
-    let Some(place) = retained_reference_place(builder, &read.place, span)? else {
+    let Some(mut place) = retained_reference_place(builder, &read.place, span)? else {
         return Ok(None);
     };
-    let actual = place_type(&builder.locals, &place);
+    let mut actual = place_type(&builder.locals, &place);
     if exclusive {
         if read.fact == OwnershipFact::Move && actual == *expected {
             return Ok(Some(read_place(place, true, span)));
@@ -153,6 +170,15 @@ pub fn retained_reference_value(
     }
     if read.fact == OwnershipFact::Unknown || read.fact == OwnershipFact::MutBorrow {
         return Err("unsupported Body IR shared-reference value ownership".into());
+    }
+    // A shared loan of a value that an exclusive input names borrows the value, not the input's reference.
+    if actual != *expected
+        && read.fact == OwnershipFact::Borrow
+        && let Some(referent) = exclusive_referent(&actual)
+        && shared_receiver_type(referent.clone()).is_ok_and(|reference| reference == *expected)
+    {
+        place = dereferenced_place(&place, referent.clone(), span)?;
+        actual = referent;
     }
     if actual != *expected {
         if read.fact != OwnershipFact::Borrow {
@@ -242,6 +268,17 @@ pub fn lower_try_propagation(
     propagate_result(builder, source, target, span)
 }
 
+/// Lend the payload type of one variant slot of an Option or Result declaration.
+fn construction_payload(declaration: &EnumDeclaration, carrier: Carrier, slot: usize) -> Result<&PlanType, String> {
+    if declaration.carrier != carrier {
+        return Err("invalid Body IR intrinsic payload identity".into());
+    }
+    let Some([payload]) = declaration.variants.get(slot).map(|variant| variant.fields.as_slice()) else {
+        return Err("invalid Body IR intrinsic payload layout".into());
+    };
+    Ok(payload)
+}
+
 /// Construct the checker-selected Result variant in its concrete standard carrier.
 pub fn lower_result_construction(
     builder: &mut Builder,
@@ -253,12 +290,16 @@ pub fn lower_result_construction(
     if owner < plan_index(builder.enums().len()) {
         return Err("invalid Body IR Result destination".into());
     }
-    let declaration = builder.intrinsics[table_position(carrier_position(owner))].clone();
-    if declaration.carrier != Carrier::Result || !variant.has_complete_canonical_types() {
+    let declaration = &builder.intrinsics[table_position(carrier_position(owner))];
+    if !variant.has_complete_canonical_types() {
         return Err("invalid Body IR Result payload identity".into());
     }
-    let slot = if variant.kind == ResultVariantKind::Err { 1 } else { 0 };
-    let operand = carrier_payload(builder, &variant.payload, &declaration.variants[slot].fields[0], span)?;
+    let slot = match variant.kind {
+        ResultVariantKind::Err => 1,
+        ResultVariantKind::Ok => 0,
+    };
+    let ty = construction_payload(declaration, Carrier::Result, slot)?.clone();
+    let operand = carrier_payload(builder, &variant.payload, &ty, span)?;
     replace_owned_destination(
         builder,
         target,
@@ -276,16 +317,14 @@ pub fn lower_option_construction(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let owner = enum_owner(&place_type(&builder.locals, &target))?;
-    if owner < plan_index(builder.enums().len())
-        || builder.intrinsics[table_position(carrier_position(owner))].carrier != Carrier::Option
-        || elements.len() != 1
-    {
+    if owner < plan_index(builder.enums().len()) || elements.len() != 1 {
         return Err("invalid Body IR Some destination or payload".into());
     }
     let Some(payload) = elements[0].as_one() else {
         return Err("unsupported Body IR Some spread payload".into());
     };
-    let ty = builder.intrinsics[table_position(carrier_position(owner))].variants[1].fields[0].clone();
+    let declaration = &builder.intrinsics[table_position(carrier_position(owner))];
+    let ty = construction_payload(declaration, Carrier::Option, 1)?.clone();
     let value = carrier_payload(builder, payload, &ty, span)?;
     replace_owned_destination(builder, target, RvalueKind::Enum(owner, 1, vec![value]), span);
     Ok(())
@@ -304,6 +343,21 @@ pub fn lower_none_assignment(builder: &mut Builder, target: Place, span: &Source
     Ok(())
 }
 
+/// Identify the checked receiver whose indexed storage an observation can lend through the ordinary shared route.
+fn indexed_observation_source(argument: &ArgumentElement) -> Option<&SourcePlace> {
+    let SourceOperand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    (read.fact == OwnershipFact::Borrow
+        && read.place.local_id().is_some()
+        && read
+            .place
+            .projection
+            .iter()
+            .any(|step| matches!(step, PlaceElem::Index(_))))
+    .then_some(&read.place)
+}
+
 /// Materialize intrinsic call arguments, then delegate the carrier's branch and ownership operations.
 pub fn lower_carrier_method(
     builder: &mut Builder,
@@ -314,9 +368,9 @@ pub fn lower_carrier_method(
 ) -> Result<(), String> {
     let option_method = method.builtin_option();
     let result_method = method.builtin_result();
-    if matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
-        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr))
-    {
+    let predicate = matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
+        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr));
+    if predicate {
         if let [ArgumentElement::One(SourceOperand::Place(read))] = arguments
             && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
         {
@@ -326,6 +380,10 @@ pub fn lower_carrier_method(
             }
             let output = observation.emit(builder, PlanType::Bool, Vec::new(), span, |frame, source| {
                 let target = temporary(frame, PlanType::Bool, span);
+                let source = CarrierSource {
+                    place: source,
+                    payload: PayloadAccess::Copy,
+                };
                 lower_carrier_method_plan(frame, option_method, result_method, source, target.clone(), None, span)?;
                 Ok(read_place(target, false, span))
             })?;
@@ -338,7 +396,14 @@ pub fn lower_carrier_method(
             return Ok(());
         }
     }
-    let source = carrier_receiver(builder, arguments, span)?;
+    let source = if predicate
+        && let [argument] = arguments
+        && indexed_observation_source(argument).is_some()
+    {
+        crate::list_methods::shared_receiver_place(builder, arguments, 0, span)?
+    } else {
+        carrier_receiver(builder, arguments, span)?
+    };
     let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
     if method.intrinsic_carrier != carrier_name(&declaration.carrier) {
         return Err("invalid Body IR intrinsic carrier method identity".into());
@@ -365,14 +430,77 @@ pub fn lower_carrier_method(
     if arguments.len() != arity {
         return Err("unsupported Body IR intrinsic carrier method arity".into());
     }
+    let lent = match destination {
+        Some(place) if unwrap => lent_payload(builder, place, arguments, &ty, span)?,
+        _ => None,
+    };
     if arity == 2 {
         let Some(value) = arguments[1].as_one() else {
             return Err("unsupported Body IR carrier fallback spread".into());
         };
-        fallback = Some(boundary_operand(builder, value, &ty, span)?);
+        // A lent result borrows the default from storage this scope keeps.
+        fallback = Some(match &lent {
+            Some(reference) => {
+                call_argument_operand(builder, value, reference, span, false, IncanInputAccess::Inferred)?
+            }
+            None => boundary_operand(builder, value, &ty, span)?,
+        });
     }
-    let target = call_destination(builder, destination, ty, span)?;
+    let payload = if lent.is_some() {
+        PayloadAccess::Lend
+    } else if unwrap && consumes_owned_carrier(builder, arguments, &source) {
+        PayloadAccess::Move
+    } else {
+        PayloadAccess::Copy
+    };
+    let target = call_destination(builder, destination, lent.unwrap_or(ty), span)?;
+    let source = CarrierSource { place: source, payload };
     lower_carrier_method_plan(builder, option_method, result_method, source, target, fallback, span)
+}
+
+/// The shared reference a method's destination holds when the checked body only reads the payload it asks for. The
+/// carrier may itself hold that reference. A default that is a lent slice has no vector to refer to, so the destination
+/// then views either list as a slice.
+fn lent_payload(
+    builder: &mut Builder,
+    destination: &SourcePlace,
+    arguments: &[ArgumentElement],
+    payload: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<PlanType>, String> {
+    let place = list_root_place(builder, destination, span)?;
+    let held = place_type(&builder.locals, &place);
+    let lends = if held == *payload {
+        is_shared_loan(payload)
+    } else {
+        shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == held)
+    };
+    if !lends {
+        return Ok(None);
+    }
+    if slice_argument(builder, arguments, 1, span)?.is_none() {
+        return Ok(Some(held));
+    }
+    let view = read_only_list_slot(held);
+    builder
+        .locals
+        .get_mut(table_position(place.local))
+        .ok_or("invalid Body IR carrier destination")?
+        .ty = view.clone();
+    Ok(Some(view))
+}
+
+/// Whether the checked body reads a whole carrier this frame owns for the last time, so the read may consume it.
+fn consumes_owned_carrier(builder: &Builder, arguments: &[ArgumentElement], source: &Place) -> bool {
+    let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one) else {
+        return false;
+    };
+    read.fact == OwnershipFact::Move
+        && read.place.projection.is_empty()
+        && read.place.global().is_none()
+        && source.projection == Projection::Whole
+        && builder.owned.contains(&source.local)
+        && matches!(place_type(&builder.locals, source), PlanType::Enum(..))
 }
 
 /// The place a carrier method reads: the exact scalar referent, a static snapshot, or a copy of a list element.

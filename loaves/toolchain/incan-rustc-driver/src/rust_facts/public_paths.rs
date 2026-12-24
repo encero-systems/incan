@@ -19,6 +19,9 @@ thread_local! {
 #[derive(Default)]
 struct LocalPaths {
     local: HashMap<DefId, String>,
+    /// Validate each rendered spelling once against this extraction's exact rustc bindings.
+    resolved: HashMap<String, Option<DefId>>,
+    repeated_reads: usize,
     definitions: BTreeMap<String, RustTypeIdentity>,
     ambiguous: HashSet<String>,
     duplicate_crate_names: HashSet<u64>,
@@ -87,7 +90,15 @@ impl LocalExportPaths {
         let definitions = LOCAL_EXPORT_PATHS.with_borrow_mut(|current| {
             current
                 .as_mut()
-                .map(|paths| std::mem::take(&mut paths.definitions))
+                .map(|paths| {
+                    tracing::debug!(
+                        target: "incan::invocation",
+                        resolved_spellings = paths.resolved.len(),
+                        reused_resolutions = paths.repeated_reads,
+                        "Rust extraction public path resolutions",
+                    );
+                    std::mem::take(&mut paths.definitions)
+                })
                 .unwrap_or_default()
         });
         RustTypeNames { definitions, roots }
@@ -232,7 +243,7 @@ pub(super) fn public_path(tcx: TyCtxt<'_>, def: DefId) -> Option<String> {
     }
     let selected = if publishing
         && shown.split("::").next() == Some(owner.as_str())
-        && super::resolve(tcx, &shown, false) == Some(def)
+        && resolve_published_spelling(tcx, &shown) == Some(def)
     {
         Some(shown)
     } else {
@@ -245,6 +256,21 @@ pub(super) fn public_path(tcx: TyCtxt<'_>, def: DefId) -> Option<String> {
         .unwrap_or_else(|| ty::print::with_no_visible_paths!(ty::print::with_no_trimmed_paths!(tcx.def_path_str(def))));
     note_definition(tcx, &defining, def);
     Some(defining)
+}
+
+/// Reuse public lookup by exact spelling within the active extraction. The scoped bindings include the producer
+/// crate, if any, and all selected externs. Remember unknown paths too, while the result still has that authority.
+fn resolve_published_spelling(tcx: TyCtxt<'_>, shown: &str) -> Option<DefId> {
+    LOCAL_EXPORT_PATHS.with_borrow_mut(|active| {
+        let paths = active.as_mut()?;
+        if let Some(selected) = paths.resolved.get(shown) {
+            paths.repeated_reads += 1;
+            return *selected;
+        }
+        let selected = super::resolve(tcx, shown, false);
+        paths.resolved.insert(shown.to_owned(), selected);
+        selected
+    })
 }
 
 /// Preserve exact crate identity for the consumer's path projection without changing a declaration's key.

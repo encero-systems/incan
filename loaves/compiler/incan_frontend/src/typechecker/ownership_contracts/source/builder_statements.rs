@@ -11,7 +11,7 @@ use super::{
 impl Builder<'_> {
     /// Bind a checked local loan to its exact source or transfer an owned value. Reassignment through a borrowed
     /// local writes through without retargeting it.
-    pub(super) fn assignment(
+    pub(super) fn assignment_value(
         &mut self,
         assignment: &AssignmentStmt,
         span: Span,
@@ -126,12 +126,18 @@ impl Builder<'_> {
         {
             self.constrained.insert(Root::Binding(root.clone()));
         }
-        self.write_name(root, assignment.binding, assignment.name_span, incoming)
+        self.write_value_name(
+            root,
+            assignment.binding,
+            assignment.name_span,
+            &assignment.value,
+            incoming,
+        )
     }
 
     /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
     /// active loan, existing owners are replaced, and new owners simply enter the graph.
-    fn write_name(
+    pub(super) fn write_name(
         &mut self,
         root: CanonicalSymbolId,
         binding: BindingKind,
@@ -350,11 +356,23 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
         // A new local initialized by a closure holds the closure's captured borrow, if it has one.
-        if matches!(assignment.value.node, Expr::Closure(..)) {
+        if matches!(assignment.value.node, Expr::Closure(..)) || self.bound_method_value(&assignment.value) {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
             return Ok((incoming, true));
         }
         let value = &assignment.value;
+        let stored_callables = if self.checker.type_info.calls.stored_callable_places.get(&value.span) == Some(root) {
+            Some(self.stored_callable_collection(value, incoming.clone())?)
+        } else {
+            self.stored_callable_constructor(value, incoming.clone())?
+        };
+        if let Some(result) = stored_callables {
+            if !result.loans.is_empty() {
+                self.root(root, assignment.name_span)?;
+                self.retain_dependent_local(assignment, root, result.loans, "stored callable aggregate")?;
+            }
+            return Ok((result.incoming, true));
+        }
         if self.projection_holds_dependency(value)
             && let Some(result) = self.retained_projection(value, incoming.clone())?
         {
@@ -430,6 +448,16 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, loans, "native borrowed result local")?;
             return Ok((incoming, true));
         }
+        self.bind_unannotated_result_carrier(assignment, root, incoming)
+    }
+
+    /// Connect a checked ordinary result or carrier with the loan that survives its assignment to a new local.
+    fn bind_unannotated_result_carrier(
+        &mut self,
+        assignment: &AssignmentStmt,
+        root: &CanonicalSymbolId,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, bool), Unavailable> {
         // A top-level owned result keeps its declared source dependency while remaining independent value storage.
         if let Some(relation) = self.owned_relation(&assignment.value)? {
             let (incoming, path) = self.evaluate_view_call(&assignment.value, relation, incoming)?;
@@ -445,6 +473,7 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
             return Ok((result.incoming, true));
         }
+        // A list of returned views stores the views themselves, never copies of their referents.
         if let Expr::List(entries) = &assignment.value.node
             && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
         {
@@ -504,6 +533,7 @@ impl Builder<'_> {
         loans: Vec<LoanId>,
         subject: &str,
     ) -> Result<(), Unavailable> {
+        self.root(root, assignment.name_span)?;
         if loans
             .iter()
             .any(|id| matches!(self.graph.loans[id.0].source.root, Root::Temporary { .. }))
@@ -624,6 +654,7 @@ impl Builder<'_> {
         }
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -658,6 +689,7 @@ impl Builder<'_> {
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.index, incoming, false)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -700,7 +732,10 @@ impl Builder<'_> {
             && matches!(target, Some(ResolvedType::Generic(name, _))
                 if incan_lang::lang::types::collections::from_str(name)
                     == Some(incan_lang::lang::types::collections::CollectionTypeId::List))
-            && info.expr_type(assignment.value.span) == target;
+            && info
+                .expr_type(assignment.value.span)
+                .zip(target)
+                .is_some_and(|(value, target)| self.same_source_value_type(value, target));
         let checked_text = target == Some(&ResolvedType::Str)
             && assignment.op == crate::ast::CompoundOp::Add
             && info
@@ -729,6 +764,8 @@ impl Builder<'_> {
             assignment.name_span,
         );
         let incoming = self.expression(&assignment.value, incoming, false)?;
+        // A list extended in place keeps every loan its new elements hold, as an append does.
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -771,6 +808,7 @@ impl Builder<'_> {
             None => self.expression(iter, incoming, takes_items)?,
         };
         let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
+        let (mut item_loans, item_sources, mut evaluated) = self.iterable_holdings(iter, evaluated)?;
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -797,26 +835,8 @@ impl Builder<'_> {
             None => vec![header],
         };
         if let Some(result) = retained {
-            for loan in result.loans {
-                let source = self
-                    .graph
-                    .loans
-                    .get(loan.0)
-                    .map(|loan| loan.source.clone())
-                    .ok_or(Unavailable {
-                        span: iter.span,
-                        reason: "iterator loop has no retained source loan".into(),
-                    })?;
-                poll = self.event(
-                    poll,
-                    Event::Access {
-                        place: source,
-                        access: Access::Read,
-                        through: Some(loan),
-                    },
-                    iter.span,
-                );
-            }
+            item_loans.extend(result.loans.iter().copied());
+            poll = self.poll_retained_loans(&result.loans, iter.span, poll)?;
         }
         if let Some(candidate) = candidate {
             for item in &candidate.items {
@@ -832,6 +852,7 @@ impl Builder<'_> {
                         // permission only for the loop header's producer-owned replacement on every poll.
                         writable: true,
                         transferable: true,
+                        caller_visible: false,
                     },
                 );
                 self.constrained.insert(root);
@@ -860,7 +881,38 @@ impl Builder<'_> {
                 pattern.span,
             );
         }
+        let poll = self.store_held_pattern(pattern, &item_loans, &item_sources, poll)?;
         Ok((header, poll))
+    }
+
+    /// Each poll of an iterator result reads its retained sources through the loans the iterator holds.
+    fn poll_retained_loans(
+        &mut self,
+        loans: &[LoanId],
+        span: Span,
+        mut poll: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        for &loan in loans {
+            let source = self
+                .graph
+                .loans
+                .get(loan.0)
+                .map(|loan| loan.source.clone())
+                .ok_or(Unavailable {
+                    span,
+                    reason: "iterator loop has no retained source loan".into(),
+                })?;
+            poll = self.event(
+                poll,
+                Event::Access {
+                    place: source,
+                    access: Access::Read,
+                    through: Some(loan),
+                },
+                span,
+            );
+        }
+        Ok(poll)
     }
 
     /// Register each canonical local a loop pattern binds as a fresh owner replaced on every poll, and return them in
@@ -898,6 +950,7 @@ impl Builder<'_> {
                             // The binding stays source-immutable; only the authenticated loop poll replaces it.
                             writable: true,
                             transferable: true,
+                            caller_visible: false,
                         });
                     items.push(identity);
                 }
@@ -954,20 +1007,14 @@ impl Builder<'_> {
                 Some(view) => Ok(self.evaluate_view_source(value, view, incoming)?.0),
                 None => match self.call_relation(value)?.filter(|relation| relation.carried.is_some()) {
                     Some(relation) => Ok(self.evaluate_view_call(value, relation, incoming)?.0),
-                    None => self.expression(value, incoming, false),
+                    None => self.discard_expression_result(value, incoming),
                 },
             },
             Statement::Assert(assertion) => self.assert_statement(statement.span, assertion, incoming),
             Statement::Return(value) => self.return_statement(statement.span, value.as_ref(), incoming),
             Statement::Assignment(assignment) => self.assignment(assignment, statement.span, incoming),
             Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack, incoming),
-            Statement::ChainedAssignment(chain) => self.write_multiple_names(
-                &chain.value,
-                &chain.targets,
-                &chain.target_spans,
-                chain.binding,
-                incoming,
-            ),
+            Statement::ChainedAssignment(chain) => self.chained_assignment(chain, incoming),
             Statement::FieldAssignment(assignment) => self.field_assignment(assignment, incoming),
             Statement::IndexAssignment(assignment) => self.index_assignment(assignment, statement.span, incoming),
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),
@@ -1015,6 +1062,27 @@ impl Builder<'_> {
                 reason: "statement needs additional checked dependency facts".into(),
             }),
         }
+    }
+
+    /// Keep a consuming invocation's source effects while discarding its abstract return value. The statement
+    /// retains no loan from that result after the invocation completes.
+    fn discard_expression_result(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let consumes = self
+            .checker
+            .type_info
+            .resolved_operator_call(expression.span)
+            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::ConsumingCall);
+        if !consumes {
+            return self.expression(expression, incoming, false);
+        }
+        self.independent_call_results.insert(expression.span);
+        let result = self.expression(expression, incoming, false);
+        self.independent_call_results.remove(&expression.span);
+        result
     }
 
     /// Evaluate a checked assertion with no payload bindings. The text message is read only on the failure path, so the
@@ -1095,15 +1163,12 @@ impl Builder<'_> {
                 });
             }
             (Some(value), None, None) => {
-                if matches!(value.node, Expr::Closure(..)) {
-                    if !self.prospective {
-                        self.require_source_profile(Unavailable {
-                            span: value.span,
-                            reason: "a closure needs a local binding before it is called".into(),
-                        })?;
-                    }
-                    let result = self.inline_closure_input(value, incoming)?;
-                    self.escape_retained_result(result, value.span)?;
+                let mut expression = value;
+                while let Expr::Paren(inner) = &expression.node {
+                    expression = inner;
+                }
+                if matches!(expression.node, Expr::Closure(..)) || self.bound_method_value(expression) {
+                    self.return_closure(expression, incoming)?;
                 } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;
                 } else if let Some(result) = self.stored_result(value, incoming.clone())? {

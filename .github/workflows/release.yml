@@ -107,18 +107,21 @@ jobs:
       # the seed step pulled: the release refuses it when a toolchain source path differs from the commit the pinned
       # manifest names, then installs it into a fresh home and verifies it against the seed census.
       - name: Verify the pinned release, or build and reproduce a tag's release
+        # Below the hosted 6-hour job limit, so the steps that name the running gate and keep the evidence still run.
+        timeout-minutes: 330
         env:
           FROM_SOURCE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
           STAMP: ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
           PINNED_BUNDLE: ${{ steps.seed.outputs.bundle }}
+          SELFBUILD_SEED_SOURCE: ${{ steps.seed.outputs.source }}
         run: |
           # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
           # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
           # 65536, so the step raises the ceilings first and fails at once when the soft limit stays under 32768.
-          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
-          # 3-processor runner carried through the builds.
-          jobs=6
+          # One job per processor on both hosts: more jobs than processors only time-slice the same work, and the
+          # macOS runner has 3 processors and 7 GiB.
           if [ "$RUNNER_OS" = "macOS" ]; then
+            jobs="$(sysctl -n hw.ncpu)"
             sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
             ulimit -n 65536 || true
             limit="$(ulimit -Sn)"
@@ -148,8 +151,53 @@ jobs:
           else
             mode=(--verify-pinned "$PINNED_BUNDLE")
           fi
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
+          env -u INCAN_STDLIB incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
             --jobs "$jobs" --timeout 3600
+      - name: Name the release phase and gates that were running
+        if: always()
+        run: |
+          # A step stopped at its limit leaves its evidence as it was: say which phase and gate held the time.
+          out="$RUNNER_TEMP/release"
+          [ -d "$out" ] || exit 0
+          {
+            if [ -f "$out/receipt.json" ]; then echo "receipt: $(tr -d '\n' < "$out/receipt.json" | cut -c1-400)"; fi
+            for run in "$out"/ci/run.*; do
+              [ -d "$run" ] || continue
+              for log in "$run"/phase-*.log; do
+                [ -f "$log" ] || continue
+                gate="${log##*/phase-}"
+                gate="${gate%.log}"
+                if [ -f "$run/phase-timing-$gate.txt" ]; then state=finished; else state="running or stopped"; fi
+                echo "gate $gate: $state"
+              done
+              if [ -d "$run/oven-tests" ]; then
+                echo "oven tests: $(ls "$run/oven-tests" | grep -c '\.log$') invocation logs started"
+              fi
+              if [ -d "$run/rust-tests" ]; then
+                echo "rust facets: $(ls "$run/rust-tests" | grep -c '\.log$') suite logs started"
+              fi
+              if [ -f "$run/contracts.log" ]; then
+                passed="$(grep -c '^PASS' "$run/contracts.log" || true)"
+                failed="$(grep -c '^FAIL' "$run/contracts.log" || true)"
+                echo "census: $passed PASS and $failed FAIL so far"
+              fi
+            done
+          } | tee "$out/release-progress.txt"
+      - name: Report the bundle's size per component
+        if: always()
+        run: |
+          # Each component against the previous line's figure in bundle-sizes.tsv; growth is named, never refused.
+          out="$RUNNER_TEMP/release"
+          [ -f "$out/bundle-sizes.tsv" ] || exit 0
+          {
+            echo "### Bundle size per component"
+            if [ -s "$out/bundle-sizes.txt" ]; then
+              echo '```text'; cat "$out/bundle-sizes.txt"; echo '```'
+            else
+              echo "No component grew against the previous line."
+            fi
+            echo '```text'; cat "$out/bundle-sizes.tsv"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Retain the bundle a tag signs
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
@@ -219,6 +267,37 @@ jobs:
         with:
           name: signed-bundle-${{ matrix.target }}
           path: bundle
+          if-no-files-found: error
+      - name: Sign the package manifest for this host
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
+          mkdir package
+          manifest="package/package-$TARGET.json"
+          digest() { sha256sum < "$1" | cut -d ' ' -f 1; }
+          archive="toolchain-$TARGET.tar.zst"
+          incan="incan-$TARGET"
+          lsp="incan-lsp-$TARGET"
+          archive_sha="$(digest bundle/toolchain.tar.zst)"
+          incan_sha="$(digest bundle/incan)"
+          lsp_sha="$(digest bundle/incan-lsp)"
+          {
+            printf '{"schema_version":1,"release":"%s","target":"%s",\n' "$GITHUB_REF_NAME" "$TARGET"
+            printf '"archive":{"file":"%s","sha256":"%s"},\n' "$archive" "$archive_sha"
+            printf '"incan":{"file":"%s","sha256":"%s"},\n' "$incan" "$incan_sha"
+            printf '"lsp":{"file":"%s","sha256":"%s"}}\n' "$lsp" "$lsp_sha"
+          } > "$manifest"
+          cosign sign-blob --yes --new-bundle-format --bundle "$manifest.sigstore.json" "$manifest"
+          manifest_sha="$(digest "$manifest")"
+          printf '%s %s %s %s %s %s %s %s\n' "$TARGET" "$manifest_sha" \
+            "$archive" "$archive_sha" "$incan" "$incan_sha" "$lsp" "$lsp_sha" > package/host-pins
+      - name: Retain the signed package manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manifest-${{ matrix.target }}
+          path: package
           if-no-files-found: error
 
   # The stamped incan installs the bundle the sign job signed, verifying each signature against the signer it carries,
@@ -298,6 +377,7 @@ jobs:
           key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-${{ github.sha }}
           restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-
       - name: Install the released build seed
+        id: seed
         uses: ./.github/actions/install-build-toolchain
         with:
           target: ${{ matrix.target }}
@@ -307,15 +387,30 @@ jobs:
         with:
           name: signed-bundle-${{ matrix.target }}
           path: ${{ runner.temp }}/signed
+      - name: Fetch the signed host manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-manifest-${{ matrix.target }}
+          path: ${{ runner.temp }}/package
+      - name: Require the bootstrap to verify its host manifest
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          chmod +x "$RUNNER_TEMP/signed/incan"
+          INCAN_HOME="$RUNNER_TEMP/bootstrap-trust" "$RUNNER_TEMP/signed/incan" \
+            toolchain verify "$RUNNER_TEMP/package/package-$TARGET.json"
       - name: Install the signed bundle with its stamped incan and verify the installation
+        timeout-minutes: 330
+        env:
+          SELFBUILD_SEED_SOURCE: ${{ steps.seed.outputs.source }}
         run: |
           # The line is qualified under 65536 open files (#3759). The macOS runner starts a job at 10240, and its
           # kernel ceilings keep the soft limit below 65536, so the step raises the ceilings first and fails at once
           # when the soft limit stays under 32768.
-          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
-          # 3-processor runner carried through the builds.
-          jobs=6
+          # One job per processor on both hosts: more jobs than processors only time-slice the same work, and the
+          # macOS runner has 3 processors and 7 GiB.
           if [ "$RUNNER_OS" = "macOS" ]; then
+            jobs="$(sysctl -n hw.ncpu)"
             sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
             ulimit -n 65536 || true
             limit="$(ulimit -Sn)"
@@ -340,8 +435,38 @@ jobs:
             sampler=$!
             trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
+          env -u INCAN_STDLIB incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
             --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
+      - name: Name the release phase and gates that were running
+        if: always()
+        run: |
+          # A step stopped at its limit leaves its evidence as it was: say which phase and gate held the time.
+          out="$RUNNER_TEMP/release"
+          [ -d "$out" ] || exit 0
+          {
+            if [ -f "$out/receipt.json" ]; then echo "receipt: $(tr -d '\n' < "$out/receipt.json" | cut -c1-400)"; fi
+            for run in "$out"/ci/run.*; do
+              [ -d "$run" ] || continue
+              for log in "$run"/phase-*.log; do
+                [ -f "$log" ] || continue
+                gate="${log##*/phase-}"
+                gate="${gate%.log}"
+                if [ -f "$run/phase-timing-$gate.txt" ]; then state=finished; else state="running or stopped"; fi
+                echo "gate $gate: $state"
+              done
+              if [ -d "$run/oven-tests" ]; then
+                echo "oven tests: $(ls "$run/oven-tests" | grep -c '\.log$') invocation logs started"
+              fi
+              if [ -d "$run/rust-tests" ]; then
+                echo "rust facets: $(ls "$run/rust-tests" | grep -c '\.log$') suite logs started"
+              fi
+              if [ -f "$run/contracts.log" ]; then
+                passed="$(grep -c '^PASS' "$run/contracts.log" || true)"
+                failed="$(grep -c '^FAIL' "$run/contracts.log" || true)"
+                echo "census: $passed PASS and $failed FAIL so far"
+              fi
+            done
+          } | tee "$out/release-progress.txt"
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -356,6 +481,75 @@ jobs:
             ${{ runner.temp }}/release/**/*.txt
             !${{ runner.temp }}/release/**/bakery/**
           if-no-files-found: warn
+
+  publish-packages:
+    name: Publish the qualified package assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, docs]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: workspaces/release/install-incan.sh
+          sparse-checkout-cone-mode: false
+      - name: Fetch signed host bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: signed-bundle-*
+          path: signed
+      - name: Fetch signed package manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-manifest-*
+          path: manifests
+      - name: Assemble package assets and generate the pinned installer
+        env:
+          APPROVED_HOSTS: aarch64-apple-darwin x86_64-unknown-linux-gnu
+        run: |
+          mkdir assets bootstrap
+          read -r -a targets <<< "$APPROVED_HOSTS"
+          for target in "${targets[@]}"; do
+            bundle="signed/signed-bundle-$target"
+            package="manifests/package-manifest-$target"
+            manifest="$package/package-$target.json"
+            IFS= read -r pins < "$package/host-pins"
+            read -r pin_target _ archive _ incan _ lsp _ <<< "$pins"
+            [[ "$pin_target" == "$target" ]]
+            printf '%s\n' "$pins" >> bootstrap/host-pins
+            sources=(toolchain.tar.zst incan incan-lsp)
+            destinations=("$archive" "$incan" "$lsp")
+            for index in "${!sources[@]}"; do
+              source="$bundle/${sources[index]}"
+              destination="assets/${destinations[index]}"
+              mv "$source" "$destination"
+              mv "$source.sigstore.json" "$destination.sigstore.json"
+            done
+            mv "$manifest" "$manifest.sigstore.json" assets/
+          done
+          signer="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
+          sed -e "s|@release_tag@|$GITHUB_REF_NAME|" \
+              -e "s|@release_repository@|$GITHUB_REPOSITORY|" \
+              -e "s|@release_signer@|$signer|" \
+              -e '/^@release_hosts@$/r bootstrap/host-pins' \
+              -e '/^@release_hosts@$/d' workspaces/release/install-incan.sh > bootstrap/install.sh
+          rm bootstrap/host-pins
+          printf '%s\n' "${GITHUB_REF_NAME#v}" > bootstrap/toolchain-version.txt
+      - name: Retain the installer for project-domain deployment and package staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bootstrap
+          path: bootstrap
+          if-no-files-found: error
+      - name: Publish archives, launchers, manifests, and signature bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          options=(--verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${options[@]}" assets/*
 
   docs:
     name: US English and strict docs

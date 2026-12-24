@@ -1,0 +1,146 @@
+//! Choose the cursor and pair storage of a frame's locals from its checked statements.
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+
+use incan_mir_plan_native::PlanType;
+use incan_semantics_core::body_ir::{Body, Operand, OwnershipFact, Rvalue, Statement, StatementKind};
+
+use crate::generators::generator_shape;
+use crate::lists::{is_builtin_iteration, list_parameter_type};
+use crate::pair_generators::observe_pair_slot;
+use crate::tuple_iterators::zip_shape;
+
+/// The local slots whose native storage iteration decides, each one past its local's index.
+#[derive(Default)]
+pub(crate) struct FrameStorage {
+    /// Slots a builtin iteration polls.
+    pub(crate) polls: BTreeSet<i64>,
+    /// Polled slots whose checked initializer moves an owned source.
+    pub(crate) taking: BTreeSet<i64>,
+    /// Slots whose producer or alias lends a generator of pairs.
+    pub(crate) pairs: BTreeSet<i64>,
+}
+
+impl FrameStorage {
+    /// Read every storage choice of one frame. Nested callables have their own storage.
+    pub(crate) fn of(body: &Body) -> Self {
+        let mut pairs = BTreeSet::new();
+        let mut storage = Self::cursors(&body.block.stmts, |statement| {
+            observe_pair_slot(body, &statement.kind, &mut pairs);
+        });
+        storage.pairs = pairs;
+        storage
+    }
+
+    /// Read the slots that the loops of a closure's own frame poll or take.
+    pub(crate) fn of_closure(statements: &[Statement]) -> Self {
+        Self::cursors(statements, |_| {})
+    }
+
+    /// Read only the slots a consuming cursor takes, for a caller that lays out no pair storage.
+    pub(crate) fn taking_slots(body: &Body) -> BTreeSet<i64> {
+        Self::cursors(&body.block.stmts, |_| {}).taking
+    }
+
+    /// Collect each builtin cursor's poll slot, and the moves that initialize one of those slots.
+    fn cursors(statements: &[Statement], mut observe: impl FnMut(&Statement)) -> Self {
+        let mut storage = Self::default();
+        let _: Result<(), Infallible> = visit_frame_statements(statements, &mut |statement| {
+            match &statement.kind {
+                StatementKind::IterNext { iterator, protocol, .. } if is_builtin_iteration(protocol) => {
+                    if let Operand::Place(read) = iterator
+                        && let Some(local) = read.place.local_id()
+                    {
+                        storage.polls.insert(i64::from(local.0) + 1);
+                    }
+                }
+                StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Place(read)),
+                } if read.fact == OwnershipFact::Move => {
+                    storage
+                        .taking
+                        .extend(place.local_id().map(|local| i64::from(local.0) + 1));
+                }
+                _ => {}
+            }
+            observe(statement);
+            Ok(())
+        });
+        let Self { polls, taking, .. } = &mut storage;
+        taking.retain(|local| polls.contains(local));
+        storage
+    }
+
+    /// The storage of the slot that holds a value of type `ty`: the cursor of a loop that takes or polls it, or `ty`
+    /// itself.
+    pub(crate) fn cursor(&self, slot: i64, ty: PlanType) -> Result<PlanType, String> {
+        if self.taking.contains(&slot) {
+            // A checked move preserves an admitted generator or zip carrier's existing ownership. Only an owned list
+            // needs the consuming list cursor representation; borrowed or unsupported carriers cannot supply it.
+            return match ty {
+                PlanType::List(leaf, depth) => Ok(PlanType::ListIntoIter(leaf, depth)),
+                PlanType::Generator(..) | PlanType::ZipIterator(..) => Ok(ty),
+                _ => Err("unsupported Body IR consuming iteration outside an owned list".into()),
+            };
+        }
+        if self.polls.contains(&slot) {
+            Ok(iterator_storage(ty))
+        } else {
+            Ok(ty)
+        }
+    }
+}
+
+/// A builtin cursor keeps a copyable frozen handle, a zip or generator poll reference, or a list view.
+fn iterator_storage(ty: PlanType) -> PlanType {
+    if let PlanType::FrozenCollectionRef(name, arguments) = ty {
+        return PlanType::FrozenCollection(name, arguments);
+    }
+    let ty = zip_shape(&ty).map_or(ty, |(left, right)| PlanType::ZipIteratorMutRef(left, right));
+    match generator_shape(&ty) {
+        Some((leaf, depth)) => PlanType::GeneratorMutRef(leaf, depth),
+        None => list_parameter_type(&ty, false),
+    }
+}
+
+/// Visit a frame's own statements in source order, including both race arms. A closure or generator owns the
+/// statements in its body.
+pub(crate) fn visit_frame_statements<E>(
+    statements: &[Statement],
+    visit: &mut impl FnMut(&Statement) -> Result<(), E>,
+) -> Result<(), E> {
+    for statement in statements {
+        visit(statement)?;
+        match &statement.kind {
+            StatementKind::Assign {
+                rvalue: Rvalue::Match { arms, .. },
+                ..
+            } => {
+                for arm in arms {
+                    visit_frame_statements(&arm.guard_stmts, visit)?;
+                    visit_frame_statements(&arm.body_stmts, visit)?;
+                }
+            }
+            StatementKind::Race { arms, .. } => {
+                for arm in arms {
+                    visit_frame_statements(&arm.body.stmts, visit)?;
+                }
+            }
+            StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
+                visit_frame_statements(&body.stmts, visit)?;
+            }
+            StatementKind::If {
+                then_block, else_block, ..
+            } => {
+                visit_frame_statements(&then_block.stmts, visit)?;
+                if let Some(nested) = else_block {
+                    visit_frame_statements(&nested.stmts, visit)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

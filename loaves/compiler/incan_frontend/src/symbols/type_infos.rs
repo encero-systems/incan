@@ -4,6 +4,7 @@ use super::{
     CallableParam, CanonicalSymbolId, Hash, HashMap, Receiver, ResolvedType, Span, Type, TypeConstraintKey,
     canonical_incan_type_name, resolved_type_contains_rust_path,
 };
+use crate::ownership_metadata::StoredBorrows;
 
 /// Class information
 #[derive(Debug, Clone, serde::Serialize)]
@@ -13,6 +14,13 @@ pub struct ClassInfo {
     pub traits: Vec<String>,
     pub trait_adoptions: Vec<TypeBoundInfo>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: HashMap<String, FieldInfo>,
     /// Constructor defaults keyed by field name, including inherited fields.
     ///
@@ -47,6 +55,13 @@ pub struct ModelInfo {
     pub traits: Vec<String>,
     pub trait_adoptions: Vec<TypeBoundInfo>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: HashMap<String, FieldInfo>,
     pub field_order: Vec<String>,
     pub properties: HashMap<String, PropertyInfo>,
@@ -77,10 +92,16 @@ pub struct NewtypeInfo {
     pub trait_adoptions: Vec<TypeBoundInfo>,
     /// Source-level `@derive(...)` names declared by this newtype.
     pub derives: Vec<String>,
-    /// Canonical builtin names selected by `@rust.derive(...)`.
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the producer classified every native derive and can prove that an omitted derive is absent.
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the `Debug` and `Clone` that the compiler adds to a newtype. The declaring
+    /// module proves them once its declarations are collected; until then the underlying type answers.
+    pub automatic_derives_listed: bool,
     pub method_aliases: HashMap<String, String>,
     pub methods: HashMap<String, MethodInfo>,
     /// All newtype/rusttype method declarations grouped by name for trait-backed overload resolution.
@@ -93,6 +114,43 @@ pub struct NewtypePrimitiveConstraint {
     pub key: TypeConstraintKey,
     pub value: i64,
     pub repr: String,
+    /// Whether a known value is checked at its conversion site.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_known_values: bool,
+}
+
+impl NewtypePrimitiveConstraint {
+    /// Round the integer limit once in the same float carrier used by the generated predicate.
+    pub(crate) fn float_limit(&self) -> f64 {
+        let magnitude = crate::numeric_conversions::nearest_f64(u128::from(self.value.unsigned_abs()));
+        if self.value.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    /// Test the comparison result against this bound. A value unordered with its limit fails the bound.
+    pub(crate) fn accepts_ordering(&self, order: Option<std::cmp::Ordering>) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        matches!(
+            (self.key, order),
+            (TypeConstraintKey::Gt | TypeConstraintKey::Ge, Some(Greater))
+                | (TypeConstraintKey::Lt | TypeConstraintKey::Le, Some(Less))
+                | (TypeConstraintKey::Ge | TypeConstraintKey::Le, Some(Equal))
+        )
+    }
+
+    /// Describe the bound using the terminology shared by diagnostics and the conversion hint.
+    pub(crate) fn requirement(&self) -> String {
+        let comparison = match self.key {
+            TypeConstraintKey::Gt => "greater than",
+            TypeConstraintKey::Ge => "greater than or equal to",
+            TypeConstraintKey::Lt => "less than",
+            TypeConstraintKey::Le => "less than or equal to",
+        };
+        format!("{comparison} {}", self.repr)
+    }
 }
 
 /// Enum information
@@ -116,6 +174,13 @@ pub struct EnumInfo {
     pub value_enum: Option<ValueEnumInfo>,
     /// Names from `@derive(...)` (same vocabulary as models/classes).
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     /// Inherent methods and associated functions declared in the enum body.
     pub methods: HashMap<String, MethodInfo>,
     /// All enum method declarations grouped by name for trait-backed overload resolution.
@@ -366,7 +431,14 @@ pub fn field_renamed_from(field: &crate::ast::FieldDecl) -> Vec<String> {
 pub fn field_renamed_from_lifecycle(
     field: &crate::ast::FieldDecl,
 ) -> Option<incan_semantics_core::body_ir::LifecycleMetadata> {
-    let lifecycle = field.metadata.renamed_from_lifecycle.as_ref()?;
+    checked_rename_lifecycle(field.metadata.renamed_from_lifecycle.as_ref())
+}
+
+/// Keep lifecycle labels as descriptive data without carrying source offsets into publication.
+pub(crate) fn checked_rename_lifecycle(
+    lifecycle: Option<&crate::ast::LifecycleMetadata>,
+) -> Option<incan_semantics_core::body_ir::LifecycleMetadata> {
+    let lifecycle = lifecycle?;
     Some(incan_semantics_core::body_ir::LifecycleMetadata {
         since: lifecycle.since.as_ref().map(|value| value.node.clone()),
         retire_in: lifecycle.retire_in.as_ref().map(|value| value.node.clone()),
@@ -496,6 +568,9 @@ pub struct PropertyInfo {
 /// Method information
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MethodInfo {
+    /// A published method's checked read-time decorator applications in execution order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_decorators: Vec<crate::typechecker::MethodReadDecorator>,
     /// Canonical identity of the source method declaration, when declaration provenance is available.
     pub identity: Option<CanonicalSymbolId>,
     /// Where the method may be called from (#2570).

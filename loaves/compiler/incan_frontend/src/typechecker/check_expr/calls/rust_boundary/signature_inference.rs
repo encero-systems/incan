@@ -6,6 +6,9 @@ use super::{
     map_resolved_type_leaves, numerics, render_resolved_type_as_rust_arg, substitute_resolved_type,
 };
 
+use crate::symbols::render_rust_signature_argument;
+use std::borrow::Cow;
+
 impl TypeChecker {
     /// Return every callable-local Rust inference binder without treating a const value as a type argument.
     pub(in crate::typechecker::check_expr) fn rust_signature_inference_parameters(
@@ -248,6 +251,15 @@ impl TypeChecker {
                 }
             }
             if let ResolvedType::Generic(base, arguments) = leaf {
+                if leaf.stored_callable_signature().is_some() {
+                    return Some(ResolvedType::Generic(
+                        base.clone(),
+                        arguments
+                            .iter()
+                            .map(|argument| self.rust_inference_type(argument, parameters))
+                            .collect(),
+                    ));
+                }
                 let path = self.rust_canonical_path_for_receiver_type(leaf);
                 let canonical = path
                     .as_ref()
@@ -438,7 +450,8 @@ impl TypeChecker {
                 (ResolvedType::Ref(inner) | ResolvedType::RefMut(inner), _) => (inner.as_ref(), &actual),
                 _ => (&target, &actual),
             };
-            self.infer_type_param_bindings(target, actual, &mut bound);
+            let storage = self.rust_callback_binding_storage(sig, &parameter.type_display, argument, actual);
+            self.infer_type_param_bindings(target, &storage, &mut bound);
             self.infer_rust_array_display_bindings(
                 parameter.type_display.as_str(),
                 &render_resolved_type_as_rust_arg(actual),
@@ -476,6 +489,28 @@ impl TypeChecker {
         self.infer_rust_predicate_bindings(sig, &type_parameters, &mut bound);
         self.prefer_borrowed_bindings(sig, &type_parameters, &mut bound);
         bound
+    }
+
+    /// Keep the owned native box a binder receives at its declared native binder, so returned owners and later calls
+    /// close the same storage. A callback whose own storage serves the call, capture-free items included, keeps its
+    /// checked type, and lowering closes the binder at that storage. No equal-signature binder is rewritten by analogy.
+    fn rust_callback_binding_storage<'a>(
+        &self,
+        signature: &RustFunctionSig,
+        parameter: &str,
+        argument: &CallArg,
+        actual: &'a ResolvedType,
+    ) -> Cow<'a, ResolvedType> {
+        if !matches!(actual, ResolvedType::Function(..))
+            || self.rust_bound_callable_type(signature, parameter).is_none()
+        {
+            return Cow::Borrowed(actual);
+        }
+        let Some((send, sync)) = self.native_callback_box(signature, parameter, Self::call_arg_expr(argument)) else {
+            return Cow::Borrowed(actual);
+        };
+        let storage = incan_semantics_core::native_callable_storage(send, sync);
+        Cow::Owned(ResolvedType::Generic(storage.into(), vec![actual.clone()]))
     }
 
     /// Infer type and const binders inside a Rust fixed-array display from an exact concrete array display.
@@ -574,7 +609,7 @@ impl TypeChecker {
         let substitutions = bound
             .iter()
             .filter(|(_, ty)| !matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer))
-            .map(|(name, ty)| (name.as_str(), render_resolved_type_as_rust_arg(ty)))
+            .map(|(name, ty)| (name.as_str(), render_rust_signature_argument(ty)))
             .collect();
         self.rust_signature_projections(Self::specialize_rust_signature(sig, &substitutions, owner))
     }
@@ -595,10 +630,12 @@ impl TypeChecker {
     /// `&T` instantiated with source text borrows its owned String carrier instead of being reclassified as an
     /// unsized string.
     ///
-    /// A display that names a nominal carrier key resolves through the active module's bindings, which the cache key
-    /// does not hold, so it bypasses the cache.
+    /// Displays naming a nominal carrier or a qualified provider resolve through the active module's bindings.
+    /// The cache key does not identify that scope, so those displays bypass the cache.
     pub(crate) fn native_rust_signature_type(&self, display: &str, owner: &str) -> ResolvedType {
-        if display.contains(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX) {
+        if display.contains(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+            || display.contains(crate::typechecker::PUBLIC_LIBRARY_TYPE_PREFIX)
+        {
             return self.resolve_native_rust_signature_type(display, owner);
         }
         let key = (display.to_owned(), owner.to_owned());
@@ -608,10 +645,12 @@ impl TypeChecker {
         let (resolved, memo) = crate::typechecker::rust_record_reads::RustReadMemo::capture(self, || {
             self.resolve_native_rust_signature_type(display, owner)
         });
-        self.native_queries
-            .native_signature_types
-            .borrow_mut()
-            .insert(key, memo);
+        if memo.admitted() {
+            self.native_queries
+                .native_signature_types
+                .borrow_mut()
+                .insert(key, memo);
+        }
         resolved
     }
 
@@ -641,9 +680,7 @@ impl TypeChecker {
             return ResolvedType::RustPath("str".into());
         }
         // A compiled Incan library's source-named layouts keep their Incan types.
-        if let Some(source) = crate::typechecker::rust_signatures::compiled_layout_carrier_key(display)
-            .and_then(|key| self.resolved_source_from_carrier_key(key))
-        {
+        if let Some(source) = self.resolved_source_from_rust_carrier(display) {
             return source;
         }
         if display.starts_with("dyn ")
@@ -846,6 +883,14 @@ impl TypeChecker {
         } else {
             result
         };
+        let native_path = Self::normalize_rust_namespace_path(path);
+        let executable_path = self
+            .loaves
+            .rust_abi_origin(native_path)
+            .and_then(|item| {
+                incan_lang::interop::metadata::rust_function_bridge_path(&item.defining_library, item.definition_path())
+            })
+            .unwrap_or(native_path);
         self.type_info.rust.checked_calls.insert(
             span,
             crate::typechecker::type_info::RustCheckedCall {
@@ -853,7 +898,7 @@ impl TypeChecker {
                 source_type_parameters: self.native_call_type_parameters(),
                 signature_loans: Self::native_signature_loan_identities(signature),
                 receiver_adjustments: Vec::new(),
-                path: path.trim_start_matches("rust::").to_owned(),
+                path: executable_path.to_owned(),
                 type_arguments: arguments,
                 parameters,
                 return_type: result,
@@ -905,21 +950,14 @@ impl TypeChecker {
         if self.type_info.rust.native_return_consumers.contains(&span) {
             return;
         }
-        let normalized = rust_return_type.replace(' ', "");
-        let is_borrowed_str = normalized == "&str" || (normalized.starts_with("&'") && normalized.ends_with("str"));
-        let target = if is_borrowed_str && matches!(incan_ret, ResolvedType::Str) {
-            Some(("String", ResolvedType::Str))
-        } else {
-            let is_borrowed_bytes =
-                normalized == "&[u8]" || (normalized.starts_with("&'") && normalized.ends_with("[u8]"));
-            if is_borrowed_bytes && matches!(incan_ret, ResolvedType::Bytes) {
-                Some(("Vec<u8>", ResolvedType::Bytes))
-            } else {
-                None
-            }
-        };
-        let Some((rust_target_type, target_type)) = target else {
+        let normalized = incan_lang::interop::strip_rust_borrow_lifetimes(rust_return_type);
+        let Some((false, inner)) = Self::rust_display_borrow_kind(&normalized) else {
             return;
+        };
+        let (rust_target_type, target_type) = match (inner.replace(' ', "").as_str(), incan_ret) {
+            ("str", ResolvedType::Str) => ("String", ResolvedType::Str),
+            ("[u8]", ResolvedType::Bytes) => ("Vec<u8>", ResolvedType::Bytes),
+            _ => return,
         };
         self.type_info.rust.return_coercions.insert(
             span,

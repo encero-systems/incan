@@ -8,12 +8,17 @@ use super::{
 };
 
 impl TypeChecker {
-    /// Collect concrete declarations first, then resolve aliases and partials in dependency order.
-    ///
-    /// Aliases may target partials and partials may target aliases, so two fixed phases are insufficient. Retrying
-    /// unresolved projections to a fixed point preserves forward references without guessing through source names.
-    /// Anything still unresolved after a no-progress pass is collected once so the normal unknown-target diagnostics
-    /// remain authoritative (and the declaration validator can additionally report cycles).
+    /// Make the current module's written bindings available before native imports are settled. Signature
+    /// inference and body checking run in the ordinary program pipeline once both languages have declared
+    /// their items.
+    pub fn collect_written_declarations(&mut self, program: &Program) {
+        self.collect_declarations_for_check(&program.declarations);
+        self.resolve_forward_type_references(&program.declarations);
+        self.record_source_declaration_identities(program);
+    }
+
+    /// Collect concrete declarations before resolving projections in dependency order. Forward class parents
+    /// are collected before the class that needs their layout.
     pub(super) fn collect_declarations_for_check(&mut self, declarations: &[Spanned<Declaration>]) {
         let mut classes = None;
         let mut collected_forward = HashSet::new();
@@ -41,34 +46,7 @@ impl TypeChecker {
             self.collect_declaration(decl);
         }
 
-        let mut pending = declarations
-            .iter()
-            .filter(|decl| matches!(decl.node, Declaration::Alias(_) | Declaration::Partial(_)))
-            .collect::<Vec<_>>();
-        while !pending.is_empty() {
-            let mut deferred = Vec::new();
-            let mut made_progress = false;
-            for decl in pending {
-                let target = match &decl.node {
-                    Declaration::Alias(alias) => &alias.target.segments,
-                    Declaration::Partial(partial) => &partial.target.segments,
-                    _ => unreachable!("pending projection declarations contain only aliases and partials"),
-                };
-                if self.alias_target_symbol_kind(target).is_some() {
-                    self.collect_declaration(decl);
-                    made_progress = true;
-                } else {
-                    deferred.push(decl);
-                }
-            }
-            if !made_progress {
-                for decl in deferred {
-                    self.collect_declaration(decl);
-                }
-                break;
-            }
-            pending = deferred;
-        }
+        self.collect_projection_declarations(declarations);
     }
 
     /// Collect unvisited local bases from oldest to nearest before collecting their derived class. A cycle provides
@@ -105,11 +83,11 @@ impl TypeChecker {
         self.current_module_public_declarations.contains(name)
     }
 
-    /// Check a program and return errors if any.
+    /// Check a parsed program and publish its verified lowering inputs.
     ///
-    /// Runs the two-pass type-checking algorithm:
-    /// 1. **Collect**: register all type/function declarations in the symbol table.
-    /// 2. **Check**: validate bodies, expressions, and cross-references.
+    /// Collect declarations and prepare their checked signatures, then check bodies against those declarations.
+    /// Settle cross-body obligations and diagnostics before publishing nominal and native storage facts. A successful
+    /// check completes the owner graph frames, then settles stored callable contracts at this entry point.
     ///
     /// ## Parameters
     ///
@@ -128,7 +106,13 @@ impl TypeChecker {
         let preserve_dependency_semantics = std::mem::take(&mut self.dependency_semantics_pending);
         let result = self.check_program_internal(program, preserve_dependency_semantics);
         self.clear_nominal_identity_cache();
-        result
+        result?;
+        let (_, diagnostics) = super::StoredCallableContracts::settle([self.type_info.stored_callable_evidence()]);
+        if diagnostics.is_empty() {
+            Ok(())
+        } else {
+            Err(diagnostics.into_iter().map(|(_, error)| error).collect())
+        }
     }
 
     /// Return the actual entries performed by the most recent program activation. The observation does not retain
@@ -188,6 +172,7 @@ impl TypeChecker {
             )
             .entered();
             self.record_source_declaration_identities(program);
+            self.check_declaration_rename_facts(program);
         }
         {
             let _trace = tracing::trace_span!(
@@ -250,6 +235,10 @@ impl TypeChecker {
         self.body_enclosing_observations.clear();
         self.check_work = CheckWork::default();
         self.body_checks.clear();
+        self.record_positions.pending.clear();
+        self.record_positions.types.clear();
+        self.record_positions.source.clear();
+        self.record_positions.module_members.clear();
         self.checked_bodies.clear();
         self.checked_declarations.clear();
         self.produced_declaration_records.clear();
@@ -257,6 +246,7 @@ impl TypeChecker {
         self.selected_declaration_records.clear();
         self.produced_local_records.clear();
         self.callable_scope_layouts.clear();
+        self.callable_source_positions.take();
         self.local_record_refusals.clear();
         self.selected_local_records.clear();
         self.selected_final_records.clear();
@@ -270,6 +260,7 @@ impl TypeChecker {
         self.refused_ownership_authorities.clear();
         self.diagnostic_owner_ranges.clear();
         self.body_open_diagnostics.clear();
+        self.open_match_values.clear();
         self.visibility_point = VisibilityPoint::Collecting;
         self.checking_nominal_scope.get_mut().take();
         self.validate_source_type_names = false;
@@ -279,17 +270,17 @@ impl TypeChecker {
         self.source_type_declaration_names = Self::collect_source_type_declaration_names(&program.declarations);
         self.source_type_alias_names = Self::collect_source_type_alias_names(&program.declarations);
         self.const_decls.clear();
-        self.static_decls.clear();
+        self.local_static_declarations.clear();
         self.local_function_decls.clear();
         self.receiver_plan_inputs = Default::default();
         self.current_module_function_symbols.clear();
         self.rejected_member_bindings.clear();
         self.warned_public_c_abi_raw_call_owners.clear();
-        self.static_decl_positions.clear();
         self.const_eval_state.clear();
         self.const_eval_cache.clear();
         self.type_info = TypeCheckInfo::default();
-        self.view_type_cache.get_mut().clear();
+        *self.view_type_cache.get_mut() = Default::default();
+        *self.rust_public_path_inventory.get_mut() = Default::default();
         if preserve_dependency_semantics {
             self.type_info
                 .declarations
@@ -301,9 +292,11 @@ impl TypeChecker {
                 .clone_from(&self.dependency_const_witnesses);
         } else {
             self.constructor_defaults.clear();
+            self.private_storage.clear_dependencies();
             self.dependency_input_contracts.clear();
         }
         self.type_info.declarations.record_package_identity = self.record_package_identity.clone();
+        self.type_info.declarations.record_identity_absence = self.record_identity_absence;
         self.warnings.clear();
         self.errors.clear();
         self.pending_uncopyable_dict_lookups.clear();
@@ -337,6 +330,7 @@ impl TypeChecker {
             self.public_library_type_identities.clear();
             self.transitive_pub_traits.clear();
             self.cached_pub_libraries.clear();
+            self.registered_libraries.forget();
             self.foreign_pub_type_remappings.clear();
             self.pub_library_declaration_scopes.clear();
         }
@@ -367,8 +361,7 @@ impl TypeChecker {
 
         // First pass: collect concrete declarations, then aliases and partials after their possible targets are
         // available. Signatures that named a type declared further down the module now resolve to it (#1780).
-        self.collect_declarations_for_check(&program.declarations);
-        self.resolve_forward_type_references(&program.declarations);
+        self.collect_written_declarations(program);
         self.record_local_nominal_type_param_bounds(&program.declarations);
         // Every declaration is collected, so the signatures' hashed type parameters can be inferred before any body
         // or call is checked (#1758).
@@ -378,7 +371,8 @@ impl TypeChecker {
         self.finalize_supertrait_graph();
         self.merge_supertrait_requires_into_traits();
         self.settle_method_scopes(&program.declarations);
-        self.validate_static_dependencies();
+        self.settle_stored_borrows(&program.declarations);
+        self.settle_newtype_derives(&program.declarations);
         self.collect_testing_fixture_names(program);
         // Every signature is collected, so the function-typed parameters and returns that hold capturing closures
         // can be decided before any call or body is checked (#1561).
@@ -412,12 +406,15 @@ impl TypeChecker {
             })
             .map(|(name, identity)| (name.clone(), identity.clone()))
             .collect();
+        self.index_record_type_keys();
     }
 
     /// Check constants before other declarations, then settle argument ownership and deferred dictionary refusals.
     /// Source-name validation is active across both passes and remains active until native declarations are checked.
     /// A settled diagnostic that cannot be stored or published fails the check with an internal compiler error.
     pub(super) fn check_program_declaration_bodies(&mut self, program: &Program) {
+        let mut positions =
+            super::diagnostic_values::DiagnosticPositions::new(program, self.symbols.declaration_origin());
         // Second pass: check consts first so their resolved types are available to later checks.
         self.validate_source_type_names = true;
         self.borrow_spellings_examined.clear();
@@ -434,10 +431,10 @@ impl TypeChecker {
                         continue;
                     };
                     self.visibility_point = VisibilityPoint::BeforeDeclaration(decl.span);
-                    self.check_reused_function(program, function, decl.span);
+                    self.check_reused_function(&mut positions, function, decl.span);
                     self.visibility_point = VisibilityPoint::AfterDeclaration(decl.span);
                 } else {
-                    self.check_environment_record_declaration(program, decl);
+                    self.check_environment_record_declaration(&mut positions, decl);
                 }
             }
         }
@@ -447,10 +444,10 @@ impl TypeChecker {
             self.refuse_copying_dict_lookups_of_uncopyable_values();
             Ok(())
         } else {
-            self.settle_body_checks(program)
+            self.settle_body_checks(&mut positions)
         };
         #[cfg(not(test))]
-        let settled = self.settle_body_checks(program);
+        let settled = self.settle_body_checks(&mut positions);
         // A diagnostic that cannot be stored or published is the compiler's own inconsistency, never the program's,
         // so it fails the check as an internal compiler error instead of a source diagnostic.
         if let Err(fault) = settled {
@@ -482,7 +479,7 @@ impl TypeChecker {
         if let Some(body) = self.type_info.reused_callable_bodies.remove(&span) {
             self.type_info
                 .reused_callable_contexts
-                .retain(|(_, owner, _)| Some(owner) != body.canonical.as_ref());
+                .retain(|(_, owner, _)| Some(owner) != body.body.canonical.as_ref());
         }
     }
 
@@ -513,8 +510,9 @@ impl TypeChecker {
     /// Resolve final destination and artifact demands, retain warnings, and publish only after fatal diagnostics are
     /// absent. Publication's own demands are validated again before the checked result is accepted.
     pub(super) fn finish_program_check(&mut self, program: &Program) -> Result<(), Vec<CompileError>> {
+        self.validate_static_dependencies(program);
         if self.loaves.keys().next().is_some() {
-            for (name, identity) in &self.public_library_type_identities {
+            for (name, identity) in self.public_library_type_identities.iter() {
                 if identity.selected_provider.is_none()
                     && matches!(
                         identity.canonical.as_ref().map(|identity| &identity.origin),
@@ -563,9 +561,11 @@ impl TypeChecker {
     /// Publish the checked module-scope nominal and native identity tables Body IR reads, once the module is checked.
     pub(super) fn publish_checked_nominal_scope(&mut self) {
         self.type_info.declarations.named_type_identities = self.take_checked_nominal_type_identities();
+        self.type_info.publish_adopted_defaults();
         self.type_info.declarations.body_ir_native_type_identities = self.checked_native_nominal_type_identities();
         self.type_info.body_ir_runtime_types = self.checked_body_ir_runtime_types();
         self.type_info.rust.item_public_paths = self.checked_rust_item_public_paths();
         self.type_info.rust.owner_parameters = self.checked_rust_owner_parameters();
+        self.index_record_type_keys();
     }
 }

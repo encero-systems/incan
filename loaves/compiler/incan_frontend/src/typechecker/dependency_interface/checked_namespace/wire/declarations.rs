@@ -12,17 +12,21 @@ use crate::api_metadata::{
 };
 use crate::library_manifest::{
     CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
-    CanonicalIdentitySpanExport, EnumValueExport, EnumValueTypeExport, FieldExport, ImplementationAssociatedTypeExport,
+    CanonicalIdentitySpanExport, ClassExport, ConstExport, EnumExport, EnumValueExport, EnumValueTypeExport,
+    EnumVariantAliasExport, EnumVariantExport, FieldExport, FieldRequirementExport, ImplementationAssociatedTypeExport,
     ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport,
-    MadePrivateExport, MemberVisibilityExport, NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection,
-    NewtypeConstraintExport, NewtypeConstraintKeyExport, NominalTypeOriginExport, OwnershipExport,
-    ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
-    PresetModelFieldExport, PresetValueExport, ReceiverExport, TypeAliasExport, TypeBoundExport, TypeParamExport,
-    TypeRef,
+    MadePrivateExport, MadePrivateTypeExport, MemberVisibilityExport, MethodExport, MethodReadDecoratorExport,
+    ModelExport, NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection, NewtypeConstraintExport,
+    NewtypeConstraintKeyExport, NewtypeExport, NominalTypeOriginExport, OwnershipExport, ParamDefaultCallArgExport,
+    ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
+    PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport, PresetModelFieldExport,
+    PresetValueExport, PropertyExport, ReceiverExport, StaticExport, TraitExport, TypeAliasExport, TypeBoundExport,
+    TypeParamExport, TypeRef,
 };
 use crate::loaf_index::LoafIdentity;
-use crate::ownership_metadata::{AccessMode, OwnershipContract, ResultDependency, SourceSlot, TypeComponent};
+use crate::ownership_metadata::{
+    AccessMode, OwnershipContract, ResultDependency, SourceSlot, StoredBorrows, TypeComponent,
+};
 use crate::typechecker::ownership_contracts::defaults::DefaultValue;
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::body_ir::LifecycleMetadata;
@@ -67,3 +71,54 @@ macro_rules! tuple_model {
 }
 
 include!("projection.rs");
+
+impl Project for incan_semantics_core::SemanticRegistrySubjectKind {
+    /// Keep a stable discriminator for each checked subject kind.
+    fn project(&self) -> Cell {
+        Cell::Unsigned(match self {
+            Self::Function => 0,
+            Self::Method => 1,
+            Self::CompilationUnit => 2,
+            Self::Package => 3,
+        })
+    }
+
+    /// Refuse a discriminator this compiler does not recognize.
+    fn restore(cell: Cell) -> Result<Self, String> {
+        match cell {
+            Cell::Unsigned(0) => Ok(Self::Function),
+            Cell::Unsigned(1) => Ok(Self::Method),
+            Cell::Unsigned(2) => Ok(Self::CompilationUnit),
+            Cell::Unsigned(3) => Ok(Self::Package),
+            _ => Err("unknown checked namespace registry subject".to_owned()),
+        }
+    }
+}
+
+impl Project for MethodReadDecoratorExport {
+    /// Preserve the canonically selected target, checked arguments, and result in declaration order.
+    fn project(&self) -> Cell {
+        Cell::Tuple(vec![
+            self.target.project(),
+            self.type_arguments.project(),
+            self.result.project(),
+            self.result_dependency.project(),
+        ])
+    }
+
+    /// Restore one application without resolving a decorator from its printed spelling.
+    fn restore(value: Cell) -> Result<Self, String> {
+        let Cell::Tuple(parts) = value else {
+            return Err("expected checked method read decorator tuple".into());
+        };
+        let [target, type_arguments, result, result_dependency] = parts
+            .try_into()
+            .map_err(|_| "checked method read decorator needs four values")?;
+        Ok(Self {
+            target: Project::restore(target)?,
+            type_arguments: Project::restore(type_arguments)?,
+            result: Project::restore(result)?,
+            result_dependency: Project::restore(result_dependency)?,
+        })
+    }
+}

@@ -1,0 +1,9 @@
+[project]
+name = "describe_imported_registry"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+owner = { path = "deps/catalog" }

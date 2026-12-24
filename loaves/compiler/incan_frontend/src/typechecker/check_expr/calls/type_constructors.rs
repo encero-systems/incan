@@ -3,7 +3,7 @@
 use super::{
     CallArg, DeriveId, Expr, HashSet, IdentKind, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
     RustFieldInfo, RustFunctionSig, RustTypeInfo, Span, Spanned, TraitId, Type, TypeChecker, TypeInfo, derives, errors,
-    substitute_resolved_type, traits,
+    traits,
 };
 
 impl TypeChecker {
@@ -63,40 +63,17 @@ impl TypeChecker {
         }
 
         let errors_before_constructor = self.errors.len();
-        let constructor_ty = match type_info {
-            TypeInfo::Model(model) => {
-                let mut fields = model.fields.clone();
-                if let Some((_, type_bindings)) = &explicit_context {
-                    for field in fields.values_mut() {
-                        field.ty = substitute_resolved_type(&field.ty, type_bindings);
-                    }
-                }
-                self.check_model_or_class_constructor_call(
-                    type_name,
-                    display_name,
-                    &fields,
-                    &model.field_order,
-                    args,
-                    span,
-                )
-            }
-            TypeInfo::Class(class) => {
-                let mut fields = class.fields.clone();
-                if let Some((_, type_bindings)) = &explicit_context {
-                    for field in fields.values_mut() {
-                        field.ty = substitute_resolved_type(&field.ty, type_bindings);
-                    }
-                }
-                self.check_model_or_class_constructor_call(
-                    type_name,
-                    display_name,
-                    &fields,
-                    &class.field_order,
-                    args,
-                    span,
-                )
-            }
-            _ => ResolvedType::Unknown,
+        let constructor_ty = if let Some(fields) = self.select_constructor_fields(type_info, args) {
+            self.check_model_or_class_constructor_call(
+                type_name,
+                display_name,
+                fields,
+                explicit_context.as_ref().map(|(_, bindings)| bindings),
+                args,
+                span,
+            )
+        } else {
+            ResolvedType::Unknown
         };
         if self.errors.len() == errors_before_constructor && args.is_empty() {
             self.retain_body_ir_defaulted_module_class(type_info, span);
@@ -366,61 +343,6 @@ impl TypeChecker {
             return result;
         }
         ResolvedType::RustPath(path.to_string())
-    }
-
-    /// Type-check a Rust type-shaped constructor when metadata is unavailable but source names every field.
-    ///
-    /// Metadata is still required for positional construction because field order must come from Rust. Named source
-    /// arguments already carry the field names, so this path can preserve IncQL/Substrait-style protobuf
-    /// constructors without emitting invalid tuple calls.
-    pub(super) fn check_metadata_free_rust_named_field_constructor_call(
-        &mut self,
-        path: &str,
-        args: &[CallArg],
-        span: Span,
-    ) -> ResolvedType {
-        let mut provided = HashSet::new();
-        let mut has_shape_error = false;
-        let mut emitted_metadata_error = false;
-
-        for arg in args {
-            match arg {
-                CallArg::Named(field_name, expr) => {
-                    self.check_expr(expr);
-                    if !provided.insert(field_name.node.clone()) {
-                        self.errors.push(errors::duplicate_constructor_field(
-                            path,
-                            field_name.node.as_str(),
-                            field_name.span,
-                        ));
-                        has_shape_error = true;
-                    }
-                }
-                CallArg::Positional(expr) => {
-                    self.check_expr(expr);
-                    if !emitted_metadata_error {
-                        self.errors
-                            .push(errors::rust_constructor_metadata_unavailable(path, span));
-                        emitted_metadata_error = true;
-                    }
-                    has_shape_error = true;
-                }
-                CallArg::PositionalUnpack(expr) | CallArg::KeywordUnpack(expr) => {
-                    self.check_expr(expr);
-                    if !emitted_metadata_error {
-                        self.errors
-                            .push(errors::rust_constructor_metadata_unavailable(path, span));
-                        emitted_metadata_error = true;
-                    }
-                    has_shape_error = true;
-                }
-            }
-        }
-
-        if !has_shape_error {
-            return ResolvedType::RustPath(path.to_string());
-        }
-        ResolvedType::Unknown
     }
 
     /// Validate one Rust import call and record its callable semantics when validation succeeds. Synchronous safe

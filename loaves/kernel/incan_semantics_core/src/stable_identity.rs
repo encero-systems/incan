@@ -73,8 +73,8 @@ impl StableIdentityProjection {
     }
 
     /// Resolve a nominal type through its retained checked binding, keeping ordinary unbound type names literal.
-    pub fn type_name(&self, name: &str, bindings: &BTreeMap<String, CanonicalSymbolId>) -> Option<String> {
-        if let Some(identity) = bindings.get(name) {
+    pub fn type_name(&self, name: &str, bindings: &dyn crate::body_ir::NominalLookup) -> Option<String> {
+        if let Some(identity) = bindings.binding(name) {
             return Some(self.declaration(identity)?.render_compact());
         }
         (!name.starts_with(crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX)).then(|| name.to_owned())
@@ -118,6 +118,11 @@ pub struct StableDeclarationContext {
 pub struct DeclarationSignature(String);
 
 impl DeclarationSignature {
+    /// Restore a signature already selected by the checker from a versioned declaration encoding.
+    pub(crate) fn from_wire(spelling: String) -> Self {
+        Self(spelling)
+    }
+
     /// The canonical rendering.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -433,6 +438,11 @@ mod tests {
             StableDeclarationId::from_canonical(&two_arguments, signature([&str_type, &str_type], &result), None),
         );
         assert_ne!(with.0, with.1, "the signature separates them");
+        assert_ne!(
+            with.0.as_ref().map(crate::encode_emitted_symbol),
+            with.1.as_ref().map(crate::encode_emitted_symbol),
+            "the two source overloads must publish distinct native names"
+        );
     }
 
     /// Renaming a parameter does not produce a different declaration, so names must stay out of the signature.
@@ -454,13 +464,29 @@ mod tests {
         Ok(())
     }
 
-    /// A differing parameter type is a differing declaration; a differing return type is too.
+    /// Parameter and return types distinguish declarations. Callback storage preserves the checked callback shape.
     #[test]
-    fn signature_tracks_types_in_both_positions() {
+    fn signature_tracks_types_in_both_positions() -> Result<(), Box<dyn std::error::Error>> {
         let str_type = IncanType::Primitive(IncanPrimitiveType::Str);
         let int_type = IncanType::Primitive(IncanPrimitiveType::Int);
         assert_ne!(signature([&str_type], &int_type), signature([&int_type], &int_type));
         assert_ne!(signature([&str_type], &int_type), signature([&str_type], &str_type));
+
+        let callback = crate::types::function_type(Vec::new(), int_type.clone());
+        let source = signature([&callback], &str_type).ok_or("missing checked callback signature")?;
+        for storage in [
+            crate::OWNED_CALLABLE_STORAGE,
+            crate::MUTABLE_CALLABLE_STORAGE,
+            crate::BORROWING_CALLABLE_STORAGE,
+            crate::NATIVE_LOCAL_CALLABLE_STORAGE,
+            crate::NATIVE_SEND_CALLABLE_STORAGE,
+            crate::NATIVE_SYNC_CALLABLE_STORAGE,
+            crate::NATIVE_SEND_SYNC_CALLABLE_STORAGE,
+        ] {
+            let stored = crate::types::generic(storage.to_string(), vec![callback.clone()]);
+            assert_eq!(signature([&stored], &str_type).as_ref(), Some(&source));
+        }
+        Ok(())
     }
 
     /// The rendering is persisted and compared across edits, so it must carry no offset at all.

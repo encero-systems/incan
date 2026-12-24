@@ -111,8 +111,10 @@ pub def verify_alpha_request_routes(before: Dict[str, int], after: Dict[str, int
     module = "direct module lone_gamma"
     whole = after.get(module, 0) - before.get(module, 0)
     assert whole in [0, 1], f"whole gamma contributed {whole} times"
+    # A request lowers through the prepared frames: the stable sibling returns with its module's page, as the carried
+    # helper does. The page is opened once per module per request, and neither member is lowered again.
     for route_expectation in [
-        ("admitted", carried, 1), ("direct", carried, 0), ("admitted", stable, 0), ("direct", stable, 1),
+        ("admitted", carried, 1), ("direct", carried, 0), ("admitted", stable, 1), ("direct", stable, 0),
     ]:
         route, member, expected = route_expectation
         label = f"{route} ordinary {member}"
@@ -166,7 +168,7 @@ def gamma_helper_body() -> str:
     """Keep the helper's semantic body identical when its sibling is removed."""
     return (
         "pub def lone_gamma_two(value: int) -> int:\n"
-        + "    add: (int) -> int = (offset) => value + offset\n"
+        + "    add: Callable[(int) -> int] = (offset) => value + offset\n"
         + '    return add(value + len(" ".join(["a", "b", "c"][:value + 1])))\n'
     )
 

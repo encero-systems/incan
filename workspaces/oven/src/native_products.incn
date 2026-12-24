@@ -1,0 +1,72 @@
+"""Take a governed compiler's products out of its scratch, so that it can no longer reach them."""
+
+from rust::std::fs import metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from files import make_directory
+from publication import place
+
+
+pub def verify_native_product(path: Path) -> Result[None, str]:
+    """Only regular files and directories can leave the untrusted compiler's scratch directory."""
+    if path.is_symlink():
+        return Err(f"native compiler output is a symbolic link: {path.0}")
+    if path.is_dir():
+        for item in io_result(path.iterdir())?:
+            verify_native_product(item)?
+    elif not path.is_file():
+        return Err(f"native compiler output is not a regular file: {path.0}")
+    return Ok(None)
+
+
+pub def publish_native_product(product: Path, destination: Path) -> Result[None, str]:
+    """
+    Move a verified product to its destination. A macro can keep a second name for a file in the scratch that stays
+    between compiles, and could change the file by that name after its digest is recorded. Such a file is replaced
+    at its destination, which the macro cannot reach, by a copy that has one name.
+    """
+    verify_native_product(product)?
+    place(product, destination)?
+    return separate(destination)
+
+
+pub def publish_native_report(report: Path, destination: Path) -> Result[None, str]:
+    """Publish completed report files, keeping the request's existing admission directory.
+
+    Lowering already wrote admission notes before the native handoff copied the report. The native compiler
+    returns that copy completed: each returned note replaces its corresponding file, and a note it withdrew, such as a
+    module's complete note that became partial, leaves the request's directory too.
+    """
+    for path in io_result(report.iterdir())?:
+        target = destination.joinpath(path.name())
+        if path.name() == "admissions":
+            if path.is_symlink() or not path.is_dir():
+                return Err(f"native admission report is not an ordinary directory: {path.0}")
+            make_directory(target)?
+            mut returned: set[str] = set()
+            for note in io_result(path.iterdir())?:
+                if not note.is_file():
+                    return Err(f"native admission note is not a regular file: {note.0}")
+                returned.add(note.name())
+                publish_native_product(note, target.joinpath(note.name()))?
+            for published in io_result(target.iterdir())?:
+                if published.name() not in returned:
+                    io_result(published.unlink())?
+        elif path.is_file():
+            publish_native_product(path, target)?
+    return Ok(None)
+
+
+def separate(published: Path) -> Result[None, str]:
+    """Replace every published file that still has another name with a copy of its own."""
+    if published.is_dir():
+        for item in io_result(published.iterdir())?:
+            separate(item)?
+        return Ok(None)
+    names = metadata(published.0).map((found) => found.nlink()).map_err((error) => f"{published.0}: {error}")?
+    if names == 1:
+        return Ok(None)
+    alone = published.parent().joinpath(f"{published.name()}.alone")
+    _ = io_result(published.copy(alone, follow_symlinks=false, preserve_metadata=true))?
+    return place(alone, published)

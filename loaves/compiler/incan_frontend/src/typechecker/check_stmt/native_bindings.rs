@@ -168,8 +168,10 @@ impl TypeChecker {
     /// the end of the statement holding the read refuses a binding it left open (#2481).
     pub(in crate::typechecker) fn mark_open_rust_generic_binding_read(&mut self, name: &str, span: Span) {
         let block = self.statement_blocks.current;
-        for binding in &mut self.open_rust_generic_bindings {
-            if binding.name == name {
+        for index in 0..self.open_rust_generic_bindings.len() {
+            if self.open_rust_generic_bindings[index].name == name {
+                self.candidate_index_write(|checker| &mut checker.open_rust_generic_bindings, index);
+                let binding = &mut self.open_rust_generic_bindings[index];
                 binding.read_in.get_or_insert(block);
                 if !binding.active_reads.contains(&span) {
                     binding.active_reads.push(span);

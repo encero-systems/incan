@@ -183,6 +183,8 @@ pub enum RvalueKind {
     PointerOffset(Operand, Operand),
     /// Observe an address for a null guard without permitting integer-to-pointer construction.
     PointerAddress(Operand),
+    /// Construct the defining generic struct at the destination's checked type arguments.
+    OpenModel(String, Vec<Operand>),
 }
 
 /// Effect-free static data in source order. A nested aggregate retains its exact plan carrier.
@@ -273,6 +275,10 @@ pub enum CalleeKind {
     Foreign(ForeignFunction),
     /// A declaring Loaf's guarded callback accessor and the closed consumer helper it invokes.
     LinkedStaticMethod(String, String),
+    /// The stable accessor name, checked ShapeInfo layout and immutable declaration table.
+    ShapeMetadata(String, i64, crate::shape_metadata::SharedShape),
+    /// Invoke a call-only lending environment through its native FnMut receiver.
+    CallLendingClosure(Vec<PlanType>),
 }
 
 /// One target-verified C function with its exact symbol, explicit library, and native signature.
@@ -362,6 +368,8 @@ pub struct FieldMetadata {
     pub position: i64,
     pub default_is_empty: bool,
     pub stored_type: Option<String>,
+    /// Why a source type's owning namespace could not supply a stored selector.
+    pub stored_identity_absence: Option<String>,
     pub alias: Option<String>,
     pub description: Option<String>,
     pub type_name: String,
@@ -454,6 +462,7 @@ crate::structural_debug!(
     position,
     default_is_empty,
     stored_type,
+    stored_identity_absence,
     alias,
     description,
     type_name,

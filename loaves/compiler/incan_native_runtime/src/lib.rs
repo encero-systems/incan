@@ -22,8 +22,13 @@ mod frozen_collections;
 mod frozen_text;
 mod generators;
 mod generic_decorators;
+mod initialization_claims;
 mod integer_helpers;
+mod list_views;
+#[cfg(test)]
+mod list_views_tests;
 mod lists;
+mod loop_views;
 mod model_values;
 mod newtype_hooks;
 mod numerics;
@@ -31,7 +36,9 @@ mod panic_hook;
 mod pattern_assertions;
 mod race;
 mod raises_assertions;
+mod seed_calls;
 mod static_collections;
+mod static_loans;
 mod statics;
 mod strings;
 mod text_codecs;
@@ -40,6 +47,13 @@ mod tuple_iterators;
 mod validation_errors;
 
 use std::io::Write;
+
+pub use loop_views::{
+    EnumeratedListView, SortedListView, ZippedListView, enumerate_list_view, sorted_list_view, zip_list_view,
+};
+pub use static_loans::{
+    StaticReadGuard, StaticWriteGuard, static_cell_read, static_cell_write, static_guard_value, static_loop_guard,
+};
 
 pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{
@@ -50,10 +64,9 @@ pub use builtins::{
 pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
 pub use collections::{
-    borrow_mut_dict, clear_dict, clear_set, clone_dict, clone_set, contains_dict, contains_set, default_dict,
-    empty_dict, empty_set, equal_dict, equal_set, extend_dict, extend_list_set, extend_set, get_dict, insert_dict,
-    insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set, optional_dict, unequal_dict, unequal_set,
-    values_dict,
+    clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set, extend_dict,
+    extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set,
+    unequal_dict, unequal_set, values_dict,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,
@@ -61,12 +74,15 @@ pub use decimals::{
 };
 pub use diverging_errors::raise_value_error;
 pub use frozen_collections::{
-    borrow_frozen_dict, borrow_frozen_dict_by, borrow_frozen_list, freeze_list, frozen_dict_byte_keys,
-    frozen_dict_contains, frozen_dict_contains_by, frozen_dict_get, frozen_dict_keys, frozen_dict_length,
-    frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
+    borrow_frozen_dict, borrow_frozen_dict_by, borrow_frozen_list, borrow_indexed_frozen_dict,
+    borrow_indexed_frozen_dict_by, freeze_list, frozen_dict_byte_keys, frozen_dict_contains, frozen_dict_contains_by,
+    frozen_dict_get, frozen_dict_indexed_contains, frozen_dict_indexed_contains_by, frozen_dict_indexed_get,
+    frozen_dict_key, frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref, frozen_dict_str_contains,
+    frozen_dict_str_get, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
     frozen_key_bytes_equal, frozen_key_text_equal, frozen_list_byte_items, frozen_list_contains,
-    frozen_list_contains_by, frozen_list_items, frozen_list_length, frozen_list_length_ref, frozen_list_text_items,
-    frozen_set_byte_items, frozen_set_contains, frozen_set_contains_by, frozen_set_items, frozen_set_length,
+    frozen_list_contains_by, frozen_list_item, frozen_list_items, frozen_list_length, frozen_list_length_ref,
+    frozen_list_text_items, frozen_set_byte_items, frozen_set_contains, frozen_set_contains_by,
+    frozen_set_indexed_contains, frozen_set_indexed_contains_by, frozen_set_item, frozen_set_items, frozen_set_length,
     frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
 };
 pub use frozen_text::{copy_frozen_bytes, format_frozen, length_frozen_bytes};
@@ -82,6 +98,10 @@ pub use generators::{
     str_callable_step_generator, sum_int_generator, take_generator, take_while_int_generator, zip_generators,
 };
 pub use generic_decorators::{callable_name, initialize_binding, register_callable_name};
+pub use incan_std_primitives::authority::{
+    authority_scope_text, enter_capability_scope, initialize_invocation, poll_with_capability_scope, provider_refusal,
+    restriction_specification,
+};
 pub use incan_std_primitives::frozen::{FrozenBytes as FrozenBytesCarrier, FrozenStr as FrozenCarrier};
 pub use incan_std_primitives::num::Decimal128 as DecimalCarrier;
 pub use incan_std_primitives::validation::ValidationError as ValidationErrorCarrier;
@@ -89,10 +109,11 @@ pub use integer_helpers::{
     checked_add_u8, checked_mul_u8, checked_pow_u8, checked_sub_u8, saturating_add_u8, saturating_mul_u8,
     saturating_pow_u8, saturating_sub_u8, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8,
 };
+pub use list_views::{ListSlice, borrow_list_slice, length_list_slice};
 pub use lists::{
-    append_list, borrow_list_mut, clear_list, clone_list, concat_list, contains_list, count_list, empty_list,
-    equal_list, extend_list, get_list, index_list, length_list, pop_list, reborrow_list_mut, remove_list, repeat_list,
-    set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
+    append_list, borrow_list_mut, clear_list, clone_list, concat_list, empty_list, equal_list, extend_list, get_list,
+    length_list, move_into_list, pop_list, reborrow_list_mut, remove_list, repeat_list, set_list, slice_list,
+    slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
 };
 pub use model_values::{
     debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,
@@ -121,14 +142,18 @@ pub use pattern_assertions::{
 };
 pub use race::race_pair;
 pub use raises_assertions::assert_raises_deferred;
+pub use seed_calls::{
+    borrow_mut_dict, borrow_mut_dict_with_key_text, contains_dict, contains_list, contains_set, count_list,
+    default_dict, get_dict, get_dict_with_key_text, index_list, optional_dict, text_items,
+};
 pub use static_collections::{
     read_static_int_set_in_unit, read_static_text_int_dict_in_unit, write_static_int_set_in_unit,
     write_static_text_int_dict_in_unit,
 };
 pub use statics::{
-    begin_unit_module_initialization, end_unit_module_initialization, read_static_bool_in_unit,
-    read_static_float_in_unit, read_static_int_in_unit, read_static_text_in_unit, write_static_bool_in_unit,
-    write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
+    begin_unit_module_initialization, end_unit_module_initialization, fail_unit_module_initialization,
+    read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit, read_static_text_in_unit,
+    write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
 };
 pub use strings::{
     concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, index_text_cached, join_text,
@@ -141,8 +166,8 @@ pub use text_codecs::{
     text_codec_errors_valid, validate_encoder_label,
 };
 pub use tuple_iterators::{
-    ZipLists, clone_zip, enumerate_bytes, enumerate_list, enumerate_text, poll_zip, text_items, zip_lists,
-    zip_lists_generator,
+    ZipLists, clone_zip, enumerate_bytes, enumerate_list, enumerate_text, poll_zip, text_scalar_at, text_scalar_width,
+    zip_lists, zip_lists_generator,
 };
 pub use validation_errors::{format_validation_error, make_coded_validation_error, make_validation_error};
 
@@ -175,12 +200,19 @@ pub fn clone_text(value: &String) -> String {
     value.clone()
 }
 
+/// Own a copy of a borrowed text slice, such as a text literal or the probe a dictionary lookup needs for KeyError.
+pub fn clone_text_slice(value: &str) -> String {
+    value.to_owned()
+}
+
 /// Use the range constructor's error behavior before a normalized counting loop.
 pub fn validate_range(start: i64, end: i64, step: i64) {
     let _ = incan_std_primitives::iter::range(start, end, step);
 }
 
-/// Raise an assertion panic: the empty message keeps the bare `AssertionError` payload.
+/// Raise an assertion panic: the empty message keeps the bare `AssertionError` payload. The panic location is the
+/// authored `assert` that failed, not this function.
+#[track_caller]
 pub fn assert_failure(message: String) {
     if message.is_empty() {
         std::panic::panic_any("AssertionError".to_owned());

@@ -4,6 +4,7 @@ from files import json_text
 from std.fs import Path
 from std.json import JsonValue
 from graph_cache import GraphUnit, save_observations, tree_inputs, hold_graph_views
+from graph_store import ROWS_ENTRY, artifact_digest
 from observation import Ledger, load_ledger
 from unit_freshness import fingerprint
 
@@ -64,8 +65,15 @@ def snapshot_parts(units: list[GraphUnit], root: str) -> Result[list[str], str]:
     mut parts: list[str] = []
     mut sources: list[str] = []
     for unit in units:
-        coordinates = [unit.root.0, unit.package, unit.version, ledger.digest(unit.stamp_file())?]
+        digest = match unit.path.name() == ROWS_ENTRY:
+            true => artifact_digest(unit.path)?
+            false => ledger.digest(unit.stamp_file())?
+        coordinates = [unit.root.0, unit.package, unit.version, digest]
         parts.append(json_text(JsonValue.array([JsonValue.string(item) for item in coordinates]))?)
+        if let Some(publication) = unit.native_publication:
+            parts.append(json_text(publication)?)
+        if let Some(product) = unit.program_product:
+            parts.append(json_text(product)?)
         if unit.source_root != "" and unit.source_root not in sources:
             sources.append(unit.source_root)
     # 3. Source edits expire a source-backed snapshot even when its graph facts do not change.
@@ -82,7 +90,7 @@ pub def artifact_observations(root: str) -> Ledger:
     if owner.is_file():
         owner = owner.parent()
     cache = owner.joinpath("target").joinpath("incan").joinpath("codegraph")
-    return load_ledger(cache.joinpath("snapshot-observations.crumb"), "")
+    return load_ledger(cache.joinpath("snapshot-observations.crumb"), "", raw_only=true)
 
 
 pub def snapshot_status(expected: str, current: str) -> JsonValue:

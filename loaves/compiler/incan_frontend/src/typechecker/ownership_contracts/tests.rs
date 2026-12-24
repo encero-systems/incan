@@ -13,14 +13,18 @@ mod callback_dependencies;
 mod contracts_and_modes;
 mod explicit_borrowed_twins;
 mod explicit_calls;
+mod index_hooks;
 mod invocations_and_accesses;
 mod lazy_reader_control_flow;
-mod one_type;
+pub(in crate::typechecker) mod one_type;
+mod owned_field_transfer;
+mod parameter_views;
 mod signature_block;
 mod signature_package;
 mod signature_real_source;
 mod source_flow;
 mod source_flow_materialization;
+mod stored_borrows;
 mod trait_inputs;
 
 /// Project actual checked source so CFG tests cannot bypass canonical root/type lookup with hand-built facts.
@@ -66,6 +70,10 @@ fn checked(source: &str) -> Result<TypeChecker, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     if let Err(errors) = checker.check_test_program(&program) {
         checker.errors = errors;
     }

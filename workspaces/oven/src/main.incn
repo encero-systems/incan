@@ -14,6 +14,7 @@ from overlay_request import parse_overlay, parse_serve
 from engine_proofs import report as proof_report
 from engine_service import serve as serve_engine, refusal_code
 from engine_settlement import serve as serve_settlement
+from native_macro_handoff import retire_native_macro_worker
 from bakery import bakery, bakery_command, parse_bakery, repair_payload_command
 from storage_admission import take_decision
 from store_status import parse_status, status_command
@@ -24,14 +25,17 @@ from files import json_text, read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
-from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
+from incan_units import ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
+from rust_caller_standard import install_standard_caller
+from standard_native_publication import publish_prepared as publish_standard_native
+from toolchain_native import describe_standard
+from rust_unit_receipts import inspect_caller_plan
 from rust_worker_reply import publish_worker_reply
 from rust_lint import lint_rust
 from rust_build import RustBuild
 from rust_registry import read_registry_units
-from rust_activation import ActivationPurpose
 from rust_manifest import rust_facet
 from rust_testing import build_rust_test_units
 from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
@@ -43,24 +47,20 @@ from home_paths import release_directory
 from target_selection import TargetRequest, require_target_support, run_for_target, supported_targets, target_request
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
-    TestCase,
-    selected_cases,
-    compile_tests,
     directory_test_sources,
-    may_select,
     run_session,
     selected_rust_cases,
     test_sources,
-    tests_binary,
 )
 from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_options
-from test_batches import batch_groups, batch_of, module_of
-from project_library import planned_program, with_testing_features
+from testing_batches import Collected, module_cases
+from project_library import planned_program
 from inline_source import inline, inline_arguments
 from resident_stop import stop_residents
 from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
-from home_views import selected_home_view
+from installation_page import close_scope as close_installation_scope
+from home_views import rebind_command, selected_home_view
 from graph_inspection import inspect_codegraph, options as graph_options
 from library_facts_inspection import inspect_facts, parse_facts
 from interop_plan import inspect_interop_plan, plan_options
@@ -73,6 +73,7 @@ from cli_help import help_hint, unknown_option
 from command_help import UNIT_VALUE_OPTIONS, command_help, usage, version_text
 from command_options import require_command_options
 from unit_options import Options, parse_options, program_arguments
+from program_authority import ProgramPolicy, program_policy
 from surfaces import INSPECT_OVEN_MOVED, INTEROP_BAKE_MOVED, OVEN, invoked, misplaced
 from trust_commands import trust_command
 from project_scaffold import ScaffoldCommand, parse_scaffold, scaffold
@@ -82,7 +83,7 @@ from environments import command_admission, env_command, parse_env
 from explanations import explained_json, parse_explain
 from doctor import doctor, parse_tools
 from feature_inspection import inspect_features, parse_features
-from checked_metadata import checked_metadata, parse_metadata, parse_registry
+from checked_metadata import checked_metadata, inspect_caller, parse_metadata, parse_registry
 from build_report import parse_report, reported_build
 from project_source_identity import ProjectSourceIdentity, project_source_identity
 from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
@@ -123,6 +124,13 @@ def main() -> None:
     """Dispatch the CLI and drain observations on normal return; explicit exits drain at their own boundary."""
     observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
     command_line()
+    finish_command()
+
+
+def finish_command() -> None:
+    """Retire the CLI's owned compiler and installation lease, including on an explicit exit."""
+    retire_native_macro_worker()
+    close_installation_scope()
     finish_trace()
 
 
@@ -186,6 +194,15 @@ def dispatch(command: str, rest: list[str]) -> None:
     """Execute one command, preserving syntax status two separately from runtime failures."""
     if command == "build" and SOURCE_OPTION in rest:
         describe_build_sources(rest)
+        return
+    # Each editor request names its document. Start its JSONL server before selecting workspace members.
+    if command == "check" and "--overlay-serve" in rest:
+        match parse_serve(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(profile) =>
+                match serve_overlays(profile):
+                    Err(reason) => fail(f"{invoked()} check: {reason}", 1)
+                    Ok(_) => pass
         return
     if command in ["new", "init"] or (command == "version" and len(rest) > 0):
         project_command(command, rest)
@@ -278,16 +295,7 @@ def dispatch(command: str, rest: list[str]) -> None:
 
 
 def dispatch_internal_command(command: str, rest: list[str]) -> bool:
-    """Serve an overlay check or an internal engine, settlement, re-admission or peer command; return whether it was."""
-    # An editor's overlay request: one unsaved buffer, answered by the records engine in the editor view (14.1).
-    if command == "check" and "--overlay-serve" in rest:
-        match parse_serve(rest):
-            Err(reason) => syntax_error(command, reason)
-            Ok(profile) =>
-                match serve_overlays(profile):
-                    Err(reason) => fail(f"{invoked()} check: {reason}", 1)
-                    Ok(_) => return true
-        return true
+    """Run a single overlay check or an internal engine, settlement, re-admission or peer command."""
     if command == "check" and "--overlay" in rest:
         match parse_overlay(rest):
             Err(reason) => syntax_error(command, reason)
@@ -297,6 +305,22 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
                     Ok(document) =>
                         println(document)
                         return true
+        return true
+    if command == "--internal-standard-caller":
+        finish(command, install_standard_caller(rest))
+        return true
+    if command == "--internal-describe-standard":
+        if len(rest) != 3:
+            argument_error(command, "expected REPOSITORY PACKAGE PROFILE")
+            return true
+        match describe_standard(Path(rest[0]), rest[1], rest[2], include_crate_name=true):
+            Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            Ok(_) => return true
+        return true
+    if command in ["--internal-standard-native", "--internal-standard-native-closed"]:
+        match publish_standard_native(rest, open_callables=command == "--internal-standard-native"):
+            Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            Ok(_) => return true
         return true
     if command == "--internal-reopened-peers":
         match supply_reopened_peers(rest):
@@ -359,6 +383,12 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
 
 def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
     """Run an inspect, mcp, toolchain or bakery command; return whether the command was one of them."""
+    if command == "inspect" and len(rest) > 0 and rest[0] == "caller":
+        finish(command, inspect_caller(rest[1:]))
+        return true
+    if command == "inspect" and len(rest) > 0 and rest[0] == "caller-plan":
+        finish(command, inspect_caller_plan(rest[1:]))
+        return true
     if command == "inspect" and len(rest) > 0 and rest[0] == "registry":
         match parse_registry(rest[1:]):
             Err(reason) => argument_error("inspect", reason)
@@ -422,6 +452,9 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
         if len(rest) > 0 and rest[0] == "repair-payload":
             finish("bakery", repair_payload_command(rest))
             return true
+        if len(rest) > 0 and rest[0] == "rebind":
+            finish("bakery", rebind_command(rest))
+            return true
         match parse_bakery(rest):
             Err(reason) => argument_error("bakery", reason)
             Ok(keep_days) =>
@@ -451,7 +484,7 @@ def scheduled_unit_command(arguments: list[str]) -> None:
         (request) => scheduled_unit(request, facet, inputs, output),
     )
     delivered = publish_worker_reply(output, facet, outcome)
-    finish_trace()
+    finish_command()
     if delivered.is_ok():
         exit(0)
     exit(1)
@@ -514,7 +547,7 @@ def lock(command: str, arguments: list[str]) -> None:
             Ok(request) =>
                 match lock_project(request):
                     Err(reason) => outcome = Err(reason)
-                    Ok(result) => outcome = Ok(locked_report(result))
+                    Ok(result) => outcome = Ok(locked_report(result, request.check))
     else:
         match parse_dependency_command(command, arguments):
             Err(reason) => syntax_error(command, reason)
@@ -549,7 +582,7 @@ def fail(message: str, code: i32) -> None:
     if code == 2:
         text += f"{help_hint(invoked())}\n"
     _ = err.write_all(RustString.from(text).into_bytes())
-    finish_trace()
+    finish_command()
     exit(code)
 
 
@@ -614,6 +647,11 @@ def records_command(command: str, arguments: list[str]) -> None:
                 prepared_lock_with_admission(command, options, admission)
             else:
                 warn_tolerated_entries(command, Path(options.path))
+            mut authority = ProgramPolicy()
+            if command == "run":
+                match program_policy(options, source, command):
+                    Ok(policy) => authority = policy
+                    Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
             built = execute_records(
                 command,
                 source,
@@ -626,6 +664,7 @@ def records_command(command: str, arguments: list[str]) -> None:
                 unit_options,
                 options.output,
                 view_source,
+                authority,
             )
             finish(command, records_library_graph(command, options, source, built), format)
 
@@ -829,7 +868,7 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     unit = with_c_abi_target(unit, options.interop_target)?
     unit.program_entries = options.program_entries
     toolchain = toolchain_for(unit)?
-    binary = program_binary(unit)
+    binary = program_binary(unit)?
     made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true, for_execution=true)?
     record_work(Operation.DirectPrepare, options.path, preparing)
     if made.code != 0:
@@ -839,6 +878,7 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     if let Some(selected) = options.argv0:
         argv0 = selected
     mut launch = ProgramLaunch.from_compilation(made, binary)?
+    launch.select_authority(program_policy(options, Path(options.path), "run")?)?
     return launch.run(passed, Some(argv0), false)
 
 
@@ -864,19 +904,14 @@ def test(arguments: list[str]) -> None:
                     finish("test", tested(selected, runner))
 
 
-model Collected:
-    """The tests one invocation compiled, and the first failed compilation's status, or zero."""
-
-    cases: list[TestCase] = []
-    compiled: i32 = 0
-
-
 def tested(options: Options, runner: RunnerOptions) -> Result[i32, str]:
     """Collect a Loaf's, a directory's or one module's tests, then run them as one session."""
     path = Path(options.path)
     mut collected = Collected()
     if path.joinpath("loaf.toml").is_file():
         collected = project_cases(options, runner)?
+    elif runner.rust_only:
+        return Err("--rust-only requires a Loaf directory with a Rust facet")
     elif path.is_dir():
         collected = module_cases(options, runner, directory_test_sources(path)?, path)?
     else:
@@ -891,127 +926,28 @@ def project_cases(options: Options, runner: RunnerOptions) -> Result[Collected, 
     """
     declared = rust_facet(options.path, false)?
     facet = declared.kind != "" or len(declared.binaries) > 0
-    sources = test_sources(Path(options.path))?
+    if runner.rust_only and not facet:
+        return Err("--rust-only requires a Loaf directory with a Rust facet")
+    sources = match runner.rust_only:
+        true => []
+        false => test_sources(Path(options.path))?
     if not facet and len(sources) == 0:
         return Err(f"{options.path}: the Loaf has no test_*.incn modules and no Rust facet tests")
     mut collected = Collected()
     if facet:
-        for binary in build_rust_test_units(rust_request(options)?)?:
-            for test_case in selected_rust_cases(binary, Path(options.path))?:
+        policy = program_policy(options, Path(options.path), "test")?
+        request = rust_request(options)?
+        for binary in build_rust_test_units(request)?:
+            cases = selected_rust_cases(binary, Path(options.path), request.rustc, policy, options.profile)?
+            for test_case in cases:
                 collected.cases.append(test_case)
+    if runner.rust_only:
+        return Ok(collected)
     modules = module_cases(options, runner, sources, Path(options.path))?
     for test_case in modules.cases:
         collected.cases.append(test_case)
     collected.compiled = modules.compiled
     return Ok(collected)
-
-
-def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], root: Path) -> Result[Collected, str]:
-    """
-    Compile each test module the selection may select and collect its tests: listings name a module below `root`, and
-    reports below the working directory. A module the selection cannot select is never compiled. A failed module keeps
-    its compilation status. Under one job, the modules that share a plain session conftest fixture run from one batch
-    unit instead, its cases in place of theirs (`test_batches`).
-    """
-    mut here = root.clone()
-    match Path.cwd():
-        Ok(directory) => here = directory
-        # Only how reports name modules depends on it: without a readable working directory they name them from `root`.
-        Err(_) => pass
-    mut collected = Collected()
-    mut found: list[list[TestCase]] = []
-    for source in sources:
-        if not may_select(runner, source, relative_name(source, root))?:
-            found.append([])
-            continue
-        mut selected = options.clone()
-        selected.path = source.0
-        made, binary = compiled_tests(selected, runner)?
-        code = made.code
-        if code != 0:
-            if collected.compiled == 0:
-                collected.compiled = code
-            found.append([])
-            continue
-        reported = relative_name(source, here)
-        found.append(selected_cases(made, binary, relative_name(source, root), source.name(), reported)?)
-    mut batches: list[list[int]] = []
-    if runner.jobs == 1 and not runner.list:
-        batches = batch_groups(found)
-    for position in range(len(sources)):
-        match batch_of(batches, position):
-            None =>
-                for test_case in found[position]:
-                    collected.cases.append(test_case)
-            Some(batch) =>
-                if batch[0] == position:
-                    members = [sources[member] for member in batch]
-                    code, cases = batch_cases(options, runner, members, root, here)?
-                    if code != 0 and collected.compiled == 0:
-                        collected.compiled = code
-                    for test_case in cases:
-                        collected.cases.append(test_case)
-    return Ok(collected)
-
-
-def batch_cases(
-    options: Options,
-    runner: RunnerOptions,
-    members: list[Path],
-    root: Path,
-    here: Path,
-) -> Result[tuple[i32, list[TestCase]], str]:
-    """
-    Compile a batch unit in this process, the first member its entry, and collect its cases, each named by the module
-    it belongs to as that module's own cases are.
-    """
-    mut unit = describe(members[0], options.profile, options.request, options.manifests, purpose=ActivationPurpose.Test)?
-    unit.kind = "test"
-    unit.test_batch = [member.0 for member in members[1:]]
-    unit = with_testing_features(unit, runner.features)
-    made = compile_tests(unit, toolchain_for(unit)?)?
-    binary = tests_binary(unit)
-    if made.code != 0:
-        return Ok((made.code, []))
-    mut cases: list[TestCase] = []
-    for test_case in selected_cases(made, binary, "", "", "")?:
-        match module_of(test_case, members, Path(unit.project_root)):
-            None => return Err(f"batch unit {binary.0} reports a case of an unknown module {test_case.module}")
-            Some(module) =>
-                mut named = test_case.clone()
-                named.file = relative_name(module, root)
-                named.label = module.name()
-                named.path = relative_name(module, here)
-                cases.append(named)
-    return Ok((0, cases))
-
-
-def relative_name(source: Path, root: Path) -> str:
-    """A module's path below `root`, as listings and reports name it."""
-    mut prefix = root.0.clone()
-    if not prefix.endswith("/"):
-        prefix += "/"
-    if source.0.startswith(prefix):
-        return source.0[len(prefix):]
-    return source.0
-
-
-def compiled_tests(options: Options, runner: RunnerOptions) -> Result[tuple[Made, Path], str]:
-    """
-    Make a test unit's executable in this process, with each testing feature active; the bakery keeps the stored
-    executable while the unit's inputs are unchanged.
-    """
-    mut unit = describe(
-        Path(options.path),
-        options.profile,
-        options.request,
-        options.manifests,
-        purpose=ActivationPurpose.Test,
-    )?
-    unit = with_c_abi_target(unit, options.interop_target)?
-    unit.kind = "test"
-    unit = with_testing_features(unit, runner.features)
-    return Ok((compile_tests(unit, toolchain_for(unit)?)?, tests_binary(unit)))
 
 
 def inspected_dependencies(options: Options) -> Result[i32, str]:
@@ -1039,7 +975,7 @@ def finish(command: str, result: Result[i32, str], format: str = "text") -> None
             decide(command, reason, format)
             fail(f"{invoked()} {command}: {reason}", 1)
         Ok(code) =>
-            finish_trace()
+            finish_command()
             exit(code)
 
 
@@ -1061,7 +997,7 @@ def decide(command: str, reason: str, format: str) -> None:
                 mut err = stderr()
                 # A closed standard error cannot be told about, so a failed write is ignored.
                 _ = err.write_all(RustString.from(f"{invoked()} {command}: {decided.text}\n").into_bytes())
-            finish_trace()
+            finish_command()
             exit(3)
 
 
@@ -1089,6 +1025,9 @@ def print_description(options: Options) -> None:
     3. The description is printed as JSON (exit 1 when it cannot be encoded).
     """
     # 1. Options that only a run or build understands are refused with the usage exit status.
+    if options.executable:
+        print_executable(options)
+        return
     # 2. A unit that cannot be described against the toolchain ends the command with status 1.
     consumer_crumb = get_or("INCAN_DESCRIBE_SEARCH_INDEX", "") == "crumb"
     match describe_native(Path(options.path), options.profile, options.request, options.unattended, consumer_crumb):
@@ -1101,6 +1040,24 @@ def print_description(options: Options) -> None:
             match unit.to_json().to_pretty_json():
                 Err(error) => fail(f"oven describe-unit: {error.message()}", 1)
                 Ok(text) => println(text)
+
+
+def print_executable(options: Options) -> None:
+    """
+    Print the path of the executable a build of the selected program writes, from its description alone: a builder
+    can ask where each program of a project lands before it builds them side by side. Any other unit is refused.
+    """
+    match executable_of(options):
+        Err(reason) => fail(f"oven describe-unit: {reason}", 1)
+        Ok(binary) => println(binary.0)
+
+
+def executable_of(options: Options) -> Result[Path, str]:
+    """The executable of the program unit `options` select."""
+    unit = describe(Path(options.path), options.profile, options.request, options.manifests)?
+    if unit.kind != "program":
+        return Err("--executable requires a program entry")
+    return program_binary(unit)
 
 
 def lint(arguments: list[str]) -> None:
@@ -1199,6 +1156,8 @@ def expected_artifacts(arguments: list[str]) -> list[str]:
                             if source.name() == "lib.incn":
                                 directory = dependency_artifact_dir(unit.project_root, unit.package, unit.profile)
                                 return [directory.joinpath(f"lib{crate_name(unit)}.rlib").0]
-                            return [program_binary(unit).0]
+                            match program_binary(unit):
+                                Ok(binary) => return [binary.0]
+                                Err(_) => return []
                 Ok(None) => return []
                 Err(_) => return []

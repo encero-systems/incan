@@ -1,6 +1,7 @@
 """Replay published executable-fragment requirements from canonical dependency roots for the hello read census."""
 
-from rust::incan_semantics_core import CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, decode_incan_symbol_identity, encode_incan_symbol_identity
+from rust::incan_authority import CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin
+from rust::incan_semantics_core import decode_checked_declaration_identity, encode_checked_declaration_identity
 from rust::incan_semantics_core::executable_representation import DeclarationCoverage, ExecutableDeclaration, SurfaceIndex
 from std.fs import MappedView, Path
 from pub::incan_platform.store.index import view_digest
@@ -92,7 +93,7 @@ pub def needed_ranges(roots: list[BodyDemand], surfaces: Dict[str, Surface], fra
     while cursor < len(pending):
         item = pending[cursor]
         cursor += 1
-        identity = match decode_incan_symbol_identity(item.identity).map_err((error) => str(error))?:
+        identity = match decode_checked_declaration_identity(item.identity).map_err((error) => str(error))?:
             Some(value) => value
             None => return Err("dependency root lacks a canonical identity")
         package = package_name(identity)?
@@ -114,7 +115,7 @@ pub def needed_ranges(roots: list[BodyDemand], surfaces: Dict[str, Surface], fra
             DeclarationCoverage.TypeContext(owner=owner) =>
                 if item.identity not in visited:
                     visited.add(item.identity)
-                    pending.append(BodyDemand(identity=encode_incan_symbol_identity(owner), requester=package, optional=false))
+                    pending.append(BodyDemand(identity=encode_checked_declaration_identity(owner), requester=package, optional=false))
             DeclarationCoverage.Covered(offset=offset, length=length, requirements=requirements) =>
                 if item.identity in visited:
                     continue
@@ -129,16 +130,16 @@ pub def needed_ranges(roots: list[BodyDemand], surfaces: Dict[str, Surface], fra
                     return Err(f"fragment differs from its sealed range: {item.identity}")
                 fragment = surface.index.decode_declaration(identity, raw).map_err((error) => str(error))?
                 for dependency in requirements:
-                    pending.append(BodyDemand(identity=encode_incan_symbol_identity(dependency), requester=package, optional=false))
+                    pending.append(BodyDemand(identity=encode_checked_declaration_identity(dependency), requester=package, optional=false))
                 match fragment:
                     ExecutableDeclaration.NominalWithTraits(_, implementations) =>
                         for link in implementations:
                             if link.implementation == link.method:
-                                pending.append(BodyDemand(identity=encode_incan_symbol_identity(link.method)))
+                                pending.append(BodyDemand(identity=encode_checked_declaration_identity(link.method)))
                     ExecutableDeclaration.NominalWithCallables(nominal=_layout, implementations=implementations, callables=_callables) =>
                         for link in implementations:
                             if link.implementation == link.method:
-                                pending.append(BodyDemand(identity=encode_incan_symbol_identity(link.method)))
+                                pending.append(BodyDemand(identity=encode_checked_declaration_identity(link.method)))
                     _ => pass
             _ => pass  # Compiler-provided declarations have no executable range.
     return Ok((ranges, packages, members))

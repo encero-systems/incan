@@ -16,28 +16,27 @@ use crate::builtins::list_call;
 use crate::carrier_operands::{element_operand, element_plan_operand};
 use crate::collections::{
     begin_collection, borrow_collection, collection_arguments, collection_call, collection_owned, collection_reference,
-    dictionary_method_signature, extend_collection, finish_collection, insert_collection, is_collection,
-    is_owned_collection, require_mutable_receiver, transfer_collection,
+    dictionary_method_signature, emit_collection_declaration, extend_collection, finish_collection, insert_collection,
+    is_collection, require_mutable_receiver, transfer_collection,
 };
+use crate::display_projections::shared_dictionary_element;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};
+use crate::hashed_lookups::{HashedLookup, KeyProbe};
+use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
 use crate::list_methods::{
-    argument_place, argument_value, call_destination, lower_list_helper, shared_receiver_place,
-    static_collection_receiver,
+    argument_value, call_destination, exclusive_receiver_place, lower_list_helper, shared_receiver_place,
 };
-use crate::list_values::{list_base_place, projected_element_read, value_operand};
-use crate::lists::{is_owned_list, list_element, require_list_shape};
+use crate::list_values::{list_base_place, owned_slice_element, projected_element_read, value_operand};
+use crate::lists::{list_element, require_list_shape};
 use crate::options::carrier_layout;
 use crate::options::replace_owned_destination;
 use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::argument_type;
-use crate::statements::is_nominal_type;
 use crate::static_guards::{
-    GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_dictionary_receiver,
-    guarded_dictionary_write, guarded_insert,
+    GuardedCollection, guarded_collection, guarded_collection_call, guarded_collection_declaration,
 };
 use crate::static_projections;
-use crate::static_storage::persist_static_value;
 
 /// Materialize a checked collection read while preserving caller-owned bindings.
 ///
@@ -110,9 +109,21 @@ pub fn collection_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let local = table_position(destination.local - builder.local_offset - 1);
+    collection_assignment_at(builder, destination, local, value, span)
+}
+
+/// Keep the checked literal's local while preparing the replacement for a projected destination.
+fn collection_assignment_at(
+    builder: &mut Builder,
+    destination: Place,
+    local: usize,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if destination.projection != Projection::Whole {
         let replacement = temporary(builder, place_type(&builder.locals, &destination), span);
-        collection_assignment(builder, replacement.clone(), value, span)?;
+        collection_assignment_at(builder, replacement.clone(), local, value, span)?;
         let operation = RvalueKind::Use(read_place(replacement, true, span));
         replace_owned_destination(builder, destination, operation, span);
         return Ok(());
@@ -128,10 +139,13 @@ pub fn collection_assignment(
             }
             let output = begin_collection(builder, &destination, span)?;
             let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
-            for element in elements {
+            for (entry, element) in elements.iter().enumerate() {
                 match element.as_one() {
                     Some(value) => {
-                        let argument = element_operand(builder, value, &types[0], span)?;
+                        let argument = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, value, &types[0], span),
+                        )?;
                         insert_collection(builder, &output, vec![argument], span)?;
                     }
                     None => {
@@ -149,11 +163,17 @@ pub fn collection_assignment(
         Rvalue::Dict(entries) => {
             let output = begin_collection(builder, &destination, span)?;
             let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
-            for entry in entries {
-                match entry {
+            for (entry, item) in entries.iter().enumerate() {
+                match item {
                     DictEntry::Pair(key, value) => {
-                        let key_operand = element_operand(builder, key, &types[0], span)?;
-                        let item_operand = element_operand(builder, value, &types[1], span)?;
+                        let key_operand = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, key, &types[0], span),
+                        )?;
+                        let item_operand = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 1 },
+                            |builder| element_operand(builder, value, &types[1], span),
+                        )?;
                         insert_collection(builder, &output, vec![key_operand, item_operand], span)?;
                     }
                     DictEntry::Spread(spread) => {
@@ -191,26 +211,12 @@ fn assigned_collection_value(
     value_operand(builder, value, span)
 }
 
-/// Lower canonical len without transferring container ownership.
-pub fn collection_length(
-    builder: &mut Builder,
-    receiver: Place,
-    destination: &Option<SourcePlace>,
+/// Declare a shared length read using the exact checked set or dictionary carrier.
+pub(crate) fn collection_length_declaration(
+    ty: &PlanType,
     span: &SourceSpan,
-) -> Result<(), String> {
-    let ty = place_type(&builder.locals, &receiver);
-    let reference = borrow_collection(builder, &receiver, false, span)?;
-    let output = call_destination(builder, destination, PlanType::Int, span)?;
-    collection_call(
-        builder,
-        &ty,
-        "length",
-        vec![collection_reference(&ty, false)],
-        PlanType::Int,
-        vec![reference],
-        output,
-        span,
-    )
+) -> Result<incan_mir_plan_native::ExternalFunction, String> {
+    crate::collections::collection_declaration(ty, "length", vec![collection_reference(ty, false)], PlanType::Int, span)
 }
 
 /// Preserve haystack-first membership, copying an indexed collection receiver before its shared read.
@@ -237,23 +243,12 @@ pub fn collection_contains(
     }
     let receiver = shared_receiver_place(builder, arguments, 0, span)?;
     let ty = place_type(&builder.locals, &receiver);
-    let types = collection_arguments(&ty);
-    if types.is_empty() {
-        return Err("unsupported Body IR collection membership on noncollection".into());
-    }
-    let argument = argument_value(builder, arguments, 1, span)?;
+    let probe = KeyProbe::for_key(&looked_up_key(&ty)?)?;
+    let declaration = HashedLookup::Contains.declare(&ty, &probe, None, span)?;
+    let key = lend_key(builder, &probe, arguments, span)?;
     let reference = borrow_collection(builder, &receiver, false, span)?;
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    collection_call(
-        builder,
-        &ty,
-        "contains",
-        vec![collection_reference(&ty, false), types[0].clone()],
-        PlanType::Bool,
-        vec![reference, argument],
-        output.clone(),
-        span,
-    )?;
+    emit_collection_declaration(builder, declaration, vec![reference, key], output.clone(), span)?;
     if negated {
         negate(builder, output, span);
     }
@@ -269,23 +264,36 @@ fn guarded_contains(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let types = collection_arguments(&guarded.collection);
-    if types.is_empty() {
-        return Err("unsupported Body IR collection membership on noncollection".into());
-    }
-    let argument = argument_value(builder, arguments, 1, span)?;
+    let probe = KeyProbe::stored(&looked_up_key(&guarded.collection)?)?;
+    let declaration = HashedLookup::Contains.declare(&guarded.collection, &probe, None, span)?;
+    let key = lend_key(builder, &probe, arguments, span)?;
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    let request = GuardedOperation {
-        operation: "contains",
-        parameters: vec![types[0].clone()],
-        result: PlanType::Bool,
-        operands: vec![argument],
-    };
-    guarded_collection_call(builder, guarded, request, output.clone(), span)?;
+    guarded_collection_call(builder, guarded, declaration, vec![key], output.clone(), span)?;
     if negated {
         negate(builder, output, span);
     }
     Ok(())
+}
+
+/// The key a dictionary is looked up by, or the element a set is.
+fn looked_up_key(ty: &PlanType) -> Result<PlanType, String> {
+    collection_arguments(ty)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "unsupported Body IR collection membership on noncollection".into())
+}
+
+/// Lend the key a lookup call passes after its receiver.
+fn lend_key(
+    builder: &mut Builder,
+    probe: &KeyProbe,
+    arguments: &[ArgumentElement],
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let Some(key) = arguments.get(1).and_then(ArgumentElement::as_one) else {
+        return Err("unsupported Body IR collection lookup spread".into());
+    };
+    probe.lend(builder, key, span)
 }
 
 /// Replace a boolean answer with its negation.
@@ -318,7 +326,8 @@ pub fn dictionary_value_read(
     projected_element_read(builder, source, output, 1, span)
 }
 
-/// Clone the value the key at projection `slot` selects, through legacy indexing and its missing-key error.
+/// Copy the value the key at projection `slot` selects out of the dictionary, with its missing-key error. The lookup
+/// borrows both the dictionary and the key.
 pub fn read_dictionary_element(
     builder: &mut Builder,
     receiver: Place,
@@ -326,40 +335,14 @@ pub fn read_dictionary_element(
     slot: usize,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let ty = place_type(&builder.locals, &receiver);
-    let types = collection_arguments(&ty);
-    if types.len() != 2 {
+    if collection_arguments(&place_type(&builder.locals, &receiver)).len() != 2 {
         return Err("unsupported Body IR set indexing".into());
-    }
-    // Legacy dictionary indexing requires Display for its missing-key diagnostic; tuples and unit lack that bound.
-    match types[0] {
-        PlanType::Tuple(_) => {
-            return Err("tuple dictionary keys cannot satisfy the lookup's Display requirement".into());
-        }
-        PlanType::Unit => return Err("unit dictionary keys cannot satisfy the lookup's Display requirement".into()),
-        _ => {}
     }
     let PlaceElem::Index(index) = &source.projection[slot] else {
         return Err("unsupported Body IR dictionary slice or field projection".into());
     };
-    let key = value_operand(builder, index, span)?;
-    let reference = borrow_collection(builder, &receiver, false, span)?;
-    let output = temporary(builder, types[1].clone(), span);
-    collection_call(
-        builder,
-        &ty,
-        "get",
-        vec![collection_reference(&ty, false), types[0].clone()],
-        types[1].clone(),
-        vec![reference, key],
-        output.clone(),
-        span,
-    )?;
-    // A cloned value that owns storage is a new owner, like a cloned list element; the final read moves it out.
-    if is_nominal_type(&types[1]) || is_owned_list(&types[1]) || is_owned_collection(&types[1]) {
-        builder.owned.push(output.local);
-    }
-    Ok(output)
+    let stored = shared_dictionary_element(builder, receiver, index, span)?;
+    owned_slice_element(builder, stored, span)
 }
 
 /// Replace dictionary entries after evaluating the source value and retained key.
@@ -441,24 +424,27 @@ pub fn dictionary_method(
     if method == DictMethodId::Get && arguments.len() == 2 {
         return optional_dictionary_get(builder, receiver, arguments, destination, span);
     }
-    let (operation, parameters, result) = dictionary_method_signature(&ty, method, plan_index(arguments.len()))?;
-    let mut operands = Vec::with_capacity(parameters.len());
-    for slot in 0..parameters.len() {
-        operands.push(argument_value(builder, arguments, slot + 1, span)?);
+    if method == DictMethodId::Get && arguments.len() == 3 {
+        let probe = KeyProbe::for_key(&looked_up_key(&ty)?)?;
+        let declaration = HashedLookup::FindOr.declare(&ty, &probe, None, span)?;
+        let key = lend_key(builder, &probe, arguments, span)?;
+        let default = argument_value(builder, arguments, 2, span)?;
+        let reference = borrow_collection(builder, &receiver, false, span)?;
+        let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+        return emit_collection_declaration(builder, declaration, vec![reference, key, default], output, span);
     }
+    let (operation, parameters, result) = dictionary_method_signature(&ty, method, plan_index(arguments.len()))?;
     let reference = borrow_collection(builder, &receiver, false, span)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
-    let mut all_parameters = vec![collection_reference(&ty, false)];
-    all_parameters.extend(parameters);
-    let mut all_operands = vec![reference];
-    all_operands.extend(operands);
+    let receiver_type = collection_reference(&ty, false);
+    let parameters = std::iter::once(receiver_type).chain(parameters).collect();
     collection_call(
         builder,
         &ty,
         &operation,
-        all_parameters,
+        parameters,
         result,
-        all_operands,
+        vec![reference],
         output,
         span,
     )
@@ -473,39 +459,33 @@ fn guarded_dictionary_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let types = collection_arguments(&guarded.collection);
     if method == DictMethodId::Get && arguments.len() == 2 {
         let Some(place) = destination else {
             return Err("unsupported Body IR discarded optional dictionary get".into());
         };
         let output = list_root_place(builder, place, span)?;
-        let result = optional_get_result(builder, &types, &output)?;
-        let key = argument_value(builder, arguments, 1, span)?;
-        let found = temporary(builder, result.clone(), span);
-        let request = GuardedOperation {
-            operation: "optional",
-            parameters: vec![types[0].clone()],
-            result,
-            operands: vec![key],
-        };
-        guarded_collection_call(builder, guarded, request, found.clone(), span)?;
+        let result = optional_get_result(builder, &collection_arguments(&guarded.collection), &output)?;
+        let probe = KeyProbe::stored(&looked_up_key(&guarded.collection)?)?;
+        let declaration = HashedLookup::Find.declare(&guarded.collection, &probe, Some(result.clone()), span)?;
+        let key = lend_key(builder, &probe, arguments, span)?;
+        let found = temporary(builder, result, span);
+        guarded_collection_call(builder, guarded, declaration, vec![key], found.clone(), span)?;
         replace_optional(builder, output, found, span);
         return Ok(());
     }
+    if method == DictMethodId::Get && arguments.len() == 3 {
+        let probe = KeyProbe::stored(&looked_up_key(&guarded.collection)?)?;
+        let declaration = HashedLookup::FindOr.declare(&guarded.collection, &probe, None, span)?;
+        let key = lend_key(builder, &probe, arguments, span)?;
+        let default = argument_value(builder, arguments, 2, span)?;
+        let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+        return guarded_collection_call(builder, guarded, declaration, vec![key, default], output, span);
+    }
     let (operation, parameters, result) =
         dictionary_method_signature(&guarded.collection, method, plan_index(arguments.len()))?;
-    let mut operands = Vec::with_capacity(parameters.len());
-    for slot in 0..parameters.len() {
-        operands.push(argument_value(builder, arguments, slot + 1, span)?);
-    }
     let output = call_destination(builder, destination, result.clone(), span)?;
-    let request = GuardedOperation {
-        operation: &operation,
-        parameters,
-        result,
-        operands,
-    };
-    guarded_collection_call(builder, guarded, request, output, span)
+    let declaration = guarded_collection_declaration(&guarded.collection, &operation, &parameters, &result, span)?;
+    guarded_collection_call(builder, guarded, declaration, Vec::new(), output, span)
 }
 
 /// Empty the checked hash collection through its existing exclusive receiver.
@@ -543,20 +523,7 @@ fn clear_collection(
             },
         );
     }
-    if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
-        guarded_dictionary_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
-        builder.emit(plan_assign(
-            output,
-            RvalueKind::Use(literal(Constant::Unit, span)),
-            span,
-        ));
-        return Ok(());
-    }
-    let cell = static_collection_receiver(builder, arguments, true, span)?;
-    let receiver = match &cell {
-        Some((_, receiver)) => receiver.clone(),
-        None => argument_place(builder, arguments, 0, span)?,
-    };
+    let receiver = exclusive_receiver_place(builder, arguments, span)?;
     let ty = place_type(&builder.locals, &receiver);
     let reference = borrow_collection(builder, &receiver, true, span)?;
     collection_call(
@@ -568,18 +535,14 @@ fn clear_collection(
         vec![reference],
         output,
         span,
-    )?;
-    if let Some((global, receiver)) = cell {
-        persist_static_value(builder, &global, receiver, span)?;
-    }
-    Ok(())
+    )
 }
 
 /// Insert the evaluated arguments into a set or dictionary receiver.
 ///
-/// A static receiver's snapshot is read only after the arguments and committed after the insertion, as a static list
-/// method's is. A call retained as an expression initializes its checked Unit destination after the mutation; an
-/// argument that propagated an error has already returned before this call is lowered.
+/// A static is changed in its storage after evaluating the arguments. A call retained as an expression initializes its
+/// checked Unit destination after the change; an argument that propagated an error has already returned before this
+/// call is lowered.
 fn collection_insert_method(
     builder: &mut Builder,
     member: &str,
@@ -595,8 +558,12 @@ fn collection_insert_method(
     require_mutable_receiver(arguments)?;
     let mut operands = Vec::with_capacity(types.len());
     for (slot, ty) in types.iter().enumerate() {
-        let argument = argument_value(builder, arguments, slot + 1, span)?;
-        operands.push(element_plan_operand(builder, argument, ty, span)?);
+        operands.push(
+            builder.at_helper_site(crate::helper_sites::HelperSite::mutation(span, slot), |builder| {
+                let argument = argument_value(builder, arguments, slot + 1, span)?;
+                element_plan_operand(builder, argument, ty, span)
+            })?,
+        );
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     if let Some(source) = static_projections::mutable_receiver(arguments)? {
@@ -617,30 +584,8 @@ fn collection_insert_method(
             },
         );
     }
-    // A dictionary static's own cell takes the entry under its exclusive guard, so nothing else is copied.
-    if let Some((slot, ty)) = guarded_dictionary_receiver(builder, arguments)? {
-        let mut entry = operands.into_iter();
-        let (Some(key), Some(value), None) = (entry.next(), entry.next(), entry.next()) else {
-            return Err(format!("unsupported Body IR collection method arity {member}"));
-        };
-        guarded_insert(builder, slot, &ty, key, value, span)?;
-        builder.emit(plan_assign(
-            output,
-            RvalueKind::Use(literal(Constant::Unit, span)),
-            span,
-        ));
-        return Ok(());
-    }
-    match static_collection_receiver(builder, arguments, true, span)? {
-        Some((global, receiver)) => {
-            insert_collection(builder, &receiver, operands, span)?;
-            persist_static_value(builder, &global, receiver, span)?;
-        }
-        None => {
-            let receiver = argument_place(builder, arguments, 0, span)?;
-            insert_collection(builder, &receiver, operands, span)?;
-        }
-    }
+    let receiver = exclusive_receiver_place(builder, arguments, span)?;
+    insert_collection(builder, &receiver, operands, span)?;
     builder.emit(plan_assign(
         output,
         RvalueKind::Use(literal(Constant::Unit, span)),
@@ -649,41 +594,61 @@ fn collection_insert_method(
     Ok(())
 }
 
-/// Share cursor calls while each collection retains its actual runtime representation.
-#[allow(clippy::too_many_arguments)] // The Incan helper's eight parts of one cursor call.
-pub fn iterable_call(
+/// The two operations a positioned collection cursor performs on each poll.
+pub(crate) enum CollectionPoll {
+    /// Compare the cursor with the checked collection length.
+    Length,
+    /// Copy the item at the cursor into its checked carrier.
+    Item(PlanType),
+}
+
+impl CollectionPoll {
+    /// Select the runtime operation and complete ABI for the receiver the cursor lends.
+    fn signature(self, ty: &PlanType) -> Result<(&'static str, Vec<PlanType>, PlanType), String> {
+        let hashed = is_collection(ty);
+        let (operation, tail, result) = match self {
+            Self::Length => (if hashed { "length" } else { "length_list" }, None, PlanType::Int),
+            Self::Item(element) => (if hashed { "nth" } else { "get_list" }, Some(PlanType::Int), element),
+        };
+        let receiver = if hashed {
+            collection_reference(ty, false)
+        } else {
+            let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
+            PlanType::ListRef(leaf, depth)
+        };
+        Ok((operation, std::iter::once(receiver).chain(tail).collect(), result))
+    }
+}
+
+/// Poll through the runtime ABI already selected by the checked collection's storage.
+pub(crate) fn iterable_call(
     builder: &mut Builder,
     ty: &PlanType,
-    operation: &str,
-    tail: Vec<PlanType>,
-    result: PlanType,
+    operation: CollectionPoll,
     operands: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let (operation, parameters, result) = operation.signature(ty)?;
     if is_collection(ty) {
-        let mut parameters = vec![collection_reference(ty, false)];
-        parameters.extend(tail);
         return collection_call(builder, ty, operation, parameters, result, operands, destination, span);
     }
     let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
-    let name = if operation == "nth" { "get_list" } else { "length_list" };
-    let mut parameters = vec![PlanType::ListRef(leaf.clone(), depth)];
-    parameters.extend(tail);
     list_call(
         builder,
-        name,
+        operation,
         list_element(&leaf, depth),
         parameters,
         result,
         operands,
         destination,
         span,
-    );
+    )?;
     Ok(())
 }
 
-/// Copy a present value into the checked Option destination, replacing that destination's earlier value.
+/// Store what a key selects in the checked Option destination, replacing that destination's earlier value. The Option
+/// holds a copy of the stored value, or a reference to it when Body IR settled that the program only reads it.
 fn optional_dictionary_get(
     builder: &mut Builder,
     receiver: Place,
@@ -697,22 +662,35 @@ fn optional_dictionary_get(
     let output = list_root_place(builder, place, span)?;
     let ty = place_type(&builder.locals, &receiver);
     let types = collection_arguments(&ty);
-    let result = optional_get_result(builder, &types, &output)?;
-    let key = argument_value(builder, arguments, 1, span)?;
+    let lent = lends_value(builder, &types, &output)?;
+    let lookup = if lent {
+        HashedLookup::FindLoan
+    } else {
+        HashedLookup::Find
+    };
+    let result = if lent {
+        place_type(&builder.locals, &output)
+    } else {
+        optional_get_result(builder, &types, &output)?
+    };
+    let probe = KeyProbe::for_key(&looked_up_key(&ty)?)?;
+    let declaration = lookup.declare(&ty, &probe, Some(result.clone()), span)?;
+    let key = lend_key(builder, &probe, arguments, span)?;
     let reference = borrow_collection(builder, &receiver, false, span)?;
-    let found = temporary(builder, result.clone(), span);
-    collection_call(
-        builder,
-        &ty,
-        "optional",
-        vec![collection_reference(&ty, false), types[0].clone()],
-        result,
-        vec![reference, key],
-        found.clone(),
-        span,
-    )?;
+    let found = temporary(builder, result, span);
+    emit_collection_declaration(builder, declaration, vec![reference, key], found.clone(), span)?;
     replace_optional(builder, output, found, span);
     Ok(())
+}
+
+/// Whether the checked Option destination holds a reference to the dictionary's value.
+fn lends_value(builder: &Builder, types: &[PlanType], output: &Place) -> Result<bool, String> {
+    let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, output))?;
+    let Some(value) = types.get(1) else {
+        return Ok(false);
+    };
+    Ok(declaration.carrier == Carrier::Option
+        && declaration.variants[1].fields == [shared_receiver_type(value.clone())?])
 }
 
 /// The checked Option destination's carrier, required to hold exactly the dictionary's value type.

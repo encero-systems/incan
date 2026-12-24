@@ -1,0 +1,838 @@
+"""Settle a native handoff under the exact macro reach the lowering worker selected."""
+
+from rust::std::env::consts import OS
+from rust::std::fs import File
+from rust::std::io import Read, Seek, SeekFrom, copy as copy_stream
+from rust::std::mem import drop, take
+from rust::std::process import Command
+from rust::std::sync import Arc, Mutex
+from std.encoding.hex import hexlify
+from std.environ import get_optional, get_or
+from std.fs import Path
+from std.fs.locking import FileLock
+from std.json import JsonValue
+from std.primitives.hash import sha256
+from std.tempfile import TemporaryDirectory
+from bakery_records import claim_file, staging_root
+from codegen import DARWIN_UUID_SALT
+from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
+from apple_sdk_receipt import SdkCapture, SdkReceipt, compiler_dependency_paths
+from compiler_plan_frames import stage_checked_ranges, stage_native_plan_frames
+from compiler_runtime import compiler_executables
+from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
+from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
+from frozen_inputs import observation as frozen_observation, registry_selection
+from home_paths import bakery
+from jec import begin, record
+from json_fields import required_flag, required_items, required_text, string_value
+from macro_policy import MacroMode, macro_authority
+from macro_grant_receipt import MacroGrantPaths
+from native_carriers import admit_carriers, driver_identity_reads, native_sdk
+from native_link_admission import link_object_mirror, publish_link_objects, stage_link_objects, withdraw_link_objects
+from native_macro_session import MacroSession
+from native_products import publish_native_product, publish_native_report, verify_native_product
+from observation import file_digest, query_status, trace
+from pub::incan_platform.children import ChildTerminal, CompilerPipe
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import session_id
+from pub::incan_platform.probes import process_tree_usage
+from pub::incan_platform.trace import Operation
+from pub::incan_worker_host import FOOTPRINT_SETTING, footprint_ceiling
+from publication import place, publish, publish_binary
+from request_directory import working_directory
+from request_environment import environment_value
+from retained_readings import installed_digest_observation
+from macro_compiler_support import link_tool_libraries, macro_host_linker, selected_reads, write_macro_receipt
+from rust_macro_inputs import MacroArtifacts
+from rust_macro_files import macro_receipt_name
+from target_selection import build_host, targets_apple
+from toolchain import Toolchain
+from unit_freshness import compiler_fingerprint, fingerprint
+
+const REACH_SCHEMA: str = "incan.oven.native-macro-reach/1"
+const ENGINE_TRACE: str = "INCAN_ENGINE_TRACE"
+const NATIVE_TIMING: str = "INCAN_NATIVE_TIMING"
+const SDK_LINK_REPORT: str = "sdk-link-dependencies"
+const SDK_COMPILE_REPORT: str = "sdk-compile-dependencies"
+const LEGACY_TRACE: str = "OVEN_TRACE"
+const LEGACY_TRACE_FILE: str = "native-worker.oven-trace"
+
+
+model Handoff:
+    """The producer's exact native inputs and the parent-owned locations of the original request."""
+
+    packet: Path
+    digest: str
+    project: Path
+    unit: str
+    output: Path
+    sources: str
+    checked_stage: str
+    records: str
+    report: str
+    body_count_report: str
+    carriers: str
+    carrier_selection: JsonValue
+    carrier_request: JsonValue
+    objects: str
+    artifacts: MacroArtifacts
+    macro_observations: dict[str, str]
+    reads: list[str]
+    args: list[str]
+    # The static archives the native link line names, as the driver resolved them in its native search directories.
+    linked_archives: list[str]
+    tools: list[str]
+    library: bool
+    publication_stage: str
+    diagnostics: NativeDiagnostics
+
+
+model NativeDiagnostics:
+    """The caller's report destinations and process diagnostics for one native authority."""
+
+    reports: dict[str, str]
+    trace_directory: str
+    legacy_trace: str
+    timing: Option[str]
+
+    def identity(self) -> list[str]:
+        """Retain the complete selection when reusing the contained process and its output routing."""
+        names = sorted([name for name in self.reports.keys()])
+        mut facts = [f"{name}={self.reports[name]}" for name in names]
+        if self.trace_directory != "":
+            facts.append(f"{ENGINE_TRACE}={self.trace_directory}")
+        if self.legacy_trace != "":
+            facts.append(f"{LEGACY_TRACE}={self.legacy_trace}")
+        if let Some(timing) = self.timing:
+            facts.append(f"{NATIVE_TIMING}={timing}")
+        return facts
+
+    def configure(self, outputs: Path, mut command: BorrowedMut[Command]) -> Result[None, str]:
+        """Point the child and its linker at private diagnostics, keeping caller destinations in the settlement."""
+        for name in self.reports.keys():
+            command.env(name, outputs.joinpath(name).0)
+        if self.trace_directory != "":
+            traces = outputs.joinpath("trace")
+            make_directory(traces)?
+            command.env(ENGINE_TRACE, traces.0)
+        if self.legacy_trace != "":
+            command.env(LEGACY_TRACE, outputs.joinpath(LEGACY_TRACE_FILE).0)
+        if let Some(timing) = self.timing:
+            command.env(NATIVE_TIMING, timing)
+        return Ok(None)
+
+    def publish(self, outputs: Path) -> Result[None, str]:
+        """Copy completed report files to the destinations the caller selected."""
+        for name in sorted([key for key in self.reports.keys()]):
+            source = outputs.joinpath(name)
+            if source.is_file():
+                verify_native_product(source)?
+                destination = self.reports[name]
+                mut report = File.open(source.0).map_err((error) => f"{source.0}: {error}")?
+                mut sink = File.create(destination).map_err((error) => f"{destination}: {error}")?
+                _ = copy_stream(report, sink).map_err((error) => f"{destination}: {error}")?
+        return Ok(None)
+
+    def publish_legacy_trace(self, outputs: Path) -> Result[None, str]:
+        """Append this request's legacy observations to the caller's trace from the parent settlement."""
+        source = outputs.joinpath(LEGACY_TRACE_FILE)
+        if self.legacy_trace == "" or not source.is_file():
+            return Ok(None)
+        verify_native_product(source)?
+        mut trace_file = File.open(source.0).map_err((error) => str(error))?
+        mut sink = open_stream(self.legacy_trace)?
+        _ = copy_stream(trace_file, sink).map_err((error) => str(error))?
+        return Ok(None)
+
+
+def native_diagnostics() -> Result[NativeDiagnostics, str]:
+    """Select only native report and timing settings from the invocation and its tracing service."""
+    mut reports: dict[str, str] = {}
+    for name in [NATIVE_PLAN_REPORT, NATIVE_FINGERPRINT_REPORT]:
+        if let Some(value) = environment_value(name)?:
+            reports[name] = Path(working_directory()?).joinpath(value).0
+    mut trace_directory = get_or(ENGINE_TRACE, "")
+    mut legacy_trace = ""
+    if trace_directory != "":
+        trace_directory = Path(working_directory()?).joinpath(trace_directory).0
+    else:
+        legacy = get_or(LEGACY_TRACE, "")
+        if legacy != "" and legacy != "-":
+            legacy_trace = Path(working_directory()?).joinpath(legacy).0
+    return Ok(
+        NativeDiagnostics(
+            reports=reports, trace_directory=trace_directory, legacy_trace=legacy_trace, timing=get_optional(NATIVE_TIMING),
+        ),
+    )
+
+
+model Worker:
+    """One fixed native compiler grant and its private exchange, retained by its settlement."""
+
+    key: str
+    pid: int
+    compiler: Arc[Mutex[Option[CompilerPipe]]]
+    root: Path
+    claim: Option[FileLock]
+    grant: CompilerGrant
+    # Where every compile of this process writes its dependency report, a path rustc's saved state depends on.
+    compile_report: Path
+    trace_offset: u64 = 0u64
+
+    def run(
+        mut self, handoff: Handoff, toolchain: Toolchain, plan: WorkerGrant, receipt_path: Option[Path],
+    ) -> Result[CompilerOutput, str]:
+        """Send exactly one checked packet and publish its outputs only after the retained child answers."""
+        inputs = self.root.joinpath("in")
+        outputs = self.root.joinpath("out")
+        prepare_exchange(handoff, inputs, outputs)?
+        discard_file(self.compile_report)
+        if handoff.carriers != "":
+            publish(inputs.joinpath("native-carriers.json"), json_text(JsonValue.array(plan.carriers))?)?
+            trace(f"native carriers admitted: unit={handoff.unit} count={len(plan.carriers)}")
+        if handoff.objects != "":
+            count = stage_link_objects(inputs.joinpath("records"), Path(handoff.objects), inputs.joinpath("objects"))?
+            trace(f"native link objects admitted: unit={handoff.unit} count={count}")
+        trace(f"native macro handoff serialized for {handoff.unit}, packet {handoff.digest}")
+        sdk_capture: Option[SdkCapture] = match plan.sdk != "" and handoff.artifacts.authority.mode == MacroMode.Governed:
+            true => Some(SdkCapture.start(Path(plan.sdk))?)
+            false => None
+        clock = begin()
+        status = self.compile()?
+        record(Operation.DriverRequest, handoff.packet.0, clock)
+        if handoff.diagnostics.trace_directory != "":
+            if let Err(reason) = self.export_trace(outputs, Path(handoff.diagnostics.trace_directory)):
+                trace(f"native compiler trace incomplete: {reason}")
+        if let Err(reason) = handoff.diagnostics.publish_legacy_trace(outputs):
+            trace(f"native compiler trace incomplete: {reason}")
+        stdout = diagnostics(outputs.joinpath("compiler.stdout"))?
+        stderr = diagnostics(outputs.joinpath("compiler.stderr"))?
+        mut containment: Option[CompilerContainment] = None
+        if handoff.artifacts.authority.mode == MacroMode.Governed:
+            mut mechanism = "Landlock/seccomp"
+            if OS == "macos":
+                mechanism = "sandbox-exec"
+            containment = Some(CompilerContainment(pid=self.pid, mechanism=mechanism, grant=self.grant, denied_reads=[]))
+            trace(f"native macro compiler settled: pid={self.pid} mechanism={mechanism} packet={handoff.digest}")
+        result = CompilerOutput(terminal=ChildTerminal.Exited(int(status)), stdout=stdout, stderr=stderr, containment=containment)
+        if result.terminal.succeeded():
+            mut sdk_receipt: Option[SdkReceipt] = None
+            if let Some(capture) = sdk_capture:
+                link: Option[Path] = match handoff.library:
+                    true => None
+                    false => Some(outputs.joinpath(SDK_LINK_REPORT))
+                verify_native_product(self.compile_report)?
+                sources = compiler_dependency_paths(self.compile_report)?
+                sdk_receipt = Some(capture.complete(sources, link)?)
+            publish_exchange(handoff, inputs, outputs)?
+            handoff.diagnostics.publish(outputs)?
+            paths = MacroGrantPaths.select(
+                toolchain, handoff.project, toolchain.driver, self.root, plan.sdk, self.grant.write,
+            )?
+            receipt = receipt_path.unwrap_or(handoff.output.parent().joinpath(macro_receipt_name()))
+            write_macro_receipt(
+                Some(receipt), handoff.artifacts, handoff.unit,
+                toolchain.driver, [handoff.digest], result, Some(paths), sdk_receipt,
+            )?
+        if handoff.artifacts.authority.mode == MacroMode.Governed:
+            finish_exchange(inputs, outputs, handoff)?
+        return Ok(result)
+
+    def export_trace(mut self, outputs: Path, destination: Path) -> Result[None, str]:
+        """Forward each completed linker's trace and only the retained compiler's newly written bytes."""
+        compiler = f"engine-compiler-{self.pid}.jsonl"
+        for staged in io_result(outputs.joinpath("trace").iterdir())?:
+            name = staged.name()
+            if not name.startswith("engine-compiler-") or not name.endswith(".jsonl"):
+                continue
+            verify_native_product(staged)?
+            mut source = File.open(staged.0).map_err((error) => str(error))?
+            length = source.metadata().map_err((error) => str(error))?.len()
+            mut start = 0u64
+            if name == compiler:
+                start = self.trace_offset
+                if length < start:
+                    return Err("native compiler trace was truncated")
+                self.trace_offset = length
+            _ = source.seek(SeekFrom.Start(start)).map_err((error) => str(error))?
+            mut pending = Read.by_ref(source).take(length - start)
+            mut sink = open_stream(destination.joinpath(name).0)?
+            _ = copy_stream(pending, sink).map_err((error) => str(error))?
+            if name != compiler:
+                discard_file(staged)
+        return Ok(None)
+
+    def compile(self) -> Result[i32, str]:
+        """Lend the owned native pipe to one request without copying it from its slot."""
+        mut held = self.compiler.lock().map_err((_) => "the native compiler pipe lock is poisoned")?
+        match held.as_mut():
+            Some(pipe) => return pipe.compile().map_err((error) => str(error))
+            None => return Err("the native compiler retired before taking its handoff")
+
+
+model GrantInputs:
+    """Physical inputs first observed under the one installed generation this settlement has selected."""
+
+    selection: tuple[str, str, str] = ("", "", "")
+    installation: str = ""
+    sysroot: str = ""
+    stamps: dict[str, str] = {}
+    digests: dict[str, str] = {}
+
+    def select(mut self, toolchain: Toolchain) -> None:
+        """Retire the observations when the admitted registry, compiler or installation path changes."""
+        registry, observed, compiler = registry_selection()
+        installation = Path(toolchain.driver).parent().parent().0
+        mut selection = ("", "", "")
+        mut frozen_installation = ""
+        if registry == toolchain.registry_units and observed != "" and registry.startswith(installation + "/"):
+            selection = (toolchain.driver, observed, compiler)
+            frozen_installation = installation
+        if self.selection != selection or self.sysroot != toolchain.sysroot:
+            self.selection = selection
+            self.installation = frozen_installation
+            self.sysroot = toolchain.sysroot
+            self.stamps = {}
+            self.digests = {}
+
+    def installed(self, path: str) -> bool:
+        """Scope reusable observations to a selected frozen installation and its pinned sysroot."""
+        return self.installation != "" and (
+            path.startswith(self.installation + "/") or (self.sysroot != "" and path.startswith(self.sysroot + "/"))
+        )
+
+    def digest(mut self, path: Path) -> Result[tuple[str, str], str]:
+        """Use the same observed file for macro authority and for its grant's physical key."""
+        if path.0 in self.digests:
+            return Ok((self.digests[path.0], self.stamps[path.0]))
+        digest, observed = installed_digest_observation(path)?
+        mut stamp = observed.physical_key()
+        if self.installed(path.0):
+            stamp = observed.stamp
+            self.digests[path.0] = digest
+            self.stamps[path.0] = stamp
+        return Ok((digest, stamp))
+
+    def physical(mut self, path: Path) -> Result[str, str]:
+        """Use an already admitted stamp or observe a new grant input once under its installation."""
+        if let Some(stamp) = frozen_observation(path):
+            return Ok(stamp)
+        if let Some(stamp) = self.stamps.get(path.0):
+            return Ok(stamp)
+        match query_status(path, required=true)?:
+            None => return Err(f"native compiler grant input disappeared: {path.0}")
+            Some(info) =>
+                if self.installed(path.0):
+                    stamp = info.stamp()
+                    self.stamps[path.0] = stamp
+                    return Ok(stamp)
+                return Ok(f"{info.device}:{info.inode}")
+
+
+model WorkerSlot:
+    """Retain at most one idle native child in a serial Oven settlement."""
+
+    worker: Option[Worker] = None
+    inputs: GrantInputs = GrantInputs()
+
+    def capture(mut self, selection: Path, packet: Path, toolchain: Toolchain) -> Result[Handoff, str]:
+        """Select the installation before reading the handoff's macro inputs."""
+        self.inputs.select(toolchain)
+        return read_handoff(selection, packet, self.inputs)
+
+    def select(
+        mut self, handoff: Handoff, toolchain: Toolchain, sdk: Option[str], receipt_path: Option[Path],
+    ) -> Result[CompilerOutput, str]:
+        """Compile under the unit's session, held until its products are published."""
+        session = claim_session(handoff, toolchain)?
+        outcome = self.settle(handoff, toolchain, sdk, receipt_path, session)
+        drop(session)
+        return outcome
+
+    def settle(
+        mut self, handoff: Handoff, toolchain: Toolchain, sdk: Option[str], receipt_path: Option[Path],
+        session: Option[MacroSession],
+    ) -> Result[CompilerOutput, str]:
+        """Reuse a governed child only for the same selected physical grant and compiler."""
+        root = handoff.packet.parent().parent()
+        plan = worker_grant(handoff, toolchain, sdk)?
+        key = worker_key(handoff, toolchain, root, plan, session, self.inputs)?
+        if handoff.artifacts.authority.mode != MacroMode.Governed:
+            mut fresh = start_worker(handoff, toolchain, root, "", plan, session)?
+            outcome = fresh.run(handoff, toolchain, plan, receipt_path)
+            retire_worker(fresh)
+            return outcome
+        if let Some(mut worker) = take(self.worker):
+            if worker.key == key:
+                trace(f"native macro compiler reused: pid={worker.pid} packet={handoff.digest}")
+                outcome = worker.run(handoff, toolchain, plan, receipt_path)
+                self.keep(worker, outcome.is_ok())
+                return outcome
+            retire_worker(worker)
+        mut fresh = start_worker(handoff, toolchain, root, key, plan, session)?
+        outcome = fresh.run(handoff, toolchain, plan, receipt_path)
+        self.keep(fresh, outcome.is_ok())
+        return outcome
+
+    def keep(mut self, worker: Worker, answered: bool) -> None:
+        """
+        Keep a child that answered for the next compile under its grant. rustc leaves much of its largest compile's heap
+        behind, so a child that still holds more than its ceiling is reaped instead of going idle: a fresh one
+        continues from the unit's session.
+        """
+        if not answered:
+            retire_worker(worker)
+            return
+        ceiling = int(footprint_ceiling(get_or(FOOTPRINT_SETTING, "")))
+        match process_tree_usage(worker.pid):
+            Ok(usage) =>
+                if usage.footprint <= ceiling:
+                    self.worker = Some(worker)
+                    return
+                trace(f"native macro compiler retired: pid={worker.pid} footprint={usage.footprint} ceiling={ceiling}")
+            Err(reason) => trace(f"native macro compiler retired: pid={worker.pid} footprint unavailable: {reason}")
+        retire_worker(worker)
+
+    def retire(mut self) -> None:
+        """Withdraw this settlement's retained child and scratch before it exits."""
+        if let Some(worker) = take(self.worker):
+            retire_worker(worker)
+        self.inputs = GrantInputs()
+
+
+static WORKER: WorkerSlot = WorkerSlot()
+
+
+pub def retire_native_macro_worker() -> None:
+    """Reap the serial native compiler pool before its settlement closes."""
+    WORKER.retire()
+
+
+def retire_worker(worker: Worker) -> None:
+    """Reap the pipe owner before withdrawing the directory that holds its grant."""
+    mut lock = worker.compiler.lock()
+    match lock.as_mut():
+        Ok(held) => drop(held.take())
+        Err(_) => trace(f"cannot retire the native compiler pipe for {worker.root.0}: lock is poisoned")
+    if let Err(error) = worker.root.remove_tree():
+        trace(f"cannot withdraw native compiler exchange {worker.root.0}: {error.message()}")
+    drop(worker.claim)
+
+
+pub def submitted_handoff(arguments: list[str]) -> Option[Path]:
+    """The packet name a unit's foreground driver can publish after lowering."""
+    if len(arguments) <= 3 or arguments[0] != "--unit":
+        return None
+    return Some(native_handoff_path(Path(arguments[3])))
+
+
+pub def native_handoff_path(output: Path) -> Path:
+    """Locate a native producer's handoff beside its selected output."""
+    return output.parent().joinpath(output.stem() + ".rustc-handoff")
+
+
+pub def capture_native_macro_handoff(
+    toolchain: Toolchain, packet: Path, sdk: Option[str] = None, receipt_path: Option[Path] = None,
+) -> Result[Option[CompilerOutput], str]:
+    """Settle a macro handoff using the invoking compiler's SDK and receipt selections, when supplied."""
+    selection = packet.parent().joinpath(packet.stem() + ".rustc-macro-reach")
+    if not selection.is_file():
+        return Ok(None)
+    handoff = WORKER.capture(selection, packet, toolchain)?
+    outcome = WORKER.select(handoff, toolchain, sdk, receipt_path)
+    discard_file(selection)
+    discard_file(packet)
+    if handoff.publication_stage != "":
+        stage = handoff.output.parent().joinpath(handoff.publication_stage)
+        if stage.is_dir():
+            io_result(stage.remove_tree())?
+    return outcome.map((found) => Some(found))
+
+
+def read_handoff(receipt: Path, packet: Path, mut inputs: BorrowedMut[GrantInputs]) -> Result[Handoff, str]:
+    """Resolve the producer's compact receipt without decoding or serializing the lowered plan again."""
+    data = read_json(receipt)?
+    digest = required_text(data, "packet_digest")?
+    if required_text(data, "schema")? != REACH_SCHEMA or digest != file_digest(packet)?:
+        return Err("native macro handoff receipt does not identify its original packet")
+    project = Path(required_text(data, "project_root")?)
+    macros = text_items(data, "macros")?
+    artifacts = text_items(data, "artifacts")?
+    if len(macros) == 0 or len([path for path in macros if path not in artifacts]) > 0:
+        return Err("native macro handoff names a macro outside its selected artifacts")
+    mut digests: list[str] = []
+    mut observations: dict[str, str] = {}
+    for path in macros:
+        content, stamp = inputs.digest(Path(path))?
+        digests.append("sha256:" + content)
+        observations[path] = stamp
+    mode = macro_authority(digests, project)?
+    mut carriers = optional_path(data, "carrier_store")
+    if carriers == "":
+        carriers = optional_path(data, "shared_store")
+    publication_stage = optional_path(data, "publication_stage")
+    output = Path(required_text(data, "output")?)
+    if publication_stage != "":
+        stage = output.parent().joinpath(publication_stage)
+        if not publication_stage.startswith(".incan-loaf-") or stage.name() != publication_stage:
+            return Err("invalid native handoff publication staging name")
+    return Ok(Handoff(
+        packet=packet, digest=digest, project=project, unit=required_text(data, "unit")?,
+        output=output, sources=optional_path(data, "captured_sources"),
+        records=optional_path(data, "plan_record_products"), report=optional_path(data, "plan_record_report"),
+        body_count_report=optional_path(data, "body_count_report"),
+        checked_stage=read_checked_stage(data, packet)?,
+        carriers=carriers, objects=optional_path(data, "shared_store"),
+        carrier_selection=data.get("carrier_selection").unwrap_or(JsonValue.null()),
+        carrier_request=data.get("carrier_request").unwrap_or(JsonValue.null()),
+        artifacts=MacroArtifacts(paths=macros, native_reads=artifacts, digests=digests, authority=mode),
+        macro_observations=observations,
+        reads=text_items(data, "source_paths")?, args=text_items(data, "rustc_args")?,
+        linked_archives=text_items(data, "linked_archives")?, tools=text_items(data, "link_tools")?,
+        library=required_flag(data, "library")?, publication_stage=publication_stage, diagnostics=native_diagnostics()?,
+    ))
+
+
+def read_checked_stage(data: JsonValue, packet: Path) -> Result[str, str]:
+    """Admit only the request's own checked staging directory beside its authenticated packet."""
+    name = optional_path(data, "checked_stage")
+    if name == "":
+        return Ok("")
+    directory = Path(name)
+    if directory.parent().0 != packet.parent().0 or not directory.name().startswith("checked-unit-"):
+        return Err("native macro handoff names checked files outside its request directory")
+    if not directory.is_dir() or directory.is_symlink():
+        return Err("native macro handoff has no private checked staging directory")
+    return Ok(name)
+
+
+pub def prepare_detached_native_handoff(packet: Path) -> Result[None, str]:
+    """Stage selected extents beside the prepared receipt before starting its ordinary fresh process."""
+    manifest = packet.parent().joinpath(packet.stem() + ".rustc-checked-stage")
+    if not manifest.is_file():
+        return Ok(None)
+    data = read_json(manifest)?
+    if required_text(data, "schema")? != "incan.oven.native-checked-stage/1":
+        return Err("unsupported detached native staging manifest")
+    if required_text(data, "packet_digest")? != file_digest(packet)?:
+        return Err("detached native staging manifest does not identify its original packet")
+    selected = read_checked_stage(data, packet)?
+    if selected == "":
+        return Err("detached native receipt has no checked staging directory")
+    staging = Path(selected)
+    segments = staging.joinpath("checked-frames").joinpath("segments")
+    make_directory(segments)?
+    stage_checked_ranges(staging, segments)?
+    discard_file(manifest)
+    return Ok(None)
+
+
+def text_items(data: JsonValue, name: str) -> Result[list[str], str]:
+    """Read an ordered array of paths or arguments from the native receipt."""
+    return Ok([string_value(value)? for value in required_items(data, name)?])
+
+
+def optional_path(data: JsonValue, name: str) -> str:
+    """Decode an optional request path where a null field selects no material."""
+    if let Some(value) = data.get(name):
+        return value.as_str().unwrap_or("")
+    return ""
+
+
+model WorkerGrant:
+    """The fixed external reads and program choices, before adding the worker's private exchange."""
+
+    read: list[str]
+    directories: list[str]
+    execute: list[str]
+    linker_options: list[str]
+    sdk: str
+    carriers: list[JsonValue]
+
+
+def worker_grant(handoff: Handoff, toolchain: Toolchain, sdk_selection: Option[str]) -> Result[WorkerGrant, str]:
+    """Join the native reach to the same declared inputs and host tools a direct Rust compiler can use."""
+    mut reads = selected_reads(handoff.project, handoff.args, handoff.artifacts.native_reads, {}, toolchain)? + handoff.reads
+    mut executable = [toolchain.driver, Path(toolchain.sysroot).joinpath("bin/rustc").0] + handoff.tools
+    mut options: list[str] = []
+    if not handoff.library:
+        if len(handoff.tools) == 0 or OS == "linux":
+            linker, selected = macro_host_linker(toolchain.sysroot)?
+            executable.extend(linker)
+            options = selected
+        objcopy = Path(toolchain.sysroot).joinpath(f"lib/rustlib/{build_host()}/bin/rust-objcopy")
+        if objcopy.is_file():
+            executable.append(objcopy.0)
+    reads.extend(driver_identity_reads(toolchain))
+    for argument in handoff.args:
+        if argument.startswith("-Clink-arg=/"):
+            path = Path(argument[len("-Clink-arg="):])
+            if path.is_file():
+                reads.append(path.0)
+    sdk = match sdk_selection:
+        Some(selected) => selected
+        None => native_sdk(toolchain.sysroot)?
+    if sdk != "":
+        reads.append(sdk)
+    if handoff.carriers != "":
+        driver = Path(toolchain.driver)
+        companion = driver.parent().joinpath(driver.name().replace("incan-rustc-driver", "incan-link"))
+        if not companion.is_file():
+            return Err("the contained development compiler has no selected linker companion")
+        executable.append(companion.0)
+        options = []
+    reads.extend(link_tool_libraries(executable[2:]))
+    mut carriers: list[JsonValue] = []
+    mut carrier_directories: list[str] = []
+    if handoff.carriers != "":
+        chosen = admit_carriers(
+            toolchain, Path(handoff.carriers), handoff.carrier_request, handoff.carrier_selection,
+        )?
+        carriers = chosen.bindings
+        reads.extend(chosen.reads)
+        carrier_directories = [Path(path).parent().0 for path in chosen.reads]
+    archives, searched = linked_archive_reach(handoff.linked_archives)
+    reads.extend(archives)
+    directories = (
+        [handoff.project.0] + [Path(path).parent().0 for path in handoff.artifacts.native_reads] + carrier_directories
+        + searched
+    )
+    programs = sorted(list(set(executable)))
+    selected_programs = match handoff.artifacts.authority.mode == MacroMode.Governed:
+        true => compiler_executables(reads, programs)?
+        false => programs
+    return Ok(WorkerGrant(
+        read=sorted(list(set(reads))), directories=sorted(list(set(directories))), execute=selected_programs,
+        linker_options=options, sdk=sdk, carriers=carriers,
+    ))
+
+
+pub def linked_archive_reach(archives: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Grant the archives a link line names, and a listing of the directories the linker searches for them. Another
+    archive in the same directory stays unreadable.
+    """
+    return (archives, sorted(list(set([Path(path).parent().0 for path in archives]))))
+
+
+def claim_session(handoff: Handoff, toolchain: Toolchain) -> Result[Option[MacroSession], str]:
+    """
+    Hold the unit's rustc state. Only a compile with records keeps any, and its report names the project's directory of
+    unit state. Two programs of one package share a crate name and differ in the name of their executable.
+    """
+    if handoff.report == "" or handoff.records == "":
+        return Ok(None)
+    return MacroSession.claim(
+        Path(handoff.report).parent(), handoff.unit, [handoff.output.name(), str(handoff.library)],
+        [compiler_fingerprint(toolchain)?] + handoff.artifacts.digests,
+    )
+
+
+def worker_key(
+    handoff: Handoff, toolchain: Toolchain, root: Path, plan: WorkerGrant, session: Option[MacroSession],
+    mut inputs: BorrowedMut[GrantInputs],
+) -> Result[str, str]:
+    """Bind reuse to both the selected names and the file objects the kernel granted at spawn."""
+    mut facts = [
+        compiler_fingerprint(toolchain)?, handoff.project.0, root.0, plan.sdk, handoff.carriers, str(handoff.library),
+    ] + handoff.artifacts.digests
+    granted = match session:
+        Some(held) => held.grant()?
+        None => ""
+    facts.append(granted)
+    facts.extend(plan.linker_options)
+    facts.extend(handoff.diagnostics.identity())
+    for paths in [plan.read, plan.directories, plan.execute]:
+        facts.append(str(len(paths)))
+        for name in paths:
+            stamp = match handoff.macro_observations.get(name):
+                Some(selected) => selected
+                None => inputs.physical(Path(name))?
+            facts.append(f"{name} {stamp}")
+    return fingerprint(facts)
+
+
+def start_worker(
+    handoff: Handoff, toolchain: Toolchain, parent: Path, key: str, plan: WorkerGrant, session: Option[MacroSession],
+) -> Result[Worker, str]:
+    """
+    Start a fresh process with read-only input staging, one writable output directory and the unit's session. The
+    caller has reaped the unit's earlier process, so what earlier macros left there goes first.
+    """
+    mut kept: Option[Path] = None
+    if let Some(held) = session:
+        held.retire_others()
+        kept = Some(held.directory)
+    temporary, claim = start_exchange(parent)?
+    root = temporary.path()
+    compile_report = kept.unwrap_or(root.joinpath("out")).joinpath(SDK_COMPILE_REPORT)
+    match launch_worker(handoff, toolchain, root, plan, kept, compile_report):
+        Err(reason) =>
+            drop(temporary)
+            drop(claim)
+            return Err(reason)
+        Ok((pid, compiler, grant)) =>
+            return Ok(Worker(
+                key=key, pid=pid, compiler=compiler, root=io_result(temporary.persist())?, claim=claim, grant=grant,
+                compile_report=compile_report,
+            ))
+
+
+def launch_worker(
+    handoff: Handoff, toolchain: Toolchain, root: Path, plan: WorkerGrant, session: Option[Path], compile_report: Path,
+) -> Result[tuple[int, Arc[Mutex[Option[CompilerPipe]]], CompilerGrant], str]:
+    """Prepare the private paths and wait for the child's startup response before handing off ownership."""
+    inputs = root.joinpath("in")
+    outputs = root.joinpath("out")
+    make_directory(inputs.joinpath("frames"))?
+    make_directory(inputs.joinpath("checked-frames").joinpath("segments"))?
+    make_directory(inputs.joinpath("objects"))?
+    for member in ["tmp", "products", "report"]:
+        make_directory(outputs.joinpath(member))?
+    mut command = Command.new(toolchain.driver)
+    mut options: list[str] = []
+    mut write = [outputs.0]
+    if let Some(directory) = session:
+        options.append(f"--native-session={directory.0}")
+        write.append(directory.0)
+    options.extend(plan.linker_options + sdk_report_options(handoff, plan, outputs, compile_report))
+    if OS == "macos" and targets_apple() and handoff.carriers == "" and not handoff.library:
+        # ld retains object paths in the executable even when their bytes and UUID match.
+        options.append(f"-Clink-arg=-Wl,-oso_prefix,{outputs.0}/")
+    command.args(["--rustc-handoff-worker", root.0, toolchain.sysroot] + options)
+    command.current_dir(handoff.project.0)
+    mut environment = {"PATH": "/usr/bin:/bin", "TMPDIR": outputs.joinpath("tmp").0, "CARGO_MANIFEST_DIR": handoff.project.0}
+    if plan.sdk != "":
+        environment["SDKROOT"] = plan.sdk
+    if OS == "macos":
+        environment["RC_UUID_SALT"] = DARWIN_UUID_SALT
+    set_environment(command, environment)
+    handoff.diagnostics.configure(outputs, command)?
+    grant = CompilerGrant(read=plan.read + [inputs.0], directories=plan.directories, write=write, execute=plan.execute)
+    mode = handoff.artifacts.authority.mode
+    pid, compiler = start_pipe(command, grant, mode)?
+    trace(f"native macro compiler started: pid={pid} unit={handoff.unit} macros={handoff.artifacts.digests}")
+    return Ok((pid, compiler, grant))
+
+
+def sdk_report_options(handoff: Handoff, plan: WorkerGrant, outputs: Path, compile_report: Path) -> list[str]:
+    """Request the compile report where the worker keeps it and the link report in its per-turn output directory."""
+    if plan.sdk == "" or handoff.artifacts.authority.mode != MacroMode.Governed:
+        return []
+    mut options = [f"--emit=link,dep-info={compile_report.0}"]
+    if not handoff.library:
+        link_report = outputs.joinpath(SDK_LINK_REPORT).0
+        if handoff.carriers != "":
+            options.extend(["-Clink-arg=-dependency_info", f"-Clink-arg={link_report}"])
+        else:
+            options.append(f"-Clink-arg=-Wl,-dependency_info,{link_report}")
+    return options
+
+
+def start_exchange(parent: Path) -> Result[tuple[TemporaryDirectory, Option[FileLock]], str]:
+    """Lock the Bakery claim named by the exchange before its directory becomes visible to collection."""
+    store = bakery()?
+    if parent.0 != staging_root(store).0:
+        return Ok((io_result(TemporaryDirectory.try_new_with(".native-compiler-", "", Some(parent)))?, None))
+    identity = hexlify(sha256.digest(session_id()?))
+    owner = claim_file(store, identity)
+    make_directory(owner.parent())?
+    guard = io_result(owner.lock_exclusive())?
+    temporary = io_result(TemporaryDirectory.try_new_with(f"{identity}.native-compiler-", "", Some(parent)))?
+    return Ok((temporary, Some(guard)))
+
+
+def start_pipe(
+    mut command: BorrowedMut[Command], grant: CompilerGrant, mode: MacroMode,
+) -> Result[tuple[int, Arc[Mutex[Option[CompilerPipe]]]], str]:
+    """Move the native child into the same owned, shared slot used by Oven's other process handles."""
+    if mode == MacroMode.Governed:
+        compiler = CompilerPipe.governed(command, grant.read, grant.directories, grant.write, grant.execute).map_err(
+            (error) => str(error),
+        )?
+        return Ok((int(compiler.pid()), Arc.new(Mutex.new(Some(compiler)))))
+    compiler = CompilerPipe.relaxed(command).map_err((error) => str(error))?
+    return Ok((int(compiler.pid()), Arc.new(Mutex.new(Some(compiler)))))
+
+
+def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
+    """Stage selected checked contributions in the resident worker's existing exchange."""
+    place(handoff.packet, inputs.joinpath("request.rustc-handoff"))?
+    if handoff.checked_stage != "":
+        checked = Path(handoff.checked_stage)
+        verify_native_product(checked)?
+        place(checked, inputs.joinpath("checked"))?
+    stage_checked_ranges(inputs.joinpath("checked"), inputs.joinpath("checked-frames").joinpath("segments"))?
+    for source, target in [
+        (handoff.sources, inputs.joinpath("sources")), (handoff.records, inputs.joinpath("records")),
+        (handoff.report, outputs.joinpath("report")),
+    ]:
+        if source != "":
+            _ = io_result(Path(source).copy(target, follow_symlinks=true, preserve_metadata=true))?
+    selected_pages = inputs.joinpath("checked").joinpath("native-pages.list")
+    prepared = match selected_pages.is_file():
+        true => Some(selected_pages)
+        false => None
+    stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"), prepared)?
+    if handoff.publication_stage != "":
+        stage = handoff.output.parent().joinpath(handoff.publication_stage)
+        place(stage, outputs.joinpath("products").joinpath(handoff.publication_stage))?
+    return Ok(None)
+
+
+def finish_exchange(inputs: Path, outputs: Path, handoff: Handoff) -> Result[None, str]:
+    """Discard this turn's files after publication, leaving only the resident child's grant and reusable inputs."""
+    clear_exchange(inputs, retained=["frames", "objects", "checked-frames"])?
+    for member in ["tmp", "products", "report"]:
+        directory = outputs.joinpath(member)
+        if directory.is_symlink():
+            return Err(f"native compiler output directory is a symbolic link: {directory.0}")
+        if directory.is_dir():
+            clear_exchange(directory)?
+        else:
+            make_directory(directory)?
+    for stream in [
+        "compiler.stdout", "compiler.stderr", SDK_LINK_REPORT, "checked-body-counts.crumb", LEGACY_TRACE_FILE,
+    ]:
+        discard_file(outputs.joinpath(stream))
+    for name in handoff.diagnostics.reports.keys():
+        discard_file(outputs.joinpath(name))
+    if handoff.objects != "":
+        withdraw_link_objects(link_object_mirror(outputs, Path(handoff.objects))?)?
+    return Ok(None)
+
+
+def clear_exchange(root: Path, retained: list[str] = []) -> Result[None, str]:
+    """Withdraw one completed turn's files while retaining the admitted directory itself."""
+    for path in io_result(root.iterdir())?:
+        if path.name() in retained:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            io_result(path.remove_tree())?
+        else:
+            io_result(path.unlink())?
+    return Ok(None)
+
+
+def diagnostics(path: Path) -> Result[bytes, str]:
+    """Keep the streams of this native invocation, including a completely silent compiler."""
+    if path.is_file():
+        return read_bytes(path)
+    return Ok(b"")
+
+
+def publish_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
+    """Move successful native products back into the original request's unpublished transaction."""
+    products = outputs.joinpath("products")
+    if handoff.objects != "":
+        store = Path(handoff.objects)
+        publish_link_objects(link_object_mirror(outputs, store)?, store, inputs.joinpath("objects"))?
+    for path in io_result(products.iterdir())?:
+        publish_native_product(path, handoff.output.parent().joinpath(path.name()))?
+    body_count = outputs.joinpath("checked-body-counts.crumb")
+    if handoff.body_count_report != "" and body_count.is_file():
+        verify_native_product(body_count)?
+        publish_binary(Path(handoff.body_count_report), read_bytes(body_count)?)?
+    if handoff.report != "":
+        publish_native_report(outputs.joinpath("report"), Path(handoff.report))?
+    return Ok(None)

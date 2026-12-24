@@ -1,0 +1,180 @@
+# behavior: disk acquisition refuses unqualified filesystems and interrupted writes expose whole commits
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   durable database outcomes agree
+
+from rust::std::env import current_exe
+from rust::std::env::consts import ARCH, OS
+from rust::std::process import Command
+from std import db
+from std.environ import get_or
+from std.fs import Path
+
+
+pub model DurableRow:
+    pub value: int
+
+
+def main() -> Result[None, str]:
+    """Run the selected child or check refusal, interrupted public writes, and I/O acknowledgment."""
+    mode = get_or("INCAN_DB_DURABILITY_CHILD", "")
+    if mode != "":
+        return publish(Path(get_or("INCAN_DB_DURABILITY_ROOT", "")), mode)
+    if OS == "macos" and ARCH == "aarch64":
+        refuse(Path("/dev/fd/incan-unqualified-durable-store"))?
+        for sequence in ["write", "transaction"]:
+            for cut in ["current-written", "current-replaced", "current-durable"]:
+                interrupt(sequence, cut)?
+        refuse_staging_write()?
+    else:
+        refuse(Path("unqualified"))?
+    println("durable database outcomes agree")
+    return Ok(None)
+
+
+def refuse(path: Path) -> Result[None, str]:
+    """Require the typed profile refusal before the database creates a directory."""
+    match db.open(path).acquire():
+        Err(error) =>
+            assert error.kind == db.DbFailure.Format and error.operation == "open", error.kind.value()
+            if OS == "windows":
+                assert error.object == "retention clock"
+        Ok(_) => return Err("unqualified disk acquisition claimed a durable profile")
+    assert not path.exists()
+    _ = db_result(db.memory().acquire())?
+    return Ok(None)
+
+
+def interrupt(sequence: str, cut: str) -> Result[None, str]:
+    """Stop one public writer and verify the whole reopened state and its typed outcome."""
+    root = Path(f"{sequence}-{cut}")
+    first, second = seed(root)?
+    executable = current_exe().map_err((error) => str(error))?
+    mut child = Command.new(executable)
+    child.env("INCAN_DB_DURABILITY_CHILD", sequence).env("INCAN_DB_DURABILITY_ROOT", root.0)
+    child.env("INCAN_STORE_CRASH_AFTER", cut)
+    returned = child.output().map_err((error) => str(error))?
+    stopped: i32 = 86
+    assert returned.status.code() == Some(stopped), f"{sequence} did not stop at {cut}"
+    database = db.open(root)
+    reopened = db_result(database.acquire())?
+    family = db_result(reopened.family[DurableRow]("rows"))?
+    applied = cut != "current-written"
+    snapshot = db_result(database.read().acquire())?
+    want_left = match applied:
+        true => 11
+        false => 1
+    want_right = match applied and sequence == "transaction":
+        true => 22
+        false => 2
+    assert value(db_result(snapshot.get(family, first))?)? == want_left
+    assert value(db_result(snapshot.get(family, second))?)? == want_right
+    if sequence == "transaction":
+        ticket = saved_ticket(root)?
+        verify_outcome(reopened, ticket, applied)?
+    writer = db_result(database.write().acquire())?
+    _ = db_result(writer.put(family, second, DurableRow(value=23)))?
+    after = db_result(database.read().acquire())?
+    assert value(db_result(after.get(family, second))?)? == 23
+    return Ok(None)
+
+
+def publish(root: Path, sequence: str) -> Result[None, str]:
+    """Use the ordinary Writer entry or the explicit compared transaction in this child."""
+    database = db.open(root)
+    store = db_result(database.acquire())?
+    family = db_result(store.family[DurableRow]("rows"))?
+    base = db_result(database.read().acquire())?
+    ids = read_text(sidecar(root, "records"))?.strip().split("\n")
+    first = db_result(base.record_id(family, ids[0]))?
+    second = db_result(base.record_id(family, ids[1]))?
+    if sequence == "write":
+        writer = db_result(database.write().acquire())?
+        _ = db_result(writer.put(family, first, DurableRow(value=11)))?
+        return Ok(None)
+    assert value(db_result(base.get(family, first))?)? == 1
+    mut transaction = db_result(database.transaction().acquire())?
+    db_result(transaction.put(family, first, DurableRow(value=11)))?
+    db_result(transaction.put(family, second, DurableRow(value=22)))?
+    ticket = db_result(transaction.ticket())?
+    write_text(sidecar(root, "ticket"), f"{ticket.store}\n{ticket.transaction}\n{ticket.base_generation}")?
+    _ = db_result(transaction.commit())?
+    return Ok(None)
+
+
+def seed(root: Path) -> Result[tuple[db.RecordId[DurableRow], db.RecordId[DurableRow]], str]:
+    """Create the published baseline and give the child its two exact record identities."""
+    database = db.open(root)
+    store = db_result(database.acquire())?
+    family = db_result(store.family[DurableRow]("rows"))?
+    writer = db_result(database.write().acquire())?
+    _ = db_result(writer.declare(family))?
+    first = db_result(writer.insert(family, DurableRow(value=1)))?
+    second = db_result(writer.insert(family, DurableRow(value=2)))?
+    write_text(sidecar(root, "records"), f"{first.identity()}\n{second.identity()}")?
+    return Ok((first, second))
+
+
+def verify_outcome(store: db.Store, ticket: db.CommitTicket, applied: bool) -> Result[None, str]:
+    """The resolver must report the original commit identity without applying anything."""
+    match db_result(store.resolve(ticket))?:
+        db.CommitOutcome.Committed(generation) =>
+            assert applied and generation == ticket.base_generation + 1
+        db.CommitOutcome.NotCommitted => assert not applied
+        db.CommitOutcome.Unknown => return Err("the fresh commit ticket lost its ancestry")
+    return Ok(None)
+
+
+def refuse_staging_write() -> Result[None, str]:
+    """A real staging I/O error preserves the original ticket and resolves as unapplied."""
+    root = Path("refused-staging")
+    first, second = seed(root)?
+    database = db.open(root)
+    store = db_result(database.acquire())?
+    family = db_result(store.family[DurableRow]("rows"))?
+    mut transaction = db_result(database.transaction().acquire())?
+    ticket = db_result(transaction.ticket())?
+    db_result(transaction.put(family, first, DurableRow(value=11)))?
+    db_result(transaction.put(family, second, DurableRow(value=22)))?
+    obstruction = root.joinpath("publication-staging").joinpath(ticket.transaction)
+    obstruction.write_bytes(b"occupied").map_err((error) => error.message())?
+    match transaction.commit():
+        Err(error) =>
+            assert error.kind == db.DbFailure.Indeterminate and error.object == ticket.transaction
+        Ok(_) => return Err("a file at the transaction staging path admitted a write")
+    obstruction.unlink().map_err((error) => error.message())?
+    verify_outcome(db_result(database.acquire())?, ticket, false)?
+    snapshot = db_result(database.read().acquire())?
+    assert value(db_result(snapshot.get(family, first))?)? == 1
+    assert value(db_result(snapshot.get(family, second))?)? == 2
+    return Ok(None)
+
+
+def saved_ticket(root: Path) -> Result[db.CommitTicket, str]:
+    """Read the child's transaction identity from its test-owned sidecar."""
+    fields = read_text(sidecar(root, "ticket"))?.strip().split("\n")
+    return Ok(db.CommitTicket(store=fields[0], transaction=fields[1], base_generation=int(fields[2])))
+
+
+def sidecar(root: Path, label: str) -> Path:
+    return root.parent().joinpath(f"{root.name()}.{label}")
+
+
+def read_text(path: Path) -> Result[str, str]:
+    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+
+
+def write_text(path: Path, text: str) -> Result[None, str]:
+    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+
+
+def value(state: db.RecordState[DurableRow]) -> Result[int, str]:
+    match state:
+        db.RecordState.Present(row) => return Ok(row.value.value)
+        _ => return Err("a durable row binding disappeared")
+
+
+def db_result[T](result: Result[T, db.DbError]) -> Result[T, str]:
+    return result.map_err((error) => f"{error.kind.value()} {error.operation} {error.object}")

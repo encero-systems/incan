@@ -1,0 +1,31 @@
+# behavior: A closure builds lists and dictionaries with comprehensions over what it captures and what it is given (#4021)
+# expect-stdout:
+#   [1, 2]
+#   [2, 4]
+#   ["a", "bb"]
+#   {"a": 1}
+#   ["bb"]
+#   ["a", "bb"] 2
+
+model Row:
+    pub name: str
+
+
+def named(rows: list[Row], pick: Callable[(list[Row]) -> list[str]]) -> list[str]:
+    return pick(rows)
+
+
+def main() -> None:
+    names = {"a", "bb"}
+    counts = {"a": 1, "bb": 2}
+    lengths = () => [len(name) for name in names]
+    println(sorted(lengths()))
+    doubled = () => [count * 2 for count in counts.values()]
+    println(sorted(doubled()))
+    keys = () => [key for key in counts]
+    println(sorted(keys()))
+    short = () => {name: len(name) for name in ["a", "bb"] if len(name) == 1}
+    println(short())
+    rows = [Row(name="a"), Row(name="bb")]
+    println(named(rows, (items) => [item.name for item in items if len(item.name) > 1]))
+    println(f"{sorted(keys())} {len(names)}")

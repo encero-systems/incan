@@ -1,5 +1,7 @@
 //! Registry description and provider operation decorators and registry structural values.
 
+use incan_lang::lang::stdlib;
+
 use super::{
     CallArg, CanonicalSymbolId, CompileError, ConstructorId, Decorator, DecoratorArg, DecoratorId, DictEntry, Expr,
     FunctionDecl, HashSet, ImportPath, ListEntry, Literal, ProviderOperationDeclarationInfo, RegistryDefinitionInfo,
@@ -47,25 +49,16 @@ impl TypeChecker {
                 ));
                 continue;
             };
-            let Some((key_type, descriptor_type)) = Self::registry_type_arguments(&static_info.ty) else {
-                self.errors.push(CompileError::type_error(
-                    format!("@describe registry `{registry_name}` must have type Registry[K, T]"),
-                    registry.span,
-                ));
+            let Some((definition, canonical_registry)) = self.registry_definition_for_description(
+                registry_name,
+                &static_info.ty,
+                static_info.is_imported,
+                registry.span,
+            ) else {
                 continue;
             };
-            let Some((definition, canonical_registry)) =
-                self.registry_definition_for_description(registry_name, registry.span)
-            else {
-                continue;
-            };
-            if definition.key_type != *key_type || definition.descriptor_type != *descriptor_type {
-                self.errors.push(CompileError::type_error(
-                    format!("@describe registry `{registry_name}` has inconsistent Registry.define type arguments"),
-                    registry.span,
-                ));
-                continue;
-            }
+            let key_type = &definition.key_type;
+            let descriptor_type = &definition.descriptor_type;
             if !definition.subjects.contains(&subject_kind) {
                 self.errors.push(CompileError::type_error(
                     format!("@describe cannot attach a {subject_kind} to registry `{registry_name}` because SubjectKind.{subject_kind} is not enabled"),
@@ -84,22 +77,9 @@ impl TypeChecker {
                 continue;
             }
 
-            let key_actual = self.check_expr_with_expected(key, Some(key_type));
-            if !self.types_compatible(&key_actual, key_type) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(key_type),
-                    &self.diagnostic_type(&key_actual),
-                    key.span,
-                ));
-                continue;
-            }
-            let descriptor_actual = self.check_expr_with_expected(descriptor, Some(descriptor_type));
-            if !self.types_compatible(&descriptor_actual, descriptor_type) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(descriptor_type),
-                    &self.diagnostic_type(&descriptor_actual),
-                    descriptor.span,
-                ));
+            if !self.check_registry_description_value_type(key, key_type)
+                || !self.check_registry_description_value_type(descriptor, descriptor_type)
+            {
                 continue;
             }
             let Some(key_value) = self.checked_registry_structural_value(key) else {
@@ -115,7 +95,18 @@ impl TypeChecker {
                 ));
                 continue;
             }
+            let owner_types = self.registry_value_types(&definition);
+            if static_info.is_imported
+                && let Some(identity) = self
+                    .symbols
+                    .lookup(registry_name)
+                    .and_then(|id| self.symbols.identity_of(id))
+            {
+                self.type_info.record_resolved_identity(registry.span, identity.clone());
+                self.record_expr_type(registry.span, static_info.ty);
+            }
             self.type_info.registry.descriptions.push(RegistryDescriptionInfo {
+                owner_types,
                 registry_name: registry_name.clone(),
                 registry: canonical_registry,
                 key: key_value,
@@ -130,14 +121,30 @@ impl TypeChecker {
         }
     }
 
+    /// Check a description argument against its registry's declared type and report errors at the argument.
+    fn check_registry_description_value_type(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> bool {
+        let actual = self.check_expr_with_expected(value, Some(expected));
+        if self.types_compatible(&actual, expected) {
+            return true;
+        }
+        self.errors.push(errors::type_mismatch(
+            &self.diagnostic_type(expected),
+            &self.diagnostic_type(&actual),
+            value.span,
+        ));
+        false
+    }
+
     /// Resolve a description's initialized registry while retaining whether its owner is local or imported.
     /// Local definitions keep precedence; imported definitions retain their provider module, binding and visibility.
     pub(super) fn registry_definition_for_description(
         &mut self,
         name: &str,
+        ty: &ResolvedType,
+        is_imported: bool,
         span: Span,
     ) -> Option<(RegistryDefinitionInfo, RegistryDescriptionRegistry)> {
-        if let Some(definition) = self.type_info.registry.definitions.get(name).cloned() {
+        if !is_imported && let Some(definition) = self.type_info.registry.definitions.get(name).cloned() {
             return Some((
                 definition,
                 RegistryDescriptionRegistry::Local {
@@ -145,7 +152,7 @@ impl TypeChecker {
                 },
             ));
         }
-        if let Some(imported) = self.type_info.registry.imported_definitions.get(name).cloned() {
+        if is_imported && let Some(imported) = self.imported_registry_definition(name, ty) {
             let public = imported.definition.is_public;
             return Some((
                 imported.definition,
@@ -156,10 +163,12 @@ impl TypeChecker {
                 },
             ));
         }
-        self.errors.push(CompileError::type_error(
-            format!("@describe registry `{name}` must be initialized by Registry.define(...) before it is described"),
-            span,
-        ));
+        let message = if Self::registry_type_arguments(ty).is_some() {
+            format!("@describe registry `{name}` must be initialized by Registry.define(...) before it is described")
+        } else {
+            format!("@describe registry `{name}` must have type Registry[K, T]")
+        };
+        self.errors.push(CompileError::type_error(message, span));
         None
     }
 
@@ -175,20 +184,22 @@ impl TypeChecker {
         }
     }
 
-    /// Record the checked capability requirement for one provider operation.
+    /// Resolve a provider operation's capability before entering the callable's generic and parameter scope.
     ///
     /// `@provider_operation(capability.path)` is deliberately a declaration attachment rather than a convention on a
-    /// callable or module name. The typechecker resolves the capability at the producer declaration site and carries
-    /// the resulting canonical identities into provider metadata; later consumers never need to reinterpret the
-    /// decorator or recover meaning from a backend projection.
-    pub(super) fn check_provider_operation_decorators(&mut self, func: &FunctionDecl, decl_span: Span) {
+    /// callable or module name. Only a callable that can carry a denial can publish the resolved requirement.
+    pub(super) fn resolve_provider_operation_decorator(
+        &mut self,
+        func: &FunctionDecl,
+        decl_span: Span,
+    ) -> Option<ProviderOperationDeclarationInfo> {
         let decorators = func
             .decorators
             .iter()
             .filter(|decorator| self.decorator_id(&decorator.node) == Some(DecoratorId::ProviderOperation))
             .collect::<Vec<_>>();
         if decorators.is_empty() {
-            return;
+            return None;
         }
         if decorators.len() > 1 {
             for decorator in decorators {
@@ -197,7 +208,7 @@ impl TypeChecker {
                     decorator.span,
                 ));
             }
-            return;
+            return None;
         }
         let decorator = decorators[0];
         let [DecoratorArg::Positional(capability)] = decorator.node.args.as_slice() else {
@@ -205,7 +216,7 @@ impl TypeChecker {
                 "@provider_operation requires exactly one capability reference".to_string(),
                 decorator.span,
             ));
-            return;
+            return None;
         };
         let Some(path) = dotted_path_segments(&capability.node) else {
             self.errors.push(CompileError::type_error(
@@ -213,34 +224,83 @@ impl TypeChecker {
                     .to_string(),
                 capability.span,
             ));
-            return;
+            return None;
         };
-        let Some(required_capability) = self.provider_operation_capability_identity(&path, capability.span) else {
-            return;
-        };
+        let required_capability = self.provider_operation_capability_identity(&path, capability.span)?;
         self.type_info
             .record_resolved_identity(capability.span, required_capability.clone());
-        let Some(module_path) = self.current_module_path.clone() else {
+        let Some(binding) = self.type_info.declarations.function_bindings_by_span.get(&decl_span) else {
             self.errors.push(CompileError::type_error(
                 "@provider_operation requires a compiler-known module identity".to_string(),
                 decorator.span,
             ));
-            return;
+            return None;
         };
-        let operation = CanonicalSymbolId::module_declaration(
-            module_path,
-            func.name.clone(),
-            SemanticSourceTargetKind::Function,
-            decl_span,
-        );
-        self.type_info.declarations.provider_operations.insert(
-            operation.clone(),
-            ProviderOperationDeclarationInfo {
-                operation,
-                required_capability,
-                runtime_requirements: Vec::new(),
-            },
-        );
+        let operation = binding.identity.clone()?;
+        Some(ProviderOperationDeclarationInfo {
+            operation,
+            required_capability,
+            runtime_requirements: Vec::new(),
+        })
+    }
+
+    /// Publish metadata only after checking that the resolved return type can represent a refusal.
+    pub(super) fn record_provider_operation(
+        &mut self,
+        operation: ProviderOperationDeclarationInfo,
+        return_type: &ResolvedType,
+        return_span: Span,
+    ) {
+        if !self.provider_return_can_deny(return_type) {
+            self.errors.push(CompileError::type_error(
+                format!(
+                    "@provider_operation must return a Result whose error type includes std.{}.{}",
+                    stdlib::STDLIB_RUNTIME,
+                    stdlib::CAPABILITY_DENIED_TYPE_NAME,
+                ),
+                return_span,
+            ));
+            return;
+        }
+        self.type_info
+            .declarations
+            .provider_operations
+            .insert(operation.operation.clone(), operation);
+    }
+
+    /// Resolve the standard error and compare the result against the live checker scope. Alias bindings are only
+    /// published to the declaration artifact after body checking succeeds.
+    fn provider_return_can_deny(&self, return_type: &ResolvedType) -> bool {
+        let Some(error) = return_type.result_err_type() else {
+            return false;
+        };
+        let module = [stdlib::STDLIB_ROOT.to_owned(), stdlib::STDLIB_RUNTIME.to_owned()];
+        let name = stdlib::CAPABILITY_DENIED_TYPE_NAME;
+        let denial = if self.owns_standard_module(&module) {
+            self.dependency_member_identity(&ImportPath::simple(module.to_vec()), name)
+        } else {
+            self.loaf_member_identity(&module, name)
+        };
+        denial.is_some_and(|denial| {
+            Self::error_contains_identity(error, &denial, &self.checked_nominal_type_identities())
+        })
+    }
+
+    /// Direct and union members must carry the selected standard declaration's exact nominal identity.
+    fn error_contains_identity(
+        error: &ResolvedType,
+        denial: &CanonicalSymbolId,
+        names: &dyn incan_semantics_core::body_ir::NominalLookup,
+    ) -> bool {
+        if let Some(alternatives) = error.union_members() {
+            return alternatives
+                .iter()
+                .any(|member| Self::error_contains_identity(member, denial, names));
+        }
+        let ResolvedType::Named(name) = error else {
+            return false;
+        };
+        names.binding(name) == Some(denial)
     }
 
     /// Resolve an operation decorator's capability reference to the declaration identity it actually names.

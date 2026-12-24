@@ -1,0 +1,63 @@
+"""Release the exact build Bakery after its last verification reader and maintain the retained installation."""
+
+from std.fs import Path
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from check_support import io_result
+from release_residents import ReleaseResidents
+from release_support import Step, begin_step_trace, require_step
+from release_trace import ReleaseTrace, finish_traced_result
+
+
+pub def collect_retained_verification_bakery(
+    home: Path, evidence: Path, timeout_seconds: int, trace: Option[ReleaseTrace] = None,
+) -> Result[None, str]:
+    """Collect the retained private Bakery once, after its gates and residents have settled."""
+    bakery = home.joinpath("bakery")
+    if bakery.is_symlink():
+        return Err(f"installed verification Bakery changed location: {bakery.0}")
+    if not bakery.joinpath("CURRENT").is_file():
+        return Ok(None)
+    oven = home.joinpath("bin/oven")
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
+    retirement = begin_step_trace(trace, "resident-retirement-before-collection")?
+    finish_traced_result(trace, retirement, residents.retire())?
+    return require_step(
+        Step(
+            name="retained verification Bakery collection",
+            executable=oven.0,
+            arguments=["bakery", "gc"],
+            environment={"INCAN_HOME": home.0, "INCAN_BAKERY": bakery.0},
+            remove_environment=[],
+            directory=Some(evidence),
+            log=evidence.joinpath("bakery-collection-retained.log"),
+            timeout_seconds=timeout_seconds,
+            trace=trace,
+        ),
+    )
+
+
+pub def owned_verification_builder(home: Path, selected: str, disposable: bool) -> Option[Path]:
+    """Name only this release's owned build Bakery beside its installed home."""
+    bakery = home.parent().joinpath("build-home/bakery")
+    if disposable and selected == bakery.0:
+        return Some(bakery)
+    return None
+
+
+pub def builder_bakery_retires(failed_readers: int, census_follows: bool) -> bool:
+    """
+    Whether the build Bakery goes once its readers have joined. A run whose readers all passed retires it. So does a
+    run whose census still follows, whatever its readers reported: the census and the memory measurement then have
+    the Bakery's room, and report their own result rather than a refusal for lack of disk.
+    """
+    return failed_readers == 0 or census_follows
+
+
+pub def retire_used_builder_bakery(bakery: Path, oven: Path, trace: Option[ReleaseTrace]) -> Result[None, str]:
+    """Retire the assigned build Bakery and its residents after all its scheduled consumers have joined."""
+    if not bakery.exists():
+        return Ok(None)
+    if io_result(bakery.resolve())?.0 != bakery.0 or bakery.is_symlink():
+        return Err(f"verification build Bakery changed location: {bakery.0}")
+    retirement = begin_step_trace(trace, "verification-builder-bakery-retirement")?
+    return finish_traced_result(trace, retirement, remove_resident_scratch(oven, bakery))

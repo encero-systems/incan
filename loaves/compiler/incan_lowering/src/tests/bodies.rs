@@ -1,7 +1,6 @@
 //! A complete scalar Body for tests that need one, with every optional fact absent.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{Block, Body, ScopeId};
 use incan_semantics_core::{CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType};
@@ -23,7 +22,7 @@ pub fn empty_body(name: &str) -> Body {
         checked_input_profile: None,
         explicit_input_bindings: Vec::new(),
         returned_view: None,
-        named_type_identities: Arc::new(BTreeMap::new()),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(BTreeMap::new()),
         locals: Vec::new(),
         params: Vec::new(),
         param_locals: Vec::new(),
@@ -31,7 +30,8 @@ pub fn empty_body(name: &str) -> Body {
         block: Block {
             scope: ScopeId(0),
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,

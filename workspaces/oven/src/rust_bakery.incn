@@ -8,15 +8,22 @@ yet views that unit's evidence first, keys the unit from it, and finds the unit 
 
 from std.fs import Path
 from std.primitives.locking import LockGuard
-from bakery import bakery, claim, fact_member, find, lookup, prior_size, reached, seal, staging, view, view_directory
-from bakery import selected_library_directory
+from bakery import (
+    bakery, claim, fact_member, find, lookup, prior_size, reached, seal, select_stored, selected_library_directory,
+    staging, view, view_directory,
+)
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration, lease_unit
 from files import make_directory
 from observation import trace
 from rust_build import BuiltUnit
+from rust_macro_files import macro_receipt_members, macro_receipt_name, macro_sdk_receipt, verify_macro_sdk
+from rust_freshness import has_macro_grant
+from unit_freshness import Key
 from unit_freshness import fingerprint
 from unit_publication import record_payload, record_path
+from view_directory import view_test_dependencies
+from pub::incan_platform.process_lease import ProcessLease
 
 
 pub def stored_library(unit: BuiltUnit) -> Result[Option[BuiltUnit], str]:
@@ -47,10 +54,12 @@ pub def claim_rust(store: Path, name: str) -> Result[LockGuard, str]:
 
 pub def view_prior_evidence(
     store: Path, name: str, directory: Path, evidence: Path, executable: Option[str] = None,
-) -> Result[None, str]:
+    private_test_view: bool = false,
+) -> Result[Option[ProcessLease], str]:
     """
     Restore the last verified dependency evidence for an empty view. A binary reads only its scan into a private
     location. A Rust library keeps its full view because an analysis-only graph refresh can reuse the native output.
+    Private test views return the prior unit's lease for the caller to hold while it validates or refreshes the view.
     The caller rederives the producer key before any binary can be reused.
     """
     if evidence.is_file():
@@ -58,6 +67,9 @@ pub def view_prior_evidence(
     identity = match lookup(store, name)?:
         None => return Ok(None)
         Some(selected) => selected
+    held = match private_test_view:
+        true => Some(lease_unit(store, identity)?)
+        false => None
     fact = match find(store, identity)?:
         None => return Ok(None)
         Some(selected) => selected
@@ -72,21 +84,35 @@ pub def view_prior_evidence(
                 None => false
             if fact.identity != identity or fact.name != name or fact.kind != "rust binary" or len(fact.reaches) != 0:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence identity for {name}")
-            if len(fact.files) != 2 or not program or not scan:
+            receipt_name = f"{binary}.{macro_receipt_name()}"
+            receipt = fact_member(fact, receipt_name)
+            sdk = fact_member(fact, macro_sdk_receipt(Path(receipt_name)).name())
+            expected = 2 + len([entry for entry in [receipt, sdk] if entry is not None])
+            if sdk is not None and receipt is None:
+                return Err(f"bakery {identity[:12]}: binary SDK evidence has no compiler receipt")
+            if len(fact.files) != expected or not program or not scan:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence members for {name}")
             view(store, fact, scan_name, evidence)?
-        None => _ = view_directory(store, fact, directory)?
+        None => place_rust_view(store, fact, directory, private_test_view)?
     trace(f"bakery {identity[:12]}: viewed prior evidence of {name}")
-    return Ok(None)
+    return Ok(held)
 
 
-pub def baked_rust(store: Path, identity: str, directory: Path, project: str, name: str) -> Result[bool, str]:
+pub def baked_rust(
+    store: Path, identity: str, directory: Path, project: str, name: str,
+    sysroot: str = "", private_test_view: bool = false, requires_macro_receipt: bool = false,
+) -> Result[bool, str]:
     """View the baked unit of `identity` into `directory` as `name`'s current result; false when it is not baked."""
+    registration = Registration.start(store, project, name, [identity])?
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
-            register_root(store, project, name, [identity])?
-            view_directory(store, fact, directory)?
+            if requires_macro_receipt and fact_member(fact, macro_receipt_name()) is None:
+                return Err(f"{name}: governed Rust product has no procedural macro compiler receipt")
+            place_rust_view(store, fact, directory, private_test_view)?
+            if requires_macro_receipt:
+                verify_macro_sdk(directory.joinpath(macro_receipt_name()), sysroot)?
+            registration.commit([identity])?
             return Ok(true)
 
 
@@ -101,13 +127,25 @@ pub def seal_rust(
     evidence: list[Path],
     project: str,
     linked: list[str],
+    private_test_view: bool = false,
 ) -> Result[Fact, str]:
     """
     Bake a completed Rust unit from the outputs rustc left in `directory`, then make `directory` its view.
 
     Each output's producer record, naming the native producer identity, goes with it, so consumers name it by that
     identity wherever it is viewed.
+
+    A unit the store already holds stays as it is, and `directory` becomes its view: another writer baked the identity
+    first. The compiler receipt and producer records of two bakes differ, so replacing the unit would give its library a
+    second layout while the units built against it still name the first.
     """
+    registration = Registration.start(store, project, name, [identity])?
+    if let Some(stored) = find(store, identity)?:
+        select_stored(store, name, identity)?
+        place_rust_view(store, stored, directory, private_test_view)?
+        registration.commit([identity])?
+        trace(f"bakery {identity[:12]}: kept the stored rust {name}")
+        return Ok(stored)
     staged = staging(store, identity, prior_size(store, name), rust_claim(name)?)?
     for output in outputs:
         record_payload(output, producer, provenance)?
@@ -117,9 +155,18 @@ pub def seal_rust(
         clone_into(proof, staged)?
     reaches = reached(store, [Path(artifact).parent().0 for artifact in linked])?
     fact = seal(store, identity, staged, "rust", name, reaches, "rust unit")?
-    register_root(store, project, name, [identity])?
-    view_directory(store, fact, directory)?
+    place_rust_view(store, fact, directory, private_test_view)?
+    registration.commit([identity])?
     return Ok(fact)
+
+
+def place_rust_view(store: Path, fact: Fact, directory: Path, private_test_view: bool) -> Result[None, str]:
+    """Use read-only bindings only inside the executing verifier's owned scratch."""
+    if private_test_view:
+        _ = view_test_dependencies(store, fact, directory)?
+    else:
+        _ = view_directory(store, fact, directory)?
+    return Ok(None)
 
 
 def clone_into(source: Path, directory: Path) -> Result[None, str]:
@@ -133,3 +180,13 @@ def clone_into(source: Path, directory: Path) -> Result[None, str]:
 pub def rust_store() -> Result[Path, str]:
     """The bakery Rust units are baked in."""
     return bakery()
+
+
+pub def macro_library_evidence(directory: Path, key: Key, producer: Path) -> Result[list[Path], str]:
+    """Seal the original governed compiler receipt beside the Rust producer proof."""
+    if not has_macro_grant(key):
+        return Ok([producer])
+    receipt = directory.joinpath(macro_receipt_name())
+    if not receipt.is_file():
+        return Err(f"{directory.0}: governed Rust producer has no procedural macro compiler receipt")
+    return Ok([producer] + macro_receipt_members(receipt))

@@ -44,6 +44,8 @@ pub struct PreparedSurface {
     pub receiver_bytes: Vec<u8>,
     /// Checked bodies that travel with the Loaf as an independently addressed archive.
     pub checked_bodies: Vec<u8>,
+    /// How many checked bodies the archive encoded.
+    pub encoded_bodies: usize,
     /// Consumer-visible declaration dependencies and body digests selected by this publication.
     pub declaration_facts: BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>,
     /// One native binding per selected static or decorated replacement, in canonical order.
@@ -53,6 +55,7 @@ pub struct PreparedSurface {
 }
 
 /// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExecutableDeclarationFacts {
     /// Direct declarations required to check or execute this fragment.
     pub requirements: BTreeSet<CanonicalSymbolId>,
@@ -61,6 +64,7 @@ pub struct ExecutableDeclarationFacts {
 }
 
 /// One public declaration's recorded coverage reason and its producer-side diagnostic position.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PublicationRefusal {
     /// Public declaration that was left uncovered.
     pub identity: CanonicalSymbolId,
@@ -84,18 +88,47 @@ pub struct SurfaceFragments {
 }
 
 impl SurfaceFragments {
-    /// Encode checked fragments once, attaching identities of layouts the native plan actually publishes.
+    /// Encode a surface for an in-memory caller, retaining the checked archive in the returned value. `compiled` holds
+    /// the authored callables that a compiled Loaf's archive carries, with their bodies.
     pub fn encode(
+        self,
+        library: &str,
+        package_version: &str,
+        public: &BTreeSet<CanonicalSymbolId>,
+        linked_layout: Option<LinkedLayoutProducer<'_>>,
+        sources: &BTreeMap<&str, PublicationSource<'_>>,
+        compiled: Option<&[BodyIrModule]>,
+    ) -> Result<PreparedSurface, ExecutableRepresentationError> {
+        let mut archive = Vec::new();
+        let mut prepared = self.encode_to(
+            library,
+            package_version,
+            public,
+            linked_layout,
+            sources,
+            compiled,
+            &mut archive,
+        )?;
+        prepared.checked_bodies = archive;
+        Ok(prepared)
+    }
+
+    /// Write checked bodies into their final address order as fragments select them, and encode every other authored
+    /// callable in `compiled` once. The returned surface keeps their range receipts, while the caller owns the archive
+    /// and can publish it only on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_to(
         mut self,
         library: &str,
         package_version: &str,
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        compiled_modules: Option<&[BodyIrModule]>,
+        compiled: Option<&[BodyIrModule]>,
+        checked_archive: &mut dyn std::io::Write,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
-        let mut bodies = compiled_modules
-            .map(|modules| CheckedBodies::collect(modules, library))
+        let mut bodies = compiled
+            .map(|modules| CheckedBodies::collect(modules, library, checked_archive))
             .transpose()?;
         let declaration_facts = if bodies.is_some() {
             declaration_facts(&mut self.admitted)?
@@ -136,11 +169,12 @@ impl SurfaceFragments {
             )?
             .0
         };
-        let checked_bodies = bodies.map(CheckedBodies::finish).transpose()?.unwrap_or_default();
+        let encoded_bodies = bodies.map_or(Ok(0), CheckedBodies::finish)?;
         Ok(PreparedSurface {
             bytes,
             receiver_bytes,
-            checked_bodies,
+            checked_bodies: Vec::new(),
+            encoded_bodies,
             declaration_facts,
             linked_statics: self.linked_statics,
             uncovered,
@@ -309,6 +343,7 @@ pub(super) fn checked_candidates(
         for value in &module.value_enum_declarations {
             identities.insert(value.canonical.clone());
             identities.extend(value.variants.iter().map(|variant| variant.canonical.clone()));
+            identities.extend(publication::generated_value_enum_members(value));
         }
 
         // ---- Dispatch: retain actual slot identities, without completing an absent implementation body ----
@@ -551,11 +586,6 @@ pub(super) fn publishes_compiled_frame(module: &BodyIrModule, body: &Body) -> bo
                 | crate::SemanticSourceTargetKind::Method
                 | crate::SemanticSourceTargetKind::Property
         )
-        && !module.trait_declarations.iter().any(|owner| {
-            owner.origin == identity.origin
-                && owner.declaration_span.start <= identity.declaration_span.start
-                && owner.declaration_span.end >= identity.declaration_span.end
-        })
 }
 
 /// The checked trait dispatch slots `owner` fills, each concrete implementation and the slot it fills added to
@@ -581,7 +611,7 @@ fn owned_trait_implementations(
         }
         for required in [&implementation.method, &implementation.implementation] {
             if !matches!(required.origin, crate::SymbolOrigin::RustCrate(_)) {
-                requirements.insert(required.clone());
+                requirements.insert(crate::body_ir::callable_slot_owner(required).unwrap_or_else(|| required.clone()));
             }
         }
     }
@@ -809,7 +839,7 @@ pub(super) fn retain_only_satisfiable(
     }
 }
 
-/// Point each admitted type's members at their owner.
+/// Point each admitted type's members at their owner, including demanded generated value-enum methods.
 ///
 /// A field or variant is not separately addressable: it is reached through the declaration that owns it. Recording
 /// the owner lets a consumer resolve a member identity without the package publishing a fragment per member.
@@ -818,19 +848,14 @@ pub(super) fn record_type_context_members(
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
 ) {
     let required_members: BTreeSet<_> = admitted.values().flat_map(|entry| entry.requirements.iter()).collect();
-    for entry in admitted.values() {
+    for (owner, entry) in admitted {
         let value = match &entry.declaration {
             ExecutableDeclaration::ValueEnum(value) | ExecutableDeclaration::ValueEnumWithLayout(value, _) => value,
             _ => continue,
         };
-        let crate::SymbolOrigin::Package { library, .. } = &value.canonical.origin else {
-            continue;
-        };
-        for required in &required_members {
-            if let Some(owner) =
-                publication::generated_value_enum_member_owner(required, std::slice::from_ref(value), library)
-            {
-                declarations.insert((*required).clone(), DeclarationCoverage::TypeContext { owner });
+        for member in publication::generated_value_enum_members(value) {
+            if required_members.contains(&member) {
+                declarations.insert(member, DeclarationCoverage::TypeContext { owner: owner.clone() });
             }
         }
     }

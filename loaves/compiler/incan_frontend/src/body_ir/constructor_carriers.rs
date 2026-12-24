@@ -36,13 +36,14 @@ impl BodyBuilder<'_, '_> {
             else {
                 continue;
             };
-            let Some((declaration, slot)) = self.local_nominal_declarations.values().find_map(|declaration| {
-                declaration
-                    .field_identities
-                    .iter()
-                    .position(|identity| identity == &field)
-                    .map(|slot| (declaration, slot))
-            }) else {
+            let Some(declaration) = self.declarations.field_owners(&field).next() else {
+                continue;
+            };
+            let Some(slot) = declaration
+                .field_identities
+                .iter()
+                .position(|identity| identity == &field)
+            else {
                 continue;
             };
             let Some(field_type) = declaration.field_types.get(slot) else {
@@ -101,9 +102,9 @@ impl BodyBuilder<'_, '_> {
         if !self.retain_nominal_carriers {
             return previous;
         }
-        let Some(declaration) = self.local_nominal_declarations.values().find(|declaration| {
-            canonical == Some(&declaration.canonical)
-                && declaration.type_parameter_count == 0
+        let declared = canonical.and_then(|identity| self.declarations.nominal(identity));
+        let Some(declaration) = declared.filter(|declaration| {
+            declaration.type_parameter_count == 0
                 && declaration.fields.len() == field_count
                 && declaration.field_types.len() == field_count
                 && matches!(
@@ -180,11 +181,11 @@ impl BodyBuilder<'_, '_> {
         {
             return std::sync::Arc::clone(base);
         }
-        let mut identities: BTreeMap<String, CanonicalSymbolId> = base.as_ref().clone();
+        let mut identities: BTreeMap<String, CanonicalSymbolId> = base.to_owned_bindings();
         for (name, identity) in &self.contextual_type_identities {
             identities.entry(name.clone()).or_insert_with(|| identity.clone());
         }
-        std::sync::Arc::new(identities)
+        incan_semantics_core::body_ir::IdentityScope::share(identities)
     }
 }
 

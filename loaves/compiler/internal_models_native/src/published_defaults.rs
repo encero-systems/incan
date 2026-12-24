@@ -12,6 +12,7 @@ use crate::body_ir_declarations::CompilerBodyIrModule;
 use crate::checked_body_counts::CheckedBodyCounts;
 use crate::checker_publication::CheckerRecordCounts;
 use crate::checker_record_models::{
+    CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
     CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
     GraphNamespaceValue, SettledCallContract, SettledCallRead,
 };
@@ -21,7 +22,6 @@ use crate::crumb_rows::ModelField;
 use crate::namespace_order::NamespaceOrder;
 use crate::overload_members::{MethodLookup, MethodReads};
 use crate::record_scope::{DEFAULT_READ_BYTES, RecordKey, RecordRequest};
-use crate::unit_admission::PayloadAdmission;
 
 /// Publish each `function -> Type = value` as the associated function an Incan construction calls for the field it
 /// leaves out. Each function is named `__incan_default_` followed by its field's name.
@@ -57,12 +57,20 @@ published_defaults!(CheckerRecordCounts {
     __incan_default_restored_body_ir -> Vec<String> = Vec::new(),
 });
 
+published_defaults!(CheckedRecord {
+    __incan_default_native_callbacks -> Vec<CheckedNativeCallback> = Vec::new(),
+    __incan_default_native_layouts -> Vec<CheckedNativeLayout> = Vec::new(),
+    __incan_default_reflections -> Vec<CheckedReflection> = Vec::new(),
+    __incan_default_held -> Vec<CheckedHeldStore> = Vec::new(),
+});
+
 published_defaults!(GraphNamespaceValue {
     __incan_default_lowering_inputs -> Vec<Vec<String>> = Vec::new(),
     __incan_default_package_roots -> Vec<String> = Vec::new(),
     __incan_default_call_reads -> Vec<SettledCallRead> = Vec::new(),
     __incan_default_call_reads_known -> bool = true,
     __incan_default_identity_proof -> Vec<u8> = Vec::new(),
+    __incan_default_stored_callable_evidence -> Vec<u8> = Vec::new(),
 });
 
 published_defaults!(CompiledBodyValue {
@@ -120,9 +128,4 @@ published_defaults!(RecordKey {
 
 published_defaults!(RecordRequest {
     __incan_default_byte_limit -> i64 = DEFAULT_READ_BYTES,
-});
-
-published_defaults!(PayloadAdmission {
-    __incan_default_facts -> String = String::new(),
-    __incan_default_refusal -> String = String::new(),
 });

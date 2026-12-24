@@ -1,19 +1,30 @@
 //! Primitive adapters for the Incan-owned ownership field grammar. No native layout crosses this boundary.
 
 use super::types::{next, read_type, type_fields};
-use super::{Fields, NodeBindingError, Positions, Span, TypeChecker};
+use super::{NodeBindingError, Positions, Rows, Span, TypeChecker};
 use crate::ownership_metadata::{
     AccessMode, CheckedOwnershipContract, OwnershipContract, ResultDependency, SourceSlot, TypeComponent,
 };
-use incan_lang::lang::types::ownership;
+use incan_lang::lang::types::ownership::{self, OwnershipMode};
 
-/// Persist the declaration's canonical explicit contract beside both declaration and settled-body records.
+/// Persist the declaration's canonical explicit contract beside both declaration and settled-body records, and the
+/// ownership mode names its module declares for itself.
 pub(super) fn project(
     checker: &TypeChecker,
     owner: Span,
     positions: &Positions,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
+    let shadowed = positions.nodes.shadowed_modes();
+    if !shadowed.is_empty() {
+        let mut row = vec![
+            "ownership".into(),
+            positions.nodes.anchor(owner)?.path,
+            "shadowed".into(),
+        ];
+        row.extend(shadowed.iter().map(|mode| mode.as_str().to_owned()));
+        fields.push(row);
+    }
     let Some(contract) = checker
         .declaration_view()
         .callable(owner)
@@ -57,6 +68,15 @@ pub(super) fn project(
     }
     fields.push(row);
     Ok(())
+}
+
+/// Read the mode names that were shadowed when the owner was checked.
+pub(super) fn read_shadowed(fields: &[String]) -> Result<Vec<OwnershipMode>, NodeBindingError> {
+    let mode = |name: &String| ownership::from_str(name).filter(|mode| mode.as_str() == name);
+    fields
+        .iter()
+        .map(|name| mode(name).ok_or(NodeBindingError::MissingNode))
+        .collect()
 }
 
 /// Rebuild from checked field primitives and current identity handles; no current semantic contract is consulted.
@@ -173,13 +193,15 @@ mod tests {
             let fields = fixture_record(source, owner, false).map_err(|error| format!("owner {owner}: {error:?}"))?;
             assert!(
                 fields
+                    .rows
                     .iter()
                     .any(|row| row.first().is_some_and(|family| family == "input-flow"))
             );
             let moved = format!("# source positions moved\n{source}");
             assert_eq!(fields, fixture_record(&moved, owner, false)?);
             verify_fixture(&moved, owner, fields.clone())?;
-            let missing = fields.into_iter().filter(|row| row[0] != "input-flow").collect();
+            let mut missing = fields;
+            missing.rows.retain(|row| row[0] != "input-flow");
             assert!(verify_fixture(&moved, owner, missing).is_err());
         }
         Ok(())
@@ -192,14 +214,15 @@ mod tests {
         let mut fields = fixture_record(source, "together", false)?;
         verify_fixture(source, "together", fields.clone())?;
         let row = fields
+            .rows
             .iter_mut()
             .find(|row| row[0] == "input-flow")
             .ok_or("missing input flow")?;
         // Two borrowed inputs and the defaulted `Owned[int]` proof entry.
         assert_eq!(row[7], "3");
         assert_eq!(row[8], "binding");
-        assert_eq!(row[13], "binding");
-        row[8..18].rotate_left(5);
+        assert_eq!(row[14], "binding");
+        row[8..20].rotate_left(6);
         assert!(
             matches!(verify_fixture(source, "together", fields), Err(NodeBindingError::InvalidField(message)) if message == "noncanonical ownership map order")
         );
@@ -215,15 +238,17 @@ mod tests {
         let fields = fixture_record(source, "view", true)?;
         assert!(
             fields
+                .rows
                 .iter()
                 .any(|row| row.first().is_some_and(|family| family == "ownership"))
         );
         assert_eq!(fields, fixture_record(&moved, "view", true)?);
         verify_fixture(&moved, "view", fields.clone())?;
-        let missing: Vec<_> = fields.iter().filter(|row| row[0] != "ownership").cloned().collect();
+        let mut missing = fields.clone();
+        missing.rows.retain(|row| row[0] != "ownership");
         assert!(verify_fixture(source, "view", missing).is_err());
         let mut obsolete = fields;
-        obsolete[0][4] = "incan.checker-free-functions/3".into();
+        obsolete.rows[0][4] = "incan.checker-free-functions/3".into();
         assert!(verify_fixture(source, "view", obsolete).is_err());
         let body = fixture_record(source, "view", false)?;
         assert_eq!(body, fixture_record(&moved, "view", false)?);

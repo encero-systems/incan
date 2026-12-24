@@ -1,4 +1,4 @@
-# behavior: compiled library traits and bounds survive a package boundary, including matching Self bounds and Self associated-call dispatch in provider-owned generic defaults (#2774, RFC 173)
+# behavior: compiled traits retain matching Self bounds and associated dispatch (#2774, RFC 173), inherited slots (#4308), standard supertraits (#4327), and closed defaults (#4442). Inferred native owners retain published types (#4473).
 # expect-stdout:
 #   1
 #   first
@@ -15,10 +15,16 @@
 #   provider Self 19
 
 from generic_bounds import run_generic_bounds
+from native_dictionary_owner import check_native_dictionary_owner
 from trait_slot import run_trait_slot
+from standard_walk_bound import check_standard_walk_bound
 
 
 def main() -> None:
     """Run each compiled-library observation in the order of the cases it carries."""
     run_generic_bounds()
     run_trait_slot()
+    match check_native_dictionary_owner():
+        Ok(matches) => assert matches
+        Err(_) => assert false
+    assert check_standard_walk_bound()

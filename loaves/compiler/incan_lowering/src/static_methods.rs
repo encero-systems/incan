@@ -1,35 +1,29 @@
 //! Lower static methods, including SDK static methods and their receivers and forwarders.
 
-use incan_mir_plan_native::{
-    Callee, CalleeKind, ExternalFunction, FieldProjection, Function, Local, Operand, Parameter, Place, PlanType,
-    Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
-    place as plan_place,
-};
+use incan_mir_plan_native::{CalleeKind, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BodyIrModule, GlobalPlace, LoafCallable, MethodTarget, OwnershipFact,
     Place as SourcePlace, PlaceOperand,
 };
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
-use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
+use crate::calls::library_call_operands;
 use crate::classes::{frame_type, function_name};
 use crate::closure_lifting::synthesize;
 use crate::closures::return_representation;
 use crate::computed_statics::{guarded_static_call, initialize_module_statics, is_computed_static, static_owner};
 use crate::decls::static_slot;
-use crate::defaults::library_default_arguments;
-use crate::explicit_arguments::explicit_place_argument;
-use crate::frame::{Builder, read_place, terminate_call, value_type};
+use crate::explicit_arguments::{explicit_place_argument, validate_source_input_call};
+use crate::frame::{Builder, terminate_call, value_type};
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::call_destination;
-use crate::method_calls::{instantiated_method_body, method_ordinary_operands, owner_method_index};
+use crate::method_calls::{instantiated_method_declaration, method_ordinary_operands, owner_method_index};
 use crate::models::field_path;
-use crate::nominal_instances::instance_arguments;
-use crate::plan_indices::{plan_index, table_position};
+use crate::static_projection_forwarder::StaticProjectionForwarder;
 use crate::static_projections::prepare_projected_method;
+use crate::static_sdk_forwarder::{SdkTables, StaticSdkCall, StaticSdkForwarder, static_sdk_delegation};
 use crate::static_storage::computed_static_type;
-use crate::type_parameters::substitute;
 use crate::types::static_method_result_type;
 
 /// The checked call one static method lowers: its target, receiver read, storage and written arguments.
@@ -54,6 +48,24 @@ fn frame_carrier(builder: &Builder, ty: &IncanType) -> Result<PlanType, String> 
     )
 }
 
+/// The standard library method a call on this computed static delegates to, by the same selection its declaration
+/// made: a model static whose method slot no retained body fills.
+pub fn static_sdk_call<'m>(
+    module: &'m BodyIrModule,
+    builder: &Builder,
+    target: &MethodTarget,
+    global: &GlobalPlace,
+) -> Result<Option<&'m LoafCallable>, String> {
+    let Some(canonical) = target.canonical.as_ref() else {
+        return Ok(None);
+    };
+    let owner = frame_carrier(builder, &global.ty)?;
+    if !matches!(owner, PlanType::Model(..)) {
+        return Ok(None);
+    }
+    static_sdk_delegation(module, &owner, canonical)
+}
+
 /// Call a checked SDK method under the actual static guard after evaluating its bound ordinary arguments.
 pub fn lower_static_sdk_method(
     module: &BodyIrModule,
@@ -75,87 +87,57 @@ pub fn lower_static_sdk_method(
         return Err("this standard library static method requires a computed static receiver".into());
     }
     let owner = frame_carrier(builder, &global.ty)?;
-    let PlanType::Model(index, _) = &owner else {
-        return Err("this standard library static method requires a model receiver".into());
-    };
-    let index = *index;
-    let names: Vec<String> = delegation.type_parameters.clone();
-    let declaration = &builder.nominals()[table_position(index)];
-    let closed = instance_arguments(declaration)?;
-    if closed.len() != names.len() {
-        return Err(format!(
-            "standard library static method owner type parameters differ for {} on {}: declared={names:?}, retained={closed:?}",
-            delegation.canonical.declaration_name, declaration.name
-        ));
+    let forwarder = StaticSdkForwarder::declare(
+        SdkTables {
+            program: &builder.program,
+            unions: &builder.unions,
+            intrinsics: &builder.intrinsics,
+            file: &builder.file,
+        },
+        delegation,
+        &StaticSdkCall {
+            frame: &builder.name,
+            storage: &builder.program.statics[slot],
+            decorated: &builder.program.decorated_bindings,
+            owner: &owner,
+            member: &target.name,
+        },
+        span,
+    )?;
+    match forwarder.receiver() {
+        PlanType::ModelRef(..) if read.fact == OwnershipFact::Borrow => {}
+        PlanType::ModelMutRef(..) if read.fact == OwnershipFact::MutBorrow => {}
+        PlanType::ModelRef(..) => return Err("the standard library static method requires a shared receiver".into()),
+        _ => return Err("the standard library static method requires a mutable receiver".into()),
     }
-    let receiver = static_sdk_receiver(builder, &delegation.parameters[0], &names, &closed, &owner)?;
-    match &receiver {
-        PlanType::ModelRef(receiver_index, _) => {
-            if *receiver_index != index || read.fact != OwnershipFact::Borrow {
-                return Err("the standard library static method requires a shared receiver".into());
-            }
-        }
-        PlanType::ModelMutRef(receiver_index, _) => {
-            if *receiver_index != index || read.fact != OwnershipFact::MutBorrow {
-                return Err("the standard library static method requires a mutable receiver".into());
-            }
-        }
-        _ => return Err("the standard library static method receiver signature is unsupported".into()),
+    let ordinary_types = forwarder.ordinary_types();
+    if let Some(frame) = delegation.declaration_frame() {
+        validate_source_input_call(module, builder, frame.into())?;
     }
-    let returned = substitute(&delegation.return_type, &names, &closed)?;
-    let result = frame_carrier(builder, &returned)?;
-    if !static_method_result_type(&result) {
-        return Err("the standard library static method result is borrowed or has no proven type".into());
-    }
-    let Some(path) = delegation.rust_path() else {
-        return Err("the standard library static method has no checked native identity".into());
-    };
-    let mut type_arguments = Vec::with_capacity(closed.len());
-    for argument in &closed {
-        type_arguments.push(frame_carrier(builder, argument)?);
-    }
-    let (parameters, ordinary_types) = static_sdk_parameter_types(builder, delegation, receiver, &names, &closed)?;
-    let operands = if has_defaulted_slots(&target.binding) {
-        library_default_arguments(
-            module,
-            builder,
-            delegation,
-            &target.binding,
-            &arguments[1..],
-            &ordinary_types,
-            span,
-            1,
-        )?
-    } else {
-        let policy = SlotPolicy {
-            offset: 1,
-            ..SlotPolicy::default()
-        };
-        ordered_slot_operands(builder, &target.binding, arguments, &ordinary_types, span, &policy)?
-    };
-    let name = format!(
-        "{}__incan_static_sdk_{slot}_{}",
-        builder.name,
-        builder.synthesized.len()
-    );
-    let forwarder = static_sdk_forwarder(&name, &path, &type_arguments, &parameters, &result, span);
-    builder.synthesized.push(forwarder);
-    builder.externals.push(ExternalFunction {
-        path,
-        type_arguments,
-        parameters,
-        return_type: result.clone(),
-        span: span.clone(),
-    });
+    let operands = library_call_operands(
+        module,
+        builder,
+        delegation,
+        &target.binding,
+        arguments,
+        &ordinary_types,
+        span,
+        1,
+        false,
+    )?;
+    let result = forwarder.result().clone();
+    let name = forwarder.name().to_owned();
+    let method = builder.claim_declared(forwarder.external(), span)?.callee(builder);
+    synthesize(builder, forwarder.lower(method));
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     let output = call_destination(builder, destination, result.clone(), span)?;
     let callee = guarded_static_call(builder, slot, name, read.fact == OwnershipFact::MutBorrow)?;
     lower_callable_result(builder, callee, operands, output, result, span)
 }
 
-/// A computed static's SDK method call passes only inferred inputs to an unprojected receiver, with no explicit trait
-/// or type arguments, and its checked binding covers every argument and declared parameter.
+/// A computed static's SDK method call reads an unprojected receiver, with no explicit trait or type arguments, and its
+/// checked binding covers every argument and declared parameter.
 fn require_supported_static_sdk_call(delegation: &LoafCallable, call: &StaticCall<'_>) -> Result<(), String> {
     let StaticCall {
         target,
@@ -163,14 +145,6 @@ fn require_supported_static_sdk_call(delegation: &LoafCallable, call: &StaticCal
         arguments,
         ..
     } = *call;
-    if let Some(frame) = delegation.declaration_frame()
-        && frame
-            .params
-            .iter()
-            .any(|parameter| parameter.input_access != IncanInputAccess::Inferred)
-    {
-        return Err("unsupported Body IR explicit input through a computed static SDK method".into());
-    }
     if !read.place.projection.is_empty() || arguments.is_empty() {
         return Err("standard library static method argument count or projected receiver is unsupported".into());
     }
@@ -192,118 +166,6 @@ fn require_supported_static_sdk_call(delegation: &LoafCallable, call: &StaticCal
         _ => return Err("standard library static method arguments have no checked binding".into()),
     }
     Ok(())
-}
-
-/// Close ordinary static-method parameters and retain the declaration frame's passing representation.
-fn static_sdk_parameter_types(
-    builder: &Builder,
-    delegation: &LoafCallable,
-    receiver: PlanType,
-    names: &[String],
-    closed: &[IncanType],
-) -> Result<(Vec<PlanType>, Vec<PlanType>), String> {
-    let mut parameters = vec![receiver];
-    let mut ordinary_types = Vec::new();
-    for position in 1..delegation.parameters.len() {
-        let declared = substitute(&delegation.parameters[position], names, closed)?;
-        let mut parameter = frame_carrier(builder, &declared)?;
-        if let Some(frame) = delegation.declaration_frame() {
-            parameter = call_parameter_type(builder, frame, &frame.params[position])?;
-        }
-        parameters.push(parameter.clone());
-        ordinary_types.push(parameter);
-    }
-    Ok((parameters, ordinary_types))
-}
-
-/// Close an SDK receiver's referent explicitly and require the exact static carrier before preserving its borrow mode.
-fn static_sdk_receiver(
-    builder: &Builder,
-    declared: &IncanType,
-    names: &[String],
-    arguments: &[IncanType],
-    owner: &PlanType,
-) -> Result<PlanType, String> {
-    let (mutable, referent) = match declared {
-        IncanType::Ref(inner) => (false, substitute(inner, names, arguments)?),
-        IncanType::RefMut(inner) => (true, substitute(inner, names, arguments)?),
-        _ => return Err("a standard library static method cannot consume its receiver".into()),
-    };
-    let concrete = frame_carrier(builder, &referent)?;
-    if concrete != *owner {
-        return Err("the standard library static method receiver storage differs from its checked type".into());
-    }
-    match concrete {
-        PlanType::Model(index, name) => Ok(if mutable {
-            PlanType::ModelMutRef(index, name)
-        } else {
-            PlanType::ModelRef(index, name)
-        }),
-        _ => Err("the standard library static method receiver requires a nominal type".into()),
-    }
-}
-
-/// Forward the checked receiver and ordinary values while the enclosing static accessor owns the guard.
-fn static_sdk_forwarder(
-    name: &str,
-    path: &str,
-    type_arguments: &[PlanType],
-    inputs: &[PlanType],
-    result: &PlanType,
-    span: &SourceSpan,
-) -> Function {
-    let callee = if type_arguments.is_empty() {
-        CalleeKind::External(path.to_string())
-    } else {
-        CalleeKind::Instantiated(path.to_string(), type_arguments.to_vec())
-    };
-    let mut parameters = Vec::with_capacity(inputs.len());
-    let mut locals = vec![local(result, span)];
-    let mut arguments = Vec::with_capacity(inputs.len());
-    for (index, input) in inputs.iter().enumerate() {
-        parameters.push(Parameter {
-            name: format!("__incan_argument_{index}"),
-            ty: input.clone(),
-            span: span.clone(),
-        });
-        locals.push(local(input, span));
-        let moved = index != 0 || matches!(input, PlanType::ModelMutRef(..));
-        arguments.push(read_place(plan_place(plan_index(index) + 1, span), moved, span));
-    }
-    let invocation = forwarding_call(callee, arguments, span);
-    Function::new(
-        name.to_string(),
-        parameters,
-        result.clone(),
-        locals,
-        vec![
-            plan_block(Vec::new(), invocation, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
-}
-
-/// One local of a synthesized forwarder.
-fn local(ty: &PlanType, span: &SourceSpan) -> Local {
-    Local {
-        ty: ty.clone(),
-        span: span.clone(),
-    }
-}
-
-/// A forwarder's single call, writing its result to the return slot and continuing at the return block.
-fn forwarding_call(callee: CalleeKind, arguments: Vec<Operand>, span: &SourceSpan) -> TerminatorKind {
-    TerminatorKind::Call(
-        Callee {
-            kind: callee,
-            span: span.clone(),
-        },
-        arguments,
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    )
 }
 
 /// Validate canonical storage, selected receiver passing and a nonescaping result before calling under its guard.
@@ -331,7 +193,12 @@ pub fn lower_static_method_body(
     }
     let selected = computed_static_type(builder, &read.place, global)?;
     let index = owner_method_index(module, target, &selected, builder)?;
-    let body = instantiated_method_body(module, builder, target, index, arguments, span)?;
+    crate::static_reach::refuse_method_reach(module, &module.bodies[index], &global.identity)?;
+    let body = instantiated_method_declaration(module, builder, target, index, arguments, span)?;
+    let frame = crate::call_arguments::CallFrame {
+        signature: body.as_ref(),
+        template: &module.bodies[index],
+    };
     let receiver = frame_type(
         builder.constructors(),
         builder.nominals(),
@@ -358,7 +225,7 @@ pub fn lower_static_method_body(
     if !static_method_result_type(&result) {
         return Err("unsupported Body IR global method borrowed or unproven result".into());
     }
-    let operands = method_ordinary_operands(module, builder, target, arguments, &body, span)?;
+    let operands = method_ordinary_operands(module, builder, target, arguments, frame, span)?;
     let mut symbol = function_name(module, &body);
     if projected_mutation {
         let (callee, arguments) = prepare_projected_method(
@@ -381,10 +248,10 @@ pub fn lower_static_method_body(
                 Ok(())
             },
         )?;
-        return emit_selected_body_call(module, builder, &body, callee, arguments, destination, span);
+        return emit_selected_body_call(module, builder, frame, callee, arguments, destination, span);
     }
     let owner_module = static_owner(&builder.program.statics[slot]);
-    initialize_module_statics(builder, &owner_module, span);
+    initialize_module_statics(builder, &owner_module, span)?;
     if !read.place.projection.is_empty() {
         let fields = field_path(
             builder.tables(),
@@ -392,70 +259,21 @@ pub fn lower_static_method_body(
             &read.place.projection,
             read.place.projection.len(),
         )?;
-        let mut inputs = vec![receiver];
-        for operand in &operands {
-            inputs.push(value_type(builder, operand)?);
-        }
+        let inputs = operands
+            .iter()
+            .map(|operand| value_type(builder, operand))
+            .collect::<Result<_, _>>()?;
         let root_reference = shared_receiver_type(owner)?;
-        let wrapper = format!(
-            "{}__incan_static_projection_{slot}_{}",
-            builder.name,
-            builder.synthesized.len()
+        let wrapper = StaticProjectionForwarder::name(
+            &builder.name,
+            &builder.program.statics[slot],
+            &builder.program.decorated_bindings,
+            &builder.helper_site_suffix(),
         );
-        let forwarder = static_projection_forwarder(&wrapper, &symbol, root_reference, fields, &inputs, &result, span);
-        synthesize(builder, forwarder);
+        let forwarder = StaticProjectionForwarder::new(wrapper.clone(), root_reference, inputs, result.clone(), span);
+        synthesize(builder, forwarder.lower(symbol, receiver, fields));
         symbol = wrapper;
     }
     let callee = guarded_static_call(builder, slot, symbol, read.fact == OwnershipFact::MutBorrow)?;
-    emit_selected_body_call(module, builder, &body, callee, operands, destination, span)
-}
-
-/// Lend a structural field under the root's shared guard for a read-only method.
-fn static_projection_forwarder(
-    name: &str,
-    method: &str,
-    root_reference: PlanType,
-    fields: Vec<FieldProjection>,
-    inputs: &[PlanType],
-    result: &PlanType,
-    span: &SourceSpan,
-) -> Function {
-    let mut parameters = vec![Parameter {
-        name: "__incan_root".into(),
-        ty: root_reference.clone(),
-        span: span.clone(),
-    }];
-    let mut locals = vec![local(result, span), local(&root_reference, span)];
-    let mut arguments = Vec::with_capacity(inputs.len());
-    for (index, input) in inputs.iter().enumerate().skip(1) {
-        parameters.push(Parameter {
-            name: format!("__incan_argument_{index}"),
-            ty: input.clone(),
-            span: span.clone(),
-        });
-        locals.push(local(input, span));
-        arguments.push(read_place(plan_place(plan_index(index) + 1, span), true, span));
-    }
-    let receiver = plan_place(plan_index(locals.len()), span);
-    locals.push(local(&inputs[0], span));
-    let field = Place {
-        local: 1,
-        projection: Projection::DerefFields(fields),
-        span: span.clone(),
-    };
-    let borrow = RvalueKind::Borrow(field);
-    let mut operands = vec![read_place(receiver.clone(), true, span)];
-    operands.extend(arguments);
-    let invocation = forwarding_call(CalleeKind::Planned(method.to_string()), operands, span);
-    Function::new(
-        name.to_string(),
-        parameters,
-        result.clone(),
-        locals,
-        vec![
-            plan_block(vec![plan_assign(receiver, borrow, span)], invocation, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
+    emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
 }

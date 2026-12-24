@@ -1,13 +1,17 @@
 //! Method, parameter, function, type alias, model, class, trait, enum, newtype, const and static exports.
 
 use super::{
-    CanonicalIdentityExport, Deserialize, FieldExport, MadePrivateExport, MemberVisibilityExport,
+    CanonicalIdentityExport, CanonicalSymbolId, Deserialize, FieldExport, MadePrivateExport, MemberVisibilityExport,
     NewtypePrimitiveConstraint, PropertyExport, ReceiverExport, Serialize, TypeBoundExport, TypeParamExport, TypeRef,
 };
+use crate::ownership_metadata::StoredBorrows;
 
 /// Exported method signature metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodExport {
+    /// Checked applications of whole-callable decorators when a reader binds the method.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_decorators: Vec<MethodReadDecoratorExport>,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<super::ownership::OwnershipExport>,
@@ -22,6 +26,9 @@ pub struct MethodExport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
     pub type_params: Vec<TypeParamExport>,
+    /// Callable-local default requirements on the enclosing trait's binders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_type_param_bounds: Vec<TypeParamExport>,
     /// Receiver requirement when the method is invoked on a type instance.
     pub receiver: Option<ReceiverExport>,
     pub params: Vec<ParamExport>,
@@ -33,6 +40,66 @@ pub struct MethodExport {
     /// Migration facts used by the ordinary private-method refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_private: Option<MadePrivateExport>,
+}
+
+/// Checked information needed to apply one decorator to a bound method at a consumer's read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MethodReadDecoratorExport {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
+    /// Canonical declaration of the decorator the provider selected.
+    pub target: CanonicalSymbolId,
+    /// Checked type arguments in the decorator's binder order.
+    pub type_arguments: Vec<TypeRef>,
+    /// The caller-facing type after this application.
+    pub result: TypeRef,
+}
+
+impl MethodReadDecoratorExport {
+    /// Export the already selected application, rebasing source-local names when publishing a package.
+    pub(crate) fn from_checked(
+        application: &crate::typechecker::MethodReadDecorator,
+        package_name: Option<&str>,
+    ) -> Self {
+        let mut target = application.target.clone();
+        if let Some(library) = package_name
+            && let incan_semantics_core::SymbolOrigin::Module(path) = target.origin
+        {
+            target.origin = incan_semantics_core::SymbolOrigin::Package {
+                library: library.to_owned(),
+                module_path: path,
+            };
+        }
+        Self {
+            target,
+            result_dependency: application.result_dependency,
+            type_arguments: application
+                .type_arguments
+                .iter()
+                .map(super::type_ref_from_resolved)
+                .collect(),
+            result: super::type_ref_from_resolved(&application.result),
+        }
+    }
+
+    /// Restore the selected callable and its arguments without reopening the decorator's surface declaration.
+    pub(crate) fn hydrate(&self) -> crate::typechecker::MethodReadDecorator {
+        use crate::library_manifest::resolved_type_from_manifest_type_ref;
+        crate::typechecker::MethodReadDecorator {
+            target: self.target.clone(),
+            result_dependency: self.result_dependency,
+            type_arguments: self
+                .type_arguments
+                .iter()
+                .map(resolved_type_from_manifest_type_ref)
+                .collect(),
+            result: resolved_type_from_manifest_type_ref(&self.result),
+        }
+    }
 }
 
 /// One exported callable parameter.
@@ -135,11 +202,48 @@ pub enum ParamKindExport {
     Normal,
     RestPositional,
     RestKeyword,
+    /// A fixed positional slot without a public keyword.
+    PositionalOnly,
+    /// A fixed slot that only accepts its public keyword.
+    KeywordOnly,
+}
+
+impl From<crate::ast::ParamKind> for ParamKindExport {
+    /// Publish the checked parameter role on a declaration or on a nested callable signature.
+    fn from(kind: crate::ast::ParamKind) -> Self {
+        use crate::ast::ParamKind;
+        match kind {
+            ParamKind::Normal => Self::Normal,
+            ParamKind::PositionalOnly => Self::PositionalOnly,
+            ParamKind::KeywordOnly => Self::KeywordOnly,
+            ParamKind::RestPositional => Self::RestPositional,
+            ParamKind::RestKeyword => Self::RestKeyword,
+        }
+    }
+}
+
+impl From<ParamKindExport> for crate::ast::ParamKind {
+    /// Recover the same source role when a consumer reads a checked declaration.
+    fn from(kind: ParamKindExport) -> Self {
+        match kind {
+            ParamKindExport::Normal => Self::Normal,
+            ParamKindExport::PositionalOnly => Self::PositionalOnly,
+            ParamKindExport::KeywordOnly => Self::KeywordOnly,
+            ParamKindExport::RestPositional => Self::RestPositional,
+            ParamKindExport::RestKeyword => Self::RestKeyword,
+        }
+    }
 }
 
 /// Exported function signature metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionExport {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<super::ownership::OwnershipExport>,
@@ -173,6 +277,15 @@ pub struct ModelExport {
     /// `@derive(...)` names (empty for manifests predating this field).
     #[serde(default)]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     /// Public computed properties (empty for manifests predating this field).
     #[serde(default)]
@@ -195,6 +308,15 @@ pub struct ClassExport {
     /// `@derive(...)` names (empty for manifests predating this field).
     #[serde(default)]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     /// Public computed properties (empty for manifests predating this field).
     #[serde(default)]
@@ -252,6 +374,15 @@ pub struct EnumExport {
     /// `@derive(...)` names (empty for manifests predating this field).
     #[serde(default)]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
 }
 
 /// Exported backing type for a value enum.
@@ -305,12 +436,18 @@ pub struct NewtypeExport {
     /// Source-level `@derive(...)` names declared by this newtype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives: Vec<String>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the producer can prove that an unlisted derive is absent. Older manifests have no such proof.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_derives_listed: bool,
     /// Whether this newtype is a zero-cost Rust type alias (`type X = rusttype RustX`).
     #[serde(default)]
     pub is_rusttype: bool,
@@ -336,6 +473,14 @@ pub enum NewtypeConstraintKeyExport {
     Gt,
     Le,
     Lt,
+    /// Greater than or equal, with static validation of known inputs.
+    CheckGe,
+    /// Greater than, with static validation of known inputs.
+    CheckGt,
+    /// Less than or equal, with static validation of known inputs.
+    CheckLe,
+    /// Less than, with static validation of known inputs.
+    CheckLt,
 }
 
 /// One checked constrained-primitive predicate exported for package consumers.
@@ -349,11 +494,16 @@ pub struct NewtypeConstraintExport {
 impl NewtypeConstraintExport {
     /// Convert a checked frontend predicate into its stable manifest representation.
     pub fn from_checked(constraint: &NewtypePrimitiveConstraint) -> Self {
-        let key = match constraint.key {
-            crate::ast::TypeConstraintKey::Ge => NewtypeConstraintKeyExport::Ge,
-            crate::ast::TypeConstraintKey::Gt => NewtypeConstraintKeyExport::Gt,
-            crate::ast::TypeConstraintKey::Le => NewtypeConstraintKeyExport::Le,
-            crate::ast::TypeConstraintKey::Lt => NewtypeConstraintKeyExport::Lt,
+        use crate::ast::TypeConstraintKey::{Ge, Gt, Le, Lt};
+        let key = match (constraint.key, constraint.check_known_values) {
+            (Ge, false) => NewtypeConstraintKeyExport::Ge,
+            (Gt, false) => NewtypeConstraintKeyExport::Gt,
+            (Le, false) => NewtypeConstraintKeyExport::Le,
+            (Lt, false) => NewtypeConstraintKeyExport::Lt,
+            (Ge, true) => NewtypeConstraintKeyExport::CheckGe,
+            (Gt, true) => NewtypeConstraintKeyExport::CheckGt,
+            (Le, true) => NewtypeConstraintKeyExport::CheckLe,
+            (Lt, true) => NewtypeConstraintKeyExport::CheckLt,
         };
         Self {
             key,
@@ -364,16 +514,22 @@ impl NewtypeConstraintExport {
 
     /// Reconstruct the checked frontend predicate represented by this manifest entry.
     pub fn to_checked(&self) -> NewtypePrimitiveConstraint {
-        let key = match self.key {
-            NewtypeConstraintKeyExport::Ge => crate::ast::TypeConstraintKey::Ge,
-            NewtypeConstraintKeyExport::Gt => crate::ast::TypeConstraintKey::Gt,
-            NewtypeConstraintKeyExport::Le => crate::ast::TypeConstraintKey::Le,
-            NewtypeConstraintKeyExport::Lt => crate::ast::TypeConstraintKey::Lt,
+        use crate::ast::TypeConstraintKey::{Ge, Gt, Le, Lt};
+        let (key, check_known_values) = match self.key {
+            NewtypeConstraintKeyExport::Ge => (Ge, false),
+            NewtypeConstraintKeyExport::Gt => (Gt, false),
+            NewtypeConstraintKeyExport::Le => (Le, false),
+            NewtypeConstraintKeyExport::Lt => (Lt, false),
+            NewtypeConstraintKeyExport::CheckGe => (Ge, true),
+            NewtypeConstraintKeyExport::CheckGt => (Gt, true),
+            NewtypeConstraintKeyExport::CheckLe => (Le, true),
+            NewtypeConstraintKeyExport::CheckLt => (Lt, true),
         };
         NewtypePrimitiveConstraint {
             key,
             value: self.value,
             repr: self.repr.clone(),
+            check_known_values,
         }
     }
 }

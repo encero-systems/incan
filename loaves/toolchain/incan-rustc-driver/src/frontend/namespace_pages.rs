@@ -1,6 +1,7 @@
 //! Restore editable namespaces from request-local pages or the pinned store selected by Oven.
 
 use std::collections::HashMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -23,6 +24,7 @@ use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
 const RETAINED_NAMESPACES: usize = 512;
+const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProgramScope {
@@ -33,7 +35,7 @@ struct ProgramScope {
 /// The graph selected these exact immutable producer bytes. Both values survive a fresh request's staging directory.
 #[derive(Debug, PartialEq, Eq)]
 struct NamespaceDigest {
-    frame: Option<Vec<u8>>,
+    frame: Option<(Vec<u8>, bool)>,
     value: String,
 }
 
@@ -41,7 +43,7 @@ impl NamespaceDigest {
     /// Take the frame and value digests a selected store reference seals.
     fn from_reference(reference: &NamespaceReference) -> Self {
         Self {
-            frame: Some(reference.frame_digest.clone()),
+            frame: Some((reference.frame_digest.clone(), reference.inline_value)),
             value: reference.value_digest.clone(),
         }
     }
@@ -49,7 +51,10 @@ impl NamespaceDigest {
     /// Whether `reference` names the same value and, when a frame sealed this digest, the same frame. A value the
     /// compiler just published has no frame yet, so it matches any frame.
     fn matches(&self, reference: &NamespaceReference) -> bool {
-        self.value == reference.value_digest && self.frame.as_ref().is_none_or(|frame| frame == &reference.frame_digest)
+        self.value == reference.value_digest
+            && self.frame.as_ref().is_none_or(|(digest, inline_value)| {
+                digest == &reference.frame_digest && *inline_value == reference.inline_value
+            })
     }
 }
 
@@ -63,6 +68,8 @@ struct SelectedBody {
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
     authored: Option<MappedView>,
     preparation: Option<NamespacePlanningProjection>,
+    /// Native meanings belong to this exact selected source generation, alongside its reusable decoded body.
+    native_meanings: Option<Arc<incan_lowering::AuthoredFrameMeanings>>,
 }
 
 struct ResidentBody {
@@ -245,7 +252,7 @@ impl NamespacePages {
         let admitted = self.read_header(source)?;
         if let Some(mut retained) = self.take(source, reference) {
             if retained.selected.digest.frame.is_none() {
-                retained.selected.digest.frame = Some(reference.frame_digest.clone());
+                retained.selected.digest.frame = Some((reference.frame_digest.clone(), reference.inline_value));
             }
             for scope in &mut retained.selected.executable_scopes {
                 self.scope_access
@@ -340,6 +347,7 @@ impl NamespacePages {
                 executable_scopes,
                 authored: None,
                 preparation: None,
+                native_meanings: None,
             },
         );
         Ok(Some(record))
@@ -366,17 +374,11 @@ impl NamespacePages {
         )
         .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?;
         if !header.lowering_inputs.is_empty() {
-            let mut owners = HashMap::with_capacity(body_ir.bodies.len());
-            for body in &body_ir.bodies {
-                owners
-                    .entry(&body.direct_call_id)
-                    .and_modify(|unique| *unique = false)
-                    .or_insert(true);
-            }
+            let owners = graph_witness_owners(&body_ir);
             if header
                 .lowering_inputs
                 .iter()
-                .any(|(owner, _)| owners.get(owner) != Some(&true))
+                .any(|(owner, _)| owners.get(owner.path()).copied().flatten() != Some(owner.kind()))
             {
                 return Err(RecordAdapterFault::InvalidField(
                     "graph namespace lowering witness does not select exactly one Body IR owner".into(),
@@ -393,6 +395,7 @@ impl NamespacePages {
                 executable_scopes,
                 authored: None,
                 preparation: None,
+                native_meanings: None,
             },
         );
         Ok(Some(GraphNamespaceRecord { header, body_ir }))
@@ -524,8 +527,29 @@ impl NamespacePages {
                 executable_scopes,
                 authored: Some(body_ir),
                 preparation,
+                native_meanings: None,
             },
         );
+    }
+
+    /// Lend prepared native meanings only from the same authenticated source selection that supplied its body.
+    pub(super) fn native_meanings(&self, source: &str) -> Option<Arc<incan_lowering::AuthoredFrameMeanings>> {
+        self.checked
+            .lock()
+            .ok()?
+            .get(source)?
+            .native_meanings
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Keep a completed native preparation with the source owner that returns its decoded bodies after lowering.
+    pub(super) fn retain_native_meanings(&self, source: &str, meanings: Arc<incan_lowering::AuthoredFrameMeanings>) {
+        if let Ok(mut checked) = self.checked.lock()
+            && let Some(selected) = checked.get_mut(source)
+        {
+            selected.native_meanings = Some(meanings);
+        }
     }
 
     /// Resolve the layout companion for each reached project module. Only a module freshly produced in this request
@@ -583,10 +607,30 @@ impl NamespacePages {
                     admit_layouts(ir, &planning, &mut recorded)?;
                 }
                 let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
+                let frames = if let Some(deferred) = deferred {
+                    if deferred.source() != source {
+                        return Err("namespace executable selection disagrees with its checked source".into());
+                    }
+                    let header = self
+                        .read_header(&source)
+                        .map_err(|error| format!("{error:?}"))?
+                        .ok_or("selected namespace executable has no admission header")?;
+                    let access = self.access.clone().ok_or("namespace frame has no Bakery reader")?;
+                    Some(super::namespace_executable::NamespaceExecutableFrames::new(
+                        namespace.clone(),
+                        access,
+                        Arc::clone(&self.scope_access),
+                        Arc::clone(&header.lowering_inputs),
+                        ir,
+                        deferred.scope_count(),
+                    )?)
+                } else {
+                    None
+                };
                 recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
-                if let Some(namespace) = deferred {
+                if let Some(frames) = frames {
                     let executable = super::namespace_preparation::SelectedExecutable {
-                        namespace,
+                        frames,
                         rebindings: rebound,
                         planning,
                     };
@@ -700,15 +744,9 @@ fn read_references(
     expected_key: impl Fn(&str, &str) -> internal_models_native::records::RecordKey,
 ) -> Result<Option<Vec<NamespaceReference>>, String> {
     let path = directory.join(filename);
-    let metadata = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot inspect {filename}: {error}")),
+    let Some(bytes) = read_transport_page(&path).map_err(|error| format!("cannot read {filename}: {error}"))? else {
+        return Ok(None);
     };
-    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
-        return Err(format!("{filename} requires a bounded regular page"));
-    }
-    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {filename}: {error}"))?;
     let mut headers = internal_models::decode_namespace_references(&bytes)?;
     let key = |reference: &NamespaceReference| expected_key(&reference.key.origin, &reference.key.identity);
     if headers.iter().any(|reference| reference.key != key(reference)) {
@@ -729,35 +767,68 @@ fn read_legacy_namespace(
     root: &Path,
     source: &str,
 ) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
-    const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
     let key = format!("namespace-{}", hex::encode(Sha256::digest(source.as_bytes())));
     let path = root.join(key);
-    let metadata = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                format!("cannot inspect graph namespace page {}: {error}", path.display()),
-            ));
-        }
+    let Some(encoded) = read_transport_page(&path).map_err(|error| {
+        RecordAdapterFault::InvalidField(format!("cannot read graph namespace page {}: {error}", path.display()))
+    })?
+    else {
+        return Ok(None);
     };
-    if !metadata.is_file() || metadata.len() > MAX_PAGE_BYTES {
-        return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-            "graph namespace page is not a bounded regular file".into(),
-        ));
-    }
-    let _page = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::restore_namespace", module = source, bytes = metadata.len()).entered();
-    let encoded = std::fs::read(&path).map_err(|error| {
-        incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!(
-            "cannot read graph namespace page {}: {error}",
-            path.display()
-        ))
-    })?;
+    let _page = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::restore_namespace", module = source, bytes = encoded.len()).entered();
     let record = internal_models::decode_owned_namespace_view(&encoded).map_err(namespace_codec_error)?;
     admit_namespace(source, record, |body| {
         pages.decode_body_view(body, source, &mut Vec::new())
     })
     .map(|selected| selected.map(|(record, _, _)| record))
+}
+
+/// Read a single regular namespace page. A file that grows during admission still has to fit the transport bound.
+fn read_transport_page(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_PAGE_BYTES {
+        return Err(io::Error::other("namespace transport requires a bounded regular page"));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).map_err(io::Error::other)?);
+    file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    if recorded_length(bytes.len()) > MAX_PAGE_BYTES {
+        return Err(io::Error::other("namespace transport page exceeds its byte limit"));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::{MAX_PAGE_BYTES, read_transport_page};
+
+    /// Keep a present page, distinguish a missing path, and refuse an oversized sparse file or directory.
+    #[test]
+    fn reads_only_bounded_regular_namespace_pages() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let page = root.path().join("page");
+        assert!(read_transport_page(&page)?.is_none());
+        std::fs::write(&page, b"namespace")?;
+        assert_eq!(read_transport_page(&page)?.as_deref(), Some(b"namespace".as_slice()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&page)?
+            .set_len(MAX_PAGE_BYTES + 1)?;
+        assert!(read_transport_page(&page).is_err());
+        assert!(read_transport_page(root.path()).is_err());
+        Ok(())
+    }
 }
 
 /// Bind compiler-owned namespace metadata and Body IR to the source whose graph record was opened.
@@ -782,16 +853,11 @@ fn admit_namespace(
     let body_span = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::decode_namespace_body_ir", module = source, bytes = record.body_ir.0.as_bytes().len()).entered();
     let body_ir = decode_body(&record.body_ir)?;
     drop(body_span);
-    // Join witnesses by exact kernel owner path once per namespace. Duplicate declarations stay ambiguous.
-    let mut owners = std::collections::HashMap::new();
-    if !record.lowering_inputs.is_empty() {
-        for body in &body_ir.bodies {
-            owners
-                .entry(body.direct_call_id.path())
-                .and_modify(|found| *found = None)
-                .or_insert(Some(&body.direct_call_id));
-        }
-    }
+    let owners = if record.lowering_inputs.is_empty() {
+        HashMap::new()
+    } else {
+        graph_witness_owners(&body_ir)
+    };
     let mut lowering_inputs = Vec::with_capacity(record.lowering_inputs.len());
     for input in record.lowering_inputs {
         let [owner, witness]: [String; 2] = input.try_into().map_err(|_| {
@@ -799,8 +865,8 @@ fn admit_namespace(
                 "graph namespace lowering witness has the wrong field count".into(),
             )
         })?;
-        let id = match owners.get(owner.as_str()) {
-            Some(Some(id)) => *id,
+        let kind = match owners.get(owner.as_str()) {
+            Some(Some(kind)) => *kind,
             Some(None) => {
                 return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
                     "graph namespace lowering witness names multiple Body IR owners".into(),
@@ -812,7 +878,7 @@ fn admit_namespace(
                 ));
             }
         };
-        lowering_inputs.push((id.clone(), witness));
+        lowering_inputs.push((incan_semantics_core::CompilerNodeId::new(kind, owner), witness));
     }
     let call_reads = record
         .call_reads
@@ -829,6 +895,9 @@ fn admit_namespace(
     let header = Arc::new(GraphNamespaceHeader {
         source: record.module,
         call_reads,
+        stored_callable_evidence: super::namespace_admission::checked_stored_callables(
+            &record.stored_callable_evidence,
+        )?,
         warnings: super::namespace_admission::checked_warnings(
             record.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes()),
         )?,
@@ -842,6 +911,20 @@ fn admit_namespace(
         interface_digest,
         wire_bytes,
     )))
+}
+
+/// Join wire witnesses to exactly one checked role in the admitted namespace.
+fn graph_witness_owners(
+    module: &incan_semantics_core::body_ir::BodyIrModule,
+) -> HashMap<std::borrow::Cow<'_, str>, Option<incan_semantics_core::CompilerNodeKind>> {
+    let mut owners = HashMap::with_capacity(module.bodies.len());
+    for (body, role) in module.executable_roles() {
+        owners
+            .entry(role.record_owner(&body.direct_call_id))
+            .and_modify(|kind| *kind = None)
+            .or_insert(Some(body.direct_call_id.kind()));
+    }
+    owners
 }
 
 /// The worker host's frame reference for one admitted namespace reference: the same fields in the Rust record model,
@@ -863,6 +946,7 @@ pub(super) fn frame_reference(
         offset: reference.offset,
         length: reference.length,
         frame_digest: reference.frame_digest.clone(),
+        inline_value: reference.inline_value,
         value_digest: reference.value_digest.clone(),
     }
 }

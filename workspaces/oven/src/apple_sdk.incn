@@ -4,14 +4,19 @@ from rust::std::env::consts import OS
 from target_selection import targets_apple
 from rust::std::process import Command
 from rust::std::string import String as RustString
+from pub::incan_platform.children import terminal_from_status
 from request_environment import get_or, rust_environment
 from std.fs import Path
 from std.json import JsonValue
+from apple_sdk_receipt import SDK_SETTINGS
 from files import json_text, read_json
 from home_paths import home
 from json_fields import required_text
 from observation import observe
 from publication import publish
+
+const XCRUN: str = "/usr/bin/xcrun"
+const PROBE_ARGUMENTS = ["--sdk", "macosx", "--show-sdk-path"]
 
 const SELECTORS = [
     "/var/select/developer_dir",
@@ -21,8 +26,82 @@ const SELECTORS = [
     "/Applications",
     "/Applications/Xcode.app",
     "/Library/Developer/CommandLineTools",
-    "/usr/bin/xcrun",
+    XCRUN,
 ]
+
+
+model DiscoveryDiagnostic:
+    """The latest failed discovery and its delivery state within one build request."""
+
+    detail: str = ""
+    reported: bool = false
+    scheduled: bool = false
+    worker_diagnostic: str = ""
+
+    def select(mut self, detail: str) -> None:
+        """Retain the refusal only until discovery succeeds or the request ends."""
+        self.detail = detail
+
+    def pending(self) -> bool:
+        """Whether this build still has an undisclosed discovery refusal."""
+        return not self.reported and self.detail != ""
+
+    def take(mut self) -> str:
+        """Give the first SDK-dependent link the diagnostic, once for this build request."""
+        if not self.pending():
+            return ""
+        self.reported = true
+        if self.scheduled:
+            self.worker_diagnostic = self.detail
+            return ""
+        return self.detail
+
+    def defer_to_scheduler(mut self) -> None:
+        """Let the worker's scheduler own the build's diagnostic stream."""
+        self.scheduled = true
+
+    def reset(mut self) -> None:
+        """Release the previous request's evidence before a resident accepts another build."""
+        self.detail = ""
+        self.reported = false
+        self.scheduled = false
+        self.worker_diagnostic = ""
+
+
+static DISCOVERY: DiscoveryDiagnostic = DiscoveryDiagnostic()
+
+
+pub def reset_sdk_diagnostic() -> None:
+    """End the SDK diagnostic scope in a process that serves multiple requests."""
+    DISCOVERY.reset()
+
+
+pub def sdk_link_diagnostic_pending() -> bool:
+    """Avoid inspecting a successful compiler invocation's link arguments for a diagnostic."""
+    return DISCOVERY.pending()
+
+
+pub def take_sdk_link_diagnostic() -> str:
+    """Report a failed SDK discovery only when the build has reached an Apple link."""
+    if OS != "macos" or not targets_apple():
+        return ""
+    return DISCOVERY.take()
+
+
+pub def defer_sdk_link_diagnostic() -> None:
+    """Return a scheduled worker's SDK diagnostic in its reply."""
+    DISCOVERY.defer_to_scheduler()
+
+
+pub def worker_sdk_link_diagnostic() -> str:
+    """Return a diagnostic only when this worker actually attempted an Apple link."""
+    return DISCOVERY.worker_diagnostic
+
+
+pub def accept_sdk_link_diagnostic(detail: str) -> str:
+    """Apply the build's once-per-request rule to a scheduled worker's reply."""
+    DISCOVERY.select(detail)
+    return DISCOVERY.take()
 
 
 pub def selected_sdk(sysroot: str) -> Result[str, str]:
@@ -40,12 +119,17 @@ pub def selected_sdk(sysroot: str) -> Result[str, str]:
     record = home()?.joinpath("cache").joinpath("apple-sdk.json")
     # 2. Unreadable, malformed and stale records all require fresh discovery.
     match retained_sdk(record, basis):
-        Ok(root) => return Ok(root)
+        Ok(root) =>
+            DISCOVERY.select("")
+            return Ok(root)
         Err(_) => pass
     # 3. Failure to discover preserves rustc's own error and fallback behavior.
     match discover():
-        Err(_) => return Ok("")
+        Err(reason) =>
+            DISCOVERY.select(reason)
+            return Ok("")
         Ok(root) =>
+            DISCOVERY.select("")
             _ = remember(record, basis, root)
             return Ok(root)
 
@@ -66,6 +150,16 @@ pub def configure_sdk(mut command: BorrowedMut[Command], sysroot: str) -> Result
     return Ok(None)
 
 
+pub def sdk_root(sysroot: str) -> Result[str, str]:
+    """Resolve the selected Apple SDK, including an explicit SDKROOT."""
+    if OS != "macos" or not targets_apple():
+        return Ok("")
+    explicit = get_or("SDKROOT", "")
+    if explicit != "":
+        return Ok(explicit)
+    return selected_sdk(sysroot)
+
+
 pub def sdk_paths(sysroot: str) -> Result[list[str], str]:
     """The selection and SDK generations a native link observes before reusing its compiler fingerprint."""
     if OS != "macos" or not targets_apple():
@@ -82,7 +176,7 @@ pub def sdk_paths(sysroot: str) -> Result[list[str], str]:
     if root != "":
         paths.append(root)
         paths.append(Path(root).parent().0)
-        paths.append(Path(root).joinpath("SDKSettings.json").0)
+        paths.append(Path(root).joinpath(SDK_SETTINGS).0)
     return Ok(paths)
 
 
@@ -114,7 +208,7 @@ def sdk_observation(root: str) -> str:
     if root == "":
         return ""
     path = Path(root)
-    return "\n".join([observed(root), observed(path.parent().0), observed(path.joinpath("SDKSettings.json").0)])
+    return "\n".join([observed(root), observed(path.parent().0), observed(path.joinpath(SDK_SETTINGS).0)])
 
 
 def retained_sdk(record: Path, basis: str) -> Result[str, str]:
@@ -130,22 +224,39 @@ def retained_sdk(record: Path, basis: str) -> Result[str, str]:
 
 def valid_sdk(root: str) -> bool:
     """A discovered macOS SDK is an absolute directory with its settings file."""
-    return root.startswith("/") and root != "/" and Path(root).joinpath("SDKSettings.json").is_file()
+    return root.startswith("/") and root != "/" and Path(root).joinpath(SDK_SETTINGS).is_file()
 
 
 def discover() -> Result[str, str]:
-    """Ask the same absolute xcrun rustc uses for its default macOS SDK, preserving inherited developer settings."""
-    mut command = Command.new("/usr/bin/xcrun")
+    """Ask xcrun for the default macOS SDK and preserve the probe's terminal and stderr on failure."""
+    mut command = Command.new(XCRUN)
     rust_environment(command)
-    for argument in ["--sdk", "macosx", "--show-sdk-path"]:
+    for argument in PROBE_ARGUMENTS:
         command.arg(argument)
-    output = command.output().map_err((error) => str(error))?
+    output = command.output().map_err((error) => probe_diagnostic(f"could not run ({error})", "", b""))?
     if not output.status.success():
-        return Err("xcrun could not select the macOS SDK")
-    root = decode(output.stdout)?.strip()
-    if not valid_sdk(root):
-        return Err("xcrun returned no usable macOS SDK")
-    return Ok(root)
+        return Err(probe_diagnostic(terminal_from_status(output.status).describe(), "", output.stderr))
+    match decode(output.stdout):
+        Err(reason) => return Err(probe_diagnostic("exited 0", reason, output.stderr))
+        Ok(text) =>
+            root = text.strip()
+            if not valid_sdk(root):
+                return Err(probe_diagnostic("exited 0", "xcrun returned no usable macOS SDK", output.stderr))
+            return Ok(root)
+
+
+def probe_diagnostic(terminal: str, reason: str, errors: bytes) -> str:
+    """Render the command and terminal first, then any unusable result and the child's stderr."""
+    arguments = " ".join([str(argument) for argument in PROBE_ARGUMENTS])
+    mut detail = f"could not select the macOS SDK: {XCRUN} {arguments} {terminal}\n"
+    if reason != "":
+        detail += reason + "\n"
+    if len(errors) == 0:
+        return detail + "(no stderr)\n"
+    detail += str(RustString.from_utf8_lossy(errors).into_owned())
+    if not detail.endswith("\n"):
+        detail += "\n"
+    return detail
 
 
 def decode(content: bytes) -> Result[str, str]:

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use incan_semantics_core::{
-    CanonicalSymbolId, HirSourceSpan, decode_incan_symbol_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, HirSourceSpan, decode_checked_declaration_identity, encode_checked_declaration_identity,
 };
 
 use crate::checker_field_grammar::full_digest;
@@ -17,7 +17,28 @@ use internal_models_bindings::{
     Description, MappedView, RowSet, Value, binary_field_at, binary_message, read_field_at, row_field_count, row_key,
 };
 
-const ROW: &[u8] = b"nslay5\x00";
+const ROW: &[u8] = b"nslay6\x00";
+
+/// Refusals while admitting the exact namespace planning companion.
+#[derive(Debug, Clone)]
+pub enum NamespaceLayoutAdmissionError {
+    /// The companion failed its size, shape, selector, or field checks.
+    Admission(String),
+    /// The companion refers to a different executable namespace.
+    Owner,
+}
+
+impl std::fmt::Display for NamespaceLayoutAdmissionError {
+    /// Render the codec detail or explain the ownership mismatch.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Admission(detail) => formatter.write_str(detail),
+            Self::Owner => formatter.write_str("namespace planning companion disagrees with the selected namespace"),
+        }
+    }
+}
+
+impl std::error::Error for NamespaceLayoutAdmissionError {}
 
 /// The authenticated companion's backing. Each consumer opens only its own fields.
 pub struct NamespaceLayoutRecord {
@@ -71,7 +92,7 @@ pub struct NamespaceReceiverCall {
 }
 
 /// Exact input to a free callable's Plan key, with the positions of that revision stored beside its meaning.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanFrameWitness {
     /// The checked Body IR owner id in the selected namespace revision.
     pub owner: String,
@@ -102,7 +123,7 @@ pub struct LayoutWitness {
 fn description() -> Description {
     model_description(
         ROW,
-        "incan.compiler.namespace-layouts/5",
+        "incan.compiler.namespace-layouts/6",
         &[
             ModelField::new(b"calls_", "call_targets", "list<string>"),
             ModelField::new(b"decls_", "declarations", "binary"),
@@ -197,7 +218,7 @@ pub fn encode_namespace_layouts(
                 Value::List(
                     call_targets
                         .iter()
-                        .map(|target| Value::Text(encode_incan_symbol_identity(target)))
+                        .map(|target| Value::Text(encode_checked_declaration_identity(target)))
                         .collect(),
                 ),
             ),
@@ -220,7 +241,7 @@ fn encode_preparation(preparation: NamespacePreparationRecord) -> Result<Value, 
             let start = i64::try_from(site.span.start).map_err(|error| error.to_string())?;
             let end = i64::try_from(site.span.end).map_err(|error| error.to_string())?;
             Ok(Value::Tuple(vec![
-                Value::Text(encode_incan_symbol_identity(&site.target)),
+                Value::Text(encode_checked_declaration_identity(&site.target)),
                 Value::Boolean(site.named),
                 integer(start),
                 integer(end),
@@ -260,7 +281,7 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
         else {
             return Err("invalid namespace call site fields".into());
         };
-        let target = decode_incan_symbol_identity(&text_value(target)?)
+        let target = decode_checked_declaration_identity(&text_value(target)?)
             .map_err(|error| error.to_string())?
             .ok_or("namespace call site has no canonical target")?;
         let start = usize::try_from(number(&start)?).map_err(|error| error.to_string())?;
@@ -296,8 +317,8 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
 fn encode_receiver_call(call: NamespaceReceiverCall) -> Result<Value, String> {
     let index = |value: usize| i64::try_from(value).map(integer).map_err(|error| error.to_string());
     Ok(Value::Tuple(vec![
-        Value::Text(encode_incan_symbol_identity(&call.method)),
-        Value::Text(encode_incan_symbol_identity(&call.target)),
+        Value::Text(encode_checked_declaration_identity(&call.method)),
+        Value::Text(encode_checked_declaration_identity(&call.target)),
         index(call.slot)?,
         index(call.span.start)?,
         index(call.span.end)?,
@@ -313,7 +334,7 @@ fn decode_receiver_call(value: Value) -> Result<NamespaceReceiverCall, String> {
         .try_into()
         .map_err(|_| "invalid namespace receiver call fields")?;
     let identity = |value| {
-        decode_incan_symbol_identity(&text_value(value)?)
+        decode_checked_declaration_identity(&text_value(value)?)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "namespace receiver call has no canonical identity".to_owned())
     };
@@ -380,21 +401,30 @@ fn decode_frame(row: Value) -> Result<PlanFrameWitness, String> {
 }
 
 impl NamespaceLayoutRecord {
+    /// Open a request-owned companion that has already been checked against its issued file digest.
+    pub fn open_owned(mut bytes: Vec<u8>, expected_namespace: &str) -> Result<Self, String> {
+        let owner = internal_models_bindings::take_mapped_bytes(&mut bytes)?;
+        let view = internal_models_bindings::complete_view(&owner).ok_or("missing mapped namespace companion")?;
+        Self::open(&view, expected_namespace).map_err(|error| error.to_string())
+    }
+
     /// Validate one bounded companion against the executable digest selected by the same graph snapshot.
-    pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, String> {
+    pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, NamespaceLayoutAdmissionError> {
+        use NamespaceLayoutAdmissionError::{Admission, Owner};
         let rows = admit_graph_input(
             GraphRowInput::Mapped(view),
             &description(),
-            &mut graph_read_budget()?,
+            &mut graph_read_budget().map_err(Admission)?,
             MAX_GRAPH_RECORD_BYTES,
-        )?;
+        )
+        .map_err(Admission)?;
         if row_key(&rows, 0) != ROW || row_field_count(&rows, 0) != 7 {
-            return Err("invalid checked namespace layout fields".into());
+            return Err(Admission("invalid checked namespace layout fields".into()));
         }
         let record = Self { rows };
-        let namespace = text_value(record.field(b"ns____")?)?;
+        let namespace = text_value(record.field(b"ns____").map_err(Admission)?).map_err(Admission)?;
         if namespace != expected_namespace || !full_digest(&format!("sha256:{namespace}")) {
-            return Err("namespace planning companion disagrees with the selected namespace".into());
+            return Err(Owner);
         }
         Ok(record)
     }
@@ -428,12 +458,17 @@ impl NamespaceLayoutRecord {
 
     /// Decode only the checked inputs to ordinary and generic Plan keys.
     pub fn frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
+        self.owned_frames().map(Into::into)
+    }
+
+    /// Decode the checked Plan key inputs for a caller that owns the new module roster.
+    pub fn owned_frames(&self) -> Result<Vec<PlanFrameWitness>, String> {
         let Value::List(rows) = self.field(b"frames")? else {
             return Err("invalid namespace Plan frame inventory".into());
         };
         let frames = rows.into_iter().map(decode_frame).collect::<Result<Vec<_>, _>>()?;
         validate_frames(&frames)?;
-        Ok(frames.into())
+        Ok(frames)
     }
 
     /// Decode only the positioned import locators that can require rebinding.
@@ -477,7 +512,7 @@ fn decode_call_targets(rows: Vec<Value>) -> Result<Arc<[CanonicalSymbolId]>, Str
     let mut previous = Vec::with_capacity(rows.len());
     for row in rows {
         let token = text_value(row)?;
-        let identity = decode_incan_symbol_identity(&token)
+        let identity = decode_checked_declaration_identity(&token)
             .map_err(|error| error.to_string())?
             .ok_or("namespace call target has no canonical identity")?;
         if previous.last().is_some_and(|last| last >= &identity) {
@@ -521,7 +556,7 @@ mod tests {
         )?;
         let backing = mapped_bytes(&encoded)?;
         let mapped = complete_view(&backing).ok_or("missing namespace test mapping")?;
-        let decoded = NamespaceLayoutRecord::open(&mapped, &namespace)?;
+        let decoded = NamespaceLayoutRecord::open(&mapped, &namespace).map_err(|error| error.to_string())?;
         assert!(NamespaceLayoutRecord::open(&mapped, &"bc".repeat(32)).is_err());
         assert_eq!(decoded.frames()?.as_ref(), std::slice::from_ref(&frame));
         assert!(decoded.layouts()?.is_empty());

@@ -4,8 +4,10 @@
 //! refinement. Different return carriers remain open and are refused; no boxing or vtable conversion is introduced.
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
-use crate::body_ir::ContextModules;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::body_ir::declaration_index::{ContextIndex, DeclarationIndex};
+use incan_semantics_core::body_ir::NominalLookup;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// A retained callable's original source result and its current concrete representation witness.
 #[derive(Clone)]
@@ -14,7 +16,7 @@ pub(super) struct ReturnSignature {
     original: IncanType,
     carrier: IncanType,
     parameters: Vec<String>,
-    // The declaring frame's own map: every module signs every context frame, so a copy per signature was quadratic.
+    // The declaring frame's own map, which the signature shares.
     identities: bir::SharedIdentities,
     opaque: bool,
     hidden_inputs: Vec<(usize, usize)>,
@@ -22,12 +24,53 @@ pub(super) struct ReturnSignature {
 
 /// Immutable declaration and checker facts for one refinement pass. Original local types constrain propagation;
 /// retained signatures and owners may include authenticated dependency context.
-pub(super) struct ReturnContext<'facts> {
-    pub nominals: &'facts [&'facts bir::NominalDeclaration],
-    pub implementations: &'facts [&'facts bir::TraitImplementation],
-    pub signatures: &'facts HashMap<CanonicalSymbolId, ReturnSignature>,
-    pub facts: &'facts TypeCheckInfo,
-    pub original: &'facts [IncanType],
+struct ReturnContext<'facts> {
+    /// The module's own nominal types and trait implementations.
+    own: ContextIndex<'facts>,
+    context: ContextIndex<'facts>,
+    /// The module's own callables, whose carriers this pass refines.
+    signatures: &'facts HashMap<CanonicalSymbolId, ReturnSignature>,
+    facts: &'facts TypeCheckInfo,
+    original: &'facts [IncanType],
+}
+
+impl<'facts> ReturnContext<'facts> {
+    /// The declared result of a callable. The module's own declaration comes first.
+    fn signature(&self, callable: &CanonicalSymbolId) -> Option<&'facts ReturnSignature> {
+        self.signatures
+            .get(callable)
+            .or_else(|| self.context.signature(callable))
+    }
+
+    /// The declaration of a nominal type.
+    fn nominal(&self, identity: &CanonicalSymbolId) -> Option<&'facts bir::NominalDeclaration> {
+        self.own
+            .first_nominal(identity)
+            .or_else(|| self.context.first_nominal(identity))
+    }
+
+    /// The implementations of one trait method for one owner.
+    fn implementations(
+        &self,
+        owner: &CanonicalSymbolId,
+        method: &CanonicalSymbolId,
+    ) -> impl Iterator<Item = &'facts bir::TraitImplementation> {
+        self.own
+            .implementations(owner, method)
+            .chain(self.context.implementations(owner, method))
+    }
+
+    /// Resolve the exact checked nominal before canonical carrier bindings have been added to the body table.
+    /// An encoded carrier requires an existing checked owner binding; a conflicting direct binding grants no witness.
+    fn return_owner(&self, name: &str, identities: &dyn NominalLookup) -> Option<&'facts bir::NominalDeclaration> {
+        if let Some(direct) = identities.binding(name) {
+            return self.nominal(direct);
+        }
+        self.own
+            .nominals_with_carrier(name)
+            .chain(self.context.nominals_with_carrier(name))
+            .find(|owner| identities.entries().any(|(_, identity)| identity == &owner.canonical))
+    }
 }
 
 /// Refine opaque frames and checked call results to one concrete witness, propagating through canonical calls.
@@ -38,7 +81,7 @@ pub(super) fn retain_returns(
     module: &mut bir::BodyIrModule,
     program: &ast::Program,
     facts: &TypeCheckInfo,
-    context: ContextModules<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let mut signatures = HashMap::new();
@@ -50,11 +93,6 @@ pub(super) fn retain_returns(
             signatures.insert(identity.clone(), signature(body));
         }
     }
-    for body in context.iter().flat_map(|module| module.callable_declaration_frames()) {
-        if let Some(identity) = &body.canonical {
-            signatures.entry(identity.clone()).or_insert_with(|| signature(body));
-        }
-    }
     let original_locals = module
         .bodies
         .iter()
@@ -63,16 +101,9 @@ pub(super) fn retain_returns(
     // The checked slot can belong to another module or Loaf. Local-only implementation validation would discard
     // that selection before its published default can supply the return carrier; native admission validates the
     // complete project separately. No record or signature is reconstructed here.
-    let implementations = module
-        .trait_implementations
-        .iter()
-        .chain(context.iter().flat_map(|module| &module.trait_implementations))
-        .collect::<Vec<_>>();
-    let nominals = module
-        .nominal_declarations
-        .iter()
-        .chain(context.iter().flat_map(|module| &module.nominal_declarations))
-        .collect::<Vec<_>>();
+    let mut own = DeclarationIndex::default();
+    own.add_nominals(0, &module.nominal_declarations);
+    own.add_implementations(0, &module.trait_implementations);
     let active = module
         .bodies
         .iter()
@@ -87,8 +118,8 @@ pub(super) fn retain_returns(
             let carrier = refine_body(
                 body,
                 &ReturnContext {
-                    nominals: &nominals,
-                    implementations: &implementations,
+                    own: ContextIndex::all(&own),
+                    context,
                     signatures: &signatures,
                     facts,
                     original,
@@ -112,14 +143,14 @@ pub(super) fn retain_returns(
 /// Apply one iteration of the existing return transfer to one body, preserving the original-local snapshot. A
 /// changed own carrier is returned separately so the group coordinator can publish its signature at the original
 /// visit point. This operation does not update the signature inventory or run another body's transfer.
-pub(super) fn refine_body(body: &mut bir::Body, context: &ReturnContext<'_>) -> Option<IncanType> {
+fn refine_body(body: &mut bir::Body, context: &ReturnContext<'_>) -> Option<IncanType> {
     refine_block(
-        &mut body.block.stmts,
+        &mut Arc::make_mut(&mut body.block).stmts,
         &mut body.locals,
         &mut body.named_type_identities,
         context,
     );
-    let retained = context.signatures.get(body.canonical.as_ref()?)?;
+    let retained = context.signature(body.canonical.as_ref()?)?;
     if !retained.opaque {
         return None;
     }
@@ -229,13 +260,7 @@ fn refine_block(
     identities: &mut bir::SharedIdentities,
     context: &ReturnContext<'_>,
 ) {
-    let ReturnContext {
-        nominals,
-        implementations,
-        signatures,
-        facts,
-        original,
-    } = context;
+    let ReturnContext { facts, original, .. } = context;
     for statement in statements {
         match &mut statement.kind {
             bir::StatementKind::Assign {
@@ -266,11 +291,8 @@ fn refine_block(
                     bir::Rvalue::Aggregate(bir::AggregateKind::Constructor(target), _) => target
                         .canonical
                         .as_ref()
-                        .and_then(|identity| {
-                            nominals
-                                .iter()
-                                .find(|nominal| &nominal.canonical == identity && nominal.type_parameters.is_empty())
-                        })
+                        .and_then(|identity| context.nominal(identity))
+                        .filter(|nominal| nominal.type_parameters.is_empty())
                         .map(|nominal| IncanType::Named(nominal.name.clone())),
                     _ => None,
                 };
@@ -286,24 +308,23 @@ fn refine_block(
             } if place.projection.is_empty() => {
                 let Some(local) = place.local_id() else { continue };
                 if let bir::Callee::Function(bir::CallableTarget::Named(target)) = callee {
-                    refresh_hidden_arguments(target, args, locals, signatures);
+                    refresh_hidden_arguments(target, args, locals, context);
                 }
-                let carrier = call_carrier(callee, args, statement.span, locals, signatures, facts);
+                let carrier = call_carrier(callee, args, statement.span, locals, context, facts);
                 let may_refine = trait_type(&locals[local.index()].ty, identities)
                     || matches!(callee, bir::Callee::Method(target)
                         if locals[local.index()].origin == bir::LocalOrigin::Temporary
-                            && target.canonical.as_ref().and_then(|id| signatures.get(id))
+                            && target.canonical.as_ref().and_then(|id| context.signature(id))
                                 .is_some_and(|signature| signature.original == IncanType::SelfType))
                     || matches!(callee, bir::Callee::Function(bir::CallableTarget::Named(target))
-                        if target.canonical.as_ref().and_then(|id| signatures.get(id))
+                        if target.canonical.as_ref().and_then(|id| context.signature(id))
                             .is_some_and(|signature| original[local.index()] == signature.original
                                 || trait_type(&original[local.index()], &signature.identities)));
                 if may_refine && let Some(carrier) = carrier {
                     locals[local.index()].ty = carrier;
                 }
                 if let bir::Callee::Method(target) = callee
-                    && let Some(carrier) =
-                        method_return_witness(target, args, locals, identities, nominals, implementations, signatures)
+                    && let Some(carrier) = method_return_witness(target, args, locals, identities, context)
                     && locals[local.index()].origin == bir::LocalOrigin::Temporary
                 {
                     locals[local.index()].ty = carrier;
@@ -338,9 +359,7 @@ fn method_return_witness(
     args: &[bir::ArgumentElement],
     locals: &[bir::LocalDecl],
     identities: &mut bir::SharedIdentities,
-    nominals: &[&bir::NominalDeclaration],
-    implementations: &[&bir::TraitImplementation],
-    signatures: &HashMap<CanonicalSymbolId, ReturnSignature>,
+    context: &ReturnContext<'_>,
 ) -> Option<IncanType> {
     let selected = target.canonical.as_ref()?;
     if selected.kind != SemanticSourceTargetKind::Method {
@@ -355,7 +374,7 @@ fn method_return_witness(
         IncanType::Generic { base, args } => (base, args.as_slice()),
         _ => return None,
     };
-    let owner = retained_return_owner(name, identities, nominals)?;
+    let owner = context.return_owner(name, identities)?;
     if owner.type_parameters.len() != owner_arguments.len() {
         return None;
     }
@@ -366,24 +385,22 @@ fn method_return_witness(
             super::parameter_types::physical_type_argument(argument.clone()),
         );
     }
-    let mut adopted = implementations.iter().filter(|record| {
-        record.owner == owner.canonical
-            && &record.method == selected
-            && target.trait_arguments.as_ref().is_none_or(|arguments| {
-                record
-                    .slot_arguments
-                    .iter()
-                    .map(|argument| instantiate_witness(argument, &bindings, &receiver))
-                    .collect::<Option<Vec<_>>>()
-                    .as_ref()
-                    == Some(arguments)
-            })
+    let mut adopted = context.implementations(&owner.canonical, selected).filter(|record| {
+        target.trait_arguments.as_ref().is_none_or(|arguments| {
+            record
+                .slot_arguments
+                .iter()
+                .map(|argument| instantiate_witness(argument, &bindings, &receiver))
+                .collect::<Option<Vec<_>>>()
+                .as_ref()
+                == Some(arguments)
+        })
     });
     let signature = if let Some(record) = adopted.next() {
         if adopted.next().is_some() {
             return None;
         }
-        let signature = signatures.get(&record.implementation)?;
+        let signature = context.signature(&record.implementation)?;
         let trait_bindings = record
             .type_arguments
             .iter()
@@ -408,7 +425,7 @@ fn method_return_witness(
         {
             return None;
         }
-        signatures.get(selected)?
+        context.signature(selected)?
     };
     let method_parameters = signature
         .parameters
@@ -442,14 +459,14 @@ fn async_call_carrier(is_async: bool, carrier: IncanType) -> IncanType {
 /// Conflicting caller bindings grant no carrier; unrelated names from the producer's namespace are never imported.
 fn retain_witness_identities(
     ty: &IncanType,
-    source: &BTreeMap<String, CanonicalSymbolId>,
+    source: &dyn NominalLookup,
     destination: &mut bir::SharedIdentities,
 ) -> bool {
     let name = match ty {
         IncanType::Named(name) | IncanType::Generic { base: name, .. } => Some(name),
         _ => None,
     };
-    if let Some((name, identity)) = name.and_then(|name| source.get(name).map(|identity| (name, identity))) {
+    if let Some((name, identity)) = name.and_then(|name| source.binding(name).map(|identity| (name, identity))) {
         if destination.get(name).is_some_and(|previous| previous != identity) {
             return false;
         }
@@ -468,24 +485,6 @@ fn retain_witness_identities(
         }
         _ => true,
     }
-}
-
-/// Resolve the exact checked nominal before canonical carrier bindings have been added to the body table.
-/// An encoded carrier requires an existing checked owner binding; a conflicting direct binding grants no witness.
-fn retained_return_owner<'module>(
-    name: &str,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
-    nominals: &[&'module bir::NominalDeclaration],
-) -> Option<&'module bir::NominalDeclaration> {
-    let direct = identities.get(name);
-    nominals.iter().copied().find(|owner| {
-        if direct == Some(&owner.canonical) {
-            return true;
-        }
-        direct.is_none()
-            && bir::nominal_carrier_key(&owner.canonical).as_deref() == Some(name)
-            && identities.values().any(|identity| identity == &owner.canonical)
-    })
 }
 
 /// Close a represented constructor template without guessing a binder or changing its canonical carrier base.
@@ -527,9 +526,13 @@ fn refresh_hidden_arguments(
     target: &mut bir::NamedCallableTarget,
     args: &[bir::ArgumentElement],
     locals: &[bir::LocalDecl],
-    signatures: &HashMap<CanonicalSymbolId, ReturnSignature>,
+    context: &ReturnContext<'_>,
 ) {
-    let Some(signature) = target.canonical.as_ref().and_then(|identity| signatures.get(identity)) else {
+    let Some(signature) = target
+        .canonical
+        .as_ref()
+        .and_then(|identity| context.signature(identity))
+    else {
         return;
     };
     if target.type_args.len() != signature.parameters.len() {
@@ -558,19 +561,19 @@ fn call_carrier(
     args: &[bir::ArgumentElement],
     span: super::HirSourceSpan,
     locals: &[bir::LocalDecl],
-    signatures: &HashMap<CanonicalSymbolId, ReturnSignature>,
+    context: &ReturnContext<'_>,
     facts: &TypeCheckInfo,
 ) -> Option<IncanType> {
     match callee {
         bir::Callee::Function(bir::CallableTarget::Named(target)) => {
-            let signature = signatures.get(target.canonical.as_ref()?)?;
+            let signature = context.signature(target.canonical.as_ref()?)?;
             substitute(&signature.carrier, &signature.parameters, &target.type_args)
                 .map(|carrier| async_call_carrier(signature.is_async, carrier))
         }
         bir::Callee::Method(target) => {
             let selected = target.canonical.as_ref()?;
-            let declared_self = signatures
-                .get(selected)
+            let declared_self = context
+                .signature(selected)
                 .is_some_and(|signature| signature.original == IncanType::SelfType);
             if !declared_self && facts.calls.body_ir_self_result_methods.get(&span) != Some(selected) {
                 return None;
@@ -580,7 +583,7 @@ fn call_carrier(
             };
             operand_type(receiver, locals).map(|carrier| {
                 async_call_carrier(
-                    signatures.get(selected).is_some_and(|signature| signature.is_async),
+                    context.signature(selected).is_some_and(|signature| signature.is_async),
                     carrier,
                 )
             })
@@ -590,11 +593,7 @@ fn call_carrier(
 }
 
 /// Require every reachable retained return to agree on one non-trait carrier; mixed or unresolved results refuse.
-fn return_witness(
-    block: &bir::Block,
-    locals: &[bir::LocalDecl],
-    identities: &BTreeMap<String, CanonicalSymbolId>,
-) -> Option<IncanType> {
+fn return_witness(block: &bir::Block, locals: &[bir::LocalDecl], identities: &dyn NominalLookup) -> Option<IncanType> {
     let mut returns = Vec::new();
     collect_returns(&block.stmts, &mut returns);
     let mut witness = None;
@@ -682,9 +681,9 @@ fn substitute(ty: &IncanType, parameters: &[String], arguments: &[IncanType]) ->
 }
 
 /// Whether a named carrier position has a checked trait identity, rather than an ordinary nominal layout.
-fn trait_type(ty: &IncanType, identities: &BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn trait_type(ty: &IncanType, identities: &dyn NominalLookup) -> bool {
     type_base(ty)
-        .and_then(|name| identities.get(name))
+        .and_then(|name| identities.binding(name))
         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Trait)
 }
 
@@ -699,7 +698,8 @@ fn type_base(ty: &IncanType) -> Option<&str> {
 
 #[cfg(test)]
 mod carrier_identity_tests {
-    use super::{BTreeMap, bir, retained_return_owner};
+    use super::{ContextIndex, DeclarationIndex, ReturnContext, bir};
+    use std::collections::{BTreeMap, HashMap};
 
     /// Canonical spelling alone cannot grant a witness, and a competing checked binding refuses it.
     #[test]
@@ -723,19 +723,28 @@ mod carrier_identity_tests {
                 registry_package: None,
                 library_package: None,
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             },
         );
         let owner = module.nominal_declarations.first().ok_or("missing source owner")?;
-        let nominals = module.nominal_declarations.iter().collect::<Vec<_>>();
+        let mut own = DeclarationIndex::default();
+        own.add_nominals(0, &module.nominal_declarations);
+        let context = ReturnContext {
+            own: ContextIndex::all(&own),
+            context: ContextIndex::default(),
+            signatures: &HashMap::new(),
+            facts: checker.type_info(),
+            original: &[],
+        };
         let key = bir::nominal_carrier_key(&owner.canonical).ok_or("missing carrier key")?;
         let mut identities = BTreeMap::new();
-        assert!(retained_return_owner(&key, &identities, &nominals).is_none());
+        assert!(context.return_owner(&key, &identities).is_none());
         identities.insert(owner.name.clone(), owner.canonical.clone());
-        assert_eq!(retained_return_owner(&key, &identities, &nominals), Some(owner));
+        assert_eq!(context.return_owner(&key, &identities), Some(owner));
         let mut foreign = owner.canonical.clone();
         foreign.origin = incan_semantics_core::SymbolOrigin::Module(vec!["foreign".to_owned()]);
         identities.insert(key.clone(), foreign);
-        assert!(retained_return_owner(&key, &identities, &nominals).is_none());
+        assert!(context.return_owner(&key, &identities).is_none());
         Ok(())
     }
 }

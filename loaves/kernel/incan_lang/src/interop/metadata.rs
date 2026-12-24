@@ -4,6 +4,8 @@
 //! can consume stable, snapshot-friendly metadata.
 
 use serde::{Deserialize, Deserializer, Serialize};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::lang::types::collections::{self, CollectionTypeId};
 
@@ -14,8 +16,8 @@ mod type_shapes;
 
 pub use ancestral_paths::{ancestral_rust_display, ancestral_rust_path, is_box_carrier_path};
 pub use signature_rules::{
-    COMPILER_OWNED_FUNCTION_SIGNATURE_RULES, METADATA_FREE_FUNCTION_SIGNATURE_RULES, RustFunctionParamRule,
-    RustFunctionSignatureRule, compiler_owned_function_signature, metadata_free_function_signature,
+    COMPILER_OWNED_FUNCTION_SIGNATURE_RULES, RUST_PANIC_HOOK_CALL_PATH, RustFunctionParamRule,
+    RustFunctionSignatureRule, compiler_owned_function_signature, rust_function_bridge_path,
 };
 pub use source_bounds::{
     rust_display_is_callable_bound, rust_source_borrowed_type_param_bound_display,
@@ -128,6 +130,39 @@ pub fn rust_thread_safety_owner(key: &str) -> Option<&str> {
     key.strip_suffix(THREAD_SAFETY_SUFFIX)
 }
 
+/// Name the alias-only Rust lookup independently of a complete item lookup.
+pub fn rust_type_alias_key(path: &str) -> String {
+    format!("{path}{TYPE_ALIAS_SUFFIX}")
+}
+
+/// Recover the item path of a selector that reads only its type alias.
+pub fn rust_type_alias_owner(key: &str) -> Option<&str> {
+    key.strip_suffix(TYPE_ALIAS_SUFFIX)
+}
+
+/// Name an indexed public re-export supplied by one selected Loaf.
+pub fn rust_reexport_key(library: &str, path: &str) -> String {
+    format!("{path}{REEXPORT_PREFIX}{library}]")
+}
+
+/// Recover a re-export's explicit Loaf authority and original Rust path.
+pub fn rust_reexport_owner(key: &str) -> Option<(&str, &str)> {
+    let (path, library) = key.strip_suffix(']')?.rsplit_once(REEXPORT_PREFIX)?;
+    Some((library, path))
+}
+
+/// Compiler-generation facts have no mutable project slot.
+pub fn rust_lookup_is_frozen(path: &str) -> bool {
+    if rust_reexport_owner(path).is_some() {
+        return false;
+    }
+    let path = path.strip_prefix("dyn ").unwrap_or(path);
+    matches!(path.split("::").next(), Some("std" | "core" | "alloc" | "[]"))
+}
+
+const TYPE_ALIAS_SUFFIX: &str = "::[type-alias]";
+const REEXPORT_PREFIX: &str = "::[loaf-reexport:";
+
 const THREAD_SAFETY_SUFFIX: &str = "::[thread-safety]";
 
 /// Metadata for one resolved Rust item (type, fn, module, …).
@@ -173,41 +208,21 @@ impl RustCollectionFamily {
     pub fn for_canonical_path(path: &str) -> Option<Self> {
         let path = path.split('<').next().unwrap_or(path);
         match path {
-            "std::collections::HashMap"
-            | "std::collections::hash_map::HashMap"
-            | "hashbrown::HashMap"
-            | "hashbrown::map::HashMap" => Some(Self::HashMap),
+            "std::collections::HashMap" | "std::collections::hash_map::HashMap" => Some(Self::HashMap),
             "std::collections::BTreeMap" | "alloc::collections::btree_map::BTreeMap" => Some(Self::BTreeMap),
-            "std::collections::HashSet"
-            | "std::collections::hash_set::HashSet"
-            | "hashbrown::HashSet"
-            | "hashbrown::set::HashSet" => Some(Self::HashSet),
+            "std::collections::HashSet" | "std::collections::hash_set::HashSet" => Some(Self::HashSet),
             "std::collections::BTreeSet" | "alloc::collections::btree_set::BTreeSet" => Some(Self::BTreeSet),
             _ => None,
         }
     }
 
-    /// Classify an Incan or imported collection type name into a supported collection family.
+    /// Return the native carrier selected for an Incan source collection.
     #[must_use]
     pub fn for_type_name(name: &str) -> Option<Self> {
         match collections::from_str(name) {
-            Some(CollectionTypeId::Dict) => return Some(Self::HashMap),
-            Some(CollectionTypeId::Set) => return Some(Self::HashSet),
-            _ => {}
-        }
-        match name {
-            "BTreeMap" => Some(Self::BTreeMap),
-            "BTreeSet" => Some(Self::BTreeSet),
+            Some(CollectionTypeId::Dict) => Some(Self::HashMap),
+            Some(CollectionTypeId::Set) => Some(Self::HashSet),
             _ => None,
-        }
-    }
-
-    /// Whether `method` is a borrow-sensitive lookup on this collection family.
-    #[must_use]
-    pub fn preserves_lookup_arg_shape(self, method: &str) -> bool {
-        match self {
-            Self::HashMap | Self::BTreeMap => matches!(method, "get" | "contains_key"),
-            Self::HashSet | Self::BTreeSet => method == "contains",
         }
     }
 }
@@ -216,7 +231,7 @@ impl RustItemMetadata {
     /// Classify this metadata item as a supported std/alloc collection family when applicable.
     #[must_use]
     pub fn collection_family(&self) -> Option<RustCollectionFamily> {
-        RustCollectionFamily::for_canonical_path(&self.canonical_path)
+        RustCollectionFamily::for_canonical_path(self.definition_path.as_deref().unwrap_or(&self.canonical_path))
     }
 }
 
@@ -276,9 +291,57 @@ pub struct RustMethodSig {
     pub impl_self_type: Option<String>,
 }
 
-/// One trait implementation extracted Rust metadata associates with a concrete type.
+/// A checked Rust implementation shared by the types, traits, and structural proofs that name it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RustImplementedTrait {
+#[serde(transparent)]
+pub struct RustImplementedTrait(
+    #[serde(
+        serialize_with = "serialize_impl_template",
+        deserialize_with = "deserialize_impl_template"
+    )]
+    Arc<RustImplTemplate>,
+);
+
+impl From<RustImplTemplate> for RustImplementedTrait {
+    /// Give the extracted template one allocation regardless of how many owners select it.
+    fn from(template: RustImplTemplate) -> Self {
+        Self(Arc::new(template))
+    }
+}
+
+impl Deref for RustImplementedTrait {
+    type Target = RustImplTemplate;
+
+    /// Borrow the immutable signature and proof fields shared by the template's current readers.
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl RustImplementedTrait {
+    /// Bind an address or change a projection without modifying any other reader's template.
+    pub fn make_mut(&mut self) -> &mut RustImplTemplate {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Keep the ABI's serialized template shape independent of allocation sharing.
+fn serialize_impl_template<S: serde::Serializer>(
+    template: &RustImplTemplate,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    template.serialize(serializer)
+}
+
+/// Restore the same template fields into one owned allocation.
+fn deserialize_impl_template<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<RustImplTemplate>, D::Error> {
+    RustImplTemplate::deserialize(deserializer).map(Arc::new)
+}
+
+/// The immutable proof and signature of one Rust trait implementation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename = "RustImplementedTrait")]
+pub struct RustImplTemplate {
     /// Physical declaration address. It comes from the record key and is independent of the checked signature.
     #[serde(skip)]
     pub definition: Option<String>,

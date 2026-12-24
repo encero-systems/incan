@@ -3,7 +3,7 @@ Refuse a standard package's public re-export of its own function spelled from `s
 
 The build toolchain's seed driver gives an alias whose target is spelled `std.` no callable projection when the target
 is a function of the package being built, so the release's source closure refuses that package. Types, traits and
-other packages' functions are unaffected. A package re-exports its own function from `crate.`, as it imports its own
+other packages' functions are unaffected. A package re-exports its own function from `loaf.`, as it imports its own
 modules elsewhere.
 
 A module's functions are the ones it defines and the ones it re-exports from its own package, so a function reached
@@ -21,10 +21,10 @@ const ROOT_ARGUMENT: int = 2
 
 
 pub model Reexport:
-    """One `pub from std.MODULE import` or `pub from crate.MODULE import` statement and each name it binds."""
+    """One `pub from std.MODULE import` or `pub from loaf.MODULE import` statement and each name it binds."""
 
     pub line: int
-    # `std` or `crate`.
+    # `std` or an explicit source root.
     pub root: str
     pub module: str
     pub names: list[str]
@@ -70,26 +70,13 @@ def package_findings(root: Path, source: Path) -> Result[list[str], str]:
     """The refused re-exports of one package, after following its own re-exports to a fixed point."""
     files = sources(source, "")?
     modules = sorted([module for module in files.keys()])
-    mut functions: Dict[str, list[str]] = {}
+    mut functions: Dict[str, set[str]] = {}
     mut statements: Dict[str, list[Reexport]] = {}
     for module in modules:
         text = read(files[module])?
-        functions[module] = defined_functions(text)?
+        functions[module] = set(defined_functions(text)?)
         statements[module] = reexports(text)?
-    mut changed = true
-    while changed:
-        changed = false
-        for module in modules:
-            mut known = functions[module].clone()
-            for statement in statements[module]:
-                if statement.module not in functions:
-                    continue
-                for index in range(len(statement.names)):
-                    alias = statement.aliases[index]
-                    if statement.names[index] in functions[statement.module] and alias not in known:
-                        known.append(alias)
-                        changed = true
-            functions[module] = known
+    propagate_functions(functions, statements)
     mut findings: list[str] = []
     for module in modules:
         relative = files[module].0[len(root.0) + 1:]
@@ -99,9 +86,35 @@ def package_findings(root: Path, source: Path) -> Result[list[str], str]:
             for name in statement.names:
                 if name in functions[statement.module]:
                     findings.append(
-                        f"{relative}:{statement.line}: `pub from std.{statement.module} import {name}` re-exports this package's own function; spell it `pub from crate.{statement.module} import {name}`",
+                        f"{relative}:{statement.line}: `pub from std.{statement.module} import {name}` re-exports this package's own function; spell it `pub from loaf.{statement.module} import {name}`",
                     )
     return Ok(findings)
+
+
+def propagate_functions(mut functions: Dict[str, set[str]], statements: Dict[str, list[Reexport]]) -> None:
+    """Visit each known function once and propagate it through its exact incoming re-export edges."""
+    mut dependents: Dict[str, list[tuple[str, str]]] = {}
+    mut pending: list[tuple[str, str]] = []
+    for module in functions.keys():
+        for name in functions[module]:
+            pending.append((module, name))
+        for statement in statements[module]:
+            if statement.module not in functions:
+                continue
+            for index in range(len(statement.names)):
+                key = statement.module + " " + statement.names[index]
+                if key not in dependents:
+                    dependents[key] = []
+                dependents[key].append((module, statement.aliases[index]))
+    while len(pending) > 0:
+        module, name = pending.pop()
+        key = module + " " + name
+        if key not in dependents:
+            continue
+        for target, alias in dependents[key]:
+            if alias not in functions[target]:
+                functions[target].add(alias)
+                pending.append((target, alias))
 
 
 def sorted_children(directory: Path) -> Result[list[Path], str]:
@@ -146,7 +159,7 @@ pub def defined_functions(source: str) -> Result[list[str], str]:
 
 
 pub def reexports(source: str) -> Result[list[Reexport], str]:
-    """Each top-level `pub from std.` or `pub from crate.` import, a parenthesized list included, with its line."""
+    """Each top-level `pub from std.` or `pub from loaf.` import, a parenthesized list included, with its line."""
     lines = source_lines(source)?
     mut found: list[Reexport] = []
     mut index = 0
@@ -155,7 +168,7 @@ pub def reexports(source: str) -> Result[list[Reexport], str]:
         mut statement = lines[index].clone()
         index += 1
         mut root = ""
-        for candidate in ["std", "crate"]:
+        for candidate in ["std", "loaf", "crate"]:
             if statement.startswith(f"pub from {candidate}."):
                 root = candidate
         if root == "" or " import " not in statement:

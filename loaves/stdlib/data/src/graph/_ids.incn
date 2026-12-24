@@ -66,16 +66,3 @@ pub def contains_node_id(nodes: list[NodeId], node: NodeId) -> bool:
         if candidate == node:
             return true
     return false
-
-
-pub def insert_sorted_node(mut nodes: list[NodeId], node: NodeId) -> None:
-    """Insert `node` once while retaining ascending numeric order."""
-    if contains_node_id(nodes, node):
-        return
-    nodes.append(node)
-    mut index = len(nodes) - 1
-    while index > 0 and nodes[index].to_int() < nodes[index - 1].to_int():
-        previous = nodes[index - 1].clone()
-        nodes[index - 1] = nodes[index]
-        nodes[index] = previous
-        index -= 1

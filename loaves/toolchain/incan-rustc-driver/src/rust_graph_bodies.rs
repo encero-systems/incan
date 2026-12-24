@@ -16,6 +16,9 @@ use crate::rust_graph_records::{id, identity, module_id, owner_id, path, span};
 /// node, so only `definitions()` from the crate's HIR items may enter the signature visitor.
 pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
     for owner in tcx.hir_crate_items(()).definitions() {
+        if crate::adapter::mixed_incan_definition(tcx, owner) {
+            continue;
+        }
         let mut visitor = Signature { tcx, owner, records };
         match tcx.hir_node_by_def_id(owner) {
             hir::Node::Item(item) => visitor.visit_item(item),
@@ -25,6 +28,9 @@ pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
         }
     }
     for owner in tcx.hir_body_owners() {
+        if crate::adapter::mixed_incan_definition(tcx, owner) {
+            continue;
+        }
         let body = tcx.hir_body_owned_by(owner);
         let mut visitor = Body {
             tcx,
@@ -63,7 +69,7 @@ impl<'tcx> Visitor<'tcx> for Signature<'_, 'tcx> {
                 canonical_owner: None,
                 stable_identity: Some(identity(self.tcx, target)),
                 span: span(self.tcx, node.span),
-                provenance: CodegraphProvenance::Checked,
+                provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
             }));
         }
@@ -148,7 +154,7 @@ impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
                     canonical_owner: None,
                     stable_identity: Some(identity(self.tcx, target)),
                     span: span(self.tcx, node.span),
-                    provenance: CodegraphProvenance::Checked,
+                    provenance: CodegraphProvenance::RustInspection,
                     degraded: false,
                 }));
             }
@@ -176,7 +182,7 @@ impl Body<'_, '_> {
             canonical_owner: None,
             stable_identity: Some(identity(self.tcx, target)),
             span: span(self.tcx, expression.span),
-            provenance: CodegraphProvenance::Checked,
+            provenance: CodegraphProvenance::RustInspection,
             degraded: false,
         }));
     }
@@ -203,7 +209,7 @@ impl Body<'_, '_> {
             canonical_owner: None,
             stable_identity: target.map(|def| identity(self.tcx, def)),
             span: span(self.tcx, expression.span),
-            provenance: CodegraphProvenance::Checked,
+            provenance: CodegraphProvenance::RustInspection,
             degraded: false,
         }));
     }

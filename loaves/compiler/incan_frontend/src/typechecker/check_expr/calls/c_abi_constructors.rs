@@ -159,6 +159,7 @@ impl TypeChecker {
             return Some(ResolvedType::Unknown);
         }
         self.record_c_abi_span_operation(span, CheckedBridgeOperation::MakeSpan);
+        self.candidate_map_write(|checker| &mut checker.unbound_c_abi_span_constructors, &span);
         self.unbound_c_abi_span_constructors.entry(span).or_insert(kind);
         Some(ResolvedType::Named(identity.to_string()))
     }
@@ -306,6 +307,7 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         }
         self.record_c_abi_span_operation(span, CheckedBridgeOperation::FinishSpan);
+        self.candidate_map_write(|checker| &mut checker.consumed_c_abi_span_bindings, &binding_span);
         self.consumed_c_abi_span_bindings.insert(binding_span, span);
         ResolvedType::Generic(
             "Result".to_string(),
@@ -436,6 +438,7 @@ impl TypeChecker {
         if !matches!(base_ty, ResolvedType::Named(identity) if identity == c_abi::SCOPED_C_STRING_VIEW_TYPE_ID) {
             return None;
         }
+        self.candidate_set_write(|checker| &mut checker.unbound_scoped_c_string_views, &receiver_key);
         self.unbound_scoped_c_string_views.remove(&receiver_key);
         let [CallArg::Named(name, _)] = args else {
             self.errors.push(CompileError::type_error(
@@ -560,6 +563,7 @@ impl TypeChecker {
             _ => return None,
         };
 
+        self.candidate_map_write(|checker| &mut checker.unbound_c_abi_output_slot_constructors, &span);
         self.unbound_c_abi_output_slot_constructors.insert(span, slot);
         Some(ResolvedType::Unknown)
     }

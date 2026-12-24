@@ -2,28 +2,27 @@
 
 use incan_lang::lang::types::collections::{self as collection_types, CollectionTypeId};
 use incan_mir_plan_native::{
-    FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-    place as plan_place,
+    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, SourceSpan, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
 };
 
-use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_operand;
 use crate::collections::{borrow_collection, collection_arguments, is_collection};
+use crate::dictionary_key_text::dictionary_key_text;
 use crate::element_borrows::shared_list_element;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, appended_field, dereferenced_place, place_type, read_place, temporary, value_type};
 use crate::frozen_key_probes::{borrow_dictionary_value, borrow_frozen_receiver, needs_key_predicate};
+use crate::hashed_lookups::KeyProbe;
 use crate::layout_types::shared_receiver_type;
-use crate::list_values::value_operand;
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::field_steps;
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, string_reference_slice};
 use crate::plan_indices::plan_index;
 use crate::slice_inputs::slice_element;
-use crate::static_observations::{StaticObservation, borrow_observed_place};
+use crate::static_observations::StaticObservation;
 
 /// One storage step, with its source index preserved until the caller evaluates the lookup arguments.
 enum SharedStep<'a> {
@@ -65,6 +64,31 @@ impl<'a> SharedDisplayPath<'a> {
         span: &SourceSpan,
         display: impl FnOnce(&mut Builder, Place) -> Result<Place, String>,
     ) -> Result<Option<Place>, String> {
+        Self::with_static_action(
+            builder,
+            source,
+            span,
+            PlanType::String,
+            Vec::new(),
+            structured_display_type,
+            |frame, selected, _| {
+                let text = display(frame, selected)?;
+                Ok(read_place(text, true, span))
+            },
+        )
+    }
+
+    /// Observe indexed static storage under its guard, passing caller-evaluated inputs to the action and returning
+    /// only its declared result. Input loans end with this call; a reference into the guarded storage cannot escape.
+    pub(crate) fn with_static_action(
+        builder: &mut Builder,
+        source: &'a SourcePlace,
+        span: &SourceSpan,
+        result: PlanType,
+        inputs: Vec<(PlanType, Operand)>,
+        accepts: impl FnOnce(&PlanType) -> bool,
+        action: impl FnOnce(&mut Builder, Place, Vec<Operand>) -> Result<Operand, String>,
+    ) -> Result<Option<Place>, String> {
         if source.global().is_none() || !source.projection.iter().any(|step| matches!(step, PlaceElem::Index(_))) {
             return Ok(None);
         }
@@ -74,7 +98,7 @@ impl<'a> SharedDisplayPath<'a> {
         let Some(path) = Self::select(builder, observation.selected.clone(), &source.projection)? else {
             return Ok(None);
         };
-        if !structured_display_type(&path.selected) {
+        if !accepts(&path.selected) {
             return Ok(None);
         }
         let mut parameters = Vec::new();
@@ -91,10 +115,18 @@ impl<'a> SharedDisplayPath<'a> {
                 parameters.push((ty, value));
             }
         }
-        let output = observation.emit(builder, PlanType::String, parameters, span, |frame, root| {
+        let mut action_inputs = Vec::with_capacity(inputs.len());
+        for (ty, value) in inputs {
+            action_inputs.push(read_place(
+                plan_place(plan_index(parameters.len()) + 2, span),
+                true,
+                span,
+            ));
+            parameters.push((ty, value));
+        }
+        let output = observation.emit(builder, result, parameters, span, |frame, root| {
             let selected = path.project(frame, root, arguments.into_iter(), span)?;
-            let text = display(frame, selected)?;
-            Ok(read_place(text, true, span))
+            action(frame, selected, action_inputs)
         })?;
         Ok(Some(output))
     }
@@ -258,45 +290,54 @@ fn dictionary_probe(
         }
         return Ok((PlanType::StrRef, borrow_str_operand(builder, index, span)?));
     }
-    let value = value_operand(builder, index, span)?;
-    let place = match value.kind {
-        OperandKind::Copy(place) | OperandKind::Move(place) => place,
-        _ => {
-            let place = temporary(builder, key.clone(), span);
-            builder.emit(plan_assign(place.clone(), RvalueKind::Use(value), span));
-            place
-        }
-    };
-    let operand = borrow_observed_place(builder, place, span)?;
-    Ok((value_type(builder, &operand)?, operand))
+    let probe = KeyProbe::stored(key)?;
+    let operand = probe.lend(builder, index, span)?;
+    Ok((probe.reference, operand))
 }
 
 /// Select a borrowed list element through the existing signed-index behavior, including baked lists.
-fn list_element_place(
+pub(crate) fn list_element_place(
     builder: &mut Builder,
     container: Place,
     index: Operand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &container);
-    let Some([element]) = frozen_elements(&ty, CollectionTypeId::FrozenList) else {
+    let Some(declaration) = frozen_list_borrow_declaration(&ty, span)? else {
         return shared_list_element(builder, container, index, span);
     };
-    let reference = shared_receiver_type(element.clone())?;
-    let output = temporary(builder, reference.clone(), span);
+    let [element] = declaration.type_arguments.as_slice() else {
+        return Err("invalid frozen list borrowed element signature".into());
+    };
+    let element = element.clone();
+    let output = temporary(builder, declaration.return_type.clone(), span);
     let receiver = borrow_frozen_receiver(builder, container, span)?;
-    let receiver_type = value_type(builder, &receiver)?;
-    instantiated_external_call(
-        builder,
-        "incan_native_runtime::borrow_frozen_list",
-        vec![element.clone()],
-        vec![receiver_type, PlanType::Int],
-        reference,
-        vec![receiver, index],
-        output.clone(),
-        span,
-    )?;
-    dereferenced_place(&output, element.clone(), span)
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![receiver, index], output.clone(), span)?;
+    dereferenced_place(&output, element, span)
+}
+
+/// Declare the bounds-checked native borrow for the exact element and frozen collection layout.
+pub(crate) fn frozen_list_borrow_declaration(
+    storage: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let Some([element]) = frozen_elements(storage, CollectionTypeId::FrozenList) else {
+        return Ok(None);
+    };
+    let reference = if matches!(storage, PlanType::FrozenCollectionRef(..)) {
+        storage.clone()
+    } else {
+        crate::frozen_equality::frozen_reference_type(storage)?
+    };
+    Ok(Some(ExternalFunction {
+        path: "incan_native_runtime::borrow_frozen_list".into(),
+        type_arguments: vec![element.clone()],
+        parameters: vec![reference, PlanType::Int],
+        return_type: shared_receiver_type(element.clone())?,
+        span: span.clone(),
+    }))
 }
 
 /// Evaluate the key once and borrow the corresponding value in an indexed source place.
@@ -326,7 +367,7 @@ fn dictionary_element(
         return borrow_dictionary_value(builder, receiver, &[key, value], probe, span);
     }
     if frozen && value_type(builder, &probe)? == PlanType::StringRef {
-        probe = string_reference_slice(builder, probe, span);
+        probe = string_reference_slice(builder, probe, span)?;
     }
     let probe_reference = value_type(builder, &probe)?;
     let probe_type = if probe_reference == PlanType::StrRef {
@@ -336,27 +377,55 @@ fn dictionary_element(
     };
     let reference = shared_receiver_type(value.clone())?;
     let output = temporary(builder, reference.clone(), span);
-    let (path, receiver) = if frozen {
-        (
-            "incan_native_runtime::borrow_frozen_dict",
-            borrow_frozen_receiver(builder, container, span)?,
-        )
+    let receiver = if frozen {
+        borrow_frozen_receiver(builder, container, span)?
     } else {
-        (
-            "incan_std_primitives::collections::dict_get",
-            borrow_collection(builder, &container, false, span)?,
-        )
+        borrow_collection(builder, &container, false, span)?
     };
     let receiver_type = value_type(builder, &receiver)?;
-    instantiated_external_call(
-        builder,
-        path,
-        vec![key, probe_type, value.clone()],
-        vec![receiver_type, probe_reference],
-        reference,
-        vec![receiver, probe],
-        output.clone(),
+    let declaration = dictionary_element_declaration(
+        receiver_type,
+        key,
+        probe_type,
+        probe_reference,
+        value.clone(),
+        frozen,
         span,
     )?;
+    let mut operands = vec![receiver, probe];
+    operands.extend(dictionary_key_text(builder, &declaration, span)?);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     dereferenced_place(&output, value, span)
+}
+
+/// Declare the selected stored-value loan with the probe and result kept at their checked carriers.
+pub(crate) fn dictionary_element_declaration(
+    receiver: PlanType,
+    key: PlanType,
+    probe_type: PlanType,
+    probe: PlanType,
+    value: PlanType,
+    frozen: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let path = if frozen && incan_mir_plan_native::frozen_keys::key_is_indexed(&key) {
+        "incan_native_runtime::borrow_indexed_frozen_dict"
+    } else if frozen {
+        "incan_native_runtime::borrow_frozen_dict"
+    } else {
+        crate::hashed_lookups::DICTIONARY_ENTRY
+    };
+    let mut parameters = vec![receiver, probe.clone()];
+    if !frozen {
+        parameters.push(crate::dictionary_key_text::formatter_pointer(probe));
+    }
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: vec![key, probe_type, value.clone()],
+        parameters,
+        return_type: shared_receiver_type(value)?,
+        span: span.clone(),
+    })
 }

@@ -54,40 +54,14 @@ impl TypeChecker {
     /// Validate assignment statements, including declarations, reassignments, and local annotation compatibility.
     ///
     /// This is the frontend boundary for rejecting unsupported local type annotations before lowering. In particular,
-    /// trait-typed locals must not proceed to codegen because Rust has no valid bare trait type for `let` annotations.
+    /// trait-typed locals must not proceed to codegen without an admitted representation. A `Callable` annotation
+    /// keeps its declared invocation contract and uses the same checked value carrier as other callable boundaries.
     pub(super) fn check_assignment_binding(&mut self, assign: &AssignmentStmt, span: Span) {
         let target_span = assign.name_span;
         let new_local = Self::binding_introduces_name(assign.binding)
             || (self.lookup_variable_info_in_scope_chain(&assign.name).is_none()
                 && self.lookup_static_info(&assign.name).is_none());
-        let defer_local = new_local
-            && self.current_body_identity().is_some_and(|owner| {
-                matches!(
-                    owner.kind,
-                    incan_semantics_core::SemanticSourceTargetKind::Function
-                        | incan_semantics_core::SemanticSourceTargetKind::Method
-                )
-            });
-        // A local borrow takes the spelling its callable's parameters take: explicit where the signature needs the
-        // proof.
-        let explicit_borrows = self
-            .current_body_identity()
-            .is_some_and(|owner| self.type_info.declarations.ownership_contracts.contains_key(owner));
-        let annotated_ty = assign.ty.as_ref().map(|ty_ann| {
-            self.refuse_rust_borrow_spellings(ty_ann);
-            let annotation = self.canonical_borrow_annotation(ty_ann, explicit_borrows);
-            let resolved = self.resolve_type_checked_for_input(annotation.as_ref().unwrap_or(ty_ann), defer_local);
-            self.canonical_borrow_type(resolved, explicit_borrows)
-        });
-        let explicit_mode = assign
-            .ty
-            .as_ref()
-            .zip(annotated_ty.as_ref())
-            .and_then(|(annotation, ty)| self.explicit_root_contract(&annotation.node, ty));
-        let annotated_ty = explicit_mode
-            .as_ref()
-            .map(|mode| mode.underlying.clone())
-            .or(annotated_ty);
+        let (annotated_ty, explicit_mode) = self.check_assignment_annotation(assign, new_local);
         // `let` and `mut` are declaration forms: they introduce a binding that may deliberately shadow an active
         // outer one, so they never resolve against the scope chain. Only a bare `x = value` asks "does this name
         // already exist somewhere out there", and the two halves have to move together — walking outward without
@@ -103,24 +77,31 @@ impl TypeChecker {
                     .map(|var_info| var_info.ty.clone())
             })
             .flatten();
-        let value_ty = if let Some(var_ty) = reassignment_ty.as_ref() {
-            // A write through an exclusive borrow expects its referent (RFC 164).
-            let expected = match var_ty {
-                ResolvedType::RefMut(referent) => referent.as_ref(),
-                other => other,
-            };
-            self.check_expr_with_expected(&assign.value, Some(expected))
-        } else {
-            self.check_new_binding_value(assign, annotated_ty.as_ref())
-        };
+        let (value_ty, collection) = self.check_stored_collection_value(
+            &assign.value,
+            reassignment_ty.as_ref().or(annotated_ty.as_ref()),
+            |checker| {
+                if let Some(var_ty) = reassignment_ty.as_ref() {
+                    // A write through an exclusive borrow expects its referent (RFC 164).
+                    let expected = match var_ty {
+                        ResolvedType::RefMut(referent) => referent.as_ref(),
+                        other => other,
+                    };
+                    checker.check_expr_with_expected(&assign.value, Some(expected))
+                } else {
+                    checker.check_new_binding_value(assign, annotated_ty.as_ref())
+                }
+            },
+        );
         let place_mode = (new_local && explicit_mode.is_none())
             .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
-        // The value checks below see the referent an annotated borrow's place loan names.
-        let declared_reference =
-            place_mode.is_some() && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
-        let annotated_ty = match (place_mode, annotated_ty) {
-            (Some(_), Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner))) => Some(*inner),
+        // A fresh reference borrows an owned place. A shared alias of an existing reference keeps that type.
+        let declared_reference = place_mode.is_some()
+            && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
+            && annotated_ty.as_ref() != Some(&value_ty);
+        let annotated_ty = match (declared_reference, annotated_ty) {
+            (true, Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner))) => Some(*inner),
             (_, annotation) => annotation,
         };
         let direct_alias = new_local
@@ -137,6 +118,12 @@ impl TypeChecker {
         }
 
         if self.check_existing_assignment(assign, introduces_binding, &value_ty) {
+            let identity = self
+                .type_info
+                .resolved_write_identity(target_span, &assign.name)
+                .cloned();
+            self.attach_stored_collection(collection, identity.as_ref(), &assign.name);
+            self.note_stored_result_binding(&assign.name, &assign.value);
             return;
         }
 
@@ -158,12 +145,19 @@ impl TypeChecker {
         }
 
         // A native local borrow, of a value or of another borrow, keeps its loan for the conflict pass.
-        let local_borrow_of_value =
-            explicit_mode.is_none() && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
+        let local_borrow_of_value = explicit_mode.is_none()
+            && place_mode.is_none()
+            && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
         let ty = self.new_assignment_binding_type(assign, annotated_ty, value_ty);
         let ty = self.retain_qualified_assignment_binding_owner(assign, ty);
         let binding = Self::place_loan_binding(place_mode, declared_reference, &ty);
         self.declare_assignment_binding(assign, binding, is_mutable, introduces_binding, span);
+        let identity = self
+            .type_info
+            .resolved_write_identity(target_span, &assign.name)
+            .cloned();
+        self.attach_stored_collection(collection, identity.as_ref(), &assign.name);
+        self.note_stored_result_binding(&assign.name, &assign.value);
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
         if let Some(mode) = place_mode {
@@ -172,6 +166,47 @@ impl TypeChecker {
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
         }
+    }
+
+    /// Resolve an assignment annotation with the enclosing callable's borrow policy. A new callable-local binding
+    /// keeps unresolved annotation facts available for the body settlement pass.
+    fn check_assignment_annotation(
+        &mut self,
+        assign: &AssignmentStmt,
+        new_local: bool,
+    ) -> (
+        Option<ResolvedType>,
+        Option<crate::ownership_metadata::AccessMode<ResolvedType>>,
+    ) {
+        let defer_local = new_local
+            && self.current_body_identity().is_some_and(|owner| {
+                matches!(
+                    owner.kind,
+                    incan_semantics_core::SemanticSourceTargetKind::Function
+                        | incan_semantics_core::SemanticSourceTargetKind::Method
+                )
+            });
+        // Retain explicit borrow spellings when the callable's own signature requires a proof.
+        let explicit_borrows = self
+            .current_body_identity()
+            .is_some_and(|owner| self.type_info.declarations.ownership_contracts.contains_key(owner));
+        let annotated_ty = assign.ty.as_ref().map(|ty_ann| {
+            self.refuse_rust_borrow_spellings(ty_ann);
+            let annotation = self.canonical_borrow_annotation(ty_ann, explicit_borrows);
+            let resolved = self.resolve_type_checked_for_input(annotation.as_ref().unwrap_or(ty_ann), defer_local);
+            let resolved = self.canonical_borrow_type(resolved, explicit_borrows);
+            self.callable_value_annotation(resolved, &ty_ann.node, assign.binding == BindingKind::Mutable)
+        });
+        let explicit_mode = assign
+            .ty
+            .as_ref()
+            .zip(annotated_ty.as_ref())
+            .and_then(|(annotation, ty)| self.explicit_root_contract(&annotation.node, ty));
+        let annotated_ty = explicit_mode
+            .as_ref()
+            .map(|mode| mode.underlying.clone())
+            .or(annotated_ty);
+        (annotated_ty, explicit_mode)
     }
 
     /// The type a new local binds. An annotated `Borrowed[T]` or `BorrowedMut[T]` borrow of an owned place is both a
@@ -189,8 +224,9 @@ impl TypeChecker {
     /// A value conversion creates storage for the destination type. Only an annotation of the same type can alias
     /// the original storage.
     /// An annotated `Borrowed[T]` or `BorrowedMut[T]` local of an owned place borrows that place in its mode and keeps
-    /// its declared type. A value that is already a borrow, an item a Rust iterator lends say, is no owned place: the
-    /// local reborrows it on RFC 164's native reference route.
+    /// its declared type. A local that holds a shared place loan, read at the same reference type, takes a place loan
+    /// as an inferred alias does, keeping the existing loan's owner live. Any other reference, an item a Rust iterator
+    /// lends say, and a change of reference type use RFC 164's native reference route.
     fn assignment_place_mode(
         &self,
         assignment: &AssignmentStmt,
@@ -203,6 +239,11 @@ impl TypeChecker {
             return None;
         }
         match annotation {
+            Some(target @ ResolvedType::Ref(_))
+                if target == value_ty && self.holds_shared_place_loan(&assignment.value) =>
+            {
+                Some(OwnershipMode::Borrowed)
+            }
             Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))
                 if matches!(value_ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) =>
             {
@@ -224,6 +265,17 @@ impl TypeChecker {
             _ if assignment.binding == BindingKind::Mutable => Some(OwnershipMode::BorrowedMut),
             _ => Some(OwnershipMode::Borrowed),
         }
+    }
+
+    /// Whether a value names a local that already borrows an owned place in shared mode, so the place graph knows the
+    /// owner a reborrow of it keeps live.
+    fn holds_shared_place_loan(&self, value: &Spanned<Expr>) -> bool {
+        matches!(value.node, Expr::Ident(_))
+            && self
+                .type_info
+                .resolved_identity(value.span)
+                .and_then(|identity| self.type_info.protocols.explicit_local_modes.get(identity))
+                .is_some_and(|mode| mode.mode == OwnershipMode::Borrowed)
     }
 
     /// Retain the requested permission at the canonical declaration. The graph proves its source and lifetime.
@@ -511,8 +563,8 @@ impl TypeChecker {
         }
     }
 
-    /// Settle a new local's declared or inferred carrier after its value has checked. Unsupported trait annotations
-    /// still report their source error while retaining the value type; inferred constructor sides keep their facts.
+    /// Settle a new local's declared or inferred carrier after its value has checked. Explicit callable views
+    /// check the supplied signature and receiver. Inferred constructor sides keep their facts.
     pub(super) fn new_assignment_binding_type(
         &mut self,
         assign: &AssignmentStmt,
@@ -554,19 +606,34 @@ impl TypeChecker {
                 self.refuse_write_through_read_only_binding(&assign.value, assign.value.span);
                 self.note_mut_param_exclusive_use(&assign.value);
             }
-            // Check value matches annotation
+            // A closure bound directly in this frame keeps its concrete invocation and capture facts.
+            let local_callable = self.concrete_local_callable_signature(&assign.value, &value_ty, &ann_ty);
+            let stored_callable = local_callable.is_none()
+                && ann_ty.stored_callable_signature().is_some()
+                && self.check_stored_callable(&assign.value, &value_ty, &ann_ty, &assign.name);
             if !borrows
+                && !stored_callable
+                && local_callable.is_none()
                 && !self.types_compatible(&value_ty, &ann_ty)
-                && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, assign.value.span)
+                && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, &assign.value)
             {
+                let expected_display = self
+                    .alias_surface_type_name(&ty_ann.node)
+                    .unwrap_or_else(|| self.diagnostic_type(&ann_ty));
                 self.errors.push(errors::assignment_type_mismatch(
                     &assign.name,
-                    &self.diagnostic_type(&ann_ty),
+                    &expected_display,
                     &self.diagnostic_type(&value_ty),
                     assign.value.span,
                 ));
             }
-            if trait_typed_local { value_ty } else { ann_ty }
+            if trait_typed_local {
+                value_ty
+            } else if let Some(signature) = local_callable {
+                signature.clone()
+            } else {
+                ann_ty
+            }
         } else {
             let settled = self.settle_open_constructor_side(&assign.value, value_ty.clone());
             if settled != value_ty {
@@ -609,7 +676,6 @@ impl TypeChecker {
         }
         self.record_read_only_binding(is_mutable, target_span);
         self.record_write_target_identity(target_span, &assign.name);
-        self.retain_rust_value_binding(&assign.name, &assign.value);
         self.retain_body_ir_assignment_value(assign);
         self.note_function_value_binding(target_span, &assign.value);
         self.bind_c_abi_output_slot_assignment(&assign.name, assign.value.span);
@@ -702,7 +768,7 @@ impl TypeChecker {
     /// `const_decls` is keyed by spelling for constant evaluation, so consulting it alone mistakes an inner `mut NAME`
     /// for the outer `const NAME`. Pairing it with the active symbol's declaration span preserves normal lexical
     /// shadowing while retaining the dedicated const-reassignment diagnostic for the const itself.
-    pub(super) fn active_binding_is_const(&self, name: &str) -> bool {
+    pub(in crate::typechecker) fn active_binding_is_const(&self, name: &str) -> bool {
         let Some((_, const_span)) = self.const_decls.get(name) else {
             return false;
         };

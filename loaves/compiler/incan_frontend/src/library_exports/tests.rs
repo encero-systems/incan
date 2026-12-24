@@ -1,8 +1,9 @@
 use super::{
     CallableParam, CanonicalSymbolId, CheckedAliasExport, CheckedConstExport, CheckedExportIdentity, CheckedExportKind,
-    CheckedFunctionExport, CheckedNamedExport, CheckedPresetValue, DefaultPathContext, Expr, FunctionInfo, HashMap,
-    LibraryExportBindingRegistry, ResolvedType, SemanticSourceTargetKind, SymbolKind, TraitBound, TypeChecker,
-    checked_preset_value, checked_projected_function_export, checked_trait_bound, is_exported_method_name,
+    CheckedFunctionExport, CheckedNamedExport, CheckedParamDefault, CheckedPresetValue, DefaultPathContext, Expr,
+    FunctionInfo, HashMap, LibraryExportBindingRegistry, ResolvedType, SemanticSourceTargetKind, SymbolKind,
+    TraitBound, TypeChecker, checked_preset_value, checked_projected_function_export, checked_trait_bound,
+    is_exported_method_name,
 };
 use crate::ast::{Span, Spanned};
 
@@ -69,6 +70,7 @@ fn compiler_registry_materializers_cross_compiled_provider_boundaries() {
 #[test]
 fn projected_callable_alias_retains_provider_default_flags() -> Result<(), String> {
     let info = FunctionInfo {
+        result_dependency: Default::default(),
         params: vec![CallableParam::named_with_default(
             "level",
             ResolvedType::Int,
@@ -82,11 +84,23 @@ fn projected_callable_alias_retains_provider_default_flags() -> Result<(), Strin
         type_param_bound_details: HashMap::new(),
         emitted_name: None,
     };
-    let projected = checked_projected_function_export("basic_config", &SymbolKind::Function(info))
+    let mut projected = checked_projected_function_export("basic_config", &SymbolKind::Function(info))
         .ok_or_else(|| "expected projected function".to_string())?;
-    let manifest = crate::library_manifest::function_export_from_checked("demo", &projected);
+    let manifest = crate::library_manifest::function_export_from_checked(
+        "demo",
+        &projected,
+        crate::library_manifest::ParameterDefaults::Public,
+    );
     assert_eq!(manifest.params.len(), 1);
     assert!(manifest.params[0].has_default);
+    projected.param_defaults = vec![Some(CheckedParamDefault::Unsupported)];
+    let manifest = crate::library_manifest::function_export_from_checked(
+        "demo",
+        &projected,
+        crate::library_manifest::ParameterDefaults::Public,
+    );
+    assert!(manifest.params[0].has_default);
+
     Ok(())
 }
 
@@ -116,6 +130,7 @@ fn canonical(name: &str) -> CanonicalSymbolId {
 #[test]
 fn a_renamed_export_keeps_its_kind_and_renames_the_projected_callable_issue1298() -> Result<(), String> {
     let function = CheckedFunctionExport {
+        result_dependency: Default::default(),
         ownership: None,
         name: "compute".to_string(),
         emitted_name: Some("compute".to_string()),
@@ -176,17 +191,14 @@ fn a_reexport_adopts_the_matching_entrypoint_identity_issue1298() {
     let mut matching = constant("cap", Some(canonical("limit")));
     matching.identity.source_path = vec!["entry".to_string(), "cap".to_string()];
     let other = constant("cap", Some(canonical("other")));
-    let entrypoint = HashMap::from([("cap".to_string(), vec![other.clone(), matching.clone()])]);
-
-    let projected = provider.projected_through_reexport("cap", Some(&entrypoint));
+    let projected = provider.projected_through_reexport("cap", &[&other, &matching]);
     assert_eq!(projected.name, "cap");
     assert_eq!(projected.identity.source_path, matching.identity.source_path);
 
-    let lone = HashMap::from([("cap".to_string(), vec![other.clone()])]);
-    let projected = provider.projected_through_reexport("cap", Some(&lone));
+    let projected = provider.projected_through_reexport("cap", &[&other]);
     assert_eq!(projected.identity.canonical, other.identity.canonical);
 
-    let projected = provider.projected_through_reexport("cap", None);
+    let projected = provider.projected_through_reexport("cap", &[]);
     assert_eq!(projected.identity.source_path, provider.identity.source_path);
     assert_eq!(projected.identity.canonical, provider.identity.canonical);
 }

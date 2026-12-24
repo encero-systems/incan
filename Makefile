@@ -25,13 +25,18 @@ examples:
 test:
 	@INCAN_LSP="$(INCAN_LSP)" $(INCAN) run workspaces/contracts/src/main.incn -- $(INCAN) workspaces/contracts/fixtures --scratch "$(CONTRACT_SCRATCH)" --jobs "$(CONTRACT_JOBS)" behavior check library interop testing project format graph
 
+# `loaves/stdlib/primitives` goes first: on a home whose installed std.primitives has not been relocated yet, a Loaf
+# whose graph needs it rebuilt is refused ("no stored build") instead of rebuilding it, and linting primitives itself
+# records the relocation. The 0.6.0-dev.16 seed has this defect; the order goes back when the seed has the fix.
+RUST_LINT_ORDER = awk '$$0 == "loaves/stdlib/primitives" { print; next } { rest = rest $$0 "\n" } END { printf "%s", rest }'
+
 .PHONY: lint
 lint:
-	@status=0; for loaf in $$($(RUST_FACETS)); do $(INCAN) lint "$$loaf" || status=1; done; exit $$status
+	@status=0; for loaf in $$($(RUST_FACETS) | $(RUST_LINT_ORDER)); do $(INCAN) lint "$$loaf" || status=1; done; exit $$status
 
 .PHONY: fmt
 fmt:
-	@$(RUST_SOURCES) | xargs -0 rustfmt +nightly --edition 2024 --config skip_children=true
+	@$(RUST_SOURCES) | xargs -0 -r rustfmt +nightly --edition 2024 --config skip_children=true
 
 .PHONY: docs
 docs:
@@ -41,7 +46,7 @@ docs:
 
 .PHONY: pre-commit
 pre-commit:
-	@$(RUST_SOURCES) | xargs -0 rustfmt +nightly --edition 2024 --config skip_children=true --check
+	@$(RUST_SOURCES) | xargs -0 -r rustfmt +nightly --edition 2024 --config skip_children=true --check
 	@$(INCAN) run scripts/check_us_english.incn
 	@$(INCAN) test scripts/test_check_changed_rustdocs.incn
 	@$(INCAN) run scripts/check_changed_rustdocs.incn
@@ -49,3 +54,7 @@ pre-commit:
 	@$(INCAN) run scripts/check_doc_paths.incn
 	@$(INCAN) run scripts/check_reference_contract.incn -- --all
 	@$(INCAN) run scripts/check_std_reexports.incn
+	@$(INCAN) run scripts/check_oven_test_list.incn
+	@$(INCAN) run scripts/check_launcher_copies.incn
+	@$(INCAN) run scripts/check_script_inventory.incn
+	@$(INCAN) run scripts/check_seed_facets.incn

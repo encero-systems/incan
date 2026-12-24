@@ -1,0 +1,97 @@
+"""An immutable placement generation observed before authenticating an index extent."""
+
+from rust::std::fs import File, Metadata, metadata
+from rust::std::os::fd import AsRawFd
+from rust::std::os::unix::fs import MetadataExt
+from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
+from std.primitives.views import MappedFile
+
+
+pub model CapturedPayload:
+    """The content of a captured private file, the source generation it came from, and the bytes this read and wrote."""
+
+    pub digest: str
+    pub generation: Option[str]
+    pub read_bytes: int
+    pub written_bytes: int
+
+
+@derive(Clone)
+enum BackingSource:
+    """Name a disk file that no page was read from yet, or carry an existing immutable mapping."""
+
+    Named(str)
+    Mapped(MappedFile)
+
+
+@derive(Clone)
+pub model StoreBacking:
+    """A backing's length and identity, observed by name until `map` binds them to the bytes that it reads."""
+
+    pub generation: Option[str]
+    pub length: int
+    source: BackingSource
+
+    @staticmethod
+    pub def disk(path: str) -> Result[StoreBacking, str]:
+        """Observe a file without opening it, so a request whose pages are all checked already holds no descriptor."""
+        found = metadata(path).map_err((error) => str(error))?
+        if not found.is_file():
+            return Err("index backing is not a regular file")
+        return Ok(StoreBacking(
+            generation=disk_generation(found), length=int(found.size()), source=BackingSource.Named(path),
+        ))
+
+    @staticmethod
+    pub def memory(generation: int, mapping: MappedFile) -> StoreBacking:
+        """Share the memory registry's immutable mapping and the generation installed with it."""
+        return StoreBacking(generation=Some(str(generation)), length=mapping.len(), source=BackingSource.Mapped(mapping))
+
+    pub def is_mapped(self) -> bool:
+        """Whether the admitted source already has a reusable mapping."""
+        match self.source:
+            BackingSource.Mapped(_) => return true
+            BackingSource.Named(_) => return false
+
+    pub def map(mut self) -> Result[MappedFile, str]:
+        """
+        Map the named file once and let the view take over its lifetime. The generation and length become those of the
+        mapped inode, which differ from the first observation when the file was replaced in between.
+        """
+        match self.source:
+            BackingSource.Mapped(mapped) => return Ok(mapped)
+            BackingSource.Named(path) =>
+                file = File.open(path).map_err((error) => str(error))?
+                found = file.metadata().map_err((error) => str(error))?
+                if not found.is_file():
+                    return Err("index backing is not a regular file")
+                self.generation = disk_generation(found)
+                self.length = int(found.size())
+                # The mapping opens the same descriptor again, so it reads the inode that was just observed.
+                descriptor = int(file.as_raw_fd())
+                native = NativeMapping.open(f"/dev/fd/{descriptor}")?
+                mapped = MappedFile(native)
+                self.source = BackingSource.Mapped(mapped)
+                return Ok(mapped)
+
+
+pub def disk_generation(observed: Metadata) -> Option[str]:
+    """Describe inode replacement, writes and metadata changes using one status observation."""
+    if not observed.is_file() or observed.ctime_nsec() == 0:
+        return None
+    return Some(disk_observation(observed))
+
+
+pub def disk_observation(observed: Metadata) -> str:
+    """Compare opened file observations even when the clock is too coarse to reuse a receipt."""
+    return disk_generation_stamp(
+        int(observed.dev()), int(observed.ino()), int(observed.size()), int(observed.mode()),
+        observed.mtime(), observed.mtime_nsec(), observed.ctime(), observed.ctime_nsec(),
+    )
+
+
+pub def disk_generation_stamp(
+    device: int, inode: int, size: int, mode: int, modified: int, modified_ns: int, changed: int, changed_ns: int,
+) -> str:
+    """Encode the same disk generation for the descriptor and a producer's authenticated observation."""
+    return f"{device}:{inode}:{size}:{mode}:{modified}:{modified_ns}:{changed}:{changed_ns}"

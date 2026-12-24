@@ -1,5 +1,7 @@
 //! Retain empty collection storage from checked builtin writes without changing legacy inference.
 
+use std::collections::{HashMap, HashSet};
+
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::{dict_methods::DictMethodId, set_methods::SetMethodId};
 use incan_lang::lang::types::collections::CollectionTypeId;
@@ -11,8 +13,40 @@ use super::BodyBuilder;
 #[derive(Default)]
 struct ContextFacts {
     seeds: Vec<usize>,
-    edges: Vec<(usize, usize)>,
-    writes: Vec<(usize, IncanType)>,
+    neighbors: HashMap<usize, Vec<usize>>,
+    writes: HashMap<usize, Vec<IncanType>>,
+}
+
+impl ContextFacts {
+    /// Visit each whole-local alias in a seeded component once, across all seeds of the frame.
+    fn component(&self, seed: usize, visited: &mut HashSet<usize>) -> Vec<usize> {
+        if !visited.insert(seed) {
+            return Vec::new();
+        }
+        let mut group = vec![seed];
+        let mut next = 0;
+        while let Some(&local) = group.get(next) {
+            if let Some(neighbors) = self.neighbors.get(&local) {
+                group.extend(neighbors.iter().copied().filter(|neighbor| visited.insert(*neighbor)));
+            }
+            next += 1;
+        }
+        group
+    }
+
+    /// Combine declaration and write constraints from this component alone. A contradiction leaves it unresolved.
+    fn group_type(&self, group: &[usize], locals: &[bir::LocalDecl]) -> Option<IncanType> {
+        let mut ty = locals.get(*group.first()?)?.ty.clone();
+        for &local in group {
+            ty = merge_types(&ty, &locals.get(local)?.ty)?;
+            if let Some(writes) = self.writes.get(&local) {
+                for written in writes {
+                    ty = merge_types(&ty, written)?;
+                }
+            }
+        }
+        Some(ty)
+    }
 }
 
 impl BodyBuilder<'_, '_> {
@@ -24,18 +58,10 @@ impl BodyBuilder<'_, '_> {
     pub(super) fn retain_empty_collection_context(&mut self, statements: &[bir::Statement]) {
         let mut facts = ContextFacts::default();
         collect_context(statements, &self.locals, &mut facts);
-        let mut visited = vec![false; self.locals.len()];
-        for seed in &facts.seeds {
-            if visited.get(*seed).copied().unwrap_or(true) {
-                continue;
-            }
-            let group = linked_locals(*seed, &facts.edges);
-            for local in &group {
-                if let Some(visited) = visited.get_mut(*local) {
-                    *visited = true;
-                }
-            }
-            let Some(ty) = group_type(&group, &self.locals, &facts.writes) else {
+        let mut visited = HashSet::new();
+        for &seed in &facts.seeds {
+            let group = facts.component(seed, &mut visited);
+            let Some(ty) = facts.group_type(&group, &self.locals) else {
                 continue;
             };
             if !closed_type(&ty, &self.type_parameters) {
@@ -68,8 +94,8 @@ fn collect_context(statements: &[bir::Statement], locals: &[bir::LocalDecl], fac
                 args,
                 ..
             } => {
-                if let Some(write) = checked_write(target, args, locals) {
-                    facts.writes.push(write);
+                if let Some((local, written)) = checked_write(target, args, locals) {
+                    facts.writes.entry(local).or_default().push(written);
                 }
             }
             bir::StatementKind::If {
@@ -130,7 +156,8 @@ fn collect_assignment(place: &bir::Place, value: &bir::Rvalue, locals: &[bir::Lo
             .and_then(|local| collection_shape(&local.ty))
             .is_some_and(|(source_kind, _)| source_kind == kind)
     {
-        facts.edges.push((destination, source));
+        facts.neighbors.entry(destination).or_default().push(source);
+        facts.neighbors.entry(source).or_default().push(destination);
     }
 }
 
@@ -219,45 +246,6 @@ fn collection_shape(ty: &IncanType) -> Option<(CollectionTypeId, &[IncanType])> 
         shape @ ((CollectionTypeId::Set, [_]) | (CollectionTypeId::Dict, [_, _])) => Some(shape),
         _ => None,
     }
-}
-
-/// Find all aliases connected to one admitted empty construction without consulting source names.
-fn linked_locals(seed: usize, edges: &[(usize, usize)]) -> Vec<usize> {
-    let mut group = vec![seed];
-    let mut next = 0;
-    while next < group.len() {
-        let local = group[next];
-        for &(left, right) in edges {
-            let other = if left == local {
-                Some(right)
-            } else if right == local {
-                Some(left)
-            } else {
-                None
-            };
-            if let Some(other) = other
-                && !group.contains(&other)
-            {
-                group.push(other);
-            }
-        }
-        next += 1;
-    }
-    group
-}
-
-/// Combine independently checked storage and write constraints; any contradiction keeps the entire group open.
-fn group_type(group: &[usize], locals: &[bir::LocalDecl], writes: &[(usize, IncanType)]) -> Option<IncanType> {
-    let mut ty = locals.get(*group.first()?)?.ty.clone();
-    for local in group {
-        ty = merge_types(&ty, &locals.get(*local)?.ty)?;
-    }
-    for (local, written) in writes {
-        if group.contains(local) {
-            ty = merge_types(&ty, written)?;
-        }
-    }
-    Some(ty)
 }
 
 /// Fill a missing checked leaf only from an equal, consistent structural constraint; never widen or choose a union.

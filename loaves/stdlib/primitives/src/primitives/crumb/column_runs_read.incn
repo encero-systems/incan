@@ -1,16 +1,34 @@
 """Bounded typed and dictionary-code run parsing, with minimal adjacent runs."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_block_data import BlockData
-from crate.primitives.crumb.column_types import BlockEncoding
-from crate.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
-from crate.primitives.crumb.column_key_read import ColumnKeys, key_at
-from crate.primitives.crumb.cell_read import cell
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.types import TypeNode
-from crate.primitives.crumb.values import Value
-from crate.primitives.crumb.value_admission import validate
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_block_data import BlockData
+from loaf.primitives.crumb.column_types import BlockEncoding
+from loaf.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
+from loaf.primitives.crumb.column_key_read import ColumnKeys, key_at
+from loaf.primitives.crumb.cell_read import cell
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.types import TypeNode
+from loaf.primitives.crumb.values import Value
+from loaf.primitives.crumb.value_admission import validate
+from loaf.primitives.views import MappedView
+
+
+pub def admitted_run_cell(
+    block: Borrowed[BlockData], position: int, mut budget: Budget,
+) -> Result[tuple[MappedView, int], ColumnError]:
+    """Select the raw cell from an admitted typed run block without decoding adjacent values."""
+    mut cursor = EncodingCursor.create(block.payload, block.origin).map_err(shared)?
+    count = cursor.length(budget).map_err(shared)?
+    mut remaining = position + 0
+    for _ in range(count):
+        length = cursor.length(budget).map_err(shared)?
+        raw = cursor.frame(budget).map_err(shared)?
+        if remaining < length:
+            origin = cursor.absolute() - raw.len()
+            return Ok((raw, origin))
+        remaining -= length
+    return Err(failure(ColumnFailure.RunLength, cursor.absolute()))
 
 
 pub def read_runs(

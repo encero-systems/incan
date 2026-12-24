@@ -127,8 +127,17 @@ impl PrimitiveSourceAdapterInfo {
 /// Source-owned implementations of temporary primitive capability families. A missing entry grants no adapter.
 pub const PRIMITIVE_SOURCE_ADAPTERS: &[PrimitiveSourceAdapterInfo] = &[
     ordinal_source_adapter(TraitCapabilityType::Str, "_OrdinalTextKey"),
+    ordinal_source_adapter(TraitCapabilityType::Bytes, "_OrdinalBytesKey"),
     ordinal_source_adapter(TraitCapabilityType::Int, "_OrdinalIntKey"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::I8), "_OrdinalI8Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::I16), "_OrdinalI16Key"),
     ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::I32), "_OrdinalI32Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::I128), "_OrdinalI128Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::U8), "_OrdinalU8Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::U16), "_OrdinalU16Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::U32), "_OrdinalU32Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::U64), "_OrdinalU64Key"),
+    ordinal_source_adapter(TraitCapabilityType::Numeric(NumericTypeId::U128), "_OrdinalU128Key"),
     ordinal_source_adapter(TraitCapabilityType::Bool, "_OrdinalBoolKey"),
     ordinal_source_adapter(TraitCapabilityType::Decimal, "_OrdinalDecimalKey"),
 ];
@@ -141,7 +150,7 @@ const fn ordinal_source_adapter(
     PrimitiveSourceAdapterInfo {
         capability: TraitCapabilityId::StableOrdinalKey,
         receiver,
-        package: "incan_stdlib_data",
+        package: super::stdlib::STDLIB_DATA_LOAF,
         module_path: &["ordinal_adapters"],
         declaration_name,
         payload_field: "value",

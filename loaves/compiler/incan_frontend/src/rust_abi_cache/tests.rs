@@ -1,8 +1,10 @@
+use crate::loaf_index::LoafIndex;
 use crate::test_rows::{MutRow, run_mut_rows};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use incan_lang::interop::{
-    RustAssociatedTypeBinding, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
+    RustAssociatedTypeBinding, RustImplTemplate, RustImplementedTrait, RustItemKind, RustItemMetadata, RustModuleChild,
     RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
 };
 
@@ -108,6 +110,7 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
             defining_library: "provider".to_owned(),
             alias: None,
             exporting_library: None,
+            signature_digest: None,
             body_digest: None,
             references: Vec::new(),
             fields: Vec::new(),
@@ -184,8 +187,14 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
         .get_with_origin(&alias)?
         .ok_or("published Rust alias disappeared")?;
     assert_eq!(lookup.item, exported);
+    declaration.signature_digest = Some(declaration.digest_signature(true, &exported.kind)?);
     assert_eq!(lookup.declaration, Some(declaration));
 
+    check_authored_alias_record(facts, key)
+}
+
+/// The authored alias names the same native constant definition the checked reader selected.
+fn check_authored_alias_record(facts: NativeFacts, key: LibraryDeclarationKey) -> Result<(), String> {
     use crate::library_manifest::{AliasExport, LibraryManifest, LibraryRustAbi, RUST_ABI_SCHEMA_VERSION};
     let mut loaf = LibraryManifest::new("authored", "0.1.0");
     loaf.exports.aliases.push(AliasExport {
@@ -244,7 +253,7 @@ fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> 
             type_params: vec!["T".to_owned()],
             alias_target: alias_target.map(str::to_owned),
             implemented_traits: (0..implementations)
-                .map(|index| RustImplementedTrait {
+                .map(|index| RustImplTemplate {
                     definition: None,
                     predicate_evidence: None,
                     path: format!("demo::Trait{index}"),
@@ -259,6 +268,7 @@ fn type_item(path: &str, alias_target: Option<&str>, implementations: usize) -> 
                         value_path: "T".to_owned(),
                     }],
                 })
+                .map(Into::into)
                 .collect(),
             ..RustTypeInfo::default()
         }),
@@ -314,7 +324,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     let RustItemKind::Type(info) = &mut alias_item.kind else {
         return Err("expected an alias type fixture".into());
     };
-    info.implemented_traits[0].definition = Some("demo::baked-implementation".to_owned());
+    info.implemented_traits[0].make_mut().definition = Some("demo::baked-implementation".to_owned());
     for (path, kind) in [
         (alias_path, LibraryDeclarationKind::TypeAlias),
         (nominal_path, LibraryDeclarationKind::Class),
@@ -329,6 +339,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
                 defining_library: "demo".into(),
                 exporting_library: None,
                 alias: None,
+                signature_digest: None,
                 body_digest: None,
                 references: Vec::new(),
                 fields: Vec::new(),
@@ -358,7 +369,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     let RustItemKind::Type(info) = &mut alias_item.kind else {
         return Err("expected an alias type fixture".into());
     };
-    info.implemented_traits[0].definition = Some("demo::rebaked-implementation".to_owned());
+    info.implemented_traits[0].make_mut().definition = Some("demo::rebaked-implementation".to_owned());
     assert_eq!(
         serde_json::to_vec(alias_item).map_err(|error| error.to_string())?,
         original
@@ -385,10 +396,11 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         alias: None,
         references: Vec::new(),
         fields: Vec::new(),
+        signature_digest: None,
         body_digest: None,
     };
     let exported = NativeDeclaration {
-        exporting_library: Some("facade".into()),
+        exporting_library: Some("facade_native".into()),
         alias: Some(LibraryDeclarationKey {
             kind: LibraryDeclarationKind::Alias,
             identity: alias.to_owned(),
@@ -402,11 +414,13 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         return Err("expected a type fixture".into());
     };
     let template = info.implemented_traits.first_mut().ok_or("missing fixture template")?;
-    template.definition = Some("demo::shared_implementation".into());
-    template.self_type = "&T".into();
-    template.path = "std::os::fd::AsFd".into();
+    let signature = template.make_mut();
+    signature.definition = Some("demo::shared_implementation".into());
+    signature.self_type = "&T".into();
+    signature.path = "std::os::fd::AsFd".into();
     let mut alternate = template.clone();
-    alternate.path = "rustix::fd::AsFd".into();
+    alternate.make_mut().path = "rustix::fd::AsFd".into();
+    let signature = definition.digest_signature(true, &shape.kind)?;
     let mut carrier = type_item(carrier_path, None, 0);
     let RustItemKind::Type(info) = &mut carrier.kind else {
         return Err("expected a type fixture".into());
@@ -432,14 +446,7 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
         ]),
     });
     let native = loaf.prepare_native_records().map_err(|error| error.to_string())?;
-    assert_eq!(
-        native
-            .iter()
-            .filter(|row| row.family.as_str() == "trait-implementation")
-            .count(),
-        1,
-    );
-    assert_eq!(native.iter().filter(|row| row.family.as_str() == "alias").count(), 2);
+    check_mixed_publication_records(&native)?;
     let revision = loaf
         .rust_abi
         .as_ref()
@@ -459,6 +466,23 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     std::fs::write(&publication, header).map_err(|error| error.to_string())?;
     let library = RustAbiCache::open_mixed(&publication, &revision)?;
     assert!(library.get(alias)?.is_some());
+    let expected_authority = Some(Some((
+        "demo".to_owned(),
+        LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Class,
+            identity: path.to_owned(),
+        },
+    )));
+    assert_eq!(library.declaration_identity(path)?, expected_authority);
+    assert_eq!(library.declaration_identity(alias)?, expected_authority);
+    assert_eq!(library.declaration_identity("demo::Missing")?, None);
+    for spelling in [path, alias] {
+        let declaration = library
+            .get_with_origin(spelling)?
+            .and_then(|lookup| lookup.declaration)
+            .ok_or("missing published Rust declaration")?;
+        assert_eq!(declaration.signature_digest, Some(signature));
+    }
     let spellings = [(path, "std::os::fd::AsFd"), (carrier_path, "rustix::fd::AsFd")];
     for (spelling, expected) in spellings.into_iter().chain(spellings) {
         let item = library.get(spelling)?.ok_or("missing checked type")?;
@@ -469,6 +493,145 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
             info.implemented_traits.first().map(|template| template.path.as_str()),
             Some(expected)
         );
+    }
+
+    check_shared_native_templates(library, path, alias, carrier_path)
+}
+
+/// Check that the mixed publication emits one definition and one versioned alternate spelling.
+fn check_mixed_publication_records(
+    native: &[crate::library_manifest::compiler_records::CompilerRecord],
+) -> Result<(), String> {
+    assert_eq!(
+        native
+            .iter()
+            .filter(|row| row.family.as_str() == "trait-implementation")
+            .count(),
+        1,
+    );
+    assert_eq!(native.iter().filter(|row| row.family.as_str() == "alias").count(), 2);
+    let spelling = native
+        .iter()
+        .find(|row| row.name.starts_with("demo::shared_implementation#spelling-2:"))
+        .ok_or("missing versioned implementation spelling")?;
+    let key = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Alias,
+        identity: spelling.name.clone(),
+    };
+    let spelling = internal_models_native::library_declaration_rows::decode_library_declaration(&key, &spelling.value)?;
+    let changes = internal_models_native::library_trait_implementation::decode_spellings(&spelling.signature)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, "std::os::fd::AsFd");
+    Ok(())
+}
+
+/// Share a projected implementation through its exact reader until the unit releases its checking facts.
+fn check_shared_native_templates(
+    library: RustAbiCache,
+    path: &str,
+    alias: &str,
+    carrier_path: &str,
+) -> Result<(), String> {
+    use super::{CheckedImplementations, RustSignatureView};
+
+    let library = Arc::new(library);
+    let select = |name: &str| (name == "std::os::fd::AsFd").then(|| "facade::AsFd".to_owned());
+    let mut implementations = CheckedImplementations::default();
+    let view = RustSignatureView::Witness(implementations.for_reader(&library));
+    for spelling in [path, alias] {
+        let lookup = library
+            .get_projected(spelling, Some(&select), view)?
+            .ok_or("missing projected type")?;
+        let (RustItemKind::Type(projected), Some(RustItemKind::Type(defining))) =
+            (lookup.item.kind, lookup.defining_kind)
+        else {
+            return Err("a projected template must retain its defining type".into());
+        };
+        assert_eq!(projected.implemented_traits[0].path, "facade::AsFd");
+        assert_eq!(defining.implemented_traits[0].path, "std::os::fd::AsFd");
+    }
+
+    let mut index = LoafIndex::default();
+    index.add_rust_abi_cache(library);
+    let shape = checked_implementation(&index, path)?;
+    let reexport = checked_implementation(&index, alias)?;
+    let carrier = checked_implementation(&index, carrier_path)?;
+    assert!(std::ptr::eq(&*shape, &*reexport));
+    assert_eq!(shape.path, "std::os::fd::AsFd");
+    assert_eq!(carrier.path, "rustix::fd::AsFd");
+    assert!(!std::ptr::eq(&*shape, &*carrier));
+    index.release_resolved_rust_items();
+    let restored = checked_implementation(&index, path)?;
+    assert_eq!(shape, restored);
+    assert!(!std::ptr::eq(&*shape, &*restored));
+    Ok(())
+}
+
+/// Read a type's first projected implementation while keeping its checked allocation.
+fn checked_implementation(index: &LoafIndex, path: &str) -> Result<RustImplementedTrait, String> {
+    let item = index.rust_abi_item(path).ok_or("missing checked Rust item")?;
+    let RustItemKind::Type(info) = &item.kind else {
+        return Err("expected a checked type".into());
+    };
+    info.implemented_traits
+        .first()
+        .cloned()
+        .ok_or("missing implementation".into())
+}
+
+/// A template warmed by a different selector must still report its projected names.
+#[test]
+fn rust_witness_projection_survives_a_shared_template_hit() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{CheckedImplementations, RustSignatureView};
+
+    let paths = ["demo::First", "demo::Second"];
+    let mut facts = NativeFacts::new();
+    for path in paths {
+        let mut item = type_item(path, None, 1);
+        let RustItemKind::Type(info) = &mut item.kind else {
+            return Err("expected a class fixture".into());
+        };
+        let template = info.implemented_traits.first_mut().ok_or("missing fixture template")?;
+        let signature = template.make_mut();
+        signature.definition = Some("demo::shared_implementation".into());
+        signature.path = "demo::Original".into();
+        signature.self_type = "&T".into();
+        facts.items.insert(path.to_owned(), item);
+        facts.declarations.insert(
+            path.to_owned(),
+            NativeDeclaration {
+                definition: LibraryDeclarationKey {
+                    kind: LibraryDeclarationKind::Class,
+                    identity: path.to_owned(),
+                },
+                defining_library: "demo".into(),
+                exporting_library: None,
+                alias: None,
+                references: Vec::new(),
+                signature_digest: None,
+                body_digest: None,
+                fields: Vec::new(),
+            },
+        );
+    }
+
+    let cache = Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?);
+    let select = |name: &str| (name == "demo::Original").then(|| "facade::Public".to_owned());
+    let mut implementations = CheckedImplementations::default();
+    let view = RustSignatureView::Witness(implementations.for_reader(&cache));
+    for path in paths {
+        let found = cache
+            .get_projected(path, Some(&select), view)?
+            .ok_or("the declared test selector is missing")?;
+        assert_eq!(
+            found.defining_kind,
+            facts.items.get(path).map(|item| item.kind.clone()),
+            "{path} must retain the defining form alongside the projected implementation"
+        );
+        let RustItemKind::Type(info) = found.item.kind else {
+            return Err("expected a checked class".into());
+        };
+        assert_eq!(info.implemented_traits[0].path, "facade::Public");
     }
     Ok(())
 }
@@ -489,6 +652,7 @@ fn native_layout_identity_follows_the_definition_row() -> Result<(), RustAbiCach
         alias: None,
         references: Vec::new(),
         fields: Vec::new(),
+        signature_digest: None,
         body_digest: None,
     };
     let exported = NativeDeclaration {
@@ -515,6 +679,11 @@ fn native_layout_identity_follows_the_definition_row() -> Result<(), RustAbiCach
     assert_eq!(cache.declaration_identity("demo::Projection")?, Some(None));
     assert_eq!(cache.declaration_identity("demo::Missing")?, None);
     assert_eq!(cache.full_item_restorations(), 0);
+    let mut index = LoafIndex::default();
+    index.add_rust_abi_cache(Arc::new(cache));
+    let definition = checked_implementation(&index, path).map_err(RustAbiCacheError::Record)?;
+    let alias = checked_implementation(&index, alias).map_err(RustAbiCacheError::Record)?;
+    assert!(std::ptr::eq(&*definition, &*alias));
     Ok(())
 }
 
@@ -616,7 +785,13 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
                 };
                 assert_eq!(stale_paths, items.keys().cloned().collect());
             }
-
+            // A linked cache is read only at the version its own toolchain writes; an earlier one is refused.
+            let mut previous = current.clone();
+            previous[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION - 1).to_le_bytes());
+            assert!(matches!(
+                RustAbiCache::decode(&previous),
+                Err(RustAbiCacheError::Version(version)) if version == RUST_ABI_CACHE_VERSION - 1
+            ));
             let mut newer = current;
             newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());
             let error = match RustAbiCache::decode_shipped(newer) {
@@ -626,6 +801,12 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
             assert!(
                 matches!(error, RustAbiCacheError::Version(version) if version == RUST_ABI_CACHE_VERSION + 1),
                 "{error}"
+            );
+            // A linked cache of another version is refused, never extracted again, so the message names the fix.
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("version {}", RUST_ABI_CACHE_VERSION + 1)) && message.contains("relink"),
+                "{message}"
             );
             Ok(())
         },

@@ -9,8 +9,147 @@ use super::{
     partial_export_from_api, partial_export_with_target_defaults, resolved_type_from_manifest_type_ref,
     trait_export_from_api,
 };
-use crate::library_manifest::TypeParamExport;
+use crate::library_manifest::{EnumExport, EnumVariantExport, TypeParamExport};
 use incan_lang::interop::RustItemMetadata;
+use std::ops::ControlFlow;
+
+/// Select one exact name without preparing a bulk index or resolving an unrelated alias.
+fn select_manifest_export<'a>(
+    manifest: &'a LibraryManifest,
+    name: &str,
+    include_aliases: bool,
+) -> Option<ManifestExportRef<'a>> {
+    visit_manifest_exports(manifest, Some(name), include_aliases, |_, export| {
+        ControlFlow::Break(export)
+    })
+    .break_value()
+}
+
+/// Visit manifest root exports in lookup precedence. A name filter lets point lookups stop at their first result.
+pub(super) fn visit_manifest_exports<'a, B>(
+    manifest: &'a LibraryManifest,
+    name: Option<&str>,
+    include_aliases: bool,
+    mut visit: impl FnMut(&'a str, ManifestExportRef<'a>) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let exports = &manifest.exports;
+    let matches = |candidate: &str| name.is_none_or(|name| name == candidate);
+    if include_aliases {
+        for alias in exports.aliases.iter().filter(|alias| matches(&alias.name)) {
+            visit(&alias.name, ManifestExportRef::Alias(alias))?;
+        }
+    }
+    let before_variants = exports
+        .models
+        .iter()
+        .map(|item| (item.name.as_str(), ManifestExportRef::Model(item)))
+        .chain(
+            exports
+                .classes
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Class(item))),
+        )
+        .chain(
+            exports
+                .functions
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Function(item))),
+        )
+        .chain(
+            exports
+                .partials
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Partial(item))),
+        )
+        .chain(
+            exports
+                .traits
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Trait(item))),
+        )
+        .chain(
+            exports
+                .enums
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Enum(item))),
+        );
+    for (name, export) in before_variants.filter(|(candidate, _)| matches(candidate)) {
+        visit(name, export)?;
+    }
+    for owner in &exports.enums {
+        visit_enum_members(owner, name, &mut visit)?;
+    }
+    let after_variants = exports
+        .type_aliases
+        .iter()
+        .map(|item| (item.name.as_str(), ManifestExportRef::TypeAlias(item)))
+        .chain(
+            exports
+                .newtypes
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Newtype(item))),
+        )
+        .chain(
+            exports
+                .consts
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Const(item))),
+        )
+        .chain(
+            exports
+                .statics
+                .iter()
+                .map(|item| (item.name.as_str(), ManifestExportRef::Static(item))),
+        );
+    for (name, export) in after_variants.filter(|(candidate, _)| matches(candidate)) {
+        visit(name, export)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Visit variants before aliases in each enum. Bulk enumeration indexes alias targets while visiting variants.
+/// A point lookup follows an alias target only when the name selects no direct variant.
+fn visit_enum_members<'a, B>(
+    owner: &'a EnumExport,
+    name: Option<&str>,
+    visit: &mut impl FnMut(&'a str, ManifestExportRef<'a>) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let mut variants = (name.is_none() && !owner.variant_aliases.is_empty()).then(HashMap::new);
+    for variant in &owner.variants {
+        if let Some(targets) = &mut variants {
+            targets.entry(variant.name.as_str()).or_insert(variant);
+        }
+        if name.is_none_or(|name| name == variant.name) {
+            visit(&variant.name, variant_export(owner, variant))?;
+        }
+    }
+    if let Some(name) = name {
+        if let Some(alias) = owner.variant_aliases.iter().find(|alias| alias.name == name)
+            && let Some(target) = owner.variants.iter().find(|variant| variant.name == alias.target)
+        {
+            visit(&alias.name, variant_export(owner, target))?;
+        }
+    } else if let Some(variants) = variants {
+        let mut seen = HashSet::new();
+        for alias in &owner.variant_aliases {
+            if seen.insert(alias.name.as_str())
+                && let Some(target) = variants.get(alias.target.as_str())
+            {
+                visit(&alias.name, variant_export(owner, target))?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Retain the enclosing enum and the canonical member of the selected variant, including when reached by an alias.
+fn variant_export<'a>(owner: &'a EnumExport, variant: &'a EnumVariantExport) -> ManifestExportRef<'a> {
+    ManifestExportRef::EnumVariant {
+        enum_name: &owner.name,
+        fields: &variant.fields,
+        canonical: variant.canonical.as_ref(),
+    }
+}
 
 impl TypeChecker {
     /// Return all exported names in a manifest for diagnostics.
@@ -44,114 +183,15 @@ impl TypeChecker {
         manifest: &'a LibraryManifest,
         name: &str,
     ) -> Option<ManifestExportRef<'a>> {
-        if let Some(item) = manifest.exports.aliases.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Alias(item));
-        }
-        if let Some(item) = manifest.exports.models.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Model(item));
-        }
-        if let Some(item) = manifest.exports.classes.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Class(item));
-        }
-        if let Some(item) = manifest.exports.functions.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Function(item));
-        }
-        if let Some(item) = manifest.exports.partials.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Partial(item));
-        }
-        if let Some(item) = manifest.exports.traits.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Trait(item));
-        }
-        if let Some(item) = manifest.exports.enums.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Enum(item));
-        }
-        for enum_export in &manifest.exports.enums {
-            if let Some(variant) = enum_export.variants.iter().find(|variant| variant.name == name) {
-                return Some(ManifestExportRef::EnumVariant {
-                    enum_name: &enum_export.name,
-                    fields: &variant.fields,
-                    canonical: variant.canonical.as_ref(),
-                });
-            }
-            if let Some(alias) = enum_export.variant_aliases.iter().find(|alias| alias.name == name)
-                && let Some(variant) = enum_export.variants.iter().find(|variant| variant.name == alias.target)
-            {
-                return Some(ManifestExportRef::EnumVariant {
-                    enum_name: &enum_export.name,
-                    fields: &variant.fields,
-                    canonical: variant.canonical.as_ref(),
-                });
-            }
-        }
-        if let Some(item) = manifest.exports.type_aliases.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::TypeAlias(item));
-        }
-        if let Some(item) = manifest.exports.newtypes.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Newtype(item));
-        }
-        if let Some(item) = manifest.exports.consts.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Const(item));
-        }
-        if let Some(item) = manifest.exports.statics.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Static(item));
-        }
-        None
+        select_manifest_export(manifest, name, true)
     }
 
-    /// Find one manifest export by name without following alias entries.
+    /// Find one manifest export by name without following root alias entries.
     pub(in crate::typechecker::collect) fn find_manifest_non_alias_export<'a>(
         manifest: &'a LibraryManifest,
         name: &str,
     ) -> Option<ManifestExportRef<'a>> {
-        if let Some(item) = manifest.exports.models.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Model(item));
-        }
-        if let Some(item) = manifest.exports.classes.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Class(item));
-        }
-        if let Some(item) = manifest.exports.functions.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Function(item));
-        }
-        if let Some(item) = manifest.exports.partials.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Partial(item));
-        }
-        if let Some(item) = manifest.exports.traits.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Trait(item));
-        }
-        if let Some(item) = manifest.exports.enums.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Enum(item));
-        }
-        for enum_export in &manifest.exports.enums {
-            if let Some(variant) = enum_export.variants.iter().find(|variant| variant.name == name) {
-                return Some(ManifestExportRef::EnumVariant {
-                    enum_name: &enum_export.name,
-                    fields: &variant.fields,
-                    canonical: variant.canonical.as_ref(),
-                });
-            }
-            if let Some(alias) = enum_export.variant_aliases.iter().find(|alias| alias.name == name)
-                && let Some(variant) = enum_export.variants.iter().find(|variant| variant.name == alias.target)
-            {
-                return Some(ManifestExportRef::EnumVariant {
-                    enum_name: &enum_export.name,
-                    fields: &variant.fields,
-                    canonical: variant.canonical.as_ref(),
-                });
-            }
-        }
-        if let Some(item) = manifest.exports.type_aliases.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::TypeAlias(item));
-        }
-        if let Some(item) = manifest.exports.newtypes.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Newtype(item));
-        }
-        if let Some(item) = manifest.exports.consts.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Const(item));
-        }
-        if let Some(item) = manifest.exports.statics.iter().find(|item| item.name == name) {
-            return Some(ManifestExportRef::Static(item));
-        }
-        None
+        select_manifest_export(manifest, name, false)
     }
 
     /// Resolve a manifest alias into the symbol it actually projects.
@@ -227,8 +267,8 @@ impl TypeChecker {
         self.symbol_kind_from_nominal_origin(origin, None)
     }
 
-    /// Resolve a checked nominal projection, requiring its exact selected artifact when used without the facade
-    /// manifest.
+    /// Resolve a checked nominal projection in the declaring Loaf's scope. A facade can reach the declaration
+    /// before its layout is cached, but its members still refer to the declaring module's types.
     pub(super) fn symbol_kind_from_nominal_origin(
         &self,
         origin: &NominalTypeOriginExport,
@@ -252,14 +292,25 @@ impl TypeChecker {
         {
             return Some(SymbolKind::Type(info.clone()));
         }
-        if identity.public_path.len() == 2 {
+        let mut kind = if identity.public_path.len() == 2 {
             self.manifest_nominal_type_info(&artifact.manifest, &identity.public_name)
                 .map(SymbolKind::Type)
         } else {
             Self::api_declaration_for_target_path(&artifact.manifest, &identity.source_path).and_then(|declaration| {
                 self.symbol_kind_from_api_declaration(artifact.manifest.contract_metadata.api.as_ref(), declaration)
             })
+        }?;
+        let record = self.prepared_install_record(&entry.key)?;
+        let source_path = record.identity_graph.declaration_source_path(&canonical)?;
+        let (_, module) = source_path.split_last()?;
+        let mut scope = self.recorded_declaration_scope(&entry.key, &record, module);
+        for root in &self.prepared_canonical_type_remapping(&entry.key, &record).entries {
+            scope
+                .entry(root.public_name.clone())
+                .or_insert_with(|| root.canonical_name.clone());
         }
+        self.remap_symbol_kind_with_import_aliases(&mut kind, &scope);
+        Some(kind)
     }
 
     /// Reconstruct a declaration from the compiled artifact that owns its canonical identity.
@@ -281,14 +332,8 @@ impl TypeChecker {
         let identity = manifest
             .contract_metadata
             .identity_graph
-            .exports
-            .iter()
-            .find(|identity| {
-                identity
-                    .canonical
-                    .as_ref()
-                    .is_some_and(|value| value.represents(canonical))
-            })?;
+            .entries_for_declaration(canonical)
+            .next()?;
         let declaration = Self::api_declaration_for_target_path(&manifest, &identity.source_path)?;
         let mut kind = self.symbol_kind_from_api_declaration(manifest.contract_metadata.api.as_ref(), declaration)?;
         let root_remapping = self.public_library_canonical_type_remapping(&library);
@@ -352,15 +397,8 @@ impl TypeChecker {
         let identity = manifest
             .contract_metadata
             .identity_graph
-            .exports
-            .iter()
-            .find(|identity| {
-                identity.kind == crate::library_manifest::ExportIdentityKind::Trait
-                    && identity
-                        .canonical
-                        .as_ref()
-                        .is_some_and(|value| value.represents(canonical))
-            })?;
+            .entries_for_declaration(canonical)
+            .find(|identity| identity.kind == crate::library_manifest::ExportIdentityKind::Trait)?;
         let kind = if identity.public_path.len() == 2 {
             manifest
                 .exports
@@ -728,7 +766,7 @@ impl TypeChecker {
         source_name: &str,
         local_name: String,
         export: ManifestExportRef<'_>,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &impl super::import_aliases::ImportAliases,
         span: Span,
     ) {
         let partial_projection =
@@ -785,8 +823,7 @@ impl TypeChecker {
         }
         self.record_manifest_type_param_bounds(&local_name, declared_type_params);
         if let Some(target) = type_alias_target {
-            self.record_dependency_import_type_alias_before_change(&local_name);
-            self.type_aliases.insert(local_name.clone(), target);
+            self.set_type_alias_target(local_name.clone(), target);
         }
         self.record_imported_function_binding(&local_name, &kind);
         if let Some(projection) = partial_projection {
@@ -801,7 +838,7 @@ impl TypeChecker {
         manifest: &LibraryManifest,
         export: ManifestExportRef<'_>,
         canonical: Option<&CanonicalSymbolId>,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &impl super::import_aliases::ImportAliases,
     ) -> Option<(SymbolKind, Option<crate::typechecker::TypeAliasTarget>)> {
         let mut type_alias_target = None;
         let kind = match export {

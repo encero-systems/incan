@@ -5,25 +5,51 @@ into it and its standard sources are this tree's, and an Oven built for this tre
 that generation in a candidate home beside the installation and commits it last, as a release install does.
 """
 
+from rust_release_pin import RUST_RELEASE
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from check_support import io_result, write
-from native_build import NativeContext, build_tool, common_environment, require_native_step, step
+from check_support import io_result, make_directory, write
+from native_build import (
+    NativeBuildPlan,
+    NativeContext,
+    build_tools_beside,
+    common_environment,
+    require_native_step,
+    shared_support_plan,
+    step,
+    tool_build_plan,
+)
 from release_support import digest
 
 # The program the round trip builds and runs through the home's Oven and compiler.
 const ROUND_TRIP_PROGRAM: str = "def main() -> None:\n    println(\"one generation\")\n"
 
 
-pub def build_conductor(context: NativeContext) -> Result[Path, str]:
+pub model RelinkTools:
+    """This tree's Oven and the candidate's support reader, each when the relink builds it before the driver changes."""
+
+    pub conductor: Option[Path] = None
+    pub support: Option[Path] = None
+
+
+pub def build_relink_tools(context: NativeContext, support: bool) -> Result[RelinkTools, str]:
     """
     Build this tree's Oven with the home's own Oven and compiler before the driver changes, as a release's seed builds
-    its first Oven. The source question did not establish that the home's Oven matches this tree. If the seed pair
-    cannot build the replacement, the home keeps its current installation.
+    its first Oven, and the candidate's support reader beside it when `support`. Both are programs of this tree's Oven
+    project, built in one home and Bakery (see `build_tools_beside`), so the project's shared library is compiled once
+    and both link it. The source question did not establish that the home's Oven matches this tree. If the seed pair
+    cannot build them, the home keeps its current installation.
     """
-    match build_tool(context, "oven", false, "relink-conductor-build"):
-        Ok(oven) => return Ok(oven)
+    mut plans = [own_bakery(tool_build_plan(context, "oven", false, "relink-conductor-build")?)]
+    if support:
+        plans.append(own_bakery(shared_support_plan(candidate_tools(context)?, context.home, None)?))
+    match build_tools_beside(context, plans):
+        Ok(built) =>
+            mut tools = RelinkTools(conductor=Some(built[0]))
+            if support:
+                tools.support = Some(built[1])
+            return Ok(tools)
         Err(reason) =>
             stopped = "relink stopped before the driver changed, and the home is unchanged: "
             replaced = "this tree's source identity requires a replacement Oven, "
@@ -31,6 +57,25 @@ pub def build_conductor(context: NativeContext) -> Result[Path, str]:
             generations = "An Oven and a compiler of different generations cannot; "
             cure = "relink a home installed from a release bundle."
             return Err(stopped + replaced + failed + generations + cure + f"\n{reason}")
+
+
+def own_bakery(plan: NativeBuildPlan) -> NativeBuildPlan:
+    """
+    `plan` building in its home's own Bakery: an ambient `INCAN_BAKERY`, such as the build Bakery a release's installed
+    verification reuses, never selects where a relink builds its tools.
+    """
+    mut selected = plan.clone()
+    selected.child.remove_environment.append("INCAN_BAKERY")
+    return selected
+
+
+pub def candidate_tools(prepared: NativeContext) -> Result[NativeContext, str]:
+    """`prepared` with the lane and evidence of the tools built for the candidate home."""
+    mut tools = prepared.clone()
+    tools.lane = prepared.lane.joinpath("candidate-tools")
+    tools.evidence = prepared.evidence.joinpath("candidate-tools")
+    make_directory(tools.evidence)?
+    return Ok(tools)
 
 
 pub def stopped_before_commit(reason: str, candidate: Path) -> str:
@@ -117,7 +162,7 @@ pub def require_one_generation(context: NativeContext, commit: str, driver: str,
     environment["INCAN_NO_BANNER"] = "1"
     environment["OVEN_OWNER"] = "off"
     environment["OVEN_ENGINE_BINARY"] = oven.0
-    environment["RUSTUP_TOOLCHAIN"] = "1.98.0"
+    environment["RUSTUP_TOOLCHAIN"] = RUST_RELEASE
     mut child = step(
         context,
         "relink-round-trip",

@@ -5,7 +5,12 @@ use super::{
     ImportPath, LoafImport, MethodInfo, SafeMetadataValue, Span, SymbolKind, SymbolOrigin, SymbolTable, TraitInfo,
     TypeChecker, TypeInfo, core_decorators, errors, stdlib,
 };
-use crate::api_metadata::resolve_api_alias_target;
+use crate::api_metadata::{is_package_root_module, resolve_api_alias_target};
+
+/// Match a derive namespace to its declaring source path, including the entrypoint behind a package root.
+fn derive_source_module(namespace: &[String], source: &[String]) -> bool {
+    namespace == source || (namespace.is_empty() && is_package_root_module(source))
+}
 
 impl TypeChecker {
     /// Materialize one otherwise-unbound value exported by the source-defined standard prelude.
@@ -107,17 +112,13 @@ impl TypeChecker {
     pub(in crate::typechecker) fn loaf_module_derivable_traits(&self, module_path: &[String]) -> Option<Vec<String>> {
         let (library, rest) = self.loaf_module(module_path)?;
         let api = self.loaves.manifest(&library)?.contract_metadata.api.as_ref()?;
-        api.modules
-            .iter()
-            .find(|module| module.module_path == rest)
-            .map(|module| module.derivable_traits.clone())
-    }
-
-    /// Whether the `@derive(...)` argument `derive` names a Loaf module that lists derivable traits.
-    pub(in crate::typechecker) fn is_loaf_derive_module(&self, derive: &str) -> bool {
-        self.module_path_for_imported_name(derive)
-            .and_then(|module| self.loaf_module_derivable_traits(&module))
-            .is_some_and(|traits| !traits.is_empty())
+        Some(
+            api.modules
+                .iter()
+                .filter(|module| derive_source_module(&rest, &module.module_path))
+                .flat_map(|module| module.derivable_traits.iter().cloned())
+                .collect(),
+        )
     }
 
     /// The module and name, as this program spells them, of the trait one entry of a module's `__derives__` names.
@@ -146,21 +147,22 @@ impl TypeChecker {
         let mut name = name.to_owned();
         let mut visited = HashSet::new();
         while visited.insert((module.clone(), name.clone())) {
-            let Some(ApiDeclaration::Alias(alias)) = api
+            let Some((source, ApiDeclaration::Alias(alias))) = api
                 .modules
                 .iter()
-                .find(|declared| declared.module_path == module)
-                .and_then(|declared| {
+                .filter(|declared| derive_source_module(&module, &declared.module_path))
+                .flat_map(|declared| {
                     declared
                         .declarations
                         .iter()
                         .filter(|declaration| declaration.name() == name)
-                        .min_by_key(|declaration| matches!(declaration, ApiDeclaration::Alias(_)))
+                        .map(|declaration| (&declared.module_path, declaration))
                 })
+                .min_by_key(|(_, declaration)| matches!(declaration, ApiDeclaration::Alias(_)))
             else {
                 break;
             };
-            let target = resolve_api_alias_target(&module, &alias.target_path);
+            let target = resolve_api_alias_target(source, &alias.target_path);
             let binding_root = self
                 .loaves
                 .entry(&library)

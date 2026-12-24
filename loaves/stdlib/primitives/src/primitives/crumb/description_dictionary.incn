@@ -1,14 +1,14 @@
 """One operation-local admitted description dictionary, ordered by complete closed selector."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.identity import closed_selector
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.descriptions import Description, StoredDescription, admit
-from crate.primitives.crumb.metadata_values import charge_copy
-from crate.primitives.crumb.types import TypeNode
-from crate.primitives.hex import hexlify
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.descriptions import Description, StoredDescription, admit
+from loaf.primitives.crumb.metadata_values import charge_copy
+from loaf.primitives.crumb.types import TypeNode
+from loaf.primitives.hex import hexlify
 
 
 pub model Dictionary:
@@ -43,11 +43,23 @@ pub def admit_dictionary(
         order.append((key, index))
         parsed.append(description)
     mut entries: list[StoredDescription] = []
-    mut slots: dict[str, int] = {}
+    mut keys: list[str] = []
     for pair in sorted(order):
-        charge_copy(parsed[pair[1]].source.metadata, budget)?
-        slots[pair[0]] = len(entries)
+        keys.append(pair[0])
         entries.append(parsed[pair[1]])
+    return settle_dictionary(entries, keys, budget)
+
+
+pub def settle_dictionary(
+    entries: list[StoredDescription],
+    keys: list[str],
+    mut budget: Budget,
+) -> Result[Dictionary, CrumbError]:
+    """Retain admitted descriptions in selector order once, then follow their nominal dependencies."""
+    mut slots: dict[str, int] = {}
+    for index in range(len(entries)):
+        charge_copy(entries[index].source.metadata, budget)?
+        slots[keys[index]] = index
     dictionary = Dictionary(entries=entries, slots=slots)
     for description in dictionary.entries:
         check_references(description.selector, dictionary, budget)?

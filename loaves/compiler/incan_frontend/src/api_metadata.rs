@@ -19,20 +19,18 @@ use crate::diagnostics::CompileError;
 use crate::library_exports::{
     CheckedClassExport, CheckedConstExport, CheckedEnumExport, CheckedExportKind, CheckedExportProjection,
     CheckedField, CheckedFunctionExport, CheckedMethod, CheckedModelExport, CheckedNamedExport, CheckedNewtypeExport,
-    CheckedPartialExport, CheckedPartialTargetKind, CheckedPresetValue, CheckedProperty, CheckedTraitExport,
-    CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, collect_checked_public_exports,
+    CheckedPartialExport, CheckedProperty, CheckedTraitExport, CheckedTypeAliasExport, CheckedTypeParam,
+    collect_checked_public_exports,
 };
+use crate::library_manifest::ParameterDefaults;
 use crate::library_manifest::{
     CanonicalIdentityExport, ClassExport, EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport,
-    EnumVariantExport, FieldExport, FieldRequirementExport, FunctionExport, ImplementationAssociatedTypeExport,
-    ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport, MethodExport,
-    ModelExport, NewtypeConstraintExport, NewtypeExport, ParamExport, PartialExport, PartialPresetExport,
-    PartialTargetKindExport, PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, PropertyExport,
-    ReceiverExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
-    param_default_from_checked, params_from_checked, type_ref_from_resolved,
+    EnumVariantExport, FieldExport, FieldRequirementExport, FunctionExport, MethodExport, ModelExport,
+    NewtypeConstraintExport, NewtypeExport, ParamExport, PartialExport, PartialPresetExport, PartialTargetKindExport,
+    PropertyExport, ReceiverExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
+    param_default_from_checked, type_bound_from_checked as type_bound, type_ref_from_resolved,
 };
 use crate::module::canonicalize_source_module_segments;
-use crate::symbols::{ImplementationTraitBoundInfo, ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo};
 use crate::typechecker::{ConstValue, TypeChecker};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
@@ -40,32 +38,34 @@ mod checked_collection;
 mod declaration_builders;
 mod decorator_metadata;
 mod docstrings;
+pub(crate) use docstrings::parse_docstring;
 mod documentation;
 mod export_conversion;
 mod member_metadata;
+mod native_source_docs;
 mod partial_defaults;
 mod public_namespaces;
 mod type_names;
 
+use crate::ownership_metadata::StoredBorrows;
+pub(crate) use checked_collection::collect_checked_namespace_api;
 pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
 use declaration_builders::{
     api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,
     checked_api_aliases_for_declaration, checked_api_ownership,
 };
-use decorator_metadata::{decorators_metadata, function_docstring, safe_value_from_const};
+pub(crate) use decorator_metadata::function_docstring;
+use decorator_metadata::{decorators_metadata, safe_value_from_const};
 pub use docstrings::validate_checked_api_docstrings;
-use docstrings::{
-    anchor, joined_non_empty, parse_docstring, parse_return_section, push_entry_line, push_prose_line, source_span,
-};
+use docstrings::{anchor, joined_non_empty, parse_return_section, push_entry_line, push_prose_line, source_span};
 pub use documentation::{ApiDocumentation, ApiDocumentationError};
 pub use export_conversion::{
     class_export_from_api, enum_export_from_api, function_export_from_api, function_export_from_api_projected,
     method_export_from_api, model_export_from_api, newtype_export_from_api, partial_export_from_api,
     trait_export_from_api,
 };
-use member_metadata::{
-    canonical_identity_export, field, fields_in_source_order, methods, properties, type_bound, type_params,
-};
+use member_metadata::{canonical_identity_export, field, fields_in_source_order, methods, properties, type_params};
+pub use native_source_docs::native_documentation_spans;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
 pub use public_namespaces::{
     api_declaration_public_name, checked_api_declaration_is_public_namespace_member,
@@ -74,7 +74,7 @@ pub use public_namespaces::{
     validate_checked_api_public_namespaces,
 };
 use public_namespaces::{callable_from_function, checked_kind, public};
-pub(crate) use public_namespaces::{is_package_root_module, resolve_api_alias_target};
+pub(crate) use public_namespaces::{checked_api_public_namespaces, is_package_root_module, resolve_api_alias_target};
 pub use type_names::present_checked_api_type_names;
 
 /// Schema version of checked API metadata packages and modules.
@@ -201,10 +201,49 @@ impl ApiDeclaration {
             Self::Partial(item) => &item.name,
         }
     }
+
+    /// Drop what only the checker reads of a nominal declaration: what its values store and the derives it provides.
+    pub(crate) fn drop_checker_facts(&mut self) {
+        let (stored, derives, complete) = match self {
+            Self::Model(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            Self::Class(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            Self::Enum(item) => (
+                &mut item.stored_borrows,
+                &mut item.builtin_derives,
+                &mut item.derive_list_complete,
+            ),
+            Self::Newtype(item) => {
+                item.automatic_derives_listed = false;
+                (
+                    &mut item.stored_borrows,
+                    &mut item.builtin_derives,
+                    &mut item.derive_list_complete,
+                )
+            }
+            _ => return,
+        };
+        *stored = None;
+        derives.clear();
+        *complete = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiFunction {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -218,6 +257,9 @@ pub struct ApiFunction {
     pub params: Vec<ParamExport>,
     pub return_type: TypeRef,
     pub is_async: bool,
+    /// Authored alias-bearing spelling of the return type, retained only for presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_surface_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,6 +275,15 @@ pub struct ApiModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_adoptions: Vec<TypeBoundExport>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<ApiProperty>,
@@ -253,6 +304,15 @@ pub struct ApiClass {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_adoptions: Vec<TypeBoundExport>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
     pub fields: Vec<FieldExport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<ApiProperty>,
@@ -302,6 +362,15 @@ pub struct ApiEnum {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<ApiMethod>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derive_list_complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -336,12 +405,18 @@ pub struct ApiNewtype {
     /// Source-level `@derive(...)` names declared by this newtype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives: Vec<String>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_derives_listed: bool,
     pub is_rusttype: bool,
     pub underlying: TypeRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +438,9 @@ pub struct ApiTypeAlias {
     pub name: String,
     pub anchor: SourceAnchor,
     pub type_alias: TypeAliasExport,
+    /// Authored alias-bearing spelling of the target, retained only for presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_surface_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -410,6 +488,9 @@ pub struct ApiPartial {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiMethod {
+    /// Checked read-time applications, using identities from the provider's source scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_decorators: Vec<crate::library_manifest::MethodReadDecoratorExport>,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -432,6 +513,9 @@ pub struct ApiMethod {
     pub docstring_sections: Option<ApiDocstring>,
     pub decorators: Vec<DecoratorMetadata>,
     pub type_params: Vec<TypeParamExport>,
+    /// Callable-local default requirements on the enclosing trait's binders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_type_param_bounds: Vec<TypeParamExport>,
     pub receiver: Option<ReceiverExport>,
     pub params: Vec<ParamExport>,
     pub return_type: TypeRef,
@@ -439,6 +523,9 @@ pub struct ApiMethod {
     pub has_body: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_private: Option<crate::library_manifest::MadePrivateExport>,
+    /// Authored alias-bearing spelling of the return type, retained only for presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_surface_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -462,6 +549,12 @@ pub struct ApiProjectedFunction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiCallableMetadata {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -589,8 +682,6 @@ struct ApiAliasProjectionRequest {
     path: Vec<String>,
     /// The declaration path the alias's target names, resolved against the module that declares the alias.
     target_path: Vec<String>,
-    name: String,
-    anchor: SourceAnchor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,9 +1,11 @@
 //! Module-level declarations: runtime callables, entrypoint effects, constants, statics, decorated bindings and Loaf
 //! callables.
 
+use crate::stable_identity::{StableDeclarationId, source_signature::SourceSignatureContext};
+
 use super::{
     Body, CallableParamDefault, CanonicalSymbolId, Constant, Deserialize, HirSourceSpan, IncanType, LocalOrigin,
-    Serialize, SharedIdentities, shared_identities,
+    Serialize, SharedIdentities, shared_value,
 };
 
 /// One authenticated public runtime facade and the declaration selected by its Loaf identity graph. A Loaf's installed
@@ -66,7 +68,7 @@ pub struct TypeAliasDeclaration {
     /// Alias-expanded semantic type, without a consumer-side name lookup.
     pub ty: IncanType,
     /// Checker-retained named type identities; publication removes unused entries and audits the required closure.
-    #[serde(with = "shared_identities")]
+    #[serde(with = "shared_value")]
     pub named_type_identities: SharedIdentities,
 }
 
@@ -131,6 +133,17 @@ pub enum StaticInitializer {
     Linked(Box<LinkedStaticAccessors>),
 }
 
+impl StaticInitializer {
+    /// Owned literal text and collections have native guarded storage and an effect-free initializer. Copy scalar
+    /// literals retain their scalar-cell ABI; observing an owned literal must be able to lend its stored payload.
+    pub fn has_literal_guarded_storage(&self) -> bool {
+        matches!(
+            self,
+            Self::Literal(Constant::Str(_)) | Self::List(_) | Self::Dict(_) | Self::Set(_)
+        )
+    }
+}
+
 /// Producer-selected crate-relative native names for one Loaf static.
 ///
 /// These bindings do not grant Incan visibility. The consumer resolves them in the crate that the declaration's
@@ -178,31 +191,44 @@ impl LinkedStaticAccessors {
         if replacement && !computed {
             return None;
         }
-        let mut stable = identity.clone();
-        if !replacement {
-            stable.declaration_span = crate::HirSourceSpan::new(0, 0);
-        }
-        let name = crate::encode_incan_symbol_identity(&stable);
+        let signature = if replacement {
+            let StaticInitializer::Computed(initializer) = &declaration.initial else {
+                return None;
+            };
+            let IncanType::Function { params, return_type } = &declaration.ty else {
+                return None;
+            };
+            Some(
+                SourceSignatureContext {
+                    nominals: &initializer.named_type_identities,
+                    binders: &initializer.type_parameters,
+                }
+                .callable(params, return_type, false)?,
+            )
+        } else {
+            None
+        };
+        let stable = StableDeclarationId::from_canonical(identity, signature, None)?;
+        let name = crate::encode_emitted_symbol(&stable);
         let path = |operation: &str| format!("{LINKED_STATIC_ACCESSOR_PREFIX}{operation}_{name}");
 
         let initialize_module = computed.then(|| {
-            stable.declaration_name.clear();
-            stable.kind = crate::SemanticSourceTargetKind::Static;
-            stable.namespace = crate::SymbolNamespace::OrdinaryLexical;
-            stable.declaration_span = crate::HirSourceSpan::new(0, 0);
-            let module = crate::encode_incan_symbol_identity(&stable);
+            let module = StableDeclarationId {
+                declaration_name: String::new(),
+                kind: crate::SemanticSourceTargetKind::Static,
+                namespace: crate::SymbolNamespace::OrdinaryLexical,
+                signature: None,
+                ..stable
+            };
+            let module = crate::encode_emitted_symbol(&module);
             format!("{LINKED_STATIC_ACCESSOR_PREFIX}initialize_{module}")
         });
-        let guarded = (computed
-            || matches!(
-                declaration.initial,
-                StaticInitializer::List(_) | StaticInitializer::Dict(_)
-            ))
-        .then(|| LinkedStaticGuardAccessors {
-            force: path("force"),
-            with_ref: path("with_ref"),
-            with_mut: writable.then(|| path("with_mut")),
-        });
+        let guarded =
+            (computed || declaration.initial.has_literal_guarded_storage()).then(|| LinkedStaticGuardAccessors {
+                force: path("force"),
+                with_ref: path("with_ref"),
+                with_mut: writable.then(|| path("with_mut")),
+            });
         Some(Self {
             load: path("load"),
             store: writable.then(|| path("store")),
@@ -343,17 +369,21 @@ impl LoafCallable {
 /// The single native-name projection shared by publication, retained bodies and Oven.
 pub use incan_loaf_names::native_crate_name as loaf_crate_name;
 
-/// The compiled item a linked Loaf declares `canonical` as (DD-0007): `<crate>::<encoded identity>`, the item the Loaf
-/// exports at its crate root under the encoding of the declaration's canonical identity. `None` for an identity no
-/// Loaf declares.
+/// The native item of a module-level nominal declaration in its owning Loaf.
 pub fn loaf_item_path(canonical: &CanonicalSymbolId) -> Option<String> {
-    let crate::SymbolOrigin::Package { library, .. } = &canonical.origin else {
+    let identity = StableDeclarationId::from_canonical(canonical, None, None)?;
+    loaf_symbol_path(&identity)
+}
+
+/// The native item selected by the declaring Loaf's checked stable identity.
+pub fn loaf_symbol_path(identity: &StableDeclarationId) -> Option<String> {
+    let crate::SymbolOrigin::Package { library, .. } = &identity.origin else {
         return None;
     };
     Some(format!(
         "{}::{}",
         loaf_crate_name(library),
-        crate::encode_incan_symbol_identity(canonical)
+        crate::encode_emitted_symbol(identity)
     ))
 }
 
@@ -372,10 +402,35 @@ impl LoafCallable {
 
     /// Move a checked callable into its declaration frame, dropping its implementation statements. Async items
     /// expose the same retained boxed-future ABI as calls within their declaring package.
-    pub fn from_owned_frame(mut frame: Box<Body>) -> Option<Self> {
-        let canonical = Self::compiled_identity(&frame)?.clone();
-        let item = loaf_item_path(&canonical)?;
-        frame.block.stmts = Vec::new();
+    pub fn from_owned_frame(frame: Box<Body>) -> Option<Self> {
+        let native = frame.stable_callable_identity(None)?;
+        Self::from_published_frame(frame, &crate::encode_emitted_symbol(&native))
+    }
+
+    /// Validate the emitted identifier's declaration before a loaded frame may name its library's native item.
+    pub(crate) fn compiled_symbol_matches(symbol: &str, identity: &CanonicalSymbolId) -> bool {
+        crate::decode_emitted_symbol(symbol)
+            .ok()
+            .flatten()
+            .is_some_and(|native| {
+                native.origin == identity.origin
+                    && native.namespace == identity.namespace
+                    && native.kind == identity.kind
+                    && native.declaration_name == identity.declaration_name
+                    && native.signature.is_some()
+            })
+    }
+
+    /// Select the exact compiled item after the executable record has authenticated the symbol's declaration.
+    /// The frame's projected types serve its ABI and defaults.
+    pub fn from_published_frame(mut frame: Box<Body>, symbol: &str) -> Option<Self> {
+        let canonical = Self::compiled_identity(&frame)?;
+        let crate::SymbolOrigin::Package { library, .. } = &canonical.origin else {
+            return None;
+        };
+        let item = format!("{}::{symbol}", loaf_crate_name(library));
+        let canonical = canonical.clone();
+        drop(frame.take_statement_block());
         Some(Self {
             item,
             parameters: frame

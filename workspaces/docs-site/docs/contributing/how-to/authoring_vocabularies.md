@@ -92,10 +92,10 @@ Run `incan run path/to/query_consumer/src/main.incn`. This prints `8`. Provider 
 
 ## Call a public helper from an expansion
 
-Import the producer module that exposes the helper. For a helper published by `src/lib.incn`, use `import crate.lib as api` in the vocabulary entry. Pass the qualified callable directly to `IncanExpr.helper`, then build the call with `IncanExpr.call`.
+Import the producer module that exposes the helper. For a helper published by `src/lib.incn`, use `import loaf.lib as api` in the vocabulary entry. Pass the qualified callable directly to `IncanExpr.helper`, then build the call with `IncanExpr.call`.
 
 ```incan
-import crate.lib as api
+import loaf.lib as api
 from std.vocab import IncanExpr
 
 # Inside the declaration arm of desugar:

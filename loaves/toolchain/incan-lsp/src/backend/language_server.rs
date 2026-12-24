@@ -18,15 +18,16 @@ use super::{
     TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Type, Url,
     call_site_type_args, checked_identity_at_offset, checked_identity_hover, collect_import_aliases,
     declaration_active_for_lsp, definition_location_for_identity, diagnostic_is_not_trusted,
-    embedded_dsl_ownership_at_offset, emit_contract_model_command_payload, engine_overlay,
-    find_pub_library_import_span, format_type, identifier_at_offset, inactive_declaration_note_at_offset, json,
-    line_text_before_cursor, local_signature_help_at_offset, lsp_document_symbol_name_and_detail,
-    lsp_symbol_kind_for_decl, parse_emit_contract_model_command_args, path_from_lsp_uri_or_path, position_to_offset,
-    preview_at, push_builtin_completions, push_completion, push_contextual_completions, push_document_completions,
+    embedded_dsl_ownership_at_offset, emit_contract_model_command_payload, find_pub_library_import_span, format_type,
+    identifier_at_offset, inactive_declaration_note_at_offset, json, line_text_before_cursor,
+    local_signature_help_at_offset, lsp_document_symbol_name_and_detail, lsp_symbol_kind_for_decl,
+    parse_emit_contract_model_command_args, path_from_lsp_uri_or_path, position_to_offset, preview_at,
+    push_builtin_completions, push_completion, push_contextual_completions, push_document_completions,
     push_rust_binding_completions, resolved_value_hover, scoped_symbol_at_offset, scoped_symbol_hover_markdown,
     semantic_tokens, source_markdown_hover, source_security_code_actions, source_surface_hover, span_to_range,
     specific_completion_items, trust_code_action, trust_entries_from_stop,
 };
+use tower_lsp::lsp_types::SaveOptions;
 
 #[tower_lsp::async_trait]
 impl LanguageServer for IncanLanguageServer {
@@ -38,7 +39,9 @@ impl LanguageServer for IncanLanguageServer {
                 text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
                     open_close: Some(true),
                     change: Some(TextDocumentSyncKind::FULL),
-                    save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+                    save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
+                        include_text: Some(true),
+                    })),
                     ..Default::default()
                 })),
                 // Hover support
@@ -90,8 +93,18 @@ impl LanguageServer for IncanLanguageServer {
             .await;
     }
 
+    /// End the current overlay session before acknowledging a client shutdown.
     async fn shutdown(&self) -> Result<()> {
-        Ok(())
+        let overlay = Arc::clone(&self.overlay);
+        tokio::task::spawn_blocking(move || overlay.shutdown())
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+            .map_err(|reason| tower_lsp::jsonrpc::Error {
+                code: tower_lsp::jsonrpc::ErrorCode::InternalError,
+                message: reason.into(),
+                data: None,
+            })
     }
 
     /// Handle editor commands that need checked metadata not otherwise exposed by standard LSP requests.
@@ -130,9 +143,9 @@ impl LanguageServer for IncanLanguageServer {
             Ok(format) => format,
             Err(error) => return Ok(Some(json!({ "error": error }))),
         };
-        let profile = Arc::clone(&self.profile);
+        let overlay = Arc::clone(&self.overlay);
         let emitted = tokio::task::spawn_blocking(move || {
-            emit_contract_model_command_payload(&path, &parsed.model, format, &profile)
+            emit_contract_model_command_payload(&path, &parsed.model, format, &overlay)
         })
         .await;
         match emitted {
@@ -166,6 +179,7 @@ impl LanguageServer for IncanLanguageServer {
         }
         let source = document.source.clone();
         let ast = document.ast.clone();
+        let revision = document.analysis_ticket;
         drop(documents);
         // An unknown name that exactly one public declaration of a project module has can be imported from it.
         for diagnostic in &params.context.diagnostics {
@@ -178,10 +192,11 @@ impl LanguageServer for IncanLanguageServer {
                 .graph_answer(
                     &uri.clone(),
                     false,
-                    |_| Some(ask),
+                    Some(revision),
+                    move |_| Some(ask),
                     move |_, hits| {
                         graph_actions::import_action(&uri, &diagnostic, &name, hits, |module| {
-                            graph_actions::import_edit(&source, ast.as_ref(), module, &name)
+                            graph_actions::import_edit(&source, ast.as_deref(), module, &name)
                         })
                     },
                 )
@@ -201,7 +216,11 @@ impl LanguageServer for IncanLanguageServer {
         let source = params.text_document.text;
         let version = params.text_document.version;
 
-        self.analyze_document(&uri, &source, version, false).await;
+        if uri.path().ends_with(".rs") {
+            self.caller_documents.write().await.insert(uri, source);
+            return;
+        }
+        self.analyze_document(&uri, source, version, true).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -210,17 +229,25 @@ impl LanguageServer for IncanLanguageServer {
 
         // We use FULL sync, so there's only one change with the full content
         if let Some(change) = params.content_changes.into_iter().next() {
-            self.analyze_document(&uri, &change.text, version, true).await;
+            if uri.path().ends_with(".rs") {
+                self.caller_documents.write().await.insert(uri, change.text);
+                return;
+            }
+            self.analyze_document(&uri, change.text, version, false).await;
         }
     }
 
-    /// Build the saved document's overlay so the project's next build can reuse the same unit.
+    /// Bind the build to the save's text when the client supplied it.
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        if params.text_document.uri.path().ends_with(".rs") {
+            return;
+        }
         let Ok(path) = params.text_document.uri.to_file_path() else {
             return;
         };
-        let profile = Arc::clone(&self.profile);
-        let built = tokio::task::spawn_blocking(move || engine_overlay::saved(&path, &profile)).await;
+        let overlay = Arc::clone(&self.overlay);
+        let text = params.text;
+        let built = tokio::task::spawn_blocking(move || overlay.saved(&path, text.as_deref())).await;
         let failure = match built {
             Ok(Ok(())) => return,
             Ok(Err(reason)) => reason,
@@ -232,15 +259,13 @@ impl LanguageServer for IncanLanguageServer {
     /// Discard pending analysis and cached facts before clearing the closed document's diagnostics.
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
-        let mut tickets = self.analysis_tickets.write().await;
-        tickets.remove(&uri);
-        self.pending_sources.write().await.remove(&uri);
-
-        // Remove document from cache
-        let mut docs = self.documents.write().await;
-        docs.remove(&uri);
-
-        // Clear diagnostics
+        if uri.path().ends_with(".rs") {
+            self.caller_documents.write().await.remove(&uri);
+            return;
+        }
+        let mut live = self.live_documents.write().await;
+        live.close(&uri);
+        self.documents.write().await.remove(&uri);
         self.client.publish_diagnostics(uri, vec![], None).await;
     }
 
@@ -249,7 +274,7 @@ impl LanguageServer for IncanLanguageServer {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let tickets = self.analysis_tickets.read().await;
+        let live = self.live_documents.read().await;
         let docs = self.documents.read().await;
         let doc = match docs.get(uri) {
             Some(doc) => doc,
@@ -276,25 +301,26 @@ impl LanguageServer for IncanLanguageServer {
                 let hover = match hover {
                     ResolvedValueHover::Ready(hover) => Some(hover),
                     ResolvedValueHover::PrivateFunction(occurrence) => {
-                        if !tickets
+                        if !live
                             .get(uri)
-                            .is_some_and(|latest| Arc::ptr_eq(latest, &doc.analysis_ticket))
+                            .is_some_and(|latest| latest.revision == doc.analysis_ticket)
                             || doc.version < 0
                         {
                             return Ok(None);
                         }
-                        let ticket = Arc::clone(&doc.analysis_ticket);
+                        let ticket = doc.analysis_ticket;
                         let version = doc.version;
                         let source = doc.source.clone();
                         drop(docs);
-                        drop(tickets);
+                        drop(live);
                         self.private_function_hover(uri, ticket, version, source, occurrence)
                             .await
                     }
                     ResolvedValueHover::Declaration(hover, occurrence) => {
+                        let revision = doc.analysis_ticket;
                         drop(docs);
-                        drop(tickets);
-                        Some(self.with_impact(uri, hover, &occurrence).await)
+                        drop(live);
+                        Some(self.with_impact(uri, hover, &occurrence, revision).await)
                     }
                 };
                 return Ok(hover);
@@ -361,7 +387,7 @@ impl LanguageServer for IncanLanguageServer {
         Ok(None)
     }
 
-    /// Provide signature help for parsed local function calls.
+    /// Provide signature help from the current checker, retaining authored help for unanalyzed local calls.
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
@@ -371,29 +397,54 @@ impl LanguageServer for IncanLanguageServer {
             Some(doc) => doc,
             None => return Ok(None),
         };
-        let ast = match &doc.ast {
-            Some(ast) => ast,
-            None => return Ok(None),
-        };
         let Some(offset) = position_to_offset(&doc.source, position) else {
             return Ok(None);
         };
-        Ok(local_signature_help_at_offset(ast, &doc.source, offset))
+        let checked = super::signature_help::checked_signature_help_at_offset(
+            &doc.checked_identities.callable_surfaces,
+            &doc.source,
+            offset,
+        );
+        Ok(checked.or_else(|| local_signature_help_at_offset(doc.ast.as_ref()?, &doc.source, offset)))
     }
 
-    /// Return document symbols for the current parsed document, if available. Answer
-    /// `textDocument/semanticTokens/full` for an open document.
-    ///
-    /// The reply covers every token in the file, as the protocol requires: there is no way to classify one region
-    /// and leave the rest to the editor's grammar. A document with no stored state yields `None` so the client keeps
-    /// its previous result rather than briefly losing all color; a document that failed to parse still answers,
-    /// from the token stream alone, because losing highlighting on every keystroke is worse than never having it.
+    /// Return full semantic tokens for the current analyzed revision, reusing its immutable encoding.
+    /// While a newer edit is pending, the client retains its existing highlighting.
     async fn semantic_tokens_full(&self, params: SemanticTokensParams) -> Result<Option<SemanticTokensResult>> {
+        let uri = params.text_document.uri;
+        let live = self.live_documents.read().await;
         let docs = self.documents.read().await;
-        let Some(doc) = docs.get(&params.text_document.uri) else {
+        let Some(doc) = docs.get(&uri) else {
             return Ok(None);
         };
-        let data = semantic_tokens::semantic_tokens(&doc.source, doc.ast.as_ref());
+        let revision = doc.analysis_ticket;
+        if !live.get(&uri).is_some_and(|buffer| buffer.revision == revision) {
+            return Ok(None);
+        }
+        let source = Arc::clone(&doc.source);
+        let ast = doc.ast.clone();
+        let tokens = Arc::clone(&doc.semantic_tokens);
+        drop(docs);
+        drop(live);
+
+        let encoded = tokio::task::spawn_blocking(move || {
+            tokens
+                .get_or_init(|| semantic_tokens::semantic_tokens(&source, ast.as_deref()))
+                .clone()
+        })
+        .await;
+        let Ok(data) = encoded else {
+            return Ok(None);
+        };
+        if !self
+            .live_documents
+            .read()
+            .await
+            .get(&uri)
+            .is_some_and(|buffer| buffer.revision == revision)
+        {
+            return Ok(None);
+        }
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
             data,
@@ -453,12 +504,20 @@ impl LanguageServer for IncanLanguageServer {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
+        let live = self.live_documents.read().await;
         let docs = self.documents.read().await;
         let doc = match docs.get(uri) {
             Some(doc) => doc,
             None => return Ok(None),
         };
 
+        if !live
+            .get(uri)
+            .is_some_and(|buffer| buffer.revision == doc.analysis_ticket)
+        {
+            return Ok(None);
+        }
+        let generation = live.generation();
         let ast = match &doc.ast {
             Some(ast) => ast,
             None => return Ok(None),
@@ -508,12 +567,22 @@ impl LanguageServer for IncanLanguageServer {
         // A Loaf without a declaration record in the export keeps its checked manifest location.
         let fallback =
             definition_location_for_identity(&occurrence.identity, &doc.checked_identities.declaration_sources, &docs);
+        let revision = doc.analysis_ticket;
         drop(docs);
+        drop(live);
         let ask = GraphRequest::identity_ask("definition", &occurrence.identity, false);
         let found = self
-            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.definition(hits))
+            .graph_answer(
+                uri,
+                true,
+                Some(revision),
+                move |_| Some(ask),
+                |request, hits| request.definition(hits),
+            )
             .await
             .flatten();
+        let current = self.live_documents.read().await;
+        let fallback = fallback.filter(|_| current.generation() == generation);
         Ok(found.or(fallback).map(GotoDefinitionResponse::Scalar))
     }
 
@@ -521,12 +590,18 @@ impl LanguageServer for IncanLanguageServer {
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
-        let Some(occurrence) = self.occurrence_at(uri, position).await else {
+        let Some((occurrence, revision)) = self.occurrence_at(uri, position).await else {
             return Ok(None);
         };
         let ask = GraphRequest::identity_ask("references", &occurrence.identity, params.context.include_declaration);
         Ok(self
-            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.references(hits))
+            .graph_answer(
+                uri,
+                true,
+                Some(revision),
+                move |_| Some(ask),
+                |request, hits| request.references(hits),
+            )
             .await)
     }
 
@@ -537,12 +612,18 @@ impl LanguageServer for IncanLanguageServer {
     ) -> Result<Option<Vec<CallHierarchyItem>>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
-        let Some(occurrence) = self.occurrence_at(uri, position).await else {
+        let Some((occurrence, revision)) = self.occurrence_at(uri, position).await else {
             return Ok(None);
         };
         let ask = GraphRequest::identity_ask("prepare", &occurrence.identity, false);
         Ok(self
-            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.items(hits))
+            .graph_answer(
+                uri,
+                true,
+                Some(revision),
+                move |_| Some(ask),
+                |request, hits| request.items(hits),
+            )
             .await
             .filter(|items| !items.is_empty()))
     }
@@ -562,7 +643,8 @@ impl LanguageServer for IncanLanguageServer {
             .graph_answer(
                 &uri,
                 true,
-                |request| request.item_ask("incoming", &params.item),
+                None,
+                move |request| request.item_ask("incoming", &params.item),
                 |request, calls| request.incoming(calls),
             )
             .await)
@@ -583,7 +665,8 @@ impl LanguageServer for IncanLanguageServer {
             .graph_answer(
                 &uri,
                 true,
-                |request| request.item_ask("outgoing", &params.item),
+                None,
+                move |request| request.item_ask("outgoing", &params.item),
                 |request, calls| request.outgoing(calls),
             )
             .await)
@@ -594,6 +677,9 @@ impl LanguageServer for IncanLanguageServer {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
 
+        if uri.path().ends_with(".rs") {
+            return Ok(self.caller_completions(uri, position).await);
+        }
         let docs = self.documents.read().await;
         let doc = match docs.get(uri) {
             Some(doc) => doc,
@@ -655,8 +741,35 @@ fn item_document(item: &CallHierarchyItem) -> Option<Url> {
 }
 
 impl IncanLanguageServer {
+    /// Complete only a Rust caller namespace. Leave the rest of the Rust document to its own language server.
+    async fn caller_completions(&self, uri: &Url, position: Position) -> Option<CompletionResponse> {
+        let line = line_text_before_cursor(self.caller_documents.read().await.get(uri)?, position);
+        let (library, prefix) = rust_caller_prefix(&line)?;
+        let path = uri.to_file_path().ok()?;
+        let overlay = Arc::clone(&self.overlay);
+        let library = library.to_owned();
+        let names = tokio::task::spawn_blocking(move || overlay.caller(&path, &library))
+            .await
+            .ok()?
+            .ok()?;
+        let documents = self.caller_documents.read().await;
+        if line_text_before_cursor(documents.get(uri)?, position) != line {
+            return None;
+        }
+        let items = names
+            .into_iter()
+            .filter(|name| name.starts_with(prefix))
+            .map(|name| CompletionItem {
+                label: name,
+                detail: Some("Checked Incan caller export".into()),
+                ..CompletionItem::default()
+            })
+            .collect();
+        Some(CompletionResponse::Array(items))
+    }
+
     /// The checked identity under a position of a document.
-    async fn occurrence_at(&self, uri: &Url, position: Position) -> Option<CheckedIdentityOccurrence> {
+    async fn occurrence_at(&self, uri: &Url, position: Position) -> Option<(CheckedIdentityOccurrence, u64)> {
         let documents = self.documents.read().await;
         let document = documents.get(uri)?;
         let offset = position_to_offset(&document.source, position)?;
@@ -667,56 +780,78 @@ impl IncanLanguageServer {
         {
             return None;
         }
-        checked_identity_at_offset(&document.source, &document.checked_identities, offset)
+        let occurrence = checked_identity_at_offset(&document.source, &document.checked_identities, offset)?;
+        Some((occurrence, document.analysis_ticket))
     }
 
-    /// Ask the engine one navigation question for a document, off the async workers, and answer only while the document
-    /// and every open buffer still have the text the answer's ranges describe. A stale answer is dropped; with `warn`,
-    /// the editor is told once for that document version.
+    /// Ask the engine about a pinned live revision. A newer edit, open, or close invalidates the reply.
     async fn graph_answer<T: Send + 'static>(
         &self,
         uri: &Url,
         warn: bool,
-        ask: impl FnOnce(&GraphRequest) -> Option<serde_json::Value>,
+        checked_revision: Option<u64>,
+        ask: impl FnOnce(&GraphRequest) -> Option<serde_json::Value> + Send + 'static,
         answer: impl FnOnce(&GraphRequest, &[serde_json::Value]) -> T + Send + 'static,
     ) -> Option<T> {
-        let request = GraphRequest::for_document(uri, &*self.documents.read().await)?;
-        let ask = ask(&request)?;
-        let profile = Arc::clone(&self.profile);
-        let (request, answered) = tokio::task::spawn_blocking(move || {
-            let hits = engine_overlay::graph(
-                &request.path,
-                &request.source,
-                request.version,
-                &profile,
-                &request.open_sources,
-                ask,
-            )
-            .ok()?;
-            let answered = answer(&request, &hits);
-            Some((request, answered))
+        let live = self.live_documents.read().await;
+        let buffer = live.get(uri)?.clone();
+        if checked_revision.is_some_and(|revision| revision != buffer.revision) {
+            drop(live);
+            if warn {
+                self.warn_stale_graph(uri, buffer.revision).await;
+            }
+            return None;
+        }
+        let snapshot = live.snapshot();
+        drop(live);
+        let overlay = Arc::clone(&self.overlay);
+        let requested_uri = uri.clone();
+        let (snapshot, answered) = tokio::task::spawn_blocking(move || {
+            let request = GraphRequest::for_document(requested_uri, &buffer, &snapshot)?;
+            let ask = ask(&request)?;
+            let hits = overlay
+                .graph(
+                    &request.path,
+                    &request.source,
+                    request.version,
+                    &request.open_sources,
+                    ask,
+                )
+                .ok()?;
+            Some((snapshot, answer(&request, &hits)))
         })
         .await
         .ok()??;
-        let current = GraphRequest::for_document(uri, &*self.documents.read().await)?;
-        if current.version == request.version
-            && current.source == request.source
-            && current.open_sources == request.open_sources
-        {
+        let live = self.live_documents.read().await;
+        if live.is_current(&snapshot) {
             return Some(answered);
         }
+        let revision = live.get(uri)?.revision;
+        drop(live);
         if warn {
-            self.warn_stale_graph(uri, current.version).await;
+            self.warn_stale_graph(uri, revision).await;
         }
         None
     }
 
     /// A declaration's hover with its impact from an export Oven already holds: its references, callers and the modules
     /// they are in. A hover never starts an export, so without one it stays as it is.
-    async fn with_impact(&self, uri: &Url, mut hover: Hover, occurrence: &CheckedIdentityOccurrence) -> Hover {
+    async fn with_impact(
+        &self,
+        uri: &Url,
+        mut hover: Hover,
+        occurrence: &CheckedIdentityOccurrence,
+        revision: u64,
+    ) -> Hover {
         let ask = GraphRequest::impact_ask(&occurrence.identity);
         let counts = self
-            .graph_answer(uri, false, |_| Some(ask), |_, hits| hits.first().cloned())
+            .graph_answer(
+                uri,
+                false,
+                Some(revision),
+                move |_| Some(ask),
+                |_, hits| hits.first().cloned(),
+            )
             .await
             .flatten();
         if let (Some(counts), HoverContents::Markup(markup)) = (counts, &mut hover.contents) {
@@ -731,32 +866,30 @@ impl IncanLanguageServer {
         hover
     }
 
-    /// Whether a call hierarchy item was prepared at another version of its document; the editor is told once.
+    /// Whether a call hierarchy item was prepared at another revision of its document.
     async fn stale_item(&self, uri: &Url, item: &CallHierarchyItem) -> bool {
         let prepared = item
             .data
             .as_ref()
-            .and_then(|data| data.get("documentVersion"))
-            .and_then(serde_json::Value::as_i64);
-        let current = self.documents.read().await.get(uri).map(|document| document.version);
-        let Some(current) = current else {
-            return false;
+            .and_then(|data| data.get("documentRevision"))
+            .and_then(serde_json::Value::as_u64);
+        let live = self.live_documents.read().await;
+        let Some(current) = live.get(uri) else {
+            return true;
         };
-        if prepared == Some(i64::from(current)) {
+        let revision = current.revision;
+        if prepared == Some(revision) {
             return false;
         }
-        self.warn_stale_graph(uri, current).await;
+        drop(live);
+        self.warn_stale_graph(uri, revision).await;
         true
     }
 
-    /// Tell the editor, once per document version, that a navigation answer described older text and was dropped.
-    async fn warn_stale_graph(&self, uri: &Url, version: i32) {
-        let first = self
-            .stale_warnings
-            .lock()
-            .map(|mut warned| warned.insert((uri.clone(), version)))
-            .unwrap_or(false);
-        if first {
+    /// Tell the editor once per live document revision that a navigation answer was stale.
+    async fn warn_stale_graph(&self, uri: &Url, revision: u64) {
+        let mut live = self.live_documents.write().await;
+        if live.warn(uri, revision) {
             let message = format!(
                 "The code graph for {} describes an older buffer; navigation answers again after the document is checked.",
                 uri.path()
@@ -769,34 +902,78 @@ impl IncanLanguageServer {
     async fn private_function_hover(
         &self,
         uri: &Url,
-        ticket: Arc<()>,
+        ticket: u64,
         version: i32,
-        source: String,
+        source: Arc<str>,
         occurrence: CheckedIdentityOccurrence,
     ) -> Option<Hover> {
         let path = uri.to_file_path().ok()?;
-        let profile = Arc::clone(&self.profile);
+        let overlay = Arc::clone(&self.overlay);
         let span = occurrence.span;
         let (source, signature) = tokio::task::spawn_blocking(move || {
             let path = path.canonicalize().unwrap_or(path);
-            let signature =
-                engine_overlay::private_function_signature(&path, &source, version, &profile, span).ok()??;
+            let signature = overlay
+                .private_function_signature(&path, &source, version, span)
+                .ok()??;
             Some((source, signature))
         })
         .await
         .ok()??;
 
         // A newer analysis can invalidate the state while the serialized exchange answers.
-        let tickets = self.analysis_tickets.read().await;
+        let live = self.live_documents.read().await;
         let documents = self.documents.read().await;
         let current = documents.get(uri)?;
-        if !tickets.get(uri).is_some_and(|latest| Arc::ptr_eq(latest, &ticket))
-            || !Arc::ptr_eq(&current.analysis_ticket, &ticket)
+        if !live.get(uri).is_some_and(|latest| latest.revision == ticket)
+            || current.analysis_ticket != ticket
             || current.version != version
             || current.source != source
         {
             return None;
         }
         Some(checked_identity_hover(&current.source, &occurrence, Some(&signature)))
+    }
+}
+
+/// Read the crate and item prefix in a direct or grouped Rust caller import before the cursor.
+fn rust_caller_prefix(line: &str) -> Option<(&str, &str)> {
+    let (owner, tail) = line.rsplit_once("::caller::incan::")?;
+    let library = owner
+        .rsplit(|character: char| !character.is_alphanumeric() && !matches!(character, '_' | ':' | '#'))
+        .next()?
+        .trim_start_matches("::")
+        .trim_start_matches("r#");
+    let prefix = match tail.strip_prefix('{') {
+        Some(group) if !group.contains('}') => group.rsplit(',').next()?.trim_start(),
+        Some(_) => return None,
+        None => tail,
+    }
+    .trim_start_matches("r#");
+    (!library.is_empty()
+        && !library.contains(':')
+        && prefix
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_'))
+    .then_some((library, prefix))
+}
+
+#[cfg(test)]
+mod caller_completion_tests {
+    use super::rust_caller_prefix;
+
+    /// Direct expressions and grouped imports select the same checked caller vocabulary.
+    #[test]
+    fn caller_prefix_tracks_direct_and_grouped_rust_paths() {
+        assert_eq!(
+            rust_caller_prefix("let answer = policy::caller::incan::ev"),
+            Some(("policy", "ev"))
+        );
+        assert_eq!(
+            rust_caller_prefix("use ::policy::caller::incan::{size, ev"),
+            Some(("policy", "ev"))
+        );
+        assert_eq!(rust_caller_prefix("use policy::caller::incan::{"), Some(("policy", "")));
+        assert_eq!(rust_caller_prefix("use policy::caller::incan::{size};"), None);
+        assert_eq!(rust_caller_prefix("let answer = other::incan::ev"), None);
     }
 }

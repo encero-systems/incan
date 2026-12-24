@@ -12,6 +12,8 @@ pub(super) struct RuntimeDependencyContext {
     pub(super) diagnostics: std::sync::Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
     /// Authenticated provider layouts shared by the checked request's dependency passes.
     pub(super) layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
+    /// Implementation ranges selected by the same reached dependency closure.
+    pub(super) checked_callables: incan_frontend::executable_resolution::PublishedCallableRanges,
     pub(super) package: String,
     /// Declaration-only runtime modules that stabilize lowering layouts without becoming dependency roots.
     pub(super) layout_modules: Vec<BodyIrModule>,
@@ -182,10 +184,8 @@ fn bind_runtime_requirement(
     if let Some(identity) = &requirement.canonical {
         return Ok(Some(identity.clone()));
     }
-    let (package, _) = requirement
-        .path
-        .split_once("::")
-        .ok_or("runtime requirement does not name its package")?;
+    let package = incan_lowering::runtime_package(&requirement.path)
+        .ok_or("runtime requirement does not name a selected package")?;
     let binding = loaves
         .runtime_binding(package, &requirement.path)
         .map_err(|error| error.to_string())?;
@@ -446,6 +446,7 @@ fn install_dependency_modules(
         .dependencies
         .layout_admissions
         .extend(resolved.layout_admissions);
+    program.dependencies.checked_callables = resolved.checked_callables;
     program.dependencies.package_versions.extend(resolved.package_versions);
     program.dependencies.diagnostics = std::sync::Arc::new(resolved.diagnostics);
     let original_own = program.own;

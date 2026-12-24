@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use super::thread_safety::{self, StoredField};
 use super::{BTreeMap, HashMap, HashSet, note_named};
 
-/// Record exact defining crates and aliases without inferring ownership from a visible path.
+/// Extract signature and body evidence from the same native definitions.
 pub(super) fn project(
     tcx: TyCtxt<'_>,
     facts: &mut NativeFacts,
@@ -36,21 +36,18 @@ pub(super) fn project(
                 .filter(|item| item.visibility == RustVisibility::Public)
                 .map(|_| *def)
         })
-        .collect();
-    let mut set = DeclarationSet::new(tcx, layouts, bound, exported);
-    set.collect(facts, &mut definitions);
-
-    // ---- Resolve lookup spellings after the native declaration closure settles ----
-    for (path, def) in definitions {
-        if let Some(declaration) = set.native(def) {
-            let selected = binding(tcx, &path, declaration);
-            facts.declarations.insert(path, selected);
-        }
-    }
+        .collect::<HashSet<_>>();
+    let mut set = DeclarationSet::new(tcx, layouts, bound);
+    let mut bodies = BTreeMap::new();
+    set.collect_signatures(facts, &mut definitions, |hash, def| {
+        bodies.insert(hash, (def, exported.contains(&def)));
+    });
+    set.collect_bodies(facts, &mut definitions, bodies);
+    set.bind(facts, definitions);
 }
 
 /// Attach the public spelling of an actual re-export. Internal dependency and storage selectors add no alias.
-fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> NativeDeclaration {
+pub(super) fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> NativeDeclaration {
     if !path.starts_with('\0')
         && rust_thread_safety_owner(path).is_none()
         && let Some((root, _)) = path.split_once("::")
@@ -72,12 +69,6 @@ fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> N
     declaration
 }
 
-/// A pending definition may gain a compile-time use after its signature and optimized body have settled.
-#[derive(Default)]
-struct PendingDeclaration {
-    ctfe: bool,
-}
-
 /// Native evidence retained until each declaration and both body phases have settled.
 struct DefinitionWork {
     key: LibraryDeclarationKey,
@@ -89,7 +80,7 @@ struct DefinitionWork {
 /// The reachability walk owns each layout and body phase once, independently of its public lookup spellings.
 struct DeclarationSet<'tcx> {
     tcx: TyCtxt<'tcx>,
-    frontier: BTreeMap<DefPathHash, (DefId, PendingDeclaration)>,
+    signatures: BTreeMap<DefPathHash, DefId>,
     work: HashMap<DefId, DefinitionWork>,
     keys: HashMap<DefId, Option<LibraryDeclarationKey>>,
     layouts: HashMap<DefId, Vec<StoredField>>,
@@ -98,30 +89,11 @@ struct DeclarationSet<'tcx> {
 }
 
 impl<'tcx> DeclarationSet<'tcx> {
-    /// Seed the walk with source bindings and the checker and layout dependencies they already reached.
-    fn new(
-        tcx: TyCtxt<'tcx>,
-        layouts: HashMap<DefId, Vec<StoredField>>,
-        bound: HashSet<DefId>,
-        exported: HashSet<DefId>,
-    ) -> Self {
-        let frontier = bound
-            .iter()
-            .map(|def| {
-                (
-                    tcx.def_path_hash(*def),
-                    (
-                        *def,
-                        PendingDeclaration {
-                            ctfe: exported.contains(def),
-                        },
-                    ),
-                )
-            })
-            .collect();
+    /// Seed the signature walk with the native definitions selected by source lookups.
+    fn new(tcx: TyCtxt<'tcx>, layouts: HashMap<DefId, Vec<StoredField>>, bound: HashSet<DefId>) -> Self {
         Self {
             tcx,
-            frontier,
+            signatures: bound.iter().map(|&def| (tcx.def_path_hash(def), def)).collect(),
             work: HashMap::new(),
             keys: HashMap::new(),
             layouts,
@@ -138,68 +110,102 @@ impl<'tcx> DeclarationSet<'tcx> {
             .as_ref()
     }
 
-    /// Settle shape and native-body dependencies in stable native identity order.
-    fn collect(&mut self, facts: &mut NativeFacts, bindings: &mut BTreeMap<String, DefId>) {
-        while let Some((_, (def, pending))) = self.frontier.pop_first() {
+    /// Close signature and layout dependencies without querying consumer-observable MIR.
+    fn collect_signatures(
+        &mut self,
+        facts: &mut NativeFacts,
+        bindings: &mut BTreeMap<String, DefId>,
+        mut settled: impl FnMut(DefPathHash, DefId),
+    ) {
+        while let Some((hash, def)) = self.signatures.pop_first() {
             let Some(key) = self.key(def).cloned() else { continue };
-            if !self.work.contains_key(&def) {
-                let mut references = HashSet::new();
-                let fields = self.definition_fields(def, &mut references, facts, bindings, &key);
-                let mut body = BodyEvidence::default();
-                body.set_optimized(self.tcx, def, &mut references);
-                if !self.bound.contains(&def) {
-                    let path = format!("\0private:{}", key.identity);
-                    let item = dependency_description(self.tcx, def, &path, &mut references);
-                    facts.items.insert(path.clone(), item);
-                    bindings.insert(path, def);
-                }
-                self.enqueue(def, &references, false);
-                self.work.insert(
-                    def,
-                    DefinitionWork {
-                        key,
-                        fields,
-                        references,
-                        body,
-                    },
-                );
+            let mut references = HashSet::new();
+            let fields = self.definition_fields(def, &mut references, facts, bindings, &key);
+            if !self.bound.contains(&def) {
+                let path = format!("\0private:{}", key.identity);
+                let item = dependency_description(self.tcx, def, &path, &mut references);
+                facts.items.insert(path.clone(), item);
+                bindings.insert(path, def);
             }
-            if pending.ctfe
+            for &dependency in &references {
+                if dependency != def && !self.work.contains_key(&dependency) {
+                    self.signatures
+                        .entry(self.tcx.def_path_hash(dependency))
+                        .or_insert(dependency);
+                }
+            }
+            self.work.insert(
+                def,
+                DefinitionWork {
+                    key,
+                    fields,
+                    references,
+                    body: BodyEvidence::default(),
+                },
+            );
+            settled(hash, def);
+        }
+    }
+
+    /// Read each observable body once, extending the signature closure for newly discovered private declarations.
+    fn collect_bodies(
+        &mut self,
+        facts: &mut NativeFacts,
+        bindings: &mut BTreeMap<String, DefId>,
+        mut pending: BTreeMap<DefPathHash, (DefId, bool)>,
+    ) {
+        while let Some((hash, (def, ctfe))) = pending.pop_first() {
+            if !self.work.contains_key(&def) {
+                self.signatures.insert(hash, def);
+                self.collect_signatures(facts, bindings, |signature, reached| {
+                    if reached != def {
+                        pending.entry(signature).or_insert((reached, false));
+                    }
+                });
+            }
+            let Some(work) = self.work.get_mut(&def) else { continue };
+            let mut reads = HashSet::new();
+            let mut calls = HashSet::new();
+            if !work.body.optimized_checked {
+                work.body.set_optimized(self.tcx, def, &mut reads);
+            }
+            if (ctfe
                 || matches!(
                     self.tcx.def_kind(def),
                     DefKind::Const { .. } | DefKind::AssocConst { .. }
-                )
+                ))
+                && !work.body.ctfe_checked
             {
-                self.collect_ctfe(def);
+                work.body.set_ctfe(self.tcx, def, &mut reads, &mut calls);
+            }
+            work.references.extend(reads.iter().copied());
+            for dependency in reads {
+                if dependency != def
+                    && !self
+                        .work
+                        .get(&dependency)
+                        .is_some_and(|work| work.body.optimized_checked)
+                {
+                    pending
+                        .entry(self.tcx.def_path_hash(dependency))
+                        .or_insert((dependency, false));
+                }
+            }
+            for call in calls {
+                if call != def && !self.work.get(&call).is_some_and(|work| work.body.ctfe_checked) {
+                    pending.entry(self.tcx.def_path_hash(call)).or_insert((call, false)).1 = true;
+                }
             }
         }
     }
 
-    /// Record transitive compile-time body reads, including private callees of exported const functions.
-    fn collect_ctfe(&mut self, def: DefId) {
-        let Some(work) = self.work.get_mut(&def) else { return };
-        if work.body.ctfe_checked {
-            return;
-        }
-        let mut dependencies = HashSet::new();
-        let mut calls = HashSet::new();
-        work.body.set_ctfe(self.tcx, def, &mut dependencies, &mut calls);
-        work.references.extend(dependencies.iter().copied());
-        self.enqueue(def, &dependencies, false);
-        self.enqueue(def, &calls, true);
-    }
-
-    /// Deduplicate pending work. A CTFE edge can add the one still-missing phase of a settled definition.
-    fn enqueue(&mut self, owner: DefId, references: &HashSet<DefId>, ctfe: bool) {
-        for &def in references {
-            if def == owner || self.work.get(&def).is_some_and(|work| !ctfe || work.body.ctfe_checked) {
-                continue;
+    /// Attach lookup spellings only after the requested evidence settles, without inferring defining ownership.
+    fn bind(&mut self, facts: &mut NativeFacts, definitions: BTreeMap<String, DefId>) {
+        for (path, def) in definitions {
+            if let Some(declaration) = self.native(def) {
+                let selected = binding(self.tcx, &path, declaration);
+                facts.declarations.insert(path, selected);
             }
-            self.frontier
-                .entry(self.tcx.def_path_hash(def))
-                .or_insert_with(|| (def, PendingDeclaration::default()))
-                .1
-                .ctfe |= ctfe;
         }
     }
 
@@ -221,6 +227,7 @@ impl<'tcx> DeclarationSet<'tcx> {
             defining_library: self.tcx.crate_name(def.krate).to_string(),
             alias: None,
             exporting_library: None,
+            signature_digest: None,
             body_digest: work.body.digest(),
             references,
             fields: std::mem::take(&mut work.fields),
@@ -350,6 +357,7 @@ fn associated_body_available(tcx: TyCtxt<'_>, def: DefId) -> bool {
 #[derive(Default)]
 struct BodyEvidence {
     ctfe_checked: bool,
+    optimized_checked: bool,
     ctfe: Option<(&'static [u8], [u8; 16])>,
     optimized: Option<[u8; 16]>,
 }
@@ -357,6 +365,7 @@ struct BodyEvidence {
 impl BodyEvidence {
     /// Follow runtime MIR only where a dependent crate can monomorphize or inline the native body.
     fn set_optimized(&mut self, tcx: TyCtxt<'_>, def: DefId, references: &mut HashSet<DefId>) {
+        self.optimized_checked = true;
         if matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
             && tcx.is_mir_available(def)
             && (tcx.generics_of(def).requires_monomorphization(tcx) || tcx.cross_crate_inlinable(def))

@@ -1,55 +1,54 @@
 //! Lower a program's ordinary bodies, entrypoints, async entries, tests, and Loaf exports.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
-    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, Plan,
-    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
-    unresolved_nominal,
+    AdmittedFunction, AdmittedPlacement, EnumDeclaration, EventPosition, EventReference, ExternalFunction, Function,
+    FunctionSlot, ModelDeclaration, NominalReference, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals,
+    source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, IncanType, SymbolOrigin, canonical_module_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, CompilerNodeId, IncanType, canonical_module_identity, encode_checked_declaration_identity,
 };
-use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
-use crate::async_::{async_entry, async_test_name, boxed_future_constructor, evaluator_name};
-use crate::body_index::BodyIndex;
+use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, async_test_name, declare_async_entry, evaluator_name};
 use crate::body_positions::indexed_body_positions;
-use crate::checked_values::{indexed_location, location};
+use crate::checked_values::{SourcePositions, indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
-use crate::decorator_caches::DecoratorFrame;
+use crate::entry_frames::AsyncRunner;
 use crate::frame_instances::{
-    ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
-    merge_externals, merge_indexed, named_functions,
+    FunctionNames, append_synthesized, frame_name_collision, function_names, named_functions,
 };
-use crate::function_frames::{LoweredFrame, lower_function};
+use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
-use crate::instance_products::{encode_requests, restore_requests};
+use crate::instance_products::restore_requests;
 use crate::lowering::Inventories;
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
-use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
-use crate::plan_indices::table_position;
+use crate::nominal_records::{PositionedPlanFrames, encode_named_scalar, product_nominal_table, sync_carriers};
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions};
-use crate::plan_product_inputs::{
-    ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
-};
+use crate::plan_product_inputs::{ProductInputs, ordinary_product_inputs, producer_generation, recorded_meaning};
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::program_context::ProgramContext;
 
 use crate::resident_products::{FinalizedMember, FinalizedSlots, RestoreInputs};
 use crate::runtime_calls::sealed_runtime_path;
 use crate::scalar_store::{
-    AdmittedPayload, ProductEvent, admitted_function, admitted_payload, event_nodes, event_reference,
-    report_evaluated_scalar_refusal, report_scalar, report_scalar_refusal, retained_scalar, scalar_miss,
+    AdmittedPayload, ProductEvent, admitted_function, admitted_payload, event_nodes, event_reference, publish_record,
+    report_evaluated_scalar_refusal, report_retained_scalar, report_scalar_product, report_scalar_refusal,
+    restore_keyed_product,
 };
 use crate::trace_channel::{emit, frame_product, tracing_products};
 use crate::traits::is_lazy_method_body;
 use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
+
+#[path = "program_entry_selection.rs"]
+mod selection;
+pub(crate) use selection::{PlanEntries, TestEntryAbi};
 
 #[path = "program_modules.rs"]
 pub(crate) mod modules;
@@ -92,7 +91,8 @@ pub fn no_emitted_frames() -> EmittedFrames {
 /// Lower selected source frames in module order, retaining synthesized callees and checked instance requests.
 ///
 /// The reference lowers contiguous module ranges in parallel and merges them in module order, falling back to this
-/// order whenever a worker admitted its own carrier; both produce this serial result.
+/// order whenever a worker admitted its own carrier. Checked links keep the layout address stable, while the
+/// full link domain governs admission of products that read native values.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_ordinary_bodies(
     context: &BodyIrModule,
@@ -107,26 +107,30 @@ pub fn lower_ordinary_bodies(
     inventories: &mut Inventories,
     emitted_frames: &mut EmittedFrames,
     unions: &[IncanType],
-    trace: bool,
     scalar_products: Option<String>,
     scalar_bodies: &BTreeMap<CompilerNodeId, String>,
     record_report: Option<&str>,
     admitted_records: &mut PlanAdmissions,
+    checked_links: &BTreeSet<String>,
+    linked: Arc<BTreeSet<String>>,
 ) -> Result<(), crate::LoweringError> {
     let directory = scalar_products.as_deref();
     let mut keyed = KeyedProducts {
         directory,
+        staged: directory
+            .map(|path| admitted_records.staged(Path::new(path)).cloned())
+            .transpose()?,
         admitted: scalar_bodies,
         report: record_report,
         generation: producer_generation(directory),
         nominals: product_nominal_table(program, intrinsics, directory),
-        linked: linked_crates(context),
+        linked,
     };
     let module_bodies = program.body_indices.modules()?;
+    let test_names = tests.iter().map(String::as_str).collect();
     let mut names = function_names();
-    let mut signatures = external_index();
     let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
-        .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
+        .then(|| ModuleContext::new(inventories, context, &keyed, checked_links, program.overflow_checks))
         .flatten();
     let mut routes =
         (kind == "program" && std::env::var_os("INCAN_NATIVE_TIMING").is_some()).then(ModuleRoutes::default);
@@ -143,16 +147,14 @@ pub fn lower_ordinary_bodies(
         .settle(
             context,
             program,
-            tests,
+            &test_names,
             intrinsics,
             inventories,
             emitted_frames,
             unions,
-            trace,
             layout.as_mut(),
             &mut keyed,
             &mut names,
-            &mut signatures,
             admitted_records,
         )?;
         if let Some(routes) = &mut routes {
@@ -205,17 +207,11 @@ impl<'a> ModuleRoutes<'a> {
 }
 
 /// Match a positioned Plan page to the exact content and event census selected for its owner.
-fn selected_positioned_page(admitted: &PlanAdmissions, owner: &str, page: &ModulePage) -> bool {
-    page.positioned_content().is_some_and(|content| {
-        admitted
-            .selection()
-            .and_then(|selection| selection.module(owner))
-            .is_some_and(|selected| {
-                selected.positioned
-                    && selected.digest == hex::encode(content)
-                    && usize::try_from(selected.count).ok() == Some(page.events.len())
-            })
-    })
+pub(crate) fn selected_positioned_page(admitted: &PlanAdmissions, owner: &str, page: &ModulePage) -> bool {
+    admitted
+        .selection()
+        .and_then(|selection| selection.module(owner))
+        .is_some_and(|selected| selected.positioned && page.matches_selection(selected))
 }
 
 /// Lower and settle each ordinary frame in the module in checked order.
@@ -225,19 +221,16 @@ fn lower_ordinary_module_frames(
     program: &ProgramContext,
     positions: &[usize],
     frame: &FrameSource<'_>,
-    owner: &str,
     kind: &str,
     is_entry_module: bool,
-    tests: &[String],
+    tests: &HashSet<&str>,
     intrinsics: &mut Vec<EnumDeclaration>,
     inventories: &mut Inventories,
     emitted_frames: &mut EmittedFrames,
     unions: &[IncanType],
-    trace: bool,
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
     names: &mut FunctionNames,
-    signatures: &mut ExternalIndex,
 ) -> Result<usize, crate::LoweringError> {
     let mut ordinary = 0;
     for &position in positions {
@@ -246,53 +239,30 @@ fn lower_ordinary_module_frames(
             continue;
         }
         ordinary += 1;
-        let restored_before = admission.restored.len();
-        let (function, runtime, pending, synthesized) =
-            lower_ordinary_frame(context, program, body, unions, frame, intrinsics, keyed, admission)
-                .map_err(|refusal| refusal.in_frame(&body.name, frame.file))?;
-        // Only a body that took the keyed route was lowered or looked up; a restored body is not traced.
-        if trace && admission.restored.len() == restored_before {
-            emit(
-                "lowering",
-                "INCAN_TRACE_LOWERING",
-                &format!("lowering: body {owner} {} {}", body.name, body.span.start),
-            );
-        }
-        merge_instance_requests(&mut inventories.instances, &pending);
+        let wrappers = AsyncWrapperSelection::new(context, body, kind, is_entry_module, tests);
+        let (function, runtime, pending, synthesized, prepared) = lower_ordinary_frame(
+            context, program, body, unions, frame, intrinsics, keyed, admission, &wrappers,
+        )
+        .map_err(|refusal| refusal.in_frame(&body.name, frame.file))?;
+        merge_instance_requests(&mut inventories.instances, pending);
         if let Some(&existing) = named_functions(names, &inventories.functions, &function.name).first() {
             return Err(frame_name_collision(&inventories.functions[existing], &function).into());
         }
-        let function_position = inventories.functions.len();
+        let wrappers = prepared.unwrap_or_else(|| wrappers.prepare(AsyncEvaluator::from(&*function), intrinsics));
         inventories.functions.push(function);
-        if kind == "library" && body.is_async {
-            let function = &inventories.functions[function_position];
-            inventories.functions.push(
-                boxed_future_constructor(
-                    function_name(context, body),
-                    incan_mir_plan_native::CalleeKind::Planned(function.name.clone()),
-                    function
-                        .parameters
-                        .iter()
-                        .map(|parameter| parameter.ty.clone())
-                        .collect(),
-                    function.return_type.clone(),
-                    function.span.clone(),
-                )?
-                .into(),
-            );
+        if let Some(constructor) = wrappers.export {
+            inventories.functions.push(constructor.lower().into());
         }
         emitted_frames.record(body, position);
         let helper_count = synthesized.len();
         append_synthesized(&mut inventories.functions, names, synthesized)?;
-        append_async_entry(
-            context,
-            body,
-            function_position,
-            is_entry_module,
-            tests,
-            intrinsics,
-            inventories,
-        )?;
+        if let Some(entry) = wrappers.entry {
+            let (runner, constructor) = entry?;
+            let runtime = runner.external().clone();
+            inventories.functions.push(runner.lower()?.into());
+            inventories.functions.push(constructor.lower().into());
+            inventories.merge_externals(vec![runtime])?;
+        }
         append_generator_constructor(
             &program.constructors,
             &mut inventories.functions,
@@ -308,7 +278,7 @@ fn lower_ordinary_module_frames(
         {
             admission.module_effects = None;
         }
-        merge_indexed(&mut inventories.externals, signatures, runtime)?;
+        inventories.merge_externals(runtime)?;
     }
     Ok(ordinary)
 }
@@ -317,20 +287,23 @@ fn lower_ordinary_module_frames(
 /// the records report, the producer profile and the unit's described declaration tables.
 pub struct KeyedProducts<'a> {
     pub directory: Option<&'a str>,
+    pub(crate) staged: Option<Arc<crate::plan_modules::StagedFrames>>,
     pub admitted: &'a BTreeMap<CompilerNodeId, String>,
     pub report: Option<&'a str>,
     pub generation: Option<String>,
     pub nominals: UnitNominals,
-    /// The crates the unit links; a restored product names functions of no other crate.
-    pub linked: BTreeSet<String>,
+    /// The link domain a restored product can name in its native functions and values.
+    pub linked: Arc<BTreeSet<String>>,
 }
 
 /// The source text and file an ordinary frame lowers in.
 pub struct FrameSource<'a> {
     pub source: &'a str,
     pub file: &'a str,
-    /// Positioned frame facts from this exact selected namespace.
-    witnesses: &'a [PlanFrameWitness],
+    /// Shared line offsets for both replayed positions and freshly lowered frames.
+    locations: SourcePositions<'a>,
+    /// The frames that the graph, or else the unit itself, knows by meaning and node places.
+    witnesses: PositionedPlanFrames<'a>,
 }
 
 /// One located frame and the checked facts the selected function can use to restore its positions.
@@ -343,7 +316,7 @@ struct FramePlacement<'a> {
 impl FrameSource<'_> {
     /// Prefer the independently selected positions. A source without a stored projection supplies its live frame.
     fn placement(&self, body: &Body, lines: &[i64], deferred: bool) -> Result<FramePlacement<'_>, String> {
-        if let Some(recorded) = plan_frame_witness(self.witnesses, &body.direct_call_id) {
+        if let Some(recorded) = self.witnesses.get(&body.direct_call_id) {
             return Ok(FramePlacement {
                 span: source_span(self.file, recorded.line, recorded.column),
                 nodes: (!lines.is_empty()).then_some(Cow::Borrowed(recorded.positions.as_slice())),
@@ -397,7 +370,7 @@ impl ModuleAdmission<'_> {
         });
         self.products.push(member.product.clone());
         frame_product("direct", "ordinary", &frame_label(body));
-        Some((slot.clone(), runtime.clone(), Vec::new(), Vec::new()))
+        Some((slot.clone(), runtime.clone(), Vec::new(), Vec::new(), None))
     }
 
     /// Authorize compact publication only with a complete unplaced roster and authenticated backing bytes.
@@ -442,7 +415,13 @@ impl ModuleAdmission<'_> {
     }
 }
 
-type OrdinaryFrame = (FunctionSlot, Vec<ExternalFunction>, Vec<Instance>, Vec<Function>);
+type OrdinaryFrame = (
+    FunctionSlot,
+    Vec<ExternalFunction>,
+    Vec<Instance>,
+    Vec<Function>,
+    Option<AsyncWrappers>,
+);
 
 /// Lend positioned slots only after every current ordinary body matches the authenticated retained roster.
 fn positioned_slots(
@@ -466,8 +445,10 @@ fn positioned_slots(
             continue;
         }
         let reads = keyed.admitted.get(&body.direct_call_id)?;
-        let identity = body.canonical.as_ref().map(encode_incan_symbol_identity)?;
-        let placement = frame.placement(body, &[], program.recorded.is_deferred(body)).ok()?;
+        let identity = body.canonical.as_ref().map(encode_checked_declaration_identity)?;
+        let placement = frame
+            .placement(body, &[], program.recorded.is_deferred(body).ok()?)
+            .ok()?;
         let name = evaluator_name(context, body);
         let inputs = RestoreInputs {
             frame: &name,
@@ -534,6 +515,7 @@ fn lower_ordinary_frame(
     intrinsics: &mut Vec<EnumDeclaration>,
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
+    wrappers: &AsyncWrapperSelection,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
     if let Some(lent) = admission.lend_positioned(body) {
         return Ok(lent);
@@ -574,7 +556,7 @@ fn lower_ordinary_frame(
         let witness = &inputs.key;
         let positions = &inputs.positions;
         sync_carriers(&mut keyed.nominals, intrinsics);
-        if let Some((function, runtime, references, frames, encoded)) = retained_scalar(
+        let verdict = restore_keyed_product(
             directory,
             witness,
             &keyed.nominals,
@@ -582,39 +564,36 @@ fn lower_ordinary_frame(
             Some(context),
             Some(&inputs.span),
             positions,
-        ) && let Some(requests) = restore_requests(&encoded, context, Some(program))
-        {
-            if let Some(effects) = &mut admission.module_effects {
-                effects.note_requests(&encoded);
-                let selected: Vec<_> = references.iter().map(event_reference).collect();
-                effects.note_member(&function, &frames, &selected);
+        );
+        let reason = match verdict {
+            Ok(((function, runtime, references, frames, encoded), capture)) => {
+                if let Some(requests) = restore_requests(&encoded, context, Some(program)) {
+                    if let Some(effects) = &mut admission.module_effects {
+                        effects.note_requests(&encoded);
+                        let selected: Vec<_> = references.iter().map(event_reference).collect();
+                        effects.note_member(&function, &frames, &selected);
+                    }
+                    report_retained_scalar(
+                        keyed.report,
+                        &owner.event(
+                            directory,
+                            witness,
+                            &function.name,
+                            true,
+                            runtime.len(),
+                            &references,
+                            positions,
+                        ),
+                        capture,
+                    )?;
+                    frame_product("reused", "ordinary", &frame_label(body));
+                    return Ok((function.into(), runtime, requests, frames, None));
+                }
+                Cow::Borrowed("a generic instance it requests is gone")
             }
-            report_scalar(
-                keyed.report,
-                &owner.event(
-                    directory,
-                    witness,
-                    &function.name,
-                    true,
-                    runtime.len(),
-                    &references,
-                    positions,
-                ),
-            )?;
-            frame_product("reused", "ordinary", &frame_label(body));
-            return Ok((function.into(), runtime, requests, frames));
-        }
-        // A witnessed body is lowered again although it may have a kept product: name why the product did not fit.
+            Err(reason) => reason,
+        };
         if tracing_products() {
-            let reason = scalar_miss(
-                directory,
-                witness,
-                &keyed.nominals,
-                &keyed.linked,
-                context,
-                Some(&inputs.span),
-                positions,
-            );
             frame_product("unreused", "ordinary", &format!("{} {reason}", frame_label(body)));
         }
     }
@@ -630,6 +609,7 @@ fn lower_ordinary_frame(
         inputs.as_ref(),
         NamespaceBodyDemand::OrdinaryFrame { page_miss },
         admission.module_effects.as_mut(),
+        wrappers,
     )
 }
 
@@ -647,91 +627,112 @@ fn lower_fresh_ordinary_frame(
     inputs: Option<&ProductInputs<'_>>,
     demand: NamespaceBodyDemand,
     effects: Option<&mut modules::ModuleEffects>,
+    wrappers: &AsyncWrapperSelection,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
-    let executable = program.recorded.executable(body, demand)?;
     let attempt = enter_producer(
         "compiler",
         "plan-function",
         &owner.identity,
         &format!("body:{}", body.name),
     );
-    let lowered = lower_function(
-        context,
+    let prepared = FrameSelection {
+        module: context,
         program,
-        &executable,
+        body,
         unions,
-        frame.source,
-        frame.file,
-        intrinsics,
-        &[],
-        DecoratorFrame::Normal,
-    )?;
+        file: frame.file,
+        type_arguments: &[],
+        role: crate::decorator_caches::DecoratorFrame::Normal,
+    }
+    .prepare_at(frame.locations.shared(), intrinsics);
+    let wrapper_declarations = prepared
+        .async_evaluator()
+        .map(|evaluator| wrappers.prepare(evaluator, intrinsics));
+    let (function, runtime, pending, synthesized) = prepared.open(demand)?.lower(intrinsics)?;
     finish_producer(attempt, "produced");
     record_lowered_ordinary(
         body,
-        &lowered,
+        (&function, &runtime, &synthesized),
+        pending.encode(context, program),
         intrinsics,
-        keyed,
+        ProductWriter {
+            directory: keyed.directory,
+            report: keyed.report,
+            nominals: &mut keyed.nominals,
+        },
         owner,
         inputs,
-        (context, program),
         effects,
     )?;
-    let (function, runtime, pending, synthesized) = lowered;
-    Ok((function.into(), runtime, pending, synthesized))
+    Ok((
+        function.into(),
+        runtime,
+        pending.instances,
+        synthesized,
+        wrapper_declarations,
+    ))
 }
 
-/// Retain the keyed product of a fresh ordinary frame and report its disposition.
-fn record_lowered_ordinary(
+/// Retain the keyed product of a fresh ordinary frame and report its disposition. Return whether it was retained.
+pub(crate) fn record_lowered_ordinary(
     body: &Body,
-    lowered: &LoweredFrame,
+    (function, runtime, synthesized): (&Function, &[ExternalFunction], &[Function]),
+    requests: Result<Vec<Vec<u8>>, String>,
     intrinsics: &[EnumDeclaration],
-    keyed: &mut KeyedProducts<'_>,
+    writer: ProductWriter<'_>,
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
-    (context, program): (&BodyIrModule, &ProgramContext),
     effects: Option<&mut modules::ModuleEffects>,
-) -> Result<(), String> {
-    let (function, runtime, pending, synthesized) = lowered;
+) -> Result<bool, String> {
     let mut kept = false;
-    match encode_requests(pending, context, program) {
+    match requests {
         Ok(requests) => {
-            if let (Some(directory), Some(inputs)) = (keyed.directory, inputs) {
+            if let Some(inputs) = inputs
+                && (writer.directory.is_some() || writer.report.is_some())
+            {
                 let witness = &inputs.key;
                 let positions = &inputs.positions;
-                sync_carriers(&mut keyed.nominals, intrinsics);
+                sync_carriers(writer.nominals, intrinsics);
                 // The ordinary compiler already has its complete lowered function. Record the optional product's
                 // refusal without changing that ordinary verdict.
-                match retain_named_scalar(
-                    directory,
-                    witness,
+                let encoded = encode_named_scalar(
                     function,
                     runtime,
-                    &keyed.nominals,
+                    writer.nominals,
+                    witness,
                     positions,
                     synthesized,
                     &requests,
-                ) {
-                    Ok(references) => {
+                )
+                .and_then(|(references, encoded)| {
+                    if let Some(directory) = writer.directory {
+                        publish_record(directory, witness, &encoded)?;
+                    }
+                    Ok((references, encoded))
+                });
+                match encoded {
+                    Ok((references, encoded)) => {
                         kept = true;
                         if let Some(effects) = effects {
                             effects.note_requests(&requests);
                             let selected: Vec<_> = references.iter().map(event_reference).collect();
                             effects.note_member(function, synthesized, &selected);
                         }
-                        let event = owner.event(
-                            directory,
-                            witness,
-                            &function.name,
-                            false,
-                            runtime.len(),
-                            &references,
-                            positions,
-                        );
-                        report_scalar(keyed.report, &event)?;
+                        if let Some(report) = writer.report {
+                            let event = owner.event(
+                                writer.directory.unwrap_or_default(),
+                                witness,
+                                &function.name,
+                                false,
+                                runtime.len(),
+                                &references,
+                                positions,
+                            );
+                            report_scalar_product(report, &event, encoded)?;
+                        }
                     }
                     Err(reason) => report_evaluated_scalar_refusal(
-                        keyed.report,
+                        writer.report,
                         &owner.identity,
                         &function.name,
                         &reason,
@@ -742,26 +743,41 @@ fn record_lowered_ordinary(
         }
         Err(reason) => {
             if let Some(inputs) = inputs {
-                report_evaluated_scalar_refusal(keyed.report, &owner.identity, &function.name, &reason, &inputs.key)?;
+                report_evaluated_scalar_refusal(writer.report, &owner.identity, &function.name, &reason, &inputs.key)?;
             }
         }
     }
     if inputs.is_some() {
         frame_product(if kept { "lowered" } else { "unkept" }, "ordinary", &frame_label(body));
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// Exact named table and output request shared by the positioned and checked native product producers.
+pub(crate) struct ProductWriter<'a> {
+    /// Writable shared cache directory when the request uses one. Checked receipts publish through their report.
+    pub(crate) directory: Option<&'a str>,
+    pub(crate) report: Option<&'a str>,
+    pub(crate) nominals: &'a mut UnitNominals,
 }
 
 /// The owner a records request reports an ordinary frame's event under: its stable declaration identity and declaring
 /// module, so Bakery can fold a module's events into one record. Without a records request both stay empty.
-struct RecordOwner {
-    identity: String,
-    module: String,
+pub(crate) struct RecordOwner {
+    /// The stable declaration identity named in the owner's report event.
+    pub(crate) identity: String,
+    /// The checked module that can lend an existing product to this owner.
+    pub(crate) module: String,
 }
 
 impl RecordOwner {
     /// Name the frame's owner, reporting a body without a stable identity or without a complete checker witness.
-    fn of(context: &BodyIrModule, body: &Body, report: Option<&str>, witnessed: bool) -> Result<Self, String> {
+    pub(crate) fn of(
+        context: &BodyIrModule,
+        body: &Body,
+        report: Option<&str>,
+        witnessed: bool,
+    ) -> Result<Self, String> {
         let mut owner = RecordOwner {
             identity: String::new(),
             module: String::new(),
@@ -778,7 +794,7 @@ impl RecordOwner {
             )?,
             Some(identity) => {
                 owner.module = body_module_identity(body)?;
-                owner.identity = encode_incan_symbol_identity(identity);
+                owner.identity = encode_checked_declaration_identity(identity);
             }
         }
         if !witnessed {
@@ -794,7 +810,7 @@ impl RecordOwner {
 
     /// The event of one keyed product of this owner.
     #[allow(clippy::too_many_arguments)]
-    fn event<'a>(
+    pub(crate) fn event<'a>(
         &'a self,
         products: &'a str,
         inputs: &'a [String],
@@ -846,22 +862,24 @@ fn restore_admitted(
         return Admission::NoEvent;
     }
     let name = evaluator_name(context, body);
-    let Some(selected) = admission.page.event(&name) else {
-        return Admission::NoEvent;
-    };
     let current_identity = body
         .canonical
         .as_ref()
-        .map(encode_incan_symbol_identity)
+        .map(encode_checked_declaration_identity)
         .unwrap_or_default();
-    // A physical-symbol fallback has no independent stable owner to carry across a rename or move.
-    if selected.identity == selected.symbol && selected.symbol != current_identity {
-        return Admission::Missed("its physical symbol changed");
-    }
+    let selected = match admission.page.select_event(&name, &current_identity) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return Admission::NoEvent,
+        Err(reason) => return Admission::Missed(reason),
+    };
     let Some(reads) = keyed.admitted.get(&body.direct_call_id) else {
         return Admission::Missed("the checker supplied no witness for it");
     };
-    let Ok(placement) = frame.placement(body, admission.placement_lines, program.recorded.is_deferred(body)) else {
+    let Ok(placement) = program
+        .recorded
+        .is_deferred(body)
+        .and_then(|deferred| frame.placement(body, admission.placement_lines, deferred))
+    else {
         return Admission::Missed("its checked Plan placement cannot be established");
     };
     let span = &placement.span;
@@ -879,9 +897,8 @@ fn restore_admitted(
         positions: current,
     };
     let restored = admission.page.restored(&inputs, || {
-        let event = admission.page.event_view(&name).ok_or("its page event is gone")?;
         admitted_payload(
-            &event,
+            &selected,
             span,
             &name,
             program.overflow_checks,
@@ -896,19 +913,12 @@ fn restore_admitted(
         Err(reason) => return Admission::Missed(reason),
     };
     let (placed, encoded, previous) = (&payload.function, &payload.requests, &payload.event);
-    if previous.key != selected.key
-        || previous.function != selected.function
-        || previous.identity != selected.symbol
-        || !admission.page.owns_event(&previous.module)
-    {
-        return Admission::Missed("its page entry names another event");
-    }
     let Some(resolved) = resolve_nominals(placed.nominals(), &keyed.nominals) else {
         return Admission::Missed(
             unresolved_nominal(placed.nominals(), &keyed.nominals).unwrap_or("a declaration it names does not resolve"),
         );
     };
-    let Some(restored) = admitted_function(placed, &resolved, &keyed.linked, context) else {
+    let Ok(restored) = admitted_function(placed, &resolved, &keyed.linked, context) else {
         return Admission::Missed("its product does not restore at the resolved declarations");
     };
     let Some(requests) = restore_requests(encoded, context, Some(program)) else {
@@ -918,20 +928,9 @@ fn restore_admitted(
     let moved =
         current_identity != previous.identity || references != previous.references || !payload.coordinates_match;
     // A moved function's note names its nodes: the body's current ones, or those its page event recorded.
-    let placement = if moved {
-        let nodes = match current {
-            Some(positions) => event_nodes(positions),
-            None => match recorded_nodes(admission.page, &name) {
-                Some(nodes) => nodes,
-                None => return Admission::Missed("its page event does not decode"),
-            },
-        };
-        Some(AdmittedPlacement {
-            key: previous.key.clone(),
-            positions: nodes,
-        })
-    } else {
-        None
+    let placement = match restored_event_placement(admission.page, &name, &previous.key, current, moved) {
+        Ok(placement) => placement,
+        Err(reason) => return Admission::Missed(reason),
     };
     admission.report_product(&payload, &restored.slot, &restored.frames, &references);
     if admission.seeding && !moved && restored.slot.future_callee.is_none() && requests.is_empty() {
@@ -951,7 +950,28 @@ fn restore_admitted(
         references,
         placement,
     });
-    Admission::Restored((restored.slot, restored.runtime, requests, restored.frames))
+    Admission::Restored((restored.slot, restored.runtime, requests, restored.frames, None))
+}
+
+/// Describe placement only when the restored product differs from its stored coordinates.
+fn restored_event_placement(
+    page: &ModulePage,
+    name: &str,
+    key: &str,
+    current: Option<&[(i64, i64)]>,
+    moved: bool,
+) -> Result<Option<AdmittedPlacement>, &'static str> {
+    if !moved {
+        return Ok(None);
+    }
+    let positions = match current {
+        Some(positions) => event_nodes(positions),
+        None => recorded_nodes(page, name).ok_or("its page event does not decode")?,
+    };
+    Ok(Some(AdmittedPlacement {
+        key: key.to_owned(),
+        positions,
+    }))
 }
 
 /// The node positions the page event of `function` recorded, read from this request's page.
@@ -1017,24 +1037,13 @@ fn validate_retained_entry_body(context: &BodyIrModule, identity: &CanonicalSymb
     Ok(false)
 }
 
-/// Keep the unit's checked selector order while resolving canonical entries to their native wrappers.
-fn selected_program_entries(context: &BodyIrModule, bodies: &BodyIndex) -> Result<Vec<String>, String> {
-    let mut entries = Vec::new();
-    for identity in &context.program_entrypoints {
-        match bodies
-            .positions(identity)
-            .first()
-            .and_then(|position| context.bodies.get(*position))
-        {
-            Some(body) => entries.push(function_name(context, body)),
-            None => return Err("selected program entry has no retained body".into()),
-        }
-    }
-    Ok(entries)
-}
-
 /// The native function that runs an async body under the executor: `main`, or a collected test's wrapper.
-fn async_entry_name(context: &BodyIrModule, body: &Body, in_entry: bool, tests: &[String]) -> Option<String> {
+pub(crate) fn async_entry_name(
+    context: &BodyIrModule,
+    body: &Body,
+    in_entry: bool,
+    tests: &HashSet<&str>,
+) -> Option<String> {
     if !body.is_async {
         return None;
     }
@@ -1042,221 +1051,53 @@ fn async_entry_name(context: &BodyIrModule, body: &Body, in_entry: bool, tests: 
     if is_program_entry(context, body) {
         return Some(native);
     }
-    if in_entry && tests.contains(&body.name) {
+    if in_entry && tests.contains(body.name.as_str()) {
         return Some(async_test_name(&native));
     }
     None
 }
 
-/// Add the native function that runs an async `main` or collected async test, when the body is one.
-fn append_async_entry(
-    context: &BodyIrModule,
-    body: &Body,
-    function_position: usize,
-    in_entry: bool,
-    tests: &[String],
-    intrinsics: &mut Vec<EnumDeclaration>,
-    inventories: &mut Inventories,
-) -> Result<(), String> {
-    if let Some(entry_name) = async_entry_name(context, body, in_entry, tests) {
-        let function = &inventories.functions[function_position];
-        let (entry_function, entry_constructor, entry_runtime) =
-            async_entry(context, function, intrinsics, &entry_name)?;
-        inventories.functions.push(entry_function.into());
-        inventories.functions.push(entry_constructor.into());
-        merge_externals(&mut inventories.externals, vec![entry_runtime])?;
-    }
-    Ok(())
+/// Checked roles that require an extra native declaration around an async evaluator.
+struct AsyncWrapperSelection {
+    export: Option<String>,
+    entry: Option<String>,
 }
 
-/// The few selected source names a complete native Plan needs after releasing its checked context.
-pub(crate) struct PlanEntries<'a> {
-    tests: Vec<SelectedTest<'a>>,
-    programs: Result<Option<Vec<String>>, String>,
+type AsyncEntry = (AsyncRunner, BoxedFutureDeclaration);
+
+/// Entries are committed in their original positions, so an earlier frame refusal still wins.
+struct AsyncWrappers {
+    export: Option<BoxedFutureDeclaration>,
+    entry: Option<Result<AsyncEntry, String>>,
 }
 
-/// One requested test name and the ordered authored frames under that name in its declaring module.
-struct SelectedTest<'a> {
-    name: &'a str,
-    frames: Vec<(String, String)>,
-}
-
-impl<'a> PlanEntries<'a> {
-    /// Select entry frames by checked owner and keep only their native names across the Plan fold.
-    pub(crate) fn select(
-        context: &BodyIrModule,
-        bodies: &BodyIndex,
-        entry_owner: &str,
-        kind: &str,
-        tests: &'a [String],
-    ) -> Result<Self, String> {
-        let positions = bodies.modules()?.get(entry_owner).map_or(&[][..], Vec::as_slice);
-        let frames = positions.iter().map(|position| &context.bodies[*position]);
-        let tests = tests
-            .iter()
-            .map(|name| SelectedTest {
-                name,
-                frames: frames
-                    .clone()
-                    .filter(|body| body.name == *name)
-                    .map(|body| (function_name(context, body), evaluator_name(context, body)))
-                    .collect(),
-            })
-            .collect();
-        let programs = if kind != "program" {
-            Ok(Some(Vec::new()))
-        } else if frames.clone().any(|body| is_program_entry(context, body)) {
-            selected_program_entries(context, bodies).map(Some)
-        } else if frames.clone().any(|body| body.name == "main") {
-            Err("unsupported Body IR selected main representation".into())
-        } else {
-            Ok(None)
-        };
-        Ok(Self { tests, programs })
+impl AsyncWrapperSelection {
+    /// Select wrapper names using the unit and checked source roles.
+    fn new(context: &BodyIrModule, body: &Body, kind: &str, in_entry: bool, tests: &HashSet<&str>) -> Self {
+        Self {
+            export: async_export_name(context, body, kind),
+            entry: async_entry_name(context, body, in_entry, tests),
+        }
     }
 
-    /// Bind the selected names to their finalized native signatures and retain a complete program when present.
-    pub(crate) fn apply(self, mut plan: Plan) -> Result<Option<Plan>, String> {
-        plan.tests = collected_test_entries(&self.tests, &plan.functions, &plan.enums)?;
-        let Some(programs) = self.programs? else {
-            return Ok(None);
-        };
-        plan.programs = programs;
-        Ok(Some(plan))
+    /// Use one evaluator ABI for fresh or admitted frames. Helper generation never reads its locals or blocks.
+    fn prepare(&self, evaluator: AsyncEvaluator<'_>, intrinsics: &[EnumDeclaration]) -> AsyncWrappers {
+        AsyncWrappers {
+            export: self
+                .export
+                .as_ref()
+                .map(|name| evaluator.exported_constructor(name.clone())),
+            entry: self
+                .entry
+                .as_ref()
+                .map(|name| declare_async_entry(evaluator, intrinsics, name)),
+        }
     }
 }
 
-/// Resolve zero-argument tests returning None or Result[None, E]; rustc's test harness reports Err as failure.
-fn collected_test_entries(
-    tests: &[SelectedTest<'_>],
-    functions: &[FunctionSlot],
-    enums: &[EnumDeclaration],
-) -> Result<Vec<String>, String> {
-    let mut entries = Vec::new();
-    for SelectedTest { name, frames } in tests {
-        let mut found = false;
-        for (native, evaluator) in frames {
-            for function in functions {
-                if function.name != *evaluator {
-                    continue;
-                }
-                if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums) {
-                    return Err(format!(
-                        "unsupported test signature for {name}: requires () -> None or Result[None, E]"
-                    ));
-                }
-                if function.is_async {
-                    entries.push(async_test_name(native));
-                } else {
-                    entries.push(native.clone());
-                }
-                found = true;
-            }
-        }
-        if !found {
-            return Err(format!("unsupported collected test body {name}"));
-        }
-    }
-    Ok(entries)
-}
-
-/// Admit unit success values against the final native enum table.
-fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
-    if *ty == PlanType::Unit {
-        return true;
-    }
-    let PlanType::Enum(owner, _) = ty else {
-        return false;
-    };
-    let Some(declaration) = enums.get(table_position(*owner)) else {
-        return false;
-    };
-    if declaration.carrier != Carrier::Result || declaration.variants.len() != 2 {
-        return false;
-    }
-    declaration.variants[0].fields == [PlanType::Unit] && declaration.variants[1].fields.len() == 1
-}
-
-/// Export every body and type a Loaf compiles at its crate root, under the encoding of its canonical identity.
-///
-/// A checked inherited receiver has its own compiled ABI identity. Other bodies emitted in several frames under
-/// one identity have no single item. Generic nominal exports name their retained templates.
-pub fn loaf_exports(
-    context: &BodyIrModule,
-    emitted: &[usize],
-    declarations: &BodyIrModule,
-    templates: &[GenericModelDeclaration],
-    enum_templates: &[GenericEnumDeclaration],
-) -> Vec<PlanExport> {
-    let mut exports: Vec<PlanExport> = Vec::new();
-    let mut ambiguous: Vec<String> = Vec::new();
-    let derived_receivers: std::collections::BTreeMap<_, _> = context
-        .nominal_declarations
-        .iter()
-        .filter(|owner| owner.class_inheritance.is_some() && owner.type_parameters.is_empty())
-        .map(|owner| (owner.name.as_str(), owner))
-        .collect();
-    for position in emitted {
-        let body = &context.bodies[*position];
-        if let Some(identity) = &body.canonical
-            && is_package_identity(identity)
-        {
-            let receiver = body.locals.first().and_then(|local| match (&local.origin, &local.ty) {
-                (incan_semantics_core::body_ir::LocalOrigin::Receiver { .. }, IncanType::Named(name)) => {
-                    derived_receivers.get(name.as_str())
-                }
-                _ => None,
-            });
-            let derived = receiver
-                .map(|owner| incan_semantics_core::body_ir::class_callable_identity(&owner.canonical, identity));
-            let name = encode_incan_symbol_identity(derived.as_ref().unwrap_or(identity));
-            if exports.iter().any(|export| export.name == name) {
-                ambiguous.push(name);
-            } else {
-                exports.push(PlanExport {
-                    name,
-                    path: format!("crate::{}", function_name(context, body)),
-                });
-            }
-        }
-    }
-    for declaration in &declarations.nominal_declarations {
-        if !declaration.type_parameters.is_empty()
-            && !templates.iter().any(|template| template.name == declaration.name)
-        {
-            continue;
-        }
-        if declaration.native_item.is_empty() && is_package_identity(&declaration.canonical) {
-            exports.push(PlanExport {
-                name: encode_incan_symbol_identity(&declaration.canonical),
-                path: format!("crate::{}", declaration.name),
-            });
-        }
-    }
-    for declaration in &declarations.enum_declarations {
-        if !declaration.type_parameters.is_empty()
-            && !enum_templates
-                .iter()
-                .any(|template| template.name == declaration.carrier_name())
-        {
-            continue;
-        }
-        if declaration.native_item.is_empty() && is_package_identity(&declaration.canonical) {
-            exports.push(PlanExport {
-                name: encode_incan_symbol_identity(&declaration.canonical),
-                path: format!("crate::{}", declaration.name),
-            });
-        }
-    }
-    exports
-        .into_iter()
-        .filter(|export| !ambiguous.contains(&export.name))
-        .collect()
-}
-
-/// Whether a package declares `identity`, so a Loaf compiles it.
-fn is_package_identity(identity: &CanonicalSymbolId) -> bool {
-    matches!(identity.origin, SymbolOrigin::Package { .. })
+/// Select the canonical boxed constructor of a library's checked async evaluator.
+pub(crate) fn async_export_name(context: &BodyIrModule, body: &Body, kind: &str) -> Option<String> {
+    (kind == "library" && body.is_async).then(|| function_name(context, body))
 }
 
 /// Whether a checked module's body lowers as an ordinary function, for compilation and the census alike.
@@ -1271,22 +1112,24 @@ pub fn ordinary_body(context: &BodyIrModule, body: &Body, emitted_frames: &Emitt
     context.program_entrypoints.is_empty() || function_name(context, body) != "main"
 }
 
-/// Schedule the lazy method bodies that native comparison bridges call.
+/// Schedule the lazy method bodies that native comparison bridges call. No checked call selects them: an inherited
+/// trait default reaches the program only through the bridge that forwards a native comparison to it.
 pub fn comparison_bridge_instances(
     context: &BodyIrModule,
     models: &[ModelDeclaration],
     enums: &[EnumDeclaration],
 ) -> Vec<Instance> {
-    let mut bridge_bodies: Vec<String> = Vec::new();
-    for declaration in models {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
-    }
-    for declaration in enums {
-        bridge_bodies.extend(declaration.comparison_methods.iter().cloned());
+    let bridge_bodies: Vec<&String> = models
+        .iter()
+        .flat_map(|declaration| &declaration.comparison_methods)
+        .chain(enums.iter().flat_map(|declaration| &declaration.comparison_methods))
+        .collect();
+    if bridge_bodies.is_empty() {
+        return Vec::new();
     }
     let mut instances = Vec::new();
     for body in &context.bodies {
-        if is_lazy_method_body(context, body) && bridge_bodies.contains(&function_name(context, body)) {
+        if is_lazy_method_body(context, body) && bridge_bodies.contains(&&function_name(context, body)) {
             request_instance(&mut instances, body, Vec::new(), Vec::new(), false);
         }
     }

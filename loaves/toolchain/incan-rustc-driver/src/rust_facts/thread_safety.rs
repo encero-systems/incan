@@ -170,7 +170,7 @@ fn auto_trait_impl(tcx: TyCtxt<'_>, implementation: DefId, pending: &mut HashSet
             _ => false,
         }
     });
-    let template = recorded_impl_template(tcx, implementation, pending)?;
+    let template = recorded_impl_template(tcx, implementation, pending);
     Some(RustAutoTraitImpl {
         template,
         negative,

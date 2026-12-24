@@ -4,6 +4,9 @@ use super::{
     CollectionTypeId, Expr, HashMap, ResolvedType, RustImplementedTrait, RustItemKind, RustTypeInfo, Spanned,
     TypeChecker, collections, map_resolved_type_leaves, render_resolved_type_as_rust_arg, substitute_resolved_type,
 };
+use crate::symbols::{SymbolId, SymbolKind};
+
+use crate::symbols::render_rust_signature_argument;
 
 impl TypeChecker {
     /// Keep a metadata-selected result item's identity before source scalar and collection projection, normalizing
@@ -18,12 +21,10 @@ impl TypeChecker {
         let display = Self::compact_rust_display(&display);
         let referent = Self::rust_display_borrow_kind(&display).map_or(display.as_str(), |(_, inner)| inner);
         let base = Self::rust_generic_base_and_args(referent).map_or(referent, |(base, _)| base);
-        let native = incan_lang::interop::ancestral_rust_path(base);
-        let path = if native.contains("::") {
-            native
-        } else {
-            self.unique_imported_rust_item_path_for_display_tail(base)?
-        };
+        let path = incan_lang::interop::ancestral_rust_path(base);
+        if !path.contains("::") {
+            return None;
+        }
         let metadata = self.rust_item_metadata_for_path(&path)?;
         matches!(metadata.kind, RustItemKind::Type(_)).then(|| metadata.canonical_path.clone())
     }
@@ -67,23 +68,40 @@ impl TypeChecker {
             .clone()
     }
 
-    /// Preserve native result provenance through a new local or alias without changing its source type or storage.
-    pub(in crate::typechecker) fn retain_rust_value_binding(&mut self, name: &str, expression: &Spanned<Expr>) {
+    /// Preserve native result provenance through a local. When a written Rust carrier changes its type arguments,
+    /// retain the destination for later inference and Body IR reads of the stored value.
+    pub(in crate::typechecker) fn retain_rust_value_binding(
+        &mut self,
+        name: &str,
+        expression: &Spanned<Expr>,
+        annotated: bool,
+    ) -> Option<ResolvedType> {
         self.retain_native_trait_regions(name, expression);
         let path = self.rust_value_item_path(expression);
         let native = self.rust_native_value_type(expression);
-        let Some(symbol) = self.symbols.lookup(name) else {
-            return;
-        };
-        let Some(identity) = self.symbols.identity_of(symbol) else {
-            return;
-        };
+        let symbol = self.symbols.lookup(name)?;
+        let identity = self.symbols.identity_of(symbol)?;
+        let destination = annotated
+            .then(|| self.annotated_native_storage(symbol, native.as_ref()?))
+            .flatten();
         if let Some(path) = path {
             self.type_info.rust.value_item_paths.insert(identity.clone(), path);
         }
-        if let Some(native) = native {
+        if let Some(native) = destination.clone().or(native) {
             self.type_info.rust.value_native_types.insert(identity.clone(), native);
         }
+        destination
+    }
+
+    /// Recover a changed native parameterization at the checked storage boundary. For example, an initializer's
+    /// `Box<i64>` can unsize into a written `Box[Any]`. Reading the local must name the box actually stored there.
+    fn annotated_native_storage(&self, symbol: SymbolId, native: &ResolvedType) -> Option<ResolvedType> {
+        let SymbolKind::Variable(binding) = &self.symbols.get(symbol)?.kind else {
+            return None;
+        };
+        let (stored_path, _, stored_args, _) = self.rust_identity_for_type(&binding.ty)?;
+        let (input_path, _, input_args, _) = self.rust_identity_for_type(native)?;
+        (stored_path == input_path && stored_args != input_args).then(|| binding.ty.clone())
     }
 
     /// Select a native method receiver before materializing a direct borrowed return as its owned source surface.
@@ -161,7 +179,39 @@ impl TypeChecker {
     /// Compare canonical native carriers for trait selection. The source compatibility relation deliberately admits
     /// opaque Rust paths, so it cannot distinguish competing trait instantiations such as From<char> and From<String>.
     pub(in crate::typechecker) fn rust_trait_carriers_match(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
-        self.rust_trait_comparison_type(left) == self.rust_trait_comparison_type(right)
+        let left = self.rust_trait_comparison_type(left);
+        let right = self.rust_trait_comparison_type(right);
+        self.same_rust_trait_comparison_type(&left, &right)
+    }
+
+    /// Compare normalized carriers through their selected provider instances when a source signature uses a
+    /// different published spelling from the native owner.
+    fn same_rust_trait_comparison_type(&self, left: &ResolvedType, right: &ResolvedType) -> bool {
+        if left == right {
+            return true;
+        }
+        if let (Some((left, left_args)), Some((right, right_args))) = (
+            self.public_library_type_identity_for_type(left),
+            self.public_library_type_identity_for_type(right),
+        ) {
+            return left == right
+                && left_args.len() == right_args.len()
+                && left_args
+                    .iter()
+                    .zip(right_args)
+                    .all(|(left, right)| self.same_rust_trait_comparison_type(left, right));
+        }
+        use crate::typechecker::union_member_identity::nominal_parts;
+
+        let (Some((left, left_args)), Some((right, right_args))) = (nominal_parts(left), nominal_parts(right)) else {
+            return false;
+        };
+        self.source_type_names_same_declaration(left, right)
+            && left_args.len() == right_args.len()
+            && left_args
+                .iter()
+                .zip(right_args)
+                .all(|(left, right)| self.same_rust_trait_comparison_type(left, right))
     }
 
     /// Normalize native identities for comparison without rewriting the public paths retained for executable
@@ -365,7 +415,8 @@ impl TypeChecker {
                 }
                 let owner = self.native_rust_signature_type(&bound.self_type, "");
                 let owner = self.rust_inference_type(&owner, &implementation.type_params);
-                let ResolvedType::Function(_, result) = substitute_resolved_type(&owner, bindings) else {
+                let owner = substitute_resolved_type(&owner, bindings);
+                let ResolvedType::Function(_, result) = owner.stored_callable_signature().unwrap_or(&owner) else {
                     continue;
                 };
                 for equality in &bound.associated_type_bindings {
@@ -374,7 +425,7 @@ impl TypeChecker {
                     }
                     let output = self.native_rust_signature_type(&equality.value_path, "");
                     let output = self.rust_inference_type(&output, &implementation.type_params);
-                    self.infer_type_param_bindings(&output, &result, bindings);
+                    self.infer_type_param_bindings(&output, result, bindings);
                 }
             }
         }
@@ -441,7 +492,7 @@ impl TypeChecker {
             other => other.clone(),
         };
         if path == "[]" {
-            return self.native_rust_signature_type(&render_resolved_type_as_rust_arg(&owner), "");
+            return self.native_rust_signature_type(&render_rust_signature_argument(&owner), "");
         }
         if let Some(mut arguments) = self.rust_owner_type_args(&owner, path)
             && self.complete_rust_owner_arguments(info, &mut arguments)
@@ -449,15 +500,28 @@ impl TypeChecker {
             if arguments.is_empty() {
                 return owner;
             }
+            // Keep existing source Option/Result and collection projections while restoring frozen native owners,
+            // whose inferred method calls still need their exact impl identity and tuple arguments. Structural
+            // arguments retain callable storage, which a diagnostic signature intentionally displays as a pointer.
             let arguments = arguments
                 .iter()
-                .map(render_resolved_type_as_rust_arg)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let display = format!("{path}<{arguments}>");
-            // Keep existing source Option/Result and collection projections while restoring frozen native owners,
-            // whose inferred method calls still need their exact impl identity and tuple arguments.
-            owner = self.native_frozen_owner(&display, path, self.resolved_type_from_rust_display(&display));
+                .map(|argument| {
+                    map_resolved_type_leaves(argument, &|leaf| match leaf {
+                        ResolvedType::RustPath(path) if incan_lang::interop::rust_display_is_owned_string(path) => {
+                            Some(ResolvedType::Str)
+                        }
+                        _ => None,
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Method selection needs the completed impl owner. Inference may trim a default allocator and project
+            // Vec<T> to List<T>, which would discard the native Deref implementation needed for slice methods.
+            let closed = match Self::rust_collection_id_from_display_base(path) {
+                Some(collection) => Self::resolved_structural_rust_arguments(collection, arguments)
+                    .unwrap_or_else(|arguments| ResolvedType::Generic(path.into(), arguments)),
+                None => ResolvedType::Generic(path.into(), arguments),
+            };
+            owner = self.native_frozen_owner(path, path, closed);
         }
         owner
     }
@@ -498,7 +562,7 @@ impl TypeChecker {
         }
         let arguments = arguments
             .iter()
-            .map(render_resolved_type_as_rust_arg)
+            .map(render_rust_signature_argument)
             .collect::<Vec<_>>()
             .join(", ");
         self.resolved_type_from_rust_display(&format!("{path}<{arguments}>"))

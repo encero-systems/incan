@@ -1,0 +1,20 @@
+# behavior: public host capabilities can be imported by name and used to construct restrictions
+# expect-accepted:
+
+from std.runtime import Restriction
+from std.runtime.host import random
+from std.runtime.host.env import read
+from std.runtime.host.fs import write
+from std.runtime.host.http import request
+from std.runtime.host.model import invoke
+from std.runtime.host.process import spawn
+
+
+def main() -> None:
+    """Construct restrictions from individually imported capability declarations."""
+    random_limit = Restriction(random)
+    environment_limit = Restriction(read, key="HOME")
+    file_limit = Restriction(write, path=".")
+    http_limit = Restriction(request, host="127.0.0.1", method="GET")
+    model_limit = Restriction(invoke, name="selected")
+    process_limit = Restriction(spawn, executable="/bin/echo")

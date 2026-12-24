@@ -6,8 +6,9 @@ with the converter for its failure type, instead of rendering the message inline
 """
 
 from std.primitives.io import IoError
-from crate.store.files import StoreError
-from crate.store.path import StoreIoError
+from loaf.store.files import StoreError
+from loaf.store.path import StoreIoError
+from loaf.store.record_journal import RecordReplayFailure
 
 
 pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
@@ -26,6 +27,13 @@ pub def store_result[T](result: Result[T, StoreError]) -> Result[T, str]:
 
 pub def store_io_result[T](result: Result[T, StoreIoError]) -> Result[T, str]:
     """`result` with a store placement failure as its own message, which names the operation and the object."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def record_replay_result[T](result: Result[T, RecordReplayFailure]) -> Result[T, str]:
+    """`result` with a journal replay refusal as its own message, preserving retention and store failure text."""
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())

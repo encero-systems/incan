@@ -19,6 +19,49 @@ fn standard_trait_default_unwraps_a_sibling_default_result() -> Result<(), Box<d
     Ok(())
 }
 
+/// A checked `Callable` imported from the package being built must retain its signature argument before publication.
+#[test]
+fn a_standard_package_owns_its_callable_signature_before_publication() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::lang::{callables, standard_packages::standard_package_namespace_policy};
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
+
+    let standard: Vec<_> = callables::MODULE_PATH.iter().copied().map(str::to_owned).collect();
+    let physical = standard[1..].to_vec();
+    let source = CanonicalSymbolId::module_declaration(
+        physical.clone(),
+        callables::NAME,
+        SemanticSourceTargetKind::Trait,
+        HirSourceSpan::new(1, 2),
+    );
+    let mut published = source.clone();
+    published.origin = SymbolOrigin::Package {
+        library: callables::PACKAGE.to_owned(),
+        module_path: physical.clone(),
+    };
+
+    let mut checker = TypeChecker::new();
+    checker.set_own_standard_package(
+        standard_package_namespace_policy(callables::PACKAGE).ok_or("missing package policy")?,
+    );
+    for selected in [&source, &published] {
+        let (owner, name) = checker
+            .canonical_trait_source_target(selected)
+            .ok_or("missing bound owner")?;
+        assert_eq!(owner, standard);
+        assert!(checker.is_callable_trait(&owner, &name));
+    }
+
+    published.origin = SymbolOrigin::Package {
+        library: "outside".to_owned(),
+        module_path: physical,
+    };
+    let (owner, name) = checker
+        .canonical_trait_source_target(&published)
+        .ok_or("missing nonstandard bound owner")?;
+    assert!(!checker.is_callable_trait(&owner, &name));
+    Ok(())
+}
+
 /// Probing an adopted trait for a generated enum member must leave the published nominal map identical to a restored
 /// body that never enters the probe. An actual declared method still resolves through the standard package.
 #[test]
@@ -32,7 +75,7 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
     use crate::loaf_index::LoafIndex;
 
     let equality = incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Eq);
-    let package = "incan_stdlib_primitives";
+    let package = "std/primitives";
     let path = vec!["derives".to_owned(), "comparison".to_owned()];
     let declarations = program(&format!(
         "pub trait {equality}:\n    def __eq__(self, other: Self) -> bool: ...\n"
@@ -58,7 +101,11 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
         .extend_checked_api_exports(package, &api, &[(path, exports)])?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join(format!("{package}.incnlib")))?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem(package))),
+    )?;
     let entry = LoafIndex::standard(package, directory.path())?;
     let mut consumer = TypeChecker::new();
     consumer.set_loaves(std::sync::Arc::new(LoafIndex::new([entry])?));
@@ -78,9 +125,13 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
 /// declaration, and so is a name bound from its result, as in a program's trait (#3894).
 #[test]
 fn standard_trait_default_calls_on_self_are_typed_by_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "pub trait Source[T]:\n    def __next__(mut self) -> Option[T]: ...\n\n    def first(mut self) -> Option[T]:\n        match self.__next__():\n            Some(item) => return Some(item)\n            None => return None\n\n    def fold[U](mut self, init: U, f: (U, T) -> U) -> U:\n        mut acc = init.clone()\n        while true:\n            match self.__next__():\n                Some(item) =>\n                    acc = f(acc, item)\n                None => return acc\n\n    def reduce[U](mut self, init: U, f: (U, T) -> U) -> U:\n        return self.fold(init, f)\n";
+    let source = "pub trait Source[T]:\n    def __next__(mut self) -> Option[T]: ...\n\n    def first(mut self) -> Option[T]:\n        match self.__next__():\n            Some(item) => return Some(item)\n            None => return None\n\n    def fold[U](mut self, init: U, f: Callable[(U, T) -> U]) -> U:\n        mut acc = init.clone()\n        while true:\n            match self.__next__():\n                Some(item) =>\n                    acc = f(acc, item)\n                None => return acc\n\n    def reduce[U](mut self, init: U, f: Callable[(U, T) -> U]) -> U:\n        return self.fold(init, f)\n";
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     checker.set_current_module_path(Some(vec!["std".to_string(), "probe".to_string()]));
     let checked = checker.check_test_program(&parsed);
     assert!(checked.is_ok(), "standard trait default refused: {checked:?}");
@@ -108,5 +159,66 @@ fn standard_trait_default_calls_on_self_are_typed_by_the_declaration() -> Result
             &source[start..end]
         );
     }
+    Ok(())
+}
+
+/// The lowering index selects the adopter's identity when an earlier lexical alias names that same declaration.
+/// The published default must exist under both the generated owner and the exact positional fallback.
+#[test]
+fn adopted_default_uses_canonical_owner_through_aliases() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::ast::Span;
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+
+    let module = vec!["defaults".to_owned()];
+    let owner = CanonicalSymbolId::module_declaration(
+        module.clone(),
+        "ZOwner",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(1, 8),
+    );
+    let trait_identity = CanonicalSymbolId::module_declaration(
+        module.clone(),
+        "Factory",
+        SemanticSourceTargetKind::Trait,
+        HirSourceSpan::new(10, 20),
+    );
+    let method = CanonicalSymbolId::module_declaration(
+        module,
+        "create",
+        SemanticSourceTargetKind::Method,
+        HirSourceSpan::new(20, 25),
+    );
+    let mut selected = owner.clone();
+    selected.kind = SemanticSourceTargetKind::Method;
+    selected.declaration_name = "create".into();
+    let span = Span::new(70, 80);
+    let mut checked = super::TypeCheckInfo::default();
+    checked
+        .declarations
+        .named_type_identities
+        .insert("Alias".into(), owner.clone());
+    checked
+        .declarations
+        .named_type_identities
+        .insert("ZOwner".into(), owner.clone());
+    checked.declarations.body_ir_trait_adoptions.insert(
+        "ZOwner".into(),
+        vec![super::type_info::BodyIrCheckedTraitAdoption {
+            trait_identity,
+            arguments: Vec::new(),
+            methods: Some(vec![method.clone()]),
+            fields: Vec::new(),
+            span: Span::new(3, 5),
+        }],
+    );
+    checked.traits.default_method_identities.insert(method.clone());
+    checked.record_resolved_identity(span, selected.clone());
+    checked.publish_adopted_defaults();
+    assert_eq!(checked.resolved_adopted_default_identity(span), Some(&method));
+    checked
+        .calls
+        .compiler_generated_member_identities
+        .insert(selected, owner);
+    assert_eq!(checked.resolved_adopted_default_identity(span), Some(&method));
     Ok(())
 }

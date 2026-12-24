@@ -16,6 +16,8 @@ pub mod checker_field_grammar;
 pub mod checker_publication;
 pub mod checker_record_models;
 pub mod checker_record_rust_calls;
+/// Typed Crumb transport of checker fields inside existing serialized envelopes.
+pub mod checker_record_transport;
 pub mod checker_record_types;
 pub mod checker_records;
 pub mod compiled_body_rows;
@@ -28,13 +30,50 @@ pub mod graph_crumb_fields;
 mod hex_text;
 mod incan_debug;
 mod input_fields;
+pub mod library_authored_inputs;
+/// An independently selected checked Incan signature from the namespace declaration model.
+pub mod library_checked_signature;
+/// Typed published contract metadata and its selected registry field.
+pub mod library_contract_record;
 pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;
 pub mod library_documentation;
+pub mod library_executable_facts;
+pub mod library_fact_archive;
+pub mod library_fact_families;
 pub mod library_fact_values;
+/// Typed install authority and checked declarations for a Loaf.
+pub mod library_install_record;
 pub mod library_metadata;
+pub mod library_name_facts;
+/// Typed storage for independently selected public Loaf namespaces.
+pub mod library_namespace_facts;
+/// Typed native source bindings selected through Rust aliases.
+pub mod library_native_binding;
+/// Typed native value types in independently selected Rust constants and statics.
+pub mod library_native_constant;
+/// Typed native callable fields in an independently selected Rust declaration.
+pub mod library_native_function;
+/// Typed Rust macro forms and their independently observed expansion evidence.
+pub mod library_native_macro_signature;
+/// Typed Rust trait signatures and their implementation references.
+pub mod library_native_trait;
+/// Typed nominal native signatures and their layout and structural evidence.
+pub mod library_native_type;
+/// Checked roots using the same callable, type and member descriptions as scoped publications.
+pub mod library_root_signature;
+pub mod library_runtime_facts;
+pub mod library_signature_positions;
+mod library_signature_wire;
+pub mod library_trait_implementation;
+/// Typed storage for independently selected Loaf module type scopes.
+pub mod library_type_scope;
+mod library_typed_row;
+/// Typed vocabulary registration and provider grammar records.
+pub mod library_vocabulary_facts;
 pub use internal_models_bindings::render_compiler_facts;
+pub mod lowered_inputs;
 pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
@@ -52,13 +91,19 @@ pub mod record_lengths;
 pub mod record_scope;
 pub mod record_service;
 pub mod runtime_requirement_rows;
+/// The finalizer's directory of native scalar definition events.
+pub mod scalar_definition_roster;
 pub mod selection_bindings;
 pub mod settled_call_reads;
+pub mod shared_signature_extents;
+pub mod signature_documentation_records;
+pub mod signature_reflection_records;
+pub mod source_position_records;
 pub mod source_value_records;
 pub mod store_record_source;
 pub mod toolchain_search;
-pub mod unit_admission;
 pub mod unit_document;
+pub mod vocabulary_replies;
 
 /// The public read boundary over `record_scope`.
 pub mod records {
@@ -97,19 +142,19 @@ pub use checker_publication::{
     CheckerRecordCounts, checker_report_suffix, decode_checker_counts, encode_checker_counts,
 };
 pub use checker_record_models::{
-    CanonicalField, CheckedFamily, CheckedRecord, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback,
+    CanonicalField, CheckedFamily, CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord,
+    CheckedReflection, CheckerFields, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback,
     CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
-    GraphNamespaceValue, GraphNamespaceView, SettledCallContract, SettledCallRead,
+    GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallContract, SettledCallRead,
 };
 pub use checker_record_rust_calls::rust_artifact_end;
 pub use checker_record_types::{canonical_decimal, checked_type_end, parameters_end};
 pub use checker_records::{
-    CHECKER_PROFILE, CHECKER_SCHEMA, callable_checker_fields, content_digest, decode_graph_body_page,
+    CHECKER_PROFILE, CHECKER_SCHEMA, callable_checker_fields, checker_fields, content_digest, decode_graph_body_page,
     decode_graph_body_values, decode_graph_checking_inputs, decode_graph_namespace_value, decode_graph_namespace_view,
-    decode_owned_namespace_view, decode_owned_record, decode_record, encode_graph_body_values,
-    encode_graph_checking_pair, encode_graph_namespace_value, encode_record, from_native_fields,
-    from_native_final_fields, from_native_local_fields, native_fields, record_root, semantic_digest,
-    validate_package_roots,
+    decode_owned_namespace_view, decode_owned_record, decode_record, decoded_checker_fields, encode_graph_body_values,
+    encode_graph_checking_pair, encode_graph_namespace_value, encode_record, from_checker_fields, from_native_fields,
+    from_native_final_fields, from_native_local_fields, record_root, semantic_digest, validate_package_roots,
 };
 pub use compiled_body_rows::{CompiledBodyOutput, decode_compiled_body_row, encode_compiled_body_rows};
 pub use compiler_contributors::{CompilerContributors, decode_compiler_contributors, encode_compiler_contributors};
@@ -163,8 +208,9 @@ pub use namespace_rows::{
     publish_namespace_interface,
 };
 pub use namespace_schema::{
-    NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, canonical_symbol_descriptions,
-    executable_type_descriptions, namespace_descriptions, namespace_field_is_canonical, namespace_root,
+    CanonicalLayoutSelectors, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
+    canonical_layout_selectors, canonical_symbol_descriptions, executable_type_descriptions, namespace_descriptions,
+    namespace_field_is_canonical, namespace_root,
 };
 pub use overload_members::{
     LOOKUP_FILE, MethodLookup, MethodReads, OVERLOAD_MEMBERS, contract_output_suffix, coordinate_output_suffix,
@@ -193,8 +239,9 @@ pub use source_value_records::{
 };
 pub use store_record_source::{StoreRecordSource, encode_record_key, selected_record_bytes};
 pub use toolchain_search::{decode_search_paths, encode_search_paths};
-pub use unit_admission::{PayloadAdmission, decode_unit_admission, encode_unit_admission};
-pub use unit_document::{decode_unit_document, encode_unit_document, unit_schema, unit_schema_fields};
+pub use unit_document::{
+    decode_unit_document, encode_unit_document, read_unit_document_bytes, unit_schema, unit_schema_fields,
+};
 
 #[cfg(test)]
 mod namespace_header_tests;

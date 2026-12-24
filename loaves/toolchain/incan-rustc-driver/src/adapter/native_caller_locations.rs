@@ -1,0 +1,381 @@
+//! Keep the Rust caller locations of checked Incan library code replaceable after native code generation.
+
+use rustc_abi::Size;
+use rustc_ast as ast;
+use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
+use rustc_hir::LangItem;
+use rustc_hir::def_id::DefId;
+use rustc_interface::DEFAULT_QUERY_PROVIDERS;
+use rustc_middle::mir::ConstValue;
+use rustc_middle::mir::interpret::{Pointer, Scalar};
+use rustc_middle::ty::{TyCtxt, TypingEnv};
+use rustc_session::Session;
+use rustc_span::{DUMMY_SP, RemapPathScopeComponents, Span, Symbol, sym};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Mutex;
+use thin_vec::{ThinVec, thin_vec};
+
+const CELL_SECTION: &str = "incan_loc";
+const WITNESS: &str = "INCLOC01";
+const HEADER_BYTES: u64 = 16;
+const CELL_BYTES: u64 = 24;
+const FILE_OFFSET_BYTES: u64 = 4;
+const MAX_PADDING_BYTES: u64 = 7;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+static ACTIVE: Mutex<Option<Locations>> = Mutex::new(None);
+
+/// The projected path and 1-based position the compiler selected for one actual `core::panic::Location`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Site {
+    file: Symbol,
+    line: u32,
+    column: u32,
+}
+
+/// A codegen invocation's selected caller cells and their one native symbol.
+struct Locations {
+    symbol: Symbol,
+    foreign: Option<DefId>,
+    slots: BTreeMap<Site, usize>,
+    sites: Vec<Site>,
+}
+
+/// Own the codegen query's invocation state through publication or refusal.
+pub(super) struct Scope;
+
+impl Scope {
+    /// A serialized native session starts with no locations, including a retry after a refused session.
+    pub(super) fn begin() -> Self {
+        Self
+    }
+}
+
+impl Drop for Scope {
+    /// No later compiler request may select this session's foreign allocation or source coordinates.
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE.lock() {
+            *active = None;
+        }
+    }
+}
+
+/// Select precisely the 64-bit executable formats for which Oven binds the native witness section.
+pub(super) fn supported(session: &Session) -> bool {
+    session.opts.incremental.is_none()
+        && session.target.pointer_width == 64
+        && matches!(session.target.os.desc_symbol().as_str(), "macos" | "linux")
+        && session.target.data_layout.starts_with('e')
+}
+
+/// Add an opaque foreign allocation before name resolution. LLVM sees its address, never its initial contents.
+pub(super) fn declare(session: &Session, krate: &mut ast::Crate) {
+    let mut digest = Sha256::new();
+    for input in session.opts.crate_name.iter().chain(session.opts.cg.metadata.iter()) {
+        digest.update(input.len().to_le_bytes());
+        digest.update(input.as_bytes());
+    }
+    let name = format!("__incan_caller_cells_{}", hex::encode(&digest.finalize()[..16]));
+    let symbol = Symbol::intern(&name);
+    let span = krate.spans.inner_span;
+    krate.items.push(foreign_static(&name, span));
+    let mut active = ACTIVE
+        .lock()
+        .unwrap_or_else(|_| session.dcx().fatal("cannot bind caller-location state"));
+    if active.is_some() {
+        session.dcx().fatal("caller-location allocation was declared twice");
+    }
+    *active = Some(Locations {
+        symbol,
+        foreign: None,
+        slots: BTreeMap::new(),
+        sites: Vec::new(),
+    });
+}
+
+/// Declare a bounded byte extent for the private symbol. The native object owns its layout and contents.
+fn foreign_static(name: &str, span: Span) -> Box<ast::Item> {
+    let length = crate::ast_build::expression(
+        ast::ExprKind::Lit(ast::token::Lit::new(
+            ast::token::LitKind::Integer,
+            Symbol::intern(&MAX_BYTES.to_string()),
+            None,
+        )),
+        span,
+    );
+    let bytes = ast::TyKind::Array(
+        crate::declarations::ty(&crate::plan::PlanType::U8, span),
+        ast::AnonConst {
+            id: ast::DUMMY_NODE_ID,
+            value: length,
+            mgca_disambiguation: ast::MgcaDisambiguation::Direct,
+        },
+    );
+    let data = ast::Item {
+        attrs: ThinVec::new(),
+        id: ast::DUMMY_NODE_ID,
+        span,
+        vis: ast::Visibility {
+            kind: ast::VisibilityKind::Inherited,
+            span,
+            tokens: None,
+        },
+        kind: ast::ForeignItemKind::Static(Box::new(ast::StaticItem {
+            ident: crate::ast_build::ident(name, span),
+            ty: Box::new(ast::Ty {
+                id: ast::DUMMY_NODE_ID,
+                kind: bytes,
+                span,
+                tokens: None,
+            }),
+            safety: ast::Safety::Default,
+            mutability: ast::Mutability::Mut,
+            expr: None,
+            define_opaque: None,
+            eii_impls: ThinVec::new(),
+        })),
+        tokens: None,
+    };
+    let mut module = crate::declarations::item(
+        ast::ItemKind::ForeignMod(ast::ForeignMod {
+            extern_span: span,
+            safety: ast::Safety::Unsafe(span),
+            abi: Some(ast::StrLit {
+                symbol: sym::C,
+                suffix: None,
+                symbol_unescaped: sym::C,
+                style: ast::StrStyle::Cooked,
+                span,
+            }),
+            items: thin_vec![Box::new(data)],
+        }),
+        span,
+    );
+    module.vis.kind = ast::VisibilityKind::Inherited;
+    module
+}
+
+/// Select an allocation only for a file the checker registered as a projected Incan library source.
+pub(super) fn caller_location(tcx: TyCtxt<'_>, file: Symbol, line: u32, column: u32) -> ConstValue {
+    let projected = crate::spans::caller_artifact_path(file);
+    let mut active = ACTIVE
+        .lock()
+        .unwrap_or_else(|_| tcx.dcx().fatal("cannot select caller-location state"));
+    let (Some(projected), Some(locations)) = (projected, active.as_mut()) else {
+        return (DEFAULT_QUERY_PROVIDERS.hooks.const_caller_location)(tcx, file, line, column);
+    };
+    let (line, column) = native_coordinate(tcx, file, line, column);
+    let foreign = *locations
+        .foreign
+        .get_or_insert_with(|| resolve_foreign(tcx, locations.symbol));
+    let site = Site {
+        file: projected,
+        line,
+        column,
+    };
+    let slot = *locations.slots.entry(site).or_insert_with(|| {
+        let slot = locations.sites.len();
+        locations.sites.push(site);
+        slot
+    });
+    let offset = HEADER_BYTES + (slot as u64) * CELL_BYTES;
+    if offset + CELL_BYTES > MAX_BYTES {
+        tcx.dcx().fatal("selected native caller location exceeds its extent");
+    }
+    let allocation = tcx.reserve_and_set_static_alloc(foreign);
+    ConstValue::Scalar(Scalar::from_pointer(
+        Pointer::new(allocation.into(), Size::from_bytes(offset)),
+        &tcx,
+    ))
+}
+
+/// Represent the EOF span of an empty projected file by the one-based origin used by its authored map.
+fn native_coordinate(tcx: TyCtxt<'_>, file: Symbol, line: u32, column: u32) -> (u32, u32) {
+    if line > 0 && column > 0 {
+        return (line, column);
+    }
+    if (line, column) == (0, 1)
+        && tcx.sess.source_map().files().iter().any(|source| {
+            source.is_empty() && source.name.display(RemapPathScopeComponents::MACRO).to_string_lossy() == file.as_str()
+        })
+    {
+        return (1, 1);
+    }
+    tcx.dcx()
+        .fatal(format!("invalid native caller coordinate for {file}:{line}:{column}"))
+}
+
+/// Resolve the compiler-owned declaration and require the layout the native data format represents.
+fn resolve_foreign(tcx: TyCtxt<'_>, symbol: Symbol) -> DefId {
+    let location = tcx.require_lang_item(LangItem::PanicLocation, DUMMY_SP);
+    let ty = tcx.erase_and_anonymize_regions(tcx.type_of(location).instantiate_identity().skip_normalization());
+    let layout = tcx
+        .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
+        .unwrap_or_else(|error| {
+            tcx.dcx()
+                .fatal(format!("cannot lay out Rust's caller location: {error:?}"))
+        });
+    if layout.size.bytes() != CELL_BYTES
+        || layout.fields.count() != 4
+        || [
+            layout.fields.offset(0).bytes(),
+            layout.fields.offset(1).bytes(),
+            layout.fields.offset(2).bytes(),
+            layout.fields.offset(3).bytes(),
+        ] != [0, 16, 20, 24]
+    {
+        tcx.dcx().fatal(format!(
+            "Rust caller location layout: type={ty:?} size={} count={} offsets={:?}",
+            layout.size.bytes(),
+            layout.fields.count(),
+            (0..layout.fields.count())
+                .map(|slot| layout.fields.offset(slot).bytes())
+                .collect::<Vec<_>>()
+        ));
+    }
+    tcx.hir_crate_items(())
+        .foreign_items()
+        .map(|item| item.owner_id.to_def_id())
+        .find(|&def| tcx.item_name(def) == symbol)
+        .unwrap_or_else(|| {
+            tcx.dcx()
+                .fatal("the compiler-owned caller-location allocation was not resolved")
+        })
+}
+
+/// Write the one retained native object while the ordinary codegen and archive output still belong to rustc.
+pub(super) fn append_object(session: &Session, compiled: &mut CompiledModules) -> Result<(), String> {
+    let locations = ACTIVE.lock().map_err(|_| "lost caller-location producer state")?.take();
+    let Some(locations) = locations.filter(|locations| !locations.sites.is_empty()) else {
+        return Ok(());
+    };
+    let native = compiled
+        .modules
+        .iter()
+        .find_map(|module| module.object.as_ref())
+        .ok_or("native caller locations have no object output")?;
+    let path = native.with_extension("incan-caller-locations.o");
+    let (assembly, bitcode_section) = locations.assembly(session)?;
+    super::location_object::write(
+        &path,
+        &session.target.llvm_target,
+        &session.target.data_layout,
+        bitcode_section,
+        assembly,
+    )?;
+    compiled.modules.push(CompiledModule {
+        name: locations.symbol.to_string(),
+        kind: ModuleKind::Regular,
+        object: Some(path),
+        global_asm_object: None,
+        dwarf_object: None,
+        bytecode: None,
+        assembly: None,
+        llvm_ir: None,
+        links_from_incr_cache: Vec::new(),
+    });
+    Ok(())
+}
+
+impl Locations {
+    /// Put the live cells first and a bounded file selection for every cell after them. Each file is stored once.
+    fn assembly(&self, session: &Session) -> Result<(String, &'static str), String> {
+        let mut size = witness_base_bytes(self.sites.len())?;
+        let darwin = session.target.is_like_darwin;
+        let mut output = String::new();
+        let (prefix, bitcode) = if darwin {
+            let min = session.apple_deployment_target();
+            writeln!(
+                output,
+                ".build_version macos, {}, {}, {}",
+                min.major, min.minor, min.patch
+            )
+            .map_err(fmt_error)?;
+            writeln!(output, ".section __DATA,__{CELL_SECTION},regular").map_err(fmt_error)?;
+            ("_", "\n.section __LLVM,__bitcode,regular,debug\n")
+        } else {
+            writeln!(output, ".section .{CELL_SECTION},\"aw\",@progbits").map_err(fmt_error)?;
+            ("", "\n.section .llvmbc,\"e\",@progbits\n")
+        };
+        let base = format!("{prefix}{}", self.symbol);
+        let labels = format!("L{}", self.symbol);
+        writeln!(output, ".p2align 3\n.globl {base}\n{base}:\n.ascii \"{WITNESS}\"").map_err(fmt_error)?;
+        writeln!(output, ".long {labels}_end-{base}\n.long {}", self.sites.len()).map_err(fmt_error)?;
+        let mut files = BTreeMap::new();
+        let mut order = Vec::new();
+        for site in &self.sites {
+            let file = match files.entry(site.file) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    size = add_witness_filename(size, site.file.as_str().len())?;
+                    let slot = order.len();
+                    order.push(site.file);
+                    *entry.insert(slot)
+                }
+            };
+            writeln!(
+                output,
+                ".quad {labels}_file_{file}\n.quad {}\n.long {}\n.long {}",
+                site.file.as_str().len(),
+                site.line,
+                site.column
+            )
+            .map_err(fmt_error)?;
+        }
+        for site in &self.sites {
+            let file = files[&site.file];
+            writeln!(output, ".long {labels}_file_{file}-{base}").map_err(fmt_error)?;
+        }
+        for (index, file) in order.into_iter().enumerate() {
+            writeln!(output, "{labels}_file_{index}:").map_err(fmt_error)?;
+            super::location_object::append_bytes(&mut output, file.as_str().as_bytes()).map_err(fmt_error)?;
+            output.push_str(".byte 0\n");
+        }
+        writeln!(output, ".p2align 3\n{labels}_end:").map_err(fmt_error)?;
+        Ok((output, bitcode))
+    }
+}
+
+/// Reserve the header, fixed per-site fields, and worst-case terminal alignment before rendering any cells.
+fn witness_base_bytes(sites: usize) -> Result<u64, String> {
+    u64::try_from(sites)
+        .ok()
+        .and_then(|sites| sites.checked_mul(CELL_BYTES + FILE_OFFSET_BYTES))
+        .and_then(|cells| cells.checked_add(HEADER_BYTES + MAX_PADDING_BYTES))
+        .filter(|&bytes| bytes <= MAX_BYTES)
+        .ok_or_else(|| "native caller-location table exceeds its byte limit".into())
+}
+
+/// Charge one distinct terminated filename without overflowing the reserved caller-location extent.
+fn add_witness_filename(bytes: u64, name_bytes: usize) -> Result<u64, String> {
+    u64::try_from(name_bytes)
+        .ok()
+        .and_then(|name| name.checked_add(1))
+        .and_then(|length| bytes.checked_add(length))
+        .filter(|&bytes| bytes <= MAX_BYTES)
+        .ok_or_else(|| "native caller-location filenames exceed their byte limit".into())
+}
+
+/// Convert the assembler writer's formatting diagnostic at the compiler boundary.
+fn fmt_error(error: std::fmt::Error) -> String {
+    error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BYTES, add_witness_filename, witness_base_bytes};
+
+    /// The table and one shared name may fill the extent, and neither component may overflow it.
+    #[test]
+    fn caller_location_witness_bounds_tables_and_file_names() -> Result<(), String> {
+        let cells = witness_base_bytes(2)?;
+        assert_eq!(add_witness_filename(cells, 4)?, cells + 5);
+        assert_eq!(add_witness_filename(MAX_BYTES - 1, 0)?, MAX_BYTES);
+        assert!(add_witness_filename(MAX_BYTES, 0).is_err());
+        assert!(add_witness_filename(cells, usize::MAX).is_err());
+        assert!(witness_base_bytes(usize::MAX).is_err());
+        Ok(())
+    }
+}

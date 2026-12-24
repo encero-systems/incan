@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::types::{ListLeaf, PlanType, TupleElement};
 
 /// The unit table a plan position selects: a model or enum of a type, or a static cell of a storage operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum NominalKind {
     Model,
     Enum,
@@ -61,7 +61,7 @@ impl NominalReference {
 }
 
 /// A declaration a product names: its table kind, stable index-free identity and checked-meaning digest.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProductNominal {
     pub kind: NominalKind,
     pub identity: String,
@@ -286,6 +286,7 @@ pub fn remap_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanType, S
     let model = |remap: &mut NominalRemap, index: i64, name: &str| remap.slot(NominalKind::Model, index, name);
     let enumeration = |remap: &mut NominalRemap, index: i64, name: &str| remap.slot(NominalKind::Enum, index, name);
     Ok(match ty {
+        PlanType::Applied(path, args) => PlanType::Applied(path.clone(), remap_types(args, remap)?),
         PlanType::Model(index, name) => {
             model(remap, *index, name).map(|slot| PlanType::Model(slot.index, slot.name))?
         }
@@ -337,13 +338,13 @@ fn remap_composite_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanT
         }
         PlanType::TypeToken(types) => PlanType::TypeToken(remap_types(types, remap)?),
         PlanType::ZipIterator(left, right) => {
-            PlanType::ZipIterator(remap_element(left, remap)?, remap_element(right, remap)?)
+            PlanType::ZipIterator(remap_element(left, remap)?.into(), remap_element(right, remap)?.into())
         }
         PlanType::ZipIteratorRef(left, right) => {
-            PlanType::ZipIteratorRef(remap_element(left, remap)?, remap_element(right, remap)?)
+            PlanType::ZipIteratorRef(remap_element(left, remap)?.into(), remap_element(right, remap)?.into())
         }
         PlanType::ZipIteratorMutRef(left, right) => {
-            PlanType::ZipIteratorMutRef(remap_element(left, remap)?, remap_element(right, remap)?)
+            PlanType::ZipIteratorMutRef(remap_element(left, remap)?.into(), remap_element(right, remap)?.into())
         }
         PlanType::FunctionPointer(types) => PlanType::FunctionPointer(remap_types(types, remap)?),
         PlanType::FunctionItem(name, types) => PlanType::FunctionItem(name.clone(), remap_types(types, remap)?),
@@ -356,6 +357,8 @@ fn remap_composite_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanT
         PlanType::BorrowingClosureRef(types) => PlanType::BorrowingClosureRef(remap_types(types, remap)?),
         PlanType::ExclusiveClosure(types) => PlanType::ExclusiveClosure(remap_types(types, remap)?),
         PlanType::ExclusiveClosureRef(types) => PlanType::ExclusiveClosureRef(remap_types(types, remap)?),
+        PlanType::LendingClosure(types) => PlanType::LendingClosure(remap_types(types, remap)?),
+        PlanType::LendingClosureRef(types) => PlanType::LendingClosureRef(remap_types(types, remap)?),
         PlanType::CallableArguments(types) => PlanType::CallableArguments(remap_types(types, remap)?),
         PlanType::Future(types) => PlanType::Future(remap_types(types, remap)?),
         PlanType::NativeSlice(types) => PlanType::NativeSlice(remap_types(types, remap)?),
@@ -366,6 +369,7 @@ fn remap_composite_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanT
         PlanType::NativeArrayMutRef(types, length) => PlanType::NativeArrayMutRef(remap_types(types, remap)?, *length),
         PlanType::RawPointer(mutable, types) => PlanType::RawPointer(*mutable, remap_types(types, remap)?),
         PlanType::Boxed(types) => PlanType::Boxed(remap_types(types, remap)?),
+        PlanType::HashedIterator(types) => PlanType::HashedIterator(remap_types(types, remap)?),
         PlanType::Trait(identity) => {
             // The publication fold crosses every type of the unit's own plan, and a trait names no position in it.
             if remap.fold >= 0 {
@@ -397,6 +401,8 @@ pub fn remap_leaf(leaf: &ListLeaf, remap: &mut NominalRemap) -> Result<ListLeaf,
         ListLeaf::Tuple(elements) => ListLeaf::Tuple(remap_elements(elements, remap)?),
         ListLeaf::FrozenCollection(name, types) => ListLeaf::FrozenCollection(name.clone(), remap_types(types, remap)?),
         ListLeaf::FunctionPointer(types) => ListLeaf::FunctionPointer(remap_types(types, remap)?),
+        ListLeaf::Closure(types) => ListLeaf::Closure(remap_types(types, remap)?),
+        ListLeaf::ExclusiveClosure(types) => ListLeaf::ExclusiveClosure(remap_types(types, remap)?),
         ListLeaf::TypeToken(types) => ListLeaf::TypeToken(remap_types(types, remap)?),
         ListLeaf::List(leaves, depth) => ListLeaf::List(remap_leaves(leaves, remap)?, *depth),
         ListLeaf::Dict(leaves) => ListLeaf::Dict(remap_leaves(leaves, remap)?),
@@ -435,6 +441,8 @@ pub fn remap_element(element: &TupleElement, remap: &mut NominalRemap) -> Result
         TupleElement::Set(leaf) => TupleElement::Set(remap_leaf(leaf, remap)?),
         TupleElement::Tuple(elements) => TupleElement::Tuple(remap_elements(elements, remap)?),
         TupleElement::FunctionPointer(types) => TupleElement::FunctionPointer(remap_types(types, remap)?),
+        TupleElement::Closure(types) => TupleElement::Closure(remap_types(types, remap)?),
+        TupleElement::ExclusiveClosure(types) => TupleElement::ExclusiveClosure(remap_types(types, remap)?),
         TupleElement::Reference(mutable, types) => TupleElement::Reference(*mutable, remap_types(types, remap)?),
         TupleElement::SliceRef(types) => TupleElement::SliceRef(remap_types(types, remap)?),
         TupleElement::SliceMutRef(types) => TupleElement::SliceMutRef(remap_types(types, remap)?),
@@ -451,7 +459,7 @@ pub fn remap_element(element: &TupleElement, remap: &mut NominalRemap) -> Result
 /// `model_positions` and `enum_positions` keep each identity's first position, as lowering's own first-match name
 /// resolution does. A carrier's position is its lowering position, [`carrier_index`] of its place among the carriers,
 /// so a source enum appended later moves none.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct UnitNominals {
     pub models: Vec<ProductNominal>,
     pub enums: Vec<ProductNominal>,

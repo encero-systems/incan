@@ -6,12 +6,13 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::RuntimeCarrier;
 use rustc_middle::ty::{ExistentialPredicateStableCmpExt as _, Ty, TyCtxt};
 
-/// Construct an unsized trait object from its principal arguments followed by declaration-ordered associated
-/// equalities. Auto traits and const arguments require a richer checked carrier and refuse here.
+/// Construct an unsized trait object with the region of its checked carrier. The principal arguments precede
+/// declaration-ordered associated equalities. Auto traits and const arguments require a richer checked carrier.
 pub(crate) fn native_trait_object<'tcx>(
     tcx: TyCtxt<'tcx>,
     principal: rustc_hir::def_id::DefId,
     arguments: &[PlanType],
+    region: rustc_middle::ty::Region<'tcx>,
 ) -> Result<Ty<'tcx>, PlanError> {
     let invalid = || PlanError::Unsupported {
         function: tcx.def_path_str(principal),
@@ -73,7 +74,7 @@ pub(crate) fn native_trait_object<'tcx>(
     }
     predicates.sort_by(|left, right| left.skip_binder().stable_cmp(tcx, &right.skip_binder()));
     let predicates = tcx.mk_poly_existential_predicates(&predicates);
-    Ok(Ty::new_dynamic(tcx, predicates, tcx.lifetimes.re_erased))
+    Ok(Ty::new_dynamic(tcx, predicates, region))
 }
 
 /// Translate admitted scalar, model, collection, callable, and uninhabited types to their canonical native
@@ -82,6 +83,8 @@ pub(crate) fn native_trait_object<'tcx>(
 /// List references preserve source parameter borrowing; checked pairs and other shared references are body-internal.
 pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
     Ok(match ty {
+        PlanType::Parameter(index, name) => Ty::new_param(tcx, *index, rustc_span::Symbol::intern(name)),
+        PlanType::Applied(path, args) => linked_layout_type(tcx, path, args, rustc_hir::def::DefKind::Struct)?,
         PlanType::CChar => c_char_type(tcx)?,
         PlanType::RawPointer(mutable, elements) => raw_pointer_type(tcx, *mutable, elements)?,
         PlanType::Boxed(elements) => boxed_type(tcx, elements)?,
@@ -114,6 +117,7 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         PlanType::ModelRef(_, name) => Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, model_type(tcx, name)?),
         PlanType::List(leaf, depth) => list_type(tcx, leaf, *depth)?,
         PlanType::ListIntoIter(leaf, depth) => list_into_iter_type(tcx, leaf, *depth)?,
+        PlanType::HashedIterator(elements) => hashed_iterator_type(tcx, elements)?,
         PlanType::ListIntoIterMutRef(leaf, depth) => {
             native_reference(tcx, list_into_iter_type(tcx, leaf, *depth)?, true)
         }
@@ -152,7 +156,9 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         | PlanType::BorrowingClosure(_)
         | PlanType::BorrowingClosureRef(_)
         | PlanType::ExclusiveClosure(_)
-        | PlanType::ExclusiveClosureRef(_) => native_callable_type(tcx, ty)?,
+        | PlanType::ExclusiveClosureRef(_)
+        | PlanType::LendingClosure(_)
+        | PlanType::LendingClosureRef(_) => native_callable_type(tcx, ty)?,
         PlanType::Unit => tcx.types.unit,
         PlanType::Never => tcx.types.never,
         PlanType::UnitFunction => unit_function_type(tcx),
@@ -192,7 +198,9 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
 fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
     Ok(match ty {
         PlanType::FunctionPointer(signature) => function_pointer_type(tcx, signature)?,
-        PlanType::Closure(signature) => Ty::new_box(tcx, callable_object_type(tcx, signature)?),
+        PlanType::Closure(signature) => {
+            crate::cloneable_closures::native_view(tcx, callable_object_type(tcx, signature)?)?
+        }
         PlanType::NativeClosure(signature, send, sync) => {
             Ty::new_box(tcx, native_callable_object_type(tcx, signature, *send, *sync)?)
         }
@@ -211,12 +219,20 @@ fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tc
         ),
         PlanType::FunctionItem(name, _) => function_item_type(tcx, name)?,
         PlanType::ExclusiveClosure(signature) => {
-            Ty::new_box(tcx, borrowing_callable_object_type(tcx, signature, true)?)
+            crate::cloneable_closures::native_view(tcx, borrowing_callable_object_type(tcx, signature, true)?)?
         }
         PlanType::ExclusiveClosureRef(signature) => Ty::new_mut_ref(
             tcx,
             tcx.lifetimes.re_erased,
             borrowing_callable_object_type(tcx, signature, true)?,
+        ),
+        PlanType::LendingClosure(signature) => {
+            crate::cloneable_closures::native_view(tcx, lending_callable_object_type(tcx, signature)?)?
+        }
+        PlanType::LendingClosureRef(signature) => Ty::new_mut_ref(
+            tcx,
+            tcx.lifetimes.re_erased,
+            lending_callable_object_type(tcx, signature)?,
         ),
         _ => return Err(PlanError::UnknownCallee("native callable representation".into())),
     })
@@ -279,7 +295,7 @@ fn marked_trait_object_type<'tcx>(
     sync: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
     let principal = crate::callees::library_item(tcx, path, rustc_hir::def::DefKind::Trait)?;
-    let object = native_trait_object(tcx, principal, &[])?;
+    let object = native_trait_object(tcx, principal, &[], tcx.lifetimes.re_erased)?;
     let rustc_middle::ty::Dynamic(predicates, region) = object.kind() else {
         return Err(PlanError::UnknownCallee(path.to_owned()));
     };
@@ -520,8 +536,18 @@ fn bound_callable_inputs<'tcx>(
     Ok(crate::native_loans::inputs(tcx, &inputs))
 }
 
-/// Recover the exact injected dyn alias, including rustc's Fn supertrait and bound-input lifetime lowering.
+/// Recover the standard callable object through rustc's higher-ranked signature lowering.
 pub fn callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
+    if crate::adapter::mixed_active() || signature.iter().any(PlanType::uses_open_parameter) {
+        return bounded_callable_object_type(
+            tcx,
+            signature,
+            CallablePrincipal::StoredShared,
+            false,
+            false,
+            tcx.lifetimes.re_static,
+        );
+    }
     model_type(tcx, &crate::cloneable_closures::alias_name(signature))
 }
 
@@ -536,15 +562,12 @@ fn callable_object_type_for_kind<'tcx>(
     signature: &[PlanType],
     consumes_environment: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(
-        tcx,
-        signature,
-        consumes_environment,
-        false,
-        false,
-        false,
-        tcx.lifetimes.re_static,
-    )
+    let principal = if consumes_environment {
+        CallablePrincipal::Once
+    } else {
+        CallablePrincipal::Shared
+    };
+    bounded_callable_object_type(tcx, signature, principal, false, false, tcx.lifetimes.re_static)
 }
 
 /// Build the shared or exclusive callable object whose environment retains a borrowed reference.
@@ -553,7 +576,46 @@ pub fn borrowing_callable_object_type<'tcx>(
     signature: &[PlanType],
     exclusive: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(tcx, signature, false, exclusive, false, false, tcx.lifetimes.re_erased)
+    let principal = if exclusive {
+        CallablePrincipal::StoredMutable
+    } else {
+        CallablePrincipal::Shared
+    };
+    bounded_callable_object_type(tcx, signature, principal, false, false, tcx.lifetimes.re_erased)
+}
+
+/// Name the native FnMut trait for a temporary callback with no stored-object auto-trait obligation.
+pub(crate) fn lending_callable_object_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+) -> Result<Ty<'tcx>, PlanError> {
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        CallablePrincipal::Lending,
+        false,
+        false,
+        tcx.lifetimes.re_erased,
+    )
+}
+
+/// The exact native trait principal of a planned callable object's vtable.
+enum CallablePrincipal {
+    Shared,
+    Once,
+    StoredShared,
+    StoredMutable,
+    Lending,
+}
+
+/// Retain the constructor's shared capture lifetime in its boxed callable result.
+pub(crate) fn lent_callable_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+    region: rustc_middle::ty::Region<'tcx>,
+) -> Result<Ty<'tcx>, PlanError> {
+    let object = bounded_callable_object_type(tcx, signature, CallablePrincipal::Shared, false, false, region)?;
+    Ok(Ty::new_box(tcx, object))
 }
 
 /// Retain the exact auto traits admitted by checking on a native owned callback object.
@@ -563,15 +625,21 @@ fn native_callable_object_type<'tcx>(
     send: bool,
     sync: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(tcx, signature, false, false, send, sync, tcx.lifetimes.re_static)
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        CallablePrincipal::Shared,
+        send,
+        sync,
+        tcx.lifetimes.re_static,
+    )
 }
 
 /// Construct one Fn-family object with structural inputs, output, and checked native auto traits, outliving `region`.
 fn bounded_callable_object_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     signature: &[PlanType],
-    consumes_environment: bool,
-    exclusive: bool,
+    principal: CallablePrincipal,
     send: bool,
     sync: bool,
     region: rustc_middle::ty::Region<'tcx>,
@@ -581,12 +649,12 @@ fn bounded_callable_object_type<'tcx>(
         reason: "callable signature has no return type".into(),
     })?;
     let missing = |item: &str| PlanError::UnknownCallee(item.into());
-    let fn_trait = if consumes_environment {
-        tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?
-    } else if exclusive {
-        tcx.lang_items().fn_mut_trait().ok_or_else(|| missing("FnMut"))?
-    } else {
-        tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?
+    let fn_trait = match principal {
+        CallablePrincipal::Shared => tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?,
+        CallablePrincipal::Once => tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?,
+        CallablePrincipal::StoredShared => crate::cloneable_closures::shared_trait(tcx)?,
+        CallablePrincipal::StoredMutable => crate::cloneable_closures::mutable_trait(tcx)?,
+        CallablePrincipal::Lending => tcx.lang_items().fn_mut_trait().ok_or_else(|| missing("FnMut"))?,
     };
     let output = tcx
         .lang_items()
@@ -673,6 +741,9 @@ fn native_array_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType], count: i64)
 
 /// Resolve an injected model or its concrete layout alias; aliases retain the same underlying source-named ADT.
 pub fn model_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
+        return layout;
+    }
     let definition = tcx
         .hir_crate_items(())
         .free_items()
@@ -731,6 +802,23 @@ fn list_type<'tcx>(tcx: TyCtxt<'tcx>, leaf: &ListLeaf, depth: i64) -> Result<Ty<
         );
     }
     Ok(element)
+}
+
+/// Select the concrete standard iterator for an immutable dictionary or set borrow.
+fn hashed_iterator_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
+    let path = match elements {
+        [_] => "std::collections::hash_set::Iter",
+        [_, _] => "std::collections::hash_map::Iter",
+        _ => {
+            return Err(PlanError::Invalid {
+                function: "hashed iterator".into(),
+                reason: "a set lends one element and a dictionary lends a key and value".into(),
+            });
+        }
+    };
+    let item = crate::callees::library_item(tcx, path, rustc_hir::def::DefKind::Struct)?;
+    let arguments = crate::callees::arguments(tcx, item, elements)?;
+    Ok(Ty::new_adt(tcx, tcx.adt_def(item), arguments))
 }
 
 /// Resolve the uniquely selected standard Vec iterator, preserving the immediate list element and default allocator.
@@ -826,6 +914,24 @@ fn collection_leaf_type<'tcx>(tcx: TyCtxt<'tcx>, leaf: &ListLeaf) -> Result<Ty<'
 
 /// Resolve an injected source enum or concrete standard-carrier alias by its validated plan declaration name.
 pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX)
+        && let Ok(plan) = crate::adapter::active_plan()
+        && let Some(carrier) = plan
+            .enums
+            .iter()
+            .find(|carrier| carrier.name == name && carrier.carrier != crate::plan::Carrier::Declared)
+    {
+        let (segments, types) = crate::declarations::standard_carrier(carrier);
+        return linked_layout_type(
+            tcx,
+            &format!("std::{}", segments.join("::")),
+            &types,
+            rustc_hir::def::DefKind::Enum,
+        );
+    }
+    if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
+        return layout;
+    }
     let definition = tcx
         .hir_crate_items(())
         .free_items()
@@ -841,6 +947,27 @@ pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanEr
             reason: "enum declaration is missing".into(),
         })?;
     Ok(tcx.type_of(definition).instantiate_identity().skip_normalization())
+}
+
+/// Instantiate the exact Rust layout retained by the plan, using a trait object only for a trait principal.
+pub(crate) fn linked_layout_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    path: &str,
+    arguments: &[PlanType],
+    kind: rustc_hir::def::DefKind,
+) -> Result<Ty<'tcx>, PlanError> {
+    use rustc_hir::def::DefKind;
+
+    let definition = if kind == DefKind::Struct {
+        crate::callees::native_type_item(tcx, path)?
+    } else {
+        crate::callees::library_item(tcx, path, kind)?
+    };
+    if tcx.def_kind(definition) == DefKind::Trait {
+        return native_trait_object(tcx, definition, arguments, tcx.lifetimes.re_static);
+    }
+    let arguments = crate::callees::arguments(tcx, definition, arguments)?;
+    Ok(tcx.type_of(definition).instantiate(tcx, arguments).skip_normalization())
 }
 
 /// Resolve the retained zip storage alias, selected from the governed result carrier or the linked runtime ABI.

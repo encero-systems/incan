@@ -1,7 +1,7 @@
 //! Builtin, surface-function, and stdlib-module call dispatch.
 
 use super::TypeChecker;
-use crate::ast::{CallArg, Expr, Span, Spanned, Type};
+use crate::ast::{CallArg, Expr, Span, Spanned};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
 use crate::symbols::{CallableParam, ResolvedType};
 use crate::typechecker::derive_requirements::DeriveSupport;
@@ -472,8 +472,13 @@ impl TypeChecker {
             return ResolvedType::Int;
         };
         let arg_ty = self.check_expr(arg_expr);
-        if self.is_user_operator_receiver(&arg_ty) {
-            let _ = self.resolve_len_dunder(&arg_ty, call_span);
+        // A borrowed receiver is measured by the length hook of the value it borrows, as indexing selects its hook.
+        let mut receiver_ty = &arg_ty;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver_ty {
+            receiver_ty = inner.as_ref();
+        }
+        if self.is_user_operator_receiver(receiver_ty) {
+            let _ = self.resolve_len_dunder(receiver_ty, call_span);
         } else if self.retain_native_length_call(arg_expr, &arg_ty, call_span) {
             self.retain_open_rust_length_use(arg_expr, call_span);
             return ResolvedType::Int;
@@ -903,7 +908,8 @@ impl TypeChecker {
             };
             // A Rust value iterates through its retained `IntoIterator` hooks, as in a loop header.
             let item_ty = match &arg_ty {
-                ResolvedType::RustPath(_) => Some(self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty)),
+                ResolvedType::RustPath(_) => Some(self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty))
+                    .filter(|item| *item != ResolvedType::Unknown),
                 _ => self.list_constructor_item_type(&arg_ty),
             };
             let Some(elem_ty) = item_ty else {
@@ -914,7 +920,7 @@ impl TypeChecker {
                 ));
                 return ResolvedType::Unknown;
             };
-            elem_ty
+            self.owned_collection_item(elem_ty, arg_expr.span)
         } else if let Some(type_args) = Self::matching_collection_constructor_args(expected_return_ty, cid, 1) {
             type_args[0].clone()
         } else {
@@ -952,6 +958,19 @@ impl TypeChecker {
                         && !type_args.is_empty() =>
                 {
                     type_args[0].clone()
+                }
+                // A Rust value iterates through its retained `IntoIterator` hooks, as for `list(source)`.
+                ResolvedType::RustPath(_) => {
+                    let item_ty = self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty);
+                    if item_ty == ResolvedType::Unknown {
+                        self.errors.push(errors::builtin_expects_iterable(
+                            "set",
+                            &self.diagnostic_type(&arg_ty),
+                            call_span,
+                        ));
+                        return ResolvedType::Unknown;
+                    }
+                    self.owned_collection_item(item_ty, arg_expr.span)
                 }
                 _ => ResolvedType::Unknown,
             };

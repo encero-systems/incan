@@ -5,6 +5,7 @@ use crate::ast::{Program, Span};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
+use incan_lang::lang::surface::constructors::{self, ConstructorId};
 
 /// Parse a fixture without losing lexer or parser errors.
 fn parse(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
@@ -21,18 +22,45 @@ fn checker_with_an_untyped_expression() -> TypeChecker {
     checker
 }
 
-/// The check reports a missing expression type once with its stable diagnostic.
+/// The guard reports disjoint innermost expressions in source order without merging distinct expansions.
 #[test]
 fn an_untyped_expression_of_an_accepted_module_is_refused_once() {
-    let mut checker = checker_with_an_untyped_expression();
-    checker.refuse_untyped_values();
+    use super::{AssignmentCause, retain_longest_causes};
+
+    let only_unknown = Span::new(8, 11);
+    let mut causes = [None; 2];
+    for (end, excluded) in [(20, None), (21, Some(only_unknown)), (22, Some(only_unknown))] {
+        retain_longest_causes(
+            &mut causes,
+            AssignmentCause {
+                span: Span::new(0, end),
+                only_unknown: excluded,
+            },
+        );
+    }
     assert_eq!(
-        checker.errors.len(),
-        1,
-        "one refusal, at the untyped expression: {:?}",
-        checker.errors
+        causes.map(|cause| cause.map(|cause| cause.span.end)),
+        [Some(22), Some(20)]
     );
-    let error = &checker.errors[0];
+
+    let mut checker = checker_with_an_untyped_expression();
+    let expressions = &mut checker.type_info.expressions.expr_types;
+    for span in [
+        Span::new(9, 15),
+        Span::new(10, 15),
+        Span::new(11, 16),
+        Span::new(9, 15).with_expansion(Some([1; 32])),
+    ] {
+        expressions.insert(span, ResolvedType::Unknown);
+    }
+    checker.refuse_untyped_values();
+    let ranges: Vec<_> = checker
+        .errors
+        .iter()
+        .map(|error| (error.span.start, error.span.end))
+        .collect();
+    assert_eq!(ranges, [(9, 15), (10, 14), (11, 16)]);
+    let error = &checker.errors[1];
     assert_eq!((error.span.start, error.span.end), (10, 14));
     assert_eq!(
         error.message,
@@ -116,5 +144,43 @@ fn an_untyped_or_pattern_binding_is_refused_once() -> Result<(), Box<dyn std::er
     let error = &errors[0];
     assert_eq!(error.stable_code(), Some("INCAN-T0139"));
     assert_eq!(source.find("item"), Some(error.span.start));
+    Ok(())
+}
+
+/// A match arm takes its nested Option carrier from the join in either source order.
+#[test]
+fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn std::error::Error>> {
+    let absent = constructors::as_str(ConstructorId::None);
+    for (first, second) in [(absent, "Some(2)"), ("Some(2)", absent)] {
+        let source = format!(
+            "def finish(flag: bool) -> Result[tuple[int, Option[int]], str]:\n    value = match flag:\n        True => Ok((1, {first}))\n        False => Ok((1, {second}))\n    return value\n"
+        );
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let start = source.rfind(absent).ok_or("missing Option literal")?;
+        assert_eq!(
+            checker
+                .body_ir_checked_value_type(Span::new(start, start + absent.len()))
+                .and_then(ResolvedType::option_inner_type),
+            Some(&ResolvedType::Int)
+        );
+    }
+    Ok(())
+}
+
+/// A checked match with no evidence for its carrier is refused at the match expression.
+#[test]
+fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def main() -> None:\n    value = match True:\n        True => None\n        False => None\n    println(value)\n";
+    let errors = TypeChecker::new()
+        .check_test_program(&parse(source)?)
+        .err()
+        .ok_or("the checker accepted an undetermined match")?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(error.stable_code(), Some("INCAN-T0139"));
+    assert_eq!(Some(error.span.start), source.find("match True"));
     Ok(())
 }

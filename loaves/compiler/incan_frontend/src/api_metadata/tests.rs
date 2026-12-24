@@ -1,8 +1,8 @@
 use super::{
     ApiCallableMetadata, ApiDeclaration, ApiDocstringEntry, ApiDocstringReturn, CHECKED_API_METADATA_SCHEMA_VERSION,
     CheckedApiMetadata, CheckedApiMetadataPackage, CheckedExportKind, CheckedMethod, Declaration, DecoratorArgMetadata,
-    DecoratorCallArgMetadata, DecoratorValue, PartialTargetKindExport, SafeMetadataValue, TypeChecker, TypeRef,
-    canonical_identity_export, collect_checked_api_metadata, collect_checked_public_exports,
+    DecoratorCallArgMetadata, DecoratorValue, ParameterDefaults, PartialTargetKindExport, SafeMetadataValue,
+    TypeChecker, TypeRef, canonical_identity_export, collect_checked_api_metadata, collect_checked_public_exports,
     materialize_checked_api_public_namespaces, method_export_from_api, methods, model_export_from_api,
     type_ref_from_resolved, validate_checked_api_docstrings,
 };
@@ -10,6 +10,7 @@ use crate::{lexer, parser, typechecker};
 
 mod documentation;
 mod public_namespaces;
+mod surface_spellings;
 mod type_names;
 
 /// Validate fixtures whose signatures contain no internal nominals.
@@ -18,10 +19,32 @@ fn validate_docstrings(metadata: CheckedApiMetadata) -> Result<Vec<super::ApiDoc
     validate_checked_api_docstrings(&[metadata], |_| Ok(&checked))
 }
 
+/// Collect callable-independent metadata with an isolated checker.
 fn metadata_for(source: &str) -> Result<CheckedApiMetadata, Vec<crate::diagnostics::CompileError>> {
+    metadata_with(source, TypeChecker::new())
+}
+
+/// Admit the published standard callable before checking an authored callable annotation.
+fn metadata_with_callable_prelude(source: &str) -> Result<CheckedApiMetadata, String> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let loaves = typechecker::published_prelude(
+        "pub trait Callable[Signature]:\n    pass\n",
+        "traits.callable",
+        directory.path(),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
+    metadata_with(source, checker).map_err(|errors| format!("{errors:?}"))
+}
+
+/// Preserve the checked declarations from the supplied fixture environment.
+fn metadata_with(
+    source: &str,
+    mut checker: TypeChecker,
+) -> Result<CheckedApiMetadata, Vec<crate::diagnostics::CompileError>> {
     let tokens = lexer::lex(source)?;
     let program = parser::parse(&tokens)?;
-    let mut checker = typechecker::TypeChecker::new();
     checker.check_test_program(&program)?;
     Ok(collect_checked_api_metadata(
         &program,
@@ -101,7 +124,7 @@ pub class Buffer:
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
-    checker.set_current_package_identity(Some("incan_stdlib_system".to_string()));
+    checker.set_current_package_identity(Some("std/system".to_string()));
     checker.set_current_module_path(Some(vec!["io".to_string()]));
     checker
         .check_test_program(&program)
@@ -124,7 +147,7 @@ pub class Buffer:
     assert_eq!(
         canonical.origin,
         crate::library_manifest::CanonicalIdentityOriginExport::Package {
-            library: "incan_stdlib_system".to_string(),
+            library: "std/system".to_string(),
             module_path: vec!["io".to_string()],
         }
     );
@@ -293,7 +316,7 @@ pub def avg(values: List[float]) -> float:
 #[test]
 fn checked_api_metadata_preserves_decorated_function_source_signature() -> Result<(), String> {
     let source = r#"
-def keep(func: (int) -> int) -> (int) -> int:
+def keep(func: Callable[(int) -> int]) -> Callable[(int) -> int]:
     return func
 
 @keep
@@ -305,7 +328,7 @@ pub def decorated(value: int) -> int:
     """
     return value
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -339,7 +362,7 @@ fn checked_api_metadata_preserves_generic_decorator_factory_source_signature() -
 model ColumnExpr:
     name: str
 
-def registered[F](name: str) -> ((F) -> F):
+def registered[F](name: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered("incql.functions.col")
@@ -351,7 +374,7 @@ pub def col(name: str) -> ColumnExpr:
     """
     return ColumnExpr(name=name)
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -441,14 +464,14 @@ def extension_mapping(name: str, anchor: str) -> str:
 def deterministic_spec(kind: str, lifecycle: FunctionLifecycle, mapping: str) -> str:
     return kind
 
-def registered[F](spec: str) -> ((F) -> F):
+def registered[F](spec: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered(deterministic_spec("scalar", FunctionLifecycle(since="v0.3", changed=[], deprecated=None), extension_mapping("equal", EQUAL_FUNCTION_ANCHOR)))
 pub def eq(left: ColumnExpr, right: ColumnExpr) -> ColumnExpr:
     return left
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -540,14 +563,14 @@ model Holder:
 def holder() -> Holder:
     return Holder(value="equal")
 
-def registered[F](name: str) -> ((F) -> F):
+def registered[F](name: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered(holder().value)
 pub def eq(left: int, right: int) -> int:
     return left
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -604,12 +627,14 @@ pub class Writer:
         .ok_or_else(|| "expected class declaration".to_string())?;
     let checked_methods = vec![
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "write".to_string(),
             canonical: None,
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![
                 crate::symbols::CallableParam::named(
@@ -630,12 +655,14 @@ pub class Writer:
             made_private: None,
         },
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "write".to_string(),
             canonical: None,
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![crate::symbols::CallableParam::named(
                 "data",
@@ -656,6 +683,7 @@ pub class Writer:
         &checker,
         &["demo".to_string()],
         "Writer",
+        ParameterDefaults::Public,
     );
     assert_eq!(api_methods.len(), 2);
     assert_eq!(
@@ -733,12 +761,14 @@ pub class Parser:
         .ok_or_else(|| "expected class declaration".to_string())?;
     let checked_methods = vec![
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "parse".to_string(),
             canonical: None,
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![crate::symbols::CallableParam::named(
                 "value",
@@ -752,12 +782,14 @@ pub class Parser:
             made_private: None,
         },
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "parse".to_string(),
             canonical: None,
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![crate::symbols::CallableParam::named(
                 "value",
@@ -779,6 +811,7 @@ pub class Parser:
         &checker,
         &["demo".to_string()],
         "Parser",
+        ParameterDefaults::Public,
     );
     assert_eq!(api_methods.len(), 2);
     assert_eq!(
@@ -991,7 +1024,7 @@ pub model Measurements:
 #[test]
 fn checked_api_metadata_extracts_public_import_alias_targets() -> Result<(), String> {
     let source = r#"
-pub from crate.widgets import Widget as PublicWidget
+pub from loaf.widgets import Widget as PublicWidget
 "#;
     let metadata = metadata_for_src_lib(source).map_err(|errs| format!("{errs:?}"))?;
     let alias = metadata
@@ -1015,7 +1048,7 @@ pub from crate.widgets import Widget as PublicWidget
 
 #[test]
 fn checked_api_metadata_marks_implementation_imports_private() -> Result<(), String> {
-    let source = "from crate.widgets import Widget\n";
+    let source = "from loaf.widgets import Widget\n";
     let metadata = metadata_for_src_lib(source).map_err(|errs| format!("{errs:?}"))?;
     let alias = metadata
         .declarations
@@ -1091,7 +1124,7 @@ pub model Checked:
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
-    checker.set_current_package_identity(Some("incan_stdlib_primitives".into()));
+    checker.set_current_package_identity(Some("std/primitives".into()));
     checker.set_current_module_path(Some(vec!["reflection".into()]));
     checker
         .check_test_program(&program)
@@ -1147,13 +1180,13 @@ fn standard_validation_fixture()
         (vec!["reflection".to_owned()], VALIDATED_MODEL),
         (
             vec!["primitives".to_owned(), "reflection".to_owned()],
-            "pub from crate.reflection import Checked\n",
+            "pub from loaf.reflection import Checked\n",
         ),
     ] {
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
-        checker.set_current_package_identity(Some("incan_stdlib_primitives".into()));
+        checker.set_current_package_identity(Some("std/primitives".into()));
         checker.set_current_module_path(Some(path.clone()));
         if path.len() == 1 {
             checker
@@ -1176,16 +1209,19 @@ fn standard_validation_fixture()
         public_namespaces: Vec::new(),
     };
     materialize_checked_api_public_namespaces(&mut api)?;
-    let mut manifest = crate::library_manifest::LibraryManifest::new("incan_stdlib_primitives", "0.6.0");
-    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
-        "incan_stdlib_primitives",
-        &api,
-        &checked_exports,
-    )?;
+    let mut manifest = crate::library_manifest::LibraryManifest::new("std/primitives", "0.6.0");
+    manifest
+        .contract_metadata
+        .identity_graph
+        .extend_checked_api_exports("std/primitives", &api, &checked_exports)?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    manifest.write_checked_interface(&directory.path().join("incan_stdlib_primitives.incnlib"))?;
-    let entry = crate::loaf_index::LoafIndex::standard("incan_stdlib_primitives", directory.path())?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem("std/primitives"))),
+    )?;
+    let entry = crate::loaf_index::LoafIndex::standard("std/primitives", directory.path())?;
     Ok((
         std::sync::Arc::new(crate::loaf_index::LoafIndex::new([entry])?),
         directory,

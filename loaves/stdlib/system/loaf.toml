@@ -1,5 +1,5 @@
 [project]
-name = "incan_stdlib_system"
+name = "std/system"
 version = "0.5.0"
 license = "Apache-2.0"
 private = true
@@ -9,3 +9,7 @@ byteorder = { loaf = "crates-io/byteorder", version = "1", features = [], defaul
 encoding_rs = { loaf = "crates-io/encoding_rs", version = "0.8", features = [], default-features = true }
 rustix = { loaf = "crates-io/rustix", version = "1.1", features = ["fs"], default-features = true }
 incan_stdlib_tempfile = { loaf = "crates-io/tempfile", version = "3", features = [], default-features = true }
+
+# The file tests write and read their own temporary files.
+[tool.incan.authority.environments.test]
+mode = "permissive"

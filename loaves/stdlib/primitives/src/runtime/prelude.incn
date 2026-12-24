@@ -15,3 +15,29 @@ capability load_policy:
     requires = [host.fs.read]
 ```
 """
+
+from std.traits.error import Error
+pub from loaf.runtime._random import random_bytes
+
+
+pub model Restriction:
+    """A checked capability and scope that a standard dispatch boundary applies as a task-local ceiling."""
+
+    _specification: str
+
+    pub def specification(self) -> str:
+        """Return the checked specification for native task dispatch."""
+        return self._specification
+
+
+@derive(Clone)
+pub model CapabilityDenied with Error:
+    """The selected authority decision refused an operation before it ran."""
+
+    pub capability: str
+    pub operation: str
+    pub reason: str
+
+    def message(self) -> str:
+        """Describe the refusal without exposing operation inputs."""
+        return f"{self.operation} requires {self.capability} ({self.reason})"

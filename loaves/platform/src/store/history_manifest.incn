@@ -1,0 +1,231 @@
+"""Typed managed manifests bind compact histories to independently addressable indexes."""
+
+from rust::std::rc import Rc
+from std.datetime.runtime import Duration
+from std.primitives.crumb.values import Value
+from std.primitives.views import MappedView
+from loaf.store import Snapshot, ViewRoot
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+from loaf.store.history_index import history_int, history_integer, persist_legacy_history
+from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory
+from loaf.store.manifest import PublicationLink, check_view_key
+from loaf.store.path import StorePath
+from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
+
+from loaf.store.release_readers import GROUPED_LAYOUT_PROTOCOL
+
+
+pub def manifest_layout_protocol(root: StorePath, has_history: bool) -> int:
+    """Select the reader grouping declared by the exact published manifest."""
+    if root.managed_layouts:
+        return GROUPED_LAYOUT_PROTOCOL
+    if has_history:
+        return 1
+    return 0
+
+
+pub def persist_history_roots(root: StorePath, histories: Rc[dict[str, ViewHistory]]) -> Result[Rc[dict[str, ViewHistory]], StoreError]:
+    """Reuse the summary inventory unless a legacy predecessor list needs a one-time migration."""
+    mut inline: list[str] = []
+    for name in histories.as_ref().keys():
+        if len(histories.as_ref()[name].previous) > 0:
+            inline.append(name)
+    if len(inline) == 0:
+        return Ok(histories)
+    mut migrated = histories.as_ref().clone()
+    for name in inline:
+        migrated[name] = persist_legacy_history(root, migrated[name])?
+    return Ok(Rc.new(migrated))
+
+
+pub def managed_document(
+    latest: Snapshot, views: list[ViewRoot], histories: Borrowed[dict[str, ViewHistory]], transaction: str,
+) -> Result[bytes, StoreError]:
+    """Encode the next selection using only the independently addressable per-view history summaries."""
+    view = view_shape()
+    history = history_shape()
+    fields = [
+        history_integer(latest.generation + 1), history_integer(latest.generation), Value.Text(latest.digest),
+        Value.Text(transaction), history_integer(manifest_layout_protocol(latest.root, true)),
+        Value.List([view.record(item.view, [Value.Text(item.view), Value.Text(item.root)])? for item in views]),
+        Value.List([
+            history.record(name, history_cells(name, histories[name]))?
+            for name in sorted([key for key in histories.keys()])
+        ]),
+    ]
+    return manifest_shape(view, history).encode(transaction, fields, [view, history])
+
+
+pub def open_managed_document(
+    root: StorePath, data: MappedView, generation: int, digest: str, requested: str,
+) -> Result[Snapshot, StoreError]:
+    """Reconstruct the committed view inventory without opening any history index."""
+    view = view_shape()
+    history = history_shape()
+    fields = manifest_shape(view, history).decode_view(digest, data, [view, history])?
+    _ = decode_parent(fields, generation, digest)?
+    if let Value.List(views) = fields[5]:
+        if let Value.List(histories) = fields[6]:
+            protocol = history_int(digest, fields[4])?
+            return selected_manifest(root, generation, digest, requested, views, histories, view, history, protocol)
+    return Err(damaged(digest, "managed manifest inventories are malformed"))
+
+
+pub def managed_publication_link(data: MappedView, generation: int, digest: str) -> Result[PublicationLink, StoreError]:
+    """Read the exact transaction ancestry without decoding the view inventories."""
+    view = view_shape()
+    history = history_shape()
+    header = manifest_shape(view, history).select_view(digest, data, [0, 1, 2, 3, 4], [view, history])?
+    return decode_parent(header, generation, digest)
+
+
+def selected_manifest(
+    root: StorePath, generation: int, digest: str, requested: str, views: list[Value], histories: list[Value],
+    view: Borrowed[StoreRow], history: Borrowed[StoreRow], protocol: int,
+) -> Result[Snapshot, StoreError]:
+    """Admit one root per view and attach only its declared history summary."""
+    mut roots: list[ViewRoot] = []
+    mut present: set[str] = set()
+    mut index = ""
+    for item in views:
+        cells = view.cells(digest, item)?
+        name = required_text(digest, cells[0])?
+        check_view_key(name)?
+        if name in present:
+            return Err(damaged(digest, "managed manifest repeats a view"))
+        present.add(name)
+        reference = required_text(digest, cells[1])?
+        roots.append(ViewRoot(view=name, root=reference))
+        if name == requested:
+            index = reference
+    mut states: dict[str, ViewHistory] = {}
+    for item in histories:
+        cells = history.cells(digest, item)?
+        name = required_text(digest, cells[0])?
+        if name not in present or name in states:
+            return Err(damaged(digest, "managed manifest history has no unique view"))
+        states[name] = decode_history(digest, generation, cells)?
+    return Ok(Snapshot(
+        root=root, generation=generation, digest=digest, view=requested, index=index,
+        views=Rc.new(roots), histories=Rc.new(states), layout_protocol=protocol,
+    ))
+
+
+def decode_parent(fields: Borrowed[list[Value]], generation: int, key: str) -> Result[PublicationLink, StoreError]:
+    """Check the generation boundary and its direct authenticated parent."""
+    protocol = history_int(key, fields[4])?
+    if history_int(key, fields[0])? != generation or protocol not in [1, GROUPED_LAYOUT_PROTOCOL]:
+        return Err(damaged(key, "unsupported managed manifest coordinate"))
+    previous = history_int(key, fields[1])?
+    digest = required_text(key, fields[2])?
+    if previous != generation - 1 or (previous > 0 and len(digest) != 64):
+        return Err(damaged(key, "malformed managed manifest parent"))
+    return Ok(PublicationLink(transaction=required_text(key, fields[3])?, parent_generation=previous, parent_digest=digest))
+
+
+def history_cells(name: str, state: Borrowed[ViewHistory]) -> list[Value]:
+    """Bind policy and expiry summary fields without serializing the retained revision inventory."""
+    age = match state.policy.expire_after:
+        Some(duration) => Value.Some([history_integer(duration.total_nanoseconds())])
+        None => Value.NoneValue
+    mut first_revision, first_generation, first_digest, first_age = 0, 0, "", 0
+    if let Some(first) = state.oldest:
+        first_revision = first.revision
+        first_generation = first.generation
+        first_digest = first.digest
+        first_age = first.replaced_at
+    return [
+        Value.Text(name), history_integer(state.head), age, history_integer(state.policy.keep_last),
+        history_integer(state.published_at), Value.Boolean(state.explicit_policy), Value.Text(state.index_root),
+        history_integer(state.retained_count), history_integer(first_revision), history_integer(first_generation),
+        optional_text_cell(if_text(first_digest)), history_integer(first_age), history_integer(state.last_replaced_at),
+    ]
+
+
+def decode_history(key: str, generation: int, cells: list[Value]) -> Result[ViewHistory, StoreError]:
+    """Validate a compact history summary before using its ordered expiry boundary."""
+    head = history_int(key, cells[1])?
+    policy = HistoryPolicy(expire_after=decode_duration(key, cells[2])?, keep_last=history_int(key, cells[3])?)
+    root = required_text(key, cells[6])?
+    count = history_int(key, cells[7])?
+    if head > generation or (root == "") != (count == 0):
+        return Err(damaged(key, "invalid managed history summary"))
+    first = decode_oldest(key, generation, head, count, cells)?
+    if let Value.Boolean(explicit) = cells[5]:
+        return Ok(ViewHistory(
+            head=head, policy=policy, published_at=history_int(key, cells[4])?, explicit_policy=explicit,
+            index_root=root, retained_count=count, oldest=first, last_replaced_at=history_int(key, cells[12])?,
+        ))
+    return Err(damaged(key, "invalid history policy authority"))
+
+
+def decode_oldest(
+    key: str, generation: int, head: int, count: int, cells: Borrowed[list[Value]],
+) -> Result[Option[HistoricalRevision], StoreError]:
+    """Require one exact boundary when the view retains any predecessors."""
+    digest = optional_text(key, cells[10])?
+    revision = history_int(key, cells[8])?
+    prior = history_int(key, cells[9])?
+    age = history_int(key, cells[11])?
+    if count == 0 and revision == 0 and prior == 0 and digest is None and age == 0:
+        return Ok(None)
+    if let Some(found) = digest:
+        if count > 0 and revision > 0 and revision < head and revision <= prior and prior < generation and len(found) == 64:
+            return Ok(Some(HistoricalRevision(revision=revision, generation=prior, digest=found, replaced_at=age)))
+    return Err(damaged(key, "invalid oldest history revision"))
+
+
+def decode_duration(key: str, cell: Value) -> Result[Option[Duration], StoreError]:
+    """Reconstruct a nonnegative retention duration or the policy's unbounded age."""
+    match cell:
+        Value.NoneValue => return Ok(None)
+        Value.Some(values) =>
+            if len(values) == 1:
+                return Ok(Some(Duration.nanoseconds(history_int(key, values[0])?)))
+        _ => pass
+    return Err(damaged(key, "invalid managed history duration"))
+
+
+def if_text(value: str) -> Option[str]:
+    """Keep the absence of an oldest digest unambiguous in the history summary."""
+    if value == "":
+        return None
+    return Some(value)
+
+
+def required_text(key: str, cell: Value) -> Result[str, StoreError]:
+    """Require one typed text value in a managed manifest."""
+    if let Value.Text(value) = cell:
+        return Ok(value)
+    return Err(damaged(key, "managed manifest field is not text"))
+
+
+def view_shape() -> StoreRow:
+    """Describe the view name and its exact writable root."""
+    return StoreRow.define(b"\xd5\x23\xf6\x3b\x65\x30\x00", "incan.store.manifest-view/1", [
+        ("view", "string"), ("index", "string"),
+    ])
+
+
+def history_shape() -> StoreRow:
+    """Describe the complete policy and bounded expiry summary behind a history root."""
+    return StoreRow.define(b"\xea\xcf\x6d\xba\x64\x83\x00", "incan.store.manifest-history/1", [
+        ("view", "string"), ("head", "i64"), ("expire_after", "option<i64>"), ("keep_last", "i64"),
+        ("published_at", "i64"), ("explicit_policy", "boolean"), ("history_index", "string"),
+        ("retained_count", "i64"), ("oldest_revision", "i64"), ("oldest_generation", "i64"),
+        ("oldest_digest", "option<string>"), ("oldest_replaced_at", "i64"), ("last_replaced_at", "i64"),
+    ])
+
+
+def manifest_shape(view: Borrowed[StoreRow], history: Borrowed[StoreRow]) -> StoreRow:
+    """Describe the managed selection and its nested view and history records."""
+    return StoreRow.define(b"\xdf\x72\xda\x95\x05\x51\x00", "incan.store.managed-manifest/1", [
+        ("generation", "i64"), ("parent_generation", "i64"), ("parent_digest", "string"), ("transaction", "string"),
+        ("layout_protocol", "i64"), ("views", f"list<{view.selector()}>"), ("histories", f"list<{history.selector()}>"),
+    ])
+
+
+def damaged(key: str, reason: str) -> StoreError:
+    """Report a refused manifest without opening any roots named by it."""
+    return failure(StoreFailure.Integrity, key, reason)

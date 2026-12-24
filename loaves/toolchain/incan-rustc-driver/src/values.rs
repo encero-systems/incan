@@ -348,6 +348,44 @@ pub fn binary(op: &BinaryOp, checked: bool) -> mir::BinOp {
     }
 }
 
+/// Resolve the checked box coercion for a canonical callable view assignment.
+pub fn callable_view_box<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    sources: &Sources<'_>,
+    value: &RvalueKind,
+    destination_type: &PlanType,
+) -> Result<Option<(Ty<'tcx>, mir::Rvalue<'tcx>)>, PlanError> {
+    let RvalueKind::UnsizeTraitObject(operand, source, target) = value else {
+        return Ok(None);
+    };
+    if target != destination_type {
+        return Ok(None);
+    }
+    let Some(object) = owned_callable_object(tcx, target)? else {
+        return Ok(None);
+    };
+    let boxed = Ty::new_box(tcx, object);
+    let mut native_source = native_type(tcx, source)?;
+    let mut operand = self::operand(tcx, sources, operand)?;
+    if let (PlanType::Closure(signature), mir::Operand::Move(owner)) = (source, &operand) {
+        native_source = Ty::new_box(tcx, crate::types::callable_object_type(tcx, signature)?);
+        operand = mir::Operand::Move(tcx.mk_place_field(*owner, FieldIdx::from_u32(0), native_source));
+    }
+    let coercion = trait_object_coercion(tcx, operand, native_source, boxed)?;
+    Ok(Some((boxed, coercion)))
+}
+
+/// Return the dynamic object field used by the two owned stored callable views.
+fn owned_callable_object<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Option<Ty<'tcx>>, PlanError> {
+    match ty {
+        PlanType::Closure(signature) => crate::types::callable_object_type(tcx, signature).map(Some),
+        PlanType::ExclusiveClosure(signature) => {
+            crate::types::borrowing_callable_object_type(tcx, signature, true).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Translate a scalar expression; preflight validation has established all result and operand types.
 pub fn rvalue<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -402,7 +440,7 @@ pub fn rvalue<'tcx>(
         // A range value's native layout is the tuple of its declared fields.
         RvalueKind::Tuple(elements) | RvalueKind::Range(elements) => tuple_rvalue(tcx, sources, elements)?,
 
-        RvalueKind::Model(_, elements) | RvalueKind::Enum(_, _, elements) => {
+        RvalueKind::Model(_, elements) | RvalueKind::OpenModel(_, elements) | RvalueKind::Enum(_, _, elements) => {
             nominal_aggregate(tcx, sources, value, destination_type, elements)?
         }
         RvalueKind::Array(elements) => formatting_array(tcx, sources, destination_type, elements)?,
@@ -458,16 +496,32 @@ fn closure_receiver<'tcx>(
     value: &crate::plan::Place,
     destination_type: &PlanType,
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
+    let mut boxed = place(tcx, value)?;
+    let object = match destination_type {
+        PlanType::ClosureRef(signature) => Some(crate::types::callable_object_type(tcx, signature)?),
+        PlanType::ExclusiveClosureRef(signature) => {
+            Some(crate::types::borrowing_callable_object_type(tcx, signature, true)?)
+        }
+        PlanType::LendingClosureRef(signature) => Some(crate::types::lending_callable_object_type(tcx, signature)?),
+        _ => None,
+    };
+    if let Some(object) = object {
+        let ty = Ty::new_box(tcx, object);
+        boxed = tcx.mk_place_field(boxed, FieldIdx::from_usize(0), ty);
+    }
     Ok(mir::Rvalue::Ref(
         tcx.lifetimes.re_erased,
-        if matches!(destination_type, PlanType::ExclusiveClosureRef(_)) {
+        if matches!(
+            destination_type,
+            PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
+        ) {
             mir::BorrowKind::Mut {
                 kind: mir::MutBorrowKind::Default,
             }
         } else {
             mir::BorrowKind::Shared
         },
-        place(tcx, value)?.project_deeper(&[mir::ProjectionElem::Deref], tcx),
+        boxed.project_deeper(&[mir::ProjectionElem::Deref], tcx),
     ))
 }
 
@@ -516,18 +570,39 @@ fn trait_object_rvalue<'tcx>(
     target: &PlanType,
     destination: &PlanType,
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
+    let mut native_source = native_type(tcx, source)?;
+    let native_target = native_type(tcx, target)?;
+    if native_target != native_type(tcx, destination)? {
+        return Err(PlanError::Invalid {
+            function: "trait object conversion".into(),
+            reason: "the coercion target differs from the destination type".into(),
+        });
+    }
+    let mut operand = self::operand(tcx, sources, value)?;
+    // A stored view hands Rust's owned callback box the allocation it already owns.
+    if let (PlanType::Closure(signature), PlanType::NativeClosure(..), mir::Operand::Move(owner)) =
+        (source, target, &operand)
+    {
+        native_source = Ty::new_box(tcx, crate::types::callable_object_type(tcx, signature)?);
+        operand = mir::Operand::Move(tcx.mk_place_field(*owner, FieldIdx::from_u32(0), native_source));
+    }
+    trait_object_coercion(tcx, operand, native_source, native_target)
+}
+
+/// Prove a native pointer unsizing with the rustc trait solver before emitting its MIR.
+fn trait_object_coercion<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    value: mir::Operand<'tcx>,
+    source: Ty<'tcx>,
+    target: Ty<'tcx>,
+) -> Result<mir::Rvalue<'tcx>, PlanError> {
     use rustc_infer::infer::TyCtxtInferExt;
     use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
 
-    let source = native_type(tcx, source)?;
-    let target = native_type(tcx, target)?;
     let refused = || PlanError::Invalid {
         function: "trait object conversion".into(),
         reason: format!("rustc cannot prove `{source}` converts to `{target}`"),
     };
-    if target != native_type(tcx, destination)? {
-        return Err(refused());
-    }
     let coerce = tcx.lang_items().coerce_unsized_trait().ok_or_else(refused)?;
     let (infcx, environment) = tcx
         .infer_ctxt()
@@ -546,7 +621,7 @@ fn trait_object_rvalue<'tcx>(
             rustc_middle::ty::adjustment::PointerCoercion::Unsize,
             mir::CoercionSource::Implicit,
         ),
-        operand(tcx, sources, value)?,
+        value,
         target,
     ))
 }
@@ -641,7 +716,7 @@ fn nominal_aggregate<'tcx>(
         .iter()
         .map(|value| operand(tcx, sources, value))
         .collect::<Result<Vec<_>, _>>()?;
-    if matches!(value, RvalueKind::Model(..)) {
+    if matches!(value, RvalueKind::Model(..) | RvalueKind::OpenModel(..)) {
         if let Some(marker) = crate::generic_layouts::marker_type(tcx, *definition, args, operands.len()) {
             operands.push(mir::Operand::Constant(Box::new(mir::ConstOperand {
                 span: rustc_span::DUMMY_SP,

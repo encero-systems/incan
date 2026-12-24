@@ -3,6 +3,7 @@
 from rust::std::fs import File, OpenOptions
 from std.fs import Path
 from std.json import JsonValue, parse
+from std.primitives.io import IoError
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
 from error_text import json_result
@@ -12,8 +13,23 @@ from frozen_inputs import read as frozen_document
 
 pub def read(path: Path) -> Result[str, str]:
     """Read a file as strict UTF-8 text, naming the source when reading fails."""
+    return read_text(path).map_err((error) => f"cannot {error.message()}")
+
+
+pub def read_optional(path: Path) -> Result[Option[str], str]:
+    """Read an optional text file, treating only an absent filename as a miss."""
+    match read_text(path):
+        Ok(text) => return Ok(Some(text))
+        Err(error) =>
+            if error.kind == "not_found" and not path.is_symlink():
+                return Ok(None)
+            return Err(f"cannot {error.message()}")
+
+
+def read_text(path: Path) -> Result[str, IoError]:
+    """Preserve the filesystem error kind and account for one attempted read."""
     clock = begin()
-    result = path.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")
+    result = path.read_text("utf-8", "strict")
     if clock is not None:
         match result:
             Ok(content) => record(Operation.FileRead, path.0, clock, text_size(content, clock))

@@ -1,18 +1,18 @@
 """Read exact inline/reference dictionaries and recover complete declaration-order descriptions."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.descriptions import Description, DescriptionMode, admit
-from crate.primitives.crumb.description_dictionary import Dictionary, admit_dictionary
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.metadata_values import get, binary, text, items, charge_copy
-from crate.primitives.crumb.metadata_read import read_metadata
-from crate.primitives.crumb.selectors import parse_key, parse_type
-from crate.primitives.crumb.types import NominalKind
-from crate.primitives.crumb.values import Metadata, MetadataEntry
-from crate.primitives.hex import hexlify
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode, StoredDescription, admit
+from loaf.primitives.crumb.description_dictionary import Dictionary, settle_dictionary
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.metadata_values import get, binary, text, items, charge_copy
+from loaf.primitives.crumb.metadata_read import read_metadata
+from loaf.primitives.crumb.selectors import parse_key, parse_type
+from loaf.primitives.crumb.types import NominalKind
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.hex import hexlify
+from loaf.primitives.views import MappedView
 
 
 pub def read_dictionary(
@@ -21,80 +21,137 @@ pub def read_dictionary(
     registry: KindRegistry,
     mut budget: Budget,
 ) -> Result[Dictionary, BinaryError]:
-    """Validate wire order before ordinary admission; never sort malformed input into an accepted dictionary."""
+    """Admit each description once in wire order, then settle the roster; malformed input is never sorted."""
     count = cursor.bounded_count(budget)?
-    mut descriptions: list[Description] = []
-    mut seen: set[str] = set()
-    mut previous = ""
+    mut entries: list[StoredDescription] = []
+    mut keys: list[str] = []
+    mut references = SuppliedDescriptions(supplied=supplied, next=0, selectors={})
     for index in range(count):
         offset = cursor.absolute()
-        mode = cursor.byte(budget)?
-        mut source: Metadata = Metadata.Null
-        mut selected = DescriptionMode.Inline
-        if mode == 0:
-            view = cursor.frame(budget)?
-            source = inline_description(view, cursor.absolute() - view.len(), registry, budget)?
-        elif mode == 1:
-            view = cursor.frame(budget)?
-            key = copied(view, offset, budget)?
-            # K framing is independent of the unknown root kind; no shape is inferred here.
-            parse_key(key, NominalKind.Record, budget).map_err(
-                (e) => primitive(e, offset, BinaryFailure.InvalidSelector),
-            )?
-            digest_view = cursor.take(32, budget)?
-            digest = copied(digest_view, offset, budget)?
-            source = referenced(key, digest, supplied, registry, offset, budget)?
-            selected = DescriptionMode.Reference
-        else:
-            return Err(failure(BinaryFailure.UnsupportedProfile, offset))
-        validate_selectors(source, registry, offset, budget)?
-        description = Description(metadata=source, mode=selected)
-        checked = admit(description, registry, budget).map_err(
-            (e) => primitive(e, offset, BinaryFailure.InvalidDescription),
-        )?
+        entry = read_entry(cursor, references, registry, offset, budget)?
         for _ in range(2):
-            budget.charge_bytes(len(checked.key)).map_err((e) => primitive(e, offset))?
-        key_order = hexlify(checked.key)
-        if key_order in seen:
-            return Err(failure(BinaryFailure.DuplicateSelector, offset))
-        if index > 0 and key_order < previous:
+            budget.charge_bytes(len(entry.key)).map_err((e) => primitive(e, offset))?
+        key_order = hexlify(entry.key)
+        if index > 0 and key_order <= keys[index - 1]:
+            if key_order in keys:
+                return Err(failure(BinaryFailure.DuplicateSelector, offset))
             return Err(failure(BinaryFailure.DescriptionOrder, offset))
-        seen.add(key_order)
-        previous = key_order
-        descriptions.append(description)
-    return admit_dictionary(descriptions, registry, budget).map_err(
+        keys.append(key_order)
+        entries.append(entry)
+    return settle_dictionary(entries, keys, budget).map_err(
         (e) => primitive(e, cursor.absolute(), BinaryFailure.InvalidSelector),
     )
 
 
-def referenced(
-    key: bytes,
-    digest: bytes,
-    supplied: list[Description],
+def read_entry(
+    mut cursor: EncodingCursor,
+    mut references: SuppliedDescriptions,
     registry: KindRegistry,
     offset: int,
     mut budget: Budget,
-) -> Result[Metadata, BinaryError]:
-    """Resolve only the exact supplied K and complete D digest; there is no store/network fallback."""
-    mut found_key = false
-    for candidate in supplied:
-        budget.charge_elements(1).map_err((e) => primitive(e, offset))?
-        raw_key = binary(property(candidate.metadata, "nominal", offset, budget)?).map_err(
+) -> Result[StoredDescription, BinaryError]:
+    """Admit one inline description, or resolve one reference K and D against the supplied closure."""
+    mode = cursor.byte(budget)?
+    if mode == 0:
+        view = cursor.frame(budget)?
+        source = inline_description(view, cursor.absolute() - view.len(), registry, budget)?
+        validate_selectors(source, registry, offset, budget)?
+        description = Description(metadata=source, mode=DescriptionMode.Inline)
+        return admit(description, registry, budget).map_err(
             (e) => primitive(e, offset, BinaryFailure.InvalidDescription),
+        )
+    if mode == 1:
+        view = cursor.frame(budget)?
+        key = copied(view, offset, budget)?
+        # K framing is independent of the unknown root kind; no shape is inferred here.
+        parse_key(key, NominalKind.Record, budget).map_err(
+            (e) => primitive(e, offset, BinaryFailure.InvalidSelector),
         )?
-        if raw_key != key:
-            continue
-        found_key = true
-        validate_selectors(candidate.metadata, registry, offset, budget)?
-        parsed = admit(candidate, registry, budget).map_err(
-            (e) => primitive(e, offset, BinaryFailure.InvalidDescription),
-        )?
-        if parsed.digest == digest:
-            charge_copy(candidate.metadata, budget).map_err((e) => primitive(e, offset))?
-            return Ok(candidate.metadata)
-    if found_key:
-        return Err(failure(BinaryFailure.DescriptionMismatch, offset))
-    return Err(failure(BinaryFailure.MissingDescription, offset))
+        digest_view = cursor.take(32, budget)?
+        digest = copied(digest_view, offset, budget)?
+        return references.resolve(key, digest, registry, offset, budget)
+    return Err(failure(BinaryFailure.UnsupportedProfile, offset))
+
+
+model SuppliedDescriptions:
+    """
+    The read-local index of the caller's descriptions by K, filled in caller order only as far as a reference needs.
+
+    A candidate is counted once when the scan first reaches it; later references find it through the index.
+    """
+
+    supplied: list[Description]
+    next: int
+    selectors: dict[str, list[int]]
+
+    def resolve(
+        mut self,
+        key: bytes,
+        digest: bytes,
+        registry: KindRegistry,
+        offset: int,
+        mut budget: Budget,
+    ) -> Result[StoredDescription, BinaryError]:
+        """Resolve only the exact supplied K and complete D digest; there is no store/network fallback."""
+        wanted = hexlify(key)
+        mut found_key = wanted in self.selectors
+        if found_key:
+            for position in self.selectors[wanted]:
+                if let Some(admitted) = matching(self.supplied[position], digest, registry, offset, budget)?:
+                    return Ok(admitted)
+        for position in range(self.next, len(self.supplied)):
+            budget.charge_elements(1).map_err((e) => primitive(e, offset))?
+            match nominal(self.supplied[position].metadata):
+                None => return Err(failure(BinaryFailure.InvalidDescription, offset))
+                Some(selector) =>
+                    self.next = position + 1
+                    self.index(hexlify(selector), position)
+                    if selector == key:
+                        found_key = true
+                        if let Some(admitted) = matching(self.supplied[position], digest, registry, offset, budget)?:
+                            return Ok(admitted)
+        if found_key:
+            return Err(failure(BinaryFailure.DescriptionMismatch, offset))
+        return Err(failure(BinaryFailure.MissingDescription, offset))
+
+    def index(mut self, spelled: str, position: int) -> None:
+        """Remember one scanned candidate under its K, after any earlier candidate with the same K."""
+        mut positions: list[int] = []
+        if spelled in self.selectors:
+            positions = self.selectors[spelled]
+        positions.append(position)
+        self.selectors[spelled] = positions
+
+
+def matching(
+    candidate: Description,
+    digest: bytes,
+    registry: KindRegistry,
+    offset: int,
+    mut budget: Budget,
+) -> Result[Option[StoredDescription], BinaryError]:
+    """Admit a candidate that names the requested K before comparing its complete D digest."""
+    validate_selectors(candidate.metadata, registry, offset, budget)?
+    description = Description(metadata=candidate.metadata, mode=DescriptionMode.Reference)
+    parsed = admit(description, registry, budget).map_err(
+        (e) => primitive(e, offset, BinaryFailure.InvalidDescription),
+    )?
+    if parsed.digest == digest:
+        return Ok(Some(parsed))
+    return Ok(None)
+
+
+def nominal(metadata: Metadata) -> Option[bytes]:
+    """The candidate's K, found without a charge: indexing reads only the supplied map's own entries."""
+    match metadata:
+        Metadata.Map(entries) =>
+            for entry in entries:
+                if entry.key == "nominal":
+                    match entry.value:
+                        Metadata.Binary(value) => return Some(value)
+                        _ => return None
+        _ => return None
+    return None
 
 
 def inline_description(

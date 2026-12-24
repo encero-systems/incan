@@ -1,4 +1,4 @@
-# behavior: Written set elements and dictionary keys must implement Eq and Hash in every annotation position
+# behavior: Written and inferred collection keys require Eq and Hash; function items and stored Callables do not acquire Hash
 # cli-commands:
 #   check src/main.incn --profile release
 # expect-stdout:
@@ -6,35 +6,41 @@
 #   error[INCAN-T0114]: 'Generator[Int]' cannot be a set element: it does not implement Eq and Hash
 #   error[INCAN-T0114]: 'Generator[Int]' cannot be a dict key: it does not implement Eq and Hash
 #   error[INCAN-T0114]: 'Float' cannot be a dict key: it does not implement Eq and Hash
+#   error[INCAN-T0114]: '() -> Int' cannot be a set element: it does not implement Hash
+#   error[INCAN-T0114]: '() -> Int' cannot be a dict key: it does not implement Hash
+#   error[INCAN-T0114]: 'Callable[() -> Int]' cannot be a set element: it does not implement Hash
 #   cannot be a set element: it does not implement Hash
-#   --> <project>/src/main.incn:43:17
-#   --> <project>/src/main.incn:44:19
-#   --> <project>/src/main.incn:45:21
-#   --> <project>/src/main.incn:47:22
-#   --> <project>/src/main.incn:48:24
-#   --> <project>/src/main.incn:49:26
-#   --> <project>/src/main.incn:52:24
-#   --> <project>/src/main.incn:53:26
-#   --> <project>/src/main.incn:54:28
-#   --> <project>/src/main.incn:57:20
-#   --> <project>/src/main.incn:58:22
-#   --> <project>/src/main.incn:59:24
-#   --> <project>/src/main.incn:63:25
-#   --> <project>/src/main.incn:66:27
-#   --> <project>/src/main.incn:69:29
-#   --> <project>/src/main.incn:73:20
-#   --> <project>/src/main.incn:74:22
-#   --> <project>/src/main.incn:75:24
-#   --> <project>/src/main.incn:81:17
-#   --> <project>/src/main.incn:82:18
-#   --> <project>/src/main.incn:83:21
-#   --> <project>/src/main.incn:85:21
-#   --> <project>/src/main.incn:86:23
-#   --> <project>/src/main.incn:87:25
-#   --> <project>/src/main.incn:89:34
-#   --> <project>/src/main.incn:92:21
-#   --> <project>/src/main.incn:93:35
-#   --> <project>/src/main.incn:94:35
+#   --> <project>/src/main.incn:49:17
+#   --> <project>/src/main.incn:50:19
+#   --> <project>/src/main.incn:51:21
+#   --> <project>/src/main.incn:53:22
+#   --> <project>/src/main.incn:54:24
+#   --> <project>/src/main.incn:55:26
+#   --> <project>/src/main.incn:58:24
+#   --> <project>/src/main.incn:59:26
+#   --> <project>/src/main.incn:60:28
+#   --> <project>/src/main.incn:63:20
+#   --> <project>/src/main.incn:64:22
+#   --> <project>/src/main.incn:65:24
+#   --> <project>/src/main.incn:69:25
+#   --> <project>/src/main.incn:72:27
+#   --> <project>/src/main.incn:75:29
+#   --> <project>/src/main.incn:79:20
+#   --> <project>/src/main.incn:80:22
+#   --> <project>/src/main.incn:81:24
+#   --> <project>/src/main.incn:87:17
+#   --> <project>/src/main.incn:88:18
+#   --> <project>/src/main.incn:89:21
+#   --> <project>/src/main.incn:91:21
+#   --> <project>/src/main.incn:92:23
+#   --> <project>/src/main.incn:93:25
+#   --> <project>/src/main.incn:95:34
+#   --> <project>/src/main.incn:98:21
+#   --> <project>/src/main.incn:99:35
+#   --> <project>/src/main.incn:100:35
+#   --> <project>/src/main.incn:106:21
+#   --> <project>/src/main.incn:107:22
+#   --> <project>/src/main.incn:108:19
 # expect-exit: 1
 
 from rust::std::collections import HashMap
@@ -92,6 +98,14 @@ def borrowed(items: Borrowed[set[float]]) -> None:
 type Hashless = set[set[int]]
 type NestedMap = Option[NativeMap[float, int]]
 type NestedSet = HashMap[str, set[float]]
+
+def function_item() -> int:
+    return 1
+
+def callable_keys(value: Callable[() -> int]) -> None:
+    inferred_set = {function_item}
+    inferred_dict = {function_item: 1}
+    stored_set = {value}
 
 def main() -> None:
     pass

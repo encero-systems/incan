@@ -1,7 +1,7 @@
 """Explicit repair of a segment store: restore a damaged selection, quarantine damage and re-admit verified payloads."""
 
 from std.primitives.hex import hexlify
-from crate.store import (
+from loaf.store import (
     PreparedPayload,
     Snapshot,
     check_format,
@@ -14,7 +14,7 @@ from crate.store import (
     snapshot,
     sync_durable,
 )
-from crate.store.files import (
+from loaf.store.files import (
     StoreError,
     failure,
     file_digest,
@@ -24,10 +24,10 @@ from crate.store.files import (
     sync_directory,
     sync_file,
 )
-from crate.store.failure_kind import StoreFailure
-from crate.store.index import entries as index_entries, find as index_find
-from crate.store.path import StorePath as Path
-from crate.store.payloads import checked_payload, payload_path, put_payload
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import entries as index_entries, find as index_find
+from loaf.store.path import StorePath as Path
+from loaf.store.payloads import checked_payload, payload_path, put_payload
 
 
 pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
@@ -36,6 +36,7 @@ pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
 
     The caller supplies a snapshot retained from a successful commit or open, never a discovered staging manifest.
     This maintenance operation does not infer a root from generation order and never recomputes frozen records.
+    Managed stores need graph-aware repair because their reference queue must select the same generation as CURRENT.
     A damaged candidate refuses repair. Existing payload admission remains the owning adapter's responsibility.
 
     1. Lock publication and validate the supplied committed manifest.
@@ -44,6 +45,8 @@ pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
     """
     # 1. The caller's retained root is authority; generation order never chooses a candidate.
     root = committed.root
+    if root.managed_layouts:
+        return Err(failure(StoreFailure.Conflict, root.value, "direct repair requires an unmanaged store"))
     if committed.generation == 0 or committed.digest == "":
         return Err(failure(StoreFailure.Conflict, root.value, "repair requires a previously committed root"))
     held = root
@@ -122,6 +125,11 @@ pub def quarantine_payload(root: Path, digest: str) -> Result[None, StoreError]:
         .joinpath("publication")
         .store_lock_exclusive()
         .map_err((error) => io_failure(root, error))?
+    return quarantine_ordered_payload(root, digest)
+
+
+def quarantine_ordered_payload(root: Path, digest: str) -> Result[None, StoreError]:
+    """Recheck and preserve damage under the publication lock already held by the caller."""
     source = payload_path(root, digest)
     if not source.exists() and not source.is_symlink():
         return Ok(None)
@@ -148,13 +156,32 @@ pub def readmit_payload(root: Path, source: Path, expected: str) -> Result[Prepa
     2. Quarantine damage, then admit through the ordinary payload installer.
     """
     # 1. A proposed replacement cannot authorize its own new identity.
+    verify_replacement(source, expected)?
+    # 2. The ordinary installer retains the same canonical identity without an in-place edit.
+    quarantine_payload(root, expected)?
+    return install_replacement(root, source, expected)
+
+
+pub def readmit_ordered_payload(root: Path, source: Path, expected: str) -> Result[None, StoreError]:
+    """Restore one exact frozen digest under the caller's publication lock."""
+    verify_replacement(source, expected)?
+    quarantine_ordered_payload(root, expected)?
+    _ = install_replacement(root, source, expected)?
+    return Ok(None)
+
+
+def verify_replacement(source: Path, expected: str) -> Result[None, StoreError]:
+    """Require the proposed replacement to match the committed digest before moving any damaged content."""
     actual = hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?)
     if actual != expected:
         return Err(
             failure(StoreFailure.Integrity, source.value, "replacement differs from the committed payload digest"),
         )
-    # 2. The ordinary installer retains the same canonical identity without an in-place edit.
-    quarantine_payload(root, expected)?
+    return Ok(None)
+
+
+def install_replacement(root: Path, source: Path, expected: str) -> Result[PreparedPayload, StoreError]:
+    """Install verified replacement bytes and refuse a source that changed while it was installed."""
     prepared = put_payload(root, source)?
     if prepared.digest != expected:
         return Err(failure(StoreFailure.Integrity, source.value, "replacement changed during re-admission"))

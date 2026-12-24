@@ -1,7 +1,7 @@
 //! A Loaf's metadata record and the inventory summary read from it (#2946): the small authenticated record an index
 //! admits an installed Loaf by, read once per process before any of the Loaf's other records.
 
-use crate::library_manifest::capabilities::{self, Contributions};
+use crate::library_manifest::capabilities;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::PoisonError;
@@ -9,7 +9,9 @@ use std::sync::PoisonError;
 pub(super) use internal_models_native::library_metadata::LibraryMetadata as Metadata;
 use internal_models_native::library_metadata::decode_library_metadata;
 
-use super::{RecordSet, installed, record_failure, unreadable, valid_digest, validate_payload_directory};
+use super::{
+    CapabilityProfile, RecordSet, installed, record_failure, unreadable, valid_digest, validate_payload_directory,
+};
 use crate::loaf_index::lazy_entry::Summary;
 use crate::loaf_index::{LoafIdentity, LoafIndexError};
 
@@ -18,7 +20,7 @@ pub(in crate::loaf_index) fn summary(dir: &Path, name: &str) -> Result<Option<Su
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    read_summary(set, dir, name)
+    read_summary(&set, dir, name)
 }
 
 /// Read the inventory record of one Loaf group of `set`, once per process.
@@ -97,29 +99,28 @@ pub(super) fn read_summary(set: &RecordSet, dir: &Path, name: &str) -> Result<Op
     Ok(Some(summary))
 }
 
+/// A worker can accept both installed profiles and a bounded set of roster variants between requests.
+const RETAINED_CAPABILITY_PROFILES: usize = 8;
+
 /// Admit the profile's global contributors once. Installations without a catalog retain individual metadata reads.
 pub(in crate::loaf_index) fn admit_capabilities(
     dir: &Path,
     names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Contributions>, LoafIndexError> {
+) -> Result<CapabilityProfile, LoafIndexError> {
     let profile = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let Some(set) = installed().map_err(|e| unreadable(dir, profile, e))? else {
-        return Ok(BTreeMap::new());
+        return Ok(CapabilityProfile::default());
     };
-    load_capabilities(set, profile, names).map_err(|reason| unreadable(dir, profile, reason))
+    load_capabilities(&set, profile, names).map_err(|reason| unreadable(dir, profile, reason))
 }
 
 /// Read the contributors record for `profile` and the `names` roster once per record set, and keep what it admits. A
 /// missing record admits nothing; several matches, or a mismatched key or revision, are an error.
-fn load_capabilities(
-    set: &RecordSet,
-    profile: &str,
-    names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Contributions>, String> {
+fn load_capabilities(set: &RecordSet, profile: &str, names: &BTreeSet<String>) -> Result<CapabilityProfile, String> {
     let key = capabilities::key(profile, names);
     let hash = key.rsplit('/').next().ok_or("invalid compiler catalog key")?;
     let mut checked = set.capability_profiles.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(found) = checked.get(&key) {
+    if let Some((_, found)) = checked.iter().find(|(selected, _)| selected == &key) {
         return Ok(found.clone());
     }
     let entries = set.members(&capabilities::prefix(profile), Some(hash), 2)?;
@@ -135,6 +136,10 @@ fn load_capabilities(
     } else {
         BTreeMap::new()
     };
-    checked.insert(key, admitted.clone());
+    let admitted = CapabilityProfile::new(admitted);
+    if checked.len() == RETAINED_CAPABILITY_PROFILES {
+        checked.pop_front();
+    }
+    checked.push_back((key, admitted.clone()));
     Ok(admitted)
 }

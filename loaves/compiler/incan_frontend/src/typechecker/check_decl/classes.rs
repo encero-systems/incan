@@ -1,9 +1,11 @@
-//! Class declaration checking and native class trait adoption.
+//! Class declaration checking.
+
+use super::native_trait_adoptions::NativeTraitOwner;
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
 
 use super::{
-    CallableMarkerOwner, CanonicalSymbolId, ClassDecl, DerivedKind, DerivedMember, FieldDecl, Program,
-    ResolvedTraitAdoption, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind, SemanticSourceTargetKind, Span,
-    Spanned, Symbol, SymbolKind, TraitBound, TypeChecker, TypeInfo, Visibility, derives, errors,
+    CallableMarkerOwner, ClassDecl, DerivedKind, DerivedMember, FieldDecl, ResolvedTraitAdoption, ScopeKind,
+    SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, TypeChecker, TypeInfo, Visibility, derives, errors,
 };
 
 impl TypeChecker {
@@ -30,7 +32,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&class.type_params);
         self.refuse_unsupported_callable_markers(
             &class.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "class",
                 name: &class.name,
             },
@@ -143,14 +145,19 @@ impl TypeChecker {
 
     /// Check class members after its field/default producer returns, then complete its declaration-only surface
     /// checks at their original traversal point. No class declaration evaluation encloses a statement producer.
-    pub(super) fn check_class(&mut self, class: &ClassDecl, span: Span, program: Option<&Program>) {
+    pub(super) fn check_class(
+        &mut self,
+        class: &ClassDecl,
+        span: Span,
+        positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         let index = self.body_checks.len();
         let (scope, adoptions) = self.check_declaration_owner(span, |checker| {
             checker.validate_protected_type_param_bindings(&class.type_params, span);
             checker.prepare_class_declaration(class)
         });
         self.symbols.resume_scope(scope);
-        self.check_class_members(class, index, program);
+        self.check_class_members(class, index, positions);
         self.continue_declaration_owner(index, |checker| {
             checker.complete_class_declaration(class, &adoptions);
             checker.symbols.exit_scope();
@@ -159,7 +166,12 @@ impl TypeChecker {
     }
 
     /// Check each class member in source order using its prepared nominal scope and canonical field identities.
-    pub(super) fn check_class_members(&mut self, class: &ClassDecl, declaration: usize, program: Option<&Program>) {
+    pub(super) fn check_class_members(
+        &mut self,
+        class: &ClassDecl,
+        declaration: usize,
+        mut positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         // Check methods
         let active_class_methods = class
             .methods
@@ -172,7 +184,7 @@ impl TypeChecker {
                 method.span,
                 &class.name,
                 &class.type_params,
-                program,
+                positions.as_deref_mut(),
             );
         }
         self.continue_declaration_owner(declaration, |checker| {
@@ -260,8 +272,13 @@ impl TypeChecker {
         for trait_ref in &class.traits {
             let trait_name = trait_ref.node.name.as_str();
             if let Some((trait_path, trait_metadata)) = self.imported_rust_trait_candidate(trait_name) {
-                native_adoptions.extend(self.check_native_class_adoption(
-                    class,
+                native_adoptions.extend(self.check_native_trait_adoption(
+                    NativeTraitOwner {
+                        kind: "Class",
+                        name: &class.name,
+                        generic: !class.type_params.is_empty(),
+                        methods: &class.methods,
+                    },
                     &trait_ref.node,
                     trait_ref.span,
                     &trait_path,
@@ -294,23 +311,10 @@ impl TypeChecker {
                 self.errors.push(errors::unknown_symbol(trait_name, trait_ref.span));
             }
         }
-        let derive_adoption_span = Self::first_derive_span(&class.decorators);
-        for adoption in self.collect_derive_trait_adoption_infos(derives) {
-            let Some(resolved) = self.resolve_collected_trait_adoption(&adoption, derive_adoption_span) else {
-                continue;
-            };
-            resolved_trait_adoptions.push(resolved);
-        }
+        self.append_derived_trait_adoptions(&class.name, &class.decorators, derives, &mut resolved_trait_adoptions);
         let adoption_derives = self.adopted_serde_derives(&class.traits);
         self.record_body_ir_trait_adoptions(&class.name, &resolved_trait_adoptions);
-        if !native_adoptions.is_empty() {
-            self.type_info
-                .declarations
-                .body_ir_trait_adoptions
-                .entry(class.name.clone())
-                .or_default()
-                .extend(native_adoptions);
-        }
+        self.record_native_trait_adoptions(&class.name, native_adoptions);
         if !adoption_derives.is_empty() {
             self.type_info
                 .declarations
@@ -318,116 +322,6 @@ impl TypeChecker {
                 .insert(class.name.clone(), adoption_derives);
         }
         resolved_trait_adoptions
-    }
-
-    /// Record a concrete class's request to implement an inspected Rust trait, with every trait method slot it fills.
-    ///
-    /// This is not a conformance proof: the native compiler checks the implementation against the trait's signatures,
-    /// required methods, defaults and supertraits. Only a concrete class and a concrete trait that declares nothing but
-    /// methods qualify.
-    pub(super) fn check_native_class_adoption(
-        &mut self,
-        class: &ClassDecl,
-        bound: &TraitBound,
-        span: Span,
-        path: &str,
-        metadata: Option<&RustItemMetadata>,
-    ) -> Option<super::type_info::BodyIrCheckedTraitAdoption> {
-        let concrete = match metadata.map(|metadata| &metadata.kind) {
-            Some(RustItemKind::Trait(info)) => (class.type_params.is_empty()
-                && bound.type_args.is_empty()
-                && info.type_params.is_empty()
-                && info
-                    .items
-                    .iter()
-                    .all(|item| matches!(item, RustTraitAssoc::Function { .. })))
-            .then_some(info),
-            _ => None,
-        };
-        let identity = |name: &str| {
-            self.symbols
-                .lookup(name)
-                .and_then(|id| self.symbols.identity_of(id))
-                .cloned()
-        };
-        let (Some(info), Some(mut trait_identity), Some(owner)) =
-            (concrete, identity(&bound.name), identity(&class.name))
-        else {
-            self.errors
-                .push(errors::class_rust_trait_adoption_unsupported(&class.name, path, span));
-            return None;
-        };
-        // The inspected metadata establishes a trait; the imported path still names it.
-        trait_identity.kind = SemanticSourceTargetKind::Trait;
-        trait_identity.namespace = incan_semantics_core::SymbolNamespace::OrdinaryLexical;
-        trait_identity.scope_discriminant = None;
-        let mut slots = Vec::new();
-        for item in &info.items {
-            let RustTraitAssoc::Function { name, .. } = item else {
-                continue;
-            };
-            let slot = Self::synthetic_member_identity(&trait_identity, name, SemanticSourceTargetKind::Method);
-            self.bind_native_trait_methods(class, bound, path, &owner, &slot)?;
-            slots.push(slot);
-        }
-        Some(super::type_info::BodyIrCheckedTraitAdoption {
-            trait_identity,
-            arguments: Vec::new(),
-            methods: Some(slots),
-            fields: Vec::new(),
-            span,
-        })
-    }
-
-    /// Fill one Rust trait method slot with the class method of the same name, by the method's canonical identity.
-    /// A method aimed at another trait does not fill it; an unfilled slot keeps the trait's default.
-    pub(super) fn bind_native_trait_methods(
-        &mut self,
-        class: &ClassDecl,
-        bound: &TraitBound,
-        path: &str,
-        owner: &CanonicalSymbolId,
-        slot: &CanonicalSymbolId,
-    ) -> Option<()> {
-        for method in &class.methods {
-            if method.node.name != slot.declaration_name
-                || method
-                    .node
-                    .trait_target
-                    .as_ref()
-                    .is_some_and(|target| target.node.name != bound.name)
-            {
-                continue;
-            }
-            let implementation = self
-                .type_info
-                .declarations
-                .member_declaration_identities
-                .get(&method.span)
-                .cloned();
-            let Some(implementation) = implementation.filter(|_| {
-                method.node.type_params.is_empty() && method.node.receiver.is_some() && method.node.body.is_some()
-            }) else {
-                self.errors.push(errors::class_rust_trait_method_unsupported(
-                    &class.name,
-                    &method.node.name,
-                    path,
-                    method.span,
-                ));
-                return None;
-            };
-            self.type_info.declarations.native_trait_implementations.push(
-                incan_semantics_core::body_ir::TraitImplementation {
-                    owner: owner.clone(),
-                    method: slot.clone(),
-                    implementation,
-                    slot_arguments: Vec::new(),
-                    type_arguments: Vec::new(),
-                },
-            );
-            self.publish_rust_trait_method(&class.name, &method.node.name);
-        }
-        Some(())
     }
 
     /// Consume active class fields in source order, retaining checked types and defaults before JSON-form checks.
@@ -452,9 +346,21 @@ impl TypeChecker {
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
-                let default_ty = self.check_expr_with_expected(default, Some(&field_ty));
-                if !self.types_compatible(&default_ty, &field_ty)
-                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
+                let identity = self.symbols.member_declaration_identity(
+                    &field.node.name,
+                    incan_semantics_core::SemanticSourceTargetKind::Field,
+                    field.span,
+                );
+                let (default_ty, collection) =
+                    self.check_stored_collection_value(default, Some(&field_ty), |checker| {
+                        checker.check_expr_with_expected(default, Some(&field_ty))
+                    });
+                self.attach_stored_collection(collection, Some(&identity), &class.name);
+                let accepted_callable =
+                    self.check_stored_callable_field(default, &default_ty, &field_ty, &identity, &class.name);
+                if !accepted_callable
+                    && !self.types_compatible(&default_ty, &field_ty)
+                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default)
                 {
                     self.errors.push(errors::type_mismatch(
                         &self.diagnostic_type(&field_ty),

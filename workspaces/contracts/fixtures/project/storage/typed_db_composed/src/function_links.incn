@@ -1,0 +1,8 @@
+from std import db
+
+
+pub model FunctionLinks:
+    """The typed successor to the byte-framed function-links model."""
+
+    pub current: list[db.LogicalRef]
+    pub historical: db.ObservedRevision

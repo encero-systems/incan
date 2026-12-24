@@ -13,12 +13,15 @@ function usage() {
   console.log(`Prepare the npm toolchain package.
 
 The published package is a reference shim: command entry points plus the bundled
-installer that provisions the verified release archive on first invocation. No
+release-generated installer that provisions the verified archive on first invocation. No
 toolchain payload is packed into npm, keeping the upload within registry size
 limits and matching the pip package's delivery model.
 
 Usage:
   prepare_package.js <dist-dir> [--skip-pack]
+
+The dist directory must contain install.sh and toolchain-version.txt from the
+release-bootstrap workflow artifact.
 `);
 }
 
@@ -34,7 +37,6 @@ if (!distArg) {
 const skipPack = args.includes("--skip-pack");
 
 const packageDir = __dirname;
-const repoRoot = path.resolve(packageDir, "../../..");
 const distDir = path.resolve(process.cwd(), distArg);
 const versionPath = path.join(distDir, "toolchain-version.txt");
 const version = fs.readFileSync(versionPath, "utf8").split(/\r?\n/)[0].trim();
@@ -59,7 +61,7 @@ fs.cpSync(packageDir, stageDir, {
 const vendorDir = path.join(stageDir, "vendor");
 fs.mkdirSync(vendorDir, { recursive: true });
 fs.copyFileSync(
-  path.join(repoRoot, "workspaces/release/install-incan.sh"),
+  path.join(distDir, "install.sh"),
   path.join(vendorDir, "install-incan.sh"),
 );
 

@@ -15,9 +15,10 @@ from rust::std::sync import Arc, Mutex
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from rust::incan_platform_clock import (
+    ProcessProbe,
     dial_nonblocking,
     peer_pid,
-    process_stamp,
+    read_socket,
     wait_readable,
     wait_socket,
     write_socket,
@@ -46,22 +47,33 @@ pub model PeerIdentity:
 
 
 pub model ProcessWatch:
-    """The kernel identity of one process, used only while waiting for it to answer."""
+    """
+    The kernel identity of one process, used only while waiting for it to answer. The watch holds whatever the OS
+    needs to observe the process, so checking it later takes no new descriptor.
+    """
 
     pub pid: int
     pub stamp: int
     pub role: str
+    probe: ProcessProbe
 
     @staticmethod
     pub def capture(pid: int, role: str) -> Result[ProcessWatch, str]:
         """Bind the watch to a live process before waiting; a later process at its PID cannot substitute."""
-        match process_stamp(pid).map_err((error) => f"cannot identify {role} (pid {pid}): {error}")?:
-            Some(stamp) => return Ok(ProcessWatch(pid=pid, stamp=stamp, role=role))
+        probe = ProcessProbe.open(pid).map_err((error) => f"cannot identify {role} (pid {pid}): {error}")?
+        match probe.stamp().map_err((error) => f"cannot identify {role} (pid {pid}): {error}")?:
+            Some(stamp) => return Ok(ProcessWatch(pid=pid, stamp=stamp, role=role, probe=probe))
             None => return Err(f"{role} (pid {pid}) exited before answering")
+
+    @staticmethod
+    pub def recorded(pid: int, stamp: int, role: str) -> Result[ProcessWatch, str]:
+        """Watch the process a record names by its PID and start stamp, which may already have ended."""
+        probe = ProcessProbe.open(pid).map_err((error) => f"cannot identify {role} (pid {pid}): {error}")?
+        return Ok(ProcessWatch(pid=pid, stamp=stamp, role=role, probe=probe))
 
     pub def alive(self) -> Result[bool, str]:
         """Probe this exact process, including whether it exited and still awaits reaping."""
-        return process_stamp(self.pid).map((current) => current == Some(self.stamp)).map_err(
+        return self.probe.stamp().map((current) => current == Some(self.stamp)).map_err(
             (error) => f"cannot check {self.role} (pid {self.pid}): {error}",
         )
 
@@ -81,9 +93,10 @@ def socket_pending(error: Borrowed[Error]) -> bool:
 pub class Connection:
     """One end of a Unix socket, speaking length-framed byte payloads. A closed connection holds no socket."""
 
-    # Shared and interior-mutable, because a foreign socket can be neither cloned nor copied. Closing takes the socket
-    # out of the cell, which releases its descriptor at once for every holder of the connection.
-    stream: Arc[Mutex[Option[UnixStream]]]
+    # Shared and interior-mutable, because a foreign socket can be neither cloned nor copied. A wait holds the same
+    # socket outside the cell, so it needs no descriptor of its own. Closing takes the socket out of the cell and shuts
+    # it down, which wakes any wait at once; its descriptor is released when the last wait lets go of it.
+    stream: Arc[Mutex[Option[Arc[UnixStream]]]]
     read_wait_seconds: u64 = CONTROL_SECONDS
     write_wait_seconds: u64 = CONTROL_SECONDS
     watched: Option[ProcessWatch] = None
@@ -98,7 +111,7 @@ pub class Connection:
     @staticmethod
     pub def from_nonblocking(stream: UnixStream) -> Connection:
         """Own a stream whose dial already enabled nonblocking I/O."""
-        return Connection(stream=Arc.new(Mutex.new(Some(stream))))
+        return Connection(stream=Arc.new(Mutex.new(Some(Arc.new(stream)))))
 
     pub def watch_peer(mut self, role: str, lifetime: str = "") -> Result[None, str]:
         """End unanswered reads when the OS peer exits or gives up its published lifetime lock."""
@@ -117,14 +130,14 @@ pub class Connection:
         """Read the process identity from the attached socket while its descriptor remains owned."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
-            Some(open) => return peer_pid(open).map_err((error) => str(error))
+            Some(open) => return peer_pid(open.as_ref()).map_err((error) => str(error))
 
     pub def peer(self) -> Result[PeerIdentity, str]:
         """Read OS peer credentials; the standard wrapper uses getpeereid or SO_PEERCRED."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
             Some(open) =>
-                match open.peer_cred():
+                match open.as_ref().peer_cred():
                     Err(error) => return Err(f"cannot identify socket peer: {error}")
                     Ok(found) =>
                         return Ok(PeerIdentity(uid=found.uid, gid=found.gid, pid=found.pid.map((pid) => int(pid))))
@@ -135,13 +148,16 @@ pub class Connection:
         Closing a closed connection does nothing.
 
         A shutdown alone does not reliably end the peer's stream: on macOS, a peer whose write races the shutdown can
-        miss the end of the stream and wait for it forever. Releasing the descriptor always ends it.
+        miss the end of the stream and wait for it forever. Releasing the descriptor always ends it. The shutdown wakes
+        a wait in flight at once, and that wait lets go of the socket as soon as it wakes, so the release follows
+        without delay.
         """
         mut held = self.stream.lock().map_err((_) => "the connection lock is poisoned")?
         match held.take():
             None => return Ok(None)
-            # The descriptor is released when `open` goes out of scope, whether or not the shutdown succeeds.
-            Some(open) => return open.shutdown(Shutdown.Both).map_err((error) => f"cannot close socket: {error}")
+            # The descriptor is released when the last holder of `open` lets go, whether or not the shutdown succeeds.
+            Some(open) =>
+                return open.as_ref().shutdown(Shutdown.Both).map_err((error) => f"cannot close socket: {error}")
 
     pub def descriptor(self) -> int:
         """
@@ -153,7 +169,7 @@ pub class Connection:
             Ok(held) =>
                 match held.as_ref():
                     None => return -1
-                    Some(open) => return int(open.as_raw_fd())
+                    Some(open) => return int(open.as_ref().as_raw_fd())
 
     pub def read_part(self, count: int, bound: int) -> Result[bytes, str]:
         """Read the start of a frame, keeping partial bytes across readiness and process checks."""
@@ -197,11 +213,10 @@ pub class Connection:
 
     def read_available(self, mut payload: BorrowedMut[bytes], remaining: u64) -> Result[SocketProgress, str]:
         """Read only immediately available bytes under the mutex, so close can always take the socket."""
-        match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_mut():
+        match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
             Some(open) =>
-                mut limited = Read.by_ref(open).take(remaining)
-                match limited.read_to_end(payload):
+                match read_socket(open.as_ref(), payload, remaining):
                     Ok(count) => return Ok(SocketProgress.Transferred(count))
                     Err(error) =>
                         if socket_pending(error):
@@ -241,10 +256,10 @@ pub class Connection:
 
     def write_available(self, part: Borrowed[bytes], offset: usize, what: str) -> Result[SocketProgress, str]:
         """Write from the original buffer, including after a partial write."""
-        match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_mut():
+        match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
             Some(open) =>
-                match write_socket(open, part, offset):
+                match write_socket(open.as_ref(), part, offset):
                     Ok(count) => return Ok(SocketProgress.Transferred(count))
                     Err(error) =>
                         if socket_pending(error):
@@ -252,19 +267,35 @@ pub class Connection:
                         return Err(f"cannot write {what}: {error}")
 
     def await_io(self, writing: bool, started: Instant, seconds: u64, what: str) -> Result[None, str]:
-        """Wait outside the mutex on an owned descriptor and check liveness only on a quiet poll."""
+        """
+        Wait outside the mutex on an owned descriptor and check liveness only on a quiet poll.
+
+        A peer can answer and end between the quiet poll and the liveness check. Everything it sent is then already
+        waiting, so a read looks once more without waiting before it reports the peer gone: a waiting byte or end of
+        file lets the read go on, to take the answer or report the hang-up.
+        """
         if self.watched is None and seconds != 0 and started.elapsed().as_secs() >= seconds:
             return Err(self.named(f"cannot {what}: timed out"))
-        open = self.duplicate()?
-        if wait_socket(open, writing, LIVENESS_MILLIS).map_err((error) => self.named(str(error)))?:
+        if self.wait_once(writing)?:
             return Ok(None)
-        return self.check_peer()
+        checked = self.check_peer()
+        if checked.is_err() and not writing and self.readable().map_err((error) => self.named(error))?:
+            return Ok(None)
+        return checked
 
-    def duplicate(self) -> Result[UnixStream, str]:
-        """Keep the particular socket descriptor valid during poll even if another holder closes the connection."""
+    def wait_once(self, writing: bool) -> Result[bool, str]:
+        """
+        Poll once outside the mutex on the connection's own socket, which this wait keeps open even if another holder
+        closes the connection meanwhile. Taking no new descriptor, it works at the process's descriptor limit.
+        """
+        open = self.retained()?
+        return wait_socket(open.as_ref(), writing, LIVENESS_MILLIS).map_err((error) => self.named(str(error)))
+
+    def retained(self) -> Result[Arc[UnixStream], str]:
+        """Share the connection's socket with one wait; the socket stays open until that wait lets go of it."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
-            Some(open) => return open.try_clone().map_err((error) => self.named(str(error)))
+            Some(open) => return Ok(open.clone())
 
     def check_peer(self) -> Result[None, str]:
         """Refuse a vanished process or withdrawn lifetime lock before polling the same connection again."""
@@ -307,7 +338,8 @@ pub class Connection:
         """Put reads in nonblocking mode for a caller that polls readiness and resumes partial frames."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
-            Some(open) => return open.set_nonblocking(true).map_err((error) => f"cannot poll socket: {error}")
+            Some(open) =>
+                return open.as_ref().set_nonblocking(true).map_err((error) => f"cannot poll socket: {error}")
 
     pub def write_at_most(mut self, seconds: u64) -> None:
         """Bound writes on an anonymous stream by `seconds`; zero selects the default for anonymous streams."""
@@ -333,7 +365,7 @@ pub class Connection:
             None => return Err(CLOSED)
             Some(open) =>
                 mut byte: bytes = [0u8]
-                observed = open.peek(byte)
+                observed = open.as_ref().peek(byte)
                 match observed:
                     Ok(_) => return Ok(true)
                     Err(error) =>
@@ -423,7 +455,9 @@ pub class Listener:
 
     pub def poll(mut self) -> Result[Option[Connection], str]:
         """Take a waiting client, reporting any failure as transport text."""
-        return self.poll_connection().map_err((error) => error.message())
+        match self.poll_connection():
+            Ok(connection) => return Ok(connection)
+            Err(error) => return Err(error.message())
 
     pub def poll_connection(mut self) -> Result[Option[Connection], AcceptError]:
         """

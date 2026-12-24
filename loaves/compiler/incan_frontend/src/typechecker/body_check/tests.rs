@@ -48,6 +48,7 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
                 defining_library: "native".into(),
                 exporting_library: None,
                 alias: None,
+                signature_digest: None,
                 body_digest: None,
                 references: Vec::new(),
                 fields: Vec::new(),
@@ -57,6 +58,7 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
     loaves.add_rust_abi_cache(super::Arc::new(RustAbiCache::decode_owned(encode_native_facts(
         &facts,
     )?)?));
+    loaves.capture_rust_lookup_witnesses(&Default::default());
     let mut checker = TypeChecker::new();
     checker.set_loaves(super::Arc::new(loaves));
     checker
@@ -71,10 +73,17 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
         let body = checker.checked_body(owner.span).ok_or("missing checked body")?;
         let mut rows = Vec::new();
         body.local.rust_record_reads.project(&mut rows);
+        let witnesses = checker.rust_lookup_witnesses(rows.iter())?;
+        assert_eq!(witnesses.len(), 1);
+        let witness = witnesses.get(path).ok_or("missing memoized Rust witness")?;
+        let signature = witness.definition_digest.as_deref().ok_or("missing signature digest")?;
+        let identity = format!("{path}::[rust-value:{signature}]");
+        assert_eq!(witness.identity.as_deref(), Some(identity.as_str()));
         assert_eq!(
             rows,
-            [vec!["native-read", "", path, "declaration", "function", path, ""]]
+            [vec!["native-read", "", path, "declaration", "function", &identity, ""]]
         );
+        assert!(witness.item_digest.is_some());
     }
     Ok(())
 }
@@ -98,15 +107,17 @@ fn graph_body_records_restore_through_checked_body_assembly() -> Result<(), Box<
     let declaration = super::records::fixture_record(source, "main", true)?;
     let mut local = super::records::produce_local_record(source, "main", declaration, Vec::new())?;
     local
+        .rows
         .first_mut()
         .ok_or("missing local header")?
         .insert(3, "local".into());
     let mut final_value = super::records::fixture_record(source, "main", false)?;
     final_value
+        .rows
         .first_mut()
         .ok_or("missing final header")?
         .insert(3, "final".into());
-    let identity = local.first().ok_or("missing local header")?[1].clone();
+    let identity = local.rows.first().ok_or("missing local header")?[1].clone();
     let records = crate::checker_records::GraphBodyRecords::new(vec![crate::checker_records::GraphBodyRecord {
         identity,
         local: local.clone().into(),
@@ -158,12 +169,14 @@ fn scoped_settlement_keeps_local_diagnostic_values() -> Result<(), Box<dyn std::
     let declaration = super::records::fixture_record(source, "first", true)?;
     let mut local = super::records::produce_local_record(source, "first", declaration, Vec::new())?;
     local
+        .rows
         .first_mut()
         .ok_or("missing local header")?
         .insert(3, "local".into());
     let scoped = super::records::produce_final_record(source, "first", local, Vec::new())?;
     let cold = super::records::fixture_record(source, "first", false)?;
     let diagnostics: Vec<_> = cold
+        .rows
         .iter()
         .filter(|row| row.first().is_some_and(|tag| tag == "diagnostic"))
         .collect();
@@ -447,7 +460,8 @@ impl TypeChecker {
         expected_finalizations: usize,
         expected_reuses: usize,
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        self.settle_body_checks(edited)?;
+        let mut positions = DiagnosticPositions::new(edited, self.symbols.declaration_origin());
+        self.settle_body_checks(&mut positions)?;
         self.record_program_lowering_facts(edited);
         let result = self.finish_program_check(edited);
         let mut legacy = TypeChecker::new();
@@ -780,6 +794,64 @@ fn assert_canonical_node_bindings() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The records of one owner read one inventory of its syntax, whichever of them asks first. The header, whose records
+/// leave out the statements, has its own.
+#[test]
+fn records_of_one_owner_share_its_syntax_inventory() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def first(value: int) -> int:\n    return value\ndef second(value: int) -> int:\n    return value\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    assert!(checker.check_test_program(&program).is_ok());
+    let [first, second] = [0, 1].map(|index| program.declarations[index].span);
+    let one = SemanticNodeBindings::new(&checker, &program, first)?;
+    let again = SemanticNodeBindings::new(&checker, &program, first)?;
+    let header = SemanticNodeBindings::declaration(&checker, &program, first)?;
+    let other = SemanticNodeBindings::new(&checker, &program, second)?;
+    assert!(std::ptr::eq(one.physical_nodes(), again.physical_nodes()));
+    assert!(header.physical_nodes().len() < one.physical_nodes().len());
+    assert!(!std::ptr::eq(one.physical_nodes(), other.physical_nodes()));
+    assert_eq!(&SemanticNodeBindings::identity(&checker, &program, first)?, one.owner());
+    assert_expression_identity_publication_shares_its_payload()?;
+    Ok(())
+}
+
+/// A body's immutable component identities reach the module view without a second payload allocation.
+fn assert_expression_identity_publication_shares_its_payload() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parsed("model Item:\n    value: int\ndef keep(item: Item) -> Item:\n    return item\n")?;
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut observed = 0;
+    for body in &checker.checked_bodies {
+        for (span, identities) in &body.local.expressions.expression_type_identities {
+            let published = checker
+                .type_info
+                .expressions
+                .expression_type_identities
+                .get(span)
+                .ok_or("the module lost an expression's component identities")?;
+            assert!(
+                identities
+                    .values()
+                    .zip(published.values())
+                    .all(|(local, module)| std::ptr::eq(local, module)),
+                "body publication duplicated immutable identities"
+            );
+            assert!(!identities.is_empty());
+            assert_eq!(
+                postcard::to_stdvec(identities)?,
+                postcard::to_stdvec(&identities.to_map())?,
+                "compact identities changed the physical-input map encoding"
+            );
+            observed += 1;
+        }
+    }
+    assert!(observed > 0, "the nominal fixture must publish component identities");
+    Ok(())
+}
+
 /// Native reconstruction consumes primitive fields after the original checker is gone, retaining every field.
 fn assert_canonical_record_fields() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def main() -> None:\n    println(\"hello\")\n";
@@ -795,6 +867,7 @@ fn assert_canonical_record_fields() -> Result<(), Box<dyn std::error::Error>> {
         if !declaration {
             let mut corrupted = fields;
             let field = corrupted
+                .rows
                 .iter_mut()
                 .find(|row| row[0] == "type" && row[2] == "expr" && row[3] == "str")
                 .ok_or("missing scalar type negative control")?;
@@ -833,7 +906,11 @@ fn assert_canonical_record_controls() -> Result<(), Box<dyn std::error::Error>> 
     for source in [refused, warning] {
         let moved = format!("# moved owner\n{source}");
         let fields = super::records::fixture_record(source, "main", false)?;
-        let status = fields.iter().find(|row| row[0] == "status").ok_or("missing status")?;
+        let status = fields
+            .rows
+            .iter()
+            .find(|row| row[0] == "status")
+            .ok_or("missing status")?;
         assert_eq!(status[3], (source == refused).to_string());
         assert_eq!(fields, super::records::fixture_record(&moved, "main", false)?);
         let before = super::records::verify_fixture(source, "main", fields.clone())?;
@@ -841,15 +918,16 @@ fn assert_canonical_record_controls() -> Result<(), Box<dyn std::error::Error>> 
         assert!(!before.is_empty());
         assert_ne!(before, after, "rendering follows the current source revision");
         let mut wrong_owner = fields.clone();
-        wrong_owner[0][1].push_str("wrong");
+        wrong_owner.rows[0][1].push_str("wrong");
         assert!(super::records::verify_fixture(source, "main", wrong_owner).is_err());
         let mut wrong_profile = fields.clone();
-        wrong_profile[0][3].push_str("wrong");
+        wrong_profile.rows[0][3].push_str("wrong");
         assert!(super::records::verify_fixture(source, "main", wrong_profile).is_err());
         let changed = source.replace("hello", "different").replace("wrong", "different");
         assert!(super::records::verify_fixture(&changed, "main", fields.clone()).is_err());
         let mut malformed = fields;
         let field = malformed
+            .rows
             .iter_mut()
             .skip(1)
             .find(|row| !row[1].is_empty())

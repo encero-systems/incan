@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::TypeChecker;
-use crate::ast::{CallArg, DictEntry, Expr, ListEntry, Literal, ParamKind, Span, Spanned, Type, UnaryOp};
+use crate::ast::{CallArg, DictEntry, Expr, ListEntry, Literal, Span, Spanned, Type, UnaryOp};
 use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, TypeArgumentOrigin};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map_call_site};
@@ -11,7 +11,6 @@ use crate::symbols::{CallableParam, FunctionInfo, MethodInfo, ResolvedType, Type
 use crate::typechecker::helpers::{collection_type_id, is_none_literal};
 use crate::typechecker::type_info::BodyIrDecoratorApplication;
 use incan_lang::interop::is_rust_capability_bound;
-use incan_lang::lang::callables;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::traits::{self as builtin_traits, TraitId};
@@ -76,16 +75,39 @@ fn is_open_binding(ty: &ResolvedType, type_params: &[String]) -> bool {
         || first_open_type_param(ty, type_params).is_some()
 }
 
+impl TypeChecker {
+    /// Retain contextual literal types from the settled call parameters and the selected declaration's own templates.
+    /// The two views share the checked argument-slot order.
+    fn retain_checked_parameter_literals(
+        &mut self,
+        resolved: &[CallableParam],
+        args: &[CallArg],
+        identity: Option<&CanonicalSymbolId>,
+        declared: &[CallableParam],
+    ) {
+        let templates = self.contextual_parameter_templates(resolved, identity, declared);
+        for ((expression, expected), (_, template)) in Self::arguments_with_parameter_types(resolved, args)
+            .into_iter()
+            .zip(Self::arguments_with_parameter_types(&templates, args))
+        {
+            self.retain_contextual_literal_type(expression, expected, identity, Some(template));
+        }
+    }
+}
+
 /// Return the first of `type_params` that `ty` names, at any depth, as a type variable still to be inferred.
 ///
 /// A callee's parameter types name its type parameters as type variables; a type parameter of the caller's own body is
 /// a named type there, and is not open.
 pub(in crate::typechecker::check_expr) fn first_open_type_param(
     ty: &ResolvedType,
-    type_params: &[String],
+    type_params: &[impl AsRef<str>],
 ) -> Option<String> {
     match ty {
-        ResolvedType::TypeVar(name) => type_params.contains(name).then(|| name.clone()),
+        ResolvedType::TypeVar(name) => type_params
+            .iter()
+            .any(|candidate| candidate.as_ref() == name.as_str())
+            .then(|| name.clone()),
         ResolvedType::Generic(_, args) | ResolvedType::Tuple(args) => {
             args.iter().find_map(|arg| first_open_type_param(arg, type_params))
         }

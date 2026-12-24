@@ -24,6 +24,32 @@ fn one_type_error(source: &str, dependencies: &[(&str, &Program)]) -> Result<Com
     errors.into_iter().next().ok_or_else(|| "missing type error".into())
 }
 
+/// Direct and fixed unpack arguments prefer the same overload when only one needs a scalar conversion.
+#[test]
+fn fixed_call_unpacks_preserve_scalar_overload_ranking() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parse(
+        r#"type Positive = int[gt=0]
+
+def choose(value: Positive) -> str:
+    return "positive"
+
+def choose(value: int) -> int:
+    return value
+
+def main() -> None:
+    direct: int = choose(5)
+    positional: int = choose(*(5,))
+    keyword: int = choose(**{"value": 5})
+    positive: Positive = 5
+    exact: str = choose(**{"value": positive})
+"#,
+    )?;
+    TypeChecker::new()
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
 /// Plain enum construction keeps source type names in non-generic and generic mismatch diagnostics (#2763).
 #[test]
 fn plain_enum_construction_keeps_source_names_in_mismatch_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
@@ -85,7 +111,7 @@ fn imported_newtype_diagnostics_name_the_declaration() -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// Reading a local newtype's method without a call names both the method and its source declaration.
+/// A newtype's bound method is a function value. Printing it fails, and reading its payload retains the source type.
 #[test]
 fn local_newtype_method_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"type Meters = newtype int:
@@ -96,12 +122,8 @@ def main() -> None:
     println(Meters(3).doubled)
 "#;
     let error = one_type_error(source, &[])?;
-    assert_eq!(
-        error.message,
-        "The method 'doubled' of 'Meters' cannot be read as a value without a call"
-    );
-    assert!(error.hints().iter().any(|hint| hint.contains("() => value.doubled()")));
-    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    assert_eq!(error.message, "'println' cannot print a function");
+    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0103");
 
     let source = r#"type Box[T] = newtype T
 
@@ -172,7 +194,7 @@ fn a_frozen_list_diagnostic_names_the_reflection_declaration() {
     use crate::symbols::ResolvedType;
     use crate::typechecker::canonical_public_library_type_name;
 
-    let field = canonical_public_library_type_name("incan_stdlib_primitives", "primitives::reflection::FieldInfo");
+    let field = canonical_public_library_type_name("std/primitives", "primitives::reflection::FieldInfo");
     let ty = ResolvedType::FrozenList(Box::new(ResolvedType::Named(field)));
     let checker = TypeChecker::new();
     assert_eq!(checker.diagnostic_type(&ty), "FrozenList[FieldInfo]");
@@ -271,6 +293,36 @@ def main() -> None:
     let error = one_type_error(source, &[])?;
     assert!(error.message.contains("Call to 'forward' violates generic bound"));
     assert!(error.message.contains("requires 'PartialEq' but got 'Plain'"));
+    Ok(())
+}
+
+/// A caller's type parameter bounded by a trait that shares the required trait's name but is another declaration
+/// gets a hint naming the declaration the callee requires, not one asking for the bound it already declares.
+#[test]
+fn a_same_named_bound_of_another_declaration_names_the_required_one() -> Result<(), Box<dyn std::error::Error>> {
+    let shapes = parse("pub trait Marker:\n    pass\n\npub def need[T with Marker](value: T) -> None:\n    pass\n")?;
+    let source = r#"
+from shapes import need
+
+trait Marker:
+    pass
+
+def forward[U with Marker](value: U) -> None:
+    need(value)
+"#;
+    let error = one_type_error(source, &[("shapes", &shapes)])?;
+    assert!(
+        error.message.contains("Call to 'need' violates generic bound"),
+        "{}",
+        error.message
+    );
+    let hints = error.hints().join("\n");
+    assert!(hints.contains("'U' is declared with a 'Marker' bound"), "{hints}");
+    assert!(hints.contains("different declaration"), "{hints}");
+    assert!(
+        !hints.contains("widen"),
+        "the hint asks for a bound 'U' already declares: {hints}"
+    );
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::assignments::lower_assignment;
 use crate::callable_calls::has_adapter_slot;
+use crate::derived_methods::clone_referent_type;
 use crate::frame::{Builder, place_type, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_methods::argument_place;
@@ -191,15 +192,25 @@ fn normalized_primitive_static(
         return Ok(None);
     };
     // 2. Select its exact source implementation or checked primitive decoder.
-    let declaration = &module.nominal_declarations[owner];
     let mut result = target.clone();
-    result.receiver_type = Some(IncanType::Named(declaration.name.clone()));
+    result.receiver_type = Some(IncanType::Named(module.nominal_declarations[owner].name.clone()));
+    result.canonical = Some(adapter_associated_implementation(module, owner, identity)?);
+    Ok(Some(result))
+}
+
+/// The source implementation an adapter supplies for an associated slot: its checked primitive decoder or the one
+/// implementation it adopts. Lowering calls it, and declaration preparation declares the same implementation.
+pub(crate) fn adapter_associated_implementation(
+    module: &BodyIrModule,
+    owner: usize,
+    identity: &CanonicalSymbolId,
+) -> Result<CanonicalSymbolId, String> {
+    let declaration = &module.nominal_declarations[owner];
     for adoption in &declaration.trait_adoptions {
         if let Some(adapter) = &adoption.primitive_adapter
             && *identity == adapter.decode_slot
         {
-            result.canonical = Some(adapter.decoded_value.clone());
-            return Ok(Some(result));
+            return Ok(adapter.decoded_value.clone());
         }
     }
     let mut implementation: Option<&CanonicalSymbolId> = None;
@@ -218,11 +229,9 @@ fn normalized_primitive_static(
             None => implementation = Some(&record.implementation),
         }
     }
-    let Some(selected) = implementation else {
-        return Err("unsupported Body IR primitive adapter without associated implementation".into());
-    };
-    result.canonical = Some(selected.clone());
-    Ok(Some(result))
+    implementation
+        .cloned()
+        .ok_or_else(|| "unsupported Body IR primitive adapter without associated implementation".into())
 }
 
 /// Select a unique checked adapter without changing the primitive's general storage or type compatibility.
@@ -232,6 +241,33 @@ fn adapter_owner(
     slot: &CanonicalSymbolId,
     receiver: &PlanType,
 ) -> Result<Option<usize>, String> {
+    primitive_adapter_owner(module, slot, receiver, |source| {
+        native_source_type(
+            builder.constructors(),
+            builder.nominals(),
+            builder.enums(),
+            &builder.unions,
+            source,
+            &builder.intrinsics,
+            "",
+        )
+    })
+}
+
+/// The one source adapter whose admitted receiver carrier is `receiver`, or the storage it lends, and whose adoption
+/// fills `slot`.
+///
+/// Lowering wraps the primitive receiver in this adapter before ordinary method dispatch, and declaration preparation
+/// selects the adapter's method through the same owner, so both reach the same implementation. A parameter that only
+/// reads its text or bytes arrives as a loan, and the adapter's field takes its own copy as any constructed field does.
+pub(crate) fn primitive_adapter_owner(
+    module: &BodyIrModule,
+    slot: &CanonicalSymbolId,
+    receiver: &PlanType,
+    close: impl Fn(&IncanType) -> Result<PlanType, String>,
+) -> Result<Option<usize>, String> {
+    let lent = clone_referent_type(receiver);
+    let receiver = lent.as_ref().unwrap_or(receiver);
     let mut selected: Option<usize> = None;
     for (owner, declaration) in module.nominal_declarations.iter().enumerate() {
         for adoption in &declaration.trait_adoptions {
@@ -242,19 +278,7 @@ fn adapter_owner(
                 return Err("invalid Body IR primitive source adapter".into());
             }
             let matches_slot = adoption.methods.as_ref().is_some_and(|methods| methods.contains(slot));
-            if !matches_slot {
-                continue;
-            }
-            let expected = native_source_type(
-                builder.constructors(),
-                builder.nominals(),
-                builder.enums(),
-                &builder.unions,
-                &adapter.receiver_type,
-                &builder.intrinsics,
-                "",
-            )?;
-            if expected != *receiver {
+            if !matches_slot || close(&adapter.receiver_type)? != *receiver {
                 continue;
             }
             if selected.is_some_and(|previous| previous != owner) {

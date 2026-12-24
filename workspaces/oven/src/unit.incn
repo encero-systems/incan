@@ -4,6 +4,7 @@ The compiler reads no manifest; it reads this. Its fields are the compiler's `in
 """
 
 from request_environment import get_or
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.fs.locking import FileLock
 from std.json import JsonValue
@@ -12,12 +13,16 @@ from clove_units import CloveUnit, clove_unit
 from c_interop import LinkedArchive, linked_archives
 from c_interop_target import CAbiTargetSelection, select_interop_target, selected_abi_clang
 from features import ActiveGraph, FeatureRequest, resolve_features
+from frozen_inputs import observation as frozen_observation
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import LocalIntake, LocalProject, ManifestReader, intake, source_root_of
+from rust_manifest import RustFacet
 from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalFacet, root_purpose
 from rust::std::rc import Rc
-from observation import SourceReading
+from compiler_rust_witnesses import RustWitnessValues
+from observation import PassReads, SourceReading
+from preparation_evidence import PreparationEvidence
 from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
@@ -29,8 +34,10 @@ from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
-pub const GRAPH_RUST_RECORDS: str = "graph_rust_witnesses"
+pub const GRAPH_RUST_RECORDS: str = "graph_rust_demand"
+pub const SEED_RUST_WITNESSES: str = "graph_rust_witnesses"
 pub const SEED_GRAPH_RUST_RECORDS: str = "graph_rust_records"
+pub const STANDALONE_SCRIPT: str = "standalone_script"
 
 
 pub model UnitLoaf:
@@ -47,10 +54,20 @@ pub model UnitLoaf:
     pub toolchain_provided: bool = false
     # The authored source root supplied by Oven, never inferred from the consumer's artifact layout.
     pub source_root: Option[str] = None
+    # The selected package's registry authority for Oven's checked-reader receipts.
+    pub registry_id: Option[str] = None
 
     pub def is_dependency(self) -> bool:
         """Identify a project-authored dependency rather than a standard provider or compiler facade."""
         return not self.standard and not self.toolchain_provided
+
+    pub def native_library(self) -> Path:
+        """Locate the archive under the publisher's native crate name."""
+        return Path(self.dir).joinpath(f"lib{native_crate_name(self.name)}.rlib")
+
+    pub def native_closure(self) -> Path:
+        """Locate the closure under the publisher's artifact stem."""
+        return Path(self.dir).joinpath(f"{artifact_stem(self.name)}.native.json")
 
     pub def to_json(self) -> JsonValue:
         """The Loaf as the description spells it."""
@@ -63,17 +80,37 @@ pub model UnitLoaf:
         return JsonValue.object(fields)
 
 
+pub enum CheckedProductRefusal:
+    """Why Oven could not provide the context required for keyed compilation."""
+
+    Vocabulary
+    CInterop
+    Unavailable(str)
+
+
+pub model CheckedInterfaces:
+    """One request's shared selected interfaces: alias bindings for its context and canonical package identities."""
+
+    pub bindings: list[str] = []
+    pub packages: Dict[str, str] = {}
+
+
 pub model UnitDescription:
     """One unit: its source, its package and every Loaf it reaches."""
 
     pub source: str
     pub project_root: str
     pub source_root: str
+    # Present only when the requesting comparison needs a typed reason for a prerequisite refusal.
+    pub preparation: Option[PreparationEvidence] = None
     # Request-only readings are derived from capture and never enter the portable unit description.
     pub source_readings: Option[Rc[Dict[str, SourceReading]]] = None
+    # The pass every source ledger opened for this unit shares within one command; request-only like the readings.
+    pub source_pass: PassReads = PassReads()
     # The selected member and authored project are keyed by the same immutable library directory the Loaf links.
     pub provider_call_shapes: Dict[str, tuple[str, FactFile]] = {}
     pub package: str
+    pub standalone_script: bool = false
     pub version: str
     pub profile: str
     pub declared_features: list[str]
@@ -102,9 +139,18 @@ pub model UnitDescription:
     # The toolchain generation's search index, which the compiler merges with `search` (see `search_index`).
     pub search_index: Option[str] = None
     pub rust_abi: list[str] = []
+    # The shared Rust source selection and reconciled compiler reads stay in Oven's request.
+    pub mixed_rust: Option[RustFacet] = None
+    pub mixed_rust_digest: str = ""
+    # A relaxed expansion can execute but carries no proof of the complete inputs needed for reuse.
+    pub mixed_rust_refusal: str = ""
+    # A linked native dependency is local to this request and cannot authorize reusable compiler products.
+    pub native_refusal: str = ""
     pub kind: str = "program"
     # The selected ordinary library's Oven-owned output contract; it does not change the compiler's descriptor wire.
     pub library_publication: str = ""
+    # One native library identity per Loaf selects whether its generic source declarations have native bodies.
+    pub open_native_callables: bool = false
     pub program_entries: list[str] = []
     # Further test modules a test unit compiles beside its entry, in run order: the modules that share a plain
     # session-scoped conftest fixture with it, whose tests run in one process.
@@ -114,6 +160,8 @@ pub model UnitDescription:
     pub project_library: Option[str] = None
     # The test modules a project's shared library leaves out, and which a test unit linking it compiles as its own.
     pub excluded_sources: list[str] = []
+    # Exact authored reach of the selected provider, held in memory for source ownership in Oven.
+    pub shared_provider_paths: Option[set[str]] = None
     # Whether a library is checked as its project's program is: a shared library publishes no API.
     pub program_checks: bool = false
     pub vocab_entry: Option[str] = None
@@ -139,14 +187,20 @@ pub model UnitDescription:
     pub runtime_sysroot: str = ""
     # Source-independent semantic context and private independently validated callable products.
     pub checked_context: Option[str] = None
+    # Request-local semantic provider identities shared by capture and checked-record publication; never serialized.
+    pub checked_interfaces: Option[Rc[CheckedInterfaces]] = None
     pub checked_products: Option[str] = None
+    # Request-local evidence. It does not participate in the descriptor or unit key.
+    pub checked_product_refusal: Option[CheckedProductRefusal] = None
     # Lowering also validates each body and its checked feature witnesses. External compiler inputs stay in this key.
     pub lowering_context: Option[str] = None
     # Native artifact and ABI identities for graph receipts. The compiler descriptor does not carry this digest.
     pub rust_facts_context: str = ""
-    # This activation's admitted bounded declaration set and its selected lookup inventory.
+    # The admitted native inputs and this activation's replay of the graph's previous lookup selectors.
     pub graph_rust_cache: str = ""
-    pub graph_rust_slots: str = ""
+    pub graph_rust_selection: str = ""
+    pub graph_rust_replay: Option[Rc[RustWitnessValues]] = None
+    pub graph_rust_prior_index: str = ""
     # Exact own-facet admission used only by the library's checked-product selection.
     pub own_rust_facade: str = ""
     pub own_rust_signature: str = ""
@@ -172,6 +226,17 @@ pub model UnitDescription:
             return None
         return Some(self.library_publication)
 
+    pub def declared_registries(self) -> list[str]:
+        """The registry that this package and each authored dependency declares, for those that declare one."""
+        mut declared: list[str] = []
+        if let Some(registry) = self.registry_id:
+            declared.append(f"{self.package}\t{registry}")
+        for loaf in self.loaves:
+            if loaf.is_dependency():
+                if let Some(registry) = loaf.registry_id:
+                    declared.append(f"{loaf.name}\t{registry}")
+        return sorted(declared)
+
     pub def source_text(self, path: Path) -> Result[str, str]:
         """Read an already captured source from its request, or open a source that has no captured reading."""
         if let Some(readings) = self.source_readings:
@@ -181,7 +246,7 @@ pub model UnitDescription:
         return io_result(path.read_text("utf-8", "strict"))
 
     pub def to_json(self, typed: bool = true) -> JsonValue:
-        """Project the compiler description, using the seed's ABI binding field on the JSON bootstrap wire."""
+        """Project the typed description or the seed compiler's JSON bootstrap fields."""
         mut fields = {"schema": JsonValue.string(UNIT_DESCRIPTION_SCHEMA), "source": JsonValue.string(self.source), "kind": JsonValue.string(
             self.kind,
         ), "program_entries": texts(self.program_entries), "project_root": JsonValue.string(self.project_root), "source_root": JsonValue.string(
@@ -203,6 +268,8 @@ pub model UnitDescription:
         ), "rust_abi": texts(self.rust_abi)}
         if let Some(registry) = self.registry_id:
             fields["registry_id"] = JsonValue.string(registry)
+        if self.standalone_script and typed:
+            fields[STANDALONE_SCRIPT] = JsonValue.bool(true)
         if len(self.cloves) > 0:
             fields["cloves"] = JsonValue.array([clove.to_json() for clove in self.cloves])
         if let Some(target) = self.c_abi_target:
@@ -342,6 +409,7 @@ def standard_loaves(
     profile: str,
     reader: ManifestReader,
     selected: Option[list[StandardPackage]] = None,
+    dependencies: list[UnitLoaf] = [],
 ) -> Result[list[UnitLoaf], str]:
     """
     The standard packages a unit of `package` reaches. They are ambient: every one is available, the unit's own
@@ -356,6 +424,19 @@ def standard_loaves(
         if found.name != package:
             directory = standard_artifact_dir(found.name, profile)?
             loaves.append(UnitLoaf(key=found.name, name=found.name, dir=directory.0, standard=true))
+            if found.name == "std/db" and package != "incan_platform":
+                # The database's checked export resolves types in the platform's public package namespace.
+                interface = directory.joinpath(f'{artifact_stem(found.name)}.incnlib')
+                if (
+                    "incan_platform" not in [dependency.name for dependency in dependencies]
+                    and (frozen_observation(interface).is_some() or interface.is_file())
+                ):
+                    platform = standard_artifact_dir("incan_platform", profile)?
+                    source = Path(found.root).parent().parent().joinpath("platform/src")
+                    loaves.append(UnitLoaf(
+                        key="incan_platform", name="incan_platform", dir=platform.0, standard=false,
+                        toolchain_provided=true, source_root=Some(source.0),
+                    ))
     return Ok(loaves)
 
 
@@ -369,6 +450,7 @@ pub def describe(
     direct: bool = false,
     purpose: ActivationPurpose = ActivationPurpose.Normal,
     selected_standard: Option[list[StandardPackage]] = None,
+    preparation: Option[PreparationEvidence] = None,
 ) -> Result[UnitDescription, str]:
     """Describe `source` for its owning purpose, bypassing a Loaf only for explicit direct source execution."""
     clock = begin()
@@ -382,6 +464,7 @@ pub def describe(
         selected_facets,
         direct,
         purpose,
+        preparation,
     )
     key = (f"{source.0}|{profile}|{",".join(sorted(request.features))}|{request.default_features}|" + f"{request.all_features}|direct={direct}|purpose={purpose.value()}")
     record(Operation.UnitDescription, key, clock)
@@ -398,6 +481,7 @@ def described(
     selected_facets: list[LocalFacet],
     direct: bool,
     purpose: ActivationPurpose,
+    preparation: Option[PreparationEvidence],
 ) -> Result[UnitDescription, str]:
     """Resolve the source's canonical project unless an explicit direct invocation requires a standalone unit."""
     named = source.absolute().map_err((error) => f"{source.0}: {error.message()}")?
@@ -415,7 +499,9 @@ def described(
             root = found.resolve().map_err((error) => f"{found.0}: {error.message()}")?
             active = resolve_features(graph, root.0, request, reader, selected_toolchain, selected_facets, purpose)?
             projects = projects_by_root(graph.projects)
-            return project_unit(entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard)
+            return project_unit(
+                entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard, preparation,
+            )
 
 
 pub def with_c_abi_target(unit: UnitDescription, triple: str) -> Result[UnitDescription, str]:
@@ -464,13 +550,16 @@ def project_unit(
     projects: Dict[str, LocalProject],
     reader: ManifestReader,
     selected_standard: Option[list[StandardPackage]],
+    preparation: Option[PreparationEvidence],
 ) -> Result[UnitDescription, str]:
     """Describe one project in the root's selected graph; dependency builds share its artifact layout."""
+    source_pass = PassReads()
     return Ok(
         UnitDescription(
             source=entry.0,
             project_root=own.root,
             source_root=source_root_of(own)?,
+            preparation=preparation,
             package=own.intent.name,
             registry_id=own.intent.registry_id,
             version=own.intent.version,
@@ -481,7 +570,8 @@ def project_unit(
             rust_crates=rust_crates_of(own, active.facets),
             contract_models=own.intent.contract_models,
             c_headers=own.intent.c_headers,
-            cloves=project_cloves(own, profile, active, projects)?,
+            cloves=project_cloves(own, profile, active, projects, preparation, source_pass)?,
+            source_pass=source_pass,
             c_archives=linked_archives(own.root, own.intent.c_targets)?,
             vocab_entry=own.intent.vocab_entry,
             toolchain_access=own.intent.toolchain_access,
@@ -497,6 +587,8 @@ def project_cloves(
     profile: str,
     active: ActiveGraph,
     projects: Dict[str, LocalProject],
+    preparation: Option[PreparationEvidence],
+    source_pass: PassReads,
 ) -> Result[list[CloveUnit], str]:
     """
     The project's own C facet and every reached project's, each compiled or reused as its own unit (RFC 159) under
@@ -508,7 +600,12 @@ def project_cloves(
             continue
         project = projects[root]
         if let Some(facet) = project.intent.c_facet:
-            cloves.append(clove_unit(project.intent.name, root, facet, profile, root)?)
+            match active.clove_at(root):
+                Some(selection) =>
+                    cloves.append(
+                        clove_unit(project.intent.name, root, facet, selection, profile, root, preparation, source_pass)?,
+                    )
+                None => return Err(f"Clove `{project.intent.name}`: the selected graph has no compile selection")
     return Ok(cloves)
 
 
@@ -525,47 +622,47 @@ def project_loaves(
     List a project's reachable Loaves, preserving direct aliases before transitive package names.
 
     1. Find every project reachable from this one through the active edges.
-    2. The direct dependencies come first, each under the alias this project names it by.
-    3. The transitive ones follow, each under its package name.
+    2. The direct Incan libraries come first, each under the alias this project names it by.
+    3. The transitive Incan libraries follow, each under its package name.
     4. The standard packages come last.
+
+    The native preparation graph binds Rust-only dependencies to their actual artifacts.
     """
     # 1. A unit links every project reachable through the active edges, however far.
     reached = reachable_roots(own.root, active)
     # 2. A direct dependency is named in the unit's source by the alias the project gave it.
     mut loaves: list[UnitLoaf] = []
-    mut direct: list[str] = []
+    mut direct: set[str] = set()
     for edge in active.edges:
         if edge.requester_root != own.root:
             continue
-        dependency = projects[edge.dependency_root]
-        directory = dependency_artifact_dir(artifact_root, dependency.intent.name, profile)
-        loaves.append(
-            UnitLoaf(
-                key=edge.alias,
-                name=dependency.intent.name,
-                dir=directory.0,
-                standard=false,
-                source_root=Some(source_root_of(dependency)?),
-            ),
-        )
-        direct.append(edge.dependency_root)
+        if let Some(loaf) = authored_dependency(projects[edge.dependency_root], edge.alias, artifact_root, profile)?:
+            loaves.append(loaf)
+        direct.add(edge.dependency_root)
     # 3. A transitive dependency is named by its package, since no alias of this project reaches it.
     for root in reached[1:]:
         if root in direct:
             continue
-        name = projects[root].intent.name
-        directory = dependency_artifact_dir(artifact_root, name, profile)
-        loaves.append(
-            UnitLoaf(
-                key=name,
-                name=name,
-                dir=directory.0,
-                standard=false,
-                source_root=Some(source_root_of(projects[root])?),
-            ),
-        )
+        project = projects[root]
+        if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:
+            loaves.append(loaf)
     # 4. Every standard package is available, except the one the unit is.
-    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard)?)
+    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard, loaves)?)
+
+
+def authored_dependency(
+    project: Borrowed[LocalProject], alias: str, artifact_root: str, profile: str,
+) -> Result[Option[UnitLoaf], str]:
+    """Describe the Incan facade only when this project has the library entry its producer builds."""
+    root = source_root_of(project)?
+    if not Path(root).joinpath("lib.incn").is_file():
+        return Ok(None)
+    name = project.intent.name
+    directory = dependency_artifact_dir(artifact_root, name, profile)
+    return Ok(Some(UnitLoaf(
+        key=alias, name=name, dir=directory.0, standard=false, source_root=Some(root),
+        registry_id=project.intent.registry_id,
+    )))
 
 
 def reachable_roots(start: str, active: ActiveGraph) -> list[str]:
@@ -588,6 +685,7 @@ def single_file_unit(entry: Path, profile: str, standard: list[UnitLoaf]) -> Uni
         project_root=directory.0,
         source_root=directory.0,
         package=entry.stem(),
+        standalone_script=true,
         version="0.0.0",
         profile=profile,
         declared_features=[],

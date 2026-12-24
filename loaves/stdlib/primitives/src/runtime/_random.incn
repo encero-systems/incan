@@ -1,0 +1,18 @@
+"""Draw bytes from the host's system random source."""
+
+from rust::std::default import Default
+from rust::std::random import Rng, SystemRng
+from rust::std::vec import Vec
+from loaf.runtime.host import random
+from loaf.runtime.prelude import CapabilityDenied
+
+
+@provider_operation(random)
+pub def random_bytes(count: u16) -> Result[bytes, CapabilityDenied]:
+    """Draw exactly `count` bytes after checking authority to use the host random source."""
+    mut data: Vec[u8] = Vec.new()
+    data.resize(count.saturating_resize[usize](), 0u8)
+    if count > 0u16:
+        mut source = SystemRng.default()
+        source.fill_bytes(data.as_mut_slice())
+    return Ok(data)

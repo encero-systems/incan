@@ -1,0 +1,46 @@
+"""The native build commands used alongside graph inspections."""
+
+from rust::std::env import var
+from std.fs import Path
+
+pub const MIXED_RECEIPT_CASE: str = "graph/rust/mixed_receipt"
+pub const CHECKED_PROVIDER: str = "deps/checked"
+
+
+pub def native_graph_commands(selector: str, fixture: Path) -> list[list[str]]:
+    """The companion builds a graph protocol runs in addition to its authored inspections."""
+    if selector == MIXED_RECEIPT_CASE:
+        return [mixed_fixture_run()]
+    provider = Path(CHECKED_PROVIDER)
+    mut commands: list[list[str]] = []
+    if fixture.joinpath(provider.0).joinpath("src/lib.incn").is_file():
+        commands.extend(graph_publication_builds(provider))
+    if lsp_binary() is not None and fixture.joinpath("src/provider.incn").is_file():
+        profile = match fixture.joinpath("deps/words").is_dir():
+            true => "debug"
+            false => "release"
+        commands.append(lsp_build_arguments(profile))
+    return commands
+
+
+pub def mixed_fixture_run() -> list[str]:
+    """The executable that publishes the mixed Rust and Incan edge's native receipt."""
+    return ["run", "src/main.incn"]
+
+
+pub def graph_publication_builds(provider: Path) -> list[list[str]]:
+    """The provider build, explicit graph publication and the consumer build."""
+    source = provider.joinpath("src/lib.incn").0
+    return [["build", source], ["build", source, "--codegraph"], ["build", "src/main.incn"]]
+
+
+pub def lsp_build_arguments(profile: str) -> list[str]:
+    """The build that prepares the compiled interfaces the editor session reads."""
+    return ["build", "src/main.incn", "--profile", profile]
+
+
+pub def lsp_binary() -> Option[str]:
+    """Read the optional LSP path supplied to the graph Contracts runner."""
+    return match var("INCAN_LSP"):
+        Ok(value) => Some(str(value))
+        Err(_) => None

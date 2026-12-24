@@ -190,9 +190,9 @@ impl Formatter {
         self.writer.newline();
     }
 
-    /// Format an if statement.
+    /// Format a branch or a lexical context suite.
     fn format_if(&mut self, if_stmt: &IfStmt) {
-        self.writer.write("if ");
+        self.writer.write(if if_stmt.with_context { "with " } else { "if " });
         self.format_condition(&if_stmt.condition);
         self.writer.writeln(":");
         self.writer.indent();
@@ -206,7 +206,7 @@ impl Formatter {
 
         for (elif_cond, elif_body) in &if_stmt.elif_branches {
             self.writer.write("elif ");
-            self.format_suite_header_expr(elif_cond);
+            self.format_condition(elif_cond);
             self.writer.writeln(":");
             self.writer.indent();
             for stmt in elif_body {

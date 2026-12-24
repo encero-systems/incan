@@ -1,0 +1,46 @@
+"""A contained test writes its directory fixtures in its own temporary directory and nowhere beside it."""
+
+from rust::incan_authority::authority import LaunchAuthority
+from rust::std::process import Command, Stdio
+from std.fs import Path
+from compiler_runtime import compiler_executables
+from files import make_directory
+from program_authority import start_governed
+from scratch import scratch_directory
+
+
+pub def test_a_contained_test_writes_only_in_its_private_temporary_directory() -> Result[None, str]:
+    """The launch's `TMPDIR` is its private directory, which it may write and read; a sibling stays refused."""
+    directory = scratch_directory()?
+    private = directory.path().joinpath("1.tmp")
+    outside = directory.path().joinpath("outside")
+    make_directory(private)?
+    make_directory(outside)?
+    assert governed_shell('touch "$TMPDIR/fixture"', private)?, "the private temporary directory was not writable"
+    assert private.joinpath("fixture").is_file()
+    kept = 'echo kept > "$TMPDIR/kept"; read -r line < "$TMPDIR/kept" && [ "$line" = kept ]'
+    assert governed_shell(kept, private)?, "a contained test could not read the fixture that it wrote"
+    escape = outside.joinpath("escape")
+    assert not governed_shell(f'touch "{escape.0}"', private)?, "a write beside the private directory was admitted"
+    assert not escape.exists()
+    return Ok(None)
+
+
+def governed_shell(script: str, private: Path) -> Result[bool, str]:
+    """Run one shell command as a contained test launch with `private` as its temporary directory."""
+    programs = ["/bin/bash", "/usr/bin/touch"]
+    candidates = ["/usr/lib", "/System/Library", "/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"]
+    # Landlock admits an execve only when the program file is also readable, so the read grant names the programs.
+    reads = [path for path in candidates if Path(path).exists()] + programs
+    # A dynamically linked `bash` may start `touch` only when its ELF loader may be executed, so the scope names it.
+    execute = compiler_executables(reads, programs)?
+    authority = LaunchAuthority(
+        policy="", decision="", contained=true, read=reads, write=[], execute=execute, environment=Some(["PATH"]),
+    )
+    mut command = Command.new("/bin/bash")
+    command.arg("-c").arg(script)
+    mut child = start_governed(
+        "/bin/bash", command, authority, [], Stdio.null(), Stdio.null(), Stdio.null(), None, Some(private.0),
+    )?
+    status = child.wait().map_err((error) => str(error))?
+    return Ok(status.success())

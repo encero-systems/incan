@@ -28,8 +28,12 @@ const STACK_SIZE_ENV: &str = "RUST_MIN_STACK";
 /// over it would be worse than quietly using the default.
 #[must_use]
 pub fn compiler_stack_bytes() -> usize {
-    std::env::var(STACK_SIZE_ENV)
-        .ok()
+    resolve_stack_bytes(std::env::var(STACK_SIZE_ENV).ok().as_deref())
+}
+
+/// Interpret an optional override without reading or mutating the process environment.
+fn resolve_stack_bytes(value: Option<&str>) -> usize {
+    value
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|bytes| *bytes > 0)
         .unwrap_or(COMPILER_STACK_BYTES)
@@ -97,13 +101,13 @@ mod tests {
         Ok(())
     }
 
+    /// Small valid values override the default. Missing, empty, zero and malformed values use the default.
     #[test]
-    fn compiler_stack_size_honors_a_usable_override() -> Result<(), Box<dyn std::error::Error>> {
-        // The default applies unless the environment names a usable size; malformed values are ignored rather
-        // than failing a build over a tuning knob.
-        assert_eq!(super::COMPILER_STACK_BYTES, 256 * 1024 * 1024);
-        assert!(super::compiler_stack_bytes() >= 8 * 1024 * 1024);
-        Ok(())
+    fn compiler_stack_size_honors_a_usable_override() {
+        assert_eq!(super::resolve_stack_bytes(Some(" 1048576 ")), 1024 * 1024);
+        for value in [None, Some(""), Some("0"), Some("large"), Some("-1")] {
+            assert_eq!(super::resolve_stack_bytes(value), super::COMPILER_STACK_BYTES);
+        }
     }
 
     #[test]

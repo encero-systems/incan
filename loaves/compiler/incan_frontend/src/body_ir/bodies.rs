@@ -3,7 +3,7 @@
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, HirSourceSpan,
     IncanCallableParamKind, IncanType, TypeCheckInfo, ast, bir, decorated_bindings, hir_span, parameter_types,
-    registry_descriptions, registry_effects,
+    registry_descriptions, registry_effects, vector_views,
 };
 use crate::symbols::ResolvedType;
 use crate::typechecker::FunctionBindingInfo;
@@ -252,6 +252,7 @@ pub(super) fn finish_static_initializer_body(
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view: None,
         callable_representation: Some(bir::CallableRepresentation {
+            callable_result_dependency: Default::default(),
             function_pointer_locals: builder.function_pointer_locals,
             closure_holding_locals: builder.closure_holding_locals,
             closure_holding_parameters: Vec::new(),
@@ -265,7 +266,8 @@ pub(super) fn finish_static_initializer_body(
         block: bir::Block {
             scope: root_scope,
             stmts,
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,
@@ -293,9 +295,14 @@ pub(super) fn lower_function_body(
         .get(&decl_span);
     let type_parameters = crate::body_ir_parameter_names::source_parameter_names(&function.type_params);
     let shared_method_chain = shared_method_chain(lowering_facts, decl_span);
-    let owner_return_type = function_return_type(binding, &type_parameters, shared_method_chain, lowering_facts);
+    let mut owner_return_type = function_return_type(binding, &type_parameters, shared_method_chain, lowering_facts);
+    lowering_facts.retain_stored_return(
+        binding.and_then(|binding| binding.identity.as_ref()),
+        &mut owner_return_type,
+    );
 
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
+    let returned_carrier = retained_nominal_callable_result(&builder, &owner_return_type, &function.body);
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
         builder.retain_input_transfer_subjects(function);
@@ -345,6 +352,8 @@ pub(super) fn lower_function_body(
         lowering_facts.type_info,
     ));
     let returned_view = result_dependency(&builder);
+    let callable_representation = function_callable_representation(&mut builder, function, decl_span, &param_locals);
+    vector_views::retain_vector_inputs(&mut params, &stmts, &builder.vector_view_sources);
     bir::Body {
         type_parameters: builder.type_parameters,
         trait_default_instantiation: None,
@@ -355,24 +364,11 @@ pub(super) fn lower_function_body(
         implements: Vec::new(),
         name: function.name.clone(),
         span: hir_span(decl_span),
-        return_type: owner_return_type,
+        return_type: returned_carrier.unwrap_or(owner_return_type),
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
-        callable_representation: Some(bir::CallableRepresentation {
-            function_pointer_locals: builder.function_pointer_locals,
-            closure_holding_locals: builder.closure_holding_locals,
-            closure_holding_parameters: function
-                .params
-                .iter()
-                .zip(&param_locals)
-                .filter(|(param, _)| lowering_facts.type_info.is_closure_holding_param(param.span))
-                .map(|(_, local)| *local)
-                .collect(),
-            closure_holding_return: lowering_facts
-                .type_info
-                .is_closure_returning_type(function.return_type.span),
-        }),
+        callable_representation: Some(callable_representation),
         named_type_identities,
         locals: builder.locals,
         params,
@@ -381,7 +377,8 @@ pub(super) fn lower_function_body(
         block: bir::Block {
             scope: root_scope,
             stmts,
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: function.is_async(),
@@ -424,13 +421,7 @@ pub(super) fn lower_method_body(
     let checked_receiver = lowering_facts.type_info.qualify_semantic_type(receiver_ty.clone());
     let receiver_ty = &checked_receiver;
 
-    // Method names are not unique across a module the way top-level function names are (two classes can each
-    // declare a method named `new`), so the method's CompilerNodeId is scoped under its owning declaration's name
-    // rather than reusing `CompilerNodeId::declaration(module_identity, &method.name)` directly.
-    let decl_id = CompilerNodeId::declaration(
-        lowering_facts.module_identity,
-        &format!("{owner_name}::{}", method.name),
-    );
+    let decl_id = method_declaration_id(lowering_facts.module_identity, owner_name, &method.name);
     let direct_call_id = CompilerNodeId::declaration_at(lowering_facts.module_identity, decl_span);
     // Computed getters use their dedicated checked property frame in `lower_getter_body`.
     let binding = lowering_facts
@@ -440,9 +431,14 @@ pub(super) fn lower_method_body(
         .get(&decl_span);
     let mut type_parameters = owner_parameter_names(receiver_ty, owner_name, lowering_facts.type_info);
     type_parameters.extend(method.type_params.iter().map(|parameter| parameter.name.clone()));
-    let return_template = method_return_type(binding, &type_parameters, lowering_facts);
+    let mut return_template = method_return_type(binding, &type_parameters, lowering_facts);
+    lowering_facts.retain_stored_return(
+        binding.and_then(|binding| binding.identity.as_ref()),
+        &mut return_template,
+    );
     let owner_return_type = close_self_type(return_template.clone(), receiver_ty);
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
+    let returned_carrier = retained_nominal_callable_result(&builder, &owner_return_type, body_stmts);
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
         builder.retain_method_transfer_subjects(method);
@@ -487,15 +483,17 @@ pub(super) fn lower_method_body(
         lowering_facts.type_info,
     ));
     let returned_view = result_dependency(&builder);
-    // A view of the entire receiver returns that place's value type in its declaring frame. Its checked source
-    // slot lets an inherited frame retarget the view together with the receiver.
-    let views_receiver = builder
-        .returned_view
-        .as_ref()
-        .is_some_and(|source| source.view.slot == 0 && source.view.component.is_empty() && source.fields.is_empty());
+    let return_type = method_frame_result(
+        &builder,
+        returned_carrier,
+        class_receiver,
+        return_template,
+        owner_return_type,
+    );
     for (slot, template) in self_parameters {
         params[slot].ty = template;
     }
+    vector_views::retain_vector_inputs(&mut params, &stmts, &builder.vector_view_sources);
     Some(bir::Body {
         trait_default_instantiation: None,
         nominal_instantiation: Vec::new(),
@@ -506,11 +504,7 @@ pub(super) fn lower_method_body(
         implements: implemented_traits(binding, lowering_facts),
         name: method.name.clone(),
         span: hir_span(decl_span),
-        return_type: if class_receiver && !views_receiver {
-            return_template
-        } else {
-            owner_return_type
-        },
+        return_type,
         checked_input_profile,
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
@@ -523,13 +517,92 @@ pub(super) fn lower_method_body(
         block: bir::Block {
             scope: root_scope,
             stmts,
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: method.is_async(),
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })
+}
+
+/// Scope a method's declaration identity under its owner because distinct owners may use the same method name.
+fn method_declaration_id(module: &str, owner: &str, name: &str) -> CompilerNodeId {
+    CompilerNodeId::declaration(module, &format!("{owner}::{name}"))
+}
+
+/// Keep the selected carrier when possible. A view of the whole receiver returns its actual frame type so
+/// an inherited method can retarget the view together with the receiver.
+fn method_frame_result(
+    builder: &BodyBuilder<'_, '_>,
+    carrier: Option<IncanType>,
+    class_receiver: bool,
+    return_template: IncanType,
+    owner_return_type: IncanType,
+) -> IncanType {
+    let views_receiver = builder
+        .returned_view
+        .as_ref()
+        .is_some_and(|source| source.view.slot == 0 && source.view.component.is_empty() && source.fields.is_empty());
+    if let Some(carrier) = carrier {
+        carrier
+    } else if class_receiver && !views_receiver {
+        return_template
+    } else {
+        owner_return_type
+    }
+}
+
+/// Keep the concrete adopter when each checked return path supplies the same nominal type.
+/// The source signature remains the interface seen by all callers.
+fn retained_nominal_callable_result(
+    builder: &BodyBuilder<'_, '_>,
+    annotation: &IncanType,
+    statements: &[ast::Spanned<ast::Statement>],
+) -> Option<IncanType> {
+    if !matches!(annotation, IncanType::Function { .. }) {
+        return None;
+    }
+    let values = crate::typechecker::capturing_callables::returned_values(statements);
+    let (first, rest) = values.split_first()?;
+    let ty = builder.type_info.expr_type(first.span)?;
+    if !matches!(ty, ResolvedType::Named(_) | ResolvedType::Generic(..))
+        || !rest
+            .iter()
+            .all(|value| builder.type_info.expr_type(value.span) == Some(ty))
+    {
+        return None;
+    }
+    Some(builder.checked_type(ty))
+}
+
+/// Publish the function's checked callable dependency and closure storage for the already allocated frame.
+fn function_callable_representation(
+    builder: &mut BodyBuilder<'_, '_>,
+    function: &ast::FunctionDecl,
+    decl_span: ast::Span,
+    param_locals: &[bir::LocalId],
+) -> bir::CallableRepresentation {
+    bir::CallableRepresentation {
+        callable_result_dependency: builder
+            .type_info
+            .declarations
+            .callable_result_dependencies
+            .get(&decl_span)
+            .copied()
+            .unwrap_or_default(),
+        function_pointer_locals: std::mem::take(&mut builder.function_pointer_locals),
+        closure_holding_locals: std::mem::take(&mut builder.closure_holding_locals),
+        closure_holding_parameters: function
+            .params
+            .iter()
+            .zip(param_locals)
+            .filter(|(param, _)| builder.type_info.is_closure_holding_param(param.span))
+            .map(|(_, local)| *local)
+            .collect(),
+        closure_holding_return: builder.type_info.is_closure_returning_type(function.return_type.span),
+    }
 }
 
 /// Publish checked closure storage for authored parameters, pairing them by span because the frame can also hold a
@@ -540,6 +613,7 @@ fn method_callable_representation(
     params: &[bir::CallableParam],
 ) -> bir::CallableRepresentation {
     bir::CallableRepresentation {
+        callable_result_dependency: Default::default(),
         function_pointer_locals: std::mem::take(&mut builder.function_pointer_locals),
         closure_holding_locals: std::mem::take(&mut builder.closure_holding_locals),
         closure_holding_parameters: method
@@ -652,7 +726,7 @@ fn function_return_type(
                 &returned_value(binding, facts),
                 facts.type_info,
                 type_parameters,
-                facts.runtime_type_conflicts,
+                facts.declarations,
             )
         })
         .map(|ty| {
@@ -678,7 +752,7 @@ fn method_return_type(
                 &returned_value(binding, facts),
                 facts.type_info,
                 type_parameters,
-                facts.runtime_type_conflicts,
+                facts.declarations,
             )
         })
         .map(|ty| carried_return_type(binding, ty, facts))
@@ -764,7 +838,7 @@ fn declare_function_parameters(
         if index == 0 && shared_replacement {
             ty = IncanType::Ref(Box::new(ty));
         }
-        if param.node.kind != ast::ParamKind::Normal {
+        if !param.node.kind.is_fixed() {
             ty = builder.checked_rest_parameter_type(param);
         }
         let local = builder.declare_new_local(param.node.name.clone(), ty, scope, hir_span(param.span));
@@ -806,6 +880,7 @@ fn lower_method_parameters(
             mutable,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
             native_owned: false,
+            native_vector: false,
         });
     }
     let mut ordinary_param_locals = Vec::with_capacity(method.params.len());
@@ -822,7 +897,7 @@ fn lower_method_parameters(
                 )
             })
             .unwrap_or(IncanType::Unknown);
-        let ty = if param.node.kind != ast::ParamKind::Normal {
+        let ty = if !param.node.kind.is_fixed() {
             builder.checked_rest_parameter_type(param)
         } else if class_receiver && ty.contains_self_type() {
             let mut closed = ty.clone();
@@ -869,6 +944,7 @@ fn lower_callable_parameters(
             default: builder.lower_callable_default(param.node.default.as_ref(), scope),
             mutable: param.node.is_mut,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
+            native_vector: false,
             native_owned: binding
                 .and_then(|binding| binding.params.get(index))
                 .is_some_and(|parameter| {
@@ -886,7 +962,9 @@ fn lower_callable_parameters(
 }
 
 /// Seed parameter ownership from the retained callable contracts. Receiver borrowing is already recorded when a
-/// method receiver is declared, so method callers exclude it from this ordinary mutable-parameter pass.
+/// method receiver is declared, so method callers exclude it from this ordinary mutable-parameter pass. A plain
+/// collection input is frame storage like any other non-Copy input: its last read transfers it, and the module's
+/// settlement then lends it or, when some path consumes it, takes the caller's argument owned (`shared_reads`).
 fn retain_parameter_ownership(
     builder: &mut BodyBuilder<'_, '_>,
     params: &[bir::CallableParam],
@@ -914,6 +992,8 @@ fn retain_parameter_ownership(
                 param.input_access == incan_semantics_core::IncanInputAccess::Owned
                     || (param.input_access.is_inferred()
                         && (param.native_owned || param.kind != IncanCallableParamKind::Normal))
+                    || ((!exclude_receiver || param.name != "self")
+                        && super::shared_reads::plain_collection_input(param))
             })
             .map(|param| param.local),
     );

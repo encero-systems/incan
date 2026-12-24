@@ -453,12 +453,13 @@ pub(super) fn assert_projected_shared_loans() -> Result<(), Box<dyn std::error::
 }
 
 /// Prove every immutable parameter with a shared executable form borrows at entry unless its body consumes it on any
-/// path, as a store, a return or a capture does. Unrelated aggregates, results, closures and matches do not weaken the
-/// ABI. A result and an optional union input have a shared executable form too: a match over the result, a payload it
-/// returns as a copy of a part, and a read of the narrowed option all borrow it.
+/// path, as a store, a return or the capture of a closure that leaves the body does. Unrelated aggregates, results,
+/// closures and matches do not weaken the ABI. A result and an optional union input have a shared executable form too:
+/// a match that only observes the result and a read of the narrowed option borrow it. Returning a concrete non-Copy
+/// payload takes that input so the payload moves out of its owning frame.
 pub(super) fn assert_complete_shared_read_shapes() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "model Native:\n    value: int\ndef narrowed(value: str | None) -> str:\n    if value is not None:\n        return value.upper()\n    return \"missing\"\ndef discarded(item: Native) -> int:\n    _ = item\n    return 1\ndef formatted(item: Native) -> str:\n    return f\"{item:?}\"\ndef stored(item: Native) -> list[Native]:\n    return [item]\ndef compared(value: str) -> bool:\n    return value == \"chosen\"\ndef returned(value: str) -> str:\n    return value\ndef matched(item: Result[Native, str]) -> int:\n    match item:\n        Ok(_) => return 1\n        Err(_) => return 0\ndef match_take(item: Result[Native, str]) -> Native:\n    match item:\n        Ok(value) => return value\n        Err(_) => return Native(value=0)\ndef indexed(items: list[Native]) -> int:\n    return items[0].value\ndef index_take(items: list[Native]) -> Native:\n    return items[0]\ndef iterated(items: list[Native]) -> int:\n    mut total = 0\n    for item in items:\n        total += item.value\n    return total\ndef loop_take(items: list[Native]) -> Native:\n    for item in items:\n        return item\n    return Native(value=0)\ndef unrelated(item: Native) -> int:\n    values = [1, 2]\n    callback: Callable[int, int] = (value) => value + 1\n    result: Result[int, str] = Ok(callback(values[0]))\n    match result:\n        Ok(_) => pass\n        Err(_) => pass\n    return item.value\ndef captured(item: Native) -> int:\n    callback: () -> int = () => item.value\n    return callback()\n";
-    let (_, _, mut module) = checked_seed(source)?;
+    let source = "model Native:\n    value: int\ndef narrowed(value: str | None) -> str:\n    if value is not None:\n        return value.upper()\n    return \"missing\"\ndef discarded(item: Native) -> int:\n    _ = item\n    return 1\ndef formatted(item: Native) -> str:\n    return f\"{item:?}\"\ndef stored(item: Native) -> list[Native]:\n    return [item]\ndef compared(value: str) -> bool:\n    return value == \"chosen\"\ndef returned(value: str) -> str:\n    return value\ndef matched(item: Result[Native, str]) -> int:\n    match item:\n        Ok(_) => return 1\n        Err(_) => return 0\ndef match_take(item: Result[Native, str]) -> Native:\n    match item:\n        Ok(value) => return value\n        Err(_) => return Native(value=0)\ndef indexed(items: list[Native]) -> int:\n    return items[0].value\ndef index_take(items: list[Native]) -> Native:\n    return items[0]\ndef iterated(items: list[Native]) -> int:\n    mut total = 0\n    for item in items:\n        total += item.value\n    return total\ndef loop_take(items: list[Native]) -> Native:\n    for item in items:\n        return item\n    return Native(value=0)\ndef unrelated(item: Native) -> int:\n    values = [1, 2]\n    callback: Callable[(int) -> int] = (value) => value + 1\n    result: Result[int, str] = Ok(callback(values[0]))\n    match result:\n        Ok(_) => pass\n        Err(_) => pass\n    return item.value\ndef captured(item: Native) -> int:\n    callback: Callable[() -> int] = () => item.value\n    return callback()\n";
+    let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
     super::shared_reads::retain_modules(
         std::slice::from_mut(&mut module),
         crate::body_ir::ContextModules::default(),
@@ -475,9 +476,9 @@ pub(super) fn assert_complete_shared_read_shapes() -> Result<(), Box<dyn std::er
         ("index_take", incan_semantics_core::IncanInputAccess::InferredShared),
         ("discarded", incan_semantics_core::IncanInputAccess::InferredShared),
         ("loop_take", incan_semantics_core::IncanInputAccess::InferredShared),
-        ("captured", incan_semantics_core::IncanInputAccess::Inferred),
+        ("captured", incan_semantics_core::IncanInputAccess::InferredShared),
         ("matched", incan_semantics_core::IncanInputAccess::InferredShared),
-        ("match_take", incan_semantics_core::IncanInputAccess::InferredShared),
+        ("match_take", incan_semantics_core::IncanInputAccess::Inferred),
         ("narrowed", incan_semantics_core::IncanInputAccess::InferredShared),
     ] {
         let body = module
@@ -594,11 +595,21 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
     )?;
     let sliced = named_body(&module, "sliced", "missing sliced string callee")?;
     assert!(
-        sliced.locals.iter().any(|local| {
+        !sliced.locals.iter().any(|local| {
             matches!(local.origin, bir::LocalOrigin::Temporary)
                 && local.ty == super::IncanType::Primitive(super::IncanPrimitiveType::Str)
         }),
         "{sliced:#?}"
+    );
+    assert!(
+        sliced.block.stmts.iter().any(|statement| {
+            matches!(&statement.kind, bir::StatementKind::Call { args, .. }
+            if matches!(args.first(), Some(bir::ArgumentElement::One(bir::Operand::Place(read)))
+                if read.fact == bir::OwnershipFact::Borrow
+                    && read.place.local_id() == Some(sliced.params[0].local)
+                    && matches!(read.place.projection.as_slice(), [bir::PlaceElem::Slice { .. }])))
+        }),
+        "a sliced string must reach its observer as the caller's borrowed projection: {sliced:#?}"
     );
     assert_string_callers_lend(&module)?;
     assert_parameter_access(
@@ -620,18 +631,13 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
     };
     assert_eq!(
         indexed.locals[read.place.local_id().ok_or("missing indexed argument local")?.index()].ty,
-        super::IncanType::Primitive(super::IncanPrimitiveType::Str),
+        super::IncanType::Ref(Box::new(super::IncanType::Primitive(super::IncanPrimitiveType::Str))),
         "{indexed:#?}"
-    );
-    let set_contains = named_body(&module, "set_contains", "missing set-key control")?;
-    assert_eq!(
-        set_contains.params[1].input_access,
-        incan_semantics_core::IncanInputAccess::Inferred,
-        "{set_contains:#?}"
     );
     assert_parameter_access(
         &module,
         &[
+            "set_contains",
             "dictionary_key",
             "optional_dictionary_key",
             "registration_lookup",
@@ -657,6 +663,53 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
         super::IncanType::Ref(Box::new(super::IncanType::Primitive(super::IncanPrimitiveType::Str))),
         "{keyed_call:#?}"
     );
+    Ok(())
+}
+
+/// A stored element is selected where its argument is written, ahead of every later argument, so an index out of range
+/// fails before any of them runs. The element is lent unless a later argument changes its list, which gets a copy taken
+/// at the same moment.
+#[test]
+fn an_indexed_argument_is_selected_before_the_later_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def both(name: str, count: int) -> int:
+    return len(name) + count
+def counted(values: list[str]) -> int:
+    return len(values)
+def grown(mut values: list[str]) -> int:
+    values.append("c")
+    return len(values)
+def lent(values: list[str]) -> int:
+    return both(values[5], counted(values))
+def copied(mut values: list[str]) -> int:
+    return both(values[5], grown(values))
+"#;
+    let (_, _, mut module) = checked_seed(source)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let text = super::IncanType::Primitive(super::IncanPrimitiveType::Str);
+    for (name, expected) in [
+        ("lent", super::IncanType::Ref(Box::new(text.clone()))),
+        ("copied", text),
+    ] {
+        let body = named_body(&module, name, "missing indexed argument")?;
+        let Some(bir::ArgumentElement::One(bir::Operand::Place(read))) = first_argument_to(body, "both") else {
+            return Err("missing indexed text argument".into());
+        };
+        let argument = read.place.local_id().ok_or("missing indexed argument local")?;
+        assert_eq!(body.locals[argument.index()].ty, expected, "{body:#?}");
+        let selected = body.block.stmts.iter().position(|statement| {
+            matches!(&statement.kind, bir::StatementKind::Assign { place, .. } if place.local_id() == Some(argument))
+        });
+        let later = body
+            .block
+            .stmts
+            .iter()
+            .position(|statement| matches!(statement.kind, bir::StatementKind::Call { .. }));
+        assert!(selected.is_some() && selected < later, "{body:#?}");
+    }
     Ok(())
 }
 
@@ -830,5 +883,238 @@ pub(super) fn assert_lent_and_moved_read() -> Result<(), Box<dyn std::error::Err
         Some(vec![bir::OwnershipFact::Borrow, bir::OwnershipFact::Clone]),
         "{caller:#?}"
     );
+    Ok(())
+}
+
+const GENERIC_READS_SOURCE: &str = r#"
+model Held:
+    label: str
+
+model Shelf[T with (Clone, Ord)]:
+    items: list[T]
+    slots: list[Option[T]]
+
+    def count_below(self, target: T) -> int:
+        mut count = 0
+        for item in self.items:
+            if item < target:
+                count += 1
+        return count
+
+    def count_equal(self, target: T) -> int:
+        mut count = 0
+        for found in self.items:
+            if found == target:
+                count += 1
+        for index in range(len(self.slots)):
+            match self.slots[index]:
+                Some(slot) =>
+                    if slot == target:
+                        count += 1
+                None => pass
+        return count
+
+    def keep(mut self, item: T) -> None:
+        self.items.append(item)
+
+def index_less[T with (Clone, Ord)](values: list[T], index: int, target: T) -> bool:
+    return values[index] < target
+
+def same[T with Eq](left: T, right: T) -> bool:
+    return left == right
+
+def forwarded[T with Eq](left: T, right: T) -> bool:
+    return same(left, right)
+
+def kept[T with Clone](value: T) -> list[T]:
+    return [value]
+
+def labeled[T with Eq](value: T, name: str, held: Held) -> int:
+    if value == value:
+        return len(name) + len(held.label)
+    return 0
+
+def forward[F with Callable[(int) -> int]](run: F) -> int:
+    return run(2)
+
+def stored_below[T with (Clone, Ord)](slots: list[Option[T]], target: T) -> int:
+    mut count = 0
+    for index in range(len(slots)):
+        match slots[index]:
+            Some(stored) =>
+                if stored < target:
+                    count += 1
+            None => pass
+    return count
+
+def copied[T with Clone](values: list[T]) -> list[T]:
+    mut copies: list[T] = []
+    for value in values:
+        copies.append(value)
+    return copies
+
+def read[K](value: K) -> int:
+    return 1
+
+def viewed[K](value: Borrowed[K]) -> int:
+    return 1
+
+def paired[K](left: K, right: K) -> int:
+    return 1
+
+def handed[T](values: list[T], slot: Option[T]) -> int:
+    mut count = 0
+    for given in values:
+        count += read(given) + viewed(given)
+    match slot:
+        Some(stored) => count += read(stored)
+        None => pass
+    return count
+
+def passed[U with (Clone, Ord)](shelf: Shelf[U], values: list[U]) -> int:
+    mut count = 0
+    for given in values:
+        count += shelf.count_below(given)
+    return count
+
+def widened[T](values: list[T], slot: Option[T]) -> int:
+    mut count = 0
+    for given in values:
+        count += paired(slot, given)
+    return count
+
+def handed_over[T](value: T) -> int:
+    return read(value)
+
+def named(name: str, count: int) -> int:
+    return read(name) + read(count)
+
+model Pair[T]:
+    left: T
+    rank: int
+
+def rows[T](table: list[list[T]], pairs: list[Pair[T]], view: Borrowed[list[T]]) -> int:
+    mut count = 0
+    for row in table:
+        for cell in row:
+            count += read(cell)
+    for pair in pairs:
+        count += pair.rank
+    for seen in view:
+        count += read(seen)
+    return count
+
+def closed_rows(table: list[list[int]], entries: list[dict[str, int]], pairs: list[tuple[int, str]]) -> int:
+    mut count = 0
+    for row in table:
+        count += len(row)
+    for entry in entries:
+        count += entry["a"]
+    for pair in pairs:
+        count += pair.0
+    return count
+
+def closed_payload(slot: Option[dict[str, int]]) -> int:
+    match slot:
+        Some(stored) => return len(stored)
+        None => return 0
+"#;
+
+/// A plain input of a generic function or a generic model's method is lent when its body only reads it: compared,
+/// tested for equality, or handed on to another such input. An input the body stores, and a type parameter it calls as
+/// a Callable, keep their by-value passing. A loop item or a match payload of a plain type parameter that the body only
+/// reads, ordering or equality through its bound included, is an inferred loan that keeps its type for each instance to
+/// settle, and one it stores is not. A call into another generic callable, or into a method of another instance, is
+/// compared at the call's type arguments, so a parameter's name decides nothing, and a value the call converts is not
+/// lent.
+#[test]
+fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::IncanInputAccess;
+    let (_, _, mut module) = super::seed::checked_callable_seed(GENERIC_READS_SOURCE)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let access = |name: &str| -> Result<Vec<IncanInputAccess>, String> {
+        let body = module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or_else(|| format!("missing body {name}"))?;
+        Ok(body.params.iter().map(|parameter| parameter.input_access).collect())
+    };
+    let (shared, inferred) = (IncanInputAccess::InferredShared, IncanInputAccess::Inferred);
+    assert_eq!(access("index_less")?.last(), Some(&shared));
+    assert_eq!(access("same")?, vec![shared, shared]);
+    assert_eq!(access("forwarded")?, vec![shared, shared]);
+    assert_eq!(access("kept")?, vec![inferred]);
+    assert_eq!(access("labeled")?, vec![shared, shared, shared]);
+    assert_eq!(access("count_below")?.last(), Some(&shared));
+    assert_eq!(access("keep")?.last(), Some(&inferred));
+    assert_eq!(access("forward")?, vec![inferred]);
+    let binding = |body: &str, name: &str| -> Result<(super::IncanType, bool), Box<dyn std::error::Error>> {
+        let local = named_body(&module, body, "missing generic reader")?
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some(name))
+            .ok_or("missing generic binding")?;
+        Ok((local.ty.clone(), local.inferred_loan))
+    };
+    let parameter = super::IncanType::TypeVar("T".into());
+    let lent = (parameter.clone(), true);
+    assert_eq!(binding("count_below", "item")?, lent);
+    assert_eq!(binding("stored_below", "stored")?, lent);
+    assert_eq!(binding("count_equal", "found")?, lent);
+    assert_eq!(binding("count_equal", "slot")?, lent);
+    assert_eq!(binding("copied", "value")?, (parameter.clone(), false));
+    assert_eq!(binding("handed", "given")?, lent);
+    assert_eq!(binding("handed", "stored")?, lent);
+    let argument = super::IncanType::TypeVar("U".into());
+    assert_eq!(binding("passed", "given")?, (argument, true));
+    assert_eq!(binding("widened", "given")?, (parameter, false));
+    assert_eq!(access("handed_over")?, vec![shared]);
+    assert_eq!(access("named")?, vec![shared, inferred]);
+    Ok(())
+}
+
+/// A loop item or a match payload that is a collection, a tuple or an instantiated generic model is lent where the body
+/// only reads it, in a generic frame and a closed one, and so is an item of a list reached through a written loan.
+#[test]
+fn a_frame_lends_the_compound_items_it_only_reads() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, _, mut module) = super::seed::checked_callable_seed(GENERIC_READS_SOURCE)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    for (body, name) in [
+        ("rows", "row"),
+        ("rows", "pair"),
+        ("closed_rows", "row"),
+        ("closed_rows", "entry"),
+        ("closed_rows", "pair"),
+        ("closed_payload", "stored"),
+    ] {
+        let local = named_body(&module, body, "missing compound reader")?
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some(name))
+            .ok_or("missing compound binding")?;
+        assert!(
+            local.inferred_loan && matches!(local.ty, super::IncanType::Ref(_)),
+            "{body}.{name}: {}",
+            local.ty
+        );
+    }
+    for name in ["cell", "seen"] {
+        let local = named_body(&module, "rows", "missing generic rows")?
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some(name))
+            .ok_or("missing generic cell")?;
+        assert!(
+            local.inferred_loan && matches!(local.ty, super::IncanType::TypeVar(_)),
+            "{name}"
+        );
+    }
     Ok(())
 }

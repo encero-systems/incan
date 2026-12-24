@@ -56,5 +56,13 @@ jobs:
           incan run scripts/check_changed_rustdocs.incn -- --base "$base_ref"
       - name: Check the AGENTS.md skill table
         run: incan run scripts/check_agents_doc_sync.incn
+      - name: Check the release-script inventory
+        run: incan run scripts/check_script_inventory.incn
+      - name: Check the Oven test list
+        run: incan run scripts/check_oven_test_list.incn
+      - name: Check the launcher links
+        run: incan run scripts/check_launcher_copies.incn
+      - name: Check the standard facets the seed's modules call
+        run: incan run scripts/check_seed_facets.incn
       - name: Lint the Rust facets with clippy
         run: make lint

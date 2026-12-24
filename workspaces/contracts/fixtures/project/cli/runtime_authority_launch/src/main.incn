@@ -1,0 +1,59 @@
+# behavior: Run and test modes govern environment and file reads and writes at the selected executable's boundaries.
+# cli-commands:
+#   run src/main.incn -- observe
+#   run src/main.incn --mode permissive -- permissive
+#   run src/main.incn --mode governed --allow host.env.read:key=INCAN_AUTHORITY_FIXTURE -- governed
+#   test . --allow host.env.read:key=INCAN_AUTHORITY_FIXTURE --nocapture
+# environment:
+#   INCAN_AUTHORITY_FIXTURE=owned-fixture
+#   INCAN_AUTHORITY_FORBIDDEN=present-but-ungranted
+#   INCAN_AUTHORITY_TARGET=host-target-layer
+# expect-stdout-contains:
+#   authority held
+# expect-exit: 0
+
+from rust::std::fs import read_to_string
+from std.datetime.runtime import SystemTime
+from std.environ import args, get
+from std.fs import Path, read_file, write_file
+from std.io import IoError
+from std.runtime import CapabilityDenied
+from std.uuid import UUID
+
+
+def main() -> Result[None, str]:
+    """Check real environment and filesystem providers and an owned native read."""
+    arguments = args().map_err((error) => error.message())?
+    match get("INCAN_AUTHORITY_FIXTURE"):
+        Ok(value) => assert value == "owned-fixture"
+        Err(_) => return Err("the selected environment grant did not apply")
+    if arguments[1] == "governed":
+        if not get("INCAN_AUTHORITY_TARGET").is_ok():
+            return Err("the native target policy did not admit its environment key")
+        if SystemTime.now().unix_nanoseconds() <= 0:
+            return Err("the granted clock did not return a timestamp")
+        if not UUID.v4().is_ok():
+            return Err("the granted random source did not return a UUID")
+        match read_file(Path("allowed/value.txt")):
+            Ok(_) => pass
+            Err(CapabilityDenied(denied)) => return Err(denied.message())
+            Err(IoError(error)) => return Err(error.message())
+        if not write_file(Path("allowed/value.txt"), b"fixture\n").is_ok():
+            return Err("the run policy did not admit a write to an existing file")
+        if not write_file(Path("allowed/created.txt"), b"created\n").is_ok():
+            return Err("the run policy did not admit creation inside its directory")
+        if not read_file(Path("allowed/created.txt")).is_ok():
+            return Err("the project policy did not admit a read of the new file")
+        match read_file(Path("outside.txt")):
+            Err(CapabilityDenied(_)) => pass
+            _ => return Err("a read outside the project grant did not return CapabilityDenied")
+        match write_file(Path("outside.txt"), b"changed"):
+            Err(CapabilityDenied(_)) => pass
+            _ => return Err("a write outside the project grant did not return CapabilityDenied")
+        if read_to_string("outside.txt").is_ok():
+            return Err("the native profile admitted a raw read outside the project grant")
+        match get("INCAN_AUTHORITY_OTHER"):
+            Err(CapabilityDenied(_)) => pass
+            _ => return Err("an ungranted environment read did not return CapabilityDenied")
+    println("authority held")
+    return Ok(None)

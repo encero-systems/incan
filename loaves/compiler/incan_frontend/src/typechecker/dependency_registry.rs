@@ -1,10 +1,13 @@
 //! Dependency registry definitions, adopted traits, partial projections, and derivable metadata.
 
 use super::{
-    ConstValue, Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr, HashMap, ImportPath,
-    ListEntry, Literal, PartialProjectionInfo, Program, RegistryDefinitionInfo, SemanticSourceTargetKind, SymbolKind,
-    TraitDecl, TypeChecker, TypeInfo, Visibility, canonicalize_source_module_segments, core_decorators,
+    CanonicalSymbolId, ConstValue, Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr,
+    HashMap, ImportPath, ImportedRegistryDefinitionInfo, ListEntry, Literal, PartialProjectionInfo, Program,
+    RegistryDefinitionInfo, ResolvedType, SemanticSourceTargetKind, SymbolKind, SymbolOrigin, TraitDecl, TypeChecker,
+    TypeInfo, Visibility, core_decorators,
 };
+use crate::library_manifest::ExportIdentityProjection;
+use crate::registry_metadata::{CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, LIBRARY_REGISTRY_ENTRY_MODULE};
 
 impl TypeChecker {
     /// Cache exact provider traits referenced by dependency-owned type adoptions.
@@ -70,29 +73,110 @@ impl TypeChecker {
                 continue;
             }
             let static_type = self.resolve_type_checked(&static_decl.ty);
-            let Some((key_type, descriptor_type)) = Self::registry_type_arguments(&static_type) else {
+            if Self::registry_type_arguments(&static_type).is_none() {
+                continue;
+            }
+            let Some(SymbolKind::Static(binding)) = self
+                .dependency_direct_member_symbols
+                .get(module_name)
+                .and_then(|members| members.get(&static_decl.name))
+            else {
                 continue;
             };
             let Ok(subjects) = self.registry_definition_subjects(static_decl) else {
                 continue;
             };
-            definitions.insert(
-                static_decl.name.clone(),
-                RegistryDefinitionInfo {
-                    key_type: key_type.clone(),
-                    descriptor_type: descriptor_type.clone(),
-                    subjects,
-                    is_public: static_decl.visibility == Visibility::Public,
-                },
-            );
+            if let Some(definition) = RegistryDefinitionInfo::from_static_type(
+                &binding.ty,
+                subjects,
+                static_decl.visibility == Visibility::Public,
+            ) {
+                definitions.insert(static_decl.name.clone(), definition);
+            }
         }
+        let owner_module_path = self
+            .dependency_module_path_segments
+            .get(module_name)
+            .cloned()
+            .or_else(|| self.current_module_path.clone())
+            .unwrap_or_else(|| vec![module_name.to_owned()]);
         self.dependency_registry_definitions.insert(
-            module_name.to_string(),
+            module_name.to_owned(),
             DependencyRegistryDefinitions {
-                owner_module_path: Self::dependency_registry_owner_module_path(module_ast, module_name),
+                owner_module_path,
                 definitions,
             },
         );
+    }
+
+    /// Return the checked contract carried by a source import or demanded from the selected compiled owner.
+    pub(super) fn imported_registry_definition(
+        &mut self,
+        name: &str,
+        ty: &ResolvedType,
+    ) -> Option<ImportedRegistryDefinitionInfo> {
+        if let Some(definition) = self.type_info.registry.imported_definitions.get(name) {
+            return Some(definition.clone());
+        }
+        let definition = self.compiled_registry_definition(name, ty)?;
+        self.type_info
+            .registry
+            .imported_definitions
+            .insert(name.to_owned(), definition.clone());
+        Some(definition)
+    }
+
+    /// Recover the defining contract of the exact public static selected by a compiled Loaf import.
+    /// The published registry definition proves initialization and subject kinds. Its static signature carries the
+    /// checked type arguments in the provider's nominal scope, so metadata display names are never resolved as types.
+    fn compiled_registry_definition(&self, name: &str, ty: &ResolvedType) -> Option<ImportedRegistryDefinitionInfo> {
+        if !matches!(ty, ResolvedType::Generic(_, arguments) if arguments.len() == 2) {
+            return None;
+        }
+        let canonical = self.symbols.identity_of(self.symbols.lookup(name)?)?;
+        let manifest = &self.loaves.declaring_loaf(canonical)?.artifact.manifest;
+        let declaration = manifest
+            .contract_metadata
+            .identity_graph
+            .exports
+            .iter()
+            .filter(|export| {
+                export.projection == ExportIdentityProjection::Direct
+                    && export
+                        .canonical
+                        .as_ref()
+                        .is_some_and(|identity| identity.represents(canonical))
+            })
+            .min_by_key(|export| export.public_path.len())?;
+        let (binding, owner_module) = declaration.source_path.split_last()?;
+        let registry = manifest.contract_metadata.registry.as_ref()?;
+        if registry.schema_version != CHECKED_REGISTRY_METADATA_SCHEMA_VERSION {
+            return None;
+        }
+        // The native entrypoint's declaration path uses the compiler's root module. Its checked registry
+        // is published under the library entrypoint name, while ordinary modules keep their source paths.
+        let module = registry.modules.iter().find(|module| {
+            if declaration.public_path.len() == 2 {
+                module.module_path.as_slice() == [LIBRARY_REGISTRY_ENTRY_MODULE]
+            } else {
+                module.module_path == owner_module
+            }
+        })?;
+        let definition = module
+            .registries
+            .iter()
+            .find(|definition| definition.public && &definition.binding == binding)?;
+        Some(ImportedRegistryDefinitionInfo {
+            definition: RegistryDefinitionInfo::from_static_type(
+                ty,
+                definition.subjects.iter().copied().map(Into::into).collect(),
+                true,
+            )?,
+            owner_module_path: std::iter::once(manifest.name.clone())
+                .chain(module.module_path.iter().cloned())
+                .collect(),
+            owner_binding: binding.clone(),
+        })
     }
 
     /// Record each `pub const` of one dependency module as the registry structural value it denotes, computed with the
@@ -143,96 +227,31 @@ impl TypeChecker {
         self.dependency_registry_consts.extend(values);
     }
 
-    /// Recover the source-module identity for a dependency registry without inferring it from its lookup key.
-    ///
-    /// The parser records the module file path for normal compilation. Its path below `src/` is the source authority
-    /// for metadata identity. Inline unit tests do not carry a file path, so their explicitly supplied dependency
-    /// name remains the narrow test-only fallback.
-    pub(super) fn dependency_registry_owner_module_path(module_ast: &Program, module_name: &str) -> Vec<String> {
-        let Some(source_path) = module_ast.source_path.as_deref() else {
-            return vec![module_name.to_string()];
-        };
-        let path = std::path::Path::new(source_path);
-        let mut after_src = false;
-        let mut segments = Vec::new();
-        for component in path.components() {
-            let std::path::Component::Normal(component) = component else {
-                continue;
-            };
-            let Some(component) = component.to_str() else {
-                return vec![module_name.to_string()];
-            };
-            if component == "src" {
-                after_src = true;
-                segments.clear();
-            } else if after_src {
-                segments.push(component.to_string());
-            }
-        }
-        let Some(last) = segments.last_mut() else {
-            return vec![module_name.to_string()];
-        };
-        let Some(stem) = std::path::Path::new(last).file_stem().and_then(|stem| stem.to_str()) else {
-            return vec![module_name.to_string()];
-        };
-        *last = stem.to_string();
-        if matches!(last.as_str(), "mod" | "__init__") {
-            segments.pop();
-        }
-        if segments.is_empty() {
-            vec![module_name.to_string()]
-        } else {
-            canonicalize_source_module_segments(&segments)
-        }
-    }
-
-    /// Return one imported registry's checked defining contract and canonical owner path.
-    ///
-    /// Source import resolution uses the same candidate order as member-symbol resolution. The returned owner path is
-    /// the resolved dependency path rather than the consumer's local alias, preserving one registry identity through
-    /// typechecking, lowering, and package metadata.
-    pub fn dependency_registry_definition_for_path(
+    /// Select a source registry by the declaration already resolved by import binding, including through re-exports.
+    /// Check the exact module path against its registry table because source cache keys flatten module segments.
+    pub(super) fn source_registry_definition(
         &self,
-        module: &ImportPath,
-        item_name: &str,
-    ) -> Option<(RegistryDefinitionInfo, Vec<String>)> {
-        let current_module_path = self.current_module_path.as_deref().unwrap_or_default();
-        for candidate in self.dependency_source_import_candidates(current_module_path, module) {
-            let key = canonicalize_source_module_segments(&candidate).join("_");
-            if let Some(registries) = self.dependency_registry_definitions.get(&key)
-                && let Some(definition) = registries.definitions.get(item_name)
+        canonical: &CanonicalSymbolId,
+    ) -> Option<ImportedRegistryDefinitionInfo> {
+        let owner = match &canonical.origin {
+            SymbolOrigin::Module(path) => path,
+            SymbolOrigin::Package { library, module_path }
+                if self.symbols.package_identity() == Some(library.as_str()) =>
             {
-                return Some((definition.clone(), registries.owner_module_path.clone()));
+                module_path
             }
-        }
-        if module.is_absolute || module.parent_levels > 0 {
+            _ => return None,
+        };
+        let registries = self.dependency_registry_definitions.get(&owner.join("_"))?;
+        if &registries.owner_module_path != owner {
             return None;
         }
-
-        let suffix = canonicalize_source_module_segments(&module.segments).join("_");
-        if suffix.is_empty() {
-            return None;
-        }
-        let suffix = format!("_{suffix}");
-        let mut matches = self
-            .dependency_registry_definitions
-            .iter()
-            .filter_map(|(module_key, definitions)| {
-                module_key
-                    .ends_with(&suffix)
-                    .then(|| {
-                        definitions
-                            .definitions
-                            .get(item_name)
-                            .map(|definition| (module_key, definitions, definition))
-                    })
-                    .flatten()
-            });
-        let (_module_key, registries, definition) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        Some((definition.clone(), registries.owner_module_path.clone()))
+        let definition = registries.definitions.get(&canonical.declaration_name)?;
+        definition.is_public.then(|| ImportedRegistryDefinitionInfo {
+            definition: definition.clone(),
+            owner_module_path: owner.clone(),
+            owner_binding: canonical.declaration_name.clone(),
+        })
     }
 
     /// Return the exact partial projection metadata for one dependency module member path.

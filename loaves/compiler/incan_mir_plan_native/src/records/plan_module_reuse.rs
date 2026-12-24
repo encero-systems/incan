@@ -4,7 +4,11 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::wire_schema::PLAN_REUSE_SCHEMA;
+use crate::wire::{read_wire, write_wire};
 use crate::{EnumDeclaration, EventReference, ExternalFunction};
+
+pub(super) mod wire;
 
 /// Compiler-authored attachment to a Plan module. The selected page digest authenticates this attachment together
 /// with the executable products; the context binds it to the checked program and native layout used to produce it.
@@ -106,11 +110,24 @@ impl PlanModuleReuse {
     /// Write the bounded module attachment. It contains no executable function bodies.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|error| error.to_string())
+        write_wire(wire::REUSE.selector, &PLAN_REUSE_SCHEMA, wire::project(self)?)
     }
 
     /// Decode the compiler-authored attachment from the exact selected page.
     pub fn decode(encoded: &[u8]) -> Result<Self, String> {
+        if encoded.starts_with(b"CRMB") {
+            return Self::decode_typed(encoded);
+        }
+        Self::decode_legacy(encoded)
+    }
+
+    /// Require the typed exchange selector, even when the bytes are an attachment of another record.
+    pub(super) fn decode_typed(encoded: &[u8]) -> Result<Self, String> {
+        wire::restore(&read_wire(encoded, wire::REUSE.selector, &PLAN_REUSE_SCHEMA)?)
+    }
+
+    /// Decode the legacy JSON attachment only under a legacy page selector or standalone exchange.
+    pub(super) fn decode_legacy(encoded: &[u8]) -> Result<Self, String> {
         let summary: Self = serde_json::from_slice(encoded).map_err(|error| error.to_string())?;
         summary.validate()?;
         Ok(summary)

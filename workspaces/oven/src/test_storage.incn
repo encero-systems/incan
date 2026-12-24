@@ -9,6 +9,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, prior_size, seal, staging
 from bakery_records import staging_root
+from bakery_registration import registration_index, registration_lock
 from bakery_roots import register_root
 from files import make_directory, parse_json, read, write as write_file
 from scratch import scratch_directory
@@ -25,7 +26,7 @@ from trace_adapter import count_work, finish_counting
 from home_paths import BakeryLocation, select_bakery
 from storage_policy import StoragePolicy, read_policy
 from store_status import STATUS_SCHEMA, status_document, status_text, store_status
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
 
 const RESERVE: int = 6442450944
 const DAY: int = 86400
@@ -81,6 +82,13 @@ def decided() -> bool:
     match take_decision():
         None => return false
         Some(_) => return true
+
+
+def registrations(store: Path) -> Result[int, str]:
+    """How many project slots the Bakery's registration index holds, read under the registration lock."""
+    guard = registration_lock(store)?
+    index = registration_index(store)?
+    return Ok(len(store_result(index.slots())?))
 
 
 def baked(store: Path, identity: str) -> Result[bool, str]:
@@ -165,6 +173,7 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     make_directory(removed)?
     register_root(store, removed.0, "program\ttool", [tool])?
     remove_dir_all(removed.0).map_err((error) => str(error))?
+    assert registrations(store)? == 1, "the orphaned project's registration was not recorded"
     # 2. Refused before staging, with the reserve, shortfall and collectable bytes stated.
     observe_free_space(store, RESERVE + 1000)
     identity = digest_of("a2")
@@ -193,7 +202,7 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     assert "wait" not in action_names(document), "a wait was advertised with no concurrent reservation"
     # 3. A refusal never removes reusable content or retires a registration.
     assert baked(store, tool)?, "admission pressure removed a reusable unit"
-    assert len(io_result(store.joinpath("roots").iterdir())?) == 1
+    assert registrations(store)? == 1, "a refused bake retired or added a registration"
     observe_free_space(store, RESERVE + 5000)
     admitted = staging(store, identity, 4000)?
     assert admitted.is_dir()
@@ -201,11 +210,30 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     return Ok(None)
 
 
+def refuse_unaccounted_reservation(store: Path, staged: Path, second: str) -> Result[None, str]:
+    """An unreadable live reservation blocks another admission until its accounting is restored."""
+    record = reservations_root(store).joinpath(staged.name() + ".json")
+    original = read(record)?
+    invalid_bytes = original.replace('"reserved_bytes":600', '"reserved_bytes":-1')
+    assert invalid_bytes != original, original
+    for malformed in ["{", invalid_bytes]:
+        write(record, malformed)?
+        refused = staging(store, second, 600)
+        write(record, original)?
+        match refused:
+            Ok(_) =>
+                assert false, "a bake was admitted beside an unaccounted reservation"
+            Err(reason) =>
+                assert record.0 in reason, reason
+    return Ok(None)
+
+
 def refused_beside(store: Path, first: str, second: str) -> Result[None, str]:
     """Hold an admitted reservation for `first` while `second` asks for the same free bytes."""
     held = claim(store, first)?
-    _ = staging(store, first, 600)?
+    staged = staging(store, first, 600)?
     other = claim(store, second)?
+    refuse_unaccounted_reservation(store, staged, second)?
     match staging(store, second, 600):
         Ok(_) =>
             assert false, "two bakes were admitted for the same free bytes"
@@ -400,10 +428,10 @@ pub def test_status_attributes_the_store_to_its_roots_and_changes_nothing() -> R
     assert number(document, ["live", "projects"]) == 2
     assert number(document, ["live", "units"]) == 3
     assert number(document, ["live", "payload_bytes"]) == len("shared!") + len("first app") + len("second app")
-    assert number(document, ["unregistered", "units"]) == 1
-    assert number(document, ["unregistered", "payload_bytes"]) == len("toolchain unit")
-    assert number(document, ["collectable", "units"]) == 1
-    assert number(document, ["collectable", "payload_bytes"]) == len("tool")
+    assert number(document, ["unregistered", "units"]) == 0
+    assert number(document, ["unregistered", "payload_bytes"]) == 0
+    assert number(document, ["collectable", "units"]) == 2
+    assert number(document, ["collectable", "payload_bytes"]) == len("tool") + len("toolchain unit")
     assert number(document, ["collectable", "staging_directories"]) == 1
     mut reached: dict[str, int] = {}
     for root in status.roots:

@@ -1,32 +1,47 @@
 //! Trait dispatch, clone reads, compiler-generated member identities, value-enum methods, and reflection methods.
 
 use super::{
-    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ImplementationTypeParamInfo,
-    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, SymbolOrigin, TraitId, Type,
-    TypeChecker, TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
-    magic_methods, option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map,
-    union_ty,
+    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, TraitId, Type, TypeChecker, TypeInfo,
+    ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty, magic_methods,
+    option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map, union_ty,
 };
+use crate::typechecker::check_decl::TraitMethodEntry;
+use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
     /// Preserve the selected trait owner and receiver contract for downstream lowering.
+    ///
+    /// A published supertrait edge spells its owner as a qualified lookup key. Its dispatch uses the declaration
+    /// name and defining module, just as a direct adoption of the same trait does.
     pub(super) fn resolved_trait_dispatch(
         &self,
-        trait_name: &str,
-        type_args: Vec<ResolvedType>,
-        origin_module_path: Option<&[String]>,
-        implementation_type_params: Vec<ImplementationTypeParamInfo>,
-        receiver_is_mutable: bool,
+        entry: &TraitMethodEntry,
     ) -> crate::typechecker::ResolvedMethodDispatch {
-        let module_path = origin_module_path
-            .map(<[String]>::to_vec)
-            .or_else(|| incan_lang::lang::stdlib::trait_method_module_segments(trait_name));
+        let trait_name = &entry.origin_trait;
+        let (trait_name, module_path) = if trait_name.starts_with(crate::typechecker::PUBLIC_LIBRARY_TYPE_PREFIX)
+            && let Some((path, name)) = self.resolve_bound_trait_path(trait_name)
+        {
+            let module = entry
+                .info
+                .identity
+                .as_ref()
+                .and_then(|identity| self.standard_declaring_module(identity))
+                .unwrap_or(path);
+            (name, Some(module))
+        } else {
+            let module = entry
+                .origin_module_path
+                .clone()
+                .or_else(|| stdlib::trait_method_module_segments(trait_name));
+            (trait_name.to_owned(), module)
+        };
         crate::typechecker::ResolvedMethodDispatch::Trait {
-            trait_name: trait_name.to_string(),
+            trait_name,
             module_path,
-            type_args,
-            implementation_type_params,
-            receiver_is_mutable,
+            type_args: entry.origin_type_args.clone(),
+            implementation_type_params: entry.implementation_type_params.clone(),
+            receiver_is_mutable: entry.info.receiver == Some(crate::ast::Receiver::Mutable),
         }
     }
 
@@ -191,18 +206,6 @@ impl TypeChecker {
         kind: SemanticSourceTargetKind,
     ) -> CanonicalSymbolId {
         owner.generated_member(member, kind)
-    }
-
-    /// Resolve an owner declaration first, then mint its compiler-synthesized member target.
-    pub(super) fn synthetic_member_identity_for_named_owner(
-        &self,
-        owner_name: &str,
-        member: &str,
-        kind: SemanticSourceTargetKind,
-    ) -> Option<CanonicalSymbolId> {
-        let owner_id = self.symbols.lookup(owner_name)?;
-        let owner = self.symbols.identity_of(owner_id)?;
-        Some(Self::synthetic_member_identity(owner, member, kind))
     }
 
     /// Record one compiler-generated member under its checked lexical or provider-owned type identity. Returned
@@ -440,26 +443,35 @@ impl TypeChecker {
         }
     }
 
-    /// Retain the published metadata carrier selected by a generated reflection call, without requiring a source
-    /// import. The SDK declaration supplies its identity and field layout; no consumer recreates the record by its
-    /// spelling.
+    /// Type a generated reflection result with the SDK's retained carrier when the standard package is present.
     pub(super) fn reflection_metadata_type(&mut self) -> ResolvedType {
-        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
+        let carrier = self
+            .retain_field_metadata_carrier()
+            .unwrap_or_else(|| surface_types::as_str(SurfaceTypeId::FieldInfo).to_owned());
+        ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)))
+    }
+
+    /// Resolve a primitive reflection carrier without making its bare name a binding in the caller's source.
+    pub(super) fn reflection_carrier_type(&mut self, name: &str) -> Option<ResolvedType> {
         let module = vec![stdlib::STDLIB_ROOT.to_owned(), stdlib::STDLIB_REFLECTION.to_owned()];
-        if let Some(identity) = self.loaf_member_identity(&module, name) {
-            let SymbolOrigin::Package { library, module_path } = &identity.origin else {
-                return ResolvedType::FrozenList(Box::new(ResolvedType::Named(name.to_owned())));
-            };
-            let mut path = module_path.clone();
-            path.push(identity.declaration_name.clone());
-            let carrier = crate::typechecker::canonical_public_library_type_name(library, &path.join("::"));
-            self.type_info
-                .declarations
-                .body_ir_native_type_identities
-                .insert(carrier.clone(), identity);
-            return ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)));
+        let identity = self.loaf_member_identity(&module, name)?;
+        let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return None;
+        };
+        if library != stdlib::STDLIB_PRIMITIVES_LOAF || module_path.as_slice() != stdlib::PRIMITIVE_REFLECTION_MODULE {
+            return None;
         }
-        ResolvedType::FrozenList(Box::new(ResolvedType::Named(name.to_owned())))
+        if name == stdlib::SHAPE_INFO || name == stdlib::signature::SIGNATURE {
+            self.cache_transitive_pub_export_semantics(library);
+        }
+        let mut path = module_path.clone();
+        path.push(identity.declaration_name.clone());
+        let carrier = crate::typechecker::canonical_public_library_type_name(library, &path.join("::"));
+        self.type_info
+            .declarations
+            .body_ir_native_type_identities
+            .insert(carrier.clone(), identity);
+        Some(ResolvedType::Named(carrier))
     }
 
     /// Validate a reflection magic-method call.
@@ -477,7 +489,8 @@ impl TypeChecker {
         let expected_arity = match magic_methods::from_str(method) {
             Some(magic_methods::MagicMethodId::ClassName)
             | Some(magic_methods::MagicMethodId::Fields)
-            | Some(magic_methods::MagicMethodId::FieldItems) => 0,
+            | Some(magic_methods::MagicMethodId::FieldItems)
+            | Some(magic_methods::MagicMethodId::Signature) => 0,
             Some(magic_methods::MagicMethodId::FieldValue) => 1,
             _ => return,
         };

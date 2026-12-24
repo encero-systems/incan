@@ -60,6 +60,7 @@ fn field_default_frame(
             mutable: false,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
             native_owned: false,
+            native_vector: false,
         });
     }
 
@@ -97,7 +98,8 @@ fn field_default_frame(
         block: bir::Block {
             scope,
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: builder.runtime_requirements,
         panic_facts: builder.panic_facts,
         is_async: false,

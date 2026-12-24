@@ -1,0 +1,62 @@
+"""
+The test ids the installed Oven test gate requires to pass on this host.
+
+`workspaces/contracts/oven-tests.txt` lists every committed Oven test id. An id that runs only on some hosts is
+declared in `workspaces/contracts/oven-tests-only-on.txt`, one row per id: the id, a tab, and the comma-separated hosts
+it runs on, spelled as `std.testing.platform()` spells them. On a host, the gate expects the listed ids less those whose
+row does not name that host, and the passing ids must equal them exactly. A restricted id that passes where its row
+excludes it and an unlisted id that does not run both fail the gate.
+"""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from check_support import read
+
+pub const EXPECTED_LIST: str = "workspaces/contracts/oven-tests.txt"
+pub const ONLY_ON_LIST: str = "workspaces/contracts/oven-tests-only-on.txt"
+# The hosts a release verifies, as `std.testing.platform()` spells them; a row naming another host is a misspelling.
+const RELEASE_HOSTS: FrozenList[str] = ["linux", "macos"]
+
+
+pub def expected_on_this_host(root: Path) -> Result[list[str], str]:
+    """The ids the gate requires on this host, from the two lists in the checkout at `root`."""
+    return expected_on_host(read(root.joinpath(EXPECTED_LIST))?, read(root.joinpath(ONLY_ON_LIST))?, str(OS))
+
+
+pub def expected_on_host(expected: str, only_on: str, host: str) -> Result[list[str], str]:
+    """
+    1. Read each restricted id and the hosts its row names, checked against the full list.
+    2. Keep every listed id that is unrestricted or whose row names `host`, in the list's order.
+    """
+    # 1. Read the restrictions; a row the full list cannot carry stops the gate.
+    ids = file_lines(expected)
+    restricted = restricted_hosts(only_on, set(ids))?
+    # 2. Drop the ids that run only on other hosts.
+    return Ok([test_id for test_id in ids if test_id not in restricted or host in restricted[test_id]])
+
+
+def restricted_hosts(only_on: str, listed: set[str]) -> Result[dict[str, list[str]], str]:
+    """Each restricted id with its hosts, refusing a malformed row, an unknown host, a repeated id or an unlisted id."""
+    mut restricted: dict[str, list[str]] = {}
+    for row in file_lines(only_on):
+        fields = row.split("\t")
+        if len(fields) != 2 or fields[0] == "":
+            return Err(f"{ONLY_ON_LIST}: a row is `ID<TAB>HOST[,HOST]`, not `{row}`")
+        test_id, hosts = fields[0], fields[1].split(",")
+        for host in hosts:
+            if host not in RELEASE_HOSTS:
+                return Err(f"{ONLY_ON_LIST}: {test_id} names `{host}`, which is not a release host")
+        if test_id not in listed:
+            return Err(f"{ONLY_ON_LIST} names {test_id}, which {EXPECTED_LIST} does not list")
+        if test_id in restricted:
+            return Err(f"{ONLY_ON_LIST} names {test_id} twice")
+        restricted[test_id] = hosts
+    return Ok(restricted)
+
+
+pub def file_lines(text: str) -> list[str]:
+    """The lines of a text file, as `sort` and `wc -l` count them: a final newline ends a line, not starts one."""
+    mut lines = text.split("\n")
+    if len(lines) > 0 and lines[len(lines) - 1] == "":
+        _ = lines.pop()
+    return lines

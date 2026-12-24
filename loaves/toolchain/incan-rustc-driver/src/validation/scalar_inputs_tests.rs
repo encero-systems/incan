@@ -3,7 +3,8 @@
 use super::{Scalar, source_parameter_type, source_return_type};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
-/// Exclusive scalar parameters and returned reborrows preserve one supported scalar or reference value.
+/// Scalar parameters and returned reborrows preserve their exact referents; callable objects admit the same numeric
+/// values.
 #[test]
 fn exclusive_scalar_inputs_keep_exact_referents() {
     for referent in [
@@ -20,6 +21,9 @@ fn exclusive_scalar_inputs_keep_exact_referents() {
         assert!(source_parameter_type(&borrowed));
         assert!(source_return_type(&borrowed));
     }
+    let callable = Scalar::Closure(vec![Scalar::Decimal, Scalar::Decimal]);
+    assert!(source_parameter_type(&callable));
+    assert!(source_return_type(&callable));
 }
 
 /// Malformed arity and owned text cannot acquire scalar-input admission.
@@ -32,7 +36,7 @@ fn exclusive_scalar_inputs_refuse_malformed_referents() {
 
 /// A tuple admits the same exact numeric and frozen carriers as its individual fields.
 #[test]
-fn nested_tuple_signatures_retain_owned_frozen_carriers() {
+fn nested_tuple_signatures_retain_owned_frozen_carriers() -> Result<(), Box<dyn std::error::Error>> {
     let tuple = Scalar::Tuple(vec![
         Scalar::U8,
         Scalar::FrozenBytes,
@@ -46,4 +50,112 @@ fn nested_tuple_signatures_retain_owned_frozen_carriers() {
     ]);
     assert!(source_parameter_type(&tuple));
     assert!(source_return_type(&tuple));
+    validate_native_call_sites()?;
+    Ok(())
+}
+
+/// Distinct source sites retain independent native const equations; a duplicate record at one site still refuses.
+fn validate_native_call_sites() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::{ExternalFunction, Plan, PlanType};
+    use incan_mir_plan_native::source_span;
+    let span = source_span("calls.incn", 1, 1);
+    let callback = PlanType::FunctionPointer(vec![PlanType::USize, PlanType::U8]);
+    let first = ExternalFunction {
+        path: "std::array::from_fn".into(),
+        type_arguments: vec![PlanType::U8, callback.clone()],
+        parameters: vec![callback],
+        return_type: PlanType::NativeArray(vec![PlanType::U8], 16),
+        span: span.clone(),
+    };
+    let mut second = first.clone();
+    second.span = source_span("calls.incn", 2, 1);
+    second.return_type = PlanType::NativeArray(vec![PlanType::U8], 8);
+    let mut plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), vec![first, second], span.clone());
+    let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let bytes = postcard::to_allocvec(&indexes)?;
+    assert_eq!(
+        indexes.externals_at(&plan.externals, "std::array::from_fn", &plan.externals[1].span),
+        [1]
+    );
+    assert_eq!(postcard::to_allocvec(&indexes)?, bytes);
+    let restored: crate::native_declarations::DeclarationIndexes = postcard::from_bytes(&bytes)?;
+    assert_eq!(
+        restored.externals_at(&plan.externals, "std::array::from_fn", &plan.externals[0].span),
+        [0]
+    );
+    let legacy: (
+        std::collections::HashMap<String, usize>,
+        std::collections::HashSet<usize>,
+        std::collections::HashMap<String, Vec<usize>>,
+    ) = postcard::from_bytes(&bytes)?;
+    assert_eq!(legacy.2.get("std::array::from_fn"), Some(&vec![0, 1]));
+    let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);
+    let function = crate::plan::Function::new(
+        "probe".into(),
+        Vec::new(),
+        PlanType::Unit,
+        Vec::new(),
+        Vec::new(),
+        span.clone(),
+    );
+    let callee = crate::plan::Callee {
+        kind: crate::plan::CalleeKind::Instantiated(
+            "std::array::from_fn".into(),
+            plan.externals[1].type_arguments.clone(),
+        ),
+        span: plan.externals[1].span.clone(),
+    };
+    assert_eq!(
+        super::signature(&declarations, &function, &callee)?.1,
+        Scalar::NativeArray(vec![Scalar::U8], 8)
+    );
+    let validate = |plan: &Plan| {
+        let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+        let declarations = crate::native_declarations::DeclarationInputs::from_plan(plan, &indexes);
+        super::validate(&declarations, &plan.functions, true)
+    };
+    validate(&plan)?;
+    plan.externals.push(ExternalFunction {
+        path: "runtime::shared".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::Bool],
+        return_type: PlanType::String,
+        span: span.clone(),
+    });
+    let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);
+    let canonical = crate::plan::Callee {
+        kind: crate::plan::CalleeKind::External("runtime::shared".into()),
+        span: source_span("calls.incn", 3, 1),
+    };
+    assert_eq!(
+        super::signature(&declarations, &function, &canonical)?.1,
+        Scalar::String
+    );
+    plan.externals[2].type_arguments = vec![PlanType::Bool];
+    let mut repeated = plan.externals[2].clone();
+    repeated.span = source_span("calls.incn", 4, 1);
+    plan.externals.push(repeated);
+    let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);
+    let instantiated = crate::plan::Callee {
+        kind: crate::plan::CalleeKind::Instantiated("runtime::shared".into(), vec![PlanType::Bool]),
+        span: canonical.span,
+    };
+    let signatures = crate::native_signatures::NativeSignatures::default();
+    let declarations = declarations.with_native_signatures(&signatures);
+    assert_eq!(
+        super::signature(&declarations, &function, &instantiated)?.1,
+        Scalar::String
+    );
+    assert_eq!(
+        super::signature(&declarations, &function, &callee)?.1,
+        Scalar::NativeArray(vec![Scalar::U8], 8)
+    );
+    let mut missing = callee;
+    missing.span = source_span("calls.incn", 5, 1);
+    assert!(super::signature(&declarations, &function, &missing).is_err());
+    plan.externals[1].span = span;
+    assert!(validate(&plan).is_err());
+    Ok(())
 }

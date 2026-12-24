@@ -24,6 +24,7 @@ from rust_units import build_rust
 from rust_build import RustBuild, facet_slot, ordered, rust_output
 from rust_registry import read_registry_units
 from rust_scheduler import LOWERING_RESERVATION_BYTES, UNIT_RESERVATION_BYTES, RustUnitSchedule
+from rust_target import decoded
 from scratch import scratch_directory
 from testing import run_rust_harness, test_sources
 from toolchain import Toolchain, load_toolchain, rust_compiler
@@ -31,6 +32,67 @@ from unit_rust import compile_incan_library
 from rust::std::env::consts import OS
 from rust::std::process import Command
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Result[None, str]:
+    """
+    1. Put a failing `rustc` first on PATH and point RUSTC at it.
+    2. Run a Rust Loaf test that checks both lookup routes against the installed compiler.
+    """
+    # 1. The ambient compiler is wrong even on a host whose default Rust matches Oven's pin.
+    scratch = scratch_directory()?
+    project = scratch.path()
+    tools = project.joinpath("tools")
+    make_directory(tools)?
+    decoy = tools.joinpath("rustc")
+    io_result(decoy.symlink_to("/usr/bin/false"))?
+    make_directory(project.joinpath("src"))?
+    manifest = """[project]
+name = "test_compiler"
+version = "1.0.0"
+
+[rust]
+type = "lib"
+
+[tool.incan.authority.environments.test]
+mode = "permissive"
+"""
+    write(project.joinpath("loaf.toml"), manifest)?
+    write(project.joinpath("src/lib.rs"), rust_compiler_test())?
+    make_directory(project.joinpath("tests"))?
+    write(project.joinpath("tests/test_incan.incn"), incan_fixture("def test_incan() -> None:", "assert false"))?
+
+    # 2. Only the test child should see the compiler selected by Oven for the build.
+    oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    output = Command.new(oven)
+        .args(["test", project.0, "--fail-on-empty", "--rust-only"])
+        .env("PATH", f"{tools.0}:{get_or("PATH", "/usr/bin:/bin")}")
+        .env("RUSTC", decoy.0)
+        .env("EXPECTED_RUSTC", rust_compiler(load_toolchain()?))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output()
+        .map_err((error) => str(error))?
+    assert output.status.success(), decoded(output.stdout) + decoded(output.stderr)
+    assert "selects_compiler" in decoded(output.stdout)
+    assert "test_incan" not in decoded(output.stdout)
+    return Ok(None)
+
+
+def rust_compiler_test() -> str:
+    """A minimal Rust harness that checks the two ways its tests can start the compiler."""
+    return """/// Resolve the same compiler through both the environment and executable search.
+#[test]
+fn selects_compiler() -> Result<(), Box<dyn std::error::Error>> {
+    let found = std::process::Command::new("rustc").arg("--version").output()?;
+    assert!(found.status.success(), "rustc on PATH failed: {}", found.status);
+    let compiler = std::env::var("RUSTC")?;
+    assert_eq!(compiler, std::env::var("EXPECTED_RUSTC")?);
+    let pinned = std::process::Command::new(compiler).arg("--version").output()?;
+    assert!(pinned.status.success());
+    assert_eq!(found.stdout, pinned.stdout);
+    Ok(())
+}
+"""
 
 
 pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]:
@@ -96,9 +158,9 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     # 2. A failure must not hide the other test or become a successful command.
     programs = build_rust_tests(request)?
     assert len(programs) == 3
-    assert run_rust_harness(Path(programs[0]), project)? == 1
+    assert run_rust_harness(Path(programs[0]), project, request.rustc)? == 1
     for program in programs[1:]:
-        assert run_rust_harness(Path(program), project)? == 0
+        assert run_rust_harness(Path(program), project, request.rustc)? == 0
     # An older target view's unlocatable dependency witness is rediscovered, never mistaken for current inputs.
     write(Path(programs[0] + ".d"), "old: /unavailable/checkout/src/lib.rs\n")?
     assert build_rust_tests(request)? == programs
@@ -108,13 +170,13 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     rebuilt = build_rust_tests(request)?
     assert rebuilt == programs
     for program in rebuilt:
-        assert run_rust_harness(Path(program), project)? == 0
+        assert run_rust_harness(Path(program), project, request.rustc)? == 0
     # Adding a module refreshes dep-info before the producer is keyed, just as removing one does.
     write(removed, "/// The added module's fixture value.\npub const VALUE: u32 = 7;\n")?
     write(source, module + in_module + rust_tests(7))?
     assert build_rust_tests(request)? == programs
     for program in programs:
-        assert run_rust_harness(Path(program), project)? == 0
+        assert run_rust_harness(Path(program), project, request.rustc)? == 0
     write(source, rust_tests(7))?
     io_result(removed.unlink())?
     assert build_rust_tests(request)? == programs
@@ -141,12 +203,12 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     assert len(macro_programs) == 2
     verify_macro_domains(macro, helper, macro_request)?
     for program in macro_programs:
-        assert run_rust_harness(Path(program), macro)? == 0
+        assert run_rust_harness(Path(program), macro, macro_request.rustc)? == 0
     # 5. Optimized qualification and opt-in iteration obey the same edit/revert contract.
     mut optimized = request.clone()
     optimized.profile = "release"
     for program in build_rust_tests(optimized)?:
-        assert run_rust_harness(Path(program), project)? == 0
+        assert run_rust_harness(Path(program), project, optimized.rustc)? == 0
     verify_incremental_revert(optimized, helper, helper_source, project)?
     # 6. The bakery's dependency evidence remains valid in a second checkout.
     verify_relocated_harnesses(optimized, project, root.joinpath("relocated"))?
@@ -174,12 +236,21 @@ def verify_scheduler_policy() -> Result[None, str]:
 
     lowering = scheduling_facet("incan_lowering")
     ordinary = scheduling_facet("ordinary")
-    mut bounded = RustUnitSchedule.start([lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES)
-    assert bounded.admit() == [0], "lowering shared its six-GiB reservation"
-    bounded.finish(0)?
-    assert bounded.admit() == [1]
-    bounded.finish(1)?
-    assert bounded.done()
+    # A budget below six GiB runs lowering with nothing beside it, as the exact budget does; two of them never overlap.
+    for memory in [UNIT_RESERVATION_BYTES, 2 * UNIT_RESERVATION_BYTES, LOWERING_RESERVATION_BYTES]:
+        mut bounded = RustUnitSchedule.start([lowering, ordinary, lowering], jobs=3, memory=memory)
+        assert bounded.admit() == [0], f"lowering shared a budget of {memory} bytes"
+        bounded.finish(0)?
+        assert bounded.admit() == [1], f"lowering joined an ordinary unit within {memory} bytes"
+        bounded.finish(1)?
+        assert bounded.admit() == [2]
+        bounded.finish(2)?
+        assert bounded.done()
+    # A facet that fits beside it still runs with it.
+    mut roomy = RustUnitSchedule.start(
+        [lowering, ordinary], jobs=2, memory=LOWERING_RESERVATION_BYTES + UNIT_RESERVATION_BYTES,
+    )
+    assert roomy.admit() == [0, 1], "an ordinary unit waited although it fits beside lowering"
     return Ok(None)
 
 
@@ -297,7 +368,7 @@ def verify_relocated_harnesses(request: RustBuild, project: Path, relocated: Pat
     second = build_rust_tests(selected)?
     assert first == second
     for program in second:
-        assert run_rust_harness(Path(program), relocated)? == 0
+        assert run_rust_harness(Path(program), relocated, selected.rustc)? == 0
     return Ok(None)
 
 
@@ -397,12 +468,12 @@ def verify_incremental_revert(request: RustBuild, helper: Path, original: str, p
     source = helper.joinpath("src/lib.rs")
     write(source, original.replace("{ 7 }", "{ 9 }"))?
     changed = build_rust_tests(request)?
-    assert run_rust_harness(Path(changed[0]), project)? == 1
+    assert run_rust_harness(Path(changed[0]), project, request.rustc)? == 1
     write(source, original)?
     restored = build_rust_tests(request)?
     assert restored == changed
     for program in restored:
-        assert run_rust_harness(Path(program), project)? == 0
+        assert run_rust_harness(Path(program), project, request.rustc)? == 0
     return Ok(None)
 
 

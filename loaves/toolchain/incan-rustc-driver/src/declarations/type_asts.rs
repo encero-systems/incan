@@ -132,6 +132,9 @@ pub(super) fn scalar_reference_ast(elements: &[PlanType], mutable: bool, span: S
 
 /// Construct an admitted native AST value type without generating or parsing Rust source.
 pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
+    if let Some(carrier) = open_carrier_ast(kind, span) {
+        return carrier;
+    }
     if let Some(ty) = static_reference_ty(kind, span) {
         return ty;
     }
@@ -199,6 +202,34 @@ pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
     })
 }
 
+/// Rust must see a scoped Option or Result's actual type arguments where their binders are declared.
+fn open_carrier_ast(kind: &PlanType, span: Span) -> Option<Box<ast::Ty>> {
+    let (slot, name) = match kind {
+        PlanType::Enum(slot, name) | PlanType::EnumRef(slot, name) | PlanType::EnumMutRef(slot, name)
+            if name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX) =>
+        {
+            (*slot, name)
+        }
+        _ => return None,
+    };
+    let plan = crate::adapter::active_plan().ok()?;
+    let layout = plan.enums.get(usize::try_from(slot).ok()?)?;
+    if layout.name != *name || layout.carrier == Carrier::Declared {
+        return None;
+    }
+    let carrier = carried_output_ty(layout, span);
+    if matches!(kind, PlanType::Enum(..)) {
+        return Some(carrier);
+    }
+    let carrier = reference_ast(carrier, matches!(kind, PlanType::EnumMutRef(..)));
+    Some(Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: carrier,
+        span,
+        tokens: None,
+    }))
+}
+
 /// Construct the value type after static, pointer, and specialized carrier signatures have been admitted.
 pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind {
     match kind {
@@ -208,6 +239,11 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             let name = arguments.first().map(crate::futures::alias_name).unwrap_or_default();
             ast::TyKind::Path(None, ast::Path::from_ident(ident(&name, span)))
         }
+        PlanType::Parameter(_, name) => ast::TyKind::Path(None, ast::Path::from_ident(ident(name, span))),
+        PlanType::Applied(path, args) => ast::TyKind::Path(
+            None,
+            crate::generic_layouts::applied_path(path, args.iter().map(|arg| ty(arg, span)), span),
+        ),
         PlanType::String => ast::TyKind::Path(None, standard_path(&["string", "String"], span)),
         PlanType::NativeStr => ast::TyKind::Path(None, ast::Path::from_ident(ident("str", span))),
         PlanType::StrRef => reference_ast(ty(&PlanType::NativeStr, span), false),
@@ -224,10 +260,14 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             matches!(kind, PlanType::SliceMutRef(_)),
         ),
         PlanType::ExclusiveClosure(signature) => {
-            boxed_object_ast(borrowing_callable_object_ast(signature, true, span), span)
+            crate::cloneable_closures::view_ast(borrowing_callable_object_ast(signature, true, span), span)
         }
         PlanType::ExclusiveClosureRef(signature) => {
             reference_ast(borrowing_callable_object_ast(signature, true, span), true)
+        }
+        PlanType::LendingClosure(signature) => lending_closure_ast(signature, None, span).kind,
+        PlanType::LendingClosureRef(signature) => {
+            reference_ast(lending_callable_object_ast(signature, None, span), true)
         }
         PlanType::CallableArguments(inputs) => ast::TyKind::Tup(inputs.iter().map(|input| ty(input, span)).collect()),
         PlanType::Tuple(elements) => ast::TyKind::Tup(
@@ -277,10 +317,10 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
                 .unwrap_or_else(|| ty(&PlanType::Unit, span)),
             span,
         ),
-        PlanType::Closure(signature) | PlanType::ClosureOnce(signature) => boxed_object_ast(
-            callable_object_ast(signature, span, matches!(kind, PlanType::ClosureOnce(_))),
-            span,
-        ),
+        PlanType::Closure(signature) => {
+            crate::cloneable_closures::view_ast(callable_object_ast(signature, span, false), span)
+        }
+        PlanType::ClosureOnce(signature) => boxed_object_ast(callable_object_ast(signature, span, true), span),
         PlanType::NativeClosure(signature, send, sync) => {
             boxed_object_ast(native_callable_object_ast(signature, span, "Fn", *send, *sync), span)
         }
@@ -321,7 +361,7 @@ fn native_array_ast(elements: &[PlanType], length: i64, span: Span) -> ast::TyKi
     )
 }
 
-/// Use Rust's direct `!` spelling in function and function-pointer returns, where it is stable.
+/// Spell diverging results directly. An owned returned callable can retain only a static environment.
 pub(super) fn return_ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
     if matches!(kind, PlanType::Never) {
         Box::new(ast::Ty {
@@ -330,6 +370,8 @@ pub(super) fn return_ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
             span,
             tokens: None,
         })
+    } else if let PlanType::ExclusiveClosure(signature) = kind {
+        borrowing_closure_ast(signature, true, "'static", span)
     } else {
         ty(kind, span)
     }
@@ -616,11 +658,13 @@ pub(super) fn native_object_ast(path: &str, send: bool, sync: bool, span: Span) 
     ast::TyKind::TraitObject(bounds, ast::TraitObjectSyntax::Dyn)
 }
 
-/// Select the private reusable Fn alias or construct the distinct consuming FnOnce object structurally.
-/// The reusable alias retains rustc-owned bound-input lifetimes and is rooted at the crate so fields inside concrete
-/// layout namespaces see the same object type. Consuming environments never acquire its clone ABI.
+/// Select the standard reusable object through its transparent alias, or construct the consuming object.
+/// The reusable alias lets rustc lower bound-input lifetimes. Consuming environments never acquire its clone ABI.
 pub(crate) fn callable_object_ast(signature: &[PlanType], span: Span, consumes_environment: bool) -> Box<ast::Ty> {
     if !consumes_environment {
+        if signature.iter().any(PlanType::uses_open_parameter) {
+            return crate::cloneable_closures::object_ty(signature, false, span);
+        }
         let mut path = ast::Path::from_ident(ident("crate", span));
         path.segments.push(ast::PathSegment::from_ident(ident(
             &crate::cloneable_closures::alias_name(signature),
@@ -707,7 +751,17 @@ fn borrowing_callable_object_ast_with_lifetime(
     lifetime: Option<&str>,
     span: Span,
 ) -> Box<ast::Ty> {
-    let mut object = native_callable_object_ast(signature, span, if exclusive { "FnMut" } else { "Fn" }, false, false);
+    let mut object = if exclusive {
+        crate::cloneable_closures::object_ty(signature, true, span)
+    } else {
+        native_callable_object_ast(signature, span, "Fn", false, false)
+    };
+    apply_callable_lifetime(&mut object, lifetime, span);
+    object
+}
+
+/// Attach the lifetime of the environment without rebinding the callable's separately bound input lifetimes.
+fn apply_callable_lifetime(object: &mut ast::Ty, lifetime: Option<&str>, span: Span) {
     if let ast::TyKind::TraitObject(bounds, _) = &mut object.kind {
         bounds.push(ast::GenericBound::Outlives(ast::Lifetime {
             id: ast::DUMMY_NODE_ID,
@@ -717,22 +771,40 @@ fn borrowing_callable_object_ast_with_lifetime(
             ),
         }));
     }
+}
+
+/// Form the native FnMut object used inside a call-only parameter.
+fn lending_callable_object_ast(signature: &[PlanType], lifetime: Option<&str>, span: Span) -> Box<ast::Ty> {
+    let mut object = native_callable_object_ast(signature, span, "FnMut", false, false);
+    apply_callable_lifetime(&mut object, lifetime, span);
     object
 }
 
-/// Build the boxed borrowing closure result of a constructor with one explicit common capture lifetime.
+/// Spell the native owning environment whose loan cannot escape a call-only parameter.
+pub(crate) fn lending_closure_ast(signature: &[PlanType], lifetime: Option<&str>, span: Span) -> Box<ast::Ty> {
+    Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: crate::cloneable_closures::view_ast(lending_callable_object_ast(signature, lifetime, span), span),
+        span,
+        tokens: None,
+    })
+}
+
+/// Build the owning result of a borrowing constructor with one explicit common capture lifetime.
 pub(crate) fn borrowing_closure_ast(
     signature: &[PlanType],
     exclusive: bool,
     lifetime: &str,
     span: Span,
 ) -> Box<ast::Ty> {
+    let object = borrowing_callable_object_ast_with_lifetime(signature, exclusive, Some(lifetime), span);
     Box::new(ast::Ty {
         id: ast::DUMMY_NODE_ID,
-        kind: boxed_object_ast(
-            borrowing_callable_object_ast_with_lifetime(signature, exclusive, Some(lifetime), span),
-            span,
-        ),
+        kind: if exclusive {
+            crate::cloneable_closures::view_ast(object, span)
+        } else {
+            boxed_object_ast(object, span)
+        },
         span,
         tokens: None,
     })

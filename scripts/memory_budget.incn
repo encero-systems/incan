@@ -2,25 +2,29 @@
 Measure cold release builds and report their compiler process-tree footprints.
 
 Run `incan run scripts/memory_budget.incn -- OVEN OUT [--runs N] [--budget MIB] [--reuse-oven PREFIX]`. Each new run
-receives a fresh source clone, target and bakery plus a unique worker generation. The sampler records the concurrent
-footprint of the command and every descendant every 50 ms. `--reuse-oven` selects the observation made while the
-release built its candidate Oven, instead of building Oven again. `OUT/memory.tsv` is the stable machine record;
+receives a fresh source clone, target and Bakery after the home's resident compiler workers retire. The sampler
+records the concurrent footprint of the command and every descendant every 50 ms. `--reuse-oven` selects the
+observation made while the release built its candidate Oven. That observation also reports an upper bound for
+the serving Bakery engines and compiler workers, which may be shared. `OUT/memory.tsv` is the machine record.
 `OUT/memory-report.txt`, per-run summaries, timelines and command logs retain the human evidence.
 
+An observed compiler worker outside a cold build's tree refuses the measurement.
 Budget outcomes are informational release signals. The selected budget applies to the standard-package stand-in and
 contract runner, and the 6 GiB lowering budget (`LOWERING_RESERVATION_BYTES`) to Oven. The floor build has no gate.
 """
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env import args
 from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, exit
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
-from rust::std::time import Duration, Instant, SystemTime, UNIX_EPOCH
+from rust::std::time import Duration, Instant
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.probes import ProcessResource, parse_process_table, process_table
-from pub::incan_platform.resident_processes import remove_resident_scratch
+from pub::incan_platform.resident_processes import process_rows, remove_resident_scratch
 from check_support import (
     io_result,
     json_result,
@@ -31,8 +35,10 @@ from check_support import (
     write,
     write_stderr,
 )
-from oven_tests import LOWERING_RESERVATION_BYTES
+from candidate_residents import CandidateResidents
+from oven_test_program import LOWERING_RESERVATION_BYTES
 from release_programs import bundle_programs
+from release_residents import ReleaseResidents, compiler_worker_of
 
 pub const MIB: int = 1048576
 pub const DEFAULT_BUDGET_MIB: int = 2048
@@ -50,6 +56,7 @@ const OBSERVED_PROJECT_ARGUMENT: int = 1
 const OBSERVED_DIRECTORY_ARGUMENT: int = 2
 const OBSERVED_LOG_ARGUMENT: int = 3
 const OBSERVED_PREFIX_ARGUMENT: int = 4
+const SERVING_PEAK_FIELD: str = "serving_peak_footprint_upper_bound_bytes"
 const NATIVE_DIMENSIONS: FrozenList[str] = ["compiler", "command", "sources", "artifacts", "environment"]
 
 
@@ -95,6 +102,29 @@ pub model Measurement:
     pub largest_process: str
     pub largest_process_peak_bytes: int
     pub wall_ms: int
+    # Present when the run also sampled the candidate's potentially shared serving processes.
+    pub serving_peak_bytes: Option[int] = None
+
+
+class ServingSamples:
+    """The candidate's independent serving-process census, with one entry per PID in each sweep."""
+
+    peak_bytes: int = 0
+    seen: Dict[int, SeenProcess] = {}
+    order: list[int] = []
+
+    pub def observe(mut self, rows: Borrowed[list[ProcessResource]], roots: list[int], elapsed: int) -> str:
+        """Record the concurrent total for the serving roots and their descendants."""
+        members = process_forest(rows, roots)
+        total, resident, _ = record_sample(members, elapsed, self.seen, self.order)
+        if total > self.peak_bytes:
+            self.peak_bytes = total
+        return f"\t{total}\t{resident}\t{len(members)}"
+
+    pub def finish(self, prefix: Path) -> Result[int, str]:
+        """Retain the per-process evidence and return the concurrent serving peak."""
+        write_processes(Path(prefix.0 + ".serving-processes.tsv"), self.seen, self.order)?
+        return Ok(self.peak_bytes)
 
 
 def main() -> None:
@@ -185,12 +215,13 @@ pub def measure(options: Options) -> Result[str, str]:
     Run the complete measurement plan and write its stable records.
 
     1. Resolve the exact committed source once.
-    2. Give every command run a fresh clone, target, bakery and worker generation.
+    2. Give every command run a fresh clone, target and Bakery, and retire home workers before sampling it.
     3. Reuse the candidate Oven observation when supplied, without repeating that build.
     4. Write the stable TSV and human table with informational budget outcomes after every run succeeds.
     """
     root = repository_from_working_directory()?
     source = committed_source(root)?
+    home = measurement_home()?
     make_directory(options.output)?
     mut results: list[Measurement] = []
     if options.reused_oven != "":
@@ -199,7 +230,7 @@ pub def measure(options: Options) -> Result[str, str]:
         results.append(read_observation(Path(options.reused_oven))?)
     for planned in commands(options.reused_oven != ""):
         for run in range(1, options.runs + 1):
-            results.append(measure_once(options, root, source, planned, run)?)
+            results.append(measure_once(options, home, root, source, planned, run)?)
     tsv = measurements_tsv(results, options.budget_bytes)
     report = measurements_report(results, options.budget_bytes)
     write(options.output.joinpath("memory.tsv"), tsv)?
@@ -208,7 +239,14 @@ pub def measure(options: Options) -> Result[str, str]:
 
 
 pub def observe_oven(arguments: list[str]) -> Result[str, str]:
-    """Build the candidate Oven once while sampling that existing release step for later informational reuse."""
+    """
+    Observe the build that produces the shipped Oven.
+
+    1. Select the build and its resident scope.
+    2. Run the existing build once and sample its tree and serving processes.
+    3. Report the sample and the completed build's native evidence.
+    """
+    # 1. Select the build and its resident scope.
     if len(arguments) != 5:
         return Err("internal Oven observation needs OVEN PROJECT DIRECTORY LOG PREFIX")
     oven = io_result(Path(arguments[OBSERVED_OVEN_ARGUMENT]).absolute())?
@@ -216,17 +254,22 @@ pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     directory = io_result(Path(arguments[OBSERVED_DIRECTORY_ARGUMENT]).absolute())?
     log_path = io_result(Path(arguments[OBSERVED_LOG_ARGUMENT]).absolute())?
     prefix = io_result(Path(arguments[OBSERVED_PREFIX_ARGUMENT]).absolute())?
+    candidate = CandidateResidents.select(measurement_home()?, directory)?
     make_directory(log_path.parent())?
     make_directory(prefix.parent())?
     log = File.create(log_path.0).map_err((error) => f"{log_path.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
+
+    # 2. Run the existing build once and sample both process groups.
     mut command = Command.new(oven.0)
     command.args(bundle_programs().shipped.build_arguments("build", project))
     command.current_dir(directory.0)
     command.stdin(Stdio.null()).stdout(log).stderr(errors)
     started = Instant.now()
     child = command.spawn().map_err((error) => f"cannot start candidate Oven build: {error}")?
-    result = sample_child("oven", 1, child, started, prefix)?
+    result = sample_child("oven", 1, child, started, prefix, candidate=Some(candidate))?
+
+    # 3. Report the sample and native evidence only after the build succeeds.
     if result.status != 0:
         return Err(f"candidate Oven build exited {result.status}; log: {log_path.0}")
     return Ok(summary(result) + shipped_native_inputs(log_path, project.joinpath("target/incan")))
@@ -357,6 +400,9 @@ def read_observation(prefix: Path) -> Result[Measurement, str]:
             fields[pair[0]] = pair[1]
     if observed(fields, "command") != "oven":
         return Err(f"{path.0}: expected an Oven observation")
+    serving_peak: Option[int] = match fields.get(SERVING_PEAK_FIELD):
+        Some(value) => Some(int(value))
+        None => None
     return Ok(
         Measurement(
             command="oven",
@@ -369,6 +415,7 @@ def read_observation(prefix: Path) -> Result[Measurement, str]:
             largest_process=observed(fields, "largest_process"),
             largest_process_peak_bytes=int(observed(fields, "largest_process_lifetime_peak_bytes")),
             wall_ms=int(observed(fields, "wall_ms")),
+            serving_peak_bytes=serving_peak,
         ),
     )
 
@@ -378,8 +425,21 @@ def observed(fields: Dict[str, str], key: str) -> str:
     return fields.get(key).unwrap_or("")
 
 
-def measure_once(
+def measurement_home() -> Result[Path, str]:
+    """Resolve the home once and pass it to both the stop command and every measured build."""
+    configured = get_or("INCAN_HOME", "")
+    if configured != "":
+        return io_result(Path(configured).resolve())
+    for name in ["HOME", "USERPROFILE"]:
+        user = get_or(name, "")
+        if user != "":
+            return io_result(Path(user).joinpath(".incan").resolve())
+    return Err("no home directory: set INCAN_HOME, or HOME")
+
+
+pub def measure_once(
     options: Options,
+    home: Path,
     root: Path,
     source_commit: str,
     planned: MeasurementCommand,
@@ -393,8 +453,8 @@ def measure_once(
     clone_source(root, source, source_commit)?
     make_directory(bakery)?
     prefix = options.output.joinpath(f"memory-{planned.name}-{run}")
-    outcome = sample_command(options, planned, run, source, bakery, prefix)
-    # This measurement owns only its Bakery; the installed verifier's other gates still share its compiler home.
+    outcome = sample_command(Path(options.oven), home, planned, run, source, bakery, prefix)
+    # Reclaim this run's Bakery. The next measurement retires the home's workers before it starts.
     if let Err(message) = remove_resident_scratch(Path(options.oven), run_root):
         match outcome:
             Err(reason) => return Err(reason + "\n" + message)
@@ -408,7 +468,8 @@ def measure_once(
 
 
 def sample_command(
-    options: Options,
+    oven: Path,
+    home: Path,
     planned: MeasurementCommand,
     run: int,
     source: Path,
@@ -418,27 +479,36 @@ def sample_command(
     """Start one build and sample its complete descendant tree until the root command exits."""
     log = File.create(f"{prefix.0}.log").map_err((error) => f"{prefix.0}.log: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
-    mut command = Command.new(options.oven)
+    mut command = Command.new(oven.0)
     for argument in planned.arguments:
         command.arg(argument)
     command.current_dir(source.0)
-    command.env("INCAN_BAKERY", bakery.0)
-    command.env("INCAN_MEMORY_RUN", f"{planned.name}-{run}-{epoch_millis()}")
+    residents = ReleaseResidents(oven=oven, home=home, bakery=io_result(bakery.resolve())?.0, compilers_only=true)
+    command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", residents.bakery)
     command.env("INCAN_NO_BANNER", "1")
-    command.env("RUSTUP_TOOLCHAIN", "1.98.0")
+    command.env("RUSTUP_TOOLCHAIN", RUST_RELEASE)
     for key in ["INCAN", "INCAN_STDLIB", "INCAN_SOURCE_ROOT", "RUSTC_BOOTSTRAP", "INCAN_LSP"]:
         command.env_remove(key)
     command.env("INCAN_STDLIB", source.joinpath("loaves/stdlib").0)
     command.stdin(Stdio.null()).stdout(log).stderr(errors)
+    residents.retire().map_err((error) => f"{planned.name} run {run} refused: {error}")?
     started = Instant.now()
     child = command.spawn().map_err((error) => f"cannot start {planned.name}: {error}")?
-    return sample_child(planned.name, run, child, started, prefix)
+    return sample_child(planned.name, run, child, started, prefix, Some(residents))
 
 
-def sample_child(name: str, run: int, mut child: Child, started: Instant, prefix: Path) -> Result[Measurement, str]:
+def sample_child(
+    name: str, run: int, mut child: Child, started: Instant, prefix: Path,
+    residents: Option[ReleaseResidents] = None,
+    candidate: Option[CandidateResidents] = None,
+) -> Result[Measurement, str]:
     """Observe one child at 50 ms intervals and write its timeline, per-process maxima and summary."""
     root = int(child.id())
-    mut timeline = "elapsed_ms\ttree_footprint\ttree_resident\tprocesses\tlargest_pid\tlargest_name\tlargest_footprint\n"
+    mut timeline = "elapsed_ms\ttree_footprint\ttree_resident\tprocesses\tlargest_pid\tlargest_name\tlargest_footprint"
+    if candidate is not None:
+        timeline += "\tserving_footprint_upper_bound\tserving_resident_upper_bound\tserving_processes"
+    timeline += "\n"
+    mut serving = ServingSamples()
     mut seen: Dict[int, SeenProcess] = {}
     mut order: list[int] = []
     mut tree_peak = 0
@@ -446,12 +516,32 @@ def sample_child(name: str, run: int, mut child: Child, started: Instant, prefix
     mut peak_holder = ""
     mut peak_holder_bytes = 0
     mut status = 1
+    mut refusal = ""
     while true:
-        finished = child.try_wait().map_err((error) => str(error))?
-        members = process_tree(process_table()?, root)
+        mut roots: list[int] = []
+        if refusal == "":
+            if let Some(scope) = candidate:
+                # Read identities before the resource sweep so a recorded PID must still be present in that sweep.
+                match scope.roots():
+                    Ok(found) => roots = found
+                    Err(reason) => refusal = f"cannot sample candidate serving processes: {reason}"
+        rows = process_table()?
         elapsed = int(started.elapsed().as_millis())
+        members = process_tree(rows, root)
+        finished = child.try_wait().map_err((error) => str(error))?
+        if refusal == "":
+            if let Some(scope) = residents:
+                # Once the command has ended, previously sampled workers can be reparented as its engine settles.
+                refusal = outside_compiler(scope, rows, members, seen, finished is not None)
         total, resident, largest = record_sample(members, elapsed, seen, order)
-        timeline += f"{elapsed}\t{total}\t{resident}\t{len(members)}\t{largest.pid}\t{largest.name}\t{largest.footprint}\n"
+        timeline += f"{elapsed}\t{total}\t{resident}\t{len(members)}"
+        timeline += f"\t{largest.pid}\t{largest.name}\t{largest.footprint}"
+        if candidate is not None:
+            if len(members) > 0:
+                timeline += serving.observe(rows, roots, elapsed)
+            else:
+                timeline += "\t\t\t"
+        timeline += "\n"
         if total > tree_peak:
             tree_peak = total
             peak_at = elapsed
@@ -464,7 +554,14 @@ def sample_child(name: str, run: int, mut child: Child, started: Instant, prefix
     wall_ms = int(started.elapsed().as_millis())
     largest_name, largest_peak = largest_lifetime(seen, order)
     write(Path(prefix.0 + ".timeline.tsv"), timeline)?
-    write_processes(prefix, seen, order)?
+    write_processes(Path(prefix.0 + ".processes.tsv"), seen, order)?
+    if refusal != "":
+        message = f"{name} run {run} refused: {refusal}"
+        write(Path(prefix.0 + ".refusal.txt"), message + "\n")?
+        return Err(message)
+    mut serving_peak: Option[int] = None
+    if candidate is not None:
+        serving_peak = Some(serving.finish(prefix)?)
     result = Measurement(
         command=name,
         run=run,
@@ -476,14 +573,44 @@ def sample_child(name: str, run: int, mut child: Child, started: Instant, prefix
         largest_process=largest_name,
         largest_process_peak_bytes=largest_peak,
         wall_ms=wall_ms,
+        serving_peak_bytes=serving_peak,
     )
     write(Path(prefix.0 + ".summary.txt"), summary(result))?
     return Ok(result)
 
 
+def outside_compiler(
+    scope: ReleaseResidents,
+    rows: Borrowed[list[ProcessResource]],
+    members: Borrowed[list[ProcessResource]],
+    seen: Borrowed[Dict[int, SeenProcess]],
+    finished: bool,
+) -> str:
+    """Identify a live worker that could serve this build without appearing in its footprint sample."""
+    in_tree = set([row.pid for row in members])
+    outside = set([
+        str(row.pid) for row in rows
+        if row.name.startswith("incan-rustc-dri") and row.pid not in in_tree and not (finished and row.pid in seen)
+    ])
+    if len(outside) == 0:
+        return ""
+    match process_rows():
+        Err(reason) => return reason
+        Ok(commands) =>
+            for process in commands:
+                if process.pid in outside and compiler_worker_of(process.command, scope.home, [scope.bakery]):
+                    return f"compiler worker outside the sampled tree: PID {process.pid} {process.command}"
+    return ""
+
+
 pub def process_tree(rows: list[ProcessResource], root: int) -> list[ProcessResource]:
     """The root process and every row whose complete parent chain reaches it in this observation."""
-    mut members: set[int] = {root}
+    return process_forest(rows, [root])
+
+
+def process_forest(rows: Borrowed[list[ProcessResource]], roots: list[int]) -> list[ProcessResource]:
+    """Return each process in the union of the selected roots and their descendants once."""
+    mut members = set(roots)
     mut changed = true
     while changed:
         changed = false
@@ -543,35 +670,45 @@ def largest_lifetime(seen: Dict[int, SeenProcess], order: list[int]) -> tuple[st
     return (name, peak)
 
 
-def write_processes(prefix: Path, seen: Dict[int, SeenProcess], order: list[int]) -> Result[None, str]:
-    """Write first-seen order and both kernel and sampled maxima for every observed descendant."""
+def write_processes(path: Path, seen: Dict[int, SeenProcess], order: list[int]) -> Result[None, str]:
+    """Write first-seen order and both kernel and sampled maxima for every observed process."""
     mut text = "pid\tparent\tname\tfirst_ms\tlast_ms\tlifetime_peak_footprint\tsampled_peak_footprint\n"
     for pid in order:
         if let Some(process) = seen.get(pid):
             text += f"{process.pid}\t{process.parent}\t{process.name}\t{process.first_ms}\t{process.last_ms}\t{process.lifetime_peak}\t{process.sampled_peak}\n"
-    return write(Path(prefix.0 + ".processes.tsv"), text)
+    return write(path, text)
 
 
 pub def measurements_tsv(results: list[Measurement], budget_bytes: int) -> str:
-    """Render the stable six-column release evidence record, each row with the budget its command is held to."""
-    mut text = "command\trun\ttree_peak_bytes\tlargest_process\tlargest_process_peak_bytes\tbudget_bytes\n"
+    """Render exact byte totals and the serving upper bound where it was observed."""
+    mut text = "command\trun\ttree_peak_bytes\tlargest_process\tlargest_process_peak_bytes\tbudget_bytes"
+    text += "\tserving_peak_upper_bound_bytes\n"
     for result in results:
-        text += f"{result.command}\t{result.run}\t{result.tree_peak_bytes}\t{result.largest_process}\t{result.largest_process_peak_bytes}\t{command_budget(
-            result.command,
-            budget_bytes,
-        )}\n"
+        budget = command_budget(result.command, budget_bytes)
+        serving = serving_peak_text(result.serving_peak_bytes, 1)
+        text += f"{result.command}\t{result.run}\t{result.tree_peak_bytes}\t{result.largest_process}"
+        text += f"\t{result.largest_process_peak_bytes}\t{budget}\t{serving}\n"
     return text
 
 
 pub def measurements_report(results: list[Measurement], budget_bytes: int) -> str:
-    """Render the human table with tree peak, peak holder, wall time and informational budget outcome."""
-    mut text = "command\trun\tpeak_mib\tpeak_holder\tholder_mib\twall_seconds\tbudget\n"
+    """Render the two scopes in MiB and compare each available peak with the informational budget."""
+    mut text = "command\trun\ttree_peak_mib\tpeak_holder\tholder_mib\twall_seconds\tbudget"
+    text += "\tserving_peak_upper_bound_mib\n"
     for result in results:
-        text += f"{result.command}\t{result.run}\t{result.tree_peak_bytes // MIB}\t{result.peak_holder}\t{result.peak_holder_bytes // MIB}\t{result.wall_ms // 1000}\t{budget_outcome(
-            result.tree_peak_bytes,
-            command_budget(result.command, budget_bytes),
-        )}\n"
+        serving = serving_peak_text(result.serving_peak_bytes, MIB)
+        peak = max([result.tree_peak_bytes, result.serving_peak_bytes.unwrap_or(0)])
+        budget = budget_outcome(peak, command_budget(result.command, budget_bytes))
+        text += f"{result.command}\t{result.run}\t{result.tree_peak_bytes // MIB}\t{result.peak_holder}"
+        text += f"\t{result.peak_holder_bytes // MIB}\t{result.wall_ms // 1000}\t{budget}\t{serving}\n"
     return text
+
+
+def serving_peak_text(peak: Option[int], unit_bytes: int) -> str:
+    """Render a serving peak in the requested unit, leaving missing observations blank."""
+    match peak:
+        Some(bytes) => return str(bytes // unit_bytes)
+        None => return ""
 
 
 pub def command_budget(command: str, budget_bytes: int) -> int:
@@ -597,6 +734,8 @@ def summary(result: Measurement) -> str:
     text += f"interval_ms\t{INTERVAL_MS}\n"
     text += f"tree_peak_footprint_bytes\t{result.tree_peak_bytes}\n"
     text += f"tree_peak_footprint_mib\t{result.tree_peak_bytes // MIB}\n"
+    if let Some(peak) = result.serving_peak_bytes:
+        text += f"{SERVING_PEAK_FIELD}\t{peak}\n"
     text += f"tree_peak_at_ms\t{result.peak_at_ms}\n"
     text += f"tree_peak_holder\t{result.peak_holder}\n"
     text += f"tree_peak_holder_bytes\t{result.peak_holder_bytes}\n"
@@ -653,10 +792,3 @@ def positive(value: str, option: str) -> Result[int, str]:
     if parsed <= 0:
         return Err(f"{option} needs a positive integer")
     return Ok(parsed)
-
-
-def epoch_millis() -> int:
-    """Milliseconds since the Unix epoch, or zero when the wall clock predates it."""
-    match SystemTime.now().duration_since(UNIX_EPOCH):
-        Ok(now) => return int(now.as_millis())
-        Err(_) => return 0

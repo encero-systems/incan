@@ -13,7 +13,7 @@ from std.encoding._shared import (
     _ascii_bytes,
     _ascii_text,
     _encoding_error,
-    _is_ascii_whitespace,
+    _decode_input,
     _read_source_bytes,
     _read_source_text,
     _read_stream_bytes,
@@ -329,7 +329,7 @@ def _decode_base85(text: str, alphabet: str, codec: str, zero_shortcut: bool, le
     The decoder accumulates five-character quanta. ASCII85's `z` shortcut bypasses that path and writes a full zero
     block, but only when no partial quantum is already open.
     """
-    clean = _clean_input(text, lenient)
+    clean = _decode_input(text, lenient)
     out = BytesIO(b"")
     mut block = ""
     for index, ch in enumerate(clean):
@@ -351,11 +351,11 @@ def _decode_base85(text: str, alphabet: str, codec: str, zero_shortcut: bool, le
         return Err(_error(codec, "invalid_length", "base85 trailing quantum cannot contain exactly one character", len(clean) - 1))
     if len(block) > 1:
         block_len = len(block)
-        mut padded = block
-        while len(padded) < 5:
-            padded += alphabet[84:85]
+        while len(block) < 5:
+            block += alphabet[84:85]
         # RFC-style partial quanta are decoded by padding with the largest digit and emitting only the real bytes.
-        _write_bytes(out, _decode_base85_block(padded, alphabet, codec, len(clean) - block_len, block_len - 1)?, codec)?
+        tail = _decode_base85_block(block, alphabet, codec, len(clean) - block_len, block_len - 1)?
+        _write_bytes(out, tail, codec)?
     return Ok(out.getvalue())
 
 
@@ -417,19 +417,6 @@ def _strip_adobe_markers(text: str) -> str:
     if len(text) >= 4 and text[0:2] == "<~" and text[len(text) - 2:] == "~>":
         return text[2:len(text) - 2]
     return text
-
-
-def _clean_input(text: str, lenient: bool) -> str:
-    """
-    Return text unchanged for strict mode or without ASCII whitespace in lenient mode.
-    """
-    if not lenient:
-        return text
-    mut out = ""
-    for ch in text:
-        if not _is_ascii_whitespace(ch):
-            out += ch
-    return out
 
 
 def _byte(value: int) -> bytes:

@@ -1,0 +1,4 @@
+"""The counter's checked increment."""
+
+pub enum Step(int):
+    One = 1

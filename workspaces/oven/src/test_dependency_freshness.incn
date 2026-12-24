@@ -1,5 +1,7 @@
 """Dependency reuse contracts: a changed dependency artifact, worker or installed interface rekeys its consumers."""
 
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from publication import publish_binary
 from rust::std::fs import metadata, remove_dir_all, rename
 from rust::std::process import Command
 from rust::std::time import Instant
@@ -8,7 +10,7 @@ from std.encoding.hex import hexlify
 from std.hash import sha256
 from home_paths import home
 from std.json import JsonValue
-from std.primitives.crumb.values import Metadata, MetadataEntry
+from pub::internal_models_bindings import LibraryDesugarer
 from std.environ import get_or
 from files import json_text, make_directory, parse_json, read, read_bytes, read_json, remove
 from json_fields import required_items, required_text
@@ -31,12 +33,9 @@ from toolchain import (
 from compiler_facts import admit_fact, verified_fact, relocate_fact, fact_identity
 from unit_rust import add_extern, compile_library_unit, prepare_linked
 from unit_publication import admit_payload, import_publication, published_facts, published_identity, record_path, record_payload, verified_payload, relocate_payload
-from pub::internal_models.unit_admission import decode_unit_admission, encode_unit_admission
-from unit_freshness import ArtifactIdentities, artifact_files, record, fingerprint
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
-from engine_messages import Message, Stop
-from engine_wire import zero_id
+from pub::internal_models_bindings.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
+from unit_freshness import ArtifactIdentities, artifact_files, published_artifact_files, record, fingerprint
+from lowering_record_fixtures import stop_example_engine
 from freshness_fixtures import fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from dependency_freshness_archive import verify_archive_members
 from error_text import json_result
@@ -64,18 +63,17 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     assert rebuilt.key != first.key
     assert rebuilt.hashed == 0
     standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std")?
-    publish_manifest(standard_artifacts[1], "std", "standard package recompiled", Metadata.Null)?
+    publish_manifest(standard_artifacts[1], "std", "standard package recompiled")?
     record_payload(standard_artifacts[1], fingerprint(["rebuilt standard"])?)?
     recompiled = reconcile(scratch.path(), setup)?
     assert recompiled.key != rebuilt.key
     # A manifest that declares a vocabulary worker adds it to the artifact set; rewritten without one, it does not.
     standard = Path(setup.unit.loaves[1].dir)
     manifest = standard.joinpath("std.incnlib")
-    worker = Metadata.Map([MetadataEntry(key="artifact_kind", value=Metadata.Text("NativeWorker"))])
-    vocab = Metadata.Map([MetadataEntry(key="desugarer_artifact", value=worker)])
-    publish_manifest(manifest, "std", "standard package recompiled", vocab)?
+    worker = LibraryDesugarer(artifact_kind=Some("NativeWorker"))
+    publish_manifest(manifest, "std", "standard package recompiled", Some(worker))?
     assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std")?]
-    publish_manifest(manifest, "std", "standard package recompiled", Metadata.Null)?
+    publish_manifest(manifest, "std", "standard package recompiled")?
     assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std")?]
     write(manifest, "malformed manifest")?
     match artifact_files(standard, "std"):
@@ -259,7 +257,7 @@ model SemanticEditMatrix:
                 f"warm lowered modules: expected {scenario.expected_lowered_modules}, found {warm.counts.lowered_modules}",
             )
             phase_differences.append("lowering items: " + ", ".join(warm.counts.lowering_items))
-        self.stop_engine(project.joinpath("warm-store"))?
+        stop_example_engine(self.binary, project.joinpath("warm-store"))?
         target = project.joinpath("target")
         if not target.is_dir():
             return Err("warm build produced no target directory")
@@ -267,7 +265,7 @@ model SemanticEditMatrix:
         _ = io_result(target.copy(warm_target, true, false))?
         remove_dir_all(target.0).map_err((error) => str(error))?
         cold = self.build(scenario, project, MatrixBuildKind.Cold)?
-        self.stop_engine(project.joinpath("cold-store"))?
+        stop_example_engine(self.binary, project.joinpath("cold-store"))?
         for path in cold.artifacts.keys():
             if path not in warm.artifacts:
                 return Err(f"cold output {path} is absent from the incremental build")
@@ -346,23 +344,6 @@ model SemanticEditMatrix:
             ),
         )
 
-    def stop_engine(self, store: Path) -> Result[None, str]:
-        """Stop one disposable records service after its final matrix request has completed."""
-        mut identity = service_identity(store)?
-        identity.service_generation = service_generation(self.binary)?
-        mut channel = connect_with(store, identity, self.binary).map_err((error) => error.detail)?
-        channel
-            .send(zero_id(), Message.Stop(Stop(reason="semantic edit matrix row completed")))
-            .map_err((error) => error.detail)?
-        stopped = channel.receive().map_err((error) => error.detail)?
-        match stopped.message:
-            Message.Event(value) =>
-                if value.status != "Stopping":
-                    return Err(f"records service returned stop status {value.status}")
-            _ => return Err("records service did not acknowledge matrix stop")
-        _ = channel.transport.close()
-        return Ok(None)
-
     def artifact_digests(self, target: Path) -> Result[Dict[str, str], str]:
         """Hash compiler records and final artifacts, excluding mutable receipts and observations."""
         mut result: Dict[str, str] = {}
@@ -436,7 +417,7 @@ def comparable_matrix_output(relative: str) -> bool:
     if "/.products/" in "/" + relative:
         return relative.endswith(".incnitems") or relative.endswith(".incnfunction")
     if "/release/bin/" in "/" + relative:
-        return not relative.endswith(".oven-view")
+        return not relative.endswith(".oven-view") and not relative.endswith(".oven-unit")
     if not relative.startswith("incan/loaves/") or "/release/" not in relative:
         return false
     for suffix in [".rlib", ".incnlib", ".incnbody", ".incngraph", ".native.json", ".rustabi"]:
@@ -968,7 +949,8 @@ def verify_requested_loaf_roots(scratch: Path) -> Result[None, str]:
     directory = Path(unit.loaves[0].dir)
     closure = directory.joinpath("dep.native.json")
     write(closure, "{\"externs\":[[\"wanted\",\"libwanted.rlib\"],[\"private\",\"libprivate.rlib\"]]}")?
-    assert published_bindings(unit, setup.toolchain, ["wanted"])? == [directory.joinpath("libwanted.rlib").0]
+    offered = published_bindings(unit, setup.toolchain, ["wanted"])?
+    assert offered == [(closure, [directory.joinpath("libwanted.rlib").0])]
     assert published_bindings(unit, setup.toolchain, ["other"])? == []
     return Ok(None)
 
@@ -1019,15 +1001,13 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     mut setup = fixture(scratch)?
     attempts = scratch.joinpath("attempts")
     driver = Path(setup.toolchain.driver)
-    # Its manifest is a library header from the compiler's own publication writer.
-    header = scratch.joinpath("published-app.incnlib")
-    publish_manifest(header, "app", "published", Metadata.Null)?
+    # Its members are those one real compilation of a library of the same name published.
+    members = compiled_library_members(scratch)?
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\nset -eu\n"
     script += "[ \"$1\" = --resident ] && exit 1\n" + f"printf x >> '{attempts.0}'\n"
     script += "directory=${4%/*}\nmkdir -p \"$directory\"\n"
-    script += "for name in libapp.rlib app.incnlib app.incnbody app.native.json app.incngraph app.rustabi; do\n"
-    script += "printf published > \"$directory/$name\"\ndone\n"
-    script += f"cp '{header.0}' \"$directory/app.incnlib\"\n"
+    script += f"cp '{members.0}'/* \"$directory\"/\n"
+    script += "printf published > \"$directory/app.rustabi\"\n"
     write(driver, script)?
     make_executable(driver)?
     # 2. The completed stamp must include the cache that publication added.
@@ -1048,6 +1028,24 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     assert read(attempts)? == "xx"
     return Ok(None)
 
+def compiled_library_members(scratch: Path) -> Result[Path, str]:
+    """Compile a library named `app` once with the real compiler and copy every member it published."""
+    project = scratch.joinpath("real-library")
+    write(project.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    write(project.joinpath("src/lib.incn"), "\"\"\"A library.\"\"\"\n\n\npub def one() -> int:\n    return 1\n")?
+    store = scratch.joinpath("real-library-bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    built = Command.new(binary).args(["build", "."]).current_dir(project.0).env("INCAN_BAKERY", store.0).output()
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    output = built.map_err((error) => str(error))?
+    assert output.status.success(), decoded(output.stderr)
+    members = scratch.joinpath("real-library-members")
+    make_directory(members)?
+    for member in published_artifact_files(project.joinpath("target/incan/loaves/app/debug"), "app")?:
+        io_result(members.joinpath(member.name()).write_bytes(read_bytes(member)?))?
+    return Ok(members)
+
 def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) -> Result[None, str]:
     """A selected toolchain admits transported native, standard and registry payloads and refuses changed bytes."""
     verify_archive_members(scratch)?
@@ -1061,13 +1059,22 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     standard = directory.joinpath("loaves/standard/debug/libstandard.rlib")
     write(standard, read(original)?)?
     write(record_path(standard), read(record_path(original))?)?
-    registry = directory.joinpath("registry/libregistry.rlib")
+    digest = "aeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae"
+    identity = f"sha256:{digest}"
+    relative = f"entries/sha256-{digest}/artifacts/libregistry.rlib"
+    seed = scratch.joinpath("seed-registry")
+    registry = seed.joinpath(relative)
     write(registry, read(original)?)?
+    view = directory.joinpath("registry")
+    make_directory(view)?
+    io_result(view.joinpath("entries").symlink_to(seed.joinpath("entries")))?
+    selected_registry = JsonValue.object({
+        "path": JsonValue.string(relative),
+        "payload_digest": JsonValue.string(file_digest(original)?),
+    })
     write(
-        directory.joinpath("registry/closure.json"),
-        "{\"externs\":{\"registry producer\":{\"path\":\"libregistry.rlib\",\"payload_digest\":\"" + file_digest(
-            original,
-        )? + "\"}}}",
+        view.joinpath("closure.json"),
+        json_text(JsonValue.object({"externs": JsonValue.object({identity: selected_registry})}))?,
     )?
     document = JsonValue.object(
         {"schema": JsonValue.string("incan.toolchain/1"), "driver": JsonValue.string(toolchain.driver), "sysroot": JsonValue.string(
@@ -1091,7 +1098,9 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     verify_renamed_admission(scratch, original)?
     assert published_identity(copied)? == "runtime producer"
     assert published_identity(standard)? == "runtime producer"
-    assert published_identity(registry)? == "registry producer"
+    assert published_identity(view.joinpath(relative))? == identity
+    assert published_identity(registry)? == identity
+    assert not record_path(registry).exists()
     for payload in [copied, standard, registry]:
         write(payload, "changed payload")?
         match read_toolchain(directory):
@@ -1198,14 +1207,17 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
 
 def check_unit_admission(scratch: Path) -> Result[None, str]:
     """A refused, transported manifest keeps its proof through cache migration, import and a directory rename."""
+    empty = PayloadAdmission(identity="unit proof", payload="payload", observation="observation", provenance=[])
+    assert empty.facts == "" and empty.refusal == ""
     stage = scratch.joinpath("unit-cache-stage")
     manifest = stage.joinpath("fixture.incnlib")
     write(manifest, "fixture manifest")?
     digest = file_digest(manifest)?
-    write(stage.joinpath("fixture.incnfacts"), json_text(JsonValue.object({
-        "schema": JsonValue.string("incan.loaf-facts/1"), "manifest_digest": JsonValue.string(digest),
-        "semantic_facts": JsonValue.string("semantic proof"),
-    }))?)?
+    receipt = FactSetReceipt(
+        manifest_digest=digest, semantic_facts="semantic proof",
+        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
+    )
+    publish_binary(stage.joinpath("fixture.incnfacts"), receipt.encode()?)?
     record_payload(manifest, "unit proof", ["source owner"], "producer refused")?
     proof = verified_payload(manifest)?
     assert proof.refusal == "producer refused" and proof.facts == "semantic proof"

@@ -1,19 +1,19 @@
 """The public Crumb row API runs the Rust codec; the Incan codec is its measured twin, never a second route."""
 
 from rust::incan_std_primitives::crumb import RowRequest, twin_row_reads, twin_row_writes
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.descriptions import Description, DescriptionMode
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
-from crate.primitives.crumb.metadata_values import encode
-from crate.primitives.crumb.records import RowRecord
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
-from crate.primitives.crumb.row_reader import read_prefix, read_rows
-from crate.primitives.crumb.row_twin import read_twin_rows
-from crate.primitives.crumb.row_writer import write_rows
-from crate.primitives.crumb.types import AbsentPolicy
-from crate.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
-from crate.primitives.views import MappedFile
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.metadata_values import encode
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
+from loaf.primitives.crumb.row_reader import read_prefix, read_rows
+from loaf.primitives.crumb.row_twin import read_twin_rows
+from loaf.primitives.crumb.row_writer import write_rows
+from loaf.primitives.crumb.types import AbsentPolicy
+from loaf.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from loaf.primitives.views import MappedFile, MappedView
 
 
 def crumb_failure_message(error: CrumbError) -> str:
@@ -197,6 +197,119 @@ def test_native_budget_refusals_preserve_the_twins_primitive_cause() -> Result[N
                             assert actual.kind == expected.kind
                             assert actual.detail == expected.detail
     return Ok(None)
+
+
+def test_native_and_twin_refuse_every_short_allowance_alike() -> Result[None, str]:
+    """At the native route's exact allowance both readers admit; one byte, element or level short, both refuse alike."""
+    mut setup = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], setup).map_err(crumb_failure_message)?
+    for sealed in [false, true]:
+        envelope = write_rows([stored()], one_record(), registry, sealed, setup).map_err(crumb_failure_message)?
+        measured = admission(envelope, true, 1048576, 1048576).admit()
+        assert measured.admitted()
+        owner = MappedFile.owned(envelope)?
+        match owner.view(0, owner.len()):
+            None => return Err("missing test view")
+            Some(view) =>
+                depth = least_admitted_depth(envelope)?
+                bytes_used = measured.bytes_charged
+                elements_used = measured.elements_charged
+                rows = [
+                    (bytes_used, elements_used, depth, ""),
+                    (bytes_used - 1, elements_used, depth, "bytes"),
+                    (bytes_used, elements_used - 1, depth, "elements"),
+                    (bytes_used, elements_used, depth - 1, "depth"),
+                ]
+                for row in rows:
+                    bytes_left, elements_left, depth_left, cause = row
+                    mut native_budget = Budget
+                        .create(bytes=bytes_left, elements=elements_left, depth=depth_left)
+                        .map_err(crumb_failure_message)?
+                    mut twin_budget = Budget
+                        .create(bytes=bytes_left, elements=elements_left, depth=depth_left)
+                        .map_err(crumb_failure_message)?
+                    native = native_report(view, [], registry, native_budget)
+                    twin = twin_report(view, [], registry, twin_budget)
+                    if cause == "":
+                        assert native == "admitted", f"the native route refused its own exact allowance: {native}"
+                        assert twin == "admitted", f"the twin refused the native route's exact allowance: {twin}"
+                    else:
+                        assert native == twin, f"short {cause}: native {native}, twin {twin}"
+                        assert twin.startswith(f"limit_exceeded/{cause}@"), f"short {cause}: {twin}"
+    return Ok(None)
+
+
+def test_supplied_descriptions_cost_the_native_route_their_encoding() -> Result[None, str]:
+    """The native route also pays to D-encode a supplied description and reads it in canonical key order."""
+    mut setup = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], setup).map_err(crumb_failure_message)?
+    reference = Description(metadata=stored().metadata, mode=DescriptionMode.Reference)
+    envelope = write_rows([reference], one_record(), registry, false, setup).map_err(crumb_failure_message)?
+    owner = MappedFile.owned(envelope)?
+    match owner.view(0, owner.len()):
+        None => return Err("missing test view")
+        Some(view) =>
+            # `stored()` lists its properties out of canonical key order.
+            mut native_budget = elements_allowance(1048576)?
+            mut twin_budget = elements_allowance(1048576)?
+            assert native_report(view, [stored()], registry, native_budget) == "admitted"
+            assert twin_report(view, [stored()], registry, twin_budget) == "admitted"
+            native_bytes, native_left = native_budget.codec_allowance()
+            twin_bytes, twin_left = twin_budget.codec_allowance()
+            native_used = 1048576 - native_left
+            twin_used = 1048576 - twin_left
+            mut encoding = elements_allowance(1048576)?
+            encoding.charge_elements(1).map_err(crumb_failure_message)?
+            encode(stored().metadata, encoding).map_err(crumb_failure_message)?
+            encoding_bytes, encoding_left = encoding.codec_allowance()
+            # The route charges the encoding; canonical key order costs its codec three more property scans.
+            assert native_used - twin_used == (1048576 - encoding_left) + 3
+            assert (native_used, twin_used) == (441, 326)
+            mut native_short = elements_allowance(440)?
+            mut twin_at_native_short = elements_allowance(440)?
+            assert native_report(view, [stored()], registry, native_short) == "limit_exceeded/elements@56"
+            assert twin_report(view, [stored()], registry, twin_at_native_short) == "admitted"
+            mut native_at_twin_short = elements_allowance(325)?
+            mut twin_short = elements_allowance(325)?
+            assert native_report(view, [stored()], registry, native_at_twin_short) == "limit_exceeded/elements@9"
+            assert twin_report(view, [stored()], registry, twin_short) == "limit_exceeded/elements@56"
+    return Ok(None)
+
+
+def elements_allowance(elements: int) -> Result[Budget, str]:
+    """A generous byte and depth allowance with this many elements."""
+    return Budget.create(bytes=1048576, elements=elements, depth=64).map_err(crumb_failure_message)
+
+
+def least_admitted_depth(envelope: bytes) -> Result[int, str]:
+    """The smallest nesting allowance the native entry admits this envelope with."""
+    for depth in range(1, 65):
+        mut request = RowRequest.new(envelope, false, true)
+        request.allow(1048576, 1048576, depth)
+        if request.admit().admitted():
+            return Ok(depth)
+    return Err("the envelope needs more than 64 levels")
+
+
+def native_report(view: MappedView, supplied: list[Description], registry: KindRegistry, mut budget: Budget) -> str:
+    """What the public native route reports for this allowance."""
+    match read_rows(view, supplied, registry, false, budget):
+        Ok(_) => return "admitted"
+        Err(error) => return refusal_report(error)
+
+
+def twin_report(view: MappedView, supplied: list[Description], registry: KindRegistry, mut budget: Budget) -> str:
+    """What the Incan twin reports for this allowance."""
+    match read_twin_rows(view, supplied, registry, false, budget):
+        Ok(_) => return "admitted"
+        Err(error) => return refusal_report(error)
+
+
+def refusal_report(refused: BinaryError) -> str:
+    """A refusal's kind, primitive cause and offset; equal reports mean the same refusal at the same position."""
+    match refused.cause:
+        None => return f"{refused.kind.value()}@{refused.offset}"
+        Some(cause) => return f"{refused.kind.value()}/{cause.detail}@{refused.offset}"
 
 
 def test_the_native_entry_admits_a_supplied_description_by_its_d_encoding() -> Result[None, str]:

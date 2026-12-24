@@ -38,6 +38,16 @@ pub(crate) enum CheckedCallTarget<'a> {
 }
 
 impl TypeCheckInfo {
+    /// Release facts consumed by this module's Body IR construction. Cross-module settlement reads its loans
+    /// and overlapping call targets. Dependency refusals can still point at an exact checked source reference.
+    pub fn release_body_ir_facts(&mut self) {
+        let facts = std::mem::take(self);
+        self.protocols.explicit_input_flow = facts.protocols.explicit_input_flow;
+        self.protocols.call_input_overlaps = facts.protocols.call_input_overlaps;
+        self.references.resolved_identities = facts.references.resolved_identities;
+        self.calls.body_ir_call_result_types = facts.calls.body_ir_call_result_types;
+    }
+
     /// Expose the checked call shape independently of whether the source wrote brackets.
     pub(crate) fn checked_expr_call_target<'a>(&self, expression: &'a Expr) -> Option<CheckedCallTarget<'a>> {
         match expression {
@@ -67,7 +77,9 @@ mod binding_facts;
 mod c_abi_facts;
 mod call_facts;
 mod declaration_artifacts;
+mod expression_type_identities;
 mod fact_accessors;
+mod owned_facts;
 mod registry_and_layout_facts;
 mod rust_interop_facts;
 mod semantic_artifacts;
@@ -91,11 +103,14 @@ pub use call_facts::{
     FixedUnpackPlan, IdentKind, IsInstanceTargetInfo, ProtocolArtifacts, ProtocolIterationInfo, ResolvedMethodCall,
     ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustMethodTraitImportUse, RustTraitImportInfo,
 };
+pub(crate) use declaration_artifacts::MethodReadDecorator;
 pub use declaration_artifacts::{
     BodyIrCheckedTraitAdoption, BodyIrClassInheritance, BodyIrDecoratorApplication, BodyIrDecoratorStaticReceiver,
     BodyIrDerivedMethod, CapabilityDeclarationInfo, CheckedSourceBinding, DeclarationArtifacts,
     MethodDecoratorReceiverRole, MethodDecoratorReceiverSlot, ProviderOperationDeclarationInfo,
 };
+pub use expression_type_identities::ExpressionTypeIdentities;
+pub(in crate::typechecker) use owned_facts::{OwnedFact, OwnedFacts};
 pub use registry_and_layout_facts::{
     ClassFieldDefaultInfo, ClassFieldLayoutInfo, ClassLayoutInfo, ImportedRegistryDefinitionInfo,
     NewtypeConstructionInfo, RegistryArtifacts, RegistryDefinitionInfo, RegistryDescriptionInfo,
@@ -108,7 +123,7 @@ pub use rust_interop_facts::{
 };
 pub(crate) use semantic_artifacts::{BodyIrEmptyCollectionRequirement, BodyIrOpenCall, BodyIrOpenValue};
 pub use semantic_artifacts::{
-    ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
+    BoundMethodValue, ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
 };
 use semantic_facts::callable_param_needs_boundary_snapshot;
 pub(in crate::typechecker) use semantic_facts::semantic_callable_param_from_resolved;
@@ -142,7 +157,7 @@ pub struct TypeCheckInfo {
     pub(crate) body_ir_baseline_inputs: Option<super::BodyIrBaselineInputs>,
     /// Complete accepted scalar bodies selected before checking, consumed only by the native Body IR bridge.
     /// Inspection never installs products, so semantic graph generation always retains full current source facts.
-    pub(crate) reused_callable_bodies: BTreeMap<Span, incan_semantics_core::body_ir::Body>,
+    pub(crate) reused_callable_bodies: BTreeMap<Span, SelectedCallableBody>,
     /// Physical function scope required by retained scalar lexical identities; absence means no lexical bindings.
     pub(crate) reused_callable_scopes: BTreeMap<Span, Option<usize>>,
     /// Exact parameter ownership retained beside reused scalar bodies for subsequent product publication.
@@ -204,19 +219,19 @@ impl Clone for BodyIrIdentityBases {
 
 impl BodyIrIdentityBases {
     /// The retained bindings ordinary callable bodies start from, built by `build` on first use.
-    pub(crate) fn retained(
+    pub(crate) fn retained<T: Into<incan_semantics_core::body_ir::IdentityScope>>(
         &self,
-        build: impl FnOnce() -> BTreeMap<String, CanonicalSymbolId>,
+        build: impl FnOnce() -> T,
     ) -> &incan_semantics_core::body_ir::SharedIdentities {
-        self.retained.get_or_init(|| std::sync::Arc::new(build()))
+        self.retained.get_or_init(|| std::sync::Arc::new(build().into()))
     }
 
     /// The declared bindings property, partial and default bodies start from, built by `build` on first use.
-    pub(crate) fn declared(
+    pub(crate) fn declared<T: Into<incan_semantics_core::body_ir::IdentityScope>>(
         &self,
-        build: impl FnOnce() -> BTreeMap<String, CanonicalSymbolId>,
+        build: impl FnOnce() -> T,
     ) -> &incan_semantics_core::body_ir::SharedIdentities {
-        self.declared.get_or_init(|| std::sync::Arc::new(build()))
+        self.declared.get_or_init(|| std::sync::Arc::new(build().into()))
     }
 }
 
@@ -263,6 +278,7 @@ pub(crate) struct CallSiteFacts {
     checked_rust_function_value: Option<RustCheckedCall>,
     body_ir_reexport_call: Option<BodyIrReexportCallInfo>,
     body_ir_string_slice_member: Option<CanonicalSymbolId>,
+    body_ir_stored_callable_field: Option<CanonicalSymbolId>,
     inferred_constructor_type: Option<ResolvedType>,
     inferred_call_result_type: Option<ResolvedType>,
     method_call: Option<ResolvedMethodCall>,
@@ -282,4 +298,17 @@ pub(crate) struct CallSiteFacts {
     body_ir_self_method_result_type: Option<ResolvedType>,
     body_ir_self_method_params: Option<Vec<CallableParam>>,
     body_ir_inferred_method_identity: Option<CanonicalSymbolId>,
+}
+
+/// An admitted source body and the producer's meaning of those exact checked bytes. Both retire together when
+/// checking rejects the selected owner; representation passes must preserve selected bodies before lowering.
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedCallableBody {
+    /// The complete accepted source frame; representation passes must preserve it.
+    pub(crate) body: incan_semantics_core::body_ir::Body,
+    /// The producer's docstring-free checked meaning, absent in older graph frames.
+    pub(crate) meaning: Option<String>,
+    /// The same owner's final native meaning and exact prepared scope, admitted with its physical inputs.
+    pub(crate) native_meaning:
+        Option<std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
 }

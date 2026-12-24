@@ -233,7 +233,7 @@ fn native_checked_type_unchecked(ty: &CheckedType) -> Result<IncanType, String> 
             pointee: Box::new(first(pointee)?),
         },
         CheckedType::NativeCChar => IncanType::NativeCChar,
-        CheckedType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?),
+        CheckedType::Trait(identity) => IncanType::Trait(native_canonical_symbol_id(identity)?.into()),
     })
 }
 
@@ -441,9 +441,59 @@ fn source_module_identity(path: &[String]) -> String {
     path.join("::")
 }
 
-/// Compare a plan-owned record fact with a native checked type through the explicit reverse adapter.
+/// Compare a plan-owned record fact with a native checked type in place, so a lookup restores no fact it passes over. A
+/// fact that matches is still validated.
 pub fn checked_type_matches_native(authored: &CheckedType, native: &IncanType) -> Result<bool, String> {
-    Ok(native_checked_type(authored)? == *native)
+    if !restores_to(authored, native)? {
+        return Ok(false);
+    }
+    if !valid_checked_type(authored) {
+        return Err("invalid authored checked type".into());
+    }
+    Ok(true)
+}
+
+/// Whether `authored` restores to exactly `native`, compared without restoring the composite alternatives.
+fn restores_to(authored: &CheckedType, native: &IncanType) -> Result<bool, String> {
+    let every = |authored: &[CheckedType], native: &[IncanType]| -> Result<bool, String> {
+        if authored.len() != native.len() {
+            return Ok(false);
+        }
+        for (authored, native) in authored.iter().zip(native) {
+            if !restores_to(authored, native)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let inner = |authored: &[CheckedType], native: &IncanType| {
+        restores_to(authored.first().ok_or("invalid authored checked type")?, native)
+    };
+    match (authored, native) {
+        (CheckedType::Named(name), IncanType::Named(native))
+        | (CheckedType::TypeVar(name), IncanType::TypeVar(native))
+        | (CheckedType::RustInteropPath(name), IncanType::RustInteropPath(native)) => Ok(name == native),
+        (CheckedType::Generic(base, arguments), IncanType::Generic { base: native, args }) => {
+            Ok(base == native && every(arguments, args)?)
+        }
+        (CheckedType::Tuple(elements), IncanType::Tuple(native)) => every(elements, native),
+        (CheckedType::Ref(referent), IncanType::Ref(native))
+        | (CheckedType::RefMut(referent), IncanType::RefMut(native))
+        | (CheckedType::TypeToken(referent), IncanType::TypeToken(native)) => inner(referent, native),
+        (
+            CheckedType::Named(_)
+            | CheckedType::TypeVar(_)
+            | CheckedType::RustInteropPath(_)
+            | CheckedType::Generic(..)
+            | CheckedType::Tuple(_)
+            | CheckedType::Ref(_)
+            | CheckedType::RefMut(_)
+            | CheckedType::TypeToken(_),
+            _,
+        ) => Ok(false),
+        // The rest are scalars, which restore without allocation, and rare callable, trait and native storage types.
+        _ => Ok(native_checked_type_unchecked(authored)? == *native),
+    }
 }
 
 /// Compare an optional plan semantic key with one native carrier without display reconstruction.

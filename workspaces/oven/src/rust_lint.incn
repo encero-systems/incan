@@ -12,20 +12,19 @@ generation is mixed, so the edit never refuses the lint. `build` refuses the sam
 """
 
 from rust::std::process import Command
+from rust_macro_compiler import capture_rust_compiler
 from std.fs import Path
 from intake import read_project
-from loaf_local_graph import LocalDemand, LocalFacet, local_facets
+from loaf_local_graph import LocalDemand, LocalFacet
 from rust_activation import DependencyDomain
-from rust_build import BuiltUnit, RustBuild, ordered, prepared_build, rust_output
+from rust_build import BuiltUnit, RustBuild, prepared_build, rust_output
+from rust_caller_plan import plan_callers
 from rust_manifest import RustFacet, package_environment, rust_facet
+from rust_release_pin import RUST_LINT_COMPONENT, RUST_RELEASE
 from rust_target import decoded, target_configuration
-from rust_units import build_rust, library_compile_arguments
+from rust_units import build_rust, caller_graph, library_compile_arguments
 from rust_unit_receipts import read_receipt
 from error_text import intake_result
-
-# How to install the clippy the pinned toolchain needs, named when it is missing.
-const CLIPPY_INSTALL: str = "rustup component add --toolchain 1.98.0 clippy"
-
 
 pub def missing_clippy(clippy: Path) -> str:
     """
@@ -35,7 +34,8 @@ pub def missing_clippy(clippy: Path) -> str:
     """
     missing = f"no clippy in the pinned Rust toolchain: {clippy.0} does not exist"
     note = "  = note: an installed toolchain uses the copy of the pinned Rust toolchain it took when it was installed"
-    hint = f"  = hint: run `{CLIPPY_INSTALL}`, then install the toolchain again with `incan toolchain install ARCHIVE`"
+    install = f"rustup component add --toolchain {RUST_RELEASE} {RUST_LINT_COMPONENT}"
+    hint = f"  = hint: run `{install}`, then install the toolchain again with `incan toolchain install ARCHIVE`"
     return f"{missing}\n{note}\n{hint}"
 
 
@@ -109,7 +109,8 @@ def built_facets(
         defaults=request.default_features,
         all_features=request.all_features,
     )
-    facets = ordered(local_facets(demand, configuration, request.substitutes, request.manifests)?)?
+    facets = caller_graph(demand, configuration, request)?
+    callers = plan_callers(facets)?
     recorded = read_receipt(output.joinpath("units.json"))?
     mut built: Dict[str, BuiltUnit] = {}
     mut search: list[str] = []
@@ -119,7 +120,7 @@ def built_facets(
             unit = recorded[declared.crate_name]
             built[facet.key()] = unit
             search = search + [unit.directory] + unit.search
-    return Ok((facets, built, search))
+    return Ok(([callers.select(facet) for facet in facets], built, search))
 
 
 def lint_library(
@@ -159,17 +160,22 @@ def lint_library(
     mut command = Command.new(clippy.0)
     for argument in arguments:
         command.arg(argument)
-    environment = package_environment(facet.project, declared, declared.crate_name)
+    mut environment = package_environment(facet.project, declared, declared.crate_name)
+    if declared.library_unstable():
+        environment["RUSTC_BOOTSTRAP"] = "1"
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
-    command.env_remove("RUSTC_BOOTSTRAP")
-    match command.output():
+    if not declared.library_unstable():
+        command.env_remove("RUSTC_BOOTSTRAP")
+    match capture_rust_compiler(command, clippy.0, arguments, environment, declared.crate_name, request.toolchain):
         Err(error) => return Err(f"cannot run {clippy.0}: {error}")
         Ok(result) =>
+            if not result.exited():
+                return Err(f"Clippy interrupted for {declared.crate_name} ({result.terminal.describe()})")
             text = decoded(result.stderr)
             warnings, reported = finding_counts(text)
             mut errors = reported.clone()
-            if not result.status.success() and errors == 0:
+            if not result.terminal.succeeded() and errors == 0:
                 errors = 1
             return Ok(
                 LintReport(

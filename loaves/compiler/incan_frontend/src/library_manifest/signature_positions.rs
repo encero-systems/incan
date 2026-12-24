@@ -1,18 +1,47 @@
 //! Source locations beside a declaration's canonical checked signature.
 
+use incan_semantics_core::HirSourceSpan;
+pub(super) use internal_models_native::library_fact_values::strip_source_positions as strip;
 use internal_models_native::library_fact_values::{
-    Metadata, MetadataEntry, encode_embedded, project, read_embedded, restore,
+    Metadata, MetadataEntry, encode_embedded, project, read_embedded, restore, source_position_field,
+};
+use internal_models_native::library_signature_positions::{
+    self, AuthoredSource, MemberPosition, MemberStep, SignaturePositions,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
-/// Store the signature once. A sparse overlay follows only branches with source locations.
-pub(super) fn split<T: Serialize>(signature: &T) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+/// Keep the signature and its optional authored member positions under independently typed publications.
+pub(super) fn split<T: Serialize>(
+    signature: &T,
+    source: Option<&AuthoredSource>,
+) -> Result<(Vec<u8>, Vec<MemberPosition>), String> {
     let mut fields = project(signature)?;
     strip_documentation(&mut fields);
-    let locations = take_positions(&mut fields)
-        .map(|value| encode_embedded(&value))
-        .transpose()?;
-    Ok((encode_embedded(&fields)?, locations))
+    let mut positions = Vec::new();
+    if source.is_some() {
+        take_positions(&mut fields, &mut Vec::new(), &mut positions)?;
+        positions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    }
+    Ok((encode_embedded(&fields)?, positions))
+}
+
+/// Bind the sparse members to the key and the authored file the checker verified for it.
+pub(super) fn encode_positions(
+    members: Vec<MemberPosition>,
+    declaration: &str,
+    source: Option<&AuthoredSource>,
+) -> Result<Option<Vec<u8>>, String> {
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let source = source.ok_or("signature positions need an authored source receipt")?;
+    library_signature_positions::encode(SignaturePositions {
+        declaration: declaration.to_owned(),
+        source: source.clone(),
+        members,
+    })
+    .map(Some)
 }
 
 /// Keep authored documentation in its own records, including for declarations added to the install directory.
@@ -32,31 +61,25 @@ fn strip_documentation(value: &mut Metadata) {
     }
 }
 
-/// Move the sparse source locations into their selected signature before restoring the checked type.
-pub(super) fn decode<T: DeserializeOwned>(signature: Vec<u8>, locations: Option<Vec<u8>>) -> Result<T, String> {
-    let mut fields = read_embedded(signature)?;
-    if let Some(locations) = locations {
-        apply_positions(&mut fields, read_embedded(locations)?)?;
-    }
-    restore(fields)
-}
+/// The checked API's authored type spellings. They are presentation, like a docstring, and never a compile fact.
+const PRESENTATION_SPELLINGS: [&str; 2] = ["return_surface_type_name", "target_surface_type_name"];
 
-/// Remove source locations in place while preserving all fields needed for semantics.
-pub(super) fn strip(value: &mut Metadata) -> bool {
+/// Remove the authored type spellings of return types and alias targets in place, at any depth.
+pub(super) fn strip_presentation_spellings(value: &mut Metadata) -> bool {
     match value {
         Metadata::Map(fields) => {
             let original = fields.len();
-            fields.retain(|field| !position(&field.key, &field.value));
+            fields.retain(|field| !PRESENTATION_SPELLINGS.contains(&field.key.as_str()));
             let mut changed = original != fields.len();
             for field in fields {
-                changed |= strip(&mut field.value);
+                changed |= strip_presentation_spellings(&mut field.value);
             }
             changed
         }
         Metadata::List(items) => {
             let mut changed = false;
             for item in items {
-                changed |= strip(item);
+                changed |= strip_presentation_spellings(item);
             }
             changed
         }
@@ -64,78 +87,113 @@ pub(super) fn strip(value: &mut Metadata) -> bool {
     }
 }
 
-/// Move source locations out of the selected value without duplicating signature fields.
-fn take_positions(value: &mut Metadata) -> Option<Metadata> {
+/// Restore authored positions only from the typed receipt of the selected declaration.
+pub(super) fn decode<T: DeserializeOwned>(
+    signature: Vec<u8>,
+    positions: Option<Vec<u8>>,
+    declaration: &str,
+) -> Result<T, String> {
+    if internal_models_native::library_checked_signature::is_typed(&signature) {
+        return super::checked_signature::restore(&signature, positions.as_deref(), declaration);
+    }
+    let mut fields = read_embedded(signature)?;
+    if let Some(positions) = positions {
+        for member in library_signature_positions::decode(&positions, declaration)? {
+            apply_position(&mut fields, &member.path, member.span)?;
+        }
+    }
+    restore(fields)
+}
+
+/// Move source locations out of the selected value while recording only field identities and list ordinals.
+fn take_positions(
+    value: &mut Metadata,
+    path: &mut Vec<MemberStep>,
+    positions: &mut Vec<MemberPosition>,
+) -> Result<(), String> {
     match value {
         Metadata::Map(fields) => {
-            let mut locations = fields
-                .extract_if(.., |field| position(&field.key, &field.value))
-                .collect::<Vec<_>>();
-            locations.extend(fields.iter_mut().filter_map(|field| {
-                let value = take_positions(&mut field.value)?;
-                Some(MetadataEntry {
-                    key: field.key.clone(),
-                    value,
-                })
-            }));
-            (!locations.is_empty()).then_some(Metadata::Map(locations))
+            for field in fields.extract_if(.., |field| source_position_field(&field.key, &field.value)) {
+                let key = span_field(&field.key)?;
+                path.push(MemberStep::Field(key));
+                positions.push(MemberPosition {
+                    path: path.clone(),
+                    span: restore::<Option<HirSourceSpan>>(field.value)?,
+                });
+                path.pop();
+            }
+            for field in fields {
+                path.push(MemberStep::Field(field_identity(&field.key)));
+                take_positions(&mut field.value, path, positions)?;
+                path.pop();
+            }
         }
         Metadata::List(items) => {
-            let locations = items
+            for (index, item) in items.iter_mut().enumerate() {
+                path.push(MemberStep::Index(
+                    u32::try_from(index).map_err(|error| error.to_string())?,
+                ));
+                take_positions(item, path, positions)?;
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Restore an anchor only into its selected member and only as a previously removed source field.
+fn apply_position(value: &mut Metadata, path: &[MemberStep], span: Option<HirSourceSpan>) -> Result<(), String> {
+    match (value, path) {
+        (Metadata::Map(fields), [MemberStep::Field(identity)]) => {
+            let field = ["span", "declaration_span", "anchor"]
+                .into_iter()
+                .find(|key| field_identity(key) == *identity)
+                .ok_or("unregistered declaration span field")?;
+            if fields.iter().any(|entry| field_identity(&entry.key) == *identity) {
+                return Err("authored span would replace a signature field".into());
+            }
+            fields.push(MetadataEntry {
+                key: field.to_owned(),
+                value: project(&span)?,
+            });
+            Ok(())
+        }
+        (Metadata::Map(fields), [MemberStep::Field(identity), rest @ ..]) => {
+            let mut selected = fields
                 .iter_mut()
-                .enumerate()
-                .filter_map(|(slot, item)| {
-                    let value = take_positions(item)?;
-                    Some(Metadata::List(vec![Metadata::Integer(slot as i128), value]))
-                })
-                .collect::<Vec<_>>();
-            (!locations.is_empty()).then_some(Metadata::List(locations))
+                .filter(|entry| field_identity(&entry.key) == *identity);
+            let field = selected.next().ok_or("authored span member was not selected")?;
+            if selected.next().is_some() {
+                return Err("authored span selected an ambiguous signature field".into());
+            }
+            apply_position(&mut field.value, rest, span)
         }
-        _ => None,
+        (Metadata::List(items), [MemberStep::Index(index), rest @ ..]) => {
+            let index = usize::try_from(*index).map_err(|error| error.to_string())?;
+            let item = items.get_mut(index).ok_or("authored span ordinal is out of bounds")?;
+            apply_position(item, rest, span)
+        }
+        _ => Err("authored span path does not match the selected signature".into()),
     }
 }
 
-/// Restore only admitted locations. The overlay cannot replace any canonical field or add compile facts.
-fn apply_positions(value: &mut Metadata, locations: Metadata) -> Result<(), String> {
-    match (value, locations) {
-        (Metadata::Map(fields), Metadata::Map(locations)) => {
-            for field in locations {
-                if let Some(existing) = fields.iter_mut().find(|existing| existing.key == field.key) {
-                    apply_positions(&mut existing.value, field.value)?;
-                } else if position(&field.key, &field.value) {
-                    fields.push(field);
-                } else {
-                    return Err(format!("invalid source locations field `{}`", field.key));
-                }
-            }
-            Ok(())
-        }
-        (Metadata::List(items), Metadata::List(locations)) => {
-            let mut previous = None;
-            for location in locations {
-                let Metadata::List(parts) = location else {
-                    return Err("invalid source locations list entry".into());
-                };
-                let Ok([Metadata::Integer(slot), delta]) = <[Metadata; 2]>::try_from(parts) else {
-                    return Err("invalid source locations list entry".into());
-                };
-                let slot = usize::try_from(slot).map_err(|error| error.to_string())?;
-                let item = items
-                    .get_mut(slot)
-                    .filter(|_| previous.is_none_or(|value| slot > value))
-                    .ok_or("source locations slots must be in bounds and increasing")?;
-                apply_positions(item, delta)?;
-                previous = Some(slot);
-            }
-            Ok(())
-        }
-        _ => Err("source locations do not match the selected signature".into()),
+/// Span leaves are an explicit subset of the checked API and its stable identities.
+fn span_field(name: &str) -> Result<u64, String> {
+    if matches!(name, "span" | "declaration_span" | "anchor") {
+        Ok(field_identity(name))
+    } else {
+        Err(format!("unregistered declaration span field: {name}"))
     }
 }
 
-/// The metadata fields the checked API uses for source coordinates.
-fn position(key: &str, value: &Metadata) -> bool {
-    matches!(key, "span" | "declaration_span")
-        || matches!(value, Metadata::Map(fields) if fields.len() == 3
-            && ["start", "end", "expansion"].iter().all(|key| fields.iter().any(|field| field.key == *key)))
+/// Derive the scoped, stable field identifier used by authored member paths.
+fn field_identity(name: &str) -> u64 {
+    let mut digest = Sha256::new();
+    digest.update(b"incan.signature-member/1\0");
+    digest.update(name.as_bytes());
+    let bytes = digest.finalize();
+    let mut prefix = [0; 8];
+    prefix.copy_from_slice(&bytes[..8]);
+    u64::from_be_bytes(prefix)
 }

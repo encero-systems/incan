@@ -6,6 +6,7 @@
 use crate::ast::Span;
 
 use crate::diagnostics::CompileError;
+use crate::diagnostics::stable::BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE;
 use crate::source_security::{bidirectional_control_name, unicode_scalar_escape};
 
 /// Lexical context containing a refused bidirectional control.
@@ -38,7 +39,12 @@ pub fn bidirectional_control_in_source(
     )
     .with_primary_label(format!("{escape} ({name})"))
     .with_hint(hint)
-    .with_stable_code("INCAN-P0101")
+    .with_stable_code(BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE)
+}
+
+/// Whether a lexer refusal applies to all authored source, including claimed foreign fragments.
+pub(crate) fn applies_in_embedded_fragments(error: &CompileError) -> bool {
+    error.stable_code() == Some(BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE)
 }
 
 /// Refuse one malformed `\u{...}` scalar escape at its complete authored spelling.
@@ -179,8 +185,16 @@ pub fn decorator_path_expected(span: Span) -> CompileError {
     CompileError::syntax("Expected decorator path after '@'".to_string(), span)
 }
 
-pub fn import_path_expected_separator_after_crate(span: Span) -> CompileError {
-    CompileError::syntax("Expected '::' or '.' after 'crate'".to_string(), span)
+/// Refuse the retired Incan import root and spell the source-root path the author can use instead.
+pub fn retired_source_import_root(span: Span, path: Option<&str>) -> CompileError {
+    use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+
+    let replacement = path.map_or_else(
+        || format!("{LOAF_IMPORT_ROOT}."),
+        |path| format!("{LOAF_IMPORT_ROOT}.{path}"),
+    );
+    CompileError::syntax("`crate` is no longer an Incan import root".to_owned(), span)
+        .with_hint(format!("Use `{replacement}` to import from the source root"))
 }
 
 pub fn import_path_expected_separator_after_super(span: Span) -> CompileError {

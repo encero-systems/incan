@@ -1,14 +1,18 @@
 //! Callee signatures, generator and closure calls, and terminator validation.
 
 use super::{
-    BinaryOp, Callee, CalleeKind, DeriveId, Function, Leaf, ListLeaf, Operand, OperandKind, Plan, PlanError, PlanType,
-    Projection, Scalar, TerminatorKind, callable_object_signature, checked_list_leaf_type, derives, edge,
-    enum_declaration, identifier, invalid, model, operand, place, require, scalar, sized_integer, span, unwind,
-    validate_model_type, writable_tuple_place,
+    BinaryOp, Callee, CalleeKind, DeclarationInputs, DeriveId, Function, Leaf, ListLeaf, Operand, OperandKind,
+    PlanError, PlanType, Projection, Scalar, TerminatorKind, callable_object_signature, checked_list_leaf_type,
+    derives, edge, enum_declaration, identifier, invalid, invalid_declaration, model, operand, place, require, scalar,
+    sized_integer, span, unwind, validate_model_type, writable_tuple_place,
 };
 
 /// Resolve a function reference against source-named declarations before invoking rustc.
-pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+pub(super) fn signature(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    callee: &Callee,
+) -> Result<(Vec<Scalar>, Scalar), PlanError> {
     span(&callee.span)?;
     match &callee.kind {
         CalleeKind::InstallPanicHook(signature) => {
@@ -43,6 +47,7 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
         | CalleeKind::CallClosureOnce(_)
         | CalleeKind::CallBorrowingClosure(_)
         | CalleeKind::CallExclusiveClosure(_)
+        | CalleeKind::CallLendingClosure(_)
         | CalleeKind::CloneClosure(_)
         | CalleeKind::ClosureBody(..)
         | CalleeKind::ClosureBodyOnce(..)
@@ -57,9 +62,18 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
                 .ok_or_else(|| invalid(function, "local callable has no result type"))?;
             Ok((signature, result))
         }
-        CalleeKind::FieldMetadata(owner, info) => {
-            Ok((Vec::new(), scalar(&crate::field_metadata::result(plan, *owner, *info)?)))
-        }
+        CalleeKind::ShapeMetadata(name, carrier, _) => Ok((
+            Vec::new(),
+            scalar(&crate::shape_metadata::result(
+                (plan.models, plan.enums),
+                name,
+                *carrier,
+            )?),
+        )),
+        CalleeKind::FieldMetadata(owner, info) => Ok((
+            Vec::new(),
+            scalar(&crate::field_metadata::result(plan.models, *owner, *info)?),
+        )),
         CalleeKind::StaticLoad(_)
         | CalleeKind::StaticStore(_)
         | CalleeKind::StaticForce(_)
@@ -88,19 +102,22 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
 /// A static cell's load, store or forcing, its module's completion markers, and a computed or linked static's method:
 /// each takes the cell's or method's declared types, and a module marker requires the module's first computed cell.
 fn static_callee_signature(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     callee: &Callee,
 ) -> Result<(Vec<Scalar>, Scalar), PlanError> {
     match &callee.kind {
-        CalleeKind::StaticLoad(slot) => Ok((Vec::new(), scalar(&crate::statics::cell(plan, *slot)?.ty))),
-        CalleeKind::StaticStore(slot) => Ok((vec![scalar(&crate::statics::cell(plan, *slot)?.ty)], Scalar::Unit)),
+        CalleeKind::StaticLoad(slot) => Ok((Vec::new(), scalar(&crate::statics::cell(plan.statics, *slot)?.ty))),
+        CalleeKind::StaticStore(slot) => Ok((
+            vec![scalar(&crate::statics::cell(plan.statics, *slot)?.ty)],
+            Scalar::Unit,
+        )),
         CalleeKind::StaticForce(slot) => {
-            crate::statics::cell(plan, *slot)?;
+            crate::statics::cell(plan.statics, *slot)?;
             Ok((Vec::new(), Scalar::Unit))
         }
         CalleeKind::ModuleInitialized(slot) | CalleeKind::ModuleComplete(slot) => {
-            if !crate::statics::cell(plan, *slot)?.module_completion {
+            if !crate::statics::cell(plan.statics, *slot)?.module_completion {
                 return Err(invalid(function, "module completion requires its first computed cell"));
             }
             let result = if matches!(callee.kind, CalleeKind::ModuleInitialized(_)) {
@@ -119,7 +136,7 @@ fn static_callee_signature(
                     .skip(1)
                     .map(|parameter| scalar(&parameter.ty))
                     .collect(),
-                scalar(&method.return_type),
+                scalar(method.return_type),
             ))
         }
         CalleeKind::LinkedStaticMethod(path, name) => {
@@ -131,7 +148,7 @@ fn static_callee_signature(
                     .skip(1)
                     .map(|parameter| scalar(&parameter.ty))
                     .collect(),
-                scalar(&method.return_type),
+                scalar(method.return_type),
             ))
         }
         _ => Err(invalid(function, "callee is not a static cell operation")),
@@ -139,17 +156,23 @@ fn static_callee_signature(
 }
 
 /// Require the exact callable receiver and its packed argument tuple, or the constructor's capture parameters.
-fn callable_signature(plan: &Plan, function: &Function, callee: &Callee) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+fn callable_signature(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    callee: &Callee,
+) -> Result<(Vec<Scalar>, Scalar), PlanError> {
     match &callee.kind {
         CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
         CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
-        CalleeKind::CallBorrowingClosure(signature) | CalleeKind::CallExclusiveClosure(signature) => {
+        CalleeKind::CallBorrowingClosure(signature)
+        | CalleeKind::CallExclusiveClosure(signature)
+        | CalleeKind::CallLendingClosure(signature) => {
             let (mut inputs, result) = closure_call_signature(function, signature, false)?;
             let receiver = signature.iter().map(scalar).collect();
-            inputs[0] = if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_)) {
-                Scalar::ExclusiveClosureRef(receiver)
-            } else {
-                Scalar::BorrowingClosureRef(receiver)
+            inputs[0] = match &callee.kind {
+                CalleeKind::CallExclusiveClosure(_) => Scalar::ExclusiveClosureRef(receiver),
+                CalleeKind::CallLendingClosure(_) => Scalar::LendingClosureRef(receiver),
+                _ => Scalar::BorrowingClosureRef(receiver),
             };
             Ok((inputs, result))
         }
@@ -186,8 +209,12 @@ fn foreign_callee_signature(
 }
 
 /// Require the exact enum declaration and its checked Clone derive before admitting the borrowed clone call.
-pub(super) fn clone_enum_signature(plan: &Plan, index: i64, name: &str) -> Result<(Vec<Scalar>, Scalar), PlanError> {
-    let declaration = enum_declaration(plan, index).ok_or_else(|| PlanError::UnknownCallee(name.into()))?;
+pub(super) fn clone_enum_signature(
+    plan: &DeclarationInputs<'_>,
+    index: i64,
+    name: &str,
+) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+    let declaration = enum_declaration(plan.enums, index).ok_or_else(|| PlanError::UnknownCallee(name.into()))?;
     if declaration.name != name
         || !declaration
             .derives
@@ -199,25 +226,19 @@ pub(super) fn clone_enum_signature(plan: &Plan, index: i64, name: &str) -> Resul
     Ok((vec![Scalar::EnumRef(index)], Scalar::Enum(index)))
 }
 
-/// Select the retained external by exact path and native argument carriers; a plain external admits only the
-/// non-generic declaration. Parameter/result projection follows the existing first matching declaration rule.
+/// Select the canonical ABI for this argument tuple. Only independently checked const-result equations with
+/// distinct ABIs require source-site disambiguation; synthesized calls may reference a unique generic declaration.
 pub(super) fn external_callee_signature(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     callee: &Callee,
     path: &str,
 ) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+    let arguments = match &callee.kind {
+        CalleeKind::Instantiated(_, types) => types.as_slice(),
+        _ => &[],
+    };
     let external = plan
-        .externals
-        .iter()
-        .find(|external| {
-            external.path == path
-                && match &callee.kind {
-                    CalleeKind::Instantiated(_, types) => {
-                        external.type_arguments.iter().map(scalar).eq(types.iter().map(scalar))
-                    }
-                    _ => external.type_arguments.is_empty(),
-                }
-        })
+        .external_signature(path, arguments, &callee.span)?
         .ok_or_else(|| PlanError::UnknownCallee(path.to_string()))?;
     Ok((
         external.parameters.iter().map(scalar).collect(),
@@ -227,22 +248,20 @@ pub(super) fn external_callee_signature(
 
 /// Resolve a generator producer and validate its yield-handle input before projecting the caller's remaining inputs.
 pub(super) fn generator_spawn_signature(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     name: &str,
     leaf: &ListLeaf,
     depth: i64,
 ) -> Result<(Vec<Scalar>, Scalar), PlanError> {
     let producer = plan
-        .functions
-        .iter()
-        .find(|function| function.name == name)
+        .function(name)
         .ok_or_else(|| PlanError::UnknownCallee(name.to_string()))?;
     if producer.parameters.is_empty()
         || scalar(&producer.parameters[0].ty) != Scalar::GeneratorYield(Leaf::of(leaf), depth)
-        || scalar(&producer.return_type) != Scalar::Unit
+        || scalar(producer.return_type) != Scalar::Unit
     {
-        return Err(invalid(
-            producer,
+        return Err(invalid_declaration(
+            producer.name,
             "generator producer signature differs from yield handle contract",
         ));
     }
@@ -304,19 +323,17 @@ pub(super) fn closure_clone_signature(
     Ok((vec![Scalar::ClosureRef(signature.clone())], Scalar::Closure(signature)))
 }
 
-/// Separate capture inputs from a retained lifted function's callable signature, preserving consuming closure
-/// precedence over a native closure result's Send/Sync facts. Invalid capture counts retain the caller's diagnostic.
+/// Separate capture inputs from a retained lifted function's callable signature. An exclusive environment accepts
+/// the owned receiver at construction and supplies its loan only when invoked.
 pub(super) fn lifted_closure_signature(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     callee: &Callee,
     name: &str,
     count: i64,
 ) -> Result<(Vec<Scalar>, Scalar), PlanError> {
     let lifted = plan
-        .functions
-        .iter()
-        .find(|lifted| lifted.name == name)
+        .function(name)
         .ok_or_else(|| PlanError::UnknownCallee(name.to_string()))?;
     let count = usize::try_from(count)
         .ok()
@@ -326,7 +343,7 @@ pub(super) fn lifted_closure_signature(
         .iter()
         .map(|parameter| scalar(&parameter.ty))
         .collect();
-    object.push(scalar(&lifted.return_type));
+    object.push(scalar(lifted.return_type));
     let result = if matches!(callee.kind, CalleeKind::ClosureBodyOnce(..)) {
         Scalar::ClosureOnce(object)
     } else if let PlanType::NativeClosure(_, send, sync) = &function.return_type {
@@ -335,24 +352,39 @@ pub(super) fn lifted_closure_signature(
         Scalar::BorrowingClosure(object)
     } else if matches!(&function.return_type, PlanType::ExclusiveClosure(_)) {
         Scalar::ExclusiveClosure(object)
+    } else if matches!(&function.return_type, PlanType::LendingClosure(_)) {
+        Scalar::LendingClosure(object)
     } else {
         Scalar::Closure(object)
     };
-    Ok((
-        lifted.parameters[..count]
-            .iter()
-            .map(|parameter| scalar(&parameter.ty))
-            .collect(),
-        result,
-    ))
+    let inputs = lifted.parameters[..count]
+        .iter()
+        .enumerate()
+        .map(|(slot, parameter)| {
+            let owned_receiver = function.parameters.get(slot).filter(|capture| {
+                matches!(
+                    crate::closures::capture_transfer(
+                        matches!(function.return_type, PlanType::ClosureOnce(_)),
+                        matches!(function.return_type, PlanType::ExclusiveClosure(_)),
+                        &capture.ty,
+                        Some(&parameter.ty),
+                    ),
+                    crate::closures::CaptureTransfer::BorrowOwned | crate::closures::CaptureTransfer::BorrowSharedOwner
+                )
+            });
+            scalar(owned_receiver.map_or(&parameter.ty, |capture| &capture.ty))
+        })
+        .collect();
+    Ok((inputs, result))
 }
 
 /// Project the exact parameter/result carriers of a retained planned function without copying its declaration.
-pub(super) fn planned_function_signature(plan: &Plan, name: &str) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+pub(super) fn planned_function_signature(
+    plan: &DeclarationInputs<'_>,
+    name: &str,
+) -> Result<(Vec<Scalar>, Scalar), PlanError> {
     let function = plan
-        .functions
-        .iter()
-        .find(|function| function.name == name)
+        .function(name)
         .ok_or_else(|| PlanError::UnknownCallee(name.to_string()))?;
     Ok((
         function
@@ -360,7 +392,7 @@ pub(super) fn planned_function_signature(plan: &Plan, name: &str) -> Result<(Vec
             .iter()
             .map(|parameter| scalar(&parameter.ty))
             .collect(),
-        scalar(&function.return_type),
+        scalar(function.return_type),
     ))
 }
 
@@ -403,7 +435,7 @@ pub(super) fn validate_generator_constructor(function: &Function, arguments: &[O
 
 /// Validate terminator values and every normal and unwinding successor.
 pub(super) fn terminator(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &TerminatorKind,
     cleanup: bool,
@@ -465,12 +497,14 @@ pub(super) fn terminator(
                 ));
             }
             for (argument, parameter) in arguments.iter().zip(parameters) {
-                require(
-                    function,
-                    operand(plan, function, argument)?,
-                    &parameter,
-                    "call argument",
-                )?;
+                let argument = operand(plan, function, argument)?;
+                if argument != parameter {
+                    let context = format!(
+                        "call argument to {:?} at {}:{}:{}",
+                        callee.kind, callee.span.file, callee.span.line, callee.span.column
+                    );
+                    require(function, argument, &parameter, &context)?;
+                }
             }
             require(
                 function,

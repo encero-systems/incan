@@ -3,6 +3,11 @@
 //! storage. List spreads capture their source contents before subsequent entries can mutate them; ordinary collection
 //! handles retain their borrowing rules.
 
+use incan_lang::lang::builtins::BuiltinMethodId;
+use incan_lang::lang::surface::list_methods::ListMethodId;
+use incan_lang::lang::surface::scoped_dsl;
+use incan_lang::lang::surface::set_methods::SetMethodId;
+
 use super::args::fixed_elements;
 use super::primitives::{RANGE_UNIT_STEP, result_error_type, result_type_parts};
 use super::refusals::surface_expr_label;
@@ -153,6 +158,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if self.native_iteration_item_type(source.span).is_some() {
+            return self.lower_collecting_constructor(CollectionTypeId::Set, source, span, scope, out);
+        }
         let element = self.lower_spread_element(source, bir::SpreadKind::Sequence, scope, out);
         let checked = self.resolve_ty(span);
         let ty = self.retain_set_constructor_type(checked, &element, span);
@@ -179,28 +187,68 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        self.lower_collecting_constructor(CollectionTypeId::List, source, span, scope, out)
+    }
+
+    /// Lower `list(source)` or a native-source `set(source)` as an empty collection that receives each polled item.
+    ///
+    /// A native iterator may lend its items (a map's `keys()` yields `Borrowed[str]`), while the checked collection
+    /// owns its elements. The loop item keeps the type the checked poll produces, and the append or insert takes its
+    /// owned element from it as any owned argument does.
+    fn lower_collecting_constructor(
+        &mut self,
+        constructor: CollectionTypeId,
+        source: &ast::Spanned<ast::Expr>,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
         let hir_span_value = hir_span(span);
         let ty = self.resolve_ty(span);
-        let Some([element_ty]) = ty.collection_arguments(CollectionTypeId::List) else {
+        let written = if constructor == CollectionTypeId::Set {
+            "set"
+        } else {
+            "list"
+        };
+        let Some([element_ty]) = ty.collection_arguments(constructor) else {
             return self.unsupported_operand(
-                "list constructor without a checked element type".to_string(),
+                format!("{written} constructor without a checked element type"),
                 scope,
                 hir_span_value,
                 out,
             );
         };
-        let element_ty = element_ty.clone();
-        let list_local = self.new_temp(ty.clone(), scope, hir_span_value);
+        let item_ty = self
+            .native_iteration_item_type(source.span)
+            .unwrap_or_else(|| element_ty.clone());
+        let (owner, aggregate, member, method, synthesized) = if constructor == CollectionTypeId::Set {
+            (
+                "Set",
+                bir::AggregateKind::Set,
+                "add",
+                BuiltinMethodId::Set(SetMethodId::Add),
+                "insert",
+            )
+        } else {
+            (
+                "List",
+                bir::AggregateKind::List,
+                "append",
+                BuiltinMethodId::List(ListMethodId::Append),
+                "push",
+            )
+        };
+        let collection_local = self.new_temp(ty.clone(), scope, hir_span_value);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
-                place: bir::Place::from_local(list_local),
-                rvalue: bir::Rvalue::Aggregate(bir::AggregateKind::List, Vec::new()),
+                place: bir::Place::from_local(collection_local),
+                rvalue: bir::Rvalue::Aggregate(aggregate, Vec::new()),
             },
             span: hir_span_value,
         });
         self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
         let loop_scope = self.new_scope(Some(scope), hir_span_value);
-        let item_local = self.new_temp(element_ty.clone(), loop_scope, hir_span_value);
+        let item_local = self.new_temp(item_ty.clone(), loop_scope, hir_span_value);
         self.lower_general_iteration(
             source,
             item_local,
@@ -209,23 +257,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             hir_span_value,
             out,
             move |builder, loop_scope, body_stmts| {
-                let item = builder.temp_operand(item_local, &element_ty);
+                let item = builder.temp_operand(item_local, &item_ty);
                 body_stmts.push(bir::Statement {
                     kind: bir::StatementKind::Call {
                         destination: None,
                         callee: bir::Callee::Method(bir::MethodTarget {
                             native_trait_delegation: None,
-                            canonical: Some(crate::symbols::canonical_builtin_member_identity("List", "append")),
-                            operation: Some(bir::ReflectionOperation::Builtin(
-                                incan_lang::lang::builtins::BuiltinMethodId::List(
-                                    incan_lang::lang::surface::list_methods::ListMethodId::Append,
-                                ),
-                            )),
-                            ..bir::MethodTarget::synthesized("push")
+                            canonical: Some(crate::symbols::canonical_builtin_member_identity(owner, member)),
+                            operation: Some(bir::ReflectionOperation::Builtin(method)),
+                            ..bir::MethodTarget::synthesized(synthesized)
                         }),
                         args: fixed_elements(vec![
                             bir::Operand::place(
-                                bir::Place::from_local(list_local),
+                                bir::Place::from_local(collection_local),
                                 bir::OwnershipFact::MutBorrow,
                                 false,
                             ),
@@ -238,7 +282,24 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 builder.insert_scope_drops(body_stmts, loop_scope);
             },
         );
-        self.temp_operand(list_local, &ty)
+        self.temp_operand(collection_local, &ty)
+    }
+
+    /// The item type a native source's checked poll produces, when the source iterates through native hooks.
+    fn native_iteration_item_type(&self, source: ast::Span) -> Option<IncanType> {
+        let returned = &self
+            .type_info
+            .rust
+            .iteration_hooks
+            .get(&source)?
+            .next
+            .storage
+            .as_ref()?
+            .return_type;
+        match returned.collection_arguments(CollectionTypeId::Option)? {
+            [item] => Some(item.clone()),
+            _ => None,
+        }
     }
 
     /// Retain a canonical `dict(source)` conversion of a dictionary as a dictionary literal holding one `**source`
@@ -366,11 +427,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.push_assign_temp(bir::Rvalue::Dict(lowered), ty, scope, hir_span_value, out)
     }
 
-    /// Lower an f-string `f"...{expr}...{expr!r}..."` to a [`bir::Rvalue::Format`]. Literal text chunks are
-    /// carried through verbatim; each embedded expression is lowered through the same
-    /// [`Self::lower_expr_to_operand`] path as any other read, so ownership facts and last-use tracking apply to
-    /// f-string interpolations exactly like any other expression use. See [`bir::Rvalue::Format`]'s docs for why
-    /// formatting has its own `Rvalue` shape rather than desugaring into a helper call. A displayed value
+    /// Lower each interpolation to an immediate [`bir::Rvalue::Format`] before evaluating the next expression.
+    /// Its exact checked place is observed only until that statement completes, so no snapshot or static loan
+    /// crosses a later interpolation's mutation. Each continuation consumes the preceding result temporary,
+    /// allowing lowering to append into its existing owner. A displayed value
     /// whose checked type is a type parameter keeps that fact as [`bir::FormatStyle::TypeParameterDisplay`] before
     /// specialization replaces its type with a concrete carrier, because the generic display contract can differ from
     /// that carrier's direct adapter.
@@ -385,13 +445,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
-        let ir_parts: Vec<bir::FormatPart> = parts
-            .iter()
-            .map(|part| match part {
-                ast::FStringPart::Literal(s) => bir::FormatPart::Literal(s.clone()),
+        let mut ir_parts = Vec::new();
+        let mut result = None;
+        for part in parts {
+            match part {
+                ast::FStringPart::Literal(s) => ir_parts.push(bir::FormatPart::Literal(s.clone())),
                 ast::FStringPart::Expr { expr, format } => {
-                    let operand = self.lower_expr_to_operand(expr, scope, out);
-                    let operand = self.retain_evaluated_value_read(expr, operand, scope, out);
+                    let mut operand = self.lower_expr_to_operand(expr, scope, out);
+                    if let bir::Operand::Place(read) = &mut operand
+                        && read.fact == bir::OwnershipFact::Clone
+                    {
+                        read.fact = bir::OwnershipFact::Borrow;
+                    }
                     let operand = if matches!(format, ast::FStringFormat::Display) {
                         self.lower_selected_display_operand(expr.span, operand, scope, out)
                     } else {
@@ -405,15 +470,32 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         ast::FStringFormat::Debug => bir::FormatStyle::Debug,
                         ast::FStringFormat::Unsupported(_) => bir::FormatStyle::Display,
                     };
-                    bir::FormatPart::Expr {
+                    ir_parts.push(bir::FormatPart::Expr {
                         operand: Box::new(operand),
                         style,
-                    }
+                    });
+                    let value = self.push_assign_temp(
+                        bir::Rvalue::Format(std::mem::take(&mut ir_parts)),
+                        self.resolve_ty(span),
+                        scope,
+                        hir_span_value,
+                        out,
+                    );
+                    result = Some(value.clone());
+                    ir_parts.push(bir::FormatPart::Expr {
+                        operand: Box::new(value),
+                        style: bir::FormatStyle::Display,
+                    });
                 }
-            })
-            .collect();
+            }
+        }
         self.record_runtime_requirement(AbiV0RuntimeRequirement::RuntimeHelper("fstring".to_string()));
         self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
+        if ir_parts.len() == 1
+            && let Some(result) = result
+        {
+            return result;
+        }
         let ty = self.resolve_ty(span);
         self.push_assign_temp(bir::Rvalue::Format(ir_parts), ty, scope, hir_span_value, out)
     }
@@ -662,13 +744,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             (SurfaceFeatureKey::SoftKeyword(KeywordId::Await), ast::SurfaceExprPayload::PrefixUnary(awaited)) => {
                 self.lower_await(awaited, span, scope, out)
             }
-            (
-                SurfaceFeatureKey::ScopedDslSurface {
-                    dependency_key,
-                    descriptor_key,
-                },
-                ast::SurfaceExprPayload::RaceFor(race),
-            ) if dependency_key == "std.async" && descriptor_key == "race_for" => {
+            (key, ast::SurfaceExprPayload::RaceFor(race)) if key.is_scoped_dsl(scoped_dsl::STD_ASYNC_RACE_FOR) => {
                 self.lower_race_for(race, span, scope, out)
             }
             (_, payload) => self.unsupported_operand(surface_expr_label(payload), scope, hir_span(span), out),

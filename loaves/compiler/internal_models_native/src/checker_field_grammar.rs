@@ -1,11 +1,12 @@
 //! The grammar each checker record field's values follow, family by family; native objects never enter it.
 
-use crate::call_artifact_codecs::{CallArtifactCodec, call_artifact_codec};
+use crate::call_artifact_codecs::call_artifact_codec;
 pub use crate::checker_record_models::{CanonicalField, CodecFault};
 use crate::checker_record_rust_calls::rust_artifact_end;
 pub(crate) use crate::checker_record_types::{checked_type_end as type_end, parameters_end};
-use crate::input_fields::{input_field_end, method_call_end};
+use crate::input_fields::{call_artifact_end, input_field_end};
 use CodecFault::Malformed;
+use incan_lang::lang::types::ownership::OWNERSHIP_MODES;
 
 /// The complete checked identifier classification shared with native record restoration.
 const IDENTIFIER_KINDS: [&str; 8] = [
@@ -77,6 +78,21 @@ fn diagnostic_end(values: &[String]) -> Result<usize, CodecFault> {
     Ok(end + 1 + count * 2)
 }
 
+/// Whether a record value spells one of the prelude's ownership modes exactly.
+fn names_ownership_mode(name: &str) -> bool {
+    OWNERSHIP_MODES.iter().any(|mode| mode.as_str() == name)
+}
+
+/// The ownership modes whose names the owner's module declares for itself: at least one, each once, in vocabulary
+/// order.
+fn shadowed_modes_end(values: &[String]) -> Result<usize, CodecFault> {
+    let mut modes = OWNERSHIP_MODES.iter();
+    if values.is_empty() || !values.iter().all(|name| modes.any(|mode| mode.as_str() == name)) {
+        return Err(Malformed);
+    }
+    Ok(values.len())
+}
+
 /// Explicit access modes, type component paths and stable source slots survive independently of source spelling.
 fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     if v.len() < 3 || v[0] != "1" {
@@ -88,7 +104,7 @@ fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     }
     let mut end = 2;
     for _ in 0..count {
-        if end + 3 >= v.len() || !matches!(v[end].as_str(), "Borrowed" | "BorrowedMut" | "Owned" | "Reference") {
+        if end + 3 >= v.len() || !names_ownership_mode(&v[end]) {
             return Err(Malformed);
         }
         if v[end + 1] != "result" {
@@ -107,11 +123,11 @@ fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     match at(v, end)? {
         "none" if count == 0 => return Err(Malformed),
         "none" => return Ok(end + 1),
-        "parameter" => {
+        "parameter" | "aggregate_parameter" => {
             decimal(at(v, end + 1)?)?;
             end += 2;
         }
-        "receiver" => end += 1,
+        "receiver" | "aggregate_receiver" => end += 1,
         _ => return Err(Malformed),
     }
     let size = number(at(v, end)?)?;
@@ -193,7 +209,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
         "type" => {
             match selector {
                 "expr" | "body-expr" | "assignment" | "destination" => {}
-                "vocabulary-expr" if node => {}
+                "vocabulary-expr" | "nominal-callable" | "numeric-conversion" if node => {}
                 _ => return unsupported(selector),
             }
             type_end(values, 0, 0)
@@ -210,10 +226,14 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
         "mutation" => mutation_end(field),
         "input-call" | "input-local" | "input-flow" | "input-copy" => input_field_end(field),
         "ownership" => {
-            if selector != "contract" || !node {
+            if !node {
                 return Err(Malformed);
             }
-            ownership_end(values)
+            match selector {
+                "contract" => ownership_end(values),
+                "shadowed" => shadowed_modes_end(values),
+                _ => Err(Malformed),
+            }
         }
         "signature" => signature_end(values, selector),
         "constructor" | "requirement" => constructor_field_end(field),
@@ -266,10 +286,29 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(1)
         }
+        "native-call" | "native-read" | "native-value" => native_field_end(field),
+        "final-type" => match selector {
+            "empty" if values == ["true"] => Ok(1),
+            "expression" => type_end(values, 0, 0),
+            "binding" if node => type_end(values, 0, 0),
+            _ => Err(Malformed),
+        },
+        "diagnostic" => diagnostic_end(values),
+        "artifact-rust" => rust_artifact_end(field),
+        family => unsupported(family),
+    }
+}
+
+/// Validate the native call, read, and value variants of the checker field profile.
+fn native_field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
+    let values = field.values.as_slice();
+    let selector = field.selector.as_str();
+    let node = !field.node.is_empty();
+    match field.family.as_str() {
         "native-call" => match selector {
             "argument-type" | "result-type" if node => type_end(values, 0, 0),
             "empty" if !node && values == ["true"] => Ok(1),
-            _ => unsupported("native-call"),
+            _ => Err(CodecFault::Unsupported("native-call".to_owned())),
         },
         "native-read" if !node && !selector.is_empty() => match values {
             [outcome] if matches!(outcome.as_str(), "absent" | "projection") => Ok(1),
@@ -290,15 +329,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             type_end(values, 1, 0)
         }
-        "final-type" => match selector {
-            "empty" if values == ["true"] => Ok(1),
-            "expression" => type_end(values, 0, 0),
-            "binding" if node => type_end(values, 0, 0),
-            _ => Err(Malformed),
-        },
-        "diagnostic" => diagnostic_end(values),
-        "artifact-rust" => rust_artifact_end(field),
-        family => unsupported(family),
+        family => Err(CodecFault::Unsupported(family.to_owned())),
     }
 }
 
@@ -349,10 +380,7 @@ fn call_artifact_field_end(field: &CanonicalField) -> Result<usize, CodecFault> 
         return Err(Malformed);
     }
     match call_artifact_codec(selector) {
-        Some(CallArtifactCodec::SpanType) => type_end(values, 0, 0),
-        Some(CallArtifactCodec::Method) => method_call_end(values),
-        Some(codec) if codec.admits_plain_values(values) => Ok(values.len()),
-        Some(_) => Err(Malformed),
+        Some(codec) => call_artifact_end(codec, values),
         None => Err(CodecFault::Unsupported(selector.to_owned())),
     }
 }
@@ -383,7 +411,7 @@ fn signature_end(values: &[String], selector: &str) -> Result<usize, CodecFault>
             type_end(values, end, 0)
         }
         "call" | "body-call" => parameters_end(values, 0, 0),
-        "monomorphs" | "type-arguments" => {
+        "monomorphs" | "type-arguments" | "membership-operands" => {
             if values.is_empty() {
                 return Err(Malformed);
             }
@@ -401,7 +429,93 @@ fn signature_end(values: &[String], selector: &str) -> Result<usize, CodecFault>
     }
 }
 
-/// What a node changes: `reassigned` is just `true`; `changed` counts the names it changes, strictly sorted.
+/// Read past `none`, or past `some` and one value that `present` accepts.
+fn optional_end(values: &[String], index: usize, present: impl Fn(&str) -> bool) -> Result<usize, CodecFault> {
+    match at(values, index)? {
+        "none" => Ok(index + 1),
+        "some" if present(at(values, index + 1)?) => Ok(index + 2),
+        _ => Err(Malformed),
+    }
+}
+
+/// An owner's counted forwards: each passes a named parameter on to a callee's, directly or through a local.
+fn mutation_forwards_end(values: &[String]) -> Result<usize, CodecFault> {
+    let named = |value: &str| !value.is_empty();
+    if !named(at(values, 0)?) {
+        return Err(Malformed);
+    }
+    let count = number(at(values, 1)?)?;
+    if count == 0 || count > values.len() {
+        return Err(Malformed);
+    }
+    let mut end = 2;
+    for _ in 0..count {
+        for part in 0..3 {
+            if !named(at(values, end + part)?) {
+                return Err(Malformed);
+            }
+        }
+        end = optional_end(values, end + 3, named)?;
+    }
+    Ok(end)
+}
+
+/// The markers of the callables a body names: each callable's marked parameters by position and name. A parameter
+/// known only by its type has no name.
+fn mutation_marked_callees_end(values: &[String]) -> Result<usize, CodecFault> {
+    let mut end = 1;
+    let callees = number(at(values, 0)?)?;
+    if callees == 0 || callees > values.len() {
+        return Err(Malformed);
+    }
+    for _ in 0..callees {
+        let parameters = number(at(values, end + 1)?)?;
+        if at(values, end)?.is_empty() || parameters == 0 || parameters > values.len() {
+            return Err(Malformed);
+        }
+        end += 2;
+        let mut previous = None;
+        for _ in 0..parameters {
+            let position = number(at(values, end)?)?;
+            at(values, end + 1)?;
+            if previous.is_some_and(|previous| position <= previous) {
+                return Err(Malformed);
+            }
+            previous = Some(position);
+            end += 2;
+        }
+    }
+    Ok(end)
+}
+
+/// One undecided argument for a `mut` parameter: its callee, the parameter's name and position, the place it comes
+/// from, the type that cannot be copied, whether it borrows a native field and the local it was called through. The
+/// parameter of a callable known only by its type has no name.
+fn mutation_argument_end(values: &[String]) -> Result<usize, CodecFault> {
+    let named = |value: &str| !value.is_empty();
+    let flag = |value: &str| matches!(value, "true" | "false");
+    let mut end = optional_end(values, 0, named)?;
+    if !named(at(values, end)?) || decimal(at(values, end + 2)?)? == 0 {
+        return Err(Malformed);
+    }
+    end += 3;
+    end = match at(values, end)? {
+        "temporary" | "element" | "static" => end + 1,
+        "mutable" | "immutable" => optional_end(values, end + 1, named)?,
+        "captured" if named(at(values, end + 1)?) => end + 2,
+        "loop-variable" if named(at(values, end + 1)?) && flag(at(values, end + 2)?) => end + 3,
+        _ => return Err(Malformed),
+    };
+    end = optional_end(values, end, named)?;
+    if !flag(at(values, end)?) {
+        return Err(Malformed);
+    }
+    optional_end(values, end + 1, named)
+}
+
+/// What a node changes: `reassigned` is just `true`; `changed` counts the names it changes, strictly sorted;
+/// `forwards` and `argument:` keep what only the module's effects decide, and `marked-callees` which arguments a
+/// callee can change.
 fn mutation_end(field: &CanonicalField) -> Result<usize, CodecFault> {
     let values = field.values.as_slice();
     if field.node.is_empty() {
@@ -430,7 +544,14 @@ fn mutation_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(values.len())
         }
-        _ => Err(Malformed),
+        "forwards" => mutation_forwards_end(values),
+        "marked-callees" => mutation_marked_callees_end(values),
+        selector => match selector.strip_prefix("argument:") {
+            Some(order) if order.len() == 8 && order.bytes().all(|byte| byte.is_ascii_digit()) => {
+                mutation_argument_end(values)
+            }
+            _ => Err(Malformed),
+        },
     }
 }
 

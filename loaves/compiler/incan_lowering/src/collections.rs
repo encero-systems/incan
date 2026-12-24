@@ -1,24 +1,25 @@
 //! Hashed collection layouts, primitive leaves and their runtime wrappers.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TupleElement, assign as plan_assign, list_leaf_type,
+    ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    list_leaf_type,
 };
 use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, OwnershipFact};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
-use crate::decls::has_derive;
-use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
+use crate::carrier_operands::element_plan_operand;
+use crate::dictionary_key_text::dictionary_key_text;
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, value_type};
+use crate::layout_types::collection_leaf;
 use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
-use crate::text_plan::clone_text_reference;
-use crate::tuples::{generic_tuple_type, tuple_type};
+use crate::types::primitive_type;
 
-/// Admit primitive and uninhabited leaves, owned byte buffers and flat scalar tuple keys.
-/// Floating-point keys lack Eq and Hash.
+/// Select the canonical collection leaf for an admitted primitive carrier. Hash keys include exact-width integers
+/// and frozen bytes, and exclude floating-point carriers that lack Eq and Hash. Generators admit every primitive list
+/// leaf.
 pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> {
     if let Some(PlanType::Decimal) = runtime_storage_marker(ty) {
         return Ok(ListLeaf::Decimal);
@@ -29,24 +30,11 @@ pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> 
     match ty {
         IncanType::Decimal { .. } => return Ok(ListLeaf::Decimal),
         IncanType::Never => return Ok(ListLeaf::Never),
-        IncanType::Primitive(primitive) => match primitive {
-            IncanPrimitiveType::Int => return Ok(ListLeaf::Int),
-            IncanPrimitiveType::Bool => return Ok(ListLeaf::Bool),
-            IncanPrimitiveType::Str => return Ok(ListLeaf::Str),
-            IncanPrimitiveType::FrozenStr => return Ok(ListLeaf::FrozenStr),
-            IncanPrimitiveType::Bytes => return Ok(ListLeaf::List(vec![ListLeaf::U8], 1)),
-            IncanPrimitiveType::Unit => return Ok(ListLeaf::Unit),
-            IncanPrimitiveType::Float if !hashed => return Ok(ListLeaf::Float),
-            _ => {}
-        },
-        IncanType::Tuple(elements) => {
-            if hashed {
-                return hashed_tuple_leaf(&tuple_type(elements)?);
-            }
-        }
-        IncanType::Generic { .. } => {
-            if hashed && let Ok(tuple_ty) = generic_tuple_type(ty) {
-                return hashed_tuple_leaf(&tuple_ty);
+        IncanType::Primitive(primitive) => {
+            let carrier = primitive_type(primitive)?;
+            let admitted = !hashed || !matches!(carrier, PlanType::Float | PlanType::F32 | PlanType::F64);
+            if admitted {
+                return collection_leaf(&carrier);
             }
         }
         _ => {}
@@ -64,19 +52,6 @@ fn native_byte_buffer(ty: &IncanType) -> bool {
             )
         }
         _ => false,
-    }
-}
-
-/// Keep tuple keys flat and exclude floats before selecting the runtime's Eq and Hash bounds.
-fn hashed_tuple_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
-    match ty {
-        PlanType::Tuple(elements) => {
-            if elements.contains(&TupleElement::Float) {
-                return Err("unsupported Body IR floating-point tuple hash key".into());
-            }
-            Ok(ListLeaf::Tuple(elements.clone()))
-        }
-        _ => Err("unsupported Body IR hash tuple representation".into()),
     }
 }
 
@@ -129,11 +104,12 @@ pub fn collection_arguments(ty: &PlanType) -> Vec<PlanType> {
     }
 }
 
-/// A typed runtime wrapper, only after collection layout admission.
+/// Name the typed runtime wrapper after collection layout admission. Lookups by key are declared by
+/// `hashed_lookups`, which borrows the key.
 pub fn collection_name(ty: &PlanType, operation: &str) -> Result<String, String> {
-    match collection_owned(ty) {
-        PlanType::Set(_) => Ok(format!("{operation}_set")),
-        PlanType::Dict(..) => Ok(format!("{operation}_dict")),
+    match (collection_owned(ty), operation) {
+        (PlanType::Set(_), _) => Ok(format!("{operation}_set")),
+        (PlanType::Dict(..), _) => Ok(format!("{operation}_dict")),
         _ => Err("unsupported Body IR noncollection runtime operation".into()),
     }
 }
@@ -158,100 +134,95 @@ pub fn collection_call(
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if parameters.len() != operands.len() {
+    let declaration = collection_declaration(ty, operation, parameters, result, span)?;
+    emit_collection_declaration(builder, declaration, operands, destination, span)
+}
+
+/// Admit operands and emit a selected hashed ABI without recomputing its generic signature.
+pub(crate) fn emit_collection_declaration(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    operands: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let admitted = admit_runtime_operands(builder, &declaration, operands, span)?;
+    emit_collection_result(builder, declaration, admitted, destination, span)?;
+    Ok(())
+}
+
+/// Enforce the runtime's key and carrier rules before registering the external call.
+fn admit_runtime_operands(
+    builder: &mut Builder,
+    declaration: &ExternalFunction,
+    operands: Vec<Operand>,
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
+    let formatter = dictionary_key_text(builder, declaration, span)?;
+    if declaration.parameters.len() != operands.len() + usize::from(formatter.is_some()) {
         return Err("unsupported Body IR collection runtime arity".into());
     }
-    refuse_undisplayed_key(builder, ty, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
-    for (operand, parameter) in operands.into_iter().zip(&parameters) {
+    for (operand, parameter) in operands.into_iter().zip(&declaration.parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
     }
-    let owned_result = result == PlanType::String || is_owned_collection(&result);
+    admitted.extend(formatter);
+    Ok(admitted)
+}
+
+/// Register the already selected ABI and retain any owned runtime result.
+fn emit_collection_result(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    admitted: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let result = &declaration.return_type;
+    let owned_result = *result == PlanType::String || is_owned_collection(result);
     let local = destination.local;
-    let callee = declare_collection_runtime(builder, ty, operation, parameters, result, span)?;
-    terminate_call(builder, callee, admitted, destination, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, admitted, destination, span)?;
     if owned_result {
         builder.owned.push(local);
     }
     Ok(())
 }
 
-/// Refuse a keyed dictionary lookup whose missing-key diagnostic cannot display its key.
-pub fn refuse_undisplayed_key(builder: &Builder, ty: &PlanType, operation: &str) -> Result<(), String> {
-    let kind = undisplayed_key(builder, ty, operation);
-    if kind.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "unsupported Body IR keyed lookup in a dictionary with {kind} keys"
-    ))
-}
-
-/// Declare one hashed runtime operation with exactly its checked generic instantiation, and name it as a callee.
-pub fn declare_collection_runtime(
-    builder: &mut Builder,
+/// Declare one hashed collection operation from its checked carrier and exact runtime signature.
+pub(crate) fn collection_declaration(
     ty: &PlanType,
     operation: &str,
     parameters: Vec<PlanType>,
-    result: PlanType,
+    return_type: PlanType,
     span: &SourceSpan,
-) -> Result<CalleeKind, String> {
-    let arguments = collection_arguments(ty);
-    let path = format!("incan_native_runtime::{}", collection_name(ty, operation)?);
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: arguments.clone(),
+) -> Result<ExternalFunction, String> {
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{}", collection_name(ty, operation)?),
+        type_arguments: collection_arguments(ty),
         parameters,
-        return_type: result,
+        return_type,
         span: span.clone(),
-    });
-    Ok(CalleeKind::Instantiated(path, arguments))
+    })
 }
 
-/// Pass one evaluated value at its runtime carrier, or nothing when the carriers differ. Text an inferred-shared
-/// parameter lends reaches an owned runtime slot, such as a dictionary default or a stored entry, as its shared
-/// reference; that runtime call is the owned use, so it receives an independent copy.
+/// Pass an evaluated operand at the runtime parameter's exact carrier. A checked key or value can need the same
+/// conversion as an inserted element: a module text constant carries frozen text until a runtime slot takes ownership.
 pub fn owned_runtime_operand(
     builder: &mut Builder,
     operand: Operand,
     parameter: &PlanType,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let actual = value_type(builder, &operand)?;
-    if actual == *parameter {
+    if value_type(builder, &operand)? == *parameter {
         return Ok(Some(operand));
     }
-    if actual == PlanType::StringRef && *parameter == PlanType::String {
-        return Ok(Some(read_place(
-            clone_text_reference(builder, operand, span)?,
-            true,
-            span,
-        )));
-    }
-    Ok(None)
-}
-
-/// Name a nominal key kind that cannot satisfy the dictionary runtime's Display bound.
-fn undisplayed_key(builder: &Builder, ty: &PlanType, operation: &str) -> &'static str {
-    if !["get", "borrow_mut", "optional", "values", "default", "extend"].contains(&operation) {
-        return "";
-    }
-    let key = match ty {
-        PlanType::Dict(key, _) | PlanType::DictRef(key, _) | PlanType::DictMutRef(key, _) => key,
-        _ => return "",
-    };
-    match key {
-        ListLeaf::Model(index, _)
-            if !has_derive(&builder.nominals()[table_position(*index)].derives, DeriveId::Display) =>
-        {
-            "model"
-        }
-        ListLeaf::Enum(..) => "enum",
-        _ => "",
-    }
+    let operand = element_plan_operand(builder, operand, parameter, span)?;
+    Ok((value_type(builder, &operand)? == *parameter).then_some(operand))
 }
 
 /// Borrow owners, a model's collection field among them, and reborrow parameters, never copying an exclusive reference.
@@ -268,7 +239,7 @@ pub fn borrow_collection(
         if mutable && ty != collection_reference(&ty, true) {
             return Err("unsupported Body IR mutable access through shared collection parameter".into());
         }
-        source.projection = Projection::Deref(owned);
+        source = crate::frame::dereferenced_place(&source, owned, span)?;
     }
     let reference = temporary(builder, collection_reference(&ty, mutable), span);
     let operation = if mutable {
@@ -289,23 +260,59 @@ pub fn insert_collection(
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, receiver);
     let types = collection_arguments(&ty);
+    let admitted = prepare_insert_values(builder, values, &types, span)?;
+    emit_insert(
+        builder,
+        receiver,
+        admitted,
+        || collection_insert_declaration(&ty, span),
+        span,
+    )
+}
+
+/// Materialize inserted keys and values before the method can borrow its destination.
+fn prepare_insert_values(
+    builder: &mut Builder,
+    values: Vec<Operand>,
+    types: &[PlanType],
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
     if values.len() != types.len() {
         return Err("unsupported Body IR collection insert arity".into());
     }
     let mut admitted = Vec::with_capacity(values.len());
-    for (value, parameter) in values.into_iter().zip(&types) {
+    for (value, parameter) in values.into_iter().zip(types) {
         match owned_runtime_operand(builder, value, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection element coercion".into()),
         }
     }
+    Ok(admitted)
+}
+
+/// Take the exclusive loan after input materialization and invoke the selected insertion.
+fn emit_insert(
+    builder: &mut Builder,
+    receiver: &Place,
+    admitted: Vec<Operand>,
+    declaration: impl FnOnce() -> Result<ExternalFunction, String>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     let reference = borrow_collection(builder, receiver, true, span)?;
-    let mut parameters = vec![collection_reference(&ty, true)];
-    parameters.extend(types);
     let mut operands = vec![reference];
     operands.extend(admitted);
     let unit = temporary(builder, PlanType::Unit, span);
-    collection_call(builder, &ty, "insert", parameters, PlanType::Unit, operands, unit, span)
+    let declaration = declaration()?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, operands, unit, span)
+}
+
+/// Declare the insert ABI of the checked set or dictionary, including the exclusive receiver.
+pub(crate) fn collection_insert_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let mut parameters = vec![collection_reference(ty, true)];
+    parameters.extend(collection_arguments(ty));
+    collection_declaration(ty, "insert", parameters, PlanType::Unit, span)
 }
 
 /// Allocate a typed owner for a checked literal without overwriting a live destination.
@@ -315,17 +322,17 @@ pub fn begin_collection(builder: &mut Builder, destination: &Place, span: &Sourc
         return Err("unsupported Body IR whole borrowed collection assignment".into());
     }
     let output = temporary(builder, ty.clone(), span);
-    collection_call(
-        builder,
-        &ty,
-        "empty",
-        Vec::new(),
-        ty.clone(),
-        Vec::new(),
-        output.clone(),
-        span,
-    )?;
+    let declaration = empty_collection_declaration(&ty, span)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, Vec::new(), output.clone(), span)?;
+    builder.owned.push(output.local);
     Ok(output)
+}
+
+/// Declare the empty owner of a set or dictionary literal from its checked carrier.
+pub(crate) fn empty_collection_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    collection_declaration(ty, "empty", Vec::new(), ty.clone(), span)
 }
 
 /// Replace a collection binding only after its complete value is initialized.
@@ -361,7 +368,7 @@ pub fn transfer_collection(
     Ok(())
 }
 
-/// Project one typed dictionary operation onto its native runtime signature.
+/// Project one typed whole-dictionary read onto its native runtime signature.
 pub fn dictionary_method_signature(
     ty: &PlanType,
     method: DictMethodId,
@@ -372,12 +379,6 @@ pub fn dictionary_method_signature(
             "unsupported Body IR dictionary Method {method:?} on non-dictionary"
         ));
     };
-    if method == DictMethodId::Get {
-        if arity != 3 {
-            return Err(format!("unsupported Body IR dictionary method arity {method:?}"));
-        }
-        return Ok(("default".into(), collection_arguments(ty), leaf_type(&value)));
-    }
     if arity != 1 {
         return Err(format!("unsupported Body IR dictionary method arity {method:?}"));
     }
@@ -413,18 +414,8 @@ pub fn extend_collection(
     };
     let ty = builder.locals[table_position(destination.local)].ty.clone();
     let source_type = builder.locals[table_position(source_place.local)].ty.clone();
-    let mut operation = "extend";
-    let mut source_reference_type = collection_reference(&source_type, false);
-    if source_type != collection_owned(&ty) {
-        let PlanType::Set(leaf) = &ty else {
-            return Err("unsupported Body IR dictionary spread source".into());
-        };
-        if source_type != PlanType::List(leaf.clone(), 1) {
-            return Err("unsupported Body IR set constructor source".into());
-        }
-        operation = "extend_list";
-        source_reference_type = PlanType::ListRef(leaf.clone(), 1);
-    }
+    let (_, declaration) = collection_extension(&ty, &source_type, span)?;
+    let source_reference_type = declaration.parameters[1].clone();
     let reference = temporary(builder, source_reference_type.clone(), span);
     builder.emit(plan_assign(
         reference.clone(),
@@ -433,16 +424,43 @@ pub fn extend_collection(
     ));
     let receiver = borrow_collection(builder, destination, true, span)?;
     let output = temporary(builder, PlanType::Unit, span);
-    collection_call(
+    emit_collection_declaration(
         builder,
-        &ty,
-        operation,
-        vec![collection_reference(&ty, true), source_reference_type],
-        PlanType::Unit,
+        declaration,
         vec![receiver, read_place(reference, false, span)],
         output,
         span,
     )?;
     drop_owned(builder, source_place.local, span);
     Ok(())
+}
+
+/// Declare a checked set or dictionary splice through the same borrowed source ABI as emission.
+pub(crate) fn collection_extension(
+    target: &PlanType,
+    source: &PlanType,
+    span: &SourceSpan,
+) -> Result<(&'static str, ExternalFunction), String> {
+    let (operation, reference) = if *source == collection_owned(target) {
+        ("extend", collection_reference(source, false))
+    } else {
+        let PlanType::Set(leaf) = target else {
+            return Err("unsupported Body IR dictionary spread source".into());
+        };
+        let PlanType::List(source_leaf, depth) = crate::lists::list_type_for_leaf(leaf.clone())? else {
+            return Err("unsupported Body IR set constructor source".into());
+        };
+        if *source != PlanType::List(source_leaf.clone(), depth) {
+            return Err("unsupported Body IR set constructor source".into());
+        }
+        ("extend_list", PlanType::ListRef(source_leaf, depth))
+    };
+    let declaration = collection_declaration(
+        target,
+        operation,
+        vec![collection_reference(target, true), reference],
+        PlanType::Unit,
+        span,
+    )?;
+    Ok((operation, declaration))
 }

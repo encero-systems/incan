@@ -6,10 +6,18 @@ use super::{
     ModelContractMetadataPackage, NativeUnionExport, SemanticSourceTargetKind, Serialize,
     legacy_library_identity_graph,
 };
+use incan_semantics_core::SymbolOrigin;
+use incan_semantics_core::authority::CapabilityGrantDeclaration;
+pub use internal_models_native::library_executable_facts::{
+    ClassReceiverSectionExport, ExecutableRepresentationExport,
+};
 
 /// RFC 048 metadata persisted into `.incnlib`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LibraryContractMetadata {
+    /// Checked call sites that determined the invocation guarantee of a published callable slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_callable_witnesses: Vec<StoredCallableWitnessExport>,
     /// The producing manifest's declared persistent-record namespace, independent of consumer import aliases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_package: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
@@ -19,6 +27,9 @@ pub struct LibraryContractMetadata {
     /// Checked public API metadata extracted from the producer source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<CheckedApiMetadataPackage>,
+    /// Authored default-argument documentation keyed by the declaring callable's encoded identity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_default_docs: BTreeMap<String, Vec<String>>,
     /// Complete typed-registry facts checked from producer source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<CheckedRegistryMetadataPackage>,
@@ -42,44 +53,17 @@ pub struct LibraryContractMetadata {
     pub provider: CompiledProviderMetadata,
 }
 
-/// Immutable binary executable sidecar published before the manifest that selects it.
-///
-/// The manifest selects immutable semantic content from its checked build, so stale files cannot be selected by a
-/// rebuilt manifest. The surrounding library publication restores ordinary failures; it does not promise atomic
-/// availability to concurrent readers or across a process crash.
+/// The checked call fixing an erased slot's contract in its declaring compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExecutableRepresentationExport {
-    /// Encoding version, separate from the manifest and package versions.
-    pub representation_version: u32,
-    /// SHA-256 content identity, encoded as lowercase hexadecimal and used as the semantic sidecar filename.
-    pub content_digest: String,
-    /// Bounds and independent authentication of the ordinary and inherited-receiver sections, when both exist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receiver_section: Option<ClassReceiverSectionExport>,
-}
-
-/// A checked body artifact can authenticate ordinary declarations without reading any inherited receiver body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClassReceiverSectionExport {
-    /// Byte offset of the receiver section, after the complete ordinary section.
-    pub offset: u64,
-    /// SHA-256 digest of the ordinary section.
-    pub declaration_digest: String,
-    /// SHA-256 digest of the receiver section.
-    pub receiver_digest: String,
-}
-
-impl ExecutableRepresentationExport {
-    /// Identify the ordinary section's authenticated extent, including when a legacy file has only that section.
-    pub fn declarations(&self, file_bytes: u64) -> Result<(u64, &str), &'static str> {
-        match &self.receiver_section {
-            None => Ok((file_bytes, &self.content_digest)),
-            Some(section) if section.offset > 0 && section.offset < file_bytes => {
-                Ok((section.offset, &section.declaration_digest))
-            }
-            Some(_) => Err("invalid inherited receiver section extent"),
-        }
-    }
+pub struct StoredCallableWitnessExport {
+    /// Whether this slot requires exclusive invocation access.
+    pub mutable: bool,
+    /// The published field or callable result whose mode this call fixed.
+    pub slot: super::CanonicalIdentityExport,
+    /// The callable body containing the witness, used to identify its source.
+    pub caller: super::CanonicalIdentityExport,
+    /// The exact location of the witness within the caller's source module.
+    pub span: super::HirSourceSpan,
 }
 
 /// Generic backend-neutral provider facts embedded in one checked library artifact.
@@ -118,6 +102,45 @@ pub struct CompiledProviderMetadata {
     /// consumers project it through their checked provider plan rather than matching a provider or operation spelling.
     #[serde(default)]
     pub operation_descriptors: Vec<ProviderOperationMetadata>,
+    /// Checked capability declarations available to selections of this artifact's provider operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_declarations: Vec<CapabilityGrantDeclaration>,
+    /// Open native callables from this artifact, indexed by encoded checked declaration identity.
+    /// A successful entry has an empty value. A refusal retains the open lowering diagnostic.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub open_native_callables: BTreeMap<String, String>,
+}
+
+impl CompiledProviderMetadata {
+    /// Enumerate checked public capabilities declared in this package's exact module.
+    pub(crate) fn module_capabilities<'a>(
+        &'a self,
+        package: &str,
+        module: &[String],
+    ) -> impl Iterator<Item = &'a CapabilityGrantDeclaration> {
+        self.capability_declarations.iter().filter(move |declaration| {
+            let identity = &declaration.identity;
+            let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+                return false;
+            };
+            let published = match module_path.split_first() {
+                Some((root, rest)) if root == incan_lang::lang::stdlib::STDLIB_ROOT => rest,
+                _ => module_path,
+            };
+            library == package && published == module && identity.kind == SemanticSourceTargetKind::Capability
+        })
+    }
+
+    /// Resolve a public capability by its declaration name, preserving its original identity.
+    pub(crate) fn module_capability(
+        &self,
+        package: &str,
+        module: &[String],
+        name: &str,
+    ) -> Option<&CapabilityGrantDeclaration> {
+        self.module_capabilities(package, module)
+            .find(|declaration| declaration.identity.declaration_name == name)
+    }
 }
 
 impl Default for CompiledProviderMetadata {
@@ -132,6 +155,8 @@ impl Default for CompiledProviderMetadata {
             fact_requirements: Vec::new(),
             required_sdk_components: BTreeSet::new(),
             operation_descriptors: Vec::new(),
+            capability_declarations: Vec::new(),
+            open_native_callables: BTreeMap::new(),
         }
     }
 }
@@ -147,6 +172,8 @@ impl CompiledProviderMetadata {
             && self.fact_requirements.is_empty()
             && self.required_sdk_components.is_empty()
             && self.operation_descriptors.is_empty()
+            && self.capability_declarations.is_empty()
+            && self.open_native_callables.is_empty()
     }
 }
 

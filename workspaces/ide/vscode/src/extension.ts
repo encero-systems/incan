@@ -144,7 +144,7 @@ async function checkIncanFile(uri?: vscode.Uri) {
     });
     
     terminal.show();
-    terminal.sendText(`${shellQuote(compiler.command)} ${shellQuote(filePath)}`);
+    terminal.sendText(`${shellQuote(compiler.command)} check ${shellQuote(filePath)}`);
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -191,6 +191,7 @@ export function activate(context: vscode.ExtensionContext) {
         documentSelector: [
             { scheme: 'file', language: 'incan' },
             { scheme: 'untitled', language: 'incan' },
+            { scheme: 'file', language: 'rust' },
         ],
         synchronize: {
             // Watch .incn files for changes

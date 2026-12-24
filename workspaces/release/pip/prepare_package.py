@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the Python thin installer package."""
+"""Prepare the Python thin installer from the release-bootstrap workflow artifact."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def prepare_package(dist_dir: Path, skip_build: bool = False) -> None:
 
     vendor_dir = stage_dir / "src/incan_toolchain/vendor"
     vendor_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(root / "workspaces/release/install-incan.sh", vendor_dir / "install-incan.sh")
+    shutil.copy2(dist_dir / "install.sh", vendor_dir / "install-incan.sh")
 
     package_version = pep440_version(version)
     replace_line(stage_dir / "pyproject.toml", r'^version = ".*"$', f'version = "{package_version}"')
@@ -64,7 +64,7 @@ def prepare_package(dist_dir: Path, skip_build: bool = False) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dist_dir", type=Path)
+    parser.add_argument("dist_dir", type=Path, help="Directory with install.sh and toolchain-version.txt")
     parser.add_argument("--skip-build", action="store_true", help="Only stage and version the package")
     args = parser.parse_args()
     prepare_package(args.dist_dir, skip_build=args.skip_build)

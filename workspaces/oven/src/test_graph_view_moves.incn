@@ -10,6 +10,8 @@ from pub::incan_platform.store import (
     HOME_VIEW, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
     commit, get, stage_delete, stage_put,
 )
+from pub::incan_platform.store.codec import EXPECT_ANY, KIND_VALUE, Write, matches_value_frame
+from pub::incan_platform.store.index import Location
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import (
@@ -18,12 +20,19 @@ from pub::internal_models.records import (
 )
 from store_path_conversion import snapshot, store_path
 from compiler_graph_records import (
-    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, supersede_outputs,
+    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, select_edit_readers, supersede_outputs,
 )
+from pub::incan_mir_plan import PLAN_MODULE_FAMILY
+from compiler_body_keys import body_key
+from compiler_owner_retirement import retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_prepared_records import PreparedBodyRecordSource
-from compiler_source_projection import SourceProjectionRecord, owner_source_key, raw_source_key
+from compiler_product_requests import prepared_product_request
+from compiler_source_projection import (
+    SourceProjectionRecord, compiler_generation_record, owner_source_key, owner_span_key, raw_source_key,
+)
 from graph_view_moves import holding_evaluations, settle_on_moved_view
+from graph_read_demands import begin_graph_demands, finish_graph_demands
 from pub::incan_platform.error_text import store_result
 
 
@@ -50,6 +59,61 @@ pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() 
     published = store_result(order.commit([transaction], HOME_VIEW))?
     other = encode_record_key(key("source", "other"))?
     assert store_result(get(published.snapshot, other))? == Some(b"after"), "the earlier publication was lost"
+    return check_carried_publication(scratch.path().joinpath("carried"))
+
+
+def check_carried_publication(root: Path) -> Result[None, str]:
+    """Keep omitted evaluations on unrelated moves and equal refreshes; refuse changed products and new stale reads."""
+    read = dependency(root, "read", "before")?
+    initial = store_result(snapshot(root))?
+    output = key("body-ir", "function:carried")
+    encoded = encode_record_key(output)?
+    base = store_result(commit(evaluated(initial, output, [read])?))?
+    _ = dependency(root, "unread", "before")?
+    current = store_result(snapshot(root))?
+    mut unchanged = begin_compared(base)
+    observed = settle_on_moved_view(base, current, unchanged, [], nothing(), [output])?
+    assert len(observed.stale) == 0, "an unrelated move lost a carried evaluation"
+
+    refreshed = store_result(commit(evaluated(current, output, [read])?))?
+    mut identical = begin_compared(base)
+    renewed = settle_on_moved_view(base, refreshed, identical, [], nothing(), [output])?
+    assert len(renewed.stale) == 0, "equal products with current receipt evidence lost reuse"
+
+    replaced = store_result(commit(evaluated(refreshed, output, [read], Some(b"changed"))?))?
+    mut older = begin_compared(base)
+    changed = settle_on_moved_view(base, replaced, older, [], nothing(), [output])?
+    assert changed.stale == [encoded], "a different product replaced the compiler's carried frame"
+    mut removing = begin_compared(replaced)
+    retire_output(removing, CHECKER_PROFILE, output)?
+    removed = store_result(commit(removing))?
+    mut absent = begin_compared(base)
+    missing = settle_on_moved_view(base, removed, absent, [], nothing(), [output])?
+    assert missing.stale == [encoded], "an omitted evaluation disappeared without a retry"
+
+    another = dependency(root, "new-read", "before")?
+    before = store_result(snapshot(root))?
+    extended = store_result(commit(evaluated(before, output, [read, another])?))?
+    mut equal = begin_compared(base)
+    stage_put(equal, encode_record_key(another.key)?, b"before")
+    held = settle_on_moved_view(base, extended, equal, [another.key], nothing(), [output])?
+    assert len(held.stale) == 0, "a staged write with equal bytes lost reuse"
+    mut edited = begin_compared(base)
+    stage_put(edited, encode_record_key(another.key)?, b"after")
+    invalid = settle_on_moved_view(base, extended, edited, [another.key], nothing(), [output])?
+    assert invalid.stale == [encoded], "a current receipt gained a read this request changes"
+
+    # Whole shared values and framed values use the same staged-payload comparison without copies.
+    ordinary = Write.create(key="shared", kind=KIND_VALUE, value=b"before", expect=EXPECT_ANY)
+    shared = Write.create(key="shared", kind=KIND_VALUE, value=b"before", expect=EXPECT_ANY, shared=true)
+    different = Write.create(key="shared", kind=KIND_VALUE, value=b"after!", expect=EXPECT_ANY)
+    location = Location.shared_value("payload", 6, ordinary.payload_digest())
+    assert store_result(matches_value_frame(ordinary, location))?
+    assert store_result(matches_value_frame(shared, location))?
+    assert not store_result(matches_value_frame(different, location))?
+    framed = Location(segment="frame", offset=0, length=20, digest=ordinary.payload_digest(),
+        tombstone=false, inline_value=true)
+    assert store_result(matches_value_frame(shared, framed))?
     return Ok(None)
 
 
@@ -132,7 +196,12 @@ pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published(
     current = store_result(order.home())?
     moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
     assert moved.stale == [encode_record_key(stale)?], "only the reader of the changed input should run again"
-    holding = match holding_evaluations(current, transaction)?:
+    begin_graph_demands(true)
+    salvaged = holding_evaluations(current, transaction)
+    demands = [demand.key for demand in finish_graph_demands() if demand.role == "witness"]
+    steady_key = encode_record_key(steady.key)?
+    assert len([key for key in demands if key.endswith("\t" + steady_key)]) == 1, "an independent witness was reread"
+    holding = match salvaged?:
         Some(found) => found
         None => return Err("the evaluation that holds on its own was not staged")
     published = store_result(order.commit([holding]))?.snapshot
@@ -276,6 +345,108 @@ pub def test_a_held_function_output_retires_the_current_page_that_folds_the_outp
     return Ok(None)
 
 
+pub def test_a_moved_declaration_withdraws_its_reader_frame_but_keeps_the_restored_plan_slot() -> Result[None, str]:
+    """A native hit can publish a moved declaration without lowering its reader again (#3581)."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    identity = "function:main"
+    check_position_only_retirement(root.joinpath("ordinary"), identity, nothing())?
+    return check_position_only_retirement(root.joinpath("kept"), identity, set([identity]))
+
+
+def check_position_only_retirement(root: Path, identity: str, kept: set[str]) -> Result[None, str]:
+    """Keep the original checked and lowering slots after invalidating the frame's exact positional input."""
+    steady = dependency(root, "steady", "before")?
+    initial = store_result(snapshot(root))?
+    span = owner_span_key("origin", "src/value.incn", "variant:enum:Value:Ready")
+    frame = body_key("body-ir", "origin", identity, "checked", "value")
+    local = body_key("local", "origin", identity, "checked", "value")
+    plan = body_key("plan-function", "origin", identity, "body:main", "value")
+    page = body_key("plan-module", "origin", "src/main.incn", "checked", "value")
+    mut first = evaluated(initial, local, [steady])?
+    evaluate_captured_source(initial, first, frame, span, "20+8")?
+    lower(first, initial, plan, [steady])?
+    fold(first, initial, page, [plan])?
+    base = store_result(commit(first))?
+    reached = select_edit_readers(base, [span], [CHECKER_PROFILE, LOWERING_PROFILE], false)?
+    moved = SourceProjectionRecord(key=span, text="40+8", start=0, end=0).encoded()?
+    mut transaction = begin(base)
+    stage_put(transaction, encode_record_key(span)?, moved)
+    _ = retire_stale_readers(base, transaction, reached.direct, kept, nothing())?
+    current = store_result(commit(transaction))?
+    frame_slot = output_index_key(CHECKER_PROFILE, encode_record_key(frame)?)?
+    assert store_result(get(current, frame_slot))? is None, "the reader frame still names the previous location"
+    verify_unchanged_slot(base, current, local, CHECKER_PROFILE)?
+    verify_unchanged_slot(base, current, plan, LOWERING_PROFILE)?
+    verify_unchanged_slot(base, current, page, LOWERING_PROFILE)?
+    return Ok(None)
+
+
+def verify_unchanged_slot(base: Snapshot, current: Snapshot, output: RecordKey, profile: str) -> Result[None, str]:
+    """A move changes the frame's position without changing this other selected artifact."""
+    key = output_index_key(profile, encode_record_key(output)?)?
+    assert store_result(get(current, key))? == store_result(get(base, key))?, "the move changed " + output.family
+    return Ok(None)
+
+
+pub def test_a_compiler_generation_change_retires_pages_of_unrebuilt_functions() -> Result[None, str]:
+    """
+    Two entry points share a graph. The narrower build changes the compiler generation and republishes only the
+    functions it reaches. A retained page of the wider build must leave with the function slot it folds (#4291).
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    steady = dependency(root, "steady", "unchanged")?
+    previous = compiler_generation_record("origin", "old compiler")
+    generation_key = encode_record_key(previous.key)?
+    selected = store_result(snapshot(root))?
+    mut seed = begin(selected)
+    stage_put(seed, generation_key, previous.encoded()?)
+    selected_with_generation = store_result(commit(seed))?
+
+    absent = lowering_key("plan-function", "function:outside_reach", "before")
+    building = lowering_key("plan-function", "function:in_reach", "before")
+    untouched = lowering_key("plan-function", "function:independent", "before")
+    absent_page = lowering_key(PLAN_MODULE_FAMILY, "src/wide.incn", "before")
+    building_page = lowering_key(PLAN_MODULE_FAMILY, "src/narrow.incn", "before")
+    untouched_page = lowering_key(PLAN_MODULE_FAMILY, "src/independent.incn", "before")
+    generation_read = prepared_product_request(previous.key)
+    mut before = begin(selected_with_generation)
+    lower(before, selected_with_generation, absent, [generation_read])?
+    lower(before, selected_with_generation, building, [generation_read])?
+    lower(before, selected_with_generation, untouched, [steady])?
+    fold(before, selected_with_generation, absent_page, [absent])?
+    fold(before, selected_with_generation, building_page, [building])?
+    fold(before, selected_with_generation, untouched_page, [untouched])?
+    base = store_result(commit(before))?
+
+    next_generation = compiler_generation_record("origin", "new compiler")
+    next = lowering_key("plan-function", "function:in_reach", "after")
+    next_page = lowering_key(PLAN_MODULE_FAMILY, "src/narrow.incn", "after")
+    mut after = begin(base)
+    current_generation = next_generation.encoded()?
+    stage_put(after, generation_key, current_generation)
+    scope = ReadScope(snapshot=base.digest, profile=LOWERING_PROFILE)
+    mut source = PreparedBodyRecordSource.open(scope)
+    source.add(generation_key, current_generation)
+    rank = ProducerRank(namespace=2, stage=ProducerStage.PlanFunction, dependency=1)
+    _ = prepare_evaluation(after, "narrow", rank, lowered(next), source.receipt(scope, next, [generation_read])?)?
+    fold(after, base, next_page, [next])?
+    supersede_outputs(base, after)?
+    reached = select_edit_readers(base, [previous.key], [CHECKER_PROFILE, LOWERING_PROFILE], false)?
+    _ = retire_stale_readers(base, after, reached.direct, nothing(), nothing())?
+    published = store_result(commit(after))?
+
+    absent_slot = output_index_key(LOWERING_PROFILE, encode_record_key(absent)?)?
+    page_slot = output_index_key(LOWERING_PROFILE, encode_record_key(absent_page)?)?
+    untouched_slot = output_index_key(LOWERING_PROFILE, encode_record_key(untouched_page)?)?
+    assert store_result(get(published, absent_slot))? is None, "the unreached function's slot was not retired"
+    assert store_result(get(published, page_slot))? is None, "the old page still folds the retired function"
+    assert reusable_evaluation(published, next_page, LOWERING_PROFILE)? is not None, "the replacement page was lost"
+    assert store_result(get(published, untouched_slot))? == store_result(get(base, untouched_slot))?
+    return Ok(None)
+
+
 def lowering_key(family: str, identity: str, context: str) -> RecordKey:
     """A lowering record key of the test origin whose evaluated context names which request produced it."""
     return RecordKey(
@@ -336,11 +507,15 @@ def dependency(root: Path, name: str, value: str) -> Result[RecordRequest, str]:
     return Ok(RecordRequest(key=record, selection=RecordSelection.Field("value")))
 
 
-def evaluated(base: Snapshot, output: RecordKey, reads: list[RecordRequest]) -> Result[Transaction, str]:
+def evaluated(
+    base: Snapshot, output: RecordKey, reads: list[RecordRequest], replacement: Option[bytes] = None,
+) -> Result[Transaction, str]:
     """A transaction compared against `base` that stages one checker evaluation of `output` making `reads`."""
     mut transaction = begin_compared(base)
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
-    value = f"{output.identity}".encode("utf-8")
+    value = match replacement:
+        Some(selected) => selected
+        None => f"{output.identity}".encode("utf-8")
     _ = prepare_evaluation(transaction, "claim", rank, value, receipt(base, output, reads)?)?
     return Ok(transaction)
 

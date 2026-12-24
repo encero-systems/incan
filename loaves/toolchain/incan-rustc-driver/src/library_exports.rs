@@ -10,10 +10,12 @@ use thin_vec::ThinVec;
 
 use crate::ast_build::ident;
 use crate::error::PlanError;
-use crate::plan::Plan;
+use crate::native_declarations::{CallableDeclarations, NativeUnitDeclarations};
 use incan_frontend::library_manifest::{LibraryManifest, TypeRef};
-use incan_semantics_core::body_ir::loaf_item_path;
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
+use incan_frontend::loaf_index::LoafIndex;
+use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanExport};
+use incan_semantics_core::body_ir::{loaf_crate_name, loaf_item_path};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 
 /// One checked public facade reduced to the native alias the adapter declares at the crate root. It crosses the rustc
 /// handoff, so it serializes.
@@ -45,31 +47,86 @@ impl LibraryFacade {
     }
 }
 
+/// The native root declarations consulted for an already checked public alias.
+pub(crate) struct FacadeDeclarations<'a> {
+    functions: CallableDeclarations<'a>,
+    models: &'a [ModelDeclaration],
+    enums: &'a [EnumDeclaration],
+    exports: &'a [PlanExport],
+}
+
+impl<'a> FacadeDeclarations<'a> {
+    /// Borrow the native names and their tables without admitting any executable statements.
+    pub(crate) fn new(
+        unit: NativeUnitDeclarations<'a>,
+        functions: CallableDeclarations<'a>,
+        exports: &'a [PlanExport],
+    ) -> Self {
+        Self {
+            functions,
+            models: unit.models,
+            enums: unit.enums,
+            exports,
+        }
+    }
+}
+
 /// Resolve checked library metadata into the compact aliases rustc needs, releasing the manifest before compilation.
 pub(crate) fn resolve_facades(
-    plan: &Plan,
+    declarations: &FacadeDeclarations<'_>,
     manifest: Option<&LibraryManifest>,
+    loaves: &LoafIndex,
 ) -> Result<Vec<LibraryFacade>, PlanError> {
     let Some(manifest) = manifest else {
         return Ok(Vec::new());
     };
+    let candidates: Vec<_> = public_names(manifest)
+        .into_iter()
+        .filter_map(|name| {
+            manifest
+                .contract_metadata
+                .identity_graph
+                .canonical_for_public_name(name)
+                .map(|identity| (name, identity))
+        })
+        .collect();
+    let imported = candidates
+        .iter()
+        .filter(|(_, identity)| {
+            matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != &manifest.name)
+                && matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial
+                )
+        })
+        .map(|(_, identity)| identity.clone())
+        .collect();
+    let symbols =
+        incan_frontend::executable_resolution::resolve_loaf_native_symbols(loaves, &imported).map_err(|error| {
+            PlanError::Invalid {
+                function: manifest.name.clone(),
+                reason: error.to_string(),
+            }
+        })?;
     let mut facades = Vec::new();
-    for name in public_names(manifest) {
-        let Some(canonical) = manifest
-            .contract_metadata
-            .identity_graph
-            .canonical_for_public_name(name)
-        else {
-            continue;
-        };
+    for (name, canonical) in candidates {
         let path = match &canonical.origin {
             SymbolOrigin::RustCrate(path) => format!("::{}", path.join("::")),
             SymbolOrigin::Package { library, .. } if library == &manifest.name => {
-                let encoded = encode_incan_symbol_identity(&canonical);
-                let Some(export) = plan.exports.iter().find(|export| export.name == encoded) else {
+                let Some(export) = declarations
+                    .exports
+                    .iter()
+                    .find(|export| export.declaration.as_ref() == Some(&canonical))
+                else {
                     continue;
                 };
                 export.path.clone()
+            }
+            SymbolOrigin::Package { library, .. } if imported.contains(&canonical) => {
+                let Some(symbol) = symbols.get(&canonical) else {
+                    continue;
+                };
+                format!("::{}::{symbol}", loaf_crate_name(library))
             }
             _ => {
                 let Some(native) = loaf_item_path(&canonical) else {
@@ -78,7 +135,7 @@ pub(crate) fn resolve_facades(
                 format!("::{native}")
             }
         };
-        if let Some(existing) = root_target(plan, name) {
+        if let Some(existing) = root_target(declarations, name) {
             if existing.trim_start_matches("::") != path.trim_start_matches("::") {
                 return Err(PlanError::Invalid {
                     function: name.into(),
@@ -98,20 +155,25 @@ pub(crate) fn resolve_facades(
 /// Publish canonical ABI items, nongeneric public Loaf facades and checked Rust item reexports. Facade aliases point
 /// to those same items; they introduce neither layouts nor callable implementations. An executable has no manifest.
 pub(crate) fn items(
-    plan: &Plan,
+    exports: &[incan_mir_plan_native::PlanExport],
     facades: &[LibraryFacade],
+    static_names: &crate::static_native_names::StaticNativeNames,
     generator: &ast::attr::AttrIdGenerator,
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let mut items = plan
-        .exports
+    let mut items = exports
         .iter()
         .map(|export| {
-            let mut item = public_use(&export.name, &export.path, span);
-            if export
+            let hidden = export
                 .name
-                .starts_with(incan_semantics_core::body_ir::LINKED_STATIC_ACCESSOR_PREFIX)
-            {
+                .starts_with(incan_semantics_core::body_ir::LINKED_STATIC_ACCESSOR_PREFIX);
+            let path = if hidden {
+                static_names.export_path(&export.path)
+            } else {
+                &export.path
+            };
+            let mut item = public_use(&export.name, path, span);
+            if hidden {
                 item.attrs.push(ast::attr::mk_attr_nested_word(
                     generator,
                     ast::AttrStyle::Outer,
@@ -130,18 +192,24 @@ pub(crate) fn items(
     Ok(items)
 }
 
-/// Select concrete Loaf facades and explicit aliases of checked Rust items. Rust reexports retain the original item's
-/// parameters; generic Incan bodies and open Incan nominals still have no single Rust item to name. Overload ambiguity
-/// remains the identity graph's decision. Package-owned source traits stay in checked metadata: they have no native
-/// item to reexport, even when their alias has a nominal type projection. Actual Rust traits retain their native items.
-fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
+/// Select native Loaf facades and aliases of checked Rust items. Generic functions require an open publication
+/// outcome; overload ambiguity remains the identity graph's decision. Package-owned source traits use checked
+/// metadata. Checked Rust traits reexport their original native items.
+pub(crate) fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
     let exports = &manifest.exports;
     let mut names = BTreeSet::new();
     names.extend(
         exports
+            .traits
+            .iter()
+            .filter(|item| native_open(manifest, &item.name).is_some_and(str::is_empty))
+            .map(|item| item.name.as_str()),
+    );
+    names.extend(
+        exports
             .functions
             .iter()
-            .filter(|item| item.type_params.is_empty())
+            .filter(|item| item.type_params.is_empty() || native_open(manifest, &item.name).is_some_and(str::is_empty))
             .map(|item| item.name.as_str()),
     );
     names.extend(
@@ -180,14 +248,16 @@ fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
         if canonical.as_ref().is_some_and(|identity| {
             identity.kind == SemanticSourceTargetKind::Trait && matches!(identity.origin, SymbolOrigin::Package { .. })
         }) {
+            if native_open(manifest, &alias.name).is_some_and(str::is_empty) {
+                names.insert(alias.name.as_str());
+            }
             continue;
         }
         let rust_item = canonical.is_some_and(|identity| matches!(identity.origin, SymbolOrigin::RustCrate(_)));
         if rust_item
-            || alias
-                .projected_function
-                .as_ref()
-                .is_some_and(|function| function.type_params.is_empty())
+            || alias.projected_function.as_ref().is_some_and(|function| {
+                function.type_params.is_empty() || native_open(manifest, &alias.name).is_some_and(str::is_empty)
+            })
             || matches!(alias.projected_type, Some(TypeRef::Named { .. }))
         {
             names.insert(alias.name.as_str());
@@ -196,19 +266,33 @@ fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
     names
 }
 
+/// Read the open item's outcome for this exact checked export, including through a public alias.
+pub(crate) fn native_open<'a>(manifest: &'a LibraryManifest, name: &str) -> Option<&'a str> {
+    let identity = manifest
+        .contract_metadata
+        .identity_graph
+        .canonical_for_public_name(name)?;
+    manifest
+        .contract_metadata
+        .provider
+        .open_native_callables
+        .get(&encode_checked_declaration_property(&identity))
+        .map(String::as_str)
+}
+
 /// Resolve an already injected root's retained target so identical checked aliases need no duplicate Rust binding.
-fn root_target(plan: &Plan, name: &str) -> Option<String> {
-    if plan.functions.iter().any(|function| function.name == name) {
+fn root_target(declarations: &FacadeDeclarations<'_>, name: &str) -> Option<String> {
+    if declarations.functions.contains(name) {
         return Some(format!("crate::{name}"));
     }
-    if let Some(model) = plan.models.iter().find(|model| model.name == name) {
+    if let Some(model) = declarations.models.iter().find(|model| model.name == name) {
         return Some(if model.library_item.is_empty() {
             format!("crate::{name}")
         } else {
             format!("::{}", model.library_item)
         });
     }
-    plan.enums.iter().find(|value| value.name == name).map(|value| {
+    declarations.enums.iter().find(|value| value.name == name).map(|value| {
         if value.library_item.is_empty() {
             format!("crate::{name}")
         } else {
@@ -250,11 +334,13 @@ fn export_path(path: &str, span: Span) -> ast::Path {
 
 #[cfg(test)]
 mod tests {
-    use super::{LibraryFacade, public_names};
+    use super::{FacadeDeclarations, LibraryFacade, public_names, resolve_facades};
+    use crate::native_declarations::{CallableDeclarations, CallableHeader, NativeUnitDeclarations};
     use incan_frontend::library_manifest::{
         AliasExport, CanonicalIdentityExport, ExportIdentity, ExportIdentityKind, ExportIdentityProjection,
         LibraryManifest, TypeRef,
     };
+    use incan_mir_plan_native::{PlanType, source_span};
     use incan_semantics_core::{
         CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
     };
@@ -311,7 +397,7 @@ mod tests {
         add_alias(
             &mut manifest,
             "Unary",
-            package("incan_stdlib_primitives"),
+            package("std/primitives"),
             SemanticSourceTargetKind::Trait,
         )?;
         add_alias(
@@ -335,6 +421,46 @@ mod tests {
         assert_eq!(public_names(&manifest), BTreeSet::from(["NativeDebug", "Record"]));
         assert_eq!(manifest.exports.aliases.len(), 4);
         assert_eq!(manifest.contract_metadata.identity_graph.exports.len(), 4);
+
+        let unit = || NativeUnitDeclarations {
+            models: &[],
+            enums: &[],
+            externals: &[],
+            zip_carriers: &[],
+        };
+        let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&[]), &[]);
+        let facades = resolve_facades(&declarations, Some(&manifest), &Default::default())?;
+        assert_eq!(
+            facades.iter().map(|facade| facade.name.as_str()).collect::<Vec<_>>(),
+            ["NativeDebug", "Record"]
+        );
+        let collision = [CallableHeader {
+            native_effects: Vec::new(),
+            abi: crate::native_declarations::CallableHeaderAbi {
+                name: "NativeDebug".into(),
+                parameters: Vec::new(),
+                return_type: PlanType::Unit,
+                is_async: false,
+                span: source_span("facade.incn", 1, 1),
+                future_callee: None,
+                injected_call: None,
+                rust_items: Vec::new(),
+                attributes: Vec::new(),
+                signature_lifetimes: Vec::new(),
+                generic_loans: Vec::new(),
+                retained_result_source: -1,
+                open_parameters: Vec::new(),
+                open_owner: None,
+                leading_slots: [Some(PlanType::Unit), None],
+            },
+        }];
+        let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&collision), &[]);
+        assert!(matches!(
+            resolve_facades(&declarations, Some(&manifest), &Default::default()),
+            Err(crate::error::PlanError::Invalid { function, reason })
+                if function == "NativeDebug"
+                    && reason == "checked public facade collides with another native root item"
+        ));
         Ok(())
     }
 

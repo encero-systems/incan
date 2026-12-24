@@ -1,0 +1,473 @@
+"""Regenerate DWARF line rows while preserving their address program and object relocations."""
+
+from rust::std::str import from_utf8
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+
+const DWARF32: int = 4294967295
+const COPY: int = 1
+const ADVANCE_PC: int = 2
+const ADVANCE_LINE: int = 3
+const SET_FILE: int = 4
+const SET_COLUMN: int = 5
+const FIXED_ADVANCE_PC: int = 9
+const END_SEQUENCE: int = 1
+const SET_ADDRESS: int = 2
+const DEFINE_FILE: int = 3
+const COMPILATION_DIRECTORY_ATTRIBUTE: int = 27
+const INDIRECT_FORM: int = 22
+const COMPILE_UNIT_TAG: int = 17
+
+
+pub model LineCoordinate:
+    """One-based source line and column with DWARF's zero-column sentinel."""
+
+    pub line: int
+    pub column: int
+
+
+pub model LineAnchor:
+    """The authored and native endpoints of one removed source range."""
+
+    pub authored_start: LineCoordinate
+    pub authored_end: LineCoordinate
+    pub native_start: LineCoordinate
+    pub native_end: LineCoordinate
+
+
+pub model LineTable:
+    """New bytes and the new offset of each original address operand."""
+
+    pub data: bytes
+    pub addresses: Dict[int, int]
+    pub files: list[str] = []
+
+
+pub def line_positions(rows: str) -> Result[Dict[str, list[LineAnchor]], str]:
+    """Index the same authenticated file anchors that the executable carries."""
+    mut result: Dict[str, list[LineAnchor]] = {}
+    for row in rows.split("\n"):
+        if row == "":
+            continue
+        fields = row.split("\t")
+        if len(fields) != 9:
+            return Err("malformed source-position row for debug data")
+        anchor = LineAnchor(
+            authored_start=LineCoordinate(line=int(fields[1]), column=int(fields[2])),
+            authored_end=LineCoordinate(line=int(fields[3]), column=int(fields[4])),
+            native_start=LineCoordinate(line=int(fields[5]), column=int(fields[6])),
+            native_end=LineCoordinate(line=int(fields[7]), column=int(fields[8])),
+        )
+        file = fields[0]
+        if file not in result:
+            result[file] = []
+        result[file].append(anchor)
+    return Ok(result)
+
+
+pub class Reader:
+    """A bounded cursor over the original line table."""
+
+    pub data: bytes
+    pub offset: int = 0
+
+    pub def take(mut self, count: int) -> Result[bytes, str]:
+        """Advance over exactly one field within the selected section."""
+        end = self.offset + count
+        if count < 0 or end > len(self.data):
+            return Err("DWARF line table ends in a field")
+        result = self.data[self.offset:end]
+        self.offset = end
+        return Ok(result)
+
+    pub def byte(mut self) -> Result[int, str]:
+        """Read one unsigned DWARF byte."""
+        data = self.take(1)?
+        return Ok(int(data[0]))
+
+    pub def word(mut self, width: int) -> Result[int, str]:
+        """Read a little-endian DWARF word."""
+        data = self.take(width)?
+        mut value = 0
+        for index in range(width):
+            value = (value << 8) | int(data[width - index - 1])
+        return Ok(value)
+
+    pub def leb(mut self, signed: bool = false) -> Result[int, str]:
+        """Decode a signed or unsigned line operand in the supported offset range."""
+        mut value = 0
+        mut scale = 1
+        for _group in range(8):
+            byte = self.byte()?
+            value += (byte % 128) * scale
+            if byte < 128:
+                if signed and byte >= 64:
+                    return Ok(value - 128 * scale)
+                return Ok(value)
+            scale *= 128
+        return Err("DWARF line operand exceeds the supported range")
+
+    pub def skip_leb(mut self) -> Result[None, str]:
+        """Skip a DWARF integer without trying to represent its full 64-bit range."""
+        for _group in range(10):
+            if self.byte()? < 128:
+                return Ok(None)
+        return Err("DWARF integer exceeds 64-bit LEB encoding")
+
+    pub def cstring(mut self) -> Result[str, str]:
+        """Read a NUL-terminated source path."""
+        start = self.offset.clone()
+        while self.byte()? != 0:
+            pass
+        value = self.data[start:self.offset - 1]
+        return Ok(str(from_utf8(value).map_err((error) => str(error))?))
+
+
+model Header:
+    """The original line program's opcode layout and file inventory."""
+
+    opcode_base: int
+    line_base: int
+    line_range: int
+    lengths: list[int]
+    files: list[str]
+    paths: Dict[int, tuple[int, str]]
+
+
+class Program:
+    """Decode native locations and write translated rows without recomputing their addresses."""
+
+    pub header: Header
+    pub file: int = 1
+    pub native: LineCoordinate = LineCoordinate(line=1, column=0)
+    authored: LineCoordinate = LineCoordinate(line=1, column=0)
+
+    pub def row(mut self, output: _BytesIO, positions: Dict[str, list[LineAnchor]]) -> Result[None, str]:
+        """Update only the registers that encode the source location for this row."""
+        mut coordinate = self.native.clone()
+        if self.native.line > 0 and self.file > 0 and self.file <= len(self.header.files):
+            path = self.header.files[self.file - 1]
+            if path in positions:
+                coordinate = authored_at(self.native, positions[path])
+        if coordinate.line != self.authored.line:
+            write_byte(output, ADVANCE_LINE)?
+            write_leb(output, coordinate.line - self.authored.line, true)?
+        if coordinate.column != self.authored.column:
+            write_byte(output, SET_COLUMN)?
+            write_leb(output, coordinate.column, false)?
+        self.authored = coordinate
+        return Ok(None)
+
+    pub def reset(mut self) -> None:
+        """A new sequence starts with DWARF's default file, line, and column."""
+        self.file = 1
+        self.native = LineCoordinate(line=1, column=0)
+        self.authored = LineCoordinate(line=1, column=0)
+
+
+pub def relocate_line_table(
+    data: bytes, positions: Dict[str, list[LineAnchor]], directory: str = "",
+) -> Result[LineTable, str]:
+    """
+    Rewrite one DWARF32 version 4 line unit emitted for a native object.
+
+    1. Preserve the file table, which identifies the scope of each position map.
+    2. Run the line state machine, copying addresses and remapping rows.
+    3. Emit the new length and the address operand placements for Mach-O relocations.
+    """
+    # 1. One native object has one line unit; its compilation unit continues to point to offset zero.
+    mut reader = Reader(data=data)
+    total = reader.word(4)?
+    if total == DWARF32 or total + 4 != len(data):
+        return Err("native object does not contain one DWARF32 line unit")
+    if reader.word(2)? != 4:
+        return Err("native line regeneration expects DWARF version 4")
+    size = reader.word(4)?
+    body = reader.offset + size
+    header = read_header(reader, body, directory)?
+    if len([file for file in header.files if file in positions]) == 0:
+        return Ok(LineTable(data=data, addresses={}))
+    # 2. A joined unit's synthetic filenames become ordinary paths relative to its compilation directory.
+    output = line_header(data, body, header.paths)?
+    mut program = Program(header=header)
+    mut addresses: Dict[int, int] = {}
+    while reader.offset < len(data):
+        read_instruction(reader, program, output, positions, addresses)?
+    # 3. Offsets are relative to the starts of the original and new sections.
+    length: u32 = (output.tell() - 4).wrapping_resize()
+    _ = io_result(output.seek(0, 0))?
+    _ = io_result(output.write(length, Endian.Little))?
+    return Ok(LineTable(data=output.getvalue(), addresses=addresses, files=program.header.files))
+
+
+pub def line_unit_files(unit: bytes) -> Result[list[str], str]:
+    """Name the files of one DWARF32 version 4 line unit as its own table spells them."""
+    mut reader = Reader(data=unit, offset=6)
+    size = reader.word(4)?
+    body = reader.offset + size
+    return Ok(read_header(reader, body, "")?.files)
+
+
+def read_header(mut reader: Reader, end: int, compilation_directory: str) -> Result[Header, str]:
+    """Read the opcode lengths and evaluate paths relative to their directory entries."""
+    _ = reader.take(3)?
+    signed_base = reader.byte()?
+    line_base = match signed_base < 128:
+        true => signed_base
+        false => signed_base - 256
+    line_range = reader.byte()?
+    opcode_base = reader.byte()?
+    if line_range == 0 or opcode_base == 0:
+        return Err("DWARF line header has an invalid opcode range")
+    lengths = [int(value) for value in reader.take(opcode_base - 1)?]
+    mut directories: list[str] = [""]
+    mut directory_offsets: list[int] = [0]
+    mut at = reader.offset.clone()
+    mut directory = reader.cstring()?
+    while directory != "":
+        directories.append(directory)
+        directory_offsets.append(at)
+        at = reader.offset.clone()
+        directory = reader.cstring()?
+    mut files: list[str] = []
+    mut replacements: Dict[int, tuple[int, str]] = {}
+    at = reader.offset.clone()
+    mut name = reader.cstring()?
+    while name != "":
+        path = reader.leb()?
+        _ = reader.leb()?
+        _ = reader.leb()?
+        if path >= len(directories):
+            return Err("DWARF line file is outside the directory table")
+        directory = directories[path]
+        path_name = match directory == "" or name.startswith("/"):
+            true => name
+            false => f"{directory}/{name}"
+        identity = record_path(path_name, compilation_directory)
+        if path_name.startswith("<") and path_name.endswith(".incn>"):
+            source_prefix = f"<{compilation_directory}/"
+            if directory.startswith(source_prefix):
+                replacements[directory_offsets[path]] = (len(directory.encode("utf-8")), directory[len(source_prefix):])
+                replacements[at] = (len(name.encode("utf-8")), name[:len(name) - 1])
+            elif directory == "" and name.startswith(source_prefix):
+                replacements[at] = (len(name.encode("utf-8")), name[len(source_prefix):len(name) - 1])
+        files.append(identity)
+        at = reader.offset.clone()
+        name = reader.cstring()?
+    if reader.offset != end:
+        return Err("DWARF line header length differs from its file table")
+    return Ok(Header(
+        opcode_base=opcode_base, line_base=line_base, line_range=line_range, lengths=lengths, files=files,
+        paths=replacements,
+    ))
+
+
+def line_header(data: bytes, end: int, paths: Dict[int, tuple[int, str]]) -> Result[_BytesIO, str]:
+    """Keep file indexes and prologue fields while writing the selected native display paths."""
+    output = BytesIO(b"")
+    mut prior = 0
+    for start in sorted(paths.keys()):
+        size, path = paths[start]
+        _ = io_result(output.write_bytes(data[prior:start]))?
+        _ = io_result(output.write_bytes(path.encode("utf-8")))?
+        prior = start + size
+    _ = io_result(output.write_bytes(data[prior:end]))?
+    if len(paths) > 0:
+        size = output.tell()
+        _ = io_result(output.seek(6, 0))?
+        prologue: u32 = (size - 10).wrapping_resize()
+        _ = io_result(output.write(prologue, Endian.Little))?
+        _ = io_result(output.seek(size, 0))?
+    return Ok(output)
+
+
+def record_path(path: str, directory: str) -> str:
+    """Resolve relative files through their compilation unit's remapped source directory."""
+    if path.startswith("<") and path.endswith(">"):
+        return path[1:len(path) - 1]
+    if directory == "" or path.startswith("/") or path.startswith("source/") or path.startswith("toolchain/"):
+        return path
+    return f"{directory}/{path}"
+
+
+pub def directory_from_debug_info(info: bytes, abbreviations: bytes, strings: bytes) -> Result[str, str]:
+    """Read the source directory of the object compilation unit that owns the line table."""
+    mut entry = Reader(data=info)
+    size = entry.word(4)?
+    if size == DWARF32 or size + 4 > len(info) or entry.word(2)? != 4:
+        return Err("native debug source paths require a DWARF32 version 4 compilation unit")
+    offset = entry.word(4)?
+    address_size = entry.byte()?
+    selected = entry.leb()?
+    mut abbreviation = Reader(data=abbreviations, offset=offset)
+    while true:
+        code = abbreviation.leb()?
+        if code == 0:
+            return Err("native debug unit has no matching abbreviation")
+        tag = abbreviation.leb()?
+        _ = abbreviation.byte()?
+        if code == selected:
+            if tag != COMPILE_UNIT_TAG:
+                return Err("native debug entry is not a compilation unit")
+            return compilation_directory(entry, abbreviation, strings, address_size)
+        while true:
+            attribute = abbreviation.leb()?
+            form = abbreviation.leb()?
+            if attribute == 0 and form == 0:
+                break
+
+
+def compilation_directory(
+    mut entry: Reader, mut abbreviation: Reader, strings: bytes, address_size: int,
+) -> Result[str, str]:
+    """Read DW_AT_comp_dir from its declared form without interpreting any child entries."""
+    while true:
+        attribute = abbreviation.leb()?
+        mut form = abbreviation.leb()?
+        if attribute == 0 and form == 0:
+            return Ok("")
+        while form == INDIRECT_FORM:
+            form = entry.leb()?
+        if attribute == COMPILATION_DIRECTORY_ATTRIBUTE:
+            if form == 8:
+                return entry.cstring()
+            if form == 14:
+                offset = entry.word(4)?
+                mut string = Reader(data=strings, offset=offset)
+                return string.cstring()
+            return Err("native debug source directory has an unsupported form")
+        skip_attribute(entry, form, address_size)?
+
+
+pub def skip_attribute(mut entry: Reader, form: int, address_size: int) -> Result[None, str]:
+    """Advance across the other fields of a DWARF32 version 4 compilation-unit header."""
+    if form == 8:
+        _ = entry.cstring()?
+        return Ok(None)
+    if form in [13, 15, 21]:
+        return entry.skip_leb()
+    mut size = 0
+    match form:
+        1 => size = address_size
+        3 => size = entry.word(2)?
+        4 => size = entry.word(4)?
+        9 | 24 => size = entry.leb()?
+        10 => size = entry.byte()?
+        11 | 12 | 17 => size = 1
+        5 | 18 => size = 2
+        6 | 14 | 16 | 19 | 23 => size = 4
+        7 | 20 | 32 => size = 8
+        25 => pass
+        _ => return Err("native debug unit has an unsupported attribute form")
+    _ = entry.take(size)?
+    return Ok(None)
+
+
+def read_instruction(
+    mut reader: Reader, mut program: Program, output: _BytesIO, positions: Dict[str, list[LineAnchor]],
+    mut addresses: Dict[int, int],
+) -> Result[None, str]:
+    """Process a row, address operation, or source register change at its original program point."""
+    start = reader.offset.clone()
+    opcode = reader.byte()?
+    if opcode == 0:
+        return extended_instruction(reader, program, output, positions, addresses, start)
+    if opcode >= program.header.opcode_base:
+        adjusted = opcode - program.header.opcode_base
+        advance = adjusted // program.header.line_range
+        program.native.line += program.header.line_base + (adjusted % program.header.line_range)
+        if advance > 0:
+            write_byte(output, ADVANCE_PC)?
+            write_leb(output, advance, false)?
+        return emit_copy(program, output, positions)
+    match opcode:
+        1 => return emit_copy(program, output, positions)
+        3 =>
+            program.native.line += reader.leb(true)?
+            return Ok(None)
+        4 => program.file = reader.leb()?
+        5 =>
+            program.native.column = reader.leb()?
+            return Ok(None)
+        9 => _ = reader.take(2)?
+        _ =>
+            for _operand in range(program.header.lengths[opcode - 1]):
+                _ = reader.leb()?
+    _ = io_result(output.write_bytes(reader.data[start:reader.offset]))?
+    return Ok(None)
+
+
+def emit_copy(mut program: Program, output: _BytesIO, positions: Dict[str, list[LineAnchor]]) -> Result[None, str]:
+    """Write a row at the address the original program selected."""
+    program.row(output, positions)?
+    return write_byte(output, COPY)
+
+
+def extended_instruction(
+    mut reader: Reader, mut program: Program, output: _BytesIO, positions: Dict[str, list[LineAnchor]],
+    mut addresses: Dict[int, int], start: int,
+) -> Result[None, str]:
+    """Keep extended address and flag operations with the rows they belong to."""
+    count = reader.leb()?
+    if count < 1:
+        return Err("DWARF extended line instruction has no opcode")
+    opcode = reader.byte()?
+    if opcode == DEFINE_FILE:
+        return Err("DWARF line program defines a dynamic file")
+    if opcode == END_SEQUENCE:
+        program.row(output, positions)?
+        program.reset()
+    if opcode == SET_ADDRESS:
+        addresses[reader.offset] = output.tell() + reader.offset - start
+    _ = reader.take(count - 1)?
+    _ = io_result(output.write_bytes(reader.data[start:reader.offset]))?
+    return Ok(None)
+
+
+pub def authored_at(point: LineCoordinate, anchors: list[LineAnchor]) -> LineCoordinate:
+    """Apply the last native anchor at or before this row."""
+    lookup = LineCoordinate(line=point.line, column=max([1, point.column]))
+    mut first = 0
+    mut last = len(anchors)
+    while first < last:
+        middle = first + (last - first) // 2
+        anchor = anchors[middle].native_start
+        if earlier(lookup, anchor):
+            last = middle
+        else:
+            first = middle + 1
+    if first == 0:
+        return point
+    anchor = anchors[first - 1]
+    if earlier(lookup, anchor.native_end):
+        column = match point.column:
+            0 => 0
+            _ => anchor.authored_start.column
+        return LineCoordinate(line=anchor.authored_start.line, column=column)
+    mut column = point.column.clone()
+    if column != 0 and point.line == anchor.native_end.line:
+        column += anchor.authored_end.column - anchor.native_end.column
+    return LineCoordinate(line=point.line + anchor.authored_end.line - anchor.native_end.line, column=column)
+
+
+def earlier(left: LineCoordinate, right: LineCoordinate) -> bool:
+    """Compare coordinates geometrically."""
+    return left.line < right.line or (left.line == right.line and left.column < right.column)
+
+
+def write_byte(output: _BytesIO, value: int) -> Result[None, str]:
+    """Write one line opcode or variable-length operand byte."""
+    byte: u8 = value.wrapping_resize()
+    _ = io_result(output.write(byte, Endian.Little))?
+    return Ok(None)
+
+
+pub def write_leb(output: _BytesIO, value: int, signed: bool) -> Result[None, str]:
+    """Encode the address and source-register deltas in DWARF's LEB form."""
+    mut rest = value.clone()
+    while true:
+        byte = rest % 128
+        rest = rest // 128
+        if (rest == 0 and (not signed or byte < 64)) or (signed and rest == -1 and byte >= 64):
+            return write_byte(output, byte)
+        write_byte(output, byte + 128)?

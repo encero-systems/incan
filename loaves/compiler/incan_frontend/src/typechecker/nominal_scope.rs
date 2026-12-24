@@ -5,6 +5,80 @@ use super::{
     RustItemMetadata, SemanticSourceTargetKind, SurfaceTypeId, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo,
     builtins, errors, stdlib, surface_types,
 };
+use crate::symbols::names_nominal;
+
+/// Rust symbols observed at the header and publication boundaries of one checker activation. The arena contributes
+/// only Rust rows, in definition order. Successful observations are shared; a missing projection can be read again
+/// after body demands add evidence.
+#[derive(Default)]
+pub(super) struct RustPublicPathInventory {
+    symbols: Option<crate::nominal_inventory::InventoryRevision>,
+    extent: usize,
+    rows: Vec<usize>,
+    observations: HashMap<String, Arc<RustItemMetadata>>,
+    producer_paths: HashMap<String, String>,
+}
+
+impl RustPublicPathInventory {
+    /// Refresh the ordered Rust row directory when root symbol metadata may have changed, then admit only its
+    /// newly appended rows. Root invalidation also covers binding replacement at unchanged arena length.
+    fn admit_symbols(&mut self, checker: &TypeChecker) {
+        let revision = checker.symbols.nominal_revision();
+        let symbols = checker.symbols.all_symbols();
+        if self.symbols.as_ref() != Some(&revision) || self.extent > symbols.len() {
+            self.symbols = Some(revision);
+            self.extent = 0;
+            self.rows.clear();
+        }
+        let start = self.extent;
+        self.rows.extend(
+            symbols[start..].iter().enumerate().filter_map(|(offset, symbol)| {
+                matches!(symbol.kind, SymbolKind::RustItem(_)).then_some(start + offset)
+            }),
+        );
+        self.extent = symbols.len();
+    }
+
+    /// Retain the successful admitted metadata for a spelling. Absence can gain evidence during later body checking.
+    fn observe_item(&mut self, checker: &TypeChecker, path: &str) -> Option<Arc<RustItemMetadata>> {
+        if let Some(metadata) = self.observations.get(path) {
+            checker.record_rust_metadata_query(path);
+            return Some(Arc::clone(metadata));
+        }
+        let metadata = checker.rust_item_metadata_for_path(path)?;
+        self.observations.insert(path.to_owned(), Arc::clone(&metadata));
+        Some(metadata)
+    }
+
+    /// Lend the observed producer representative for a concrete definition within the consumer's Rust namespace.
+    fn producer_path<'a>(
+        &'a mut self,
+        checker: &TypeChecker,
+        domain: &str,
+        metadata: &RustItemMetadata,
+    ) -> Option<&'a str> {
+        let definition = metadata.definition_path.as_deref().unwrap_or(&metadata.canonical_path);
+        if definition.split("::").next() != Some(domain) {
+            return None;
+        }
+        if !self.producer_paths.contains_key(definition) {
+            let item = self.observe_item(checker, definition)?;
+            if item.visibility != incan_lang::interop::RustVisibility::Public {
+                return None;
+            }
+            self.producer_paths.insert(definition.to_owned(), definition.to_owned());
+        }
+        self.producer_paths.get(definition).map(String::as_str)
+    }
+}
+
+/// One selected Rust import and its normalized path, with its one admitted metadata observation.
+struct RustPublicPathRow<'a> {
+    symbol: &'a crate::symbols::Symbol,
+    lookup_path: &'a str,
+    public: &'a str,
+    metadata: Option<Arc<RustItemMetadata>>,
+}
 
 impl TypeChecker {
     /// Retain checked native default templates at the checker boundary. Only successfully demanded type metadata
@@ -42,15 +116,10 @@ impl TypeChecker {
         owners
     }
 
-    /// Select the metadata producer's public owner when it belongs to the selected extern namespace. A private
+    /// Select the native definition as the public owner when it belongs to the selected extern namespace. A private
     /// definition or a definition reached through another crate still needs the admitted public import projection.
     /// Source imports cannot choose a different carrier merely by naming another reexport of the same definition.
-    pub(super) fn rust_public_definition_path<'a>(
-        &self,
-        path: &str,
-        metadata: &'a RustItemMetadata,
-    ) -> Option<&'a str> {
-        let definition = metadata.definition_path.as_deref().unwrap_or(&metadata.canonical_path);
+    pub(super) fn rust_public_definition_path<'a>(&self, path: &str, definition: &'a str) -> Option<&'a str> {
         if definition.split("::").next() != path.split("::").next() {
             return None;
         }
@@ -58,71 +127,100 @@ impl TypeChecker {
         (owner.visibility == incan_lang::interop::RustVisibility::Public).then_some(definition)
     }
 
-    /// Map imported Rust spellings to the producer-selected public carrier per native definition and bound extern.
-    /// The producer's DefId-backed path is independent of the importing module. Only inaccessible or cross-extern
-    /// definitions use the smallest admitted public projection; private paths never become executable identities.
+    /// Map imports to the carrier witnessed for the exact native definition, including cross-crate re-exports.
+    /// Both publication boundaries share the directory and admitted metadata. Projected Rust names and visible
+    /// lexical aliases are observed again because a body can demand additional facts or leave shadowing scopes.
     pub(super) fn checked_rust_item_public_paths(&self) -> HashMap<String, String> {
-        // ---- Public representatives of native definitions ----
-        let mut type_paths: HashMap<(String, String), (String, bool)> = HashMap::new();
-        for symbol in self.symbols.all_symbols() {
+        let mut inventory = self.rust_public_path_inventory.borrow_mut();
+        inventory.admit_symbols(self);
+        let mut rows = Vec::with_capacity(inventory.rows.len());
+        let mut representative = HashMap::new();
+        // An unavailable lookup is demanded at most once in this selection. A subsequent phase can retry it.
+        let mut misses = HashSet::new();
+        for row in 0..inventory.rows.len() {
+            let Some(symbol) = self.symbols.get(inventory.rows[row]) else {
+                continue;
+            };
             let SymbolKind::RustItem(info) = &symbol.kind else {
                 continue;
             };
-            let metadata = info
-                .metadata
-                .clone()
-                .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
-            let Some(metadata) = metadata else {
-                continue;
-            };
-            if !matches!(metadata.kind, RustItemKind::Type(_)) {
-                continue;
-            }
-            let definition = metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path);
-            let imported = Self::normalize_rust_namespace_path(&info.path);
-            let domain = imported.split("::").next().unwrap_or("").to_owned();
-            match type_paths.entry((domain, definition.clone())) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let producer = self.rust_public_definition_path(imported, &metadata);
-                    entry.insert((producer.unwrap_or(imported).to_owned(), producer.is_some()));
+            let public = Self::normalize_rust_namespace_path(&info.path);
+            let metadata = info.metadata.clone().or_else(|| {
+                if misses.contains(public) {
+                    return None;
                 }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let (selected, producer_selected) = entry.get_mut();
-                    if !*producer_selected && imported < selected.as_str() {
-                        *selected = imported.to_owned();
+                let observed = inventory.observe_item(self, public);
+                if observed.is_none() {
+                    misses.insert(public);
+                }
+                observed
+            });
+            if let Some(metadata) = metadata.as_ref()
+                && matches!(metadata.kind, RustItemKind::Type(_))
+            {
+                let definition = metadata.definition_path.as_deref().unwrap_or(&metadata.canonical_path);
+                let domain = public.split("::").next().unwrap_or("");
+                match representative.entry((domain.to_owned(), definition.to_owned())) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let producer = inventory.producer_path(self, domain, metadata);
+                        slot.insert((producer.unwrap_or(public).to_owned(), producer.is_some()));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let (selected, producer_selected) = slot.get_mut();
+                        if !*producer_selected && public < selected.as_str() {
+                            *selected = public.to_owned();
+                        }
                     }
                 }
             }
+            rows.push(RustPublicPathRow {
+                symbol,
+                lookup_path: &info.path,
+                public,
+                metadata,
+            });
         }
+        self.project_rust_public_paths(rows, &representative)
+    }
 
-        // ---- Source spellings and defining paths ----
+    /// Publish defining and lexical spellings in arena order, keeping the previous overwrite and first-owner rules.
+    fn project_rust_public_paths(
+        &self,
+        rows: Vec<RustPublicPathRow<'_>>,
+        representatives: &HashMap<(String, String), (String, bool)>,
+    ) -> HashMap<String, String> {
         let mut paths = HashMap::new();
-        for symbol in self.symbols.all_symbols() {
-            let SymbolKind::RustItem(info) = &symbol.kind else {
-                continue;
-            };
-            let public = Self::normalize_rust_namespace_path(info.path.as_str()).to_string();
-            let metadata = info
-                .metadata
+        let mut projected = HashMap::new();
+        for row in rows {
+            let canonical = projected
+                .entry(row.public)
+                .or_insert_with(|| self.loaves.projected_rust_type_name(row.public))
                 .clone()
-                .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
-            let domain = public.split("::").next().unwrap_or("").to_owned();
-            let canonical = metadata
+                .or_else(|| {
+                    let metadata = row.metadata.as_ref()?;
+                    if !matches!(metadata.kind, RustItemKind::Type(_)) {
+                        return None;
+                    }
+                    let definition = metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path);
+                    let domain = row.public.split("::").next().unwrap_or("").to_owned();
+                    representatives
+                        .get(&(domain, definition.clone()))
+                        .map(|(public, _)| public.clone())
+                })
+                .unwrap_or_else(|| row.public.to_owned());
+            if let Some(definition) = row
+                .metadata
                 .as_ref()
-                .filter(|metadata| matches!(metadata.kind, RustItemKind::Type(_)))
-                .map(|metadata| metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path))
-                .and_then(|definition| type_paths.get(&(domain, definition.clone())))
-                .map(|(public, _)| public.clone())
-                .unwrap_or_else(|| public.clone());
-            if let Some(definition) = metadata.and_then(|metadata| metadata.definition_path.clone()) {
-                paths.entry(definition).or_insert_with(|| canonical.clone());
+                .and_then(|metadata| metadata.definition_path.as_ref())
+            {
+                paths.entry(definition.clone()).or_insert_with(|| canonical.clone());
             }
-            if self.lookup_symbol(&symbol.name).is_some_and(
-                |selected| matches!(&selected.kind, SymbolKind::RustItem(selected) if selected.path == info.path),
+            if self.lookup_symbol(&row.symbol.name).is_some_and(
+                |selected| matches!(&selected.kind, SymbolKind::RustItem(selected) if selected.path == row.lookup_path),
             ) {
-                paths.insert(symbol.name.clone(), canonical.clone());
+                paths.insert(row.symbol.name.clone(), canonical.clone());
             }
-            paths.insert(public, canonical);
+            paths.insert(row.public.to_owned(), canonical);
         }
         paths
     }
@@ -159,6 +257,56 @@ impl TypeChecker {
             .values()
             .find(|(bound, symbol)| *bound == surface && self.symbols.is_active_lookup_binding(*symbol))
             .and_then(|(_, symbol)| self.symbols.identity_of(*symbol).cloned())
+    }
+
+    /// Retain the published SDK carrier selected by a fresh generated field metadata call.
+    pub(in crate::typechecker) fn retain_field_metadata_carrier(&mut self) -> Option<String> {
+        let (carrier, identity) = self.checked_field_metadata_carrier()?;
+        self.type_info
+            .declarations
+            .body_ir_native_type_identities
+            .insert(carrier.clone(), identity);
+        Some(carrier)
+    }
+
+    /// Rebind checked field metadata result types from a reused callable to the current SDK declaration.
+    /// The record supplies the type demand, and the published Loaf authenticates the exact nominal.
+    pub(in crate::typechecker) fn restore_field_metadata_carrier<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
+        let mut names = names.filter(|candidate| {
+            super::split_canonical_public_library_type_name(candidate)
+                .is_some_and(|(_, path)| path.rsplit("::").next() == Some(name))
+        });
+        if let Some(first) = names.next()
+            && let Some((carrier, identity)) = self.checked_field_metadata_carrier()
+            && (first == carrier || names.any(|name| name == carrier))
+        {
+            self.type_info
+                .declarations
+                .body_ir_native_type_identities
+                .insert(carrier, identity);
+        }
+    }
+
+    /// Return the exact standard Loaf binding used by both fresh and reused field metadata results.
+    fn checked_field_metadata_carrier(&self) -> Option<(String, CanonicalSymbolId)> {
+        let surface = SurfaceTypeId::FieldInfo;
+        let name = surface_types::as_str(surface);
+        let module = surface_types::stdlib_module_path(surface)?
+            .split('.')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let identity = self.loaf_member_identity(&module, name)?;
+        let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return None;
+        };
+        let path = module_path
+            .iter()
+            .map(String::as_str)
+            .chain([identity.declaration_name.as_str()])
+            .collect::<Vec<_>>();
+        let carrier = super::canonical_public_library_type_name(library, &path.join("::"));
+        Some((carrier, identity))
     }
 
     /// Retain active native builtin owners once for opaque nominal storage and checked runtime operations, without
@@ -302,31 +450,81 @@ impl TypeChecker {
     ///
     /// Imported source types already carry their declaring identity in the symbol table. Body IR must retain that
     /// fact before publication; recovering it from a spelling in lowering would lose aliases and module ownership.
-    pub(super) fn collect_checked_nominal_scope(&self) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
-        let mut identities = self.checked_nominal_bindings();
-        // Immutable declaration scopes contribute through their admission index, not a scan of every prior snapshot.
+    pub(super) fn collect_checked_nominal_scope(&self) -> incan_semantics_core::body_ir::IdentityScope {
+        use incan_semantics_core::body_ir::{IdentityScope, nominal_carrier_key};
+        use std::borrow::Cow;
+
+        // ---- Current source bindings: borrow payloads until the immutable snapshot is formed ----
+        let mut identities = self
+            .public_library_type_identities
+            .iter()
+            .filter_map(|(name, row)| Some((Cow::Borrowed(name.as_str()), row.canonical.as_ref()?)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (id, symbol) in self.symbols.active_module_symbols() {
+            if let Some(identity) = self.symbols.identity_of(id)
+                && names_nominal(identity)
+            {
+                identities
+                    .entry(Cow::Borrowed(symbol.name.as_str()))
+                    .or_insert(identity);
+            }
+        }
+        let mut ambiguous = HashSet::new();
+        for (name, alias) in &self.type_aliases {
+            if !self.names_type_alias(name) {
+                continue;
+            }
+            for (leaf, identity) in &alias.nominal_identities {
+                if identities.get(leaf.as_str()).is_some_and(|bound| *bound != identity) {
+                    ambiguous.insert(leaf.as_str());
+                } else {
+                    identities.insert(Cow::Borrowed(leaf.as_str()), identity);
+                }
+            }
+        }
+        for name in ambiguous {
+            identities.remove(name);
+        }
+
+        // ---- Carrier keys: retain the original binding precedence and first declaring owner ----
         let carriers = identities
             .values()
             .filter_map(|identity| {
                 self.retained_nominal_carriers
-                    .get(identity)
-                    .cloned()
-                    .or_else(|| incan_semantics_core::body_ir::nominal_carrier_key(identity))
-                    .map(|key| (key, identity.clone()))
+                    .get(*identity)
+                    .map(|key| Cow::Borrowed(key.as_str()))
+                    .or_else(|| nominal_carrier_key(identity).map(Cow::Owned))
+                    .map(|key| (key, *identity))
             })
             .collect::<Vec<_>>();
         for (key, identity) in carriers.into_iter().chain(
             self.retained_nominal_carriers
                 .iter()
-                .map(|(identity, key)| (key.clone(), identity.clone())),
+                .map(|(identity, key)| (Cow::Borrowed(key.as_str()), identity)),
         ) {
             identities.entry(key).or_insert(identity);
         }
-        identities
+
+        // ---- Publication: share complete payloads and keep only module differences beside the base ----
+        let pool = self.nominal_name_pool.checked_identities();
+        let base = self.public_library_type_identities.nominal_base(pool);
+        let local = pool.collect(
+            identities
+                .iter()
+                .filter(|(name, identity)| base.get(name.as_ref()) != Some(*identity))
+                .map(|(name, identity)| (name.as_ref(), *identity)),
+        );
+        let removed = base
+            .keys()
+            .filter(|name| !identities.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+        IdentityScope::overlay(base, local, removed)
     }
 
     /// Collect current lexical and public nominal owners, preserving public precedence and ambiguous alias removal.
     /// The symbol owner already indexes active bindings; historical rejected and dependency rows are never scanned.
+    #[cfg(test)]
     pub(super) fn checked_nominal_bindings(&self) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
         let mut identities = self
             .public_library_type_identities
@@ -337,13 +535,7 @@ impl TypeChecker {
             let Some(identity) = self.symbols.identity_of(id) else {
                 continue;
             };
-            if matches!(
-                identity.kind,
-                SemanticSourceTargetKind::Model
-                    | SemanticSourceTargetKind::Class
-                    | SemanticSourceTargetKind::Enum
-                    | SemanticSourceTargetKind::Newtype
-            ) {
+            if names_nominal(identity) {
                 identities
                     .entry(symbol.name.clone())
                     .or_insert_with(|| identity.clone());
@@ -351,8 +543,7 @@ impl TypeChecker {
         }
         let mut ambiguous = HashSet::new();
         for (name, alias) in &self.type_aliases {
-            let active_alias = self.symbols.lookup(name).and_then(|id| self.symbols.get(id));
-            if !active_alias.is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Type(TypeInfo::TypeAlias))) {
+            if !self.names_type_alias(name) {
                 continue;
             }
             for (leaf, identity) in &alias.nominal_identities {
@@ -369,10 +560,14 @@ impl TypeChecker {
         identities
     }
 
+    /// Whether the current scope selects a type alias under this name, so that the names of its target are in scope.
+    pub(super) fn names_type_alias(&self, name: &str) -> bool {
+        let selected = self.symbols.lookup(name).and_then(|id| self.symbols.get(id));
+        selected.is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Type(TypeInfo::TypeAlias)))
+    }
+
     /// Reuse the current scope only while all owning revisions match, including in-place alias target mutations.
-    pub(super) fn checked_body_nominal_scope(
-        &self,
-    ) -> Option<Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>> {
+    pub(super) fn checked_body_nominal_scope(&self) -> Option<Arc<incan_semantics_core::body_ir::IdentityScope>> {
         let scope = self.checking_nominal_scope.borrow();
         let scope = scope.as_ref()?;
         (scope.inputs == self.nominal_scope_inputs()).then(|| Arc::clone(&scope.identities))

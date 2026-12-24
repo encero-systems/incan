@@ -141,21 +141,80 @@ pub(crate) fn write_group(writer: &EntryWriter<'_>, members: &[Member], requeste
         written.push_str(&yield_entry(writer, fixture, &blocking)?);
     }
     // A batch's entry module runs every module's group through its public entry.
-    let group = function(GROUP, &[], NONE_TYPE_NAME, &[format!("{GROUP}_run(0)")]);
+    let group = function(
+        GROUP,
+        &[],
+        NONE_TYPE_NAME,
+        &[format!("{PREFIX}_read_control()"), format!("{GROUP}_run(0)")],
+    );
     if writer.batch.is_some() {
         written.push_str(&group.replacen("\ndef ", "\npub def ", 1));
     } else {
         written.push_str(&group);
     }
     written.push_str(&run_function(writer, members, &blocking)?);
-    written.push_str(&format!(
-        "\n\ndef {PREFIX}_selected(entry: str) -> bool:\n    selected = {PREFIX}_get_or(\"{SELECTED_CASES}\", \"\")\n    return selected == \"\" or entry in selected.split(\",\")\n"
-    ));
+    written.push_str(&group_control());
     written.push_str(&blocking.write());
     if blocking.used() {
         writer.uses_threads();
     }
     Ok(written)
+}
+
+/// Extend the existing selection with a private stop marker and each case's deadline and failure policy.
+fn group_control() -> String {
+    let (ok, err, _, _) = constructor_spellings();
+    format!(
+        r#"
+
+from rust::std::fs import File as {PREFIX}_File
+from rust::std::path import Path as {PREFIX}_Path
+
+static {PREFIX}_began: list[{PREFIX}_clock] = []
+static {PREFIX}_selection: list[str] = []
+static {PREFIX}_limits: dict[str, int] = {{}}
+static {PREFIX}_stops: dict[str, str] = {{}}
+
+def {PREFIX}_read_control() -> None:
+    match {PREFIX}_read_selection("{SELECTED_CASES}"):
+        {ok}(value) =>
+            lines = str(value).split("\n")
+            {PREFIX}_selection.extend(lines)
+            for line in lines[2:]:
+                fields = line.split(",")
+                {PREFIX}_limits[fields[0]] = int(fields[1])
+                {PREFIX}_stops[fields[0]] = fields[2]
+        {err}(_) => {PREFIX}_selection.append("")
+
+def {PREFIX}_selected(entry: str) -> bool:
+    selected = {PREFIX}_selection[0]
+    return selected == "" or entry in selected.split(",")
+
+def {PREFIX}_stopped() -> bool:
+    return len({PREFIX}_selection) > 1 and {PREFIX}_Path.new({PREFIX}_selection[1]).is_file()
+
+def {PREFIX}_stop() -> None:
+    if len({PREFIX}_selection) > 1:
+        assert {PREFIX}_File.create({PREFIX}_selection[1]).is_ok()
+
+def {PREFIX}_begin(entry: str) -> None:
+    if len({PREFIX}_began) == 0:
+        {PREFIX}_began.append({PREFIX}_clock.now())
+        println(f"incan-case-start {{entry}}")
+
+def {PREFIX}_end(entry: str, verdict: str, message: str) -> None:
+    elapsed = {PREFIX}_began[0].elapsed().as_millis()
+    {PREFIX}_began.clear()
+    limit = {PREFIX}_limits.get(entry, 0)
+    if limit > 0 and int(elapsed) >= limit:
+        println(f"incan-case-end {{entry}} timed-out {{elapsed}} timed out after {{limit}}ms")
+        {PREFIX}_stop()
+    else:
+        println(f"incan-case-end {{entry}} {{verdict}} {{elapsed}} {{message}}")
+        if {PREFIX}_stops.get(entry, "") == verdict:
+            {PREFIX}_stop()
+"#
+    )
 }
 
 /// A shared fixture's static and, for a plain one, the accessor that sets it up on first use; an async plain fixture
@@ -251,6 +310,9 @@ fn run_function(writer: &EntryWriter<'_>, members: &[Member], blocking: &Blockin
     for (position, member) in members.iter().enumerate() {
         let marker = &member.marker;
         run.push(format!("if {start} <= {position} and {PREFIX}_selected(\"{marker}\"):"));
+        run.push(format!("    if {PREFIX}_stopped():"));
+        run.push("        return".to_string());
+        run.push(format!("    {PREFIX}_begin(\"{marker}\")"));
         for name in &member.yields {
             let asynchronous = writer.fixtures.get(name).is_some_and(|fixture| fixture.is_async);
             let enter = if asynchronous {
@@ -284,15 +346,10 @@ fn member_block(member: &Member, position: usize) -> Vec<String> {
         format!("{PREFIX}_panic_text(() => {})", case_call(member, position))
     };
     vec![
-        format!("println(\"incan-case-start {entry}\")"),
-        format!("{PREFIX}_started = {PREFIX}_clock.now()"),
         format!("{PREFIX}_panic = {outcome}"),
-        format!("{PREFIX}_elapsed = {PREFIX}_started.elapsed().as_millis()"),
         format!("match {PREFIX}_panic:"),
-        format!(
-            "    {some}({PREFIX}_message) => println(f\"incan-case-end {entry} failed {{{PREFIX}_elapsed}} {{{PREFIX}_message}}\")"
-        ),
-        format!("    {none} => println(f\"incan-case-end {entry} passed {{{PREFIX}_elapsed}}\")"),
+        format!("    {some}(message) => {PREFIX}_end(\"{entry}\", \"failed\", message)"),
+        format!("    {none} => {PREFIX}_end(\"{entry}\", \"passed\", \"\")"),
     ]
 }
 

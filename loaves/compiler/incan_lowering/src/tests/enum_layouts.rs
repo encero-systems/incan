@@ -1,8 +1,8 @@
 //! Closed enum layouts are selected from checked uses: the first generic enum declaration whose carrier name a closed
-//! use spells is the one instantiated, and a use with another number of arguments is refused.
+//! use spells is the one instantiated, and a use with another number of arguments is refused. An enum applied to itself
+//! closes one layout for each application its arguments name.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, EnumVariantDeclaration, NominalDeclaration};
 use incan_semantics_core::{
@@ -21,13 +21,15 @@ fn identity(name: &str, kind: SemanticSourceTargetKind) -> CanonicalSymbolId {
 }
 
 /// An enum named `name` with one payload variant holding `fields`, generic over `parameters`.
-fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumDeclaration {
+pub(super) fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumDeclaration {
     let canonical = identity(name, SemanticSourceTargetKind::Enum);
     let mut identities = BTreeMap::new();
     identities.insert(name.to_owned(), canonical.clone());
     EnumDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         native_item: String::new(),
         direct_declaration_id: CompilerNodeId::declaration_span("app::layouts", 0, 10),
         canonical,
@@ -39,10 +41,11 @@ fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumD
             direct_declaration_id: CompilerNodeId::declaration_span("app::layouts", 11, 20),
             canonical: identity(&format!("{name}Value"), SemanticSourceTargetKind::Variant),
             name: format!("{name}Value"),
+            renamed_from: None,
             fields,
         }],
         derives: Vec::new(),
-        named_type_identities: Arc::new(identities),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(identities),
     }
 }
 
@@ -51,6 +54,8 @@ fn holder(field: IncanType) -> NominalDeclaration {
     let mut declaration = NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -67,6 +72,7 @@ fn holder(field: IncanType) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: Default::default(),
+        newtype_predicates: None,
         newtype_string_conversion: Default::default(),
         reflection_metadata: None,
         comparison_equality: None,
@@ -148,5 +154,34 @@ fn a_closed_use_instantiates_the_first_generic_enum_of_its_name() -> Result<(), 
         closed(&base, vec![IncanType::Primitive(IncanPrimitiveType::Int)]),
     );
     assert!(specialized_enum_layouts(&unused)?.is_empty());
+    Ok(())
+}
+
+/// An enum applied to itself closes one layout for each application its arguments name, and an enum whose payload
+/// applies it to a wider argument on every step is refused.
+#[test]
+fn an_enum_holding_itself_closes_until_its_payload_grows() -> Result<(), String> {
+    let int = IncanType::Primitive(IncanPrimitiveType::Int);
+    let slot = source_enum("Slot", &["T"], vec![IncanType::TypeVar("T".into())]);
+    let base = slot.carrier_name();
+    let inner = closed(&base, vec![int.clone()]);
+    let nested = module(
+        vec![slot.clone()],
+        closed("Option", vec![closed(&base, vec![inner.clone()])]),
+    );
+    let payloads: Vec<_> = specialized_enum_layouts(&nested)?
+        .into_iter()
+        .map(|layout| layout.variants[0].fields.clone())
+        .collect();
+    assert_eq!(payloads, vec![vec![int.clone()], vec![inner]]);
+
+    let widened = closed("list", vec![IncanType::TypeVar("T".into())]);
+    let growing = source_enum("Slot", &["T"], vec![closed(&base, vec![widened])]);
+    assert_eq!(
+        specialized_enum_layouts(&module(vec![growing], closed(&base, vec![int]))).err(),
+        Some(format!(
+            "unsupported Body IR recursive enum payload instantiation on {base}"
+        ))
+    );
     Ok(())
 }

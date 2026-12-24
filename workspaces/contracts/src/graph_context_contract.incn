@@ -5,7 +5,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from files import io_result, json_text, make_directory, parse_json, read_bytes, write, write_bytes
 from graph_mcp_contract import check_mcp, check_mcp_definition_boundary
-from run import invoke
+from run import invoke, stop_bakery
 
 
 pub def check_context(incan: str, project: Path) -> Result[None, str]:
@@ -21,7 +21,7 @@ pub def check_context(incan: str, project: Path) -> Result[None, str]:
     first = invoke(incan, arguments, project)?
     repeated = invoke(incan, arguments, project)?
     if first.code != Some(0) or first.stdout != repeated.stdout or len(first.stdout.encode("utf-8")) > 4096:
-        return Err(f"context packing is refused, nondeterministic or over budget: {first.stderr}")
+        return Err("context packing is refused, nondeterministic or over budget")
     if (
         "incan.context/1 snapshot:" not in first.stdout
         or "helper" not in first.stdout
@@ -33,7 +33,7 @@ pub def check_context(incan: str, project: Path) -> Result[None, str]:
     context_arguments = ["inspect", "context", "--task", "helper", "--budget", "4096", "--format", "compact"]
     context = invoke(incan, context_arguments, project)?
     if context.code != Some(0):
-        return Err(f"inspect context refused the RFC 106 task command: {context.stderr}")
+        return Err("inspect context refused the RFC 106 task command")
     if context.stdout != first.stdout:
         return Err("inspect context changed the selected graph context")
 
@@ -122,6 +122,15 @@ checked = { path = "../provider" }
     )?
     anchor = provider.joinpath("src/lib.incn")
     bakery = root.joinpath("bakery")
+    checked = check_external_author(incan, consumer, root, anchor, bakery, manifest)
+    stop_bakery(incan, consumer, bakery, bakery.joinpath("stop-home"))?
+    return checked
+
+
+def check_external_author(
+    incan: str, consumer: Path, root: Path, anchor: Path, bakery: Path, manifest: str,
+) -> Result[None, str]:
+    """The sibling provider's context and MCP answers on `bakery`, then the repository-boundary control."""
     check_context_formats(incan, consumer, f"{anchor.0}:6", [f"INCAN_BAKERY={bakery.0}"])?
     check_mcp(incan, consumer, f"{anchor.0}:6", bakery.0)?
     # Keep every selected unit checked so the repository-boundary control can publish a page.
@@ -143,7 +152,7 @@ def check_context_formats(
     json = invoke(incan, arguments + ["json"], project, environment)?
     jsonl = invoke(incan, arguments + ["jsonl"], project, environment)?
     if json.code != Some(0) or jsonl.code != Some(0):
-        return Err(f"context format refused: {json.stderr}{jsonl.stderr}")
+        return Err("context format refused")
     value = parse_json(json.stdout)?
     mut lines: list[JsonValue] = []
     for line in jsonl.stdout.split("\n"):

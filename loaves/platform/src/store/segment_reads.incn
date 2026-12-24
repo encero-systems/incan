@@ -2,7 +2,7 @@
 
 from rust::std::sync import Arc, Weak
 from std.primitives.views import MappedFile, MappedView
-from crate.store.path import StoreIoError, StorePath
+from loaf.store.path import StoreIoError, StorePath
 
 const PRUNE_INTERVAL: int = 64
 
@@ -43,8 +43,9 @@ class SegmentReads:
         """Release the active request's mappings and discard dead weak entries."""
         self.depth -= 1
         if self.depth == 0:
-            self.mappings = {}
-            self.prune()
+            if len(self.mappings) > 0:
+                self.mappings = {}
+                self.prune()
 
     pub def find(mut self, key: str, offset: int, length: int) -> Option[Arc[MappedFile]]:
         """Find the live mapping if its captured length covers the requested range."""
@@ -64,7 +65,7 @@ class SegmentReads:
             self.mappings[key] = mapped.clone()
         self.available[key] = Arc.downgrade(mapped)
         self.opened += 1
-        if self.opened >= PRUNE_INTERVAL:
+        if self.depth == 0 and self.opened >= PRUNE_INTERVAL:
             self.prune()
         return mapped
 

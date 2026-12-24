@@ -332,6 +332,10 @@ const NUMS: FrozenList[int] = [1, 2, 3]
 
 `Dict` and `Set` annotations become `FrozenDict` and `FrozenSet` the same way.
 
+### Use `loaf.` for source-root imports
+
+Incan now refuses `crate.` and `crate::` as import roots. Replace `from crate.config import setting` with `from loaf.config import setting`, or `import crate::config` with `import loaf.config`. Both replacements resolve from your project's [source root](../../language/reference/imports_and_modules.md#module-paths).
+
 ### A Rust crate import names its version
 
 A Rust crate import in a standalone file names the crate's version when the installed standard packages supply no default. A project can supply its version and features through the dependency in `loaf.toml`.
@@ -425,3 +429,7 @@ Project commands that 0.6 runs through Oven take the `oven` name, and the releas
 | `incan build src/main.incn --release` | `incan build src/main.incn --profile release` | ``incan build: unknown option `--release`: select the release profile with `--profile release` `` |
 
 `incan run`, `check` and `build` without a path select the Loaf at or above the current directory. `incan test` without a path tests the current directory. See the [CLI reference](../reference/cli_reference.md).
+
+## Migrate workspace and tooling settings
+
+The `oven workspace inspect` report replaces the 0.5.1 semantic member graphs with the workspace's current dependency and lock summary. Move the C interop schema from `[oven.interop].schema` to `[interop.c].schema`. The interop stage command reads the artifact selection from `oven.lock`. A build prepares the C dependencies that interop bake prepared in 0.5.1.

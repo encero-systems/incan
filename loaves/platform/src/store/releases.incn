@@ -1,0 +1,691 @@
+"""Track exact managed layout reachability and reclaim released objects in bounded increments."""
+
+from rust::std::collections import HashMap
+from rust::std::rc import Rc
+from loaf.store import (
+    HOME_VIEW, Snapshot, ViewRoot, lease_coordinates, lease_token, manifest_path, read_manifest, snapshot, sync_durable,
+)
+from loaf.store import marked_current, store_format
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural
+from loaf.store.files import publication_boundary, read_text
+from loaf.store.files import place_synced, sync_directory
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.history_index import HistoryCursor
+from loaf.store.history_policy import ViewHistory
+from loaf.store.index import REFERENCE_PACK_PART, read_page
+from loaf.store.path import StorePath as Path
+from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
+from loaf.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
+from loaf.store.release_state import pending_selection, recover_legacy
+from loaf.store.release_records import ReaderGroups, ReleaseCoordinate
+from loaf.store.release_readers import (
+    GROUPED_LAYOUT_PROTOCOL, BackingRoots, any_live_reader, backing_reader_directory, backing_roots, backing_with_parent,
+    exact_reader_path, manifest_reader_directory, remove_ended_group,
+)
+from loaf.store.relocated_frames import EvacuationCursor, frame_key, segment_for_extent, segment_path
+from loaf.store.retention_roots import selected_root
+from loaf.store.view_layers import inherited_index, layer_parent
+
+# A step handles one view, page, physical file, or evacuation frame.
+pub const RELEASE_STEPS: int = 128
+static last_steps: int = 0
+
+
+pub def manage_layouts(
+    root: Path, live: Callable[(Path) -> Result[list[Snapshot], StoreError]],
+) -> Result[None, StoreError]:
+    """Admit the starting graph once, preserving selections already leased by earlier installations."""
+    if tracked(root) and (marked_current(root)? or not root.joinpath("CURRENT").exists()):
+        return Ok(None)
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    if tracked(root) and (marked_current(root)? or not root.joinpath("CURRENT").exists()):
+        return Ok(None)
+    latest = snapshot(root)?
+    gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    selected = coordinate(latest)
+    recover_legacy(root, selected)?
+    settle(root, selected)?
+    if tracked(root):
+        return mark_layout_format(root)
+    mut graph = ReleaseState.open(root)?
+    graph.initialize = true
+    roots = retained(latest)?
+    for token in roots.keys():
+        add_selection(graph, roots[token].load(latest)?)?
+    for view in live(root)?:
+        key = selection_key(view)
+        if key not in roots:
+            add_selection(graph, view)?
+            release(graph, key)?
+    graph.prepare(selected)?
+    settle(root, selected)?
+    return mark_layout_format(root)
+
+
+def mark_layout_format(root: Path) -> Result[None, StoreError]:
+    """Fence old whole-file readers before a committed store starts evacuating extents."""
+    if not root.joinpath("CURRENT").is_file() or marked_current(root)?:
+        return Ok(None)
+    place_synced(root.joinpath("FORMAT"), f"{store_format(root)}\n".encode("utf-8"))?
+    return sync_directory(root)
+
+
+pub def prepare_publication(latest: Snapshot, following: Snapshot) -> Result[None, StoreError]:
+    """Order the next layout evidence before CURRENT can choose the next generation."""
+    if not latest.root.managed_layouts:
+        return Ok(None)
+    recover_releases(latest)?
+    mut graph = ReleaseState.open(latest.root)?
+    migrating = latest.layout_protocol < GROUPED_LAYOUT_PROTOCOL
+    if migrating:
+        graph.initialize = not tracked(latest.root)
+    prior_readers = current_reader_groups(latest, graph, migrating)?
+    readers = update_backings(latest, following, graph, migrating, prior_readers)?
+    retain_manifest(following, graph, Some(Rc.new(readers)))?
+    mut previous: dict[str, Selection] = {}
+    if migrating:
+        previous = current_selections(latest)
+    mut next: dict[str, Selection] = {}
+    history_changes(latest, following, previous, next)?
+    for name in next.keys():
+        if name not in previous:
+            add_selection(graph, next[name].load(latest)?)?
+    for name in previous.keys():
+        if name not in next:
+            release(graph, name)?
+    if not migrating:
+        release(graph, manifest_reference(latest))?
+    return graph.prepare(coordinate(following))
+
+
+def update_backings(
+    latest: Snapshot, following: Snapshot, mut graph: ReleaseState, migrating: bool, readers: dict[str, str],
+) -> Result[ReaderGroups, StoreError]:
+    """Change physical references once and carry unchanged reader-group identities into the next manifest owner."""
+    mut previous: dict[str, BackingRoots] = {}
+    if not migrating:
+        previous = backing_inventory(latest)
+    mut parents: dict[str, str] = {}
+    mut names: list[str] = []
+    mut groups: list[str] = []
+    for entry in following.views.as_ref():
+        next = inventory_backing(following, entry, parents)
+        mut identity = ""
+        match HashMap.remove(previous, entry.view):
+            Some(prior) =>
+                earlier = reader_group(readers, entry.view)?
+                if prior.matches(next):
+                    identity = earlier
+                else:
+                    identity = retain_backing(following.root, graph, next)?
+                    release_backing(graph, earlier)?
+            None => identity = retain_backing(following.root, graph, next)?
+        names.append(entry.view)
+        groups.append(identity)
+    for name in previous.keys():
+        release_backing(graph, reader_group(readers, name)?)?
+    return Ok(ReaderGroups(views=names, groups=groups))
+
+
+def current_reader_groups(latest: Snapshot, mut graph: ReleaseState, migrating: bool) -> Result[dict[str, str], StoreError]:
+    """Upgrade a base-toolchain current reference using its already admitted manifest, then reuse the same row."""
+    if migrating:
+        return Ok({})
+    key = manifest_reference(latest)
+    item = match graph.reference(key)?:
+        Some(found) => found
+        None => return Err(failure(StoreFailure.Integrity, key, "current manifest has no release reference"))
+    readers = match item.readers:
+        Some(found) => found
+        None => manifest_reader_groups(latest)
+    # The count changes later in this transaction; retaining its admitted row avoids reading it twice.
+    graph.set_reference(key, Some(Reference(count=item.count, edges=item.edges, readers=Some(readers))))
+    return Ok(readers.as_ref().indexed())
+
+
+def reader_group(readers: dict[str, str], view: str) -> Result[str, StoreError]:
+    """Require the prior manifest's exact view fact instead of silently rehashing a missing identity."""
+    if let Some(group) = readers.get(view):
+        return Ok(group)
+    return Err(failure(StoreFailure.Integrity, view, "manifest reader inventory is incomplete"))
+
+
+def backing_inventory(manifest: Snapshot) -> dict[str, BackingRoots]:
+    """Resolve every prior view's backing without traversing the inventory for each layer."""
+    mut parents: dict[str, str] = {}
+    return {entry.view: inventory_backing(manifest, entry, parents) for entry in manifest.views.as_ref()}
+
+
+def inventory_backing(manifest: Snapshot, entry: ViewRoot, mut parents: dict[str, str]) -> BackingRoots:
+    """Build the parent lookup once, only for manifests with an active layer."""
+    view = selection(manifest, entry)
+    parent = layer_parent(view)
+    if parent == "":
+        return backing_with_parent(view, "")
+    if len(parents) == 0:
+        for root in manifest.views.as_ref():
+            parents[root.view] = root.root
+    return backing_with_parent(view, parents.get(parent, ""))
+
+
+def retain_backing(root: Path, mut graph: ReleaseState, backing: Borrowed[BackingRoots]) -> Result[str, StoreError]:
+    """Compute a changed group's identity once and share it with its counted reference and manifest owner."""
+    if backing.empty():
+        return Ok("")
+    identity = backing.identity()
+    retain_group(root, graph, "r:" + identity, backing)?
+    return Ok(identity)
+
+
+def retain_group(root: Path, mut graph: ReleaseState, key: str, backing: Borrowed[BackingRoots]) -> Result[None, StoreError]:
+    """Reuse a group's address when its logical selection also records an edge to it."""
+    if let Some(item) = graph.reference(key)?:
+        graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges, readers=item.readers)))
+        return Ok(None)
+    edges = backing.edges()
+    graph.set_reference(key, Some(Reference(count=1, edges=edges, readers=None)))
+    for edge in edges:
+        retain(root, graph, edge)?
+    return Ok(None)
+
+
+def release_backing(mut graph: ReleaseState, identity: str) -> Result[None, StoreError]:
+    """Release a prior physical group using its already recorded identity, never rehashing unchanged roots."""
+    if identity == "":
+        return Ok(None)
+    return release(graph, "r:" + identity)
+
+
+def manifest_reference(view: Snapshot) -> str:
+    """Keep the exact manifest independently of the physical groups its views select."""
+    return f"n:{view.generation}.{view.digest}"
+
+
+pub def finish_publication(current: Snapshot) -> Result[None, StoreError]:
+    """Install the selected graph evidence while readers cannot enter midway through applying redo."""
+    if not current.root.managed_layouts:
+        return Ok(None)
+    gate = current.root.joinpath("locks/lifecycle").store_lock_exclusive().map_err(
+        (error) => io_failure(current.root, error),
+    )?
+    return settle(current.root, coordinate(current))
+
+
+pub def check_selection(view: Snapshot) -> Result[None, StoreError]:
+    """Refuse registration after the lifecycle gate revoked an exact managed selection."""
+    if not view.root.managed_layouts or view.generation == 0:
+        return Ok(None)
+    # CURRENT itself authorizes its exact views, even before its redo is applied.
+    current = view.root.joinpath("CURRENT")
+    if current.is_file():
+        selected = read_text(current)?.strip()
+        if selected == coordinate(view).spelling():
+            return Ok(None)
+        directory = release_directory(view.root)
+        key = selection_key(view)
+        if let Some(admitted) = pending_selection(directory, selected, key)?:
+            if admitted:
+                return Ok(None)
+        else:
+            if let Some(item) = load_reference(directory, key)?:
+                if item.count > 0:
+                    return Ok(None)
+    return Err(failure(StoreFailure.Expired, lease_token(view), "managed snapshot layout was released"))
+
+
+pub def release_steps() -> int:
+    """Return the number of queue entries examined in this process's most recent managed write."""
+    return last_steps
+
+
+pub def recover_releases(latest: Snapshot) -> Result[None, StoreError]:
+    """Settle an interrupted switch before any new reference changes or deletion."""
+    current = latest.root.joinpath("CURRENT")
+    if not latest.root.managed_layouts or not release_directory(latest.root).joinpath("pending").is_file():
+        return Ok(None)
+    locks = latest.root.joinpath("locks")
+    gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    if current.is_file():
+        sync_durable(current)?
+    return settle(latest.root, coordinate(latest))
+
+
+pub def advance_releases(current: Snapshot) -> Result[None, StoreError]:
+    """Advance the FIFO from its saved position while registration is excluded."""
+    if not current.root.managed_layouts:
+        return Ok(None)
+    last_steps = 0
+    mut graph = ReleaseState.open(current.root)?
+    count = min([RELEASE_STEPS, graph.positions.tail - graph.positions.head])
+    if count == 0:
+        return Ok(None)
+    locks = current.root.joinpath("locks")
+    gate = locks.joinpath("lifecycle").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    for _step in range(count):
+        if last_steps == RELEASE_STEPS:
+            break
+        key = graph.dequeue()?
+        if key.startswith("e:"):
+            last_steps += evacuate(current.root, graph, key, RELEASE_STEPS - last_steps)?
+        else:
+            if let Some(item) = retire_node(current.root, graph, key)?:
+                for edge in item.edges:
+                    release(graph, edge)?
+            last_steps += 1
+    graph.prepare(coordinate(current))?
+    publication_boundary("release-queue-prepared")
+    return settle(current.root, coordinate(current))
+
+
+pub def release_withdrawn_backing(current: Snapshot, backing: BackingRoots) -> Result[None, StoreError]:
+    """Release an affected backing branch under publication, leaving excess work on the existing durable queue."""
+    if backing.empty():
+        return Ok(None)
+    root = current.root
+    lock = root.joinpath("locks/lifecycle")
+    gate = lock.store_lock_exclusive().map_err((error) => io_failure(lock, error))?
+    mut graph = ReleaseState.open(root)?
+    mut pending = ["r:" + backing.identity()]
+    for _step in range(RELEASE_STEPS):
+        if len(pending) == 0:
+            break
+        key = pending.pop()
+        if let Some(item) = retire_node(root, graph, key)?:
+            for edge in item.edges:
+                if release_edge(graph, edge)?:
+                    pending.append(edge)
+    graph.prepare(coordinate(current))?
+    return settle(root, coordinate(current))
+
+
+def retire_node(
+    root: Path, mut graph: ReleaseState, key: str,
+) -> Result[Option[Reference], StoreError]:
+    """Remove a dead node only after the group or exact lease it protects has ended."""
+    item = match graph.reference(key)?:
+        None => return Ok(None)
+        Some(found) => found
+    if item.count != 0:
+        return Ok(None)
+    mut physical_file = not key.startswith("p:")
+    if key.startswith("v:"):
+        lease = release_reader_path(root, key[2:], item)
+        match probe_reader(lease).map_err((error) => io_failure(lease, error))?:
+            ReaderStatus.Live =>
+                graph.enqueue(key)
+                return Ok(None)
+            ReaderStatus.Ended(held) =>
+                entry = lock_entry(lease)
+                entry.store_unlink().map_err((error) => io_failure(entry, error))?
+            ReaderStatus.Absent => pass
+        physical_file = false
+    elif key.startswith("r:"):
+        directory = backing_reader_directory(root, key[2:])
+        if any_live_reader(directory)?:
+            graph.enqueue(key)
+            return Ok(None)
+        remove_ended_group(directory)?
+        physical_file = false
+    elif key.startswith("n:"):
+        if manifest_in_use(root, graph, key, item)?:
+            graph.enqueue(key)
+            return Ok(None)
+    graph.set_reference(key, None)
+    if physical_file:
+        graph.retire_file(key)
+    return Ok(Some(item))
+
+
+def release_reader_path(root: Path, token: str, item: Borrowed[Reference]) -> Path:
+    """Resolve the exact reader name of a legacy or grouped logical selection."""
+    mut digest = ""
+    for edge in item.edges:
+        if edge.startswith("r:"):
+            return backing_reader_directory(root, edge[2:]).joinpath(token)
+        if edge.startswith("n:"):
+            parts = edge.split(".")
+            if len(parts) == 2:
+                digest = parts[1]
+    if digest != "":
+        return manifest_reader_directory(root, digest).joinpath(token)
+    return root.joinpath("leases").joinpath(token)
+
+
+def manifest_in_use(root: Path, mut graph: ReleaseState, key: str, item: Reference) -> Result[bool, StoreError]:
+    """Probe this manifest's exact reader leases in their recorded groups, without reopening its inventory."""
+    fields = key[2:].split(".")
+    if len(fields) != 2 or len(fields[1]) != 64:
+        return Err(failure(StoreFailure.Integrity, key, "invalid manifest reference"))
+    generation = match natural(fields[0]):
+        Some(value) => value
+        None => return Err(failure(StoreFailure.Integrity, key, "invalid manifest generation"))
+    directory = manifest_reader_directory(root, fields[1])
+    if any_live_reader(directory)?:
+        return Ok(true)
+    # Copy only the optional shared handle; the immutable group lists keep their single owner allocation.
+    mut readers = item.readers.clone()
+    if readers is None and manifest_path(root, generation, fields[1]).is_file():
+        # Base n: records lacked this fact. Admit once and upgrade with this queue transaction.
+        admitted = manifest_reader_groups(read_manifest(root, generation, fields[1], HOME_VIEW)?)
+        graph.set_reference(key, Some(Reference(count=item.count, edges=item.edges, readers=Some(admitted))))
+        readers = Some(admitted)
+    if let Some(groups) = readers:
+        # A group outlives the manifests that share it; only this manifest's own leases in it can reach the manifest.
+        facts = groups.as_ref()
+        for index in range(len(facts.views)):
+            identity = facts.groups[index]
+            if identity == "":
+                continue
+            token = lease_coordinates(generation, fields[1], facts.views[index])
+            lease = backing_reader_directory(root, identity).joinpath(token)
+            if let ReaderStatus.Live = probe_reader(lease).map_err((error) => io_failure(lease, error))?:
+                return Ok(true)
+    remove_ended_group(directory)?
+    return Ok(false)
+
+
+def manifest_reader_groups(manifest: Snapshot) -> Rc[ReaderGroups]:
+    """Capture a legacy inventory once; ordinary publications reuse their unchanged per-view group identities."""
+    mut parents: dict[str, str] = {}
+    mut names: list[str] = []
+    mut groups: list[str] = []
+    for entry in manifest.views.as_ref():
+        backing = inventory_backing(manifest, entry, parents)
+        names.append(entry.view)
+        groups.append(backing_identity(backing))
+    return Rc.new(ReaderGroups(views=names, groups=groups))
+
+
+def backing_identity(backing: BackingRoots) -> str:
+    """An empty selection has no physical reader group."""
+    if backing.empty():
+        return ""
+    return backing.identity()
+
+
+def retain_manifest(view: Snapshot, mut graph: ReleaseState, supplied: Option[Rc[ReaderGroups]]) -> Result[None, StoreError]:
+    """Keep the counted manifest and its immutable reader facts in the same release transaction."""
+    key = manifest_reference(view)
+    prior = graph.reference(key)?
+    mut count = 1
+    mut readers = supplied.clone()
+    if let Some(item) = prior:
+        count += item.count
+        if readers is None:
+            readers = item.readers
+    if readers is None:
+        readers = Some(manifest_reader_groups(view))
+    graph.set_reference(key, Some(Reference(count=count, edges=[], readers=readers)))
+    return Ok(None)
+
+
+def evacuate(root: Path, mut graph: ReleaseState, job: str, allowance: int) -> Result[int, StoreError]:
+    """Use the remaining steps to move live extents, persisting the next directory position."""
+    segment = job[2:]
+    source = "s:" + segment
+    mut position = match graph.reference(job)?:
+        Some(item) => item.count
+        None => return Ok(1)
+    if not segment_path(root, segment).is_file():
+        graph.set_reference(job, None)
+        return Ok(1)
+    if not occupied(graph, source)?:
+        graph.set_reference(job, None)
+        return Ok(1)
+    cursor = EvacuationCursor.open(root, segment)?
+    for step in range(allowance):
+        match cursor.at(position)?:
+            None =>
+                graph.set_reference(job, None)
+                return Ok(step + 1)
+            Some(frame) =>
+                if let Some(extent) = graph.reference(frame.key)?:
+                    if extent.count > 0 and len(extent.edges) > 0:
+                        frame.install(root)?
+                        graph.set_reference(frame.key, Some(Reference(count=extent.count, edges=[], readers=None)))
+                        release(graph, source)?
+                position += 1
+    graph.set_reference(job, Some(Reference(count=position, edges=[], readers=None)))
+    graph.enqueue(job)
+    return Ok(allowance)
+
+
+def occupied(graph: ReleaseState, source: str) -> Result[bool, StoreError]:
+    """Whether at least one referenced extent still needs its original backing."""
+    match graph.reference(source)?:
+        Some(item) => return Ok(item.count > 0)
+        None => return Ok(false)
+
+
+model Selection:
+    """The root coordinates in one authenticated manifest, opened only when first retained."""
+
+    name: str
+    generation: int
+    digest: str
+    current: Option[Snapshot] = None
+
+    def load(self, selected: Snapshot) -> Result[Snapshot, StoreError]:
+        """Reuse the next manifest's roots or authenticate one preexisting historical selection."""
+        if let Some(view) = self.current:
+            return Ok(view)
+        if selected.generation == self.generation and selected.digest == self.digest:
+            for entry in selected.views.as_ref():
+                if entry.view == self.name:
+                    return Ok(selection(selected, entry))
+        return read_manifest(selected.root, self.generation, self.digest, self.name)
+
+
+def current_selections(selected: Snapshot) -> dict[str, Selection]:
+    """Describe the exact present-generation roots without reading historical indexes."""
+    mut result: dict[str, Selection] = {}
+    if selected.generation > 0:
+        for entry in selected.views.as_ref():
+            view = selection(selected, entry)
+            result[selection_key(view)] = Selection(
+                name=view.view, generation=view.generation, digest=view.digest, current=Some(view),
+            )
+    return result
+
+
+def retained(selected: Snapshot) -> Result[dict[str, Selection], StoreError]:
+    """Read the complete retained inventory only when initializing a managed reference graph."""
+    mut result = current_selections(selected)
+    let histories: Borrowed[dict[str, ViewHistory]] = selected.histories.as_ref()
+    for name in histories.keys():
+        state = histories[name].clone()
+        mut history = HistoryCursor.open(selected.root, state.index_root, state.previous)
+        while let Some(revision) = history.next()?:
+            result["v:" + lease_coordinates(revision.generation, revision.digest, name)] = Selection(
+                name=name, generation=revision.generation, digest=revision.digest,
+            )
+    return Ok(result)
+
+
+def history_changes(
+    latest: Snapshot, following: Snapshot, mut previous: dict[str, Selection], mut next: dict[str, Selection],
+) -> Result[None, StoreError]:
+    """Add the newly retained predecessor and only the old prefix elapsed in this publication."""
+    let previous_histories: Borrowed[dict[str, ViewHistory]] = latest.histories.as_ref()
+    let next_histories: Borrowed[dict[str, ViewHistory]] = following.histories.as_ref()
+    for name in next_histories.keys():
+        state = next_histories[name].clone()
+        original = previous_histories.get(name)
+        prior_head = match original:
+            Some(prior) => prior.head
+            None => latest.generation
+        if prior_head < state.head and state.count() > 0 and prior_head >= state.floor():
+            key = "v:" + lease_coordinates(latest.generation, latest.digest, name)
+            next[key] = Selection(name=name, generation=latest.generation, digest=latest.digest)
+    for name in previous_histories.keys():
+        original = previous_histories[name].clone()
+        floor = match next_histories.get(name):
+            Some(found) => found.floor()
+            None => following.generation
+        if original.count() == 0 or original.floor() >= floor:
+            continue
+        mut history = HistoryCursor.open(latest.root, original.index_root, original.previous)
+        while let Some(revision) = history.next()?:
+            if revision.revision >= floor:
+                break
+            key = "v:" + lease_coordinates(revision.generation, revision.digest, name)
+            previous[key] = Selection(name=name, generation=revision.generation, digest=revision.digest)
+    return Ok(None)
+
+
+def selection(manifest: Snapshot, entry: ViewRoot) -> Snapshot:
+    """Share the checked next manifest's inventory without registering a reader."""
+    return manifest.scope_to(entry.view, entry.root)
+
+
+def selection_key(view: Snapshot) -> str:
+    """Name one manifest's scoped view independently of its physical page identity."""
+    return "v:" + lease_token(view)
+
+
+def coordinate(view: Snapshot) -> ReleaseCoordinate:
+    """Bind the exact CURRENT selection that authorizes a redo record."""
+    return ReleaseCoordinate(generation=view.generation, digest=view.digest)
+
+
+def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, StoreError]:
+    """Add the selected manifest and index, traversing only previously untracked pages."""
+    key = selection_key(view)
+    if let Some(item) = graph.reference(key)?:
+        graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges, readers=item.readers)))
+        return Ok(None)
+    if view.layout_protocol >= GROUPED_LAYOUT_PROTOCOL:
+        manifest = manifest_reference(view)
+        retain_manifest(view, graph, None)?
+        backing = backing_roots(view)
+        mut edges = [manifest]
+        if not backing.empty():
+            group = "r:" + backing.identity()
+            retain_group(view.root, graph, group, backing)?
+            edges.append(group)
+        graph.set_reference(key, Some(Reference(count=1, edges=edges, readers=None)))
+        return Ok(None)
+    mut edges = [f"m:{view.generation}.{view.digest[:16]}"]
+    edges.extend(backing_roots(view).edges())
+    for edge in edges:
+        retain(view.root, graph, edge)?
+    graph.set_reference(key, Some(Reference(count=1, edges=edges, readers=None)))
+    return Ok(None)
+
+
+def retain(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
+    """Account for one incoming edge, discovering direct edges once per authenticated page."""
+    if let Some(item) = graph.reference(key)?:
+        if key.startswith("x:"):
+            restore_extent(root, graph, key, item)?
+        graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges, readers=item.readers)))
+        return Ok(None)
+    mut edges: list[str] = []
+    if key.startswith("p:"):
+        edges = page_edges(root, key[2:])?
+    elif key.startswith("v:"):
+        view = admit_reference_selection(root, key[2:])?
+        return add_selection(graph, view)
+    elif key.startswith("x:"):
+        segment = segment_for_extent(key)
+        source = "s:" + segment
+        if not segment_path(root, segment).is_file():
+            return Err(failure(StoreFailure.Integrity, key, "new frame has no source segment"))
+        edges = [source]
+        # A reinstalled extent can precede the cursor; visit the directory again in that case.
+        job = "e:" + segment
+        if graph.reference(job)? is not None:
+            graph.set_reference(job, Some(Reference(count=0, edges=[], readers=None)))
+    graph.set_reference(key, Some(Reference(count=1, edges=edges, readers=None)))
+    for edge in edges:
+        retain(root, graph, edge)?
+    return Ok(None)
+
+
+def admit_reference_selection(root: Path, token: str) -> Result[Snapshot, StoreError]:
+    """Resolve a retaining edge from exact selection evidence when no logical node exists yet."""
+    fields = token.split("-")
+    if len(fields) == 3 and len(fields[1]) == 64:
+        if let Some(generation) = natural(fields[0]):
+            manifest = read_manifest(root, generation, fields[1], HOME_VIEW)?
+            for entry in manifest.views.as_ref():
+                selected = selection(manifest, entry)
+                if lease_token(selected) == token:
+                    lease = exact_reader_path(selected)
+                    if let ReaderStatus.Live = probe_reader(lease).map_err((error) => io_failure(lease, error))?:
+                        return Ok(selected)
+                    check_selection(selected)?
+                    return Ok(selected)
+    return Err(failure(StoreFailure.Expired, token, "retaining edge needs an exact admitted selection"))
+
+
+def restore_extent(root: Path, mut graph: ReleaseState, key: str, extent: Reference) -> Result[None, StoreError]:
+    """Revisit an extent revived after release, and retire duplicate backing after a reinstall."""
+    segment = segment_for_extent(key)
+    source = "s:" + segment
+    if len(extent.edges) > 0 and extent.count == 0:
+        job = "e:" + segment
+        if graph.reference(job)? is None:
+            graph.enqueue(job)
+        graph.set_reference(job, Some(Reference(count=0, edges=[], readers=None)))
+    elif len(extent.edges) == 0:
+        if segment_path(root, segment).is_file() and graph.reference(source)? is None:
+            graph.set_reference(source, Some(Reference(count=0, edges=[], readers=None)))
+            graph.enqueue(source)
+    return Ok(None)
+
+
+def release(mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
+    """Queue an object when its last counted use disappears; defer traversing its edges."""
+    _ = release_edge(graph, key)?
+    return Ok(None)
+
+
+def release_edge(mut graph: ReleaseState, key: str) -> Result[bool, StoreError]:
+    """Decrement one reference and report whether it became eligible for release."""
+    if let Some(item) = graph.reference(key)?:
+        if item.count > 0:
+            remaining = item.count - 1
+            graph.set_reference(key, Some(Reference(count=remaining, edges=item.edges, readers=item.readers)))
+            if remaining == 0:
+                graph.enqueue(key)
+                if key.startswith("x:") and len(item.edges) == 1:
+                    schedule_evacuation(graph, segment_for_extent(key), item.edges[0])?
+            return Ok(remaining == 0)
+    return Err(failure(StoreFailure.Integrity, key, "unbalanced layout release"))
+
+
+def schedule_evacuation(mut graph: ReleaseState, segment: str, source: str) -> Result[None, StoreError]:
+    """Schedule a single cursor when releasing an extent may leave other extents on its backing."""
+    job = "e:" + segment
+    if graph.reference(job)? is None:
+        if let Some(segment_ref) = graph.reference(source)?:
+            if segment_ref.count > 1:
+                graph.set_reference(job, Some(Reference(count=0, edges=[], readers=None)))
+                graph.enqueue(job)
+    return Ok(None)
+
+
+def page_edges(root: Path, reference: str) -> Result[list[str], StoreError]:
+    """Derive the pack or file and direct page or segment dependencies from authenticated contents."""
+    page = read_page(root, reference).map_err(index_failure)?
+    mut edges: set[str] = set()
+    parts = reference.split(":")
+    if len(parts) > 1:
+        edges.add("i:" + parts[REFERENCE_PACK_PART])
+    else:
+        edges.add("f:" + reference)
+    for entry in page.entries:
+        if page.level > 0:
+            edges.add("p:" + entry.child)
+        else:
+            match entry.location:
+                Some(location) =>
+                    edges.add(frame_key(location))
+                    if not location.tombstone:
+                        if let Some(target) = selected_root(entry.key)?:
+                            edges.add("v:" + target.token)
+                None => return Err(failure(StoreFailure.Integrity, reference, "index leaf has no location"))
+    return Ok(sorted([edge for edge in edges]))

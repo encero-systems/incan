@@ -1,13 +1,16 @@
 """Layered views keep their writes and borrow their base from the same committed generation."""
 
 from rust::std::rc import Rc
-from crate.store import Snapshot, begin, commit, put, snapshot, switch
-from crate.store.codec import KIND_VALUE, Write
-from crate.store.failure_kind import StoreFailure
-from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
-from crate.store.index import Entry, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key
-from crate.store.manifest import check_view_key
-from crate.store.path import StorePath as Path
+from rust::std::mem import take
+from loaf.store import Snapshot, begin, commit, put, snapshot, switch
+from loaf.store.codec import KIND_VALUE, Write, value_length
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
+from loaf.store.index import (
+    Entry, IndexCursor, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key,
+)
+from loaf.store.manifest import check_view_key
+from loaf.store.path import StorePath as Path
 
 const LAYER_SEPARATOR: str = ":overlay:"
 const LAYER_REGISTRATION: str = "incan.store.layer/1"
@@ -49,17 +52,42 @@ pub def validate_layer_writes(view: Snapshot, writes: list[Rc[Write]]) -> Result
 
 
 pub def drop_views(root: Path, names: set[str]) -> Result[None, StoreError]:
-    """Unregister previously retired views, leaving earlier selections intact for their snapshot leases."""
+    """Unregister transient views, leaving earlier selections intact and refusing any view with history."""
     if len(names) == 0:
         return Ok(None)
     locks = root.joinpath("locks")
     ensure_directory(locks)?
     writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root)?
+    _ = drop_selected_views(latest, names)?
+    return Ok(None)
+
+
+pub def drop_compared_views(root: Path, expected: dict[str, str]) -> Result[int, StoreError]:
+    """Unregister only the exact roots observed by external lifetime policy."""
+    if len(expected) == 0:
+        return Ok(0)
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest = snapshot(root)?
+    mut retire: set[str] = set()
+    for entry in latest.views.as_ref():
+        if expected.get(entry.view) == Some(entry.root) and entry.view not in latest.histories.as_ref():
+            retire.add(entry.view)
+    _ = drop_selected_views(latest, retire)?
+    return Ok(len(retire))
+
+
+def drop_selected_views(latest: Snapshot, names: set[str]) -> Result[Snapshot, StoreError]:
+    """Unregister names compared by the caller under the store's publication lock."""
+    for name in names:
+        if name in latest.histories.as_ref():
+            return Err(failure(StoreFailure.Conflict, name, "cannot drop a view with history"))
     views = [entry for entry in latest.views.as_ref() if entry.view not in names]
     if len(views) < len(latest.views.as_ref()):
-        _ = switch(root, latest, views, "retire-views")?
-    return Ok(None)
+        return switch(latest.root, latest, views, "retire-views")
+    return Ok(latest)
 
 
 pub def inherited_index(view: Snapshot) -> str:
@@ -101,6 +129,19 @@ pub def visible_location(view: Snapshot, key: str) -> Result[Option[Location], S
     return find(view.root, parent, key).map_err(index_failure)
 
 
+pub def visible_value_length(view: Snapshot, key: str) -> Result[Option[int], StoreError]:
+    """
+    The length of the live value `key` names, fixed by its authenticated index entry without opening its frame. A
+    later read of the value authenticates its bytes against the same entry.
+    """
+    match visible_location(view, key)?:
+        Some(location) =>
+            if not location.tombstone:
+                return Ok(Some(value_length(key, location)))
+            return Ok(None)
+        None => return Ok(None)
+
+
 pub def first_visible_key(view: Snapshot, lower: str) -> Result[Option[str], StoreError]:
     """Seek the first stored key in either index, including tombstones."""
     local = first_stored_key(view.root, view.index, lower).map_err(index_failure)?
@@ -122,6 +163,38 @@ pub def visible_entries(view: Snapshot) -> Result[list[Entry], StoreError]:
     if parent == "":
         return Ok(local)
     return Ok(overlay_entries(local, entries(view.root, parent).map_err(index_failure)?))
+
+
+pub class VisibleRange:
+    """Seek each layer once and merge its ordered frontier, with local entries taking precedence."""
+
+    local: IndexCursor
+    inherited: IndexCursor
+    local_head: Option[Entry] = None
+    inherited_head: Option[Entry] = None
+
+    @staticmethod
+    pub def seek(view: Snapshot, prefix: str, lower: str) -> Self:
+        """Restrict both layer walks to the selected prefix and inclusive lower key."""
+        return VisibleRange(
+            local=IndexCursor.seek(view.root, view.index, prefix, lower),
+            inherited=IndexCursor.seek(view.root, inherited_index(view), prefix, lower),
+        )
+
+    pub def next(mut self) -> Result[Option[Entry], StoreError]:
+        """Take the next visible entry. A local tombstone also shadows an inherited key."""
+        if self.local_head is None:
+            self.local_head = self.local.next().map_err(index_failure)?
+        if self.inherited_head is None:
+            self.inherited_head = self.inherited.next().map_err(index_failure)?
+        if let Some(local) = self.local_head:
+            if let Some(inherited) = self.inherited_head:
+                if inherited.key < local.key:
+                    return Ok(take(self.inherited_head))
+                if inherited.key == local.key:
+                    self.inherited_head = None
+            return Ok(take(self.local_head))
+        return Ok(take(self.inherited_head))
 
 
 pub def visible_prefix_entries(view: Snapshot, prefix: str) -> Result[list[Entry], StoreError]:

@@ -1,20 +1,77 @@
 //! Reading a unit's sources: bounded source reads and authored-file discovery.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
 use crate::unit::UnitLoaf;
 use incan_frontend::ast::Span;
 use incan_frontend::diagnostics;
+use incan_semantics_core::source_modules::{is_incan_source, source_module_candidates};
 use sha2::{Digest, Sha256};
 
 /// Maximum source file size (100 MB)
 ///
 /// Files larger than this are rejected to prevent out-of-memory conditions during compilation.
 const MAX_SOURCE_SIZE: u64 = 100 * 1024 * 1024;
+
+/// Owned source texts left by import discovery under one Oven capture's private directory lease.
+struct ImportCapture {
+    directory: PathBuf,
+    texts: BTreeMap<String, String>,
+}
+
+/// Import discovery and checking can use different threads in the same resident.
+static IMPORT_CAPTURE: Mutex<Option<ImportCapture>> = Mutex::new(None);
+
+/// Move discovery's already read module texts into the resident transfer slot. The next collection can consume
+/// them only under the same capture. Retention is bounded by the maximum size of one ordinary source read.
+pub fn retain_import_capture(directory: &Path, texts: impl IntoIterator<Item = (String, String)>) -> CliResult<()> {
+    let mut remaining = MAX_SOURCE_SIZE;
+    let texts = texts
+        .into_iter()
+        .filter(|(_, text)| {
+            let Ok(size) = u64::try_from(text.len()) else {
+                return false;
+            };
+            if size > remaining {
+                return false;
+            }
+            remaining -= size;
+            true
+        })
+        .collect();
+    let mut capture = IMPORT_CAPTURE
+        .lock()
+        .map_err(|_| CliError::failure("resident import capture is poisoned"))?;
+    *capture = Some(ImportCapture {
+        directory: directory.to_path_buf(),
+        texts,
+    });
+    Ok(())
+}
+
+/// End the transfer when the resident finishes the consuming activation or enters idle retirement.
+pub fn discard_import_capture() {
+    if let Ok(mut capture) = IMPORT_CAPTURE.lock() {
+        *capture = None;
+    }
+}
+
+/// Consume the previous import reading by private capture and logical path, without copying its source text.
+fn take_import_capture(directory: &Path, logical: &str) -> CliResult<Option<String>> {
+    let mut current = IMPORT_CAPTURE
+        .lock()
+        .map_err(|_| CliError::failure("resident import capture is poisoned"))?;
+    if current.as_ref().is_some_and(|capture| capture.directory != directory) {
+        *current = None;
+    }
+    Ok(current.as_mut().and_then(|capture| capture.texts.remove(logical)))
+}
 
 #[derive(Debug, Clone)]
 struct SourceReadFailure {
@@ -52,14 +109,10 @@ pub(crate) fn package_source_path(root: &Path, module_path: &[String]) -> Option
     let joined = module_path
         .iter()
         .fold(root.to_path_buf(), |path, segment| path.join(segment));
-    [
-        joined.with_extension("incn"),
-        joined.join("mod.incn"),
-        joined.join("__init__.incn"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-    .map(|path| path.canonicalize().unwrap_or(path))
+    source_module_candidates(&joined)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|path| path.canonicalize().unwrap_or(path))
 }
 
 /// Read a diagnostic excerpt's producer file from the workspace source root or selected standard installation.
@@ -140,6 +193,9 @@ pub fn captured_source_options(arguments: &[String]) -> Result<(Option<&Path>, &
 /// Read the snapshot for one logical source path from this activation's private directory. Only paths the engine
 /// already read have snapshots; a missing member leaves the ordinary source reader in charge of that path.
 pub fn read_captured_source(directory: &Path, logical: &str) -> CliResult<Option<String>> {
+    if let Some(source) = take_import_capture(directory, logical)? {
+        return Ok(Some(source));
+    }
     let name = format!("{:x}.source", Sha256::digest(logical.as_bytes()));
     let file = match fs::File::open(directory.join(name)) {
         Ok(file) => file,
@@ -189,7 +245,7 @@ fn read_source_checked(file_path: &str) -> Result<String, SourceReadFailure> {
     })
 }
 
-/// Recursively collect authored `.incn` files without following directory symlinks.
+/// Recursively collect authored Incan source files without following directory symlinks.
 pub fn collect_incan_source_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     collect_incan_source_files_with_directories(directory, files, &mut Vec::new(), &mut false)
 }
@@ -220,11 +276,48 @@ pub(crate) fn collect_incan_source_files_with_directories(
             {
                 collect_incan_source_files_with_directories(&entry.path(), files, directories, contains_symlinks)?;
             }
-        } else if file_type.is_file() && entry.path().extension().is_some_and(|extension| extension == "incn") {
+        } else if file_type.is_file() && is_incan_source(&entry.path()) {
             files.push(entry.path());
         } else if file_type.is_symlink() {
             *contains_symlinks = true;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_incan_source_files, package_source_path};
+    use std::{fs, io};
+
+    /// Published lookup follows the import order, and the library walk admits sources of either suffix.
+    #[test]
+    fn published_module_uses_the_authored_source_search_order() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        fs::create_dir(root.join("helper"))?;
+        let candidates = [
+            "helper.incn",
+            "helper.incan",
+            "helper/mod.incn",
+            "helper/mod.incan",
+            "helper/__init__.incn",
+            "helper/__init__.incan",
+        ];
+        for name in candidates {
+            fs::write(root.join(name), "")?;
+        }
+        let mut inventory = Vec::new();
+        collect_incan_source_files(root, &mut inventory)?;
+        assert_eq!(inventory.len(), candidates.len());
+
+        let module = ["helper".to_owned()];
+        for name in candidates {
+            let path = root.join(name);
+            assert_eq!(package_source_path(root, &module), Some(path.canonicalize()?));
+            fs::remove_file(path)?;
+        }
+        assert_eq!(package_source_path(root, &module), None);
+        Ok(())
+    }
 }

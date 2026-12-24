@@ -19,6 +19,7 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let expected = super::build_module_seed(&program, &[], checker.type_info(), &context);
     let mut actual = expected.clone();
@@ -61,24 +62,17 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
                 .insert(declaration.span, canonical.clone());
         }
         let facts = super::BodyIrLoweringFacts {
-            published_methods: &[],
+            stored_callable_contracts: context.stored_callable_contracts,
             model_constants: &Default::default(),
-            local_enum_declarations: &Default::default(),
-            published_callables: &Default::default(),
-            published_newtype_returns: &Default::default(),
-            published_storage_types: &Default::default(),
-            published_constants: &Default::default(),
+            signature_docstrings: &Default::default(),
+            declarations: &Default::default(),
             type_info: &info,
-            runtime_type_conflicts: &Default::default(),
             retain_nominal_carriers: true,
             function_default_sources: &Default::default(),
             local_function_declarations: &Default::default(),
             local_nongeneric_functions: &Default::default(),
             local_receiver_methods: &[],
             local_trait_partials: &[],
-            local_nominal_declarations: &Default::default(),
-            local_fieldless_enum_declarations: &Default::default(),
-            local_value_enum_declarations: &Default::default(),
             module_identity: &identity,
             registry_package: None,
             provider_operations: &providers,
@@ -163,10 +157,14 @@ fn assert_refused_reference_inputs() -> Result<(), Box<dyn std::error::Error>> {
 /// Extend the existing representation baseline to nonempty declaration defaults, nominal construction, calls and
 /// nested lexical closures. The missing-owner control proves a comparison cannot silently skip an eligible body.
 pub(super) fn assert_free_function_input_baseline() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "model Value:\n    number: int = 1\n    offset: int = 2\ndef increment(value: int) -> int:\n    return value + 1\ndef chosen(value: int = increment(2)) -> int:\n    item = Value(number=value)\n    callback: Callable[int, int] = (number) => number + item.number\n    return callback(value)\ndef sibling() -> int:\n    values = [1, 2]\n    mut total = 0\n    for value in values:\n        total += increment(value)\n    return total\ndef refined() -> int:\n    mut values = []\n    values.append(1)\n    return len(values)\ndef defaults(prefix: int, items: list[float] = []) -> int:\n    return prefix\ndef residual() -> int:\n    callback = partial defaults(prefix=1)\n    return callback()\npreset = partial defaults(prefix=2)\ndef preset_use() -> int:\n    return preset()\ndef constructor_partial() -> int:\n    make = partial Value(number=3)\n    return make().number\n";
+    let source = "model Value:\n    number: int = 1\n    offset: int = 2\ndef increment(value: int) -> int:\n    return value + 1\ndef chosen(value: int = increment(2)) -> int:\n    item = Value(number=value)\n    callback: Callable[(int) -> int] = (number) => number + item.number\n    return callback(value)\ndef sibling() -> int:\n    values = [1, 2]\n    mut total = 0\n    for value in values:\n        total += increment(value)\n    return total\ndef refined() -> int:\n    mut values = []\n    values.append(1)\n    return len(values)\ndef defaults(prefix: int, items: list[float] = []) -> int:\n    return prefix\ndef residual() -> int:\n    callback = partial defaults(prefix=1)\n    return callback()\npreset = partial defaults(prefix=2)\ndef preset_use() -> int:\n    return preset()\ndef constructor_partial() -> int:\n    make = partial Value(number=3)\n    return make().number\n";
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     checker
         .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -179,6 +177,7 @@ pub(super) fn assert_free_function_input_baseline() -> Result<(), Box<dyn std::e
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let reports = tempfile::tempdir()?;
     std::fs::write(reports.path().join("interrupted.tmp"), b"{\"equal\":")?;

@@ -1,10 +1,11 @@
 //! Property and method declaration preparation and checking.
 
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
-    CallableMarkerOwner, CallableParam, DecoratorId, Expr, FunctionBindingInfo, MethodDecl, PreparedMethodCheck,
-    PreparedPropertyCheck, Program, PropertyDecl, Receiver, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
-    Spanned, Symbol, SymbolKind, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
-    body_has_return_value, errors,
+    CallableParam, DecoratorId, Expr, FunctionBindingInfo, MethodDecl, PreparedMethodCheck, PreparedPropertyCheck,
+    PropertyDecl, Receiver, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind,
+    TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body, body_has_return_value, errors,
 };
 
 impl TypeChecker {
@@ -191,24 +192,8 @@ impl TypeChecker {
         self.activate_signature_bounds(method_span, &mut active_bounds);
         self.current_type_param_bound_details.push(active_bounds);
         let previous_annotation_owner = self.enter_annotation_owner(&method.name, &method.type_params);
-        let receiver = method.receiver_binding.as_ref().map(|binding| binding.node.as_str());
-        self.refuse_rust_borrow_spellings(&method.return_type);
-        let route = self.result_route(&method.params, &method.return_type, method.result_source.as_ref());
-        let resolved_param_types = self.resolve_callable_parameter_types_and_check_defaults(
-            &method.params,
-            // A trait slot declares its borrows as explicit input obligations its implementations inherit.
-            matches!(self_ty, ResolvedType::SelfType)
-                || self.signature_keeps_explicit_borrows(&method.params, &route.result, route.source),
-            super::ownership_contracts::method_input_header(method),
-            Some(&self_ty),
-        );
-        let resolved_param_types =
-            self.inherited_method_parameter_types(method, method_span, resolved_param_types, owner_params, &self_ty);
-        let return_type = self.resolve_callable_return_annotation(&route.result, route.source.is_some());
-        if let Some(source) = route.native_source {
-            self.check_native_result_elision(&method.name, &method.params, source, receiver);
-        }
-        self.record_method_ownership(method, method_span, &resolved_param_types, &return_type, &self_ty);
+        let (resolved_param_types, return_type) =
+            self.check_method_signature(method, method_span, &self_ty, owner_params);
 
         // Define the source receiver with its exact declaration token. Classmethod `cls` remains absent from the
         // legacy receiver enum because it emits as an associated function, but it is still a source binding with a
@@ -241,6 +226,7 @@ impl TypeChecker {
             &method.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&method.return_type);
         for (slot, (param, resolved_ty)) in method.params.iter().zip(resolved_param_types).enumerate() {
             checked_params.push(CallableParam::named_with_default(
                 param.node.name.clone(),
@@ -290,6 +276,35 @@ impl TypeChecker {
         }
     }
 
+    /// Check the annotations and defaults in the prepared method scope, then retain its ownership contract.
+    fn check_method_signature(
+        &mut self,
+        method: &MethodDecl,
+        method_span: Span,
+        self_ty: &ResolvedType,
+        owner_params: &[TypeParam],
+    ) -> (Vec<ResolvedType>, ResolvedType) {
+        let receiver = method.receiver_binding.as_ref().map(|binding| binding.node.as_str());
+        self.refuse_rust_borrow_spellings(&method.return_type);
+        let route = self.result_route(&method.params, &method.return_type, method.result_source.as_ref());
+        let resolved_param_types = self.resolve_callable_parameter_types_and_check_defaults(
+            &method.params,
+            // A trait slot declares its borrows as explicit input obligations its implementations inherit.
+            matches!(self_ty, ResolvedType::SelfType)
+                || self.signature_keeps_explicit_borrows(&method.params, &route.result, route.source),
+            super::ownership_contracts::method_input_header(method),
+            Some(self_ty),
+        );
+        let resolved_param_types =
+            self.inherited_method_parameter_types(method, method_span, resolved_param_types, owner_params, self_ty);
+        let return_type = self.resolve_callable_return_annotation(&route.result, route.source.is_some());
+        if let Some(source) = route.native_source {
+            self.check_native_result_elision(&method.name, &method.params, source, receiver);
+        }
+        self.record_method_ownership(method, method_span, &resolved_param_types, &return_type, self_ty);
+        (resolved_param_types, return_type)
+    }
+
     /// Consume a method's validated declaration frame without nesting statement checking inside validation.
     /// Abstract methods restore the same prepared context but never enter a statement producer.
     pub(in crate::typechecker) fn check_prepared_method(
@@ -297,7 +312,7 @@ impl TypeChecker {
         method: &MethodDecl,
         span: Span,
         prepared: PreparedMethodCheck,
-        program: Option<&Program>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
     ) {
         let previous_immutable_self =
             std::mem::replace(&mut self.current_immutable_self_method, prepared.immutable_self_method);
@@ -305,7 +320,8 @@ impl TypeChecker {
             std::mem::replace(&mut self.current_classmethod_self_ty, prepared.classmethod_self_ty);
         let (restore, yield_context) = self.enter_prepared_callable(prepared.callable);
         if let Some(body) = &method.body {
-            let reused = program.is_some_and(|program| match self.reuse_graph_body_record(program, span) {
+            let program = positions.as_deref().map(DiagnosticPositions::program);
+            let reused = positions.is_some_and(|positions| match self.reuse_graph_body_record(positions, span) {
                 Ok(reused) => reused,
                 Err(error) => {
                     tracing::debug!(target: "incan::invocation", ?span, ?error, "graph method selection refused");
@@ -353,7 +369,6 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.refuse_unsupported_callable_markers(&method.type_params, CallableMarkerOwner::Callable);
         if let Some(target) = &method.trait_target {
             let trait_name = target.node.name.as_str();
             if self.lookup_trait_info(trait_name).is_some() {
@@ -464,6 +479,8 @@ impl TypeChecker {
             YieldContext::Disallowed
         };
         self.symbols.set_return_type(effective_return_type);
+        self.symbols
+            .set_return_display(self.alias_surface_type_name(&method.return_type.node));
         yield_context
     }
 }

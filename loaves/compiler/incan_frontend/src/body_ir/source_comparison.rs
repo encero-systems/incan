@@ -1,5 +1,6 @@
 //! Body IR-only native ABI facts for checked standard comparison implementations.
 
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::collections::BTreeSet;
 
 use incan_lang::lang::derives::{self, DeriveId};
@@ -18,7 +19,7 @@ pub(super) fn is_standard_slot(identity: &CanonicalSymbolId, name: &str) -> bool
     match &identity.origin {
         SymbolOrigin::Module(path) => path.iter().map(String::as_str).eq(["std", "derives", "comparison"]),
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
+            library == STDLIB_PRIMITIVES_LOAF && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
         }
         _ => false,
     }
@@ -43,6 +44,15 @@ pub fn required_published_defaults(modules: &[BodyIrModule]) -> BTreeSet<Canonic
 /// Whether the checker selected an authored body for the standard equality slot.
 pub(super) fn authored_equality(implementation: &TraitImplementation) -> bool {
     is_standard_slot(&implementation.method, magic_methods::as_str(MagicMethodId::Eq))
+        && implementation.implementation != implementation.method
+}
+
+/// Whether the checker selected an authored body for any standard comparison slot. Its operand follows the same
+/// inferred access as an ordinary input, so an ordering body that only reads it borrows it, as equality does.
+pub(super) fn authored_comparison(implementation: &TraitImplementation) -> bool {
+    let name = &implementation.method.declaration_name;
+    magic_methods::comparison_from_str(name).is_some()
+        && is_standard_slot(&implementation.method, name)
         && implementation.implementation != implementation.method
 }
 

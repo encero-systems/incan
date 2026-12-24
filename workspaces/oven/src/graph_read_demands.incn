@@ -2,6 +2,7 @@
 
 from std.json import JsonValue
 from pub::incan_platform.store import Snapshot
+from pub::incan_platform.store.registrations import finish_registration_reads, observe_registration_reads
 
 
 pub model GraphDemand:
@@ -34,7 +35,7 @@ class DemandLog:
         self.items = []
         self.enabled = enabled
 
-    pub def select(mut self, role: str, view: Snapshot, key: str) -> None:
+    pub def select(mut self, role: str, view: Borrowed[Snapshot], key: str) -> None:
         """When capture is enabled, pair the graph key and role with the selected snapshot identity."""
         if self.enabled:
             self.items.append(GraphDemand(role=role, store=view.root.value, generation=view.generation,
@@ -57,11 +58,12 @@ static DEMANDS: DemandLog = DemandLog()
 
 
 pub def begin_graph_demands(enabled: bool) -> None:
-    """Open the active request's graph demand log with the caller's capture setting."""
+    """Open the active request's graph demand log, and its registration rows, with the caller's capture setting."""
     DEMANDS.begin(enabled)
+    observe_registration_reads(enabled)
 
 
-pub def note_graph_demand(role: str, view: Snapshot, key: str) -> None:
+pub def note_graph_demand(role: str, view: Borrowed[Snapshot], key: str) -> None:
     """When capture is enabled, record the selected graph role, snapshot, and key."""
     DEMANDS.select(role, view, key)
 
@@ -72,5 +74,12 @@ pub def note_graph_witness_demand(view: Snapshot, receipt_root: str, ordinal: in
 
 
 pub def finish_graph_demands() -> list[GraphDemand]:
-    """Close the active request's graph log and return its captured selections."""
-    return DEMANDS.finish()
+    """
+    Close the active request's graph log and return its captured selections. The rows the Bakery's registration index
+    read in the same interval follow as `registration-row` selections in that index's own store.
+    """
+    mut demands = DEMANDS.finish()
+    for read in finish_registration_reads():
+        demands.append(GraphDemand(role="registration-row", store=read.store, generation=read.generation,
+            manifest=read.manifest, view=read.view, key=read.key))
+    return demands

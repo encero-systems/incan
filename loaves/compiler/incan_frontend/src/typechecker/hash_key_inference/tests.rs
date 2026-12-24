@@ -42,18 +42,18 @@ fn influence_facts_match_fresh_legacy_inference() -> Result<(), Box<dyn std::err
         let (actual, counters) = super::resolve_influences(&influences);
         assert_eq!(actual, legacy, "{source}");
         assert_eq!(counters.body_scans, targets.len(), "{source}");
-        assert!(counters.iterations > 0);
+        assert_eq!(counters.member_visits, targets.len(), "{source}");
         assert_cold_check(source)?;
     }
-    assert_cold_check(include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/ownership_numerics_and_bounds/generic_functions_hash_through_dict_and_set_types.incn"
-    ))?;
-    assert_cold_check(include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn"
-    ))?;
-    assert_cold_check(include_str!(
-        "../../../../../../workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn"
-    ))?;
+    assert_cold_check(&crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/ownership_numerics_and_bounds/generic_functions_hash_through_dict_and_set_types.incn",
+    )?)?;
+    assert_cold_check(&crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn",
+    )?)?;
+    assert_cold_check(&crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn",
+    )?)?;
     assert_body_local_matrix()?;
     TypeChecker::assert_declaration_expression_owners()?;
     TypeChecker::assert_body_edit_reuse()?;
@@ -61,7 +61,7 @@ fn influence_facts_match_fresh_legacy_inference() -> Result<(), Box<dyn std::err
     assert_environment_matrix()?;
     assert_imported_influences()?;
     assert_check_work_scope()?;
-    measure_influence_scan()?;
+    assert_reverse_chain_influence_work()?;
 
     Ok(())
 }
@@ -220,9 +220,8 @@ fn assert_comparable_check_work(candidate: &TypeChecker, legacy: &TypeChecker, s
     assert_eq!(comparable_work, legacy.check_work(), "{source}");
 }
 
-/// Measure source scanning separately from fact propagation on a reverse-ordered forwarding chain. These samples are
-/// a local transfer benchmark, not record-service edit reuse or native build timings.
-fn measure_influence_scan() -> Result<(), Box<dyn std::error::Error>> {
+/// A caller-first chain visits each member and requirement once and forwards each edge once.
+fn assert_reverse_chain_influence_work() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = String::new();
     let members = 64;
     for member in 0..members {
@@ -241,35 +240,21 @@ fn measure_influence_scan() -> Result<(), Box<dyn std::error::Error>> {
     checker.collect_declarations_for_check(&program.declarations);
     checker.resolve_forward_type_references(&program.declarations);
     let targets = checker.hash_key_scan_targets(&program.declarations);
-    for sample in 0..20 {
-        let started = std::time::Instant::now();
-        let mut legacy = HashMap::<HashKeyCallable, BTreeSet<String>>::new();
-        let mut scans = 0;
-        loop {
-            let mut changed = false;
-            for target in &targets {
-                scans += 1;
-                for parameter in checker.legacy_hashed_type_params(target, &targets, &legacy) {
-                    changed |= legacy.entry(target.callable.clone()).or_default().insert(parameter);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let legacy_ns = started.elapsed().as_nanos();
-        let started = std::time::Instant::now();
-        let influences = checker.hash_key_influences(&targets);
-        let (actual, counters) = super::resolve_influences(&influences);
-        let candidate_ns = started.elapsed().as_nanos();
-        assert_eq!(actual, legacy);
-        assert_eq!(counters.body_scans, members);
-        assert_eq!(scans, members * counters.iterations);
-        eprintln!(
-            "hash-influence-sample\t{sample}\t{legacy_ns}\t{candidate_ns}\t{scans}\t{}\t{}\t{}",
-            counters.body_scans, counters.iterations, counters.member_visits
+    let influences = checker.hash_key_influences(&targets);
+    let (actual, counters) = super::resolve_influences(&influences);
+    assert_eq!(actual.len(), members);
+    for member in 0..members {
+        let callable = HashKeyCallable::Function(format!("step{member}"));
+        assert!(
+            actual
+                .get(&callable)
+                .is_some_and(|parameters| parameters.len() == 1 && parameters.contains("T"))
         );
     }
+    assert_eq!(counters.body_scans, members);
+    assert_eq!(counters.member_visits, members);
+    assert_eq!(counters.requirement_visits, members);
+    assert_eq!(counters.forwarding_visits, members - 1);
     Ok(())
 }
 
@@ -361,21 +346,21 @@ fn assert_environment_matrix() -> Result<(), Box<dyn std::error::Error>> {
         assert_cold_check(source)?;
     }
     for source in [
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/snapshots_traits_and_generics/trait_supertraits.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/snapshots_functions_and_projections/user_defined_decorators.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_type_bound_overloads.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn"
-        ),
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/snapshots_traits_and_generics/trait_supertraits.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/snapshots_functions_and_projections/user_defined_decorators.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_type_bound_overloads.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases/decorated_generic_closed_signatures.incn",
+        )?,
     ] {
         assert_environment_source(source)?;
         assert_cold_check(source)?;
@@ -629,27 +614,27 @@ fn assert_body_local_matrix() -> Result<(), Box<dyn std::error::Error>> {
         "def touch(mut items: list[int]) -> None:\n    pass\ndef write(mut items: list[int]) -> None:\n    items.append(2)\ndef caller() -> None:\n    mut action = touch\n    action = write\n    items = [1]\n    action(items)\n",
         "def factory[T]() -> list[T]:\n    return []\ndef use() -> list[int]:\n    values = factory()\n    values.append(1)\n    return values\ndef sibling() -> list[str]:\n    values = factory()\n    values.append(\"x\")\n    return values\n",
         "def valid() -> int:\n    return 1\ndef unreachable() -> int:\n    return \"wrong\"\n",
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_marked_callable_value_changes_the_argument.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_refusals/refused_kept_dict_lookup_of_a_generator.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/ownership_parameters_and_receivers/dict_lookups_through_a_mutable_parameter.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_parameter_changed_through_trait_dispatch_reaches_the_caller.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/cli_refusals_mutation/refused_immutable_argument_to_trait_dispatched_mut_parameter.incn"
-        ),
-        include_str!(
-            "../../../../../../workspaces/contracts/fixtures/behavior/snapshots_models_and_classes/computed_properties.incn"
-        ),
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_marked_callable_value_changes_the_argument.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_refusals/refused_kept_dict_lookup_of_a_generator.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/ownership_parameters_and_receivers/dict_lookups_through_a_mutable_parameter.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/capturing_closures_in_function_types.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_values_and_calls/mut_parameter_changed_through_trait_dispatch_reaches_the_caller.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/cli_refusals_mutation/refused_immutable_argument_to_trait_dispatched_mut_parameter.incn",
+        )?,
+        &crate::read_workspace_fixture(
+            "workspaces/contracts/fixtures/behavior/snapshots_models_and_classes/computed_properties.incn",
+        )?,
         "def sum_items(values: list[int]) -> int:\n    return values.iter().sum()\n",
         "def numbers() -> Generator[int]:\n    yield 1\ndef probe(streams: dict[str, Generator[int]], key: str) -> bool:\n    match streams.get(key):\n        Some(value) => return true\n        None => return false\n",
         "model Item:\n    value: int = 5\nclass Other:\n    value: int = 6\nconst seed: int = 3\nstatic total: int = 4\ndef defaults(value: int = seed + 1) -> int:\n    return value\n",

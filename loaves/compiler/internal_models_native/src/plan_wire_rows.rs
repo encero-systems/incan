@@ -12,7 +12,8 @@ use internal_models_bindings::{
 };
 use std::sync::Arc;
 
-const MAX_WIRE_BYTES: i64 = 67_108_864;
+/// Maximum encoded size of a checked compiler row.
+pub(crate) const MAX_WIRE_BYTES: i64 = 67_108_864;
 
 /// Write a schema-checked row under the same byte, element and nesting limits as other graph records.
 pub fn write_wire(key: &[u8], descriptions: &[Description], value: Value) -> Result<Vec<u8>, String> {
@@ -63,7 +64,8 @@ pub fn read_wire(encoded: &[u8], key: &[u8], supplied: &Vec<Description>) -> Res
 
 /// Admit the complete envelope and require exactly the supplied referenced schema closure.
 pub fn admit_wire(encoded: &[u8], supplied: &Vec<Description>, budget: &mut Budget) -> Result<RowSet, String> {
-    let rows = admit_rows(encoded, supplied, MAX_WIRE_BYTES, budget)?;
+    // The admitted row set keeps its own descriptions; `supplied` still bounds the closure below.
+    let rows = admit_rows(encoded, supplied.clone(), MAX_WIRE_BYTES, budget)?;
     let dictionary = row_descriptions(&rows, budget).map_err(|error| binary_message(&error))?;
     if row_count(&rows) != 1 || dictionary.len() != supplied.len() {
         return Err("native plan wire requires one row and its exact declaration closure".into());
@@ -80,10 +82,24 @@ pub struct PreparedWireReader {
     pub(crate) root: Vec<u8>,
     dictionary: Arc<Vec<(Vec<u8>, bool)>>,
     pub(crate) name: String,
+    /// Alternate authenticated descriptions and their distinct positions in the original dictionary.
+    revisions: Vec<(usize, Vec<u8>)>,
 }
-crate::incan_debug::incan_debug!(PreparedWireReader { root, dictionary, name });
+crate::incan_debug::incan_debug!(PreparedWireReader {
+    root,
+    dictionary,
+    name,
+    revisions
+});
 
 impl PreparedWireReader {
+    /// Encode the registered reference dictionary without a row, for formats that store selected row payloads.
+    pub(crate) fn empty_envelope(&self, budget: &mut Budget) -> Result<Vec<u8>, String> {
+        let registry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
+        write_encoded_rows(&self.dictionary, &Vec::new(), &registry, false, budget)
+            .map_err(|error| crumb_message(&error))
+    }
+
     /// Authenticate complete owned bytes against the compiler's closed reference dictionary. `slots` receives the
     /// supplied-description position of each dictionary entry.
     pub fn admit(&self, encoded: &[u8], budget: &mut Budget, slots: &mut Vec<i64>) -> Result<RowAdmission, String> {
@@ -102,6 +118,13 @@ impl PreparedWireReader {
         self.admit_request(view_request(view, false, true), budget, &mut slots)
     }
 
+    /// Lend the prepared reference dictionary to a reader that selects indexed fields.
+    pub(crate) fn supply_dictionary(&self, request: &mut RowRequest) {
+        for (description, _) in self.dictionary.iter() {
+            request.supply(description.clone());
+        }
+    }
+
     /// Apply the same closed reference dictionary and budget to either backing.
     fn admit_request(
         &self,
@@ -109,8 +132,9 @@ impl PreparedWireReader {
         budget: &mut Budget,
         slots: &mut Vec<i64>,
     ) -> Result<RowAdmission, String> {
-        for (entry, _) in self.dictionary.iter() {
-            request.supply(entry.clone());
+        self.supply_dictionary(&mut request);
+        for (_, alternate) in &self.revisions {
+            request.supply(alternate.clone());
         }
         let (remaining_bytes, remaining_elements) = codec_allowance(budget);
         request.allow(remaining_bytes, remaining_elements, depth_allowance(budget));
@@ -136,12 +160,24 @@ impl PreparedWireReader {
                 self.name
             ));
         }
+        let start = slots.len();
         for index in 0..row.description_count() {
             let slot = row.reference_index(index);
             if slot < 0 {
                 return Err(format!("{} requires referenced compiler descriptions", self.name));
             }
             slots.push(slot);
+        }
+        let admitted = &slots[start..];
+        for (index, (original, _)) in self.revisions.iter().enumerate() {
+            let original_is_present = admitted.contains(&record_length(*original));
+            let alternate_is_present = admitted.contains(&record_length(self.dictionary.len() + index));
+            if original_is_present == alternate_is_present {
+                return Err(format!(
+                    "{} requires exactly one accepted declaration revision",
+                    self.name
+                ));
+            }
         }
         Ok(row)
     }
@@ -160,6 +196,7 @@ impl PreparedWireReader {
             root: root.to_vec(),
             dictionary: Arc::new(dictionary),
             name: name.to_owned(),
+            revisions: Vec::new(),
         })
     }
 
@@ -175,6 +212,25 @@ impl PreparedWireReader {
         let decoded = row.read_record(0, bytes, elements, depth_allowance(budget));
         settle(&decoded, budget).map_err(|error| binary_message(&error))?;
         build_value(decoded).map_err(|error| binary_message(&error))
+    }
+
+    /// Admit exactly one of two published descriptions for each selected nominal slot.
+    pub(crate) fn with_revision(mut self, original: usize, alternate: Description) -> Result<Self, String> {
+        if original >= self.dictionary.len() || self.revisions.iter().any(|(slot, _)| *slot == original) {
+            return Err(format!("{} has an invalid declaration revision slot", self.name));
+        }
+        let mut budget = operation_budget(0)?;
+        let encoded = encode_metadata(&alternate.metadata, &mut budget).map_err(|error| crumb_message(&error))?;
+        self.revisions.push((original, encoded));
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+impl PreparedWireReader {
+    /// Compare the backing dictionary of two readers, independently of their encoded equality.
+    pub(crate) fn shares_dictionary_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.dictionary, &other.dictionary)
     }
 }
 

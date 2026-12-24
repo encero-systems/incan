@@ -1,6 +1,12 @@
-# Former case hashed_membership_matches_the_receipt_backed_native_route: hashed membership matches the receipt backed native route
+# Former case: hashed membership and lookups support exact-width integers and FrozenBytes (#TBD-hashed-key-leaves).
 
 """Exercise scalar-key membership without relying on hash-table iteration or value ordering."""
+
+const MANIFEST: str = "Loaf.toml"
+const MISSING: FrozenStr = "missing"
+const SMALL: i8 = -7
+const LARGE: u128 = 4
+const TAG: FrozenBytes = b"tag"
 
 
 def unit() -> None:
@@ -46,4 +52,40 @@ def membership() -> bool:
 
 pub def main() -> None:
     """Print the fixture values in the expected order."""
+    constant_text_operations()
+    exact_key_operations()
     println(membership())
+
+
+def constant_text_operations() -> None:
+    """Use module constants in hashed membership, insertion and keyed reads."""
+    mut requested: set[str] = set()
+    assert MANIFEST not in requested
+    requested.add(MANIFEST)
+    assert MANIFEST in requested
+    assert MISSING not in requested
+
+    entries: dict[str, str] = {"Loaf.toml": "present"}
+    assert MANIFEST in entries
+    assert MISSING not in entries
+    assert entries[MANIFEST] == "present"
+    assert entries.get(MANIFEST) == Some("present")
+    assert entries.get(MISSING, MANIFEST) == MANIFEST
+
+
+def exact_key_operations() -> None:
+    """Keep exact integer and immutable byte keys through mutation and lookup."""
+    mut small: set[i8] = set()
+    small.add(SMALL)
+    assert SMALL in small
+    wide: dict[u128, int] = {LARGE: 1}
+    assert wide[LARGE] == 1
+
+    tags: set[FrozenBytes] = {TAG}
+    assert tags.contains(TAG)
+    mut entries: dict[FrozenBytes, int] = {}
+    assert entries.get(TAG, 0) == 0
+    entries.insert(TAG, 7)
+    assert TAG in entries
+    assert entries[TAG] == 7
+    assert entries.get(TAG) == Some(7)

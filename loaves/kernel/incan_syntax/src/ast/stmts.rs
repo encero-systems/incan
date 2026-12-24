@@ -216,10 +216,24 @@ impl Condition {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct IfStmt {
+    /// A `with` suite evaluates its context expression and unconditionally enters the suite.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub with_context: bool,
     pub condition: Condition,
     pub then_body: Vec<Spanned<Statement>>,
-    pub elif_branches: Vec<(Spanned<Expr>, Vec<Spanned<Statement>>)>,
+    pub elif_branches: Vec<(Condition, Vec<Spanned<Statement>>)>,
     pub else_body: Option<Vec<Spanned<Statement>>>,
+}
+
+impl IfStmt {
+    /// Visit each tested branch in source order. The unconditional fallback is stored separately.
+    pub fn branches(&self) -> impl Iterator<Item = (&Condition, &[Spanned<Statement>])> {
+        std::iter::once((&self.condition, self.then_body.as_slice())).chain(
+            self.elif_branches
+                .iter()
+                .map(|(condition, body)| (condition, body.as_slice())),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

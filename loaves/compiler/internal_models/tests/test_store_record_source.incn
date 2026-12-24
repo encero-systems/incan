@@ -11,6 +11,7 @@ from records import (
     RecordRead,
     RecordRequest,
     RecordSelection,
+    ReadFault,
     ReadScope,
     StoreRecordSource,
     encode_record_key,
@@ -44,6 +45,11 @@ pub def test_store_record_source_returns_each_authenticated_binding_kind() -> Re
             assert found.selection_digest != ""
         _ =>
             assert false, "present record did not return selected evidence"
+
+    unprojected = RecordRequest(key=present, selection=RecordSelection.Field("return"))
+    match source.read(scope, unprojected):
+        RecordRead.Failed(fault) => assert fault == ReadFault.SelectionMismatch
+        _ => assert false, "an unsupported selector claimed evidence for a field"
 
     deleted_request = field(deleted)
     match source.read(scope, deleted_request):

@@ -1,11 +1,51 @@
-# behavior: A Rust array keeps its fixed size when passed to a generic Incan function (#4166)
+# behavior: Rust arrays keep fixed sizes through generic Incan calls and independent native callback sites with Rc, Cell and named captures (#4166)
 # expect-stdout:
 #   9
+#   true
+#   false
+#   true
+#   true
+#   true
 
+from rust::std::array import from_fn as rust_array_from_fn
+from rust::std::cell import Cell
 from rust::std::net import Ipv4Addr
+from rust::std::primitive import u128 as RustU128
+from rust::std::primitive import u64 as RustU64
+from rust::std::rc import Rc
 
 def accept[T](value: T) -> int:
     return 9
 
+
+def tag(shared: Rc[int], index: int) -> u8:
+    """Keep the shared handle alive throughout each array callback."""
+    return 1u8
+
+
+def decoded_cell() -> u128:
+    """Capture a value that supports Send but does not support Sync."""
+    cell: Cell[u8] = Cell.new(3u8)
+    return RustU128.from_be_bytes(rust_array_from_fn((_index) => cell.get()))
+
+
+def decoded_named(shared: Rc[int]) -> u128:
+    """Pass an already bound callable through the same nested array boundary."""
+    callback: Callable[(usize) -> u8] = (index) => tag(shared, int(index))
+    return RustU128.from_be_bytes(rust_array_from_fn(callback))
+
+
+def decoded_short(shared: Rc[int]) -> u64:
+    """Keep a different const extent at another call with the same callback signature."""
+    return RustU64.from_be_bytes(rust_array_from_fn((index) => tag(shared, int(index))))
+
+
 def main() -> None:
     println(accept(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8).octets()))
+    shared: Rc[int] = Rc.new(4)
+    value = RustU128.from_be_bytes(rust_array_from_fn((index) => tag(shared, int(index))))
+    println(value > 0u128)
+    println(Rc.strong_count(shared) > 5usize)
+    println(decoded_cell() > 0u128)
+    println(decoded_named(shared) > 0u128)
+    println(decoded_short(shared) > 0u64)

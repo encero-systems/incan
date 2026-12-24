@@ -3,7 +3,12 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import git, io_result, make_directory, read, required_text
-from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
+from reference_cache import (
+    CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, reference_cache_root,
+    reuse_census, store_census,
+)
+from reference_cache_storage import prune_censuses
+from release_git import command_text
 from release_support import FAMILIES
 
 const SHA: str = "0123456789abcdef0123456789abcdef01234567"
@@ -103,26 +108,54 @@ def test_only_a_finished_census_is_stored_once_and_read_back_with_its_origin() -
     io_result(
         unfinished.write_text(COMPLETE_LOG.replace("total: 7 passed, 1 failed, 0 pending\n", ""), "utf-8", "strict", None),
     )?
-    match store_census(root, inputs(), unfinished, origin):
+    entry = census_entry(root, inputs())
+    match CensusSnapshot.read(unfinished):
         Ok(_) => return Err("a census without its final total was stored")
         Err(_) => pass
-    assert stored_census(root, inputs())? is None
+    copied = temporary.path().joinpath("copied.log")
+    assert reuse_census(entry, copied)? is None
     finished = temporary.path().joinpath("finished.log")
     io_result(finished.write_text(COMPLETE_LOG, "utf-8", "strict", None))?
-    assert store_census(root, inputs(), finished, origin)?
+    admitted = CensusSnapshot.read(finished)?
+    assert admitted.report.counts.passed == 7
+    assert store_census(entry, admitted, origin)?
     later = CensusOrigin(release="release-C14", source_sha=SHA, census="reference")
-    assert not store_census(root, inputs(), finished, later)?
-    match stored_census(root, inputs())?:
+    assert not store_census(entry, admitted, later)?
+    match reuse_census(entry, copied)?:
         None => return Err("the stored census was not found")
-        Some((log, found)) =>
-            assert read(log)? == COMPLETE_LOG
+        Some(found) =>
+            assert read(copied)? == COMPLETE_LOG
             assert found.release == "release-C13"
             assert found.source_sha == SHA
             assert found.census == "installed"
     mut other = inputs()
     other.stdlib = "other"
-    assert stored_census(root, other)? is None
+    other_entry = census_entry(root, other)
+    assert reuse_census(other_entry, copied)? is None
+    assert store_census(other_entry, admitted, later)?
+    _ = command_text("touch", ["-t", "200001010000", entry.joinpath("origin.json").0])?
+    _ = command_text("touch", ["-t", "200001010000", other_entry.joinpath("origin.json").0])?
+    mut incomplete = inputs()
+    incomplete.stdlib = "incomplete"
+    unfinished_entry = census_entry(root, incomplete)
+    make_directory(unfinished_entry)?
+    _ = command_text("touch", ["-t", "200001010000", unfinished_entry.0])?
+    assert reuse_census(entry, copied)? is not None, "release reuse applies no default expiry"
+    assert prune_with_reader(root, entry)? == 1
+    assert entry.is_dir() and not other_entry.exists() and unfinished_entry.is_dir()
+    assert prune_censuses(root, 86400)? == 1
+    assert reuse_census(entry, copied)? is None
+    assert store_census(entry, admitted, origin)?
+    assert prune_censuses(root, 86400)? == 0
     return Ok(None)
+
+
+def prune_with_reader(root: Path, entry: Path) -> Result[int, str]:
+    """Keep the exact advisory lock used by a reader while maintenance visits two expired entries."""
+    hold = io_result(entry.joinpath(".reader").lock_shared())?
+    count = prune_censuses(root, 86400)?
+    _ = hold
+    return Ok(count)
 
 
 def test_a_reused_census_names_the_release_it_came_from() -> Result[None, str]:

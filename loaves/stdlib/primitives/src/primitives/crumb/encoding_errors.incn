@@ -1,7 +1,7 @@
 """Typed binary refusals retain boundary context without embedding input contents."""
 
 from std.derives.copying import Clone
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
 
 
 pub enum BinaryFailure(str):
@@ -71,7 +71,8 @@ pub def primitive(error: CrumbError, offset: int, fallback: BinaryFailure = Bina
         CrumbFailure.Truncated => BinaryFailure.Truncated
         CrumbFailure.Nonminimal => BinaryFailure.NoncanonicalInteger
         CrumbFailure.Overflow => BinaryFailure.IntegerOverflow
-        CrumbFailure.InvalidInput => fallback
+        CrumbFailure.InvalidInput | CrumbFailure.MissingModelIdentity | CrumbFailure.ModelIdentityMismatch => fallback
+        CrumbFailure.UnsupportedStoredField => fallback
     return BinaryError(kind=kind, offset=offset, cause=Some(error))
 
 

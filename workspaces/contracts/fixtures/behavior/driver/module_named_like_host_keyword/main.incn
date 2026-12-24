@@ -1,12 +1,26 @@
-# behavior: local modules named `async`, a reserved Incan word and host-language keyword, remain valid module-path segments at the top level and below a package directory
+# behavior: `async` is a module name at the top level and below a package, and `loaf` is a module, local, parameter and field name as well as an explicit import root (#4194)
 # expect-stdout:
 #   launched
 #   nested launched
 
-from async import launch
+import loaf
+from loaf.async import launch
 from api.async import nested_launch
 
 
+model Label:
+    """A model with a field named for the contextual import prefix."""
+
+    loaf: str
+
+
+def describe(loaf: Label) -> str:
+    """Read the field from a parameter named `loaf`."""
+    return loaf.loaf
+
+
 def main() -> None:
-    println(launch())
+    launched = loaf.label(launch())
+    loaf = Label(loaf=launched)
+    println(describe(loaf))
     println(nested_launch())

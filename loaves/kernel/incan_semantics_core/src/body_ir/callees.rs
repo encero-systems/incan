@@ -5,6 +5,7 @@ use super::{
     Deserialize, HelperOp, HirSourceSpan, IncanType, LoafCallable, LocalId, Operand, PlaceOperand, Serialize,
     render_runtime_requirement, render_type_arguments,
 };
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
 /// Call target for a [`StatementKind::Call`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +125,26 @@ pub struct TypeMetadataTarget {
     pub operation: TypeMetadataOperation,
 }
 
+impl TypeMetadataTarget {
+    /// Authenticate the SDK owner and generated member before describing a specialized signature component.
+    pub fn is_signature_type_display(&self) -> bool {
+        use incan_lang::lang::magic_methods::{MagicMethodId, as_str};
+        use incan_lang::lang::stdlib;
+
+        self.operation == TypeMetadataOperation::SignatureTypeDisplay
+            && self.owner.kind == crate::SemanticSourceTargetKind::Model
+            && self.owner.declaration_name == stdlib::signature::SIGNATURE
+            && matches!(&self.owner.origin, crate::SymbolOrigin::Package { library, module_path }
+                if library == stdlib::STDLIB_PRIMITIVES_LOAF
+                    && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
+            && self.member
+                == self.owner.generated_member(
+                    as_str(MagicMethodId::Signature),
+                    crate::SemanticSourceTargetKind::Method,
+                )
+    }
+}
+
 /// Metadata operations with no source-value receiver evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeMetadataOperation {
@@ -133,6 +154,8 @@ pub enum TypeMetadataOperation {
     FieldCount,
     /// The immutable table of reflection-visible field metadata for the concrete nominal type.
     Fields,
+    /// The display name of a checked signature type, after the enclosing callable's binders close.
+    SignatureTypeDisplay,
 }
 
 impl Callee {
@@ -149,6 +172,7 @@ impl Callee {
                     TypeMetadataOperation::ClassName => "class_name",
                     TypeMetadataOperation::FieldCount => "field_count",
                     TypeMetadataOperation::Fields => "fields",
+                    TypeMetadataOperation::SignatureTypeDisplay => "signature_type_display",
                 },
                 target.receiver_type
             ),
@@ -340,6 +364,9 @@ pub struct ProviderOperationInput {
     pub ty: IncanType,
     /// Span of the argument expression itself.
     pub span: HirSourceSpan,
+    /// Checked capability dimension supplied by this declared slot, if the slot carries a scope attribute.
+    #[serde(default)]
+    pub scope_dimension: Option<String>,
 }
 
 impl ProviderOperationInput {
@@ -401,7 +428,7 @@ impl ProviderOperationPlan {
             operation: self.operation.clone(),
             request_span: self.call_span,
             requested_scope: Vec::new(),
-            suggested_grant: render_symbol_path(&self.required_capability),
+            suggested_grant: crate::authority::capability_policy_path(&self.required_capability),
         }
     }
 
@@ -435,19 +462,7 @@ impl ProviderOperationPlan {
 /// dispatch on the result. The origin is included because a capability's grant spelling is its declaration location —
 /// `host.http.request` is the `request` capability declared in the `host.http` module, not a string an author chose.
 pub(super) fn render_symbol_path(symbol: &CanonicalSymbolId) -> String {
-    let prefix: Vec<String> = match &symbol.origin {
-        crate::SymbolOrigin::Module(path) | crate::SymbolOrigin::RustCrate(path) => path.clone(),
-        crate::SymbolOrigin::Package { library, module_path } => std::iter::once(library.clone())
-            .chain(module_path.iter().cloned())
-            .collect(),
-        crate::SymbolOrigin::Builtin => Vec::new(),
-    };
-    prefix
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(symbol.declaration_name.as_str()))
-        .collect::<Vec<_>>()
-        .join(".")
+    symbol.declaration_path()
 }
 
 /// A method call target and its resolved call-site identity.
@@ -493,7 +508,72 @@ pub struct MethodTarget {
     pub binding: ArgumentBinding,
 }
 
+/// Recover a derived callable slot's unique standard declaration identity from its authenticated origin.
+pub fn callable_slot_owner(slot: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
+    use crate::{SemanticSourceTargetKind, SymbolNamespace};
+    use incan_lang::lang::callables;
+
+    if slot.kind != SemanticSourceTargetKind::Method
+        || slot.namespace != SymbolNamespace::Member
+        || slot.declaration_name != callables::METHOD_NAME
+        || slot.scope_discriminant.is_some()
+    {
+        return None;
+    }
+    standard_callable_origin(&slot.origin).then(|| CanonicalSymbolId {
+        namespace: SymbolNamespace::OrdinaryLexical,
+        origin: slot.origin.clone(),
+        declaration_name: callables::NAME.to_owned(),
+        kind: SemanticSourceTargetKind::Trait,
+        scope_discriminant: None,
+        declaration_span: slot.declaration_span,
+    })
+}
+
+/// Identify the checked standard callable declaration regardless of its source or admitted package origin.
+pub fn is_callable_trait_identity(identity: &CanonicalSymbolId) -> bool {
+    identity.kind == crate::SemanticSourceTargetKind::Trait
+        && identity.namespace == crate::SymbolNamespace::OrdinaryLexical
+        && identity.declaration_name == incan_lang::lang::callables::NAME
+        && identity.scope_discriminant.is_none()
+        && standard_callable_origin(&identity.origin)
+}
+
+/// Check the one module and package allowed to declare the source capability.
+fn standard_callable_origin(origin: &crate::SymbolOrigin) -> bool {
+    use crate::SymbolOrigin;
+    use incan_lang::lang::callables;
+
+    match origin {
+        SymbolOrigin::Module(path) => callables::module_path_matches(path),
+        SymbolOrigin::Package { library, module_path } => {
+            library == callables::PACKAGE
+                && module_path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(callables::MODULE_PATH[1..].iter().copied())
+        }
+        _ => false,
+    }
+}
+
 impl MethodTarget {
+    /// Identify the typed Clone selection recorded while checking the declaring standard Loaf's source.
+    pub fn has_source_owned_clone_selection(&self) -> bool {
+        self.builtin_clone().is_some() && self.canonical.as_ref().is_some_and(is_local_standard_clone_slot)
+    }
+
+    /// Return the standard trait declaration behind a compiler-derived callable method slot.
+    ///
+    /// The slot takes its origin and complete declaration span from its owner. The dependency is the trait's
+    /// contract. A function value supplies executable behavior itself, and an adopter supplies its own method body.
+    pub fn callable_trait_owner(&self) -> Option<CanonicalSymbolId> {
+        let [IncanType::Function { .. }] = self.trait_arguments.as_deref()? else {
+            return None;
+        };
+        callable_slot_owner(self.canonical.as_ref()?)
+    }
+
     /// Return the checker-selected builtin operation, separate from its canonical provenance.
     pub fn builtin_operation(&self) -> Option<BuiltinMethodId> {
         match self.operation {
@@ -673,7 +753,7 @@ impl MethodTarget {
     }
 
     /// Validate that the checker-selected builtin operation and canonical provenance name the same registry member.
-    /// Standard Iterator source defaults retain their declaration provenance while carrying the same typed operation.
+    /// Standard source methods can retain their declarations alongside the typed Iterator or Clone operation.
     pub fn has_valid_builtin_selection(&self) -> bool {
         let Some(operation) = self.builtin_operation() else {
             return true;
@@ -681,6 +761,9 @@ impl MethodTarget {
         let Some(canonical) = &self.canonical else {
             return false;
         };
+        if self.has_source_owned_clone_selection() {
+            return true;
+        }
         if let BuiltinMethodId::Iterator(_) = operation
             && canonical.namespace == crate::SymbolNamespace::Member
             && canonical.kind == crate::SemanticSourceTargetKind::Method
@@ -775,6 +858,26 @@ impl MethodTarget {
     }
 }
 
+/// Match the registry's Clone slot at its physical path inside the owning standard Loaf.
+///
+/// The physical name conveys no package authority on its own. The checker verifies the package before issuing a
+/// typed Clone selection, and this predicate checks that the retained method agrees with that selection.
+pub fn is_local_standard_clone_slot(identity: &CanonicalSymbolId) -> bool {
+    use incan_lang::lang::surface::clone_methods::{CloneMethodId, as_str};
+    use incan_lang::lang::traits::{TraitId, source_module};
+
+    let crate::SymbolOrigin::Module(path) = &identity.origin else {
+        return false;
+    };
+    identity.kind == crate::SemanticSourceTargetKind::Method
+        && identity.namespace == crate::SymbolNamespace::Member
+        && identity.scope_discriminant.is_none()
+        && identity.declaration_name == as_str(CloneMethodId::Clone)
+        && identity.declaration_span != crate::HirSourceSpan::new(0, 0)
+        && source_module(TraitId::Clone)
+            .is_some_and(|module| path.iter().map(String::as_str).eq(module.split('.').skip(1)))
+}
+
 /// Authenticate the module or primitive-package origin of the standard Iterator declaration.
 fn standard_iterator_origin(origin: &crate::SymbolOrigin) -> bool {
     let Some(source_module) = incan_lang::lang::traits::source_module(incan_lang::lang::traits::TraitId::Iterator)
@@ -785,7 +888,7 @@ fn standard_iterator_origin(origin: &crate::SymbolOrigin) -> bool {
     match origin {
         crate::SymbolOrigin::Module(path) => path == &canonical,
         crate::SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives"
+            library == STDLIB_PRIMITIVES_LOAF
                 && canonical.first().is_some_and(|root| root == "std")
                 && module_path == &canonical[1..]
         }

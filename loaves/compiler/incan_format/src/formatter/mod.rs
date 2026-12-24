@@ -18,7 +18,7 @@ mod tests;
 use super::config::FormatConfig;
 use super::writer::FormatWriter;
 use incan_syntax::ast::{
-    Declaration, ImportDecl, ImportKind, Program, Spanned, Statement, Visibility, VocabBlockStmt,
+    Declaration, Expr, ImportDecl, ImportKind, Program, Spanned, Statement, Visibility, VocabBlockStmt,
     VocabExpressionItemStmt,
 };
 use statements::TupleValueLayout;
@@ -58,6 +58,12 @@ impl Formatter {
     /// Format a program and return the formatted source.
     pub fn format(mut self, program: &Program) -> String {
         self.format_program(program);
+        self.writer.finish()
+    }
+
+    /// Render one expression as its canonical source text, without a statement around it.
+    pub fn format_expression(mut self, expr: &Spanned<Expr>) -> String {
+        self.format_spanned_expr(expr);
         self.writer.finish()
     }
 

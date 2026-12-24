@@ -154,7 +154,7 @@ impl TypeChecker {
         &self,
         call: &OpenTypeParamCall<'_>,
         arguments: &[(&Spanned<Expr>, Option<&CallableParam>)],
-        type_param: &String,
+        type_param: &str,
     ) -> bool {
         if call
             .bindings
@@ -172,9 +172,7 @@ impl TypeChecker {
         });
         let naming = arguments
             .iter()
-            .filter(|(_, param)| {
-                param.is_some_and(|param| first_open_type_param(&param.ty, std::slice::from_ref(type_param)).is_some())
-            })
+            .filter(|(_, param)| param.is_some_and(|param| first_open_type_param(&param.ty, &[type_param]).is_some()))
             .map(|(expression, _)| *expression)
             .collect::<Vec<_>>();
         if naming.is_empty() {

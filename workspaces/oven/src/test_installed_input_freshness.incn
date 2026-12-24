@@ -12,7 +12,7 @@ from pub::internal_models.unit_document import unit_schema
 from freshness_fixtures import make_executable, write
 from files import json_text, make_directory, read, read_json
 from frozen_inputs import Document
-from home_paths import installation_catalog
+from home_paths import installation_catalog, qualify_generation
 from installation_check import verify_runtime
 from installation_capability import (
     DriverCapabilityIntake, DriverProfiles, driver_profiles, probe_driver_capability, readmit_seed_driver,
@@ -25,6 +25,7 @@ from installation_page import (
     readmit as readmit_page,
     begin_command,
     end_command,
+    holds_lease,
 )
 from json_fields import required_items
 from observation import matches_recorded_digest, observe
@@ -37,6 +38,7 @@ from toolchain import (
     prepare_installation,
     finish_installation,
     described_toolchain,
+    installed_libraries,
     load_toolchain_at,
     readmit_installation,
     read_toolchain,
@@ -122,10 +124,12 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     good: Document = Document(path=driver, stamp=observation, value=driver_capability(digest, DRIVER_CAPABILITY_SCHEMA))
     mut initial: Installation = driver_capability_page(driver, digest, observation, [good], FIXTURE_REGISTRY)
     initial.toolchain.editor_document = true
+    initial.toolchain.captured_source_checks = true
     baseline = encode_installation(initial)?
     confirmed = decode_page_at(wire, baseline)?
     assert encode_installation(confirmed)? == baseline
     assert confirmed.toolchain.select().editor_document
+    assert confirmed.toolchain.select().captured_source_checks
     assert confirmed.toolchain.select().supports_plan_module_selection_digest
     assert not confirmed.toolchain.select().supports_provider_body_count
     legacy = driver_capability_page(driver, digest, observation, [], FIXTURE_REGISTRY)
@@ -133,6 +137,7 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     restored = decode_page_at(wire, legacy_bytes)?
     assert encode_installation(restored)? == legacy_bytes
     assert not restored.toolchain.select().editor_document
+    assert not restored.toolchain.select().captured_source_checks
     assert not restored.toolchain.select().supports_plan_module_selection_digest
     assert not restored.toolchain.select().supports_provider_body_count
     assert restored.toolchain.select().installed_runtime.is_none()
@@ -314,8 +319,13 @@ def verify_admitted_identity_reply(scratch: Path, original: Path) -> Result[None
     driver = stage.joinpath("driver")
     require_envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/1 ] || exit 98\n"
     reply = "printf '%s\\n' 'incan.driver-capabilities/1' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1'\n"
-    unsupported = "if [ \"$4\" = incan.driver-capabilities/2 ]; then printf '%s\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
-    write_identity_fixture(driver, unsupported_provider_count_reply() + unsupported + require_envelope + reply)?
+    unsupported = (
+        unsupported_capability_reply("incan.driver-capabilities/5")
+        + unsupported_capability_reply("incan.driver-capabilities/4")
+        + unsupported_capability_reply("incan.driver-capabilities/3")
+        + unsupported_capability_reply("incan.driver-capabilities/2")
+    )
+    write_identity_fixture(driver, unsupported + require_envelope + reply)?
     _staged, original_admission = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
     assert proof.is_some()
@@ -333,10 +343,10 @@ def verify_admitted_identity_reply(scratch: Path, original: Path) -> Result[None
         assert load_toolchain_at(target)?.supports_plan_module_selection_digest
     work = finish_counting()
     assert work.reads == 0 and work.hashes == 0 and work.stats == 0
-    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n4\n"
     readmitted = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected)?
     assert readmitted.toolchain.select().supports_plan_module_selection_digest
-    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n4\n4\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n4\n4\n4\n4\n4\n4\n"
     return Ok(None)
 
 
@@ -348,7 +358,12 @@ def verify_admitted_library_local_reply(scratch: Path, original: Path) -> Result
     require_envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/2 ] || exit 98\n"
     checker_profile: str = CHECKER_PROFILE
     reply = f"printf '%s\n' 'incan.driver-capabilities/2' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' '{checker_profile}'\n"
-    write_identity_fixture(driver, unsupported_provider_count_reply() + require_envelope + reply)?
+    unsupported = (
+        unsupported_capability_reply("incan.driver-capabilities/5")
+        + unsupported_capability_reply("incan.driver-capabilities/4")
+        + unsupported_capability_reply("incan.driver-capabilities/3")
+    )
+    write_identity_fixture(driver, unsupported + require_envelope + reply)?
     _, original_admission = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
     assert proof.is_some()
@@ -363,11 +378,11 @@ def verify_admitted_library_local_reply(scratch: Path, original: Path) -> Result
     selected = load_toolchain_at(target)?
     assert selected.supports_plan_module_selection_digest and selected.supports_library_checked_local
     assert not selected.supports_provider_body_count
-    assert read(target.joinpath("identity-requests"))? == "4\n4\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n"
     terminal = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected)?
     assert terminal.toolchain.select().supports_library_checked_local
     assert not terminal.toolchain.select().supports_provider_body_count
-    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n4\n4\n4\n4\n"
     return Ok(None)
 
 
@@ -379,7 +394,12 @@ def verify_admitted_provider_count_reply(scratch: Path, original: Path) -> Resul
     envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/3 ] || exit 98\n"
     checker_profile: str = CHECKER_PROFILE
     reply = f"printf '%s\\n' 'incan.driver-capabilities/3' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' '{checker_profile}' 'incan.checked-body-counts/2'\n"
-    write_identity_fixture(driver, envelope + reply)?
+    request = (
+        unsupported_capability_reply("incan.driver-capabilities/5")
+        + unsupported_capability_reply("incan.driver-capabilities/4")
+        + envelope
+    )
+    write_identity_fixture(driver, request + reply)?
     _, prepared = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
     admission = InstallationAdmission(
@@ -390,8 +410,8 @@ def verify_admitted_provider_count_reply(scratch: Path, original: Path) -> Resul
     finish_installation(target, admission)?
     selected = load_toolchain_at(target)?
     assert selected.supports_library_checked_local and selected.supports_provider_body_count
-    assert read(target.joinpath("identity-requests"))? == "4\n"
-    return verify_seed_checker_profile(target, envelope, reply)
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n"
+    return verify_seed_checker_profile(target, request, reply)
 
 
 def verify_seed_checker_profile(target: Path, envelope: str, reply: str) -> Result[None, str]:
@@ -421,9 +441,12 @@ def verify_seed_checker_profile(target: Path, envelope: str, reply: str) -> Resu
     return Ok(None)
 
 
-def unsupported_provider_count_reply() -> str:
+def unsupported_capability_reply(schema: str) -> str:
     """Use the exact refusal a preceding driver gives for a newer identity version."""
-    return "if [ \"$4\" = incan.driver-capabilities/3 ]; then printf '%s\\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
+    return (
+        f"if [ \"$4\" = {schema} ]; then "
+        + "printf '%s\\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
+    )
 
 
 def verify_legacy_identity_reader(scratch: Path, original: Path) -> Result[None, str]:
@@ -440,7 +463,7 @@ def verify_legacy_identity_reader(scratch: Path, original: Path) -> Result[None,
     _ = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected)?
     selected = load_toolchain_at(target)?
     assert not selected.supports_plan_module_selection_digest and not selected.supports_provider_body_count
-    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n2\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n4\n2\n"
     baseline = admitted_identity(target)?
     write_identity_fixture(
         driver,
@@ -550,6 +573,7 @@ def verify_published_installation(scratch: Path, original: Path) -> Result[None,
     assert installed.worker_protocol_crumb
     assert installed.unit_descriptor_crumb
     assert installed.unit_descriptor_schema == unit_schema() and installed.typed_unit_descriptions()
+    assert installed.captured_source_checks
     assert installed.compiler_record_export_crumb
     assert installed.checked_body_counts_crumb
     assert installed.search_index_crumb
@@ -576,7 +600,7 @@ def write_installation(stage: Path, original: Path, compiler: str, producer: str
     write(stage.joinpath("registry/closure.json"), "{\"externs\":{}}")?
     write(
         stage.joinpath("toolchain.json"),
-        "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[{\"name\":\"runtime\",\"path\":\"library.rlib\"}]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"search_index_crumb\":true,\"worker_protocol_crumb\":true,\"unit_descriptor_crumb\":true,\"unit_descriptor_schema\":\"" + unit_schema() + "\",\"graph_executable_crumb\":true,\"compiler_record_export_crumb\":true,\"checked_body_counts_crumb\":true,\"compiler_records\":{\"root\":\"records\",\"digest\":\"" + fingerprint_page(b"sealed") + "\",\"directory\":\"" + fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page") + "\"}}",
+        "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[{\"name\":\"runtime\",\"path\":\"library.rlib\"}]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"search_index_crumb\":true,\"worker_protocol_crumb\":true,\"unit_descriptor_crumb\":true,\"unit_descriptor_schema\":\"" + unit_schema() + "\",\"graph_executable_crumb\":true,\"compiler_record_export_crumb\":true,\"checked_body_counts_crumb\":true,\"captured_source_checks\":true,\"compiler_records\":{\"root\":\"records\",\"digest\":\"" + fingerprint_page(b"sealed") + "\",\"directory\":\"" + fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page") + "\"}}",
     )?
     return Ok(None)
 
@@ -644,6 +668,7 @@ def verify_installation_page(directory: Path) -> Result[None, str]:
             assert decoded.toolchain.worker_protocol_crumb
             assert decoded.toolchain.unit_descriptor_crumb
             assert decoded.toolchain.unit_descriptor_schema == unit_schema()
+            assert decoded.toolchain.captured_source_checks
             assert decoded.toolchain.compiler_record_export_crumb
             assert decoded.toolchain.checked_body_counts_crumb
             assert decoded.toolchain.search_index_crumb
@@ -748,4 +773,36 @@ def verify_installation_check(scratch: Path) -> Result[None, str]:
         Err(_) => pass
     assert read(calls)? == "xxx"
     assert not project.exists()
+    return Ok(None)
+
+
+pub def test_reading_installed_libraries_leaves_no_lease_on_the_catalog() -> Result[None, str]:
+    """
+    `oven bakery gc` and `oven bakery status` read the installed libraries, then collect or measure the home's Bakery,
+    which is also the installation catalog. A lease the read kept would make collection count this command as a reader
+    of the revision before expiry, and keep the expired units' payloads for one more pass.
+    """
+    scratch = scratch_directory()?
+    original = scratch.path().joinpath("producer/runtime.incnlib")
+    write(original, "runtime interface")?
+    record_payload(original, "runtime producer")?
+    stage = scratch.path().joinpath("installation-stage")
+    write_installation(stage, original, "fixture compiler", "installed producer")?
+    _, admission = prepare_installation(stage)?
+    target = scratch.path().joinpath("installation-published")
+    rename(stage.0, target.0).map_err((error) => str(error))?
+    finish_installation(target, admission)?
+    return qualify_generation(target, target, check_catalog_lease)
+
+
+def check_catalog_lease(target: Path, _context: Path) -> Result[None, str]:
+    """
+    A page read leases the catalog revision it selected, and reading the installed libraries ends that lease. The
+    check asks this process's read scope, not the catalog's lease count: other processes on the same home take and
+    end their own leases while this test runs.
+    """
+    assert recall_installation(target)? is not None, "the installation has no admitted page"
+    assert holds_lease(), "a page read held no lease on the catalog revision it selected"
+    assert installed_libraries()? == [target.joinpath("library.rlib")]
+    assert not holds_lease(), "reading the installed libraries kept its lease on the catalog"
     return Ok(None)

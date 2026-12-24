@@ -1,0 +1,84 @@
+pub model Packet[T with Clone]:
+    """Keep the caller's payload in the declaring Loaf's native packet."""
+
+    pub value: T
+
+    pub def answer(self) -> int:
+        """Return the answer selected by the packet's inherent method."""
+        return 2
+
+    pub def payload(self) -> T:
+        """Return a clone of the payload while the packet retains its value."""
+        return self.value.clone()
+
+    @staticmethod
+    pub def slots() -> int:
+        """Return the number of fields in a packet."""
+        return 1
+
+
+@derive(Clone)
+pub model Shelf[T with Clone]:
+    """Keep the caller's payloads in a native list that a method can copy as a whole."""
+
+    items: list[T] = []
+
+    @staticmethod
+    pub def of(value: T) -> Self:
+        """Start a shelf with one payload."""
+        return Shelf[T](items=[value])
+
+    pub def put(mut self, value: T) -> None:
+        """Add a payload."""
+        self.items.append(value)
+
+    pub def copied(self) -> Self:
+        """Return a clone of the shelf while the caller keeps the original."""
+        return self.clone()
+
+    pub def size(self) -> int:
+        """Return the number of payloads."""
+        return len(self.items)
+
+    pub def size_with(self, other: Shelf[T]) -> int:
+        """Return the size of both shelves together, only reading the other one."""
+        return len(self.items) + len(other.items)
+
+    pub def growth(self, other: Shelf[T]) -> int:
+        """Lend the other shelf on to `size_with`, as another method of the same library does."""
+        return self.size_with(other) - len(self.items)
+
+
+pub def number_packet(value: int) -> Packet[int]:
+    """Keep an integer in the producer's packet."""
+    return Packet[int](value=value)
+
+
+pub def duplicate[T with Clone](value: T) -> T:
+    """Clone a value using its declared Clone contract."""
+    return value.clone()
+
+
+pub def forward_duplicate[T](value: T) -> T:
+    """Forward to the same checked generic clone operation."""
+    return duplicate(value)
+
+
+@requires(count: int)
+pub trait Reading[Tag]:
+    """Provide a checked tag and count backed by the implementer's storage."""
+
+    def tag(self) -> Tag: ...
+
+    def current(self) -> int:
+        """Read the implementer's required count field."""
+        return self.count
+
+    def advance(mut self) -> None:
+        """Increment the implementer's required count field."""
+        self.count += 1
+
+
+pub def read_count[T with Reading[int]](value: T) -> int:
+    """Read the count through the applied trait's checked default."""
+    return value.current()

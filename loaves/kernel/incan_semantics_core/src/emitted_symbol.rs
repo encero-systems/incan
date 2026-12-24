@@ -1,9 +1,7 @@
-//! Recoverable RFC 120 projections for linker-visible Incan symbols.
+//! Versioned native symbol names and the field encoding used by checked declaration records.
 //!
-//! This module is deliberately an artifact-inspection boundary. Compiler semantic stages carry
-//! [`CanonicalSymbolId`] directly and must never call the decoder to decide what a source reference means. The
-//! encoder is available to backend emission; the decoder exists so a completed artifact can report which
-//! compiler-owned identity one of its symbols carries without consulting a sidecar.
+//! The native projection describes a stable declaration. The checker still resolves references against its own
+//! declaration records, which also retain authored coordinates.
 
 use std::fmt;
 
@@ -11,17 +9,15 @@ use crate::{
     CanonicalSymbolId, HirSourceSpan, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
-/// Logical projection format named by RFC 120.
-pub const INCAN_SYMBOL_PROJECTION_VERSION: &str = "incan-v1";
+use crate::stable_identity::{DeclarationSignature, StableDeclarationId, StableDeclarationLocation};
 
-/// Rust-identifier-safe carrier prefix for an [`INCAN_SYMBOL_PROJECTION_VERSION`] payload.
-///
-/// Rust identifiers cannot contain `-`, so the logical `incan-v1` spelling is represented as `incan_v1` in the
-/// emitted item name. The remainder is lower-case hexadecimal and therefore survives as one Rust identifier.
-pub const INCAN_SYMBOL_RUST_PREFIX: &str = "__incan_v1_";
+/// Logical projection format for position-independent Incan names.
+pub const INCAN_SYMBOL_PROJECTION_VERSION: &str = "incan-v3";
 
-/// Projection carrying a generated declaration's expansion identity after its source range.
-pub const INCAN_GENERATED_SYMBOL_RUST_PREFIX: &str = "__incan_v2_";
+/// Rust-identifier-safe carrier prefix for the versioned hexadecimal payload.
+pub const INCAN_SYMBOL_RUST_PREFIX: &str = "__incan_v3_";
+
+const CHECKED_IDENTITY_PREFIX: &str = "incan-declaration/1:";
 
 /// Failure to decode a malformed or unsupported Incan symbol payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,25 +51,128 @@ impl fmt::Display for EmittedSymbolDecodeError {
 
 impl std::error::Error for EmittedSymbolDecodeError {}
 
-/// Encode a complete canonical identity, retaining v1 for authored declarations and using v2 for generated ones.
-///
-/// RFC 120 requires this projection to carry the *complete* canonical identity, and the complete identity includes
-/// both the declaring [`SymbolOrigin`] and the declaration span. Two consequences follow that are easier to meet
-/// here, where they are created, than to rediscover downstream. Both are pinned by tests below.
-///
-/// Splitting a module into submodules renames every symbol that moves, even when the public API is unchanged and
-/// every moved item is re-exported under its original path.
-///
-/// More sharply: because the span is a byte offset, a declaration's symbol moves whenever *text above it* moves.
-/// Adding a comment near the top of a file renames the symbols below it. That does not by itself cost a rebuild — a
-/// unit whose semantic digest is unchanged is never rebuilt, so its symbols are never recomputed — but it does mean
-/// that once a unit is rebuilt for any reason, every symbol below the edit is renamed, so every dependent of every
-/// declaration in that file is invalidated rather than only the dependents of what actually changed. A resilience
-/// boundary computed over declarations cannot hold while its projection is anchored to file positions.
-///
-/// The carrier is intentionally self-contained. It is not a hash or a key into compiler state: an artifact observer
-/// can reconstruct the complete identity from this identifier alone.
-pub fn encode_incan_symbol_identity(identity: &CanonicalSymbolId) -> String {
+/// Encode a stable declaration and its checked owners, outermost first.
+pub fn encode_emitted_symbol(identity: &StableDeclarationId) -> String {
+    let mut owners = Vec::new();
+    let mut outermost = identity;
+    while let StableDeclarationLocation::Nested { owner, binding_ordinal } = &outermost.location {
+        owners.push((outermost, *binding_ordinal));
+        outermost = owner;
+    }
+    let mut payload = Vec::new();
+    write_usize(&mut payload, owners.len());
+    encode_component(&mut payload, outermost);
+    for (component, ordinal) in owners.into_iter().rev() {
+        write_u64(&mut payload, u64::from(ordinal));
+        encode_component(&mut payload, component);
+    }
+    format!("{INCAN_SYMBOL_RUST_PREFIX}{}", hex::encode(payload))
+}
+
+/// Encode the part of a stable declaration owned by one declaration record.
+fn encode_component(payload: &mut Vec<u8>, identity: &StableDeclarationId) {
+    payload.push(namespace_tag(identity.namespace));
+    encode_origin(payload, &identity.origin);
+    write_string(payload, &identity.declaration_name);
+    encode_kind(payload, &identity.kind);
+    match &identity.signature {
+        Some(signature) => {
+            payload.push(1);
+            write_string(payload, signature.as_str());
+        }
+        None => payload.push(0),
+    }
+}
+
+/// Decode the native spelling without assigning it any authored source position.
+pub fn decode_emitted_symbol(identifier: &str) -> Result<Option<StableDeclarationId>, EmittedSymbolDecodeError> {
+    let Some(hex) = identifier.strip_prefix(INCAN_SYMBOL_RUST_PREFIX) else {
+        if let Some(version) = identifier.strip_prefix("__incan_v") {
+            let version = version.split('_').next().unwrap_or(version);
+            return Err(EmittedSymbolDecodeError::UnsupportedVersion(format!(
+                "incan-v{version}"
+            )));
+        }
+        return Ok(None);
+    };
+    let bytes = payload_bytes(hex)?;
+    let mut reader = PayloadReader::new(&bytes);
+    let count = reader.usize("owner_count")?;
+    // Even the shortest valid component occupies more than one byte. Reject an unbounded allocation or loop.
+    if count > reader.remaining().len() / 8 {
+        return Err(EmittedSymbolDecodeError::InvalidPayload("owner_count"));
+    }
+    let mut identity = decode_component(&mut reader, StableDeclarationLocation::ModuleLevel)?;
+    for _ in 0..count {
+        let binding_ordinal =
+            u32::try_from(reader.u64("binding_ordinal")?).map_err(|_| EmittedSymbolDecodeError::IntegerOverflow)?;
+        let location = StableDeclarationLocation::Nested {
+            owner: Box::new(identity),
+            binding_ordinal,
+        };
+        identity = decode_component(&mut reader, location)?;
+    }
+    if !reader.remaining().is_empty() {
+        return Err(EmittedSymbolDecodeError::TrailingPayload);
+    }
+    Ok(Some(identity))
+}
+
+/// Decode one declaration in the owner's lexical chain, including its checked overload discriminator.
+fn decode_component(
+    reader: &mut PayloadReader<'_>,
+    location: StableDeclarationLocation,
+) -> Result<StableDeclarationId, EmittedSymbolDecodeError> {
+    let namespace = decode_namespace(reader.byte("namespace")?)?;
+    let origin = decode_origin(reader)?;
+    let declaration_name = reader.string("declaration_name")?;
+    let kind = decode_kind(reader)?;
+    let signature = match reader.byte("signature_presence")? {
+        0 => None,
+        1 => Some(DeclarationSignature::from_wire(reader.string("signature")?)),
+        _ => return Err(EmittedSymbolDecodeError::InvalidPayload("signature_presence")),
+    };
+    Ok(StableDeclarationId {
+        namespace,
+        origin,
+        declaration_name,
+        kind,
+        location,
+        signature,
+    })
+}
+
+/// Recover a native declaration from one exact identifier component of a demangled symbol.
+pub fn decode_incan_identity_from_demangled_symbol(
+    demangled: &str,
+) -> Result<Option<StableDeclarationId>, EmittedSymbolDecodeError> {
+    let candidate = demangled
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .find(|component| component.starts_with("__incan_v"));
+    candidate.map_or(Ok(None), decode_emitted_symbol)
+}
+
+/// Carry a positioned declaration in a checked record field whose schema stores that field as text.
+pub fn encode_checked_declaration_identity(identity: &CanonicalSymbolId) -> String {
+    format!(
+        "{CHECKED_IDENTITY_PREFIX}{}",
+        hex::encode(encode_checked_declaration_bytes(identity))
+    )
+}
+
+/// Key a checked metadata property using the spelling shipped for callable outcomes and default documentation.
+/// Existing Loaves use these prefixes as Crumb property names. Native symbols have their own projection.
+pub fn encode_checked_declaration_property(identity: &CanonicalSymbolId) -> String {
+    let prefix = if identity.declaration_span.expansion.is_some() {
+        "__incan_v2_"
+    } else {
+        "__incan_v1_"
+    };
+    format!("{prefix}{}", hex::encode(encode_checked_declaration_bytes(identity)))
+}
+
+/// Encode the complete checked declaration identity for a binary field using the same domain as the text form.
+pub fn encode_checked_declaration_bytes(identity: &CanonicalSymbolId) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.push(namespace_tag(identity.namespace));
     encode_origin(&mut payload, &identity.origin);
@@ -88,56 +187,24 @@ pub fn encode_incan_symbol_identity(identity: &CanonicalSymbolId) -> String {
     }
     write_usize(&mut payload, identity.declaration_span.start);
     write_usize(&mut payload, identity.declaration_span.end);
-    let prefix = if let Some(expansion) = identity.declaration_span.expansion {
+    if let Some(expansion) = identity.declaration_span.expansion {
         payload.extend_from_slice(&expansion);
-        INCAN_GENERATED_SYMBOL_RUST_PREFIX
-    } else {
-        INCAN_SYMBOL_RUST_PREFIX
-    };
-    let mut emitted = String::with_capacity(prefix.len() + payload.len() * 2);
-    emitted.push_str(prefix);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in payload {
-        emitted.push(char::from(HEX[usize::from(byte >> 4)]));
-        emitted.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    emitted
+    payload
 }
 
-/// Decode one exact Rust identifier when it carries an Incan projection.
-///
-/// An identifier without any Incan marker is a runtime, host, interop, or otherwise non-Incan symbol and returns
-/// `Ok(None)`. A marker for another `incan-vN` version is reported rather than guessed.
-pub fn decode_incan_symbol_identity(identifier: &str) -> Result<Option<CanonicalSymbolId>, EmittedSymbolDecodeError> {
-    let generated = identifier.starts_with(INCAN_GENERATED_SYMBOL_RUST_PREFIX);
-    let Some(hex) = identifier.strip_prefix(if generated {
-        INCAN_GENERATED_SYMBOL_RUST_PREFIX
-    } else {
-        INCAN_SYMBOL_RUST_PREFIX
-    }) else {
-        if let Some(version) = identifier.strip_prefix("__incan_v") {
-            let version = version.split('_').next().unwrap_or(version);
-            return Err(EmittedSymbolDecodeError::UnsupportedVersion(format!(
-                "incan-v{version}"
-            )));
-        }
+/// Read the checked declaration record's own provenance. Native names cannot supply that provenance.
+pub fn decode_checked_declaration_identity(field: &str) -> Result<Option<CanonicalSymbolId>, EmittedSymbolDecodeError> {
+    let Some(hex) = field.strip_prefix(CHECKED_IDENTITY_PREFIX) else {
         return Ok(None);
     };
-    if hex.is_empty() || hex.len() % 2 != 0 {
-        return Err(EmittedSymbolDecodeError::InvalidHex);
-    }
-    let bytes = hex
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = decode_hex_digit(pair[0])?;
-            let low = decode_hex_digit(pair[1])?;
-            Ok((high << 4) | low)
-        })
-        .collect::<Result<Vec<_>, EmittedSymbolDecodeError>>()?;
-    let mut reader = PayloadReader::new(&bytes);
+    let bytes = payload_bytes(hex)?;
+    decode_checked_declaration_bytes(&bytes).map(Some)
+}
+
+/// Read one exact binary checked declaration identity and its authored provenance.
+pub fn decode_checked_declaration_bytes(bytes: &[u8]) -> Result<CanonicalSymbolId, EmittedSymbolDecodeError> {
+    let mut reader = PayloadReader::new(bytes);
     let namespace = decode_namespace(reader.byte("namespace")?)?;
     let origin = decode_origin(&mut reader)?;
     let declaration_name = reader.string("declaration_name")?;
@@ -151,7 +218,7 @@ pub fn decode_incan_symbol_identity(identifier: &str) -> Result<Option<Canonical
         reader.usize("declaration_span.start")?,
         reader.usize("declaration_span.end")?,
     );
-    if generated {
+    if !reader.remaining().is_empty() {
         let expansion = reader
             .take(32, "declaration_span.expansion")?
             .try_into()
@@ -161,29 +228,31 @@ pub fn decode_incan_symbol_identity(identifier: &str) -> Result<Option<Canonical
     if !reader.remaining().is_empty() {
         return Err(EmittedSymbolDecodeError::TrailingPayload);
     }
-    Ok(Some(CanonicalSymbolId {
+    Ok(CanonicalSymbolId {
         namespace,
         origin,
         declaration_name,
         kind,
         scope_discriminant,
         declaration_span,
-    }))
+    })
 }
 
-/// Recover the first exact Incan identifier embedded in a demangled native symbol.
-///
-/// Rust v0 demangling renders path components separated by punctuation. Scanning only the identifier alphabet keeps
-/// the decoder independent of crate names and generic suffixes while refusing to reinterpret arbitrary frame text.
-pub fn decode_incan_identity_from_demangled_symbol(
-    demangled: &str,
-) -> Result<Option<CanonicalSymbolId>, EmittedSymbolDecodeError> {
-    // A marker embedded in a host-owned token is ordinary host text, not Incan provenance. Only an entire
-    // demangled identifier component whose first bytes are the reserved marker can carry the contract.
-    let candidate = demangled
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .find(|component| component.starts_with("__incan_v"));
-    candidate.map_or(Ok(None), decode_incan_symbol_identity)
+/// Decode an exact lowercase hexadecimal payload shared by the two boundaries.
+fn payload_bytes(hex: &str) -> Result<Vec<u8>, EmittedSymbolDecodeError> {
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return Err(EmittedSymbolDecodeError::InvalidHex);
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = decode_hex_digit(pair[0])?;
+            let low = decode_hex_digit(pair[1])?;
+            Ok((high << 4) | low)
+        })
+        .collect()
 }
 
 /// Encode one canonical symbol namespace as its stable payload tag.
@@ -195,7 +264,7 @@ fn namespace_tag(namespace: SymbolNamespace) -> u8 {
     }
 }
 
-/// Decode one stable namespace tag, rejecting values outside the v1 contract.
+/// Decode one stable namespace tag, rejecting values outside the declared encoding.
 fn decode_namespace(tag: u8) -> Result<SymbolNamespace, EmittedSymbolDecodeError> {
     match tag {
         0 => Ok(SymbolNamespace::OrdinaryLexical),
@@ -370,13 +439,18 @@ impl<'a> PayloadReader<'a> {
         Ok(self.take(1, field)?[0])
     }
 
-    /// Consume one fixed-width integer and convert it to the host index type.
-    fn usize(&mut self, field: &'static str) -> Result<usize, EmittedSymbolDecodeError> {
-        let bytes: [u8; 8] = self
+    /// Consume one fixed-width integer.
+    fn u64(&mut self, field: &'static str) -> Result<u64, EmittedSymbolDecodeError> {
+        let bytes = self
             .take(8, field)?
             .try_into()
             .map_err(|_| EmittedSymbolDecodeError::InvalidPayload(field))?;
-        usize::try_from(u64::from_be_bytes(bytes)).map_err(|_| EmittedSymbolDecodeError::IntegerOverflow)
+        Ok(u64::from_be_bytes(bytes))
+    }
+
+    /// Convert one fixed-width integer to the host index type.
+    fn usize(&mut self, field: &'static str) -> Result<usize, EmittedSymbolDecodeError> {
+        usize::try_from(self.u64(field)?).map_err(|_| EmittedSymbolDecodeError::IntegerOverflow)
     }
 
     /// Consume one length-prefixed UTF-8 string.
@@ -407,11 +481,19 @@ mod tests {
     #![deny(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        CanonicalSymbolId, EmittedSymbolDecodeError, HirSourceSpan, INCAN_GENERATED_SYMBOL_RUST_PREFIX,
-        INCAN_SYMBOL_RUST_PREFIX, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-        decode_incan_identity_from_demangled_symbol, decode_incan_symbol_identity, encode_incan_symbol_identity,
+        CanonicalSymbolId, DeclarationSignature, EmittedSymbolDecodeError, HirSourceSpan, INCAN_SYMBOL_RUST_PREFIX,
+        ScopeDiscriminant, SemanticSourceTargetKind, StableDeclarationId, SymbolNamespace, SymbolOrigin,
+        decode_checked_declaration_identity, decode_emitted_symbol, decode_incan_identity_from_demangled_symbol,
+        encode_checked_declaration_identity, encode_checked_declaration_property, encode_emitted_symbol,
     };
+    use crate::stable_identity::StableDeclarationContext;
 
+    /// Project a fixture without owner context when it is a module-level declaration.
+    fn module_identity(identity: &CanonicalSymbolId) -> Result<StableDeclarationId, &'static str> {
+        StableDeclarationId::from_canonical(identity, None, None).ok_or("missing module identity")
+    }
+
+    /// Exercise each origin, namespace and declaration-kind tag with valid UTF-8.
     fn identities() -> Vec<CanonicalSymbolId> {
         let kinds = [
             SemanticSourceTargetKind::Function,
@@ -465,127 +547,115 @@ mod tests {
             .collect()
     }
 
+    /// The checked record retains authored provenance independently of the bytes the native symbol carries.
     #[test]
-    fn incan_v1_round_trips_every_canonical_identity_variant() -> Result<(), Box<dyn std::error::Error>> {
-        for identity in identities() {
-            let emitted = encode_incan_symbol_identity(&identity);
+    fn emitted_symbol_and_checked_record_round_trip_each_variant() -> Result<(), Box<dyn std::error::Error>> {
+        let owner = CanonicalSymbolId::module_declaration(
+            vec!["app".into()],
+            "owner",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(0, 1000),
+        );
+        let owner = module_identity(&owner)?;
+        for mut canonical in identities() {
+            let authored_property = encode_checked_declaration_property(&canonical);
+            assert!(authored_property.starts_with("__incan_v1_"));
+            canonical.declaration_span = canonical.declaration_span.with_expansion(Some([7; 32]));
+            let retained = encode_checked_declaration_identity(&canonical);
+            assert_eq!(decode_checked_declaration_identity(&retained)?, Some(canonical.clone()));
+            let generated_property = encode_checked_declaration_property(&canonical);
+            assert_eq!(
+                generated_property.strip_prefix("__incan_v2_"),
+                retained.strip_prefix(super::CHECKED_IDENTITY_PREFIX),
+            );
+            assert!(
+                generated_property
+                    .chars()
+                    .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+            );
+            let stable = StableDeclarationId::from_canonical(
+                &canonical,
+                Some(DeclarationSignature::from_wire("signature:checked".into())),
+                Some(StableDeclarationContext {
+                    owner: owner.clone(),
+                    binding_ordinal: 3,
+                }),
+            )
+            .ok_or("missing owned identity")?;
+            let emitted = encode_emitted_symbol(&stable);
             assert!(emitted.starts_with(INCAN_SYMBOL_RUST_PREFIX));
             assert!(emitted.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric()));
-            assert_eq!(decode_incan_symbol_identity(&emitted)?, Some(identity.clone()));
-            let mut generated = identity;
-            generated.declaration_span = generated.declaration_span.with_expansion(Some([7; 32]));
-            let expanded = encode_incan_symbol_identity(&generated);
-            assert_ne!(emitted, expanded);
-            assert!(expanded.starts_with(INCAN_GENERATED_SYMBOL_RUST_PREFIX));
-            assert_eq!(decode_incan_symbol_identity(&expanded)?, Some(generated));
+            assert_eq!(decode_emitted_symbol(&emitted)?, Some(stable));
         }
         Ok(())
     }
 
+    /// A declaration can change authored position while keeping the same native spelling.
     #[test]
-    fn inserting_a_line_above_a_declaration_changes_its_emitted_symbol() -> Result<(), Box<dyn std::error::Error>> {
-        let unchanged = |span| {
+    fn inserting_a_line_above_a_declaration_keeps_its_emitted_symbol() -> Result<(), Box<dyn std::error::Error>> {
+        let identity = |module: &str, span| {
             CanonicalSymbolId::module_declaration(
-                vec!["shapes".to_string()],
+                vec![module.to_string()],
                 "area",
                 SemanticSourceTargetKind::Function,
                 span,
             )
         };
-        let before = unchanged(crate::HirSourceSpan::new(100, 160));
-        let after = unchanged(crate::HirSourceSpan::new(101, 161));
-
-        // The two identities differ in nothing but where the declaration sits in its file, which is what adding a
-        // comment or a blank line above it does. RFC 120 requires the projection to carry the complete canonical
-        // identity, and the complete identity includes the provenance anchor, so the symbol moves with the text.
-        assert_ne!(
-            encode_incan_symbol_identity(&before),
-            encode_incan_symbol_identity(&after),
-            "a declaration's emitted symbol currently moves when text above it moves"
-        );
+        let before = identity("shapes", HirSourceSpan::new(100, 160));
+        let after = identity("shapes", HirSourceSpan::new(101, 161));
+        let moved_to_module = identity("details", before.declaration_span);
+        assert_ne!(before, after);
+        let before = encode_emitted_symbol(&module_identity(&before)?);
+        assert_eq!(before, encode_emitted_symbol(&module_identity(&after)?));
+        assert_ne!(before, encode_emitted_symbol(&module_identity(&moved_to_module)?));
         Ok(())
     }
 
+    /// Artifact inspection identifies exact Incan identifiers inside rustc's demangled path.
     #[test]
-    fn moving_a_declaration_into_a_submodule_changes_its_emitted_symbol() -> Result<(), Box<dyn std::error::Error>> {
-        let span = crate::HirSourceSpan::new(0, 1);
-        let before = CanonicalSymbolId::module_declaration(
-            vec!["shapes".to_string()],
-            "area",
+    fn emitted_symbol_observer_requires_an_exact_path_component() -> Result<(), Box<dyn std::error::Error>> {
+        let identity = CanonicalSymbolId::module_declaration(
+            vec!["fixture".into()],
+            "item",
             SemanticSourceTargetKind::Function,
-            span,
+            HirSourceSpan::new(0, 0),
         );
-        let after = CanonicalSymbolId::module_declaration(
-            vec!["shapes".to_string(), "detail".to_string()],
-            "area",
-            SemanticSourceTargetKind::Function,
-            span,
-        );
-
-        assert_ne!(
-            encode_incan_symbol_identity(&before),
-            encode_incan_symbol_identity(&after),
-            "a declaration's emitted symbol must name the module that declares it"
-        );
-        let decoded = decode_incan_symbol_identity(&encode_incan_symbol_identity(&after))?
-            .ok_or("an identity this crate encoded must decode as an Incan symbol")?;
+        let stable = module_identity(&identity)?;
+        let emitted = encode_emitted_symbol(&stable);
         assert_eq!(
-            decoded.module_path(),
-            Some(["shapes".to_string(), "detail".to_string()].as_slice()),
-            "and the moved declaration must decode back to the module it moved into"
+            decode_incan_identity_from_demangled_symbol(&format!("fixture::{emitted}::<u64>"))?,
+            Some(stable)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn demangled_observer_classifies_non_incan_symbols_without_guessing() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            decode_incan_identity_from_demangled_symbol(&format!("host{emitted}"))?,
+            None
+        );
         assert_eq!(
             decode_incan_identity_from_demangled_symbol("std::panicking::begin_panic")?,
             None
         );
-        assert_eq!(
-            decode_incan_identity_from_demangled_symbol("host_bridge::invoke")?,
-            None
-        );
-        assert_eq!(decode_incan_identity_from_demangled_symbol("rust::ffi::adapter")?, None);
         Ok(())
     }
 
+    /// The positioned native formats are no longer accepted and malformed new payloads fail closed.
     #[test]
-    fn demangled_observer_extracts_one_exact_path_component() -> Result<(), Box<dyn std::error::Error>> {
-        let identity = identities().remove(0);
-        let emitted = encode_incan_symbol_identity(&identity);
-        let demangled = format!("fixture::{emitted}::<u64>");
-        assert_eq!(decode_incan_identity_from_demangled_symbol(&demangled)?, Some(identity));
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_or_unknown_markers_fail_closed() {
+    fn emitted_symbol_rejects_malformed_and_retired_formats() {
+        for version in [1, 2] {
+            assert_eq!(
+                decode_emitted_symbol(&format!("__incan_v{version}_00")),
+                Err(EmittedSymbolDecodeError::UnsupportedVersion(format!(
+                    "incan-v{version}"
+                )))
+            );
+        }
         assert_eq!(
-            decode_incan_symbol_identity("__incan_v3_00"),
-            Err(EmittedSymbolDecodeError::UnsupportedVersion("incan-v3".to_string()))
-        );
-        assert_eq!(
-            decode_incan_symbol_identity("__incan_v1_0g"),
+            decode_emitted_symbol("__incan_v3_0g"),
             Err(EmittedSymbolDecodeError::InvalidHex)
         );
-        assert_eq!(decode_incan_symbol_identity("ordinary_function"), Ok(None));
-        let valid = encode_incan_symbol_identity(&identities().remove(0));
-        assert_eq!(
-            decode_incan_identity_from_demangled_symbol(&format!("host{valid}")),
-            Ok(None)
-        );
-    }
-
-    #[test]
-    fn advertised_collection_count_is_bounded_by_remaining_payload() {
-        // namespace, module origin, then an impossible module-path item count with no item bytes.
-        let malformed = "__incan_v1_0000ffffffffffffffff";
+        assert_eq!(decode_emitted_symbol("ordinary_function"), Ok(None));
         assert!(matches!(
-            decode_incan_symbol_identity(malformed),
-            Err(EmittedSymbolDecodeError::InvalidPayload("origin.module"))
-                | Err(EmittedSymbolDecodeError::IntegerOverflow)
+            decode_emitted_symbol("__incan_v3_ffffffffffffffff"),
+            Err(EmittedSymbolDecodeError::InvalidPayload("owner_count") | EmittedSymbolDecodeError::IntegerOverflow)
         ));
     }
 }

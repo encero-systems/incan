@@ -1,3 +1,5 @@
+"""Byte-indexed glob matching for filesystem basenames and standalone values."""
+
 model _GlobRange:
     """
     Inclusive character range inside a bracket class.
@@ -42,8 +44,7 @@ enum _GlobPart:
     """
     Tokenized glob pattern item.
 
-    Matching operates over this DSL instead of re-reading raw pattern text in every recursive step. That keeps star
-    backtracking separate from class parsing.
+    The matcher advances over these parts without parsing the raw pattern during a star retry.
     """
 
     Star
@@ -77,7 +78,7 @@ pub def matches(value: str, pattern: str) -> bool:
     Example:
         `matches("routes/users.incn", "routes/*.incn")`
     """
-    return _glob_match_parts(value, _parse_glob(pattern), 0, 0)
+    return _glob_match_parts(value, _parse_glob(pattern))
 
 
 pub def filter_matches(values: list[str], pattern: str) -> list[str]:
@@ -94,7 +95,8 @@ pub def filter_matches(values: list[str], pattern: str) -> list[str]:
     Example:
         `filter_matches(["api/users", "docs/readme"], "api/*")`
     """
-    return [value for value in values if matches(value, pattern)]
+    parts = _parse_glob(pattern)
+    return [value for value in values if _glob_match_parts(value, parts)]
 
 
 def _char_at(value: str, index: int) -> str:
@@ -206,51 +208,48 @@ def _starts_class_range(pattern: str, index: int) -> bool:
     return _char_at(pattern, index + 1) == "-" and _char_at(pattern, index + 2) != "]"
 
 
-def _glob_match_parts(name: str, parts: list[_GlobPart], name_index: int, part_index: int) -> bool:
-    """
-    Match parsed parts from a given input and pattern position.
+def _glob_match_parts(name: str, parts: Borrowed[list[_GlobPart]]) -> bool:
+    """Match the parsed pattern, retrying only the suffix after the latest star."""
+    mut name_pos = 0
+    mut part_pos = 0
+    mut star_suffix = -1
+    mut star_end = 0
+    while true:
+        if part_pos == len(parts):
+            if name_pos == len(name):
+                return true
+        else:
+            part = parts[part_pos]
+            match part:
+                _GlobPart.Star =>
+                    part_pos += 1
+                    if part_pos == len(parts):
+                        return true
+                    star_suffix = part_pos
+                    star_end = name_pos
+                    continue
+                _ =>
+                    if name_pos < len(name) and _matches_character(part, name, name_pos):
+                        name_pos += 1
+                        part_pos += 1
+                        continue
 
-    `Star` delegates to `_glob_star_match()` because it may need to try multiple input suffixes. All other parts consume
-    at most one input character and advance linearly.
-    """
-    mut name_pos = name_index.clone()
-    mut part_pos = part_index.clone()
-    while part_pos < len(parts):
-        part = parts[part_pos]
-        match part:
-            case _GlobPart.Star:
-                return _glob_star_match(name, parts, name_pos, part_pos)
-            case _GlobPart.AnyChar:
-                if name_pos >= len(name):
-                    return false
-                name_pos += 1
-                part_pos += 1
-            case _GlobPart.Literal(expected):
-                if name_pos >= len(name) or _char_at(name, name_pos) != expected:
-                    return false
-                name_pos += 1
-                part_pos += 1
-            case _GlobPart.CharClass(spec):
-                if name_pos >= len(name) or not _class_contains(spec, _char_at(name, name_pos)):
-                    return false
-                name_pos += 1
-                part_pos += 1
-    return name_pos == len(name)
-
-
-def _glob_star_match(name: str, parts: list[_GlobPart], name_pos: int, part_pos: int) -> bool:
-    """
-    Match a `*` part by trying every remaining input suffix.
-
-    A trailing star succeeds immediately; otherwise the matcher recurses at each possible split point until the rest of
-    the pattern matches.
-    """
-    if part_pos + 1 == len(parts):
-        return true
-    for scan in range(name_pos..len(name) + 1):
-        if _glob_match_parts(name, parts, scan, part_pos + 1):
-            return true
+        # A later star can consume everything an earlier retry could leave for it.
+        if star_suffix < 0 or star_end == len(name):
+            return false
+        star_end += 1
+        name_pos = star_end
+        part_pos = star_suffix
     return false
+
+
+def _matches_character(part: _GlobPart, name: str, position: int) -> bool:
+    """Test one available character against a non-star token."""
+    match part:
+        _GlobPart.AnyChar => return true
+        _GlobPart.Literal(expected) => return _char_at(name, position) == expected
+        _GlobPart.CharClass(spec) => return _class_contains(spec, _char_at(name, position))
+        _GlobPart.Star => return false
 
 
 def _class_contains(spec: _GlobClass, ch: str) -> bool:

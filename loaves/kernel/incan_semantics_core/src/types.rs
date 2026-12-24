@@ -13,6 +13,56 @@ use serde::{Deserialize, Serialize};
 
 use crate::facts::CanonicalSymbolId;
 
+/// Compiler-only generic wrapper that retains a signature in owned, read-only callable storage.
+pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
+
+/// Compiler-only storage for an owned callback whose environment retains a loan.
+pub const BORROWING_CALLABLE_STORAGE: &str = "<borrowing-callable>";
+
+/// Native owned callback storage without a Send or Sync promise.
+pub const NATIVE_LOCAL_CALLABLE_STORAGE: &str = "<native-local-callable>";
+/// Native callback storage requiring Send without promising Sync.
+pub const NATIVE_SEND_CALLABLE_STORAGE: &str = "<native-send-callable>";
+/// Native callback storage requiring Sync without promising Send.
+pub const NATIVE_SYNC_CALLABLE_STORAGE: &str = "<native-sync-callable>";
+/// Native callback storage requiring both Send and Sync.
+pub const NATIVE_SEND_SYNC_CALLABLE_STORAGE: &str = "<native-send-sync-callable>";
+
+/// Select the exact native callable object contract; absent auto traits keep a local environment.
+pub fn native_callable_storage(send: bool, sync: bool) -> &'static str {
+    match (send, sync) {
+        (false, false) => NATIVE_LOCAL_CALLABLE_STORAGE,
+        (true, false) => NATIVE_SEND_CALLABLE_STORAGE,
+        (false, true) => NATIVE_SYNC_CALLABLE_STORAGE,
+        (true, true) => NATIVE_SEND_SYNC_CALLABLE_STORAGE,
+    }
+}
+
+/// Read the auto traits of an explicitly native callback object, preserving ordinary callable view storage.
+pub fn native_callable_auto_traits(storage: &str) -> Option<(bool, bool)> {
+    match storage {
+        NATIVE_LOCAL_CALLABLE_STORAGE => Some((false, false)),
+        NATIVE_SEND_CALLABLE_STORAGE => Some((true, false)),
+        NATIVE_SYNC_CALLABLE_STORAGE => Some((false, true)),
+        NATIVE_SEND_SYNC_CALLABLE_STORAGE => Some((true, true)),
+        _ => None,
+    }
+}
+
+/// Recognize compiler-owned callable constructors before any native display parsing.
+pub fn is_callable_storage(storage: &str) -> bool {
+    matches!(
+        storage,
+        OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | BORROWING_CALLABLE_STORAGE
+    ) || native_callable_auto_traits(storage).is_some()
+}
+
+/// A checked stored callable whose invocation requires mutable access.
+pub const MUTABLE_CALLABLE_STORAGE: &str = "<mutable-callable>";
+
+/// Native presence carries one omittable erased-call input. An authored Option remains an ordinary argument type.
+pub const OPTIONAL_CALLABLE_INPUT: &str = "<callable-optional>";
+
 /// Read the arity of a Rust tuple type spelling, or `None` when the shape cannot be established.
 ///
 /// This is the single place the compiler decides whether an interop value is destructurable, shared by the
@@ -118,7 +168,69 @@ pub enum IncanType {
     /// Canonical checked source trait represented by a type token; it has no standalone runtime storage.
     ///
     /// Appended so every earlier serialized discriminant remains unchanged.
-    Trait(CanonicalSymbolId),
+    Trait(TraitTokenIdentity),
+}
+
+/// The canonical identity of a source trait retained only inside a type token.
+///
+/// A token can pass through checking, Body IR and native layout readers. They share its immutable identity and
+/// serialize the original canonical value where a type record carries it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraitTokenIdentity(std::sync::Arc<CanonicalSymbolId>);
+
+impl From<CanonicalSymbolId> for TraitTokenIdentity {
+    /// Move the checker-selected identity into the storage shared by its token readers.
+    fn from(identity: CanonicalSymbolId) -> Self {
+        Self(std::sync::Arc::new(identity))
+    }
+}
+
+impl std::ops::Deref for TraitTokenIdentity {
+    type Target = CanonicalSymbolId;
+
+    /// Borrow the exact checked declaration without recomputing its provenance.
+    fn deref(&self) -> &CanonicalSymbolId {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TraitTokenIdentity {
+    /// Keep diagnostic rendering identical to the canonical identity.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.0.as_ref(), formatter)
+    }
+}
+
+impl Serialize for TraitTokenIdentity {
+    /// Persist the canonical identity in the ordinary type-token variant.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TraitTokenIdentity {
+    /// Restore the same canonical identity carried by a checked type token.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        CanonicalSymbolId::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl IncanType {
+    /// Whether calls through this stored view need exclusive access to its environment.
+    pub fn stored_callable_requires_mut(&self) -> bool {
+        matches!(self, Self::Generic { base, .. } if base == MUTABLE_CALLABLE_STORAGE)
+    }
+
+    /// Read the signature of a stored callable without replacing the type of its place.
+    pub fn callable_view_signature(&self) -> &Self {
+        if let Self::Generic { base, args } = self
+            && is_callable_storage(base)
+            && let [signature] = args.as_slice()
+        {
+            return signature;
+        }
+        self
+    }
 }
 
 /// Physical Rust storage of compiler-owned builtin values. These paths identify the existing native ABI, not a
@@ -230,6 +342,7 @@ pub fn substitute_type_parameters<'a>(
             .ok_or(name.as_str()),
         IncanType::Ref(inner) => Ok(IncanType::Ref(Box::new(close(inner)?))),
         IncanType::RefMut(inner) => Ok(IncanType::RefMut(Box::new(close(inner)?))),
+        IncanType::TypeToken(inner) => Ok(IncanType::TypeToken(Box::new(close(inner)?))),
         IncanType::NativeArray { element, length } => Ok(native_array_type(close(element)?, *length)),
         IncanType::Generic { base, args } => {
             Ok(generic(base.clone(), args.iter().map(close).collect::<Result<_, _>>()?))
@@ -345,7 +458,8 @@ impl IncanType {
             | Self::Primitive(IncanPrimitiveType::Bool | IncanPrimitiveType::Unit)
             | Self::Decimal { .. }
             | Self::NativePointer { .. }
-            | Self::NativeCChar => AbiV0Ownership::CopyOrTrivial,
+            | Self::NativeCChar
+            | Self::TypeToken(_) => AbiV0Ownership::CopyOrTrivial,
             Self::Ref(_) => AbiV0Ownership::Borrowed,
             Self::RefMut(_) => AbiV0Ownership::MutBorrowed,
             Self::Never | Self::TypeVar(_) | Self::SelfType | Self::Infer | Self::Unknown | Self::Unsupported(_) => {
@@ -420,8 +534,9 @@ impl IncanType {
     }
 
     /// Whether MIR lowering gives an inferred shared input of this checked type a shared executable form: a named
-    /// model, class, enum or native nominal, and an instantiated native item such as `Mutex[int]`, borrow as a nominal
-    /// reference. Text, collections, tuples, Option and Result use references to their native carriers.
+    /// model, class, enum or native nominal, an instantiated one such as `Bin[int]`, and an instantiated native item
+    /// such as `Mutex[int]`, borrow as a nominal reference. Text, collections, tuples, Option and Result use references
+    /// to their native carriers.
     ///
     /// The frontend borrows an input of a callable nothing outside its module can name only at these types, because
     /// lowering materializes that input's owned uses through these forms. Every other type keeps its by-value input
@@ -430,7 +545,12 @@ impl IncanType {
         match self {
             Self::Named(_) => true,
             Self::Tuple(_) => true,
-            Self::Generic { base, .. } if crate::body_ir::rust_item_identity(base).is_some() => true,
+            Self::Generic { base, .. }
+                if base.starts_with(crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+                    || crate::body_ir::rust_item_identity(base).is_some() =>
+            {
+                true
+            }
             Self::Primitive(primitive) => matches!(primitive, IncanPrimitiveType::Str | IncanPrimitiveType::Bytes),
             _ => matches!(
                 self.collection(),
@@ -444,6 +564,25 @@ impl IncanType {
                 ))
             ),
         }
+    }
+
+    /// Whether an instance lends a value whose declared type is a plain type parameter that this type closes: a type
+    /// with a shared executable form that is not Copy. A Copy scalar is cheaper by value, and callable storage, an
+    /// iterator, a reference and a frozen carrier have no shared form of their own.
+    ///
+    /// The frontend settles a call into a generic callable by this rule, and lowering closes the callable's instance by
+    /// it, so both agree on the arguments the call lends.
+    pub fn lends_as_type_argument(&self) -> bool {
+        self.has_shared_executable_form() && !self.abi_v0_facts().ownership.is_trivially_copy()
+    }
+
+    /// Whether a local can be lent a value of this type that something else keeps, such as a loop item or a payload: a
+    /// type an instance lends ([`Self::lends_as_type_argument`]) that isn't a Rust item. A Rust item can change behind
+    /// a shared reference while the local is still read, so such a local keeps its own copy.
+    pub fn lends_in_place(&self) -> bool {
+        self.lends_as_type_argument()
+            && !matches!(self, Self::Named(path) | Self::Generic { base: path, .. }
+                if crate::body_ir::rust_item_identity(path).is_some())
     }
 
     /// Whether a static literal may be stored in this primitive carrier, alone or as a collection element. Body IR's
@@ -871,6 +1010,39 @@ mod tests {
         assert_eq!(interop.identity.canonical, "rust::rubato::Fft");
         assert_eq!(interop.representation, AbiV0Representation::RustInterop);
         assert_eq!(interop.reserved, AbiV0ReservedFacts::default());
+    }
+
+    /// Text, collections, tuples and nominals, an instantiated one included, are lent as a type argument. A Copy scalar
+    /// is not, nor is a type without a shared form: a generator, a reference and an open parameter.
+    #[test]
+    fn a_type_argument_is_lent_only_in_a_shared_form() {
+        let int = || IncanType::Primitive(IncanPrimitiveType::Int);
+        let applied = |base: &str| super::generic(base.to_string(), vec![int()]);
+        let model = format!("{}model_3_617070_3_42696e", crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX);
+        for lent in [
+            IncanType::Primitive(IncanPrimitiveType::Str),
+            IncanType::Primitive(IncanPrimitiveType::Bytes),
+            applied("List"),
+            super::generic("Dict".to_string(), vec![int(), int()]),
+            applied("Set"),
+            applied("Option"),
+            IncanType::Tuple(vec![int(), int()]),
+            IncanType::Named("Held".to_string()),
+            applied(&model),
+        ] {
+            assert!(
+                lent.has_shared_executable_form() && lent.lends_as_type_argument(),
+                "{lent}"
+            );
+        }
+        for kept in [
+            int(),
+            applied("Generator"),
+            IncanType::Ref(Box::new(applied("List"))),
+            IncanType::TypeVar("T".to_string()),
+        ] {
+            assert!(!kept.lends_as_type_argument(), "{kept}");
+        }
     }
 }
 

@@ -6,13 +6,95 @@ use super::{
     PartialProjectionInfo, QualifiedTypeReferenceInfo, ResolvedType, Span, Visibility,
 };
 
+type AdopterLocation = (
+    Option<incan_semantics_core::ScopeDiscriminant>,
+    incan_semantics_core::HirSourceSpan,
+);
+
+/// Exact checked adopter/default lookups built when the nominal scope is published.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AdoptedDefaults {
+    slots: HashMap<CanonicalSymbolId, HashMap<String, Option<CanonicalSymbolId>>>,
+    locations: HashMap<incan_semantics_core::SymbolOrigin, HashMap<AdopterLocation, Option<CanonicalSymbolId>>>,
+}
+
+impl AdoptedDefaults {
+    /// Index only named adopter rows and preserve conflicting defaults as explicit refusals for a member.
+    pub(super) fn from_checked(
+        adoptions: &HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
+        types: &dyn incan_semantics_core::body_ir::NominalLookup,
+        defaults: &HashSet<CanonicalSymbolId>,
+    ) -> Self {
+        let mut index = Self::default();
+        for (name, adoptions) in adoptions {
+            let Some(owner) = types.binding(name) else { continue };
+            let location = (owner.scope_discriminant, owner.declaration_span);
+            Self::retain_unique(
+                index.locations.entry(owner.origin.clone()).or_default().entry(location),
+                owner,
+            );
+            let slots = index.slots.entry(owner.clone()).or_default();
+            for method in adoptions.iter().filter_map(|row| row.methods.as_ref()).flatten() {
+                if defaults.contains(method) {
+                    Self::retain_unique(slots.entry(method.declaration_name.clone()), method);
+                }
+            }
+        }
+        index
+    }
+
+    /// Keep a unique declaration for one key. Once a key conflicts, later repetitions cannot choose a winner.
+    fn retain_unique<K>(
+        slot: std::collections::hash_map::Entry<'_, K, Option<CanonicalSymbolId>>,
+        identity: &CanonicalSymbolId,
+    ) {
+        use std::collections::hash_map::Entry;
+        match slot {
+            Entry::Vacant(slot) => {
+                slot.insert(Some(identity.clone()));
+            }
+            Entry::Occupied(mut slot) if slot.get().as_ref() != Some(identity) => {
+                slot.insert(None);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    /// A compiler-generated owner wins over the positional fallback. Both select the exact member name within the
+    /// checked adopter, and ambiguity in a positional owner or member cannot supply a lowering target.
+    pub(super) fn resolve(
+        &self,
+        generated_owner: Option<&CanonicalSymbolId>,
+        selected: &CanonicalSymbolId,
+    ) -> Option<&CanonicalSymbolId> {
+        let owner = generated_owner.or_else(|| {
+            self.locations
+                .get(&selected.origin)?
+                .get(&(selected.scope_discriminant, selected.declaration_span))?
+                .as_ref()
+        })?;
+        self.slots.get(owner)?.get(&selected.declaration_name)?.as_ref()
+    }
+}
+
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]
 pub struct DeclarationArtifacts {
+    /// Declaration-owned callable result proofs, keyed by the exact source function header.
+    pub(crate) callable_result_dependencies:
+        HashMap<crate::ast::Span, incan_semantics_core::body_ir::CallableResultDependency>,
+    /// Checked declaration identities for fields whose annotation gives them callable-view storage.
+    pub(crate) callable_view_fields: HashSet<CanonicalSymbolId>,
     /// The producing package's declared namespace for persistent record identity, absent for unscoped sources.
     pub record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
+    /// The owning unit's cause when it cannot supply a persistent namespace.
+    pub record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
+    /// Checked model, enum and variant rename facts, keyed by their local declaration spans.
+    pub record_renames: HashMap<Span, incan_semantics_core::record_identity::CheckedRename>,
     /// Explicit callable contracts keyed by the checked declaring identity, including refused executable declarations.
     pub ownership_contracts: BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
+    /// The compiled libraries whose published contracts are all in `ownership_contracts`.
+    pub(in crate::typechecker) libraries_with_contracts: HashSet<String>,
     /// Checked source-signature identities published before body checks or native representation selection.
     pub source_identities: BTreeMap<CanonicalSymbolId, incan_semantics_core::stable_identity::StableDeclarationId>,
     /// The trait instantiations each source method implements, as checking paired it with the methods of the traits
@@ -21,10 +103,12 @@ pub struct DeclarationArtifacts {
     /// Body IR-only canonical trait adoptions, retaining marker protocols and ordered checked arguments.
     /// Legacy conformance, derive selection, and method tables never consume this snapshot.
     pub body_ir_trait_adoptions: HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
+    /// Canonical adopted-default lookup retained for receiver-free lowering.
+    pub(super) adopted_defaults: AdoptedDefaults,
     /// Rust trait method slots a class fills with its own methods. The native compiler checks each implementation.
     pub native_trait_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
-    /// Authored bodies that fill implicit standard slots. This authorizes dispatch through the source body.
-    pub authored_standard_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
+    /// Checked bodies that fill implicit standard slots, including demand-selected stored-value defaults.
+    pub checked_standard_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
     /// Checked inheritance and ordered ancestor field identities used by native lowering.
     pub body_ir_class_inheritance: HashMap<String, BodyIrClassInheritance>,
     /// Body IR-only source trait slots adopted by checked derive bundles, keyed by the adopting declaration.
@@ -45,7 +129,7 @@ pub struct DeclarationArtifacts {
     /// Declaration spans of functions that apply exported attribute macros through their decorators, with each
     /// application in written order. The providing Loaf's facts select the macro; the written arguments are kept.
     pub native_attribute_applications: HashMap<crate::ast::Span, Vec<incan_semantics_core::body_ir::NativeAttribute>>,
-    /// Canonical explicit native derives selected for newtypes; automatic derives remain construction facts.
+    /// Canonical explicit native derives selected for newtypes; the automatic ones are in `newtype_automatic_derives`.
     pub body_ir_newtype_derives: HashMap<String, Vec<String>>,
     /// The same native derive selection for source classes, whose automatic derives match a model's.
     pub class_derives: HashMap<String, Vec<String>>,
@@ -57,8 +141,8 @@ pub struct DeclarationArtifacts {
     /// Builtins and inspected exported derive macros retain their canonical targets; expansion predictions are absent.
     pub rust_native_derive_types: HashSet<String>,
     /// Active source and package nominal bindings and their canonical carrier keys, retained by the checker before
-    /// lexical context is discarded. Body IR copies this proof without rebuilding a name table.
-    pub named_type_identities: std::collections::BTreeMap<String, CanonicalSymbolId>,
+    /// lexical context is discarded. Body IR shares this proof without rebuilding a name table.
+    pub named_type_identities: incan_semantics_core::body_ir::IdentityScope,
     /// Active compiler-owned native nominal bindings for Body IR only. Legacy continues to consume the ordinary
     /// nominal table; a real source binding under the same spelling cannot authorize this foreign ABI.
     pub body_ir_native_type_identities: std::collections::BTreeMap<String, CanonicalSymbolId>,
@@ -85,6 +169,12 @@ pub struct DeclarationArtifacts {
     /// elsewhere can never answer. Lowering consumes this snapshot instead of rediscovering newtypes from
     /// tuple-struct shape or raw decorators.
     pub newtype_construction: BTreeMap<CanonicalSymbolId, NewtypeConstructionInfo>,
+    /// Derives lowering adds to this module's own newtypes, beyond `Copy` for a `Copy` underlying type: `Debug` unless
+    /// the underlying type is known to lack it, and `Clone` when the underlying type implements it (#1754).
+    ///
+    /// The checker's derive relation decides both, so a newtype implements what the checker says it does. Only the
+    /// module that emits the declaration reads them, so a newtype of another module has none here.
+    pub newtype_automatic_derives: BTreeMap<CanonicalSymbolId, Vec<String>>,
     /// Module-local function declarations keyed by source name after annotation resolution.
     ///
     /// Lowering consumes this instead of re-lowering raw AST annotations so aliases such as `type Expr = Union[...]`
@@ -185,6 +275,8 @@ pub struct DeclarationArtifacts {
     /// This relation is captured before substitution, so native representation can follow the input callable
     /// without inferring representation identity from structurally equal result types.
     pub generic_identity_decorator_applications: HashSet<crate::ast::Span>,
+    /// Local decorator applications whose checked bodies return their immutable callable argument unchanged.
+    pub body_ir_decorator_identity_results: HashSet<crate::ast::Span>,
     /// Validated decorator substitutions and ordered factory arguments retained exclusively for Body IR.
     /// Legacy keeps its original expression and call-site tables; this snapshot closes the factory only after its
     /// returned decorator has been checked against the decorated declaration.
@@ -194,6 +286,8 @@ pub struct DeclarationArtifacts {
     pub body_ir_decorator_static_receivers: HashMap<crate::ast::Span, BodyIrDecoratorStaticReceiver>,
     /// RFC 036: Method names whose declaration was rebound through a user-defined decorator chain.
     pub decorated_method_bindings: HashMap<(String, String), DecoratedMethodBindingInfo>,
+    /// Whole-callable decorators run when a reader constructs the method value, in application order.
+    pub(crate) method_read_decorators: HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>,
     /// Local function declarations that take a decorated method's receiver, keyed by declaration span (#1790).
     ///
     /// Source spells a method decorator's receiver the way the method does, `(Box, int) -> str`, and the checker
@@ -209,6 +303,19 @@ pub struct DeclarationArtifacts {
     /// recorded too, for their trait defaults expanded into this module; the name keeps them apart from this module's
     /// parameters at the same offsets.
     pub mut_param_markers: HashMap<(crate::ast::Span, String), bool>,
+}
+
+/// One checked application of a whole-callable decorator to an ordinary bound method value.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct MethodReadDecorator {
+    /// Selected source function that executes the decorator.
+    pub(crate) target: CanonicalSymbolId,
+    /// The declaring function's checked callable result dependency.
+    pub(crate) result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
+    /// Arguments closing that function's binders in declaration order.
+    pub(crate) type_arguments: Vec<ResolvedType>,
+    /// Caller-facing result before constructing any outer decorator.
+    pub(crate) result: ResolvedType,
 }
 
 /// A checked decorator application before substitution, with the bindings needed for its native instance.
@@ -330,8 +437,8 @@ pub struct CapabilityDeclarationInfo {
     pub capability: CanonicalSymbolId,
     /// Prose from the `description` clause.
     pub description: Option<String>,
-    /// Typed scope dimensions from the `scope:` block, in declaration order, as `(name, rendered type)`.
-    pub scope: Vec<(String, String)>,
+    /// Typed scope dimensions from the `scope:` block, in declaration order.
+    pub scope: Vec<(String, ResolvedType)>,
     /// Canonical identities of the capabilities this one declares it requires, in declaration order.
     ///
     /// A requirement that failed to resolve is absent: the reference already reported its own error, and recording a
@@ -339,6 +446,35 @@ pub struct CapabilityDeclarationInfo {
     pub requires: Vec<CanonicalSymbolId>,
     /// Whether the declaration is public to package consumers.
     pub is_public: bool,
+}
+
+impl CapabilityDeclarationInfo {
+    /// Project the checked scope into the runtime policy's concrete value matchers.
+    pub fn grant_declaration(
+        &self,
+        identity: CanonicalSymbolId,
+    ) -> incan_semantics_core::authority::CapabilityGrantDeclaration {
+        use incan_semantics_core::authority::{CapabilityGrantDeclaration, ScopeValueKind, host_capability};
+
+        let host = host_capability(&identity);
+        let scope = self
+            .scope
+            .iter()
+            .filter_map(|(name, ty)| {
+                let kind = match ty {
+                    ResolvedType::Str if host.is_some_and(|host| host.is_physical_scope(name)) => {
+                        ScopeValueKind::PhysicalPath
+                    }
+                    ResolvedType::Str => ScopeValueKind::Text,
+                    ResolvedType::Int => ScopeValueKind::Integer,
+                    ResolvedType::Bool => ScopeValueKind::Boolean,
+                    _ => return None,
+                };
+                Some((name.clone(), kind))
+            })
+            .collect();
+        CapabilityGrantDeclaration { identity, scope }
+    }
 }
 
 impl DeclarationArtifacts {

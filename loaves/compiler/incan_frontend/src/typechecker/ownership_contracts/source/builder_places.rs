@@ -56,6 +56,7 @@ impl Builder<'_> {
                     exclusive,
                     writable,
                     transferable: mode.is_none_or(|mode| mode == OwnershipMode::Owned),
+                    caller_visible: writable && mode != Some(OwnershipMode::Owned),
                 },
             );
             if mode.is_some() {
@@ -81,6 +82,7 @@ impl Builder<'_> {
                         exclusive: false,
                         writable: false,
                         transferable: true,
+                        caller_visible: false,
                     },
                 );
                 self.constrained.insert(root);
@@ -124,6 +126,7 @@ impl Builder<'_> {
                         exclusive: false,
                         writable: false,
                         transferable: false,
+                        caller_visible: false,
                     }
                 }
                 SemanticSourceTargetKind::Local => self.locals.get(identity).copied().ok_or(Unavailable {
@@ -370,9 +373,11 @@ impl Builder<'_> {
         }
         for (condition, body) in &branch.elif_branches {
             self.restore_carrier_state(&fallthrough);
-            remaining = self.expression(condition, remaining, false)?;
+            let (then_input, next, scoped_bindings) = self.condition(condition, remaining)?;
+            remaining = next;
             fallthrough = self.carrier_state();
-            let continuing = self.block(body, remaining.clone())?;
+            let continuing = self.block(body, then_input)?;
+            self.leave_pattern_bindings(&scoped_bindings);
             if !continuing.is_empty() {
                 ends.push(self.carrier_state());
             }

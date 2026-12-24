@@ -4,7 +4,9 @@ from rust::incan_std_primitives::crumb import evaluate_semantic_case
 from std.fs import Path
 from case_data import CaseOperation
 from corpus import load
-from native_twin import twin_decode, twin_encode, with_input
+from native_twin import (
+    TwinDecodeRoute, twin_decode_fixture, twin_decode_round_trip, twin_decode_route, twin_encode, with_input,
+)
 from error_text import json_result
 
 
@@ -13,25 +15,30 @@ def test_native_semantic_codec_covers_all_447_corpus_cases() -> Result[None, str
     corpus = load(Path("specs/comic/corpus/manifest.json"))?
     mut completed = 0
     mut binary = 0
-    mut encoded_nanoseconds: u64 = 0
-    mut decoded_nanoseconds: u64 = 0
     for original in corpus.cases:
         item = with_input(original, corpus.texts)?
         if item.operation == CaseOperation.BinaryDecode or item.operation == CaseOperation.ColumnCodec:
             binary += 1
         document = json_result(item.document.to_json())?
         outcome = evaluate_semantic_case(item.operation.value(), document)
-        encoded_nanoseconds += outcome.encode_ns
-        decoded_nanoseconds += outcome.decode_ns
-        match twin_encode(item)?:
+        context = f"{item.id} ({item.operation.value()})"
+        match twin_encode(item).map_err((error) => f"{context}: twin encode: {error}")?:
             Some(encoded) =>
-                decoded = twin_decode(item, encoded)?
-                if outcome.kind == 0u8 and outcome.encoded == encoded and outcome.decoded == decoded:
-                    completed += 1
+                assert outcome.kind == 0u8, f"{context}: native result kind {outcome.kind}, expected success"
+                assert outcome.encoded == encoded, f"{context}: encoded bytes differ"
+                match twin_decode_route(item.operation):
+                    TwinDecodeRoute.Fixture =>
+                        decoded = twin_decode_fixture(item).map_err((error) => f"{context}: twin fixture decode: {error}")?
+                        assert outcome.decoded == decoded, f"{context}: fixture decoded bytes differ"
+                    TwinDecodeRoute.RoundTrip =>
+                        decoded = twin_decode_round_trip(encoded).map_err((error) => f"{context}: twin round-trip: {error}")?
+                        assert outcome.decoded == decoded, f"{context}: round-trip decoded bytes differ"
+                    TwinDecodeRoute.SemanticResult =>
+                        assert outcome.decoded == encoded, f"{context}: semantic comparison bytes differ"
+                completed += 1
             None =>
-                if outcome.kind == 0u8:
-                    return Err(f"native operation has no independent twin assertion: {item.operation.value()}")
+                return Err(f"{context}: no independent twin assertion for native result kind {outcome.kind}")
     assert len(corpus.cases) == 447
     assert binary == 191
-    assert completed == 447, f"native semantic corpus completed {completed}/447; encode_ns={encoded_nanoseconds}; decode_ns={decoded_nanoseconds}"
+    assert completed == 447, f"native semantic corpus completed {completed}/447"
     return Ok(None)

@@ -1,0 +1,609 @@
+# behavior: Reopened records share payloads, maintain typed indexes and migrate legacy reference frames atomically
+# hosts: macos
+# fresh-project:
+# cli-commands:
+#   run src/main.incn -- write
+#   run src/main.incn -- read
+#   run src/main.incn -- missing
+# expect-stdout:
+#   composed rows agree
+
+from std import db
+from std.data import BatchLimits
+from std.datetime.runtime import Duration
+from std.environ import args
+from std.fs import Path
+from std.primitives.crumb import Budget, operation_budget
+from std.primitives.crumb.order_keys import ordered_bytes
+from std.primitives.crumb.ordering import compare
+from std.primitives.crumb.typed_value import encode_bytes
+from std.primitives.crumb.values import IntegerValue, MapEntry, Projection, Value
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from function_links import FunctionLinks as TypedFunctionLinks
+
+
+pub model SourceSpan:
+    pub path: str
+    pub line: int
+    pub column: int
+
+
+pub enum Instruction:
+    Load(SourceSpan, str)
+    Constant(int)
+
+
+@derive(db)
+pub model Function:
+    pub key: bytes
+    pub other: bytes
+    pub instructions: list[Instruction]
+    pub aliases: dict[str, int]
+    pub tags: set[str]
+    pub entry: Option[SourceSpan]
+
+
+const LEGACY_LINKS: str = "links"
+const TYPED_LINKS: str = "links-v2"
+
+
+pub model FunctionLinks:
+    """Preserve the exact model identity of the legacy links family."""
+
+    pub current: list[bytes]
+    pub historical: bytes
+
+
+
+@derive(db)
+pub model IndexRow:
+    pub enabled: bool
+    pub rank: int
+    pub title: str
+    pub parent: Option[int]
+
+
+def main() -> Result[None, str]:
+    """Write in one process and reconstruct under an independent database and index acquisition."""
+    argv = args().map_err((error) => error.message())?
+    database = db.open(Path("composition.db"))
+    if argv[1] == "write":
+        write_rows(database)?
+        verify_index_at_expiry()?
+        verify_expiry_backlog()?
+        verify_order_profile()?
+        write_ordered_indexes()?
+    elif argv[1] == "migrate":
+        migrate_original_store(database)?
+    elif argv[1] == "missing":
+        refuse_missing_payload(database)?
+    else:
+        verify_rows(database)?
+        read_ordered_indexes()?
+    println("composed rows agree")
+    return Ok(None)
+
+
+def write_ordered_indexes() -> Result[None, str]:
+    """Keep distinct identities for signed and optional values and exact text in a reopened index."""
+    database = db.open(Path("ordered.db"))
+    store = database.acquire().map_err(db_error)?
+    family = store.family[IndexRow]("items").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    left = writer.insert(
+        family, IndexRow(enabled=false, rank=-17, title="é", parent=None),
+    ).map_err(db_error)?
+    right = writer.insert(
+        family, IndexRow(enabled=true, rank=2, title="é", parent=Some(-5)),
+    ).map_err(db_error)?
+    limits = BatchLimits(records=8, bytes=32768)
+    for field in ["enabled", "rank", "title", "parent"]:
+        _ = writer.create_index(family, field, field, limits, unique=true).map_err(db_error)?
+    ids = left.identity() + "\n" + right.identity()
+    return Path("ordered-identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
+
+
+def read_ordered_indexes() -> Result[None, str]:
+    """Prove declared range order, exact matches and rebuild visibility after reopening."""
+    ids = Path("ordered-identities").read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")
+    database = db.open(Path("ordered.db"))
+    snapshot = database.read().acquire().map_err(db_error)?
+    family = snapshot.family[IndexRow]("items").map_err(db_error)?
+    limits = BatchLimits(records=8, bytes=32768)
+    rank = snapshot.field_index(family, "rank").map_err(db_error)?
+    assert rank.profile() == "incan.db.ordered-field-index/1"
+    definitions = snapshot.field_indexes(family).map_err(db_error)?
+    assert sorted([item.name for item in definitions]) == ["enabled", "parent", "rank", "title"]
+    for item in definitions:
+        assert item.unique and item.name == item.field
+        if item.name == "rank":
+            assert item.identity == rank.field_identity() and item.profile == rank.profile()
+    assert rank.between_keys(integer_key(-20i128), integer_key(10i128), limits).map_err(db_error)? == ids
+    assert rank.find_key(integer_key(-17i128), limits).map_err(db_error)? == [ids[0]]
+    match rank.find_key(Value.Text("-17"), limits):
+        Err(error) => assert error.kind == db.DbFailure.Codec
+        Ok(_) => return Err("the signed key admitted a text candidate")
+
+    enabled = snapshot.field_index(family, "enabled").map_err(db_error)?
+    low = Value.Boolean(false)
+    high = Value.Boolean(true)
+    assert enabled.between_keys(low, high, limits).map_err(db_error)? == [ids[0]]
+    title = snapshot.field_index(family, "title").map_err(db_error)?
+    assert title.between_keys(Value.Text("a"), Value.Text("ê"), limits).map_err(db_error)? == ids
+    assert title.find_key(Value.Text("é"), limits).map_err(db_error)? == [ids[1]]
+
+    parent = snapshot.field_index(family, "parent").map_err(db_error)?
+    absent = Value.NoneValue
+    present = Value.Some([integer_key(-5i128)])
+    assert parent.between_keys(absent, present, limits).map_err(db_error)? == [ids[0]]
+    assert parent.find_key(present, limits).map_err(db_error)? == [ids[1]]
+    return verify_rebuild(database, family, rank, ids)
+
+
+def verify_rebuild(
+    database: db.Database, family: db.Family[IndexRow], old: db.FieldIndex, ids: list[str],
+) -> Result[None, str]:
+    """Keep a refused rebuild invisible and publish all memberships after adequate bounded work."""
+    writer = database.write().acquire().map_err(db_error)?
+    small = BatchLimits(records=1, bytes=32768)
+    match writer.rebuild_index(family, "rank", small):
+        Err(error) => assert error.kind == db.DbFailure.Resource
+        Ok(_) => return Err("a one-record rebuild published two memberships")
+    limits = BatchLimits(records=6, bytes=32768)
+    current = database.read().acquire().map_err(db_error)?.field_index(family, "rank").map_err(db_error)?
+    assert current.find_key(integer_key(-17i128), limits).map_err(db_error)? == [ids[0]]
+    receipt = writer.rebuild_index(family, "rank", limits).map_err(db_error)?
+    rebuilt = receipt.snapshot().field_index(family, "rank").map_err(db_error)?
+    assert rebuilt.between_keys(integer_key(-20i128), integer_key(10i128), limits).map_err(db_error)? == ids
+    assert old.find_key(integer_key(2i128), limits).map_err(db_error)? == [ids[1]]
+    return Ok(None)
+
+
+def integer_key(value: i128) -> db.IndexKey:
+    """Build a signed candidate under the checked field's integer width."""
+    return Value.Integer(IntegerValue.Signed(value))
+
+
+def verify_order_profile() -> Result[None, str]:
+    """Compare indexed ordering with the stored comparator for numeric and recursive values."""
+    one = integer_key(1i128)
+    two = integer_key(2i128)
+    none = Value.NoneValue
+    some_none = Value.Some([none])
+    nan = Value.Float(64, b"\x7f\xf8\x00\x00\x00\x00\x00\x00")
+    other_nan = Value.Float(64, b"\xff\xf8\x00\x00\x00\x00\x00\x01")
+    negative = Value.Float(64, b"\x80\x00\x00\x00\x00\x00\x00\x00")
+    positive = Value.Float(64, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    entries = [MapEntry(key=one, value=two), MapEntry(key=two, value=one)]
+    pairs = [
+        (Value.Decimal(-20i128, 1), Value.Decimal(-19i128, 1)),
+        (Value.Decimal(1990i128, 2), Value.Decimal(199i128, 1)),
+        (Value.Decimal(2i128, 0), Value.Decimal(100i128, 0)),
+        (none, some_none),
+        (some_none, Value.Some([Value.Some([one])])),
+        (Value.List([one]), Value.List([one, two])),
+        (Value.Tuple([one, two]), Value.Tuple([two, one])),
+        (Value.Set([one, two]), Value.Set([two, one])),
+        (Value.Map(entries), Value.Map([entries[1], entries[0]])),
+        (Value.Binary(b"\x00"), Value.Binary(b"\x00\xff")),
+        (negative, positive),
+        (positive, nan),
+        (nan, other_nan),
+    ]
+    mut budget = operation_budget().map_err((error) => error.message())?
+    for left, right in pairs:
+        expected = compare(left, right, Projection.Object, budget).map_err((error) => error.message())?
+        a = hexlify(ordered_bytes(left, budget).map_err((error) => error.message())?)
+        b = hexlify(ordered_bytes(right, budget).map_err((error) => error.message())?)
+        assert (expected == 0 and a == b) or (expected < 0 and a < b) or (expected > 0 and a > b)
+    return Ok(None)
+
+
+def example(key: bytes, other: bytes) -> Function:
+    """Supply two distinct source locations and both payload alternatives."""
+    span = SourceSpan(path="src/main.incn", line=3, column=5)
+    other_span = SourceSpan(path="src/main.incn", line=4, column=5)
+    return Function(
+        key=key, other=other,
+        instructions=[Instruction.Load(span, "name"), Instruction.Constant(7), Instruction.Load(other_span, "end")],
+        aliases={"return": 2, "entry": 0, "middle": 1},
+        tags={"return", "entry", "middle"},
+        entry=Some(span),
+    )
+
+
+def write_rows(database: db.Database) -> Result[None, str]:
+    """Publish equal records under two identities and a distinct value in the same candidate bucket."""
+    source = example(b"attachment-115976", b"attachment-121495")
+    # The public derive and the database use the same checked Crumb descriptor.
+    mut budget = operation_budget().map_err((error) => error.message())?
+    descriptor = db.describe_record[Function](budget).map_err((error) => error.message())?
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Function]("functions").map_err(db_error)?
+    assert descriptor.metadata == family.descriptor().metadata
+
+    mut writer = database.transaction().acquire().map_err(db_error)?
+    writer.declare(family).map_err(db_error)?
+    first = writer.insert(family, source).map_err(db_error)?
+    equal = writer.insert(family, source).map_err(db_error)?
+    collision = writer.insert(family, example(b"attachment-121495", b"attachment-115976")).map_err(db_error)?
+    _ = writer.commit().map_err(db_error)?
+    assert first.identity() != equal.identity()
+    writer_handle = database.write().acquire().map_err(db_error)?
+    limits = BatchLimits(records=3, bytes=32768)
+    _ = writer_handle.create_bytes_index(family, "by attachment", "key", limits).map_err(db_error)?
+    match writer_handle.create_bytes_index(family, "unique attachment", "key", limits, unique=true):
+        Err(error) => assert error.kind == db.DbFailure.Conflict
+        Ok(_) => return Err("a unique index accepted duplicate values")
+    payload = encode_bytes(source, budget).map_err((error) => error.message())?
+    stored = backing_path(payload).read_bytes().map_err((error) => error.message())?
+    assert stored == payload
+    selected = store.snapshot().map_err(db_error)?
+    coordinate = selected.link(family, first).map_err(db_error)?
+    observation = match selected.observe_revision(family, first).map_err(db_error)?:
+        Some(value) => value
+        None => return Err("the written record could not be observed")
+    links = store.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
+    _ = writer_handle.declare(links).map_err(db_error)?
+    link = writer_handle.insert(
+        links, TypedFunctionLinks(current=[coordinate], historical=observation),
+    ).map_err(db_error)?
+    legacy = write_legacy_links(database, store, coordinate, observation, budget)?
+    ids = "\n".join([first.identity(), equal.identity(), collision.identity(), link.identity()] + legacy)
+    return Path("identities").write_text(ids, "utf-8", "strict", None).map_err((error) => error.message())
+
+
+def verify_index_at_expiry() -> Result[None, str]:
+    """Publish a complete empty index when its source row expires during index creation."""
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Function]("functions").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(
+        family, example(b"due", b"none"), expire_after=Some(Duration.seconds(0)),
+    ).map_err(db_error)?
+    limits = BatchLimits(records=1, bytes=32768)
+    idle = database.read().acquire().map_err(db_error)?
+    mut due = ""
+    match idle.get(family, record).map_err(db_error)?:
+        db.RecordState.Deleted(tombstone) =>
+            assert tombstone.expired
+            due = tombstone.revision
+        _ => return Err("the idle database exposed a due row")
+    match idle.observe(family, record).map_err(db_error)?:
+        db.ReadTrace.Deleted(revision) => assert revision == due
+        _ => return Err("the due row was not observed as deleted")
+    assert idle.project_bytes(family, record, "key").map_err(db_error)? is None
+    receipt = writer.create_bytes_index(family, "with expiry", "key", limits).map_err(db_error)?
+    selected = receipt.snapshot()
+    match selected.get(family, record).map_err(db_error)?:
+        db.RecordState.Deleted(tombstone) =>
+            assert tombstone.expired
+            assert tombstone.revision == due
+        _ => return Err("a due row was not expired during index creation")
+    index = selected.field_index(family, "with expiry").map_err(db_error)?
+    assert index.find(b"due", limits).map_err(db_error)? == []
+    return Ok(None)
+
+
+def verify_expiry_backlog() -> Result[None, str]:
+    """Keep more than the 32-key publication allowance invisible through two read selections."""
+    database = db.memory()
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Function]("functions").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    limits = BatchLimits(records=64, bytes=131072)
+    _ = writer.create_bytes_index(family, "all keys", "key", limits).map_err(db_error)?
+    mut transaction = database.transaction().acquire().map_err(db_error)?
+    mut expired: list[db.RecordId[Function]] = []
+    for _slot in range(34):
+        record = transaction.insert(
+            family, example(b"backlog", b"none"), expire_after=Some(Duration.seconds(0)),
+        ).map_err(db_error)?
+        expired.append(record)
+    _ = transaction.commit().map_err(db_error)?
+    assert_due_rows(database.read().acquire().map_err(db_error)?, family, expired, limits)?
+    _ = writer.insert(family, example(b"unrelated", b"present")).map_err(db_error)?
+    return assert_due_rows(database.read().acquire().map_err(db_error)?, family, expired, limits)
+
+
+def assert_due_rows(
+    selected: db.Snapshot, family: db.Family[Function], expired: list[db.RecordId[Function]], limits: BatchLimits,
+) -> Result[None, str]:
+    """Point, projection and maintained index reads agree while some expiries are still unpublished."""
+    for record in expired:
+        match selected.get(family, record).map_err(db_error)?:
+            db.RecordState.Deleted(tombstone) => assert tombstone.expired
+            _ => return Err("an expiry in the backlog remained visible")
+    index = selected.field_index(family, "all keys").map_err(db_error)?
+    assert index.find(b"backlog", limits).map_err(db_error)? == []
+    assert index.between(b"backlog", b"backlog\x01", limits).map_err(db_error)? == []
+    return Ok(None)
+
+
+def verify_rows(database: db.Database) -> Result[None, str]:
+    """Check declared values and field-scoped candidate equality from the reopened selection."""
+    raw = Path("identities").read_text("utf-8", "strict").map_err((error) => error.message())?
+    ids = raw.split("\n")
+    store = database.acquire().map_err(db_error)?
+    assert store.format() == "incan.std.db/1"
+    snapshot = store.snapshot().map_err(db_error)?
+    family = snapshot.family[Function]("functions").map_err(db_error)?
+    key = snapshot.record_id(family, ids[0]).map_err(db_error)?
+    match snapshot.get(family, key).map_err(db_error)?:
+        db.RecordState.Present(row) => check_function(row.value)?
+        _ => return Err("the composed record is absent after reopening")
+
+    first = b"attachment-115976"
+    other = b"attachment-121495"
+    assert first != other
+    assert hexlify(sha256.digest(first))[:8] == hexlify(sha256.digest(other))[:8]
+    small = snapshot.index_bytes(family, "key", BatchLimits(records=2, bytes=32768))
+    match small:
+        Err(error) => assert error.kind == db.DbFailure.Resource
+        Ok(_) => return Err("the incomplete index was admitted")
+    limits = BatchLimits(records=3, bytes=32768)
+    keys = snapshot.index_bytes(family, "key", limits).map_err(db_error)?
+    alternate = snapshot.index_bytes(family, "other", limits).map_err(db_error)?
+    assert keys.field_identity() != alternate.field_identity()
+    assert keys.equality_profile() == "incan.db.binary-equality/1"
+    assert sorted(keys.find(first)) == sorted([ids[0], ids[1]])
+    assert keys.find(other) == [ids[2]]
+    assert alternate.find(first) == [ids[2]]
+    assert keys.find(b"missing") == []
+    verify_maintained(database, snapshot, family, ids)?
+    verify_legacy_migration(store, ids[4:])?
+    verify_reopened_links(store, family, ids[3])?
+    verify_reopened_links(store, family, ids[4])?
+    return verify_claim_authority(store, family, ids[4])
+
+
+def verify_maintained(
+    database: db.Database, snapshot: db.Snapshot, family: db.Family[Function], ids: list[str],
+) -> Result[None, str]:
+    """Observe atomic updates, deletion and exact equality in independent index generations."""
+    first = b"attachment-115976"
+    other = b"attachment-121495"
+    limits = BatchLimits(records=3, bytes=32768)
+    index = snapshot.field_index(family, "by attachment").map_err(db_error)?
+    assert index.field_identity() == snapshot.index_bytes(family, "key", limits).map_err(db_error)?.field_identity()
+    assert sorted(index.find(first, limits).map_err(db_error)?) == sorted([ids[0], ids[1]])
+    assert index.find(other, limits).map_err(db_error)? == [ids[2]]
+    ordered = index.between(first, b"z", limits).map_err(db_error)?
+    assert sorted(ordered[:2]) == sorted([ids[0], ids[1]]) and ordered[2] == ids[2]
+    match snapshot.field_index(family, "unique attachment"):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => return Err("the failed unique build published a partial definition")
+    one = snapshot.record_id(family, ids[0]).map_err(db_error)?
+    two = snapshot.record_id(family, ids[1]).map_err(db_error)?
+    match (snapshot.get(family, one).map_err(db_error)?, snapshot.get(family, two).map_err(db_error)?):
+        (db.RecordState.Present(left), db.RecordState.Present(right)) => assert left.revision != right.revision
+        _ => return Err("one logical identity was lost in its shared payload")
+    mut writer = database.transaction().acquire().map_err(db_error)?
+    writer.put(family, one, example(other, first)).map_err(db_error)?
+    writer.delete(family, two).map_err(db_error)?
+    _ = writer.commit().map_err(db_error)?
+    after = database.read().acquire().map_err(db_error)?.field_index(family, "by attachment").map_err(db_error)?
+    assert after.find(first, limits).map_err(db_error)? == []
+    assert sorted(after.find(other, limits).map_err(db_error)?) == sorted([ids[0], ids[2]])
+    assert sorted(index.find(first, limits).map_err(db_error)?) == sorted([ids[0], ids[1]])
+    return Ok(None)
+
+
+def verify_reopened_links(
+    store: db.Store, family: db.Family[Function], identity: str, current_key: bytes = b"attachment-121495",
+) -> Result[None, str]:
+    """Resolve both retained historical evidence and a logical link written by the previous process."""
+    view = store.view("home").map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    links = selected.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
+    record = selected.record_id(links, identity).map_err(db_error)?
+    value = match selected.get(links, record).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value
+        _ => return Err("the stored links disappeared after reopening")
+    match selected.follow(family, value.current[0]).map_err(db_error)?:
+        db.RecordState.Present(row) => assert row.value.key == current_key
+        _ => return Err("the reopened link did not resolve in the successor snapshot")
+    old = view.follow_observation(family, value.historical).map_err(db_error)?
+    assert old.value.key == b"attachment-115976"
+    return Ok(None)
+
+
+def verify_claim_authority(store: db.Store, family: db.Family[Function], identity: str) -> Result[None, str]:
+    """Refuse a reconstructed claim outside its store or after its revision is released."""
+    view = store.view("home").map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    links = selected.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
+    record = selected.record_id(links, identity).map_err(db_error)?
+    value = match selected.get(links, record).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value
+        _ => return Err("the migrated link is absent")
+    foreign_store = db.memory().acquire().map_err(db_error)?
+    foreign = foreign_store.view("home").map_err(db_error)?
+    foreign_snapshot = foreign.snapshot().map_err(db_error)?
+    match foreign_snapshot.follow(family, value.current[0]):
+        Err(error) => assert error.kind == db.DbFailure.Scope
+        Ok(_) => return Err("a reconstructed logical claim crossed stores")
+    match foreign.follow_observation(family, value.historical):
+        Err(error) => assert error.kind == db.DbFailure.Scope
+        Ok(_) => return Err("a reconstructed observation crossed stores")
+    archived = view.snapshot_at(value.historical.snapshot).map_err(db_error)?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    match view.follow_observation(family, value.historical):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => return Err("an inert observation retained its historical revision")
+    match archived.follow(family, value.current[0]).map_err(db_error)?:
+        db.RecordState.Present(row) => assert row.value.key == b"attachment-115976"
+        _ => return Err("the independently leased revision was lost")
+    return Ok(None)
+
+
+def migrate_original_store(database: db.Database) -> Result[None, str]:
+    """Migrate the original fixture's saved link identity and resolve its typed successor."""
+    input = Path("identities").read_text("utf-8", "strict").map_err((error) => error.message())?
+    identities = input.split("\n")
+    identity = identities[3]
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    family = selected.family[Function]("functions").map_err(db_error)?
+    source = selected.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    legacy = selected.record_id(source, identity).map_err(db_error)?
+    current = selected.record_id(family, identities[0]).map_err(db_error)?
+    current_key = match selected.get(family, current).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value.key
+        _ => return Err("the original referent is absent")
+    migrate_links(view, [identity])?
+    match selected.get(source, legacy).map_err(db_error)?:
+        db.RecordState.Present(row) => assert len(row.value.current) == 1
+        _ => return Err("the original leased link disappeared")
+    return verify_reopened_links(store, family, identity, current_key)
+
+
+def write_legacy_links(
+    database: db.Database, store: db.Store, coordinate: db.LogicalRef, observation: db.ObservedRevision,
+    mut budget: Budget,
+) -> Result[list[str], str]:
+    """Seed the exact legacy schema and one malformed frame before the process reopens the store."""
+    family = store.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    logical = coordinate.to_frame(budget).map_err((error) => error.message())?
+    historical = observation.to_frame(budget).map_err((error) => error.message())?
+    mut transaction = database.transaction().acquire().map_err(db_error)?
+    transaction.declare(family).map_err(db_error)?
+    valid = transaction.insert(family, FunctionLinks(current=[logical], historical=historical)).map_err(db_error)?
+    invalid = transaction.insert(family, FunctionLinks(current=[logical], historical=b"broken")).map_err(db_error)?
+    _ = transaction.commit().map_err(db_error)?
+    return Ok([valid.identity(), invalid.identity()])
+
+
+def migrate_links(view: db.View, identities: list[str]) -> Result[None, str]:
+    """Move the application's complete link inventory to its typed family in one publication."""
+    selected = view.snapshot().map_err(db_error)?
+    mut transaction = view.begin().map_err(db_error)?
+    source = transaction.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    target = transaction.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
+    transaction.declare(target).map_err(db_error)?
+    mut budget = operation_budget().map_err((error) => error.message())?
+    for identity in identities:
+        old = selected.record_id(source, identity).map_err(db_error)?
+        new = selected.record_id(target, identity).map_err(db_error)?
+        prior = transaction.get(source, old).map_err(db_error)?
+        successor = transaction.get(target, new).map_err(db_error)?
+        match (prior, successor):
+            (db.RecordState.Present(row), db.RecordState.Absent) =>
+                typed = decode_legacy_links(row.value, budget)?
+                transaction.put(target, new, typed).map_err(db_error)?
+                transaction.delete(source, old).map_err(db_error)?
+            (db.RecordState.Deleted(_), db.RecordState.Present(_)) => pass
+            _ => return Err("link inventory does not match the legacy or migrated selection")
+    _ = transaction.commit().map_err(db_error)?
+    return Ok(None)
+
+
+def decode_legacy_links(value: FunctionLinks, mut budget: Budget) -> Result[TypedFunctionLinks, str]:
+    """Decode both legacy profiles before admitting typed coordinates, without acquiring a grant."""
+    mut links: list[db.LogicalRef] = []
+    for frame in value.current:
+        links.append(db.LogicalRef.from_frame(frame, budget).map_err((error) => error.message())?)
+    observed = db.ObservedRevision.from_frame(value.historical, budget).map_err((error) => error.message())?
+    return Ok(TypedFunctionLinks(current=links, historical=observed))
+
+
+def verify_legacy_migration(store: db.Store, identities: list[str]) -> Result[None, str]:
+    """Require rollback on a bad frame, then verify the successor and the leased legacy selection."""
+    view = store.view("home").map_err(db_error)?
+    old = view.snapshot().map_err(db_error)?
+    source = old.family[FunctionLinks](LEGACY_LINKS).map_err(db_error)?
+    target = store.family[TypedFunctionLinks](TYPED_LINKS).map_err(db_error)?
+    first = old.record_id(source, identities[0]).map_err(db_error)?
+    second = old.record_id(source, identities[1]).map_err(db_error)?
+    match migrate_links(view, identities):
+        Err(_) => pass
+        Ok(_) => return Err("migration accepted a malformed observation")
+    same = view.snapshot().map_err(db_error)?
+    assert same.revision().map_err(db_error)? == old.revision().map_err(db_error)?
+    valid = match old.get(source, first).map_err(db_error)?:
+        db.RecordState.Present(row) => row.value
+        _ => return Err("the old link row was lost")
+    mut repair = view.begin().map_err(db_error)?
+    repair.put(source, second, valid).map_err(db_error)?
+    _ = repair.commit().map_err(db_error)?
+    migrate_links(view, identities)?
+    after = view.snapshot().map_err(db_error)?
+    for identity in identities:
+        assert_migrated_row(after, source, target, identity)?
+    match old.get(source, second).map_err(db_error)?:
+        db.RecordState.Present(row) => assert row.value.historical == b"broken"
+        _ => return Err("the leased legacy selection was rewritten")
+    migrate_links(view, identities)?
+    again = view.snapshot().map_err(db_error)?
+    assert again.revision().map_err(db_error)? == after.revision().map_err(db_error)?
+    return Ok(None)
+
+
+def assert_migrated_row(
+    after: db.Snapshot, source: db.Family[FunctionLinks], target: db.Family[TypedFunctionLinks], identity: str,
+) -> Result[None, str]:
+    """Require the successor to retire the old binding and publish the typed binding together."""
+    old = after.record_id(source, identity).map_err(db_error)?
+    new = after.record_id(target, identity).map_err(db_error)?
+    match (after.get(source, old).map_err(db_error)?, after.get(target, new).map_err(db_error)?):
+        (db.RecordState.Deleted(_), db.RecordState.Present(row)) =>
+            assert len(row.value.current) == 1
+            assert row.value.historical.target.record == row.value.current[0].record
+        _ => return Err("migration did not publish the complete successor")
+    return Ok(None)
+
+
+def refuse_missing_payload(database: db.Database) -> Result[None, str]:
+    """Return a typed integrity failure when the selected physical referent is unavailable."""
+    coordinates = Path("identities").read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")
+    mut budget = operation_budget().map_err((error) => error.message())?
+    value = example(b"attachment-121495", b"attachment-115976")
+    payload = encode_bytes(value, budget).map_err((error) => error.message())?
+    backing_path(payload).unlink().map_err((error) => error.message())?
+    selected = database.read().acquire().map_err(db_error)?
+    family = selected.family[Function]("functions").map_err(db_error)?
+    record = selected.record_id(family, coordinates[2]).map_err(db_error)?
+    match selected.get(family, record):
+        Err(error) => assert error.kind == db.DbFailure.Corruption
+        Ok(_) => return Err("a missing shared payload did not return a typed failure")
+    return Ok(None)
+
+
+def backing_path(payload: bytes) -> Path:
+    """Locate the immutable content file in this fixture's own database."""
+    digest = hexlify(sha256.digest(payload))
+    return Path("composition.db").joinpath("segments").joinpath(digest + ".seg")
+
+
+def check_function(restored: Function) -> Result[None, str]:
+    """Check nested model, enum payloads, collections, optional data and distinct provenance."""
+    assert restored.aliases == {"entry": 0, "middle": 1, "return": 2}
+    assert restored.tags == {"entry", "middle", "return"}
+    assert len(restored.instructions) == 3
+    match restored.entry:
+        Some(span) => assert span.path == "src/main.incn" and span.line == 3 and span.column == 5
+        None => return Err("the optional span is missing")
+    match restored.instructions[0]:
+        Instruction.Load(span, name) => assert span.line == 3 and name == "name"
+        _ => return Err("the first payload alternative changed")
+    match restored.instructions[1]:
+        Instruction.Constant(value) => assert value == 7
+        _ => return Err("the second payload alternative changed")
+    match restored.instructions[2]:
+        Instruction.Load(span, name) => assert span.line == 4 and name == "end"
+        _ => return Err("the second source location changed")
+    return Ok(None)
+
+
+def db_error(error: db.DbError) -> str:
+    """Report the exact refused database operation."""
+    cause = match error.cause:
+        Some(detail) => detail.message()
+        None => ""
+    return f"{error.operation}: {error.kind.value()} {error.object} {cause}"

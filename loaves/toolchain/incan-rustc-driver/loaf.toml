@@ -1,9 +1,10 @@
 [project]
 name = "incan-rustc-driver"
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.16"
 private = true
 
 [dependencies]
+incan_frozen_index = { loaf = "incan_frozen_index", path = "../../kernel/incan_frozen_index" }
 tempfile = { loaf = "crates-io/tempfile", version = "3" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../kernel/incan_loaf_names" }
 libc = { loaf = "crates-io/libc", version = "0.2" }
@@ -14,6 +15,7 @@ incan_mir_plan_native = { loaf = "incan_mir_plan_native", path = "../../compiler
 internal_models = { loaf = "internal_models", path = "../../compiler/internal_models" }
 incan_worker_host_native = { loaf = "incan_worker_host_native", path = "../../compiler/incan_worker_host_native" }
 internal_models_native = { loaf = "internal_models_native", path = "../../compiler/internal_models_native" }
+internal_models_bindings = { path = "../../compiler/internal_models_bindings" }
 incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
 incan_format = { loaf = "incan_format", path = "../../compiler/incan_format" }
 
@@ -27,6 +29,14 @@ sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_frontend = { loaf = "incan_frontend", path = "../../compiler/incan_frontend" }
+
+# The driver test harness embeds these Plan selection records with include_bytes!.
+[rust.source]
+inputs = [
+    "src/fixtures/plan_module_selection/70726f6265.incnmodule.positioned",
+    "src/fixtures/plan_module_selection/selection-a.crumb",
+    "src/fixtures/plan_module_selection/selection-b.crumb",
+]
 
 [[rust.bin]]
 name = "incan-rustc-driver"
@@ -43,3 +53,7 @@ path = "src/link_main.rs"
 # Native runtime code is linked by compiled programs rather than by the compiler binary.
 [tool.incan.codegraph]
 sources = ["../../compiler/incan_native_runtime"]
+
+# Driver tests start the pinned compiler to verify native records and provider artifacts.
+[tool.incan.authority.environments.test]
+mode = "permissive"

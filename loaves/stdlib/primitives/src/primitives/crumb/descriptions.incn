@@ -1,18 +1,18 @@
 """Admit complete descriptions and preserve declaration positions alongside identity-sorted storage."""
 
-from crate.primitives.crumb.admission import allows_absence
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.hashes import description_hash
-from crate.primitives.crumb.registrations import (
+from loaf.primitives.crumb.admission import allows_absence
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.hashes import description_hash
+from loaf.primitives.crumb.registrations import (
     CachedAdmission,
     CachedAdmissionField,
     CachedAdmissionVariant,
     KindRegistry,
 )
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer
-from crate.primitives.crumb.selectors import parse_key, parse_type
-from crate.primitives.crumb.metadata_values import (
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer
+from loaf.primitives.crumb.selectors import parse_key, parse_type
+from loaf.primitives.crumb.metadata_values import (
     get,
     text,
     binary,
@@ -23,9 +23,9 @@ from crate.primitives.crumb.metadata_values import (
     encode,
     charge_copy,
 )
-from crate.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, TypeNode
-from crate.primitives.crumb.values import Metadata
-from crate.primitives.hex import hexlify
+from loaf.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, TypeNode
+from loaf.primitives.crumb.values import Metadata
+from loaf.primitives.hex import hexlify
 
 
 @derive(Eq, Hash)

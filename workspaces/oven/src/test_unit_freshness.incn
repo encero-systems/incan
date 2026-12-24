@@ -5,7 +5,8 @@ from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
-from std.primitives.crumb.values import Metadata, MetadataEntry
+from pub::internal_models_bindings import LibraryDesugarer
+from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
 from files import json_text, read, read_bytes, remove
 from retained_readings import recall
 from store_path_conversion import readmit_payload
@@ -25,7 +26,7 @@ from rust_freshness import compilation_observations, inputs_unchanged, library_k
 from rust_build import linking
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
-from unit import UnitDescription, UnitLoaf
+from unit import STANDALONE_SCRIPT, UnitDescription, UnitLoaf
 from unit_reading import read_unit
 from unit_compiler import crate_name, described_by, graph_body_output_path, plan_record_report_path, write_unit
 from unit_transport import read_unit_document
@@ -106,17 +107,26 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     first_worker = fingerprint(["first worker producer"])?
     next_worker = fingerprint(["next worker producer"])?
     worker_bytes = fingerprint(["same worker bytes"])?
-    publish_manifest(manifest, "dep", "vocabulary manifest", worker_vocabulary(first_worker, worker_bytes))?
+    publish_manifest(
+        manifest, "dep", "vocabulary manifest", Some(worker_vocabulary(first_worker, worker_bytes)),
+        vocabulary_version=Some(1),
+    )?
     record_payload(manifest, "first manifest producer")?
     unit.vocab_admissions = [first_worker]
     original = unit_key(unit, setup.toolchain)?
-    publish_manifest(manifest, "dep", "vocabulary manifest", worker_vocabulary(next_worker, worker_bytes))?
+    publish_manifest(
+        manifest, "dep", "vocabulary manifest", Some(worker_vocabulary(next_worker, worker_bytes)),
+        vocabulary_version=Some(1),
+    )?
     record_payload(manifest, "next manifest producer")?
     unit.vocab_admissions = [next_worker]
     rebuilt = unit_key(unit, setup.toolchain)?
     assert original.digest != rebuilt.digest and original.codegen == rebuilt.codegen
     different_bytes = fingerprint(["different worker bytes"])?
-    publish_manifest(manifest, "dep", "vocabulary manifest", worker_vocabulary(next_worker, different_bytes))?
+    publish_manifest(
+        manifest, "dep", "vocabulary manifest", Some(worker_vocabulary(next_worker, different_bytes)),
+        vocabulary_version=Some(1),
+    )?
     record_payload(manifest, "next manifest producer")?
     replaced = unit_key(unit, setup.toolchain)?
     assert replaced.digest != rebuilt.digest and replaced.codegen != rebuilt.codegen
@@ -134,17 +144,11 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def worker_vocabulary(unit_identity: str, content_digest: str) -> Metadata:
-    """A manifest's vocabulary section naming a native worker desugarer by its producer and content digests."""
-    worker = Metadata.Map([
-        MetadataEntry(key="artifact_kind", value=Metadata.Text("NativeWorker")),
-        MetadataEntry(key="unit_identity", value=Metadata.Text(unit_identity)),
-        MetadataEntry(key="sha256", value=Metadata.Text(content_digest)),
-    ])
-    return Metadata.Map([
-        MetadataEntry(key="metadata_version", value=Metadata.Integer(1i128)),
-        MetadataEntry(key="desugarer_artifact", value=worker),
-    ])
+def worker_vocabulary(unit_identity: str, content_digest: str) -> LibraryDesugarer:
+    """A vocabulary receipt naming the producer and content digests of a native worker."""
+    return LibraryDesugarer(
+        artifact_kind=Some("NativeWorker"), unit_identity=Some(unit_identity), sha256=Some(content_digest),
+    )
 
 
 def verify_be34_position_changes(scratch: Path) -> Result[None, str]:
@@ -706,7 +710,7 @@ pub def test_import_refusal_names_the_requested_entry_after_replay() -> Result[N
     ))?
     write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
     write(project.joinpath("src/report_again.incn"), 'pub const message: str = "source root"\n')?
-    source = "from crate.report_again import missing_name\n\ndef main() -> None:\n    pass\n"
+    source = "from loaf.report_again import missing_name\n\ndef main() -> None:\n    pass\n"
     first = project.joinpath("examples/tools/first.incn")
     second = project.joinpath("examples/tools/second.incn")
     write(first, source)?
@@ -1084,6 +1088,12 @@ def verify_record_identity() -> Result[None, str]:
     assert original == ordinary_digest()
     assert unit.to_json().get("registry_id") is None
     assert read_unit(unit.to_json())?.registry_id == None
+    unit.standalone_script = true
+    assert description_digest(unit)? != original
+    standalone = decode_unit_document(encode_unit_document(unit.to_json())?)?
+    assert read_unit(standalone)?.standalone_script
+    assert unit.to_json(typed=false).get(STANDALONE_SCRIPT) is None
+    unit.standalone_script = false
     unit.registry_id = Some("sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0")
     declared = description_digest(unit)?
     assert declared != original

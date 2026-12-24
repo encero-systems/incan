@@ -13,15 +13,16 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, read_embedded, restore_projected};
+use internal_models_native::library_fact_values::{Metadata, decode_projected, restore, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::compiler_records::{CompilerRecord, REACHABLE_DECLARATION_ORDINAL, RecordFamily, record_address};
 use super::{LibraryManifest, LibraryManifestError, LibraryRustAbi, fact_set::PublishedFactSet, fact_value};
 use crate::rust_abi_cache::{
-    ImplementationRows, Implementations, NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot, RustTypeAlias,
-    RustTypeAliasLookup, RustTypeIdentity, RustTypeNames, address_implementation, implementation_templates,
+    ImplementationRows, Implementations, NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot,
+    RustSignatureView, RustTypeAlias, RustTypeAliasLookup, RustTypeIdentity, RustTypeNames, address_implementation,
+    implementation_templates,
 };
 use declaration_projection::{Definition, implementation_row, native_record, restore_native};
 use implementation_spellings::{SpellingAliases, Substitutions};
@@ -490,13 +491,71 @@ pub(crate) struct NativeLibraryReader {
     pub(crate) index_input_bytes: u64,
     records: Mutex<PublishedFactSet>,
     dependencies: Mutex<BTreeMap<String, PublishedFactSet>>,
-    names: OnceLock<Result<Option<Arc<RustTypeNames>>, String>>,
+    names: OnceLock<Result<Option<Arc<TypeNameSlot>>, String>>,
     implementations: ImplementationRows<Metadata>,
     implementation_aliases: ImplementationRows<NativeImplementationAlias>,
 }
 
-type RetainedTypeNames = Mutex<BTreeMap<String, Weak<RustTypeNames>>>;
+type RetainedTypeNames = Mutex<BTreeMap<Arc<str>, Weak<TypeNameSlot>>>;
 static RETAINED_TYPE_NAMES: OnceLock<RetainedTypeNames> = OnceLock::new();
+
+/// One live revision's published type names. Independent archive opens share the first successful decode.
+#[derive(Debug)]
+struct TypeNameSlot {
+    revision: Arc<str>,
+    admission: Mutex<()>,
+    value: OnceLock<RustTypeNames>,
+}
+
+impl TypeNameSlot {
+    /// Select a live revision under the global directory lock, releasing it before opening any payload.
+    fn select(revision: &str) -> Result<Arc<Self>, LibraryManifestError> {
+        let mut retained = RETAINED_TYPE_NAMES
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| invalid("native type names are unavailable"))?;
+        if let Some(slot) = retained.get(revision).and_then(Weak::upgrade) {
+            return Ok(slot);
+        }
+        let slot = Arc::new(Self {
+            revision: Arc::from(revision),
+            admission: Mutex::default(),
+            value: OnceLock::new(),
+        });
+        retained.insert(Arc::clone(&slot.revision), Arc::downgrade(&slot));
+        Ok(slot)
+    }
+
+    /// The first readable archive supplies the shared value. A failed read leaves the revision available to others.
+    fn admit(
+        &self,
+        read: impl FnOnce() -> Result<RustTypeNames, LibraryManifestError>,
+    ) -> Result<(), LibraryManifestError> {
+        if self.value.get().is_none() {
+            let _guard = self
+                .admission
+                .lock()
+                .map_err(|_| invalid("native type-name admission is unavailable"))?;
+            if self.value.get().is_none() {
+                let _ = self.value.set(read()?);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TypeNameSlot {
+    /// Retire the dead directory entry unless another reader already replaced it with a new slot.
+    fn drop(&mut self) {
+        if let Some(mut retained) = RETAINED_TYPE_NAMES.get().and_then(|store| store.lock().ok())
+            && retained
+                .get(self.revision.as_ref())
+                .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self))
+        {
+            retained.remove(self.revision.as_ref());
+        }
+    }
+}
 
 impl NativeLibraryReader {
     /// Admit the archive's byte ranges and the source spelling index without decoding any declarations.
@@ -554,13 +613,39 @@ impl NativeLibraryReader {
         self.paths.declarations.contains_key(path) || self.paths.metadata.contains_key(path)
     }
 
+    /// Project the selected definition's stable key without restoring its item signature. A synthetic metadata
+    /// row claims its spelling but owns no declaration. A re-export proves its binding through its own checked row.
+    pub(crate) fn declaration_identity(
+        &self,
+        path: &str,
+    ) -> Result<Option<Option<(String, LibraryDeclarationKey)>>, LibraryManifestError> {
+        let Some(key) = self.paths.declarations.get(path) else {
+            return Ok(self.paths.metadata.contains_key(path).then_some(None));
+        };
+        let key = if key.kind == LibraryDeclarationKind::Alias {
+            let alias = self.read_alias(key)?;
+            alias_target(alias.references)?
+        } else {
+            key.clone()
+        };
+        Ok(Some(Some((defining_library(&key)?.to_owned(), key))))
+    }
+
     /// Load the optional type routing index once and share it with the library's checked lookups.
     pub(crate) fn type_names(&self) -> Result<Option<&RustTypeNames>, String> {
-        self.names
+        let selected = self
+            .names
             .get_or_init(|| self.read_type_index().map_err(|error| error.to_string()))
             .as_ref()
-            .map(Option::as_deref)
-            .map_err(Clone::clone)
+            .map_err(Clone::clone)?;
+        selected
+            .as_ref()
+            .map(|slot| {
+                slot.value
+                    .get()
+                    .ok_or_else(|| "selected native type-name slot has no value".to_owned())
+            })
+            .transpose()
     }
 
     /// Restore the admitted meaning of one path. An alias follows its exact definition key into the owning set.
@@ -568,7 +653,7 @@ impl NativeLibraryReader {
         &self,
         path: &str,
         project: Option<&dyn Fn(&str) -> Option<String>>,
-        keep_signature: bool,
+        view: RustSignatureView<'_>,
     ) -> Result<Option<NativeLookup>, LibraryManifestError> {
         let Some(key) = self.paths.declarations.get(path) else {
             if !self.paths.metadata.contains_key(path) {
@@ -579,17 +664,26 @@ impl NativeLibraryReader {
                 .lock()
                 .map_err(|_| invalid("native record set is unavailable"))?;
             let value = self.read_native_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
-            return Ok(Some(NativeLookup::from(fact_value::decode::<RustItemMetadata>(
-                &value,
-            )?)));
+            let mut item: RustItemMetadata = match project {
+                Some(project) => decode_projected(&value, &project).map_err(invalid)?,
+                None => fact_value::decode(&value)?,
+            };
+            // Metadata-only selectors (including enum constructors) still name the path the consumer looked up.
+            item.canonical_path = path.to_owned();
+            return Ok(Some(NativeLookup::from(item)));
         };
-        let binding = self.read_definition(defining_library(key)?, key)?;
+        let binding = if key.kind == LibraryDeclarationKind::Alias {
+            self.read_alias(key)?
+        } else {
+            self.read_definition(defining_library(key)?, key)?
+        };
         let exported = binding.exported;
         let (key, row, alias) = if key.kind == LibraryDeclarationKind::Alias {
             let alias = NativeAliasBinding {
                 key: key.clone(),
                 library: binding.library,
-                definition_path: fact_value::decode_embedded(binding.signature)?,
+                definition_path: internal_models_native::library_native_binding::decode(binding.signature)
+                    .map_err(invalid)?,
             };
             let target = alias_target(binding.references)?;
             let definition = self.read_definition(defining_library(&target)?, &target)?;
@@ -597,12 +691,10 @@ impl NativeLibraryReader {
         } else {
             (key.clone(), binding, None)
         };
-        let templates = |keys: &[LibraryDeclarationKey], project: &dyn Fn(&str) -> Option<String>| {
-            keys.iter()
-                .map(|key| self.read_implementation(key, project))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        restore_native(path, key, row, exported, alias, project, keep_signature, templates).map(Some)
+        restore_native(path, key, row, exported, alias, project, view, |key, project| {
+            self.read_implementation(key, project)
+        })
+        .map(Some)
     }
 
     /// Resolve a checked alias's small target payload without restoring the definition's full signature.
@@ -616,7 +708,7 @@ impl NativeLibraryReader {
         };
         let target;
         let key = if key.kind == LibraryDeclarationKind::Alias {
-            let alias = self.read_definition(defining_library(key)?, key)?;
+            let alias = self.read_alias(key)?;
             target = alias_target(alias.references)?;
             &target
         } else {
@@ -634,7 +726,7 @@ impl NativeLibraryReader {
     }
 
     /// Decode the name routes when type projection first needs them.
-    fn read_type_index(&self) -> Result<Option<Arc<RustTypeNames>>, LibraryManifestError> {
+    fn read_type_index(&self) -> Result<Option<Arc<TypeNameSlot>>, LibraryManifestError> {
         let Some(reference) = self.paths.type_index.as_ref() else {
             return Ok(None);
         };
@@ -644,20 +736,32 @@ impl NativeLibraryReader {
                 .selected_slot(&key, Some(&reference.revision))
                 .map_err(|error| invalid(error.to_string()))?
                 .ok_or_else(|| invalid("native type name index omitted its selected record"))?;
-            let mut retained = RETAINED_TYPE_NAMES
-                .get_or_init(Mutex::default)
-                .lock()
-                .map_err(|_| invalid("native type names are unavailable"))?;
-            retained.retain(|_, names| names.strong_count() > 0);
-            if let Some(names) = retained.get(&reference.revision).and_then(Weak::upgrade) {
-                return Ok(names);
-            }
-            let bytes = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
-            let names = Arc::new(decode_type_names(&bytes)?);
-            retained.insert(reference.revision.clone(), Arc::downgrade(&names));
+            let names = TypeNameSlot::select(&reference.revision)?;
+            names.admit(|| {
+                let bytes = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
+                decode_type_names(&bytes)
+            })?;
             Ok(names)
         })?;
         Ok(Some(names))
+    }
+
+    /// Validate a re-export in the publication that indexed its spelling. A mixed Loaf can import a Rust crate under
+    /// an extern alias, so the lookup prefix can differ from the rustc crate name recorded by the alias row.
+    fn read_alias(&self, key: &LibraryDeclarationKey) -> Result<LibraryDeclarationRow, LibraryManifestError> {
+        let address = record_address(RecordFamily::Alias, REACHABLE_DECLARATION_ORDINAL, &key.identity);
+        let value = self.with_set(&self.name, |records| self.read_native_value(records, &address))?;
+        let row = decode_library_declaration(key, &value).map_err(invalid)?;
+        if row.language != "rust"
+            || row.library.is_empty()
+            || (self.paths.revisions.is_empty() && row.library != self.name)
+        {
+            return Err(invalid(format!(
+                "native alias `{}` has another exporting library or language",
+                key.identity
+            )));
+        }
+        Ok(row)
     }
 
     /// Open or reuse the recorded owner, and verify that the selected row names its exact definition key.
@@ -691,7 +795,7 @@ impl NativeLibraryReader {
     fn read_implementation(
         &self,
         key: &LibraryDeclarationKey,
-        project: &dyn Fn(&str) -> Option<String>,
+        project: Option<&dyn Fn(&str) -> Option<String>>,
     ) -> Result<RustImplementedTrait, LibraryManifestError> {
         let alias = implementation_spellings::is_alias(key)
             .then(|| self.implementation_alias(key))
@@ -706,7 +810,10 @@ impl NativeLibraryReader {
             || {
                 let signature = self.read_definition(defining_library(key)?, key)?.signature;
                 let source_bytes = signature.len();
-                Ok((read_embedded(signature).map_err(invalid)?, source_bytes))
+                Ok((
+                    internal_models_native::library_trait_implementation::read_metadata(signature).map_err(invalid)?,
+                    source_bytes,
+                ))
             },
         )?;
         // The name projection owns its copy. The memo retains the authenticated names for other consumers.
@@ -714,7 +821,11 @@ impl NativeLibraryReader {
         if let Some(alias) = alias.as_ref() {
             implementation_spellings::restore(&mut metadata, &alias.spellings)?;
         }
-        let template = restore_projected(metadata, &project).map_err(invalid)?;
+        let template = match project {
+            Some(project) => restore_projected(metadata, &project),
+            None => restore(metadata),
+        }
+        .map_err(invalid)?;
         Ok(address_implementation(template, key))
     }
 
@@ -730,7 +841,7 @@ impl NativeLibraryReader {
                 let row = self.read_definition(defining_library(key)?, key)?;
                 let target = alias_target(row.references)?;
                 let source_bytes = row.signature.len().saturating_add(target.identity.len());
-                let spellings = fact_value::decode_embedded(row.signature)?;
+                let spellings = implementation_spellings::decode(key, &target, row.signature)?;
                 Ok((NativeImplementationAlias { target, spellings }, source_bytes))
             },
         )

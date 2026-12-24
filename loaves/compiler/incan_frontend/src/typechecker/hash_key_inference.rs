@@ -15,7 +15,7 @@
 //! plain assignments over them, and comprehension targets. A use it cannot type is not a requirement, so it never
 //! refuses a call the build would accept.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::TypeChecker;
 use crate::ast::{
@@ -52,10 +52,23 @@ pub(in crate::typechecker) enum HashKeyCallable {
 struct ScanTarget<'a> {
     callable: HashKeyCallable,
     generic_params: &'a [TypeParam],
+    trait_params: &'a [TypeParam],
     type_params: Vec<String>,
     params: Vec<(String, ParamKind, ResolvedType)>,
+    writable_params: Vec<&'a str>,
     return_type: ResolvedType,
     body: &'a [Spanned<Statement>],
+}
+
+impl ScanTarget<'_> {
+    /// Visit callable binders first so an explicitly declared method binder shadows its enclosing trait binder.
+    fn body_binders(&self) -> impl Iterator<Item = &TypeParam> {
+        self.generic_params.iter().chain(
+            self.trait_params
+                .iter()
+                .filter(|owner| !self.generic_params.iter().any(|parameter| parameter.name == owner.name)),
+        )
+    }
 }
 
 /// One source body's restricted inference result. These are transfer facts, not a checked body or durable record key.
@@ -83,45 +96,64 @@ struct HashKeyInfluences {
 #[derive(Debug, Default)]
 struct HashKeyInfluenceCounters {
     body_scans: usize,
-    iterations: usize,
     member_visits: usize,
+    requirement_visits: usize,
+    forwarding_visits: usize,
 }
 
-/// Apply the existing source-order growing fixed point to extracted facts. This preserves the original ordering and
-/// empty-entry behavior; SCC scheduling and durable publication belong to the record producer, not this adapter.
+/// Propagate each newly required binder to its readers. Cycles settle because each binder enters the queue once.
+/// Scratch borrows the extracted facts and only the closed requirement sets leave this pass.
 fn resolve_influences(
     influences: &HashKeyInfluences,
 ) -> (HashMap<HashKeyCallable, BTreeSet<String>>, HashKeyInfluenceCounters) {
-    let mut requirements = HashMap::<HashKeyCallable, BTreeSet<String>>::new();
+    type Binder<'a> = (&'a HashKeyCallable, &'a str);
+    let mut readers: HashMap<Binder<'_>, Vec<Binder<'_>>> = HashMap::new();
+    let mut seen: HashSet<Binder<'_>> = HashSet::new();
+    let mut pending = VecDeque::new();
     let mut counters = HashKeyInfluenceCounters {
         body_scans: influences.body_scans,
         ..HashKeyInfluenceCounters::default()
     };
-    loop {
-        counters.iterations += 1;
-        let mut changed = false;
-        for influence in &influences.rows {
-            counters.member_visits += 1;
-            let mut propagated = influence.direct.clone();
-            for forward in &influence.forwards {
-                if requirements
-                    .get(&forward.callee)
-                    .is_some_and(|params| params.contains(&forward.callee_parameter))
-                {
-                    propagated.extend(forward.parameters.iter().cloned());
-                }
-            }
-            for parameter in propagated {
-                changed |= requirements
-                    .entry(influence.callable.clone())
-                    .or_default()
-                    .insert(parameter);
+    for influence in &influences.rows {
+        counters.member_visits += 1;
+        for parameter in &influence.direct {
+            let binder = (&influence.callable, parameter.as_str());
+            if seen.insert(binder) {
+                pending.push_back(binder);
             }
         }
-        if !changed {
-            return (requirements, counters);
+        for forward in &influence.forwards {
+            readers
+                .entry((&forward.callee, forward.callee_parameter.as_str()))
+                .or_default()
+                .extend(
+                    forward
+                        .parameters
+                        .iter()
+                        .map(|parameter| (&influence.callable, parameter.as_str())),
+                );
         }
     }
+    let mut requirements: HashMap<&HashKeyCallable, BTreeSet<String>> = HashMap::new();
+    while let Some(binder @ (callable, parameter)) = pending.pop_front() {
+        counters.requirement_visits += 1;
+        requirements.entry(callable).or_default().insert(parameter.to_owned());
+        if let Some(dependents) = readers.get(&binder) {
+            for &dependent in dependents {
+                counters.forwarding_visits += 1;
+                if seen.insert(dependent) {
+                    pending.push_back(dependent);
+                }
+            }
+        }
+    }
+    (
+        requirements
+            .into_iter()
+            .map(|(callable, parameters)| (callable.clone(), parameters))
+            .collect(),
+        counters,
+    )
 }
 
 impl TypeChecker {
@@ -191,19 +223,28 @@ impl TypeChecker {
                     targets.push(ScanTarget {
                         callable: HashKeyCallable::Function(function.name.clone()),
                         generic_params: &function.type_params,
+                        trait_params: &[],
                         type_params: self.hash_key_candidate_type_params(&function.type_params),
                         params: self.hash_key_scan_params(&function.params),
+                        writable_params: function
+                            .params
+                            .iter()
+                            .filter(|param| param.node.is_mut)
+                            .map(|param| param.node.name.as_str())
+                            .collect(),
                         return_type: resolve_type(&function.return_type.node, &self.symbols),
                         body: &function.body,
                     });
                 }
-                Declaration::Model(model) => self.push_method_targets(&model.name, &model.methods, &mut targets),
-                Declaration::Class(class) => self.push_method_targets(&class.name, &class.methods, &mut targets),
-                Declaration::Enum(en) => self.push_method_targets(&en.name, &en.methods, &mut targets),
+                Declaration::Model(model) => self.push_method_targets(&model.name, &model.methods, &[], &mut targets),
+                Declaration::Class(class) => self.push_method_targets(&class.name, &class.methods, &[], &mut targets),
+                Declaration::Enum(en) => self.push_method_targets(&en.name, &en.methods, &[], &mut targets),
                 Declaration::Newtype(newtype) => {
-                    self.push_method_targets(&newtype.name, &newtype.methods, &mut targets);
+                    self.push_method_targets(&newtype.name, &newtype.methods, &[], &mut targets);
                 }
-                Declaration::Trait(trait_) => self.push_method_targets(&trait_.name, &trait_.methods, &mut targets),
+                Declaration::Trait(trait_) => {
+                    self.push_method_targets(&trait_.name, &trait_.methods, &trait_.type_params, &mut targets);
+                }
                 _ => {}
             }
         }
@@ -215,24 +256,36 @@ impl TypeChecker {
         &self,
         owner: &str,
         methods: &'a [Spanned<MethodDecl>],
+        trait_params: &'a [TypeParam],
         targets: &mut Vec<ScanTarget<'a>>,
     ) {
         for method in methods {
-            let (false, Some(body)) = (method.node.type_params.is_empty(), method.node.body.as_ref()) else {
+            let Some(body) = method.node.body.as_ref() else {
                 continue;
             };
+            if method.node.type_params.is_empty() && trait_params.is_empty() {
+                continue;
+            }
             targets.push(ScanTarget {
                 callable: HashKeyCallable::Method {
                     owner: owner.to_string(),
                     method: method.node.name.clone(),
                 },
                 generic_params: &method.node.type_params,
+                trait_params,
                 type_params: if self.lookup_semantic_trait_info(owner).is_some() {
                     Vec::new()
                 } else {
                     self.hash_key_candidate_type_params(&method.node.type_params)
                 },
                 params: self.hash_key_scan_params(&method.node.params),
+                writable_params: method
+                    .node
+                    .params
+                    .iter()
+                    .filter(|param| param.node.is_mut)
+                    .map(|param| param.node.name.as_str())
+                    .collect(),
                 return_type: resolve_type(&method.node.return_type.node, &self.symbols),
                 body,
             });
@@ -316,6 +369,7 @@ impl TypeChecker {
             .map(|(name, _, ty)| (name.clone(), ty.clone()))
             .collect::<HashMap<_, _>>();
         self.bind_statement_locals(target.body, &mut env);
+        body_bounds.observe_append_copies();
         let mut hashed = Vec::new();
         let mut forwards = Vec::new();
 

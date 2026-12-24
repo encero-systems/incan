@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::PoisonError;
 
 use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
+use serde::de::DeserializeOwned;
+#[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -52,7 +54,7 @@ pub(in crate::loaf_index) fn read_scoped(
     if rows.len() != 1 || entry.key != key {
         return Err(fail("ambiguous or invalid scoped declaration".into()));
     }
-    let Some(summary) = read_summary(set, dir, name)? else {
+    let Some(summary) = read_summary(&set, dir, name)? else {
         return Err(fail("scoped declaration has no library metadata".into()));
     };
     if entry.revision != entry.value {
@@ -67,23 +69,20 @@ pub(in crate::loaf_index) fn read_scoped(
 
 /// Read the `family` records named `declaration` (a declaration, or a public namespace by its path) in one installed
 /// Loaf.
-pub(in crate::loaf_index) fn read_declaration(
+pub(in crate::loaf_index) fn read_declaration<T: DeserializeOwned>(
     dir: &Path,
     name: &str,
     family: &str,
     declaration: &str,
-) -> Result<Option<(Vec<Value>, String)>, LoafIndexError> {
+) -> Result<Option<(Vec<T>, String)>, LoafIndexError> {
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    read_declaration_in(set, dir, name, family, declaration)
+    read_named_in(&set, dir, name, family, declaration)
 }
 
-/// Read the `family` records of the declaration named `declaration` in the Loaf group `name` of `set`, with the
-/// manifest digest of the inventory the index admitted the group by. An overloaded name has one record per overload,
-/// read in declaration order.
-///
-/// A set converted before declarations had records of their own has none; the reader then has the contract metadata.
+/// Expose the predecessor fact projection for tests that compare publication shape.
+#[cfg(test)]
 pub(super) fn read_declaration_in(
     set: &RecordSet,
     dir: &Path,
@@ -91,6 +90,21 @@ pub(super) fn read_declaration_in(
     family: &str,
     declaration: &str,
 ) -> Result<Option<(Vec<Value>, String)>, LoafIndexError> {
+    read_named_in(set, dir, name, family, declaration)
+}
+
+/// Read the `family` records of the declaration named `declaration` in the Loaf group `name` of `set`, with the
+/// manifest digest of the inventory the index admitted the group by. An overloaded name has one record per overload,
+/// read in declaration order.
+///
+/// A set converted before declarations had records of their own has none; the reader then has the contract metadata.
+fn read_named_in<T: DeserializeOwned>(
+    set: &RecordSet,
+    dir: &Path,
+    name: &str,
+    family: &str,
+    declaration: &str,
+) -> Result<Option<(Vec<T>, String)>, LoafIndexError> {
     // Root exports also remain members of the complete manifest projection.
     if !NAMED_FAMILIES.contains(&family) && LibraryDeclarationKind::from_name(family).is_none() {
         return Err(unreadable(

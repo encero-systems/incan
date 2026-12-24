@@ -204,6 +204,8 @@ fn nominal(type_info: &TypeCheckInfo, name: &str) -> Option<bir::NominalDeclarat
     Some(bir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -227,6 +229,7 @@ fn nominal(type_info: &TypeCheckInfo, name: &str) -> Option<bir::NominalDeclarat
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: bir::NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: bir::NewtypeStringConversion::Unselected,
         derives: Vec::new(),
         named_type_identities: Default::default(),
@@ -271,6 +274,17 @@ pub(super) fn project_type(ty: IncanType, facts: &TypeCheckInfo) -> IncanType {
     }
     // Function cache entries describe storage before callable passing facts are retained. Project their components
     // from the original native parameter provenance so an inline collection cannot erase its owned ABI.
+    if matches!(ty.callable_view_signature(), IncanType::Function { .. })
+        && let IncanType::Generic { base, args } = ty
+    {
+        return IncanType::Generic {
+            base,
+            args: args
+                .into_iter()
+                .map(|signature| project_type(signature, facts))
+                .collect(),
+        };
+    }
     let ty = match ty {
         IncanType::Function { params, return_type } => {
             return IncanType::Function {
@@ -317,12 +331,15 @@ pub(super) fn project_type(ty: IncanType, facts: &TypeCheckInfo) -> IncanType {
 }
 
 /// Retain a source native collection's owned outer ABI before its checked storage becomes a builtin collection.
-/// Only an inspected Rust path projected to List, Dict or Set grants this fact; ordinary source collections borrow.
+/// Only an inspected Rust path or a checked native generic projection grants this fact.
 pub(super) fn native_collection_parameter(ty: &IncanType, facts: &TypeCheckInfo) -> bool {
-    if !matches!(ty, IncanType::RustInteropPath(_)) {
-        return false;
+    match ty {
+        IncanType::RustInteropPath(_) => owned_collection_storage(&project_type(ty.clone(), facts)),
+        IncanType::Generic { base, .. } if base.contains("::") => {
+            facts.rust.storage_types.get(ty).is_some_and(owned_collection_storage)
+        }
+        _ => false,
     }
-    owned_collection_storage(&project_type(ty.clone(), facts))
 }
 
 /// Recognize an owned builtin collection carrier after the accepting checker has projected native storage.

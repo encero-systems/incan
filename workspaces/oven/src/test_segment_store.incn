@@ -1,6 +1,7 @@
 """Segment store contracts: validated transactions, durable publication, damage told apart from absence, compaction."""
 
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command, exit as native_exit
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -13,7 +14,9 @@ from pub::incan_platform.store.index import (
     pack_path, page_file, read_page,
 )
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
+from compiler_plan_frames import CHECKED_RANGE_LIST, stage_checked_ranges
 from store_path_conversion import collect_layouts, store_path
+from pub::incan_platform.store.compaction import compact_bounded
 from std.fs import Path
 from pub::incan_platform.durability import sync_ordered
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
@@ -45,6 +48,7 @@ from pub::incan_platform.store import (
     fork,
     read_counts,
     lease,
+    lease_token,
     view_snapshot,
     durable_syncs,
     graph_barriers,
@@ -165,16 +169,20 @@ pub def test_a_snapshot_keeps_its_generation_and_reads_tell_values_tombstones_an
     # Repeated pins of one exact snapshot share one descriptor, without another file publication.
     held = store_result(lease(first))?
     leases = root.joinpath("leases")
+    entry = leases.joinpath(f".{lease_token(first)}.incan.lock")
+    assert entry.is_file(), "the active execution pin has no registration"
     before = len(io_result(leases.iterdir())?)
-    assert before == deleted.generation + 1, "an execution pin published a duplicate durable descriptor"
     another = store_result(lease(first))?
-    assert len(io_result(leases.iterdir())?) == before
+    assert len(io_result(leases.iterdir())?) == before, "a second pin created another descriptor"
+    drop(another)
+    assert entry.is_file(), "ending the second pin retired the first reader's descriptor"
     unbound = store_result(snapshot(root, "unbound"))?
     unbound_lease = store_result(lease(unbound))?
     store_result(collect_layouts(root))?
     assert text(lookup(empty, "a")) == "<absent>"
     assert text(lookup(unbound, "a")) == "<absent>"
     prove_snapshot_collection(scratch.path().joinpath("collection"))?
+    drop(held)
     return Ok(None)
 
 
@@ -330,6 +338,19 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     println(f"S2 canonical compaction: equal_base={left_segments[0]} equal_index={left.index}")
     assert text(lookup(right, "b")) == "y"
     assert text(lookup(right, "c")) == "<deleted>"
+    narrow = store_result(compact_bounded(store_path(one), 15000))?
+    assert narrow.frames == 3 and narrow.segments == 3
+    assert narrow.peak_working_bytes <= narrow.working_bytes
+    assert text(lookup(narrow.snapshot, "a")) == "x"
+    assert text(lookup(narrow.snapshot, "b")) == "y"
+    assert text(lookup(narrow.snapshot, "c")) == "<deleted>"
+    empty = store_result(fork(narrow.snapshot, "empty"))?
+    _ = store_result(commit(put(begin(empty), "c", b"")))?
+    branched = store_result(compact(one))?
+    assert text(lookup(branched, "c")) == "<deleted>"
+    match store_result(lookup(store_result(view_snapshot(branched, "empty"))?, "c"))?:
+        Lookup.Found(value) => assert value.view.len() == 0
+        _ => return Err("compaction lost an empty value beside another view's tombstone")
     source = scratch.path().joinpath("artifact")
     io_result(source.write_bytes(b"program"))?
     digest = store_result(put_payload(two, source))?
@@ -342,6 +363,37 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
             assert false, "a damaged payload was accepted as stored"
         Err(error) =>
             assert error.kind == StoreFailure.Integrity, error.message()
+    return verify_checked_range_digest_kinds(scratch.path())
+
+
+def verify_checked_range_digest_kinds(root: Path) -> Result[None, str]:
+    """Stage old and new ranges, preserving the full extent of equal values under different keys."""
+    source = root.joinpath("checked-original.seg")
+    cache = root.joinpath("checked-exchange")
+    io_result(cache.mkdir(false, false))?
+    legacy = b"\x01\x00\x00\x00\x00\x00\x00\x00aold"
+    left = b"\x01\x00\x00\x00\x00\x00\x00\x00bsame"
+    right = b"\x01\x00\x00\x00\x00\x00\x00\x00csame"
+    buffer = BytesIO(b"")
+    for frame in [legacy, left, right]:
+        io_result(buffer.write_bytes(frame))?
+    io_result(source.write_bytes(buffer.getvalue()))?
+    legacy_digest = hexlify(sha256.digest(legacy))
+    value_digest = hexlify(sha256.digest(b"same"))
+    left_name = hexlify(sha256.digest(b"left checked range"))
+    right_name = hexlify(sha256.digest(b"right checked range"))
+    left_offset = len(legacy)
+    right_offset = left_offset + len(left)
+    inventory = (
+        f"{source.0}\t0\t{len(legacy)}\t{legacy_digest}\t{legacy_digest}\tframe\t-\n"
+        + f"{source.0}\t{left_offset}\t{len(left)}\t{value_digest}\t{left_name}\tinline-value\t62\n"
+        + f"{source.0}\t{right_offset}\t{len(right)}\t{value_digest}\t{right_name}\tinline-value\t63\n"
+    )
+    io_result(root.joinpath(CHECKED_RANGE_LIST).write_bytes(inventory.encode("utf-8")))?
+    stage_checked_ranges(root, cache)?
+    assert read_bytes(cache.joinpath(legacy_digest + ".seg"))? == legacy
+    assert read_bytes(cache.joinpath(left_name + ".seg"))? == left
+    assert read_bytes(cache.joinpath(right_name + ".seg"))? == right
     return Ok(None)
 
 
@@ -703,15 +755,13 @@ def publish_peer_replacements(root: Path) -> Result[None, str]:
     reads = observed_work.get("store_manifest_read", 0) - before
     observe_work(WorkObserver())
     selected = published.snapshot
-    following = Path(manifest_path(selected.root, selected.generation, selected.digest).value)
-    new_bytes = io_result(io_result(following.stat())?.size())?
     assert published.pin is not None
     assert selected.generation > home.generation and text(lookup(selected, "key")) == "home-new"
-    # The new manifest is opened once to audit the execution pin before CURRENT is switched.
-    manifest_bytes = old_bytes * (reads - 1) + new_bytes
+    # Only the prior manifest is opened: the execution pin reuses the digest that the writer proved for the new one.
+    manifest_bytes = old_bytes * reads
     println(f"publication: {reads} manifest opens, {manifest_bytes} manifest bytes")
     _ = store_result(collect_layouts(root))?
-    assert reads == 2, f"publication opened {reads} manifests for one prior and one new generation"
+    assert reads == 1, f"publication opened {reads} manifests although it wrote the new one itself"
     return Ok(None)
 
 
@@ -850,6 +900,7 @@ pub def test_injected_128_bit_locator_collision_resolves_by_full_key() -> Result
                                 length=location.length,
                                 digest=location.digest,
                                 tombstone=location.tombstone,
+                                inline_value=location.inline_value,
                             ),
                         ),
                     ),

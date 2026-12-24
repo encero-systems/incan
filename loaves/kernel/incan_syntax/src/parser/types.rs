@@ -2,7 +2,7 @@
 ///
 /// This chunk parses syntactic type expressions (annotations), including:
 /// - Simple names (`int`, `Foo`)
-/// - Generic applications (`List[int]`, `Callable[int, int]`)
+/// - Generic applications (`List[int]`, `Callable[(int) -> int]`)
 /// - Constrained primitive types (`int[ge=0]`, `int[gt=0, lt=10]`)
 /// - Tuple types (`(int, str)`)
 /// - Function types (`(int, str) -> bool`)
@@ -105,6 +105,8 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        let end = self.tokens[self.pos - 1].span.end;
+        self.refuse_retired_callable_spelling(&name, &type_args, Span::new(start, end));
         Ok(TraitBound {
             name,
             name_span,
@@ -184,6 +186,19 @@ impl<'a> Parser<'a> {
     fn type_atom(&mut self) -> Result<Spanned<Type>, CompileError> {
         let start = self.current_span().start;
 
+        if self.check_keyword(KeywordId::Async) && self.peek_next().kind.is_punctuation(PunctuationId::LParen) {
+            self.advance();
+            let signature = self.type_atom()?;
+            if !matches!(signature.node, Type::Function(..)) {
+                return Err(CompileError::syntax(
+                    "Expected a function signature after 'async'".to_owned(),
+                    Span::new(start, signature.span.end),
+                ));
+            }
+            let span = Span::new(start, signature.span.end);
+            return Ok(Spanned::new(Type::AsyncFunction(Box::new(signature)), span));
+        }
+
         if self.match_op(OperatorId::Amp) {
             let mutable = self.match_keyword(KeywordId::Mut);
             let inner = self.type_atom()?;
@@ -214,9 +229,11 @@ impl<'a> Parser<'a> {
             return Ok(Spanned::new(Type::IntLiteral(value), Span::new(start, end)));
         }
 
-        // Named type. Rust backing paths use `::` (`proto_mod::Binary`), while normal Incan
-        // namespace types use `.` (`c.i32`). Preserve that distinction so formatters and
-        // vocabulary desugarers never have to guess the source spelling.
+        self.named_type_atom(start)
+    }
+
+    /// Preserve the source distinction between Incan namespace types and Rust backing paths.
+    fn named_type_atom(&mut self, start: usize) -> Result<Spanned<Type>, CompileError> {
         let name = self.identifier()?;
 
         // Check for Self type (refers to the implementing type in traits)
@@ -279,8 +296,8 @@ impl<'a> Parser<'a> {
                 "Expected ']' after type arguments",
             )?;
             let end = self.tokens[self.pos - 1].span.end;
-            if type_name == "Callable" {
-                return self.desugar_callable_type(args, start, end);
+            if let Some(name) = path.last() {
+                self.refuse_retired_callable_spelling(name, &args, Span::new(start, end));
             }
             if dotted {
                 Ok(Spanned::new(Type::DottedGeneric(path, args), Span::new(start, end)))
@@ -289,9 +306,13 @@ impl<'a> Parser<'a> {
             }
         } else if path.len() == 1 {
             let end = self.tokens[self.pos - 1].span.end;
+            self.refuse_retired_callable_spelling(&path[0], &[], Span::new(start, end));
             Ok(Spanned::new(Type::Simple(path[0].clone()), Span::new(start, end)))
         } else if dotted {
             let end = self.tokens[self.pos - 1].span.end;
+            if let Some(name) = path.last() {
+                self.refuse_retired_callable_spelling(name, &[], Span::new(start, end));
+            }
             Ok(Spanned::new(Type::Dotted(path), Span::new(start, end)))
         } else {
             let end = self.tokens[self.pos - 1].span.end;
@@ -301,71 +322,102 @@ impl<'a> Parser<'a> {
 
     /// Parse a unit, grouped, tuple or function type after its opening parenthesis was consumed.
     ///
-    /// Parameter mutability is retained until an arrow selects a function type; grouped and tuple types refuse it.
+    /// Parameter syntax is retained until an arrow selects a function type; grouped and tuple types refuse it.
     fn parenthesized_type(&mut self, start: usize) -> Result<Spanned<Type>, CompileError> {
-        if self.match_token(&TokenKind::Punctuation(PunctuationId::RParen)) {
-            if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
-                let ret = self.type_expr()?;
-                let end = ret.span.end;
-                return Ok(Spanned::new(
-                    Type::Function(vec![], Box::new(ret)),
-                    Span::new(start, end),
-                ));
+        let mut entries = Vec::new();
+        let mut modes = ParameterModes::default();
+        let mut had_comma = false;
+        let mut separator_span = None;
+        self.skip_newlines();
+        while !self.check_punct(PunctuationId::RParen) {
+            let span = self.current_span();
+            if self.parameter_separator(&mut modes, entries.len())? {
+                separator_span.get_or_insert(span);
+            } else {
+                let entry = self.parenthesized_type_entry()?;
+                if let Type::SignatureParameter(parameter) = &entry.node {
+                    modes.note_parameter(parameter.kind, entries.len() + 1);
+                } else if modes.keyword_only_start.is_some() {
+                    return Err(CompileError::syntax(
+                        "A keyword-only parameter must have a name".to_owned(),
+                        entry.span,
+                    ));
+                }
+                entries.push(entry);
             }
-            let end = self.tokens[self.pos - 1].span.end;
-            return Ok(Spanned::new(Type::Unit, Span::new(start, end)));
+            self.skip_newlines();
+            if !self.match_punct(PunctuationId::Comma) {
+                break;
+            }
+            had_comma = true;
+            self.skip_newlines();
         }
-
-        let first = self.parenthesized_type_entry()?;
-        if self.match_token(&TokenKind::Punctuation(PunctuationId::Comma)) {
-            let mut types = vec![first];
-            if !self.check(&TokenKind::Punctuation(PunctuationId::RParen)) {
-                loop {
-                    types.push(self.parenthesized_type_entry()?);
-                    if !self.match_token(&TokenKind::Punctuation(PunctuationId::Comma)) {
-                        break;
-                    }
+        let close_end = self
+            .expect(&TokenKind::Punctuation(PunctuationId::RParen), "Expected ')'")?
+            .span
+            .end;
+        if self.match_punct(PunctuationId::Arrow) {
+            modes.validate()?;
+            for (index, entry) in entries.iter_mut().enumerate() {
+                if let Type::SignatureParameter(parameter) = &mut entry.node {
+                    parameter.kind = modes.kind(index, parameter.kind);
                 }
             }
-            self.expect(
-                &TokenKind::Punctuation(PunctuationId::RParen),
-                "Expected ')' after tuple type",
-            )?;
-            if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
-                let ret = self.type_expr()?;
-                let end = ret.span.end;
-                return Ok(Spanned::new(
-                    Type::Function(types, Box::new(ret)),
-                    Span::new(start, end),
-                ));
-            }
-            Self::refuse_mut_marker_outside_callable_params(&types)?;
-            let end = self.tokens[self.pos - 1].span.end;
-            return Ok(Spanned::new(Type::Tuple(types), Span::new(start, end)));
-        }
-
-        self.expect(&TokenKind::Punctuation(PunctuationId::RParen), "Expected ')'")?;
-        if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
             let ret = self.type_expr()?;
             let end = ret.span.end;
             return Ok(Spanned::new(
-                Type::Function(vec![first], Box::new(ret)),
+                Type::Function(entries, Box::new(ret)),
                 Span::new(start, end),
             ));
         }
-        Self::refuse_mut_marker_outside_callable_params(std::slice::from_ref(&first))?;
-        Ok(first)
+        if let Some(span) = separator_span {
+            return Err(CompileError::syntax(
+                "Parameter separators belong in a function signature followed by '->'".to_owned(),
+                span,
+            ));
+        }
+        Self::refuse_signature_parameters_outside_arrow(&entries)?;
+        let span = Span::new(start, close_end);
+        if had_comma {
+            Ok(Spanned::new(Type::Tuple(entries), span))
+        } else {
+            Ok(entries.pop().unwrap_or_else(|| Spanned::new(Type::Unit, span)))
+        }
     }
 
-    /// Parse one entry of a parenthesized type list, admitting the `mut` marker a callable type's parameter may carry.
+    /// Read one possible signature parameter, preserving declaration-style names and rest kinds.
     ///
-    /// Whether the list holds a callable type's parameters is known only at the `->` after its `)`, so the marker is
-    /// read here for every entry and [`Self::refuse_mut_marker_outside_callable_params`] refuses it when the list turns
-    /// out to be a tuple or a grouped type. `Callable[...]` parses its parameter list as a tuple type argument, so it
-    /// does not take the marker; `(mut T, ...) -> R` is its one spelling.
+    /// Only the arrow after the list determines whether parameter syntax was permitted.
     fn parenthesized_type_entry(&mut self) -> Result<Spanned<Type>, CompileError> {
         let start = self.current_span().start;
-        if !self.match_keyword(KeywordId::Mut) {
+        let (is_mut, kind) = self.parameter_prefix();
+        if kind != ParamKind::Normal || self.peek_next().kind.is_punctuation(PunctuationId::Colon) {
+            let name = self.identifier()?;
+            self.expect(
+                &TokenKind::Punctuation(PunctuationId::Colon),
+                "Expected ':' after parameter name",
+            )?;
+            let ty = self.type_expr()?;
+            let omittable = self.match_op(OperatorId::Eq);
+            if omittable {
+                self.expect(
+                    &TokenKind::Punctuation(PunctuationId::Ellipsis),
+                    "Use '...' to mark an omittable parameter in a function signature",
+                )?;
+            }
+            let span = Span::new(start, self.tokens[self.pos - 1].span.end);
+            return Ok(Spanned::new(
+                Type::SignatureParameter(Box::new(SignatureParameter {
+                    name,
+                    ty,
+                    kind,
+                    is_mut,
+                    omittable,
+                })),
+                span,
+            ));
+        }
+        if !is_mut {
             return self.type_expr();
         }
         let inner = self.type_expr()?;
@@ -373,8 +425,17 @@ impl<'a> Parser<'a> {
         Ok(Spanned::new(Type::MutParam(Box::new(inner)), Span::new(start, end)))
     }
 
-    /// Refuse a `mut` marker in a parenthesized type list that is not followed by `->`.
-    fn refuse_mut_marker_outside_callable_params(entries: &[Spanned<Type>]) -> Result<(), CompileError> {
+    /// Refuse named and marked parameters when the parenthesized list has no signature arrow.
+    fn refuse_signature_parameters_outside_arrow(entries: &[Spanned<Type>]) -> Result<(), CompileError> {
+        if let Some(named) = entries
+            .iter()
+            .find(|entry| matches!(entry.node, Type::SignatureParameter(_)))
+        {
+            return Err(CompileError::syntax(
+                "A named parameter belongs in a function signature followed by '->'".to_owned(),
+                named.span,
+            ));
+        }
         match entries.iter().find(|entry| matches!(entry.node, Type::MutParam(_))) {
             Some(marked) => Err(CompileError::syntax(
                 "`mut` marks a parameter of a callable type, as in `(mut Counter, int) -> int`; a tuple or a \
@@ -386,33 +447,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// RFC 035: desugar `Callable[Params, R]` into `Type::Function`.
-    ///
-    /// - `Callable[(), R]` => `() -> R`
-    /// - `Callable[A, R]` => `(A) -> R`
-    /// - `Callable[(A, B), R]` => `(A, B) -> R`
-    fn desugar_callable_type(
-        &mut self,
-        mut args: Vec<Spanned<Type>>,
-        start: usize,
-        end: usize,
-    ) -> Result<Spanned<Type>, CompileError> {
-        if args.len() != 2 {
-            return Err(CompileError::new(
-                "Callable[...] expects exactly 2 type arguments: Callable[Params, Return]".to_string(),
-                Span::new(start, end),
-            ));
+    /// Report retired trait names consistently in annotations, adoptions, bounds and imports.
+    fn refuse_retired_callable_spelling(&mut self, spelling: &str, args: &[Spanned<Type>], span: Span) {
+        let name = spelling.rsplit('.').next().unwrap_or(spelling);
+        if let Some(arity) = incan_lang::lang::callables::retired_arity(name) {
+            self.errors
+                .push(errors::removed_callable_trait(name, arity, args, span));
         }
-
-        let params_arg = args.remove(0);
-        let ret = Box::new(args.remove(0));
-        let params = match params_arg.node {
-            Type::Tuple(types) => types,
-            Type::Unit => Vec::new(),
-            other => vec![Spanned::new(other, params_arg.span)],
-        };
-
-        Ok(Spanned::new(Type::Function(params, ret), Span::new(start, end)))
     }
 
     /// Parse the comma-separated contents of an RFC 017 constrained primitive bracket block.

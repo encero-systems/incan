@@ -43,6 +43,7 @@ from std.json import JsonValue
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from files import read_json
 from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
+pub from home_paths import located
 from target_selection import cross_target
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
@@ -68,6 +69,7 @@ from frozen_inputs import clear as clear_frozen_inputs
 from installation_page import (
     readmit as readmit_installation_page,
     recall as recall_installation,
+    release_scope as release_installation_scope,
     retain as retain_installation,
 )
 from error_text import json_result
@@ -158,13 +160,16 @@ pub def installed_libraries() -> Result[list[Path], str]:
     """
     The native libraries the selected installation links into builds, which collection keeps whatever project
     registered them. Read the selected page, or its installation description if the home has yet to admit it.
-    Retention inspection never admits an installation as a side effect.
+    Retention inspection never admits an installation as a side effect. Its callers collect or measure the home's
+    Bakery next, which is also the catalog, so the lease the page read took on that Bakery ends before they do.
     """
     selected = toolchain_directory()?
     if not selected.joinpath("toolchain.json").is_file():
         return Ok([])
     directory = io_result(selected.resolve())?
-    if let Some(page) = recall_installation(directory)?:
+    recalled = recall_installation(directory)
+    release_installation_scope()
+    if let Some(page) = recalled?:
         return Ok([Path(native.path) for native in page.toolchain.select().externs])
     return Ok([Path(native.path) for native in parsed_without_admission(directory)?.externs])
 
@@ -413,25 +418,6 @@ def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], s
     return Ok(paths)
 
 
-pub def located(directory: Path, path: str) -> str:
-    """
-    A manifest path as a usable one: relative to the toolchain `directory`, or as written when absolute.
-
-    A relative path is joined lexically with `.` and `..` collapsed, so one artifact named from different documents has
-    one spelling and equal artifacts compare equal.
-    """
-    if path.startswith("/"):
-        return path
-    mut parts = directory.0.split("/")
-    for part in path.split("/"):
-        if part == "..":
-            if len(parts) > 1:
-                parts = parts[:len(parts) - 1]
-        elif part != "." and part != "":
-            parts.append(part)
-    return "/".join(parts)
-
-
 def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list[str]]:
     """
     A toolchain description's fields, located in `directory`; a refusal is the field path that failed.
@@ -479,6 +465,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,
             editor_document=optional_flag(document, "editor_document")?,
+            captured_source_checks=optional_flag(document, "captured_source_checks")?,
             unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
             native_closures=NativeClosureInput(),

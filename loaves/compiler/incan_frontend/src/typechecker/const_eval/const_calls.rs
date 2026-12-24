@@ -232,7 +232,32 @@ impl TypeChecker {
             }
         }
 
-        for (field_name, field_info) in &model.fields {
+        let complete = self.check_const_constructor_field_coverage(type_name, &model.fields, &provided, call_span);
+        if had_error || !complete {
+            return None;
+        }
+
+        Some(ConstEvalResult {
+            ty: ResolvedType::Named(type_name.to_string()),
+            kind: result_kind,
+            value: None,
+            baked: self
+                .named_type_reference_identity(type_name)
+                .zip(baked)
+                .map(|(owner, fields)| Arc::new(BakedConst::Model(owner, fields))),
+        })
+    }
+
+    /// Require every const model field explicitly. Report omitted runtime defaults separately from required fields.
+    fn check_const_constructor_field_coverage(
+        &mut self,
+        type_name: &str,
+        fields: &std::collections::HashMap<String, crate::symbols::FieldInfo>,
+        provided: &std::collections::HashSet<String>,
+        call_span: Span,
+    ) -> bool {
+        let mut complete = true;
+        for (field_name, field_info) in fields {
             if provided.contains(field_name) {
                 continue;
             }
@@ -249,22 +274,9 @@ impl TypeChecker {
                     type_name, field_name, call_span,
                 ));
             }
-            had_error = true;
+            complete = false;
         }
-
-        if had_error {
-            return None;
-        }
-
-        Some(ConstEvalResult {
-            ty: ResolvedType::Named(type_name.to_string()),
-            kind: result_kind,
-            value: None,
-            baked: self
-                .named_type_reference_identity(type_name)
-                .zip(baked)
-                .map(|(owner, fields)| Arc::new(BakedConst::Model(owner, fields))),
-        })
+        complete
     }
 
     /// Resolve a model constructor field by canonical source name or model alias.

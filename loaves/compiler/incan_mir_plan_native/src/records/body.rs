@@ -103,7 +103,7 @@ pub(crate) fn restore_place(place: &StoredPlace, remap: &mut NominalRemap) -> Re
 }
 
 /// Retain one projection; slots and variants are positions within the named declaration's checked layout.
-fn store_projection(projection: &Projection, remap: &mut NominalRemap) -> Result<StoredProjection, String> {
+pub(super) fn store_projection(projection: &Projection, remap: &mut NominalRemap) -> Result<StoredProjection, String> {
     Ok(match projection {
         Projection::Whole => StoredProjection::Whole,
         Projection::Value => StoredProjection::Value,
@@ -121,7 +121,10 @@ fn store_projection(projection: &Projection, remap: &mut NominalRemap) -> Result
 }
 
 /// Restore one projection at the current positions of the declarations it reads.
-fn restore_projection(projection: &StoredProjection, remap: &mut NominalRemap) -> Result<Projection, String> {
+pub(super) fn restore_projection(
+    projection: &StoredProjection,
+    remap: &mut NominalRemap,
+) -> Result<Projection, String> {
     Ok(match projection {
         StoredProjection::Whole => Projection::Whole,
         StoredProjection::Value => Projection::Value,
@@ -172,7 +175,7 @@ fn restore_steps(stored: &[StoredFieldStep], remap: &mut NominalRemap) -> Result
 fn store_constant(value: &Constant, remap: &mut NominalRemap) -> Result<StoredConstant, String> {
     Ok(match value {
         Constant::Int(value) => StoredConstant::Int(*value),
-        Constant::Float(value) => StoredConstant::Float(*value),
+        Constant::Float(value) => StoredConstant::Float(value.to_bits()),
         Constant::Bool(value) => StoredConstant::Bool(*value),
         Constant::Unit => StoredConstant::Unit,
         Constant::Text(value) => StoredConstant::Text(value.clone()),
@@ -219,7 +222,7 @@ fn restore_frozen_values(values: &[StoredFrozenValue], remap: &mut NominalRemap)
 fn restore_constant(value: &StoredConstant, remap: &mut NominalRemap) -> Result<Constant, String> {
     Ok(match value {
         StoredConstant::Int(value) => Constant::Int(*value),
-        StoredConstant::Float(value) => Constant::Float(*value),
+        StoredConstant::Float(bits) => Constant::Float(f64::from_bits(*bits)),
         StoredConstant::Bool(value) => Constant::Bool(*value),
         StoredConstant::Unit => Constant::Unit,
         StoredConstant::Text(value) => Constant::Text(value.clone()),
@@ -373,6 +376,9 @@ fn store_nominal_rvalue(value: &RvalueKind, remap: &mut NominalRemap) -> Result<
             let slot = remap.slot(NominalKind::Model, *owner, "")?;
             StoredRvalue::Model(slot.index, store_operands(operands, remap)?)
         }
+        RvalueKind::OpenModel(path, operands) => {
+            StoredRvalue::OpenModel(path.clone(), store_operands(operands, remap)?)
+        }
         RvalueKind::Tuple(operands) => StoredRvalue::Tuple(store_operands(operands, remap)?),
         RvalueKind::Range(operands) => StoredRvalue::Range(store_operands(operands, remap)?),
         RvalueKind::MutBorrow(place) => StoredRvalue::MutBorrow(store_place(place, remap)?),
@@ -435,6 +441,9 @@ fn restore_nominal_rvalue(value: &StoredRvalue, remap: &mut NominalRemap) -> Res
         StoredRvalue::Model(ordinal, operands) => {
             let slot = remap.slot(NominalKind::Model, *ordinal, "")?;
             RvalueKind::Model(slot.index, restore_operands(operands, remap)?)
+        }
+        StoredRvalue::OpenModel(path, operands) => {
+            RvalueKind::OpenModel(path.clone(), restore_operands(operands, remap)?)
         }
         StoredRvalue::Tuple(operands) => RvalueKind::Tuple(restore_operands(operands, remap)?),
         StoredRvalue::Range(operands) => RvalueKind::Range(restore_operands(operands, remap)?),

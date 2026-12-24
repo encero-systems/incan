@@ -4,13 +4,54 @@ owner enforces and end in one typed terminal.
 """
 
 from rust::std::cell import RefCell
+from rust::std::ffi import OsString
 from rust::std::io import Error
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
-from rust::std::process import Child, Command, ExitStatus
+from rust::std::process import Child, Command, ExitStatus, Output, Stdio
 from rust::std::rc import Rc
 from rust::std::time import Instant
-from rust::incan_platform_clock import kill_process_group, retain_child as native_retain, spawn_unmasked as native_spawn
-from crate.probes import TreeUsage, process_tree_usage
+from rust::incan_platform_clock import (
+    ProgramContainment,
+    contained_compiler,
+    contained_program,
+    kill_process_group,
+    retain_child as native_retain,
+    spawn_unmasked as native_spawn,
+)
+from rust::libc import (
+    SIGABRT,
+    SIGALRM,
+    SIGBUS,
+    SIGCHLD,
+    SIGCONT,
+    SIGFPE,
+    SIGILL,
+    SIGIO,
+    SIGHUP,
+    SIGINT,
+    SIGKILL,
+    SIGPIPE,
+    SIGPROF,
+    SIGQUIT,
+    SIGSEGV,
+    SIGSTOP,
+    SIGSYS,
+    SIGTERM,
+    SIGTRAP,
+    SIGTSTP,
+    SIGTTIN,
+    SIGTTOU,
+    SIGURG,
+    SIGUSR1,
+    SIGUSR2,
+    SIGVTALRM,
+    SIGWINCH,
+    SIGXCPU,
+    SIGXFSZ,
+)
+from loaf.probes import TreeUsage, process_tree_usage
+
+pub from rust::incan_platform_clock import CompilerPipe
 
 # The signal an owner's kill sends, as a killed child's status reports it.
 const KILL_SIGNAL: int = 9
@@ -38,6 +79,12 @@ pub enum ChildTerminal:
     Signaled(int)
     Cancelled
     Limited(GrantLimit)
+
+    pub def succeeded(self) -> bool:
+        """Whether the child exited with status zero."""
+        match self:
+            ChildTerminal.Exited(code) => return code == 0
+            _ => return false
 
     pub def describe(self) -> str:
         """The terminal as one short phrase for reports, such as `exited 0` or `limit memory`."""
@@ -215,6 +262,66 @@ pub def retain_child(child: Child) -> Result[None, str]:
 pub def spawn_unmasked(mut command: BorrowedMut[Command]) -> Result[Child, Error]:
     """Start this child with an empty signal mask even if the calling thread blocks signals."""
     return native_spawn(command)
+
+
+pub def capture_contained(
+    mut command: BorrowedMut[Command], read: list[str], directories: list[str], write: list[str], execute: list[str],
+) -> Result[tuple[u32, Output, list[str]], Error]:
+    """Collect a contained child and the denied paths the OS can attribute to its own execution domain."""
+    return contained_compiler(command, read, directories, write, execute)
+
+
+pub def start_contained_program(
+    mut command: BorrowedMut[Command], program: str, read: list[str], write: list[str], execute: list[str],
+    environment: list[tuple[OsString, OsString]], stdin: Stdio, stdout: Stdio, stderr: Stdio,
+) -> Result[Child, Error]:
+    """Start the selected program with its projected physical grant and caller-owned streams."""
+    rights = ProgramContainment(read=read, write=write, execute=execute, environment=environment)
+    return contained_program(command, program, rights, stdin, stdout, stderr)
+
+
+pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:
+    """Settle an OS exit status from a child its owner did not end."""
+    return terminal_of(status, None)
+
+
+pub def signal_name(signal: int) -> Option[str]:
+    """The name this host gives a signal number, such as `SIGSEGV` for 11; None for a number it does not name."""
+    names = [
+        (SIGHUP, "SIGHUP"),
+        (SIGINT, "SIGINT"),
+        (SIGQUIT, "SIGQUIT"),
+        (SIGILL, "SIGILL"),
+        (SIGTRAP, "SIGTRAP"),
+        (SIGABRT, "SIGABRT"),
+        (SIGBUS, "SIGBUS"),
+        (SIGFPE, "SIGFPE"),
+        (SIGKILL, "SIGKILL"),
+        (SIGUSR1, "SIGUSR1"),
+        (SIGSEGV, "SIGSEGV"),
+        (SIGUSR2, "SIGUSR2"),
+        (SIGPIPE, "SIGPIPE"),
+        (SIGALRM, "SIGALRM"),
+        (SIGTERM, "SIGTERM"),
+        (SIGCHLD, "SIGCHLD"),
+        (SIGCONT, "SIGCONT"),
+        (SIGSTOP, "SIGSTOP"),
+        (SIGTSTP, "SIGTSTP"),
+        (SIGTTIN, "SIGTTIN"),
+        (SIGTTOU, "SIGTTOU"),
+        (SIGURG, "SIGURG"),
+        (SIGXCPU, "SIGXCPU"),
+        (SIGXFSZ, "SIGXFSZ"),
+        (SIGVTALRM, "SIGVTALRM"),
+        (SIGPROF, "SIGPROF"),
+        (SIGWINCH, "SIGWINCH"),
+        (SIGIO, "SIGIO"),
+        (SIGSYS, "SIGSYS"),
+    ]
+    for number, name in names:
+        if int(number) == signal:
+            return Some(name)
+    return None
 
 
 def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:

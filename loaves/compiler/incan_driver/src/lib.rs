@@ -17,8 +17,6 @@ pub mod loaf_publication;
 pub mod modules;
 pub mod session;
 pub mod sources;
-#[cfg(test)]
-mod test_rows;
 pub mod testing;
 pub mod typecheck;
 pub mod unit;

@@ -5,7 +5,8 @@ use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
 
 /// One function per list construct a lent slice reaches, including the slice routes, the copies taken by constructs
-/// without one, closure captures and slices of tuples that own their fields.
+/// without one, closure captures, slices of tuples that own their fields, and a generic loop whose item each instance
+/// lends or takes by value.
 const SOURCE: &str = r#"
 model Shape:
     identity: bytes
@@ -132,12 +133,27 @@ pub def static_rendered() -> str:
 pub def entry_copied(entries: list[tuple[bytes, bool]]) -> int:
     entry = entries[0]
     return take(entry[0], entry[1])
+
+def occurrences[T with (Clone, Eq)](values: list[T], key: T) -> int:
+    mut total = 0
+    for value in values:
+        if value == key:
+            total += 1
+    return total
+
+pub def occurrences_closed(names: list[str], values: list[int]) -> int:
+    return occurrences(names, "a") + occurrences(values, 1)
 "#;
 
 /// Every function above plans, and the driver admits the whole plan.
 #[test]
 fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>> {
-    let tokens = lexer::lex(SOURCE).map_err(|errors| format!("{errors:?}"))?;
+    validate_library(SOURCE)
+}
+
+/// Check, build and plan one library module, then run the driver's plan validation over it.
+pub(super) fn validate_library(source: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
@@ -154,10 +170,11 @@ fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>>
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     );
     let inputs = SourceInputs {
-        sources: vec![SOURCE.to_owned()],
+        sources: vec![source.to_owned()],
         files: vec!["lib.incn".to_owned()],
         ..Default::default()
     };
@@ -170,8 +187,10 @@ fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>>
         &mut PlanAdmissions::default(),
     )?
     else {
-        return Err("missing slice input plan".into());
+        return Err("missing library plan".into());
     };
-    super::validate(&plan, true)?;
+    let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);
+    super::validate(&declarations, &plan.functions, true)?;
     Ok(())
 }

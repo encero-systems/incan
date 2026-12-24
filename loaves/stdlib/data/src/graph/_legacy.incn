@@ -1,6 +1,6 @@
 """Value-owned graph containers backed by RFC 166's indexed memory store."""
 
-from crate.graph._ids import (
+from loaf.graph._ids import (
     EdgeId,
     GraphError,
     NodeId,
@@ -8,7 +8,7 @@ from crate.graph._ids import (
     duplicate_edge,
     unknown_node,
 )
-from crate.graph._read import _GraphStore
+from loaf.graph._read import _GraphStore
 
 
 pub model DiGraph[T]:
@@ -88,76 +88,15 @@ pub model DiGraph[T]:
 
     pub def bfs_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
         """Return nodes reachable from `start` in breadth-first order."""
-        if not self.contains_node(start):
-            return Err(unknown_node(start))
-        mut order: list[NodeId] = []
-        mut queue: list[NodeId] = [start]
-        mut cursor = 0
-        while cursor < len(queue):
-            node = queue[cursor]
-            cursor += 1
-            if contains_node_id(order, node):
-                continue
-            order.append(node)
-            nodes = self.successors(node)?
-            for successor in nodes:
-                if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
-                    queue.append(successor)
-        return Ok(order)
+        return traverse(self.store, start, false)
 
     pub def dfs_preorder_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
         """Return nodes reachable from `start` in depth-first preorder."""
-        if not self.contains_node(start):
-            return Err(unknown_node(start))
-        mut order: list[NodeId] = []
-        mut stack: list[NodeId] = [start]
-        while len(stack) > 0:
-            node = stack.pop()
-            if contains_node_id(order, node):
-                continue
-            order.append(node)
-            nodes = self.successors(node)?
-            mut index = len(nodes) - 1
-            while index >= 0:
-                successor = nodes[index]
-                if not contains_node_id(order, successor):
-                    stack.append(successor)
-                index -= 1
-        return Ok(order)
+        return traverse(self.store, start, true)
 
     pub def topological_order(self) -> Result[list[NodeId], GraphError]:
         """Return the repeated in-order-pass topological order, or an error for a cycle."""
-        active = self.active_node_ids()
-        mut indegrees: list[int] = []
-        if len(active) > 0:
-            for _ in range(active[len(active) - 1].to_int() + 1):
-                indegrees.append(0)
-        for node in active:
-            indegrees[node.to_int()] = len(self.predecessors(node)?)
-        stride = len(indegrees)
-        mut order: list[NodeId] = []
-        mut ready: list[int] = []
-        for node in active:
-            if indegrees[node.to_int()] == 0:
-                ready_push(ready, node.to_int())
-        while len(ready) > 0:
-            priority = ready_pop(ready)
-            index = priority % stride
-            pass_index = priority // stride
-            node = NodeId(index)
-            order.append(node)
-            nodes = self.successors(node)?
-            for successor in nodes:
-                successor_index = successor.to_int()
-                indegrees[successor_index] -= 1
-                if indegrees[successor_index] == 0:
-                    mut successor_pass = pass_index.clone()
-                    if successor_index <= index:
-                        successor_pass += 1
-                    ready_push(ready, successor_pass * stride + successor_index)
-        if len(order) == len(active):
-            return Ok(order)
-        return Err(GraphError(detail="graph contains a cycle"))
+        return topological(self.store)
 
     pub def active_node_ids(self) -> list[NodeId]:
         """Return live node ids in allocation order."""
@@ -276,80 +215,17 @@ pub model Dag[T]:
 
     pub def bfs_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
         """Return nodes reachable from `start` in breadth-first order."""
-        if not self.contains_node(start):
-            return Err(unknown_node(start))
-        mut order: list[NodeId] = []
-        mut queue: list[NodeId] = [start]
-        mut cursor = 0
-        while cursor < len(queue):
-            node = queue[cursor]
-            cursor += 1
-            if contains_node_id(order, node):
-                continue
-            order.append(node)
-            nodes = self.successors(node)?
-            for successor in nodes:
-                if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
-                    queue.append(successor)
-        return Ok(order)
+        return traverse(self.graph, start, false)
 
     pub def dfs_preorder_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
         """Return nodes reachable from `start` in depth-first preorder."""
-        if not self.contains_node(start):
-            return Err(unknown_node(start))
-        mut order: list[NodeId] = []
-        mut stack: list[NodeId] = [start]
-        while len(stack) > 0:
-            node = stack.pop()
-            if contains_node_id(order, node):
-                continue
-            order.append(node)
-            nodes = self.successors(node)?
-            mut index = len(nodes) - 1
-            while index >= 0:
-                successor = nodes[index]
-                if not contains_node_id(order, successor):
-                    stack.append(successor)
-                index -= 1
-        return Ok(order)
+        return traverse(self.graph, start, true)
 
     pub def topological_order(self) -> list[NodeId]:
         """Return the DAG's repeated in-order-pass topological order."""
-        active = self.active_node_ids()
-        mut indegrees: list[int] = []
-        if len(active) > 0:
-            for _ in range(active[len(active) - 1].to_int() + 1):
-                indegrees.append(0)
-        for node in active:
-            match self.predecessors(node):
-                Ok(nodes) => indegrees[node.to_int()] = len(nodes)
-                # A live node is always known, so reading its neighbors cannot fail.
-                Err(_) => return []
-        stride = len(indegrees)
-        mut order: list[NodeId] = []
-        mut ready: list[int] = []
-        for node in active:
-            if indegrees[node.to_int()] == 0:
-                ready_push(ready, node.to_int())
-        while len(ready) > 0:
-            priority = ready_pop(ready)
-            index = priority % stride
-            pass_index = priority // stride
-            node = NodeId(index)
-            order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    for successor in nodes:
-                        successor_index = successor.to_int()
-                        indegrees[successor_index] -= 1
-                        if indegrees[successor_index] == 0:
-                            mut successor_pass = pass_index.clone()
-                            if successor_index <= index:
-                                successor_pass += 1
-                            ready_push(ready, successor_pass * stride + successor_index)
-                # A live node is always known, so reading its neighbors cannot fail.
-                Err(_) => return []
-        return order
+        match topological(self.graph):
+            Ok(nodes) => return nodes
+            Err(_) => return []
 
     pub def can_reach(self, start: NodeId, target: NodeId) -> bool:
         """Return whether `target` is reachable from `start`; an unknown `start` reaches nothing."""
@@ -446,76 +322,15 @@ pub model MultiDiGraph[T]:
 
     pub def bfs_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
         """Return nodes reachable from `start` in breadth-first order."""
-        if not self.contains_node(start):
-            return Err(unknown_node(start))
-        mut order: list[NodeId] = []
-        mut queue: list[NodeId] = [start]
-        mut cursor = 0
-        while cursor < len(queue):
-            node = queue[cursor]
-            cursor += 1
-            if contains_node_id(order, node):
-                continue
-            order.append(node)
-            nodes = self.successors(node)?
-            for successor in nodes:
-                if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
-                    queue.append(successor)
-        return Ok(order)
+        return traverse(self.graph, start, false)
 
     pub def dfs_preorder_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
         """Return nodes reachable from `start` in depth-first preorder."""
-        if not self.contains_node(start):
-            return Err(unknown_node(start))
-        mut order: list[NodeId] = []
-        mut stack: list[NodeId] = [start]
-        while len(stack) > 0:
-            node = stack.pop()
-            if contains_node_id(order, node):
-                continue
-            order.append(node)
-            nodes = self.successors(node)?
-            mut index = len(nodes) - 1
-            while index >= 0:
-                successor = nodes[index]
-                if not contains_node_id(order, successor):
-                    stack.append(successor)
-                index -= 1
-        return Ok(order)
+        return traverse(self.graph, start, true)
 
     pub def topological_order(self) -> Result[list[NodeId], GraphError]:
         """Return a topological order, or an error when a cycle exists."""
-        active = self.active_node_ids()
-        mut indegrees: list[int] = []
-        if len(active) > 0:
-            for _ in range(active[len(active) - 1].to_int() + 1):
-                indegrees.append(0)
-        for node in active:
-            indegrees[node.to_int()] = len(self.predecessors(node)?)
-        stride = len(indegrees)
-        mut order: list[NodeId] = []
-        mut ready: list[int] = []
-        for node in active:
-            if indegrees[node.to_int()] == 0:
-                ready_push(ready, node.to_int())
-        while len(ready) > 0:
-            priority = ready_pop(ready)
-            index = priority % stride
-            pass_index = priority // stride
-            node = NodeId(index)
-            order.append(node)
-            nodes = self.successors(node)?
-            for successor in nodes:
-                successor_index = successor.to_int()
-                indegrees[successor_index] -= 1
-                if indegrees[successor_index] == 0:
-                    mut successor_pass = pass_index.clone()
-                    if successor_index <= index:
-                        successor_pass += 1
-                    ready_push(ready, successor_pass * stride + successor_index)
-        if len(order) == len(active):
-            return Ok(order)
-        return Err(GraphError(detail="graph contains a cycle"))
+        return topological(self.graph)
 
     pub def active_node_ids(self) -> list[NodeId]:
         """Return live node ids in allocation order."""
@@ -524,6 +339,76 @@ pub model MultiDiGraph[T]:
     pub def active_edge_ids(self) -> list[EdgeId]:
         """Return live edge ids in allocation order."""
         return self.graph.active_edge_ids()
+
+
+def traverse[T](graph: Borrowed[_GraphStore[T]], start: NodeId, depth_first: bool) -> Result[list[NodeId], GraphError]:
+    """Visit each reachable node through one keyed frontier, preserving the requested preorder."""
+    if not graph.contains_node(start):
+        return Err(unknown_node(start))
+    mut order: list[NodeId] = []
+    mut pending: list[NodeId] = [start]
+    mut seen: set[int] = set()
+    if not depth_first:
+        seen.add(start.to_int())
+    mut cursor = 0
+    while cursor < len(pending):
+        node = loop:
+            if depth_first:
+                break pending.pop()
+            next = pending[cursor]
+            cursor += 1
+            break next
+        if depth_first:
+            if node.to_int() in seen:
+                continue
+            seen.add(node.to_int())
+        order.append(node)
+        successors = graph.successors(node)?
+        if depth_first:
+            for index in range(len(successors)):
+                next = successors[len(successors) - index - 1]
+                if next.to_int() not in seen:
+                    pending.append(next)
+        else:
+            for next in successors:
+                if next.to_int() not in seen:
+                    seen.add(next.to_int())
+                    pending.append(next)
+    return Ok(order)
+
+
+def topological[T](graph: Borrowed[_GraphStore[T]]) -> Result[list[NodeId], GraphError]:
+    """Schedule each live node by the first ascending pass in which its dependencies are satisfied."""
+    active = graph.active_node_ids()
+    stride = len(active)
+    mut ranks: dict[int, int] = {}
+    mut indegrees: list[int] = []
+    mut ready: list[int] = []
+    for index in range(stride):
+        node = active[index]
+        ranks[node.to_int()] = index
+        degree = len(graph.predecessors(node)?)
+        indegrees.append(degree)
+        if degree == 0:
+            ready_push(ready, index)
+    mut order: list[NodeId] = []
+    while len(ready) > 0:
+        priority = ready_pop(ready)
+        index = priority % stride
+        pass_index = priority // stride
+        node = active[index]
+        order.append(node)
+        for successor in graph.successors(node)?:
+            rank = ranks[successor.to_int()]
+            indegrees[rank] -= 1
+            if indegrees[rank] == 0:
+                mut successor_pass = pass_index.clone()
+                if rank <= index:
+                    successor_pass += 1
+                ready_push(ready, successor_pass * stride + rank)
+    if len(order) != stride:
+        return Err(GraphError(detail="graph contains a cycle"))
+    return Ok(order)
 
 
 def ready_push(mut ready: list[int], priority: int) -> None:

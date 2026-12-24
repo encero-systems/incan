@@ -1,0 +1,25 @@
+# behavior: overloads keyed on a concrete type bound select the declaration's overload when the type argument is spelled through another Loaf's facade, an import rename or a callable alias, as in the declaring module (#1033; RFC 107)
+# expect-stdout:
+#   made
+#   made
+#   made user id
+#   10
+#   t-1
+#   1
+
+from pub::typed import make, safe_make, Schema, UserId
+from pub::typed import Schema as Shape
+from local_kinds import issue
+from local_kinds import Ticket as Pass
+
+
+def main() -> None:
+    first: Schema = make[Schema]()
+    second: Shape = safe_make[Shape]()
+    println(first.name)
+    println(second.name)
+    println(make[UserId]())
+    println(make[int]())
+    ticket: Pass = issue[Pass]()
+    println(ticket.code)
+    println(issue[int]())

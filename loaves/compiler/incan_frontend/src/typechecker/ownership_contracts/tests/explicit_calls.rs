@@ -1,7 +1,63 @@
 //! Explicit ownership contracts across methods, headers, call arguments, call replay and call-site facts.
 
-use super::{InputCallKind, InputFlow, OwnershipMode, ResolvedType, TypeChecker, checked, flow, source_graph};
+use super::{
+    InputCallKind, InputFlow, OwnershipMode, ResolvedType, TypeChecker, checked, flow, flow_summary, source_graph,
+};
 use crate::test_rows::{SourceRow, run_source_rows};
+
+/// An owned argument to a held Callable follows the same source loan analysis as a direct owned call.
+#[test]
+fn owned_callable_arguments_cannot_move_a_live_view_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = r#"model Item:
+    name: str
+
+def peek(item: Item) -> int:
+    return len(item.name)
+
+def run(consume: Callable[(Owned[Item]) -> None]) -> None:
+    x = Item(name="c")
+    view: Borrowed[Item] = x
+"#;
+    let source = format!("{prefix}    consume(x)\n    println(peek(view))\n");
+    let checker = checked(&source)?;
+    let conflict = checker
+        .errors
+        .iter()
+        .find(|error| error.stable_code() == Some("INCAN-T0126"))
+        .ok_or_else(|| {
+            format!(
+                "no owned Callable conflict: {:?} {:?}",
+                checker.errors,
+                flow_summary(&checker)
+            )
+        })?;
+    assert_eq!(source.get(conflict.span.start..conflict.span.end), Some("x"));
+    assert_eq!(conflict.related_spans().len(), 2);
+
+    let source = format!("{prefix}    println(peek(view))\n    consume(x)\n");
+    let checker = checked(&source)?;
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+
+    let caller = r#"
+def keep(item: Owned[Item]) -> None:
+    pass
+
+def main() -> None:
+    x = Item(name="c")
+    view: Borrowed[Item] = x
+    println(peek(view))
+    keep(x)
+    run(keep)
+"#;
+    let checker = checked(&format!("{source}{caller}"))?;
+    assert!(
+        checker.errors.is_empty(),
+        "{:?} {:?}",
+        checker.errors,
+        flow_summary(&checker)
+    );
+    Ok(())
+}
 
 /// Methods retain their own receiver and parameter identities; local loans must not disappear merely because
 /// their callable lives inside a model rather than at module scope.
@@ -622,7 +678,7 @@ fn explicit_calls_checked_cases() {
 const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
     SourceRow {
         name: "held_owned_input_reports_the_same_transfer_as_a_direct_call",
-        source: "def use(take: (Owned[str]) -> None, value: str) -> str:\n    take(value)\n    return value\n",
+        source: "def use(take: Callable[(Owned[str]) -> None], value: str) -> str:\n    take(value)\n    return value\n",
         check: |_source, indirect| {
             let direct = checked(
                 "def take(value: Owned[str]) -> None:\n    pass\ndef use(value: str) -> str:\n    take(value)\n    return value\n",
@@ -646,7 +702,7 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
     },
     SourceRow {
         name: "a_shared_closure_cannot_keep_an_input_without_clone",
-        source: "def use() -> None:\n    hold: (Borrowed[Generator[int]]) -> Generator[int] = (value) => value\n",
+        source: "def use() -> None:\n    hold: Callable[(Borrowed[Generator[int]]) -> Generator[int]] = (value) => value\n",
         check: |_source, closure| {
             let direct = checked("def keep(value: Borrowed[Generator[int]]) -> Generator[int]:\n    return value\n")?;
             let message = |checker: &TypeChecker| {
@@ -663,7 +719,7 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
     },
     SourceRow {
         name: "a_shared_callable_cannot_take_a_declared_owner",
-        source: "def take(value: Owned[str]) -> None:\n    pass\ndef use() -> None:\n    callback: (Borrowed[str]) -> None = take\n",
+        source: "def take(value: Owned[str]) -> None:\n    pass\ndef use() -> None:\n    callback: Callable[(Borrowed[str]) -> None] = take\n",
         check: |_source, checker| {
             assert!(
                 checker
@@ -711,30 +767,16 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
                         .any(|call| call.callee.declaration_name == "add")
                 );
             }
-            for (source, accepted) in [
-                (
-                    "def identity[T](value: T) -> T:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return identity(value)\n",
-                    false,
-                ),
-                (
-                    "def phantom[T](value: int) -> int:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return phantom[int](value)\n",
-                    true,
-                ),
-                (
-                    "def absent[T](value: int) -> Option[T]:\n    return None\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> Option[int]:\n    return absent[int](value)\n",
-                    true,
-                ),
+            // A generic function checks against its instantiated header, also in a body that owes the proof only
+            // because it holds a returned view.
+            for source in [
+                "def identity[T](value: T) -> T:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return identity(value)\n",
+                "def phantom[T](value: int) -> int:\n    return value\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return phantom[int](value)\n",
+                "def absent[T](value: int) -> Option[T]:\n    return None\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> Option[int]:\n    return absent[int](value)\n",
+                "model Entry:\n    pub key: str\n    pub value: int\nmodel Table:\n    entries: list[Entry]\n    pub def entry_view(self) -> Borrowed[list[Entry]] from self.entries:\n        return self.entries\ndef key_length[K with Clone](key: K) -> int:\n    return 1\ndef pair_size[T with Clone](first: T, second: T) -> int:\n    return 2\ndef use() -> int:\n    table = Table(entries=[Entry(key=\"a\", value=1), Entry(key=\"bb\", value=2)])\n    view = table.entry_view()\n    return key_length(view[1].key) + pair_size(\"a\", \"b\")\n",
             ] {
                 let checker = checked(source)?;
-                assert_eq!(checker.errors.is_empty(), accepted, "{source}\n{:?}", checker.errors);
-                assert!(
-                    checker
-                        .errors
-                        .iter()
-                        .all(|error| error.stable_code() == Some("INCAN-T0123")),
-                    "{source}\n{:?}",
-                    checker.errors
-                );
+                assert!(checker.errors.is_empty(), "{source}\n{:?}", checker.errors);
             }
             let failed = checked(
                 "def choose(value: int) -> int:\n    return value\ndef choose(other: int) -> int:\n    return other\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return choose(value)\n",
@@ -824,13 +866,9 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
             let mut explicit = checked(
                 "def read(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return value\ndef use(value: int) -> int:\n    return read(value)\n",
             )?;
-            let call = explicit
-                .type_info
-                .protocols
-                .explicit_input_calls
-                .values_mut()
-                .next()
-                .ok_or("missing explicit call")?;
+            let calls = &mut explicit.type_info.protocols.explicit_input_calls;
+            let site = *calls.keys().next().ok_or("missing explicit call")?;
+            let call = calls.get_mut(&site).ok_or("missing explicit call")?;
             call.kind = InputCallKind::Ordinary;
             let owner = call.owner.clone().ok_or("missing caller")?;
             assert!(explicit.type_info.checked_input_body(&owner).is_err());
@@ -908,3 +946,37 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
         },
     },
 ];
+
+/// A free function's selected header instantiates its declaration only when each type parameter takes one type across
+/// every slot and a slot without one keeps its declared type.
+#[test]
+fn a_free_header_matches_only_a_consistent_instantiation() {
+    use crate::typechecker::ownership_contracts::projection::instantiated_header_matches;
+    let header = |types: [ResolvedType; 3]| {
+        types
+            .into_iter()
+            .enumerate()
+            .map(|(slot, ty)| {
+                crate::symbols::CallableParam::named(format!("p{slot}"), ty, crate::ast::ParamKind::Normal)
+            })
+            .collect::<Vec<_>>()
+    };
+    let list = |item| ResolvedType::Generic("list".into(), vec![item]);
+    let declared = header([
+        ResolvedType::TypeVar("T".into()),
+        list(ResolvedType::TypeVar("T".into())),
+        ResolvedType::Int,
+    ]);
+    assert!(instantiated_header_matches(
+        &declared,
+        &header([ResolvedType::Str, list(ResolvedType::Str), ResolvedType::Int])
+    ));
+    assert!(!instantiated_header_matches(
+        &declared,
+        &header([ResolvedType::Str, list(ResolvedType::Int), ResolvedType::Int])
+    ));
+    assert!(!instantiated_header_matches(
+        &declared,
+        &header([ResolvedType::Str, list(ResolvedType::Str), ResolvedType::Float])
+    ));
+}

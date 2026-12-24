@@ -1,0 +1,9 @@
+# behavior: A published submodule reexport can construct a data enum variant from another Loaf
+# expect-stdout:
+#   variant constructed
+
+import pub::enums.middle as enums
+
+def main() -> None:
+    _ = enums.IndexKey.Boolean(true)
+    println("variant constructed")

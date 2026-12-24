@@ -5,7 +5,7 @@ use std::path::Path;
 
 use incan_worker_host_bindings::{
     Lookup, Snapshot, StoreError, begin, commit, disk_root, get, lease_token, lookup, owned, pin_lease, put,
-    read_manifest, read_store_identity, store_error_text, store_snapshot,
+    read_manifest, read_store_identity, store_error_text, store_snapshot, visible_value_length,
 };
 use internal_models_bindings::Value;
 use internal_models_native::crumb_rows::{ModelField, model_description, required_value};
@@ -14,7 +14,7 @@ use internal_models_native::records::{ReadScope, StoreRecordSource};
 use internal_models_native::{PREPARED_FAMILY, WORK_FAMILY, envelope_key};
 use sha2::{Digest, Sha256};
 
-use crate::json_text::{Field, object, parse_document};
+use crate::json_text::{Field, object, parse_document, required_text};
 
 pub const SNAPSHOT_FORMAT_PROFILE: &str = "incan.compiler-records/1";
 pub const STORE_VIEW_SCHEMA: &str = "incan.store-view/1";
@@ -172,6 +172,17 @@ impl ResolvedSnapshot {
             Lookup::Found(value) => Some(owned(&value)),
             Lookup::Deleted | Lookup::Absent => None,
         })
+    }
+
+    /// The length of one live selected value, fixed by its authenticated index entry without reading its bytes.
+    pub fn value_length(&self, key: &str) -> Result<Option<usize>, SnapshotFault> {
+        if !allowed(&self.allowed_roots, key) {
+            return Err(fault(SnapshotFaultKind::RootOutside, key));
+        }
+        let length = visible_value_length(&self.snapshot, &key.to_owned()).map_err(store_fault)?;
+        length
+            .map(|bytes| usize::try_from(bytes).map_err(|_| fault(SnapshotFaultKind::Store, key)))
+            .transpose()
     }
 
     /// This resolved snapshot and its allowed roots, as the compiler's authenticated read boundary.
@@ -547,17 +558,6 @@ fn decode_snapshot_handle(source: &str) -> Result<SnapshotHandle, String> {
         lease: required_text(&document, "lease")?,
         format_profile: required_text(&document, "format_profile")?,
     })
-}
-
-/// Read one required string field without accepting another JSON kind.
-fn required_text(document: &serde_json::Value, name: &str) -> Result<String, String> {
-    match document.get(name) {
-        Some(value) => value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("`{name}` must be text")),
-        None => Err(format!("missing `{name}`")),
-    }
 }
 
 /// Read one required array containing only strings.

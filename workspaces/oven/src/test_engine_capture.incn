@@ -27,16 +27,23 @@ from engine_capture import (
 )
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from engine_epochs import capture_submit, prepare_submit, after_projection
-from pub::incan_platform.store import FrameRead, begin, commit, get, keys_with_prefix, put
+from pub::incan_platform.store import FrameRead, begin, commit, fork, get, keys_with_prefix, put
 from store_path_conversion import snapshot
 from graph_read_demands import GraphDemand
 from engine_lowering_evidence import BodyRootAuthority, LoweredFunction, LoweringDisposition, LoweringKind, LoweringWork, ProofSelection, SelectedBodyRoot
 from engine_messages import Submit
 from engine_programs import ProgramOutcome
-from engine_proofs import retain as retain_report, report as read_report
+from engine_proofs import PROOF_VIEW, retain as retain_report, report as read_report
+from engine_proof_lifetime import settle_legacy_proofs
+from engine_proof_pages import render_proof
+from pub::incan_platform.store.history import set_history
+from pub::incan_platform.store.history_policy import HistoryPolicy
+from pub::incan_platform.store.memory import root as memory_store
+from pub::incan_platform.store import snapshot as platform_snapshot
+from std.datetime.runtime import Duration as HistoryDuration
 from record_pages import PAGE_ROWS
 from observation import file_metadata, observe
-from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting, worker_retired
+from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting, worker_retired, worker_waited
 from unit_sources import SourceGraph
 from error_text import json_result
 from json_fields import required_int, required_items, required_text
@@ -259,16 +266,18 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     collect_reasons()
     reason = "compiler worker 123 retired: idle memory budget (64 bytes, home limit 128 bytes)"
     worker_retired(reason)
+    worker_waited("no idle worker")
     retained_report = retain_report(reports, run, counters, outcome)
     _ = collected_reasons()
     _ = retained_report?
-    selected = store_result(snapshot(reports))?
+    selected = store_result(snapshot(reports, PROOF_VIEW))?
     stored = store_result(get(selected, f"incan.engine.proofs\t{run}"))?
     match stored:
         Some(encoded) =>
             assert encoded[:4] == b"CRMB"
             other_run = "11111111111111111111111111111111"
-            _ = store_result(commit(put(begin(selected), f"incan.engine.proofs\t{other_run}", encoded)))?
+            home = store_result(snapshot(reports))?
+            _ = store_result(commit(put(begin(home), f"incan.engine.proofs\t{other_run}", encoded)))?
             assert read_report(reports, other_run).is_err()
         None => return Err("the requested engine proof was not retained")
     old_run = "22222222222222222222222222222222"
@@ -289,6 +298,8 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     retirements = required_items(proof, "worker_retirements")?
     assert len(retirements) == 1
     assert retirements[0].equals(JsonValue.string(reason))
+    waits = required_items(proof, "worker_waits")?
+    assert len(waits) == 1 and waits[0].equals(JsonValue.string("no idle worker"))
     paged_run = "10000000000000000000000000000000"
     mut many: list[FrameRead] = []
     for ordinal in range(PAGE_ROWS + 2):
@@ -301,13 +312,34 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     for ordinal in range(len(rows)):
         assert required_text(rows[ordinal], "key")? == f"key-{ordinal}"
     assert json_result(rendered.require("graph_demands"))?.equals(expected_demands)
-    retained = store_result(snapshot(reports))?
+    retained = store_result(snapshot(reports, PROOF_VIEW))?
     content = store_result(keys_with_prefix(retained, "incan.engine.proof-page/1\t"))?
     assert len(content) == 3
-    verify_retained_lowering_pages(reports, counters, demand, content)?
     verify_damaged_proof_page(reports, paged_run, content[0])?
+    verify_retained_lowering_pages(reports, counters, demand, content)?
+    assert parse_json(read_report(reports, paged_run)?)?.equals(rendered)
+    store_result(set_history(retained.root, PROOF_VIEW, HistoryPolicy(expire_after=Some(HistoryDuration.seconds(0)))))?
+    assert read_report(reports, paged_run).is_err(), "a released proof group retained its locator"
     assert json_result(proof.require("artifact_refusals"))?.equals(expected_refusals)
     assert required_int(proof, "frozen_stats")? == 1
+    return verify_legacy_proof_expiry()
+
+
+def verify_legacy_proof_expiry() -> Result[None, str]:
+    """The memory policy releases unowned legacy reports and their pages in one collection publication."""
+    root = memory_store()
+    empty = store_result(platform_snapshot(root))?
+    mut initial = begin(empty)
+    initial = put(initial, "incan.engine.proofs\tlegacy-run", b"legacy report")
+    initial = put(initial, "incan.engine.proof-page/1\tlegacy-page", b"legacy page")
+    initial = put(initial, "ordinary record", b"keep")
+    prior = store_result(commit(initial))?
+    mut collecting = begin(prior)
+    settle_legacy_proofs(prior, collecting)?
+    current = store_result(commit(collecting))?
+    assert len(store_result(keys_with_prefix(current, "incan.engine.proof"))?) == 0
+    assert store_result(get(current, "ordinary record"))? == Some(b"keep")
+    assert store_result(get(prior, "incan.engine.proof-page/1\tlegacy-page"))? == Some(b"legacy page")
     return Ok(None)
 
 
@@ -323,7 +355,7 @@ def verify_retained_lowering_pages(
     functions = ordinary + [helper]
     work = LoweringWork(trace_request="request", body_roots=bodies, functions=functions)
     _ = retain_report(reports, run, counters, ProgramOutcome(code=0, graph_demands=[demand], lowering_work=Some(work)))?
-    selected = store_result(snapshot(reports))?
+    selected = store_result(snapshot(reports, PROOF_VIEW))?
     historical = parse_json(read_report(reports, run)?)?
     assert historical.get("lowering_work").is_none()
     live = ProofSelection(view=selected.view, snapshot=selected.digest)
@@ -344,9 +376,13 @@ def verify_retained_lowering_pages(
 
 def verify_damaged_proof_page(reports: Path, run: str, key: str) -> Result[None, str]:
     """An authentic manifest must refuse content that changed at its retained digest."""
-    retained = store_result(snapshot(reports))?
-    _ = store_result(commit(put(begin(retained), key, b"changed")))?
-    match read_report(reports, run):
+    retained = store_result(snapshot(reports, PROOF_VIEW))?
+    head = match store_result(get(retained, f"incan.engine.proofs\t{run}"))?:
+        Some(value) => value
+        None => return Err("the report has no manifest to authenticate")
+    isolated = store_result(fork(retained, f"proof-damage-{run}"))?
+    changed = store_result(commit(put(begin(isolated), key, b"changed")))?
+    match render_proof(changed, head, run):
         Ok(_corrupt) => return Err("engine report accepted changed page content")
         Err(reason) => assert reason.contains("differs from its root")
     return Ok(None)

@@ -32,8 +32,8 @@ use crate::typechecker::type_info::{
 };
 use crate::typechecker::{IdentKind, MemberBindingSurface, canonical_public_library_type_name};
 use incan_lang::interop::{
-    RustCollectionFamily, RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustTraitAssoc,
-    RustTraitInfo, RustTypeInfo, RustVisibility,
+    RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustTraitAssoc, RustTraitInfo, RustTypeInfo,
+    RustVisibility,
 };
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::derives::DeriveId;
@@ -63,8 +63,6 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 use quote::ToTokens;
 use syn::{GenericArgument, PathArguments, ReturnType, Type as SynType, TypeParamBound};
 
-use super::calls::PublicModuleConstructorContext;
-
 use super::{GenericPartialTarget, TypeChecker};
 
 mod builtin_helper_calls;
@@ -89,6 +87,7 @@ mod rust_methods;
 mod rust_projections;
 mod rust_receivers;
 mod rust_traits;
+mod signature_reflection;
 mod web_extractors;
 
 /// Whether an unresolved registered surface can defer its method set to a runtime or stdlib provider.
@@ -170,7 +169,6 @@ struct RustTraitMethodCall<'a> {
     type_args: &'a [Spanned<Type>],
     args: &'a [CallArg],
     arg_types: &'a [ResolvedType],
-    preserves_lookup_arg_shape: bool,
     span: Span,
 }
 
@@ -235,36 +233,36 @@ struct CompilerBuiltinMethodSelection {
 }
 
 impl TypeChecker {
-    /// Record `settled`, the type a `match` or `loop:` value's open `Result` sides were settled to, as the type of the
-    /// value and, with its open parts filled from it, of each of its arm and `break` values, at any depth (#1561).
-    ///
-    /// Source collection and intrinsic constructor literals also retain their settled parts at descendant spans.
-    /// Lowering spells each value's recorded type on the `Ok(...)` or `Err(...)` it builds, so the arms of `r = match
-    /// c:` that all build `Ok(...)` build the same `Result[int, None]` the binding has. Any other value records
-    /// nothing unless it is such a literal.
+    /// Publish the open carrier parts a checked destination fills, through branches and source literal descendants.
+    /// Preserve each expression's own concrete parts so its recorded type still describes what lowering builds.
     pub(in crate::typechecker) fn record_settled_branch_values(
         &mut self,
         value: &Spanned<Expr>,
         settled: &ResolvedType,
     ) {
-        self.retain_literal_carrier_types(value, settled);
-        match &value.node {
-            Expr::Paren(inner) => self.record_settled_branch_values(inner, settled),
-            Expr::Match(_, _) | Expr::Loop(_) => {
-                self.record_expr_type(value.span, settled.clone());
-                for branch in branch_values(value) {
-                    let Some(mut filled) = self.type_info.expr_type(branch.span).cloned() else {
-                        continue;
-                    };
-                    let recorded = filled.clone();
-                    super::fill_open_result_parts(&mut filled, settled, false);
-                    if filled != recorded {
-                        self.record_expr_type(branch.span, filled.clone());
-                        self.record_settled_branch_values(branch, &filled);
-                    }
-                }
+        if !matches!(value.node, Expr::Match(_, _) | Expr::Loop(_)) {
+            self.retain_literal_carrier_types(value, settled);
+            return;
+        }
+        let Some(mut checked) = self.type_info.expr_type(value.span).cloned() else {
+            return;
+        };
+        if !self.types_compatible(&checked, settled) {
+            return;
+        }
+        super::fill_open_result_parts(&mut checked, settled, false);
+        if self.type_info.expr_type(value.span) != Some(&checked) {
+            self.record_expr_type(value.span, checked.clone());
+        }
+        for branch in branch_values(value) {
+            let Some(mut filled) = self.type_info.expr_type(branch.span).cloned() else {
+                continue;
+            };
+            super::fill_open_result_parts(&mut filled, &checked, false);
+            if self.type_info.expr_type(branch.span) != Some(&filled) {
+                self.record_expr_type(branch.span, filled.clone());
+                self.record_settled_branch_values(branch, &filled);
             }
-            _ => {}
         }
     }
 
@@ -321,6 +319,10 @@ impl TypeChecker {
                 else {
                     return None;
                 };
+                // Runtime text has no builtin is_empty member. A native reference may have its own method.
+                if id == StringMethodId::IsEmpty {
+                    return None;
+                }
                 (owner, string_methods::as_str(id), Some(BuiltinMethodId::Str(id)))
             }
             ResolvedType::FrozenStr => {
@@ -781,6 +783,10 @@ impl TypeChecker {
         }
         if let Some(result) = self.check_stored_callable_call(call, base_ty, arg_types) {
             return result;
+        }
+        if let Some(error) = self.stored_protocol_member_refusal(base_ty, call.method, call.span) {
+            self.errors.push(error);
+            return ResolvedType::Unknown;
         }
         if !matches!(
             declaration,

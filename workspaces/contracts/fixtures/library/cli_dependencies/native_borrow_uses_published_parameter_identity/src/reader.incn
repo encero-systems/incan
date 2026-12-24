@@ -1,0 +1,4 @@
+from pub::entries import Entry
+
+pub def name(entry: Borrowed[Entry]) -> str:
+    return entry.name

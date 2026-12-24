@@ -8,3 +8,6 @@ pub from rust::internal_models_native import (
     encode_manifest_inventory,
     decode_manifest_inventory,
 )
+
+# Collection only needs the source witness and the private home path.
+pub from rust::internal_models_native::manifest_cache import collect_manifest_cache

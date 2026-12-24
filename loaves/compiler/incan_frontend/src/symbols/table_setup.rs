@@ -2,9 +2,10 @@
 
 use super::{
     BuiltinFnId, CallableParam, CanonicalSymbolId, CollectionTypeId, FunctionInfo, HashMap, HashSet, InventoryRevision,
-    ParamKind, ResolvedType, Scope, ScopeKind, Span, Symbol, SymbolId, SymbolKind, SymbolOrigin, SymbolTable, TraitId,
-    TraitInfo, TypeInfo, UNION_TYPE_NAME, VariantInfo, builtins, canonical_builtin_function_identity, collections,
-    constructors, conventions, numerics, stringlike, surface_types, traits,
+    ParamKind, ResolvedType, Scope, ScopeKind, SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind,
+    SymbolOrigin, SymbolTable, TraitId, TraitInfo, TypeInfo, UNION_TYPE_NAME, VariantInfo, builtins,
+    canonical_builtin_function_identity, collections, constructors, conventions, numerics, stringlike, surface_types,
+    traits,
 };
 
 impl SymbolTable {
@@ -12,18 +13,23 @@ impl SymbolTable {
     pub fn new() -> Self {
         let mut table = Self {
             nominal_revision: InventoryRevision::default(),
+            changed_nominal_bindings: Default::default(),
             nominal_binding_names: HashSet::new(),
             symbols: Vec::new(),
+            rust_items: Default::default(),
             scopes: vec![Scope::new(None, ScopeKind::Module)],
             current_scope: 0,
             current_scope_binding_transaction: None,
+            candidate_symbol_writes: None,
             identities: HashMap::new(),
+            record_identities: Default::default(),
             refinement_origins: HashMap::new(),
             module_path: Vec::new(),
             package_identity: None,
             minting_builtins: false,
             dependency_interface_bindings: None,
             dependency_interface_symbol_ids: HashSet::new(),
+            withheld_interface_symbol_ids: HashSet::new(),
             import_bindings: HashSet::new(),
             import_binding_paths: HashMap::new(),
             binding_keys: HashMap::new(),
@@ -73,6 +79,18 @@ impl SymbolTable {
     /// absence as "unproven" and fail closed rather than reconstruct an identity from the symbol's spelling.
     pub fn identity_of(&self, id: SymbolId) -> Option<&CanonicalSymbolId> {
         self.identities.get(&id)
+    }
+
+    /// Whether this symbol is the generic binder selected by lexical lookup.
+    pub(crate) fn is_generic_binder(&self, id: SymbolId) -> bool {
+        self.identity_of(id)
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::GenericBinder)
+    }
+
+    /// Whether a selected binder belongs to a collected signature rather than the rigid declaration body.
+    pub(super) fn is_signature_binder(&self, id: SymbolId) -> bool {
+        self.get(id)
+            .is_some_and(|symbol| self.scopes[symbol.scope].signature_binders)
     }
 
     /// Return the canonical root identity for one builtin function registry entry.
@@ -229,6 +247,7 @@ impl SymbolTable {
             let id = self.define(Symbol {
                 name: name.to_string(),
                 kind: SymbolKind::Function(FunctionInfo {
+                    result_dependency: Default::default(),
                     params: vec![CallableParam::named("msg", ResolvedType::Str, ParamKind::Normal)],
                     return_type: ResolvedType::Unit,
                     is_async: false,
@@ -245,6 +264,7 @@ impl SymbolTable {
         let id = self.define(Symbol {
             name: builtins::as_str(BuiltinFnId::Len).to_string(),
             kind: SymbolKind::Function(FunctionInfo {
+                result_dependency: Default::default(),
                 params: vec![CallableParam::named(
                     "collection",
                     ResolvedType::Unknown,
@@ -265,6 +285,7 @@ impl SymbolTable {
         let id = self.define(Symbol {
             name: builtins::as_str(BuiltinFnId::Range).to_string(),
             kind: SymbolKind::Function(FunctionInfo {
+                result_dependency: Default::default(),
                 params: vec![CallableParam::named("n", ResolvedType::Int, ParamKind::Normal)],
                 return_type: ResolvedType::Named("Range".to_string()), // Iterator-like
                 is_async: false,

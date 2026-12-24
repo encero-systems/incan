@@ -2,14 +2,24 @@
 
 use super::{
     CheckedExportKind, CheckedExportProjection, CheckedNamedExport, LIBRARY_MANIFEST_FORMAT, LibraryContractMetadata,
-    LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, Path, RawLibraryManifest,
-    SoftKeywordExports, alias_export_from_checked, class_export_from_checked, const_export_from_checked,
-    enum_export_from_checked, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
-    partial_export_from_checked, rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked,
-    type_alias_export_from_checked, validate_raw_manifest,
+    LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, ParameterDefaults, Path,
+    RawLibraryManifest, SoftKeywordExports, alias_export_from_checked, class_export_from_checked,
+    const_export_from_checked, enum_export_from_checked, function_export_from_checked, model_export_from_checked,
+    newtype_export_from_checked, partial_export_from_checked, rewrite_type_ref_names, static_export_from_checked,
+    trait_export_from_checked, type_alias_export_from_checked, validate_raw_manifest,
 };
 
 impl LibraryManifest {
+    /// Encode checked exports for another process in the same compiler invocation, before native publication.
+    pub fn encode_checked_receipt(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        super::super::fact_value::encode(&RawLibraryManifest::from_semantic(self))
+    }
+
+    /// Restore the checked exports named by an authenticated compiler invocation receipt.
+    pub fn decode_checked_receipt(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
+        super::super::fact_value::decode::<RawLibraryManifest>(bytes)?.into_semantic()
+    }
+
     /// The published format includes the version gate for explicit ownership declarations.
     pub(crate) fn publication_format(&self) -> u32 {
         if self.manifest_format == LIBRARY_MANIFEST_FORMAT && self.has_explicit_ownership_contracts() {
@@ -80,7 +90,7 @@ impl LibraryExports {
             match &export.kind {
                 CheckedExportKind::Function(function_export) => {
                     model.functions.push(super::with_checked_type_origins(
-                        function_export_from_checked(package_name, function_export),
+                        function_export_from_checked(package_name, function_export, ParameterDefaults::Public),
                         &export.identity.type_origins,
                     ));
                 }

@@ -18,6 +18,7 @@ from frozen_inputs import payload as frozen_payload
 const FACT_ROW: bytes = b"cmpfac\x00"
 # Older admission rows can still describe their archived generation; they confer no current freshness proof.
 const LEGACY_UNSETTLED: str = "|unsettled"
+pub const SIGNATURE_CELLS: str = ".signature-cells.crumb"
 
 
 pub model FactAdmission:

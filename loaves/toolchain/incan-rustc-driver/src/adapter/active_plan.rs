@@ -1,15 +1,33 @@
 //! One compilation's record-backed native definitions and stable rustc definition index.
 
+use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
+use crate::native_declarations::{CallableDeclarations, CallableHeader, DeclarationIndexes, DeclarationInputs};
+use crate::native_requirements::{InjectedBody, LiftedClosure};
+use crate::validation::BodyValidation;
+#[cfg(test)]
 use incan_mir_plan_native::AdmittedDefinition;
+use incan_mir_plan_native::{Callee, Function, FunctionSlot, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::DefId;
-use std::collections::HashMap;
+use rustc_hir::def_id::{DefId, LocalDefId};
+#[cfg(test)]
 use std::collections::hash_map::Entry;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, OnceLock};
+
+#[path = "active_checked_frames.rs"]
+pub(super) mod checked_frames;
+#[path = "active_plan_products.rs"]
+mod products;
+use products::CheckedPlanReport;
 
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
 const NATIVE_CGU_PARTITIONS: u64 = 16;
+
+#[cfg(test)]
+#[path = "placeholder_tests.rs"]
+mod placeholder_tests;
 
 /// The exact record input attached to one compiler definition.
 #[derive(Clone)]
@@ -18,6 +36,8 @@ pub(crate) struct DefinitionInput {
     name: String,
     identity: String,
     fingerprint: String,
+    /// An admitted checked body supplied the producer key for this definition.
+    checked_body: bool,
 }
 
 impl DefinitionInput {
@@ -31,6 +51,11 @@ impl DefinitionInput {
         &self.fingerprint
     }
 
+    /// Lend the authenticated owner evidence for bodies selected by checked records.
+    pub(super) fn checked_body(&self) -> Option<&str> {
+        self.checked_body.then_some(&self.fingerprint)
+    }
+
     /// The codegen unit of the definition, from its plan name: a comment that shifts byte offsets, and with them the
     /// record identity, leaves every definition in the unit it was in, so equal plans compile to equal bytes.
     pub(crate) fn partition(&self) -> usize {
@@ -38,24 +63,217 @@ impl DefinitionInput {
     }
 }
 
+/// One native query owner's signature inputs and constructor role survive its executable body.
+pub(super) struct NativeQueryOwner {
+    pub(super) name: String,
+    is_async: bool,
+    boxes_future: bool,
+    pub(super) retained_result_source: i64,
+    pub(super) generic_loans: Vec<GenericLoan>,
+}
+
+/// Exact input to the stock MIR boundary for the requested native definition.
+#[derive(serde::Serialize)]
+pub(super) enum MirSource<'a> {
+    /// rustc owns this body, including ordinary constructor scaffolding.
+    Stock,
+    /// The selected Incan product supplies the frame. A captured generator also needs its injected environment.
+    Frame { generator: Option<&'a Callee> },
+    /// The executable frame belongs to the primary coroutine inside its stock constructor.
+    Coroutine,
+    /// The injected environment calls the declared generator producer.
+    GeneratorCallback(&'a Callee),
+    /// The injected environment calls the lifted closure using its declared capture ABI.
+    ClosureCallback(&'a LiftedClosure),
+}
+
+impl NativeQueryOwner {
+    /// Select the body reader without opening an executable. A stock constructor and its injected child can have
+    /// distinct inputs even though they share a declaration.
+    pub(super) fn mir_source<'a>(&self, injected: Option<&'a InjectedBody>, child: bool) -> MirSource<'a> {
+        let generator = injected.and_then(|roles| roles.generator.as_ref());
+        let closure = injected.and_then(|roles| roles.closure.as_ref());
+        if child {
+            if self.is_async {
+                MirSource::Coroutine
+            } else if let Some(generator) = generator {
+                MirSource::GeneratorCallback(generator)
+            } else if let Some(closure) = closure {
+                MirSource::ClosureCallback(closure)
+            } else {
+                MirSource::Stock
+            }
+        } else if self.is_async || self.boxes_future || closure.is_some() || injected.is_some_and(|roles| roles.shared)
+        {
+            MirSource::Stock
+        } else {
+            MirSource::Frame { generator }
+        }
+    }
+
+    /// Whether either definition will consume the owner's positioned product.
+    pub(super) fn has_executable(&self, injected: Option<&InjectedBody>) -> bool {
+        self.is_async || matches!(self.mir_source(injected, false), MirSource::Frame { .. })
+    }
+}
+
+impl From<&Function> for NativeQueryOwner {
+    /// Keep the declaration facts rustc can query after MIR owns the executable.
+    fn from(function: &Function) -> Self {
+        Self {
+            name: function.name.clone(),
+            is_async: function.is_async,
+            boxes_future: function.future_callee.is_some(),
+            retained_result_source: function.retained_result_source,
+            generic_loans: function.generic_loans.clone(),
+        }
+    }
+}
+
+impl From<&CallableHeader> for NativeQueryOwner {
+    /// Read native query signature adjustments from an independent checked declaration.
+    fn from(header: &CallableHeader) -> Self {
+        Self {
+            name: header.name.clone(),
+            is_async: header.is_async,
+            boxes_future: header.future_callee.is_some(),
+            retained_result_source: header.retained_result_source,
+            generic_loans: header.generic_loans.clone(),
+        }
+    }
+}
+
+/// Supply the positioned executable selected by a native query owner. Declaration readers never call this source.
+pub(super) trait NativeBodySource: Send + Sync {
+    /// Lend the checked identity of a declared executable, when this source settles checked frames.
+    fn checked_input(&self, _position: usize) -> Result<Option<&str>, String> {
+        Ok(None)
+    }
+
+    /// Lend the identity of every checked frame of a library together.
+    fn library_input(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Lend the module admissions that the unit's publication notes.
+    fn plan_admissions(&self) -> Option<&incan_lowering::PlanAdmissions> {
+        None
+    }
+
+    /// Read one body for MIR conversion without retaining a source lock across rustc queries.
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String>;
+}
+
+/// One offer per checked owner whose executable product has already been positioned.
+#[cfg(test)]
+pub(super) struct PositionedBodySource(pub(super) Mutex<Vec<Option<Arc<PositionedFunction>>>>);
+
+#[cfg(test)]
+impl NativeBodySource for PositionedBodySource {
+    /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
+    fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        let mut executable = self
+            .0
+            .lock()
+            .map_err(|_| "native body provider state is unavailable".to_owned())?;
+        executable
+            .get_mut(position)
+            .and_then(Option::take)
+            .ok_or_else(|| "native body requested without a pending executable product".to_owned())
+    }
+}
+
+/// What a checked body has been used for. Its settled product stays readable by position for the whole session.
+#[derive(Default)]
+pub(super) struct BodyUse {
+    /// The body agreed with its declaration and the unit's native requirements.
+    verified: AtomicBool,
+    /// rustc's MIR provider took the body.
+    placed: AtomicBool,
+}
+
+/// The callable declarations available to one session and any typed validation they authorize.
+enum ReaderDeclarations {
+    #[cfg(test)]
+    Positioned {
+        preflight: Option<Arc<Vec<FunctionSlot>>>,
+        signatures: Arc<[FunctionSlot]>,
+    },
+    Checked {
+        headers: Arc<[CallableHeader]>,
+        library: bool,
+        validation: Arc<BodyValidation>,
+        report: Option<Arc<Mutex<Option<CheckedPlanReport>>>>,
+        uses: Arc<[BodyUse]>,
+    },
+}
+
 /// A record-backed plan reader. Missing record input keeps ordinary compilation available but makes the unit
 /// ineligible for native incremental reuse.
 pub(crate) struct PlanReader {
     plan: Arc<Plan>,
-    by_name: HashMap<String, usize>,
-    function_inputs: HashMap<String, DefinitionInput>,
-    alias_inputs: HashMap<String, DefinitionInput>,
+    declarations: ReaderDeclarations,
+    /// External positions whose original checked type arguments were empty before native inference.
+    inferred_externals: Option<Arc<[usize]>>,
+    indexes: Arc<DeclarationIndexes>,
+    open_methods: Arc<HashMap<String, HashMap<String, usize>>>,
+    /// Native storage and alias symbols shared by injection and MIR call resolution.
+    pub(crate) static_names: Arc<crate::static_native_names::StaticNativeNames>,
+    injected_bodies: Arc<BTreeMap<String, InjectedBody>>,
+    query_owners: Arc<[NativeQueryOwner]>,
+    executable: Arc<dyn NativeBodySource>,
+    function_inputs: Arc<HashMap<String, DefinitionInput>>,
+    alias_inputs: Arc<HashMap<String, DefinitionInput>>,
     named_items: OnceLock<HashMap<String, DefId>>,
+    partition: bool,
+    pub(super) query_inputs: Arc<QueryInputs>,
 }
 
 impl PlanReader {
-    /// Authenticate the native-interface and every per-function product before exposing query answers.
-    pub(super) fn new(
-        plan: Arc<Plan>,
+    /// Authenticate per-function products and retain the unit's indexed declarations across metadata refinement.
+    #[cfg(test)]
+    pub(super) fn for_unit(
+        mut plan: Plan,
+        indexes: DeclarationIndexes,
+        injected_bodies: BTreeMap<String, InjectedBody>,
         report: Option<&Path>,
         compact: Vec<AdmittedDefinition>,
+        partition: bool,
     ) -> Result<Self, String> {
-        let mut reader = Self::with_inputs(plan, HashMap::new(), HashMap::new());
+        let functions = std::mem::take(&mut plan.functions);
+        let (query_owners, executable): (Vec<_>, Vec<_>) = functions
+            .iter()
+            .map(|function| {
+                let owner = NativeQueryOwner::from(&**function);
+                let body = owner
+                    .has_executable(injected_bodies.get(&function.name))
+                    .then(|| function.share_body());
+                (owner, body)
+            })
+            .unzip();
+        let open_methods = Self::index_open_methods(functions.iter().map(|frame| frame.open_owner.as_ref()));
+        let mut reader = Self {
+            static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
+                &plan.statics,
+                &plan.exports,
+            )),
+            plan: Arc::new(plan),
+            declarations: ReaderDeclarations::Positioned {
+                preflight: Some(Arc::new(functions)),
+                signatures: Arc::default(),
+            },
+            inferred_externals: None,
+            indexes: Arc::new(indexes),
+            open_methods: Arc::new(open_methods),
+            injected_bodies: Arc::new(injected_bodies),
+            query_owners: Arc::from(query_owners),
+            executable: Arc::new(PositionedBodySource(Mutex::new(executable))),
+            function_inputs: Arc::default(),
+            alias_inputs: Arc::default(),
+            named_items: OnceLock::new(),
+            partition,
+            query_inputs: Arc::default(),
+        };
         let compact = reader.index_compact_definitions(compact)?;
         let strict = !compact.is_empty();
         let Some(report) = report else {
@@ -66,18 +284,18 @@ impl PlanReader {
         };
         match std::fs::read(report.join(incan_mir_plan_native::native_interface_filename())) {
             Ok(bytes) => {
-                let interface = incan_mir_plan_native::decode_native_interface(&bytes)
+                let empty = incan_mir_plan_native::native_interface_plan_is_empty(bytes)
                     .map_err(|error| format!("cannot decode native-interface record: {error}"))?;
-                if interface.plan.is_empty() {
+                if empty {
                     return Err("native-interface record has no encoded plan".into());
                 }
-                reader.function_inputs = reader.read_function_inputs(report, compact)?;
+                reader.function_inputs = Arc::new(reader.read_function_inputs(report, compact)?);
             }
             // Without the whole-unit interface, the report's events and definitions must name every active function;
             // otherwise the unit stays an ordinary compilation, ineligible for native incremental reuse.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match reader.read_function_inputs(report, compact) {
-                    Ok(inputs) => reader.function_inputs = inputs,
+                    Ok(inputs) => reader.function_inputs = Arc::new(inputs),
                     Err(reason) if strict => return Err(reason),
                     Err(reason) => {
                         tracing::debug!(target: "incan::invocation", %reason, "native incremental reuse unavailable");
@@ -87,40 +305,191 @@ impl PlanReader {
             }
             Err(error) => return Err(format!("cannot read native-interface record: {error}")),
         }
-        reader.alias_inputs = Self::layout_inputs(&reader.plan)?;
+        reader.alias_inputs = Arc::new(Self::layout_inputs(&reader.plan)?);
         Ok(reader)
     }
 
-    /// Index the plan's functions by name, the first position winning, beside the given function and layout inputs.
-    fn with_inputs(
+    /// Admit a native session from checked callable headers and a body source, with no executable product roster.
+    pub(super) fn for_checked_unit(
         plan: Arc<Plan>,
-        function_inputs: HashMap<String, DefinitionInput>,
-        alias_inputs: HashMap<String, DefinitionInput>,
-    ) -> Self {
-        let mut by_name = HashMap::new();
-        for (position, function) in plan.functions.iter().enumerate() {
-            by_name.entry(function.name.to_string()).or_insert(position);
+        headers: Arc<[CallableHeader]>,
+        indexes: Arc<DeclarationIndexes>,
+        executable: Arc<dyn NativeBodySource>,
+        injected_bodies: Arc<BTreeMap<String, InjectedBody>>,
+        kind: crate::adapter::UnitKind,
+        interface_report: Option<&Path>,
+        product_records: Option<&Path>,
+        partition: bool,
+    ) -> Result<Self, DriverError> {
+        if !plan.functions.is_empty() {
+            return Err(DriverError::Invocation(
+                "a checked native declaration table contains executable products".into(),
+            ));
         }
-        Self {
+        let library = kind != crate::adapter::UnitKind::Program;
+        let declarations = DeclarationInputs::from_parts(&plan, CallableDeclarations::Headers(&headers), &indexes);
+        let validation = BodyValidation::prepare(&declarations, library)?;
+        let query_owners = headers.iter().map(NativeQueryOwner::from).collect();
+        let alias_inputs = Self::layout_inputs(&plan).map_err(DriverError::Invocation)?;
+        let report = CheckedPlanReport::requested(interface_report, product_records)
+            .map(|report| Arc::new(Mutex::new(Some(report))));
+        let uses = headers.iter().map(|_| BodyUse::default()).collect();
+        let open_methods = Self::index_open_methods(headers.iter().map(|header| header.open_owner.as_ref()));
+        Ok(Self {
+            static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
+                &plan.statics,
+                &plan.exports,
+            )),
             plan,
-            by_name,
-            function_inputs,
-            alias_inputs,
+            declarations: ReaderDeclarations::Checked {
+                headers,
+                library,
+                validation: Arc::new(validation),
+                report,
+                uses,
+            },
+            inferred_externals: None,
+            indexes,
+            open_methods: Arc::new(open_methods),
+            injected_bodies,
+            query_owners,
+            executable,
+            function_inputs: Arc::default(),
+            alias_inputs: Arc::new(alias_inputs),
             named_items: OnceLock::new(),
+            partition,
+            query_inputs: Arc::default(),
+        })
+    }
+
+    /// Lend the production roster; eager positioned products are confined to the test harness.
+    fn checked_headers(&self) -> Option<&[CallableHeader]> {
+        match &self.declarations {
+            ReaderDeclarations::Checked { headers, .. } => Some(headers),
+            #[cfg(test)]
+            ReaderDeclarations::Positioned { .. } => None,
         }
+    }
+
+    /// Fingerprint the declarations and checked body authorities that define a library's native symbols.
+    pub(super) fn library_digest(&self, root: &Path) -> Result<[u8; 32], String> {
+        let Some(headers) = self.checked_headers() else {
+            return Err("native library metadata requires checked callable declarations".into());
+        };
+        let bodies = self
+            .executable
+            .library_input()
+            .ok_or("native library metadata requires its checked body inputs")?;
+        let mut digest = crate::native_plan_report::PlanDigest::new(std::io::sink());
+        incan_mir_plan_native::with_logical_span_paths(root, || {
+            postcard::to_io(
+                &("incan.library-checked-inputs/2", &*self.plan, headers, bodies),
+                &mut digest,
+            )
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+        })?;
+        Ok(digest.finish().1)
+    }
+
+    /// Issue independent HIR input owners for a request with an incremental session.
+    pub(super) fn issue_query_inputs(&mut self) -> Result<(), String> {
+        if self.alias_inputs.is_empty() {
+            self.alias_inputs = Arc::new(Self::layout_inputs(&self.plan)?);
+        }
+        self.query_inputs = Arc::new(QueryInputs::issued(self)?);
+        Ok(())
     }
 
     /// Whether every active function's authenticated record input was read, so native incremental reuse is sound.
     pub(super) fn has_record_inputs(&self) -> bool {
-        !self.function_inputs.is_empty()
+        !self.function_inputs.is_empty() || matches!(self.declarations, ReaderDeclarations::Checked { .. })
+    }
+
+    /// Resolve the leased checked input of an independently declared owner, without opening its body.
+    pub(super) fn checked_body_input(&self, position: usize, owner: &str) -> Result<Option<String>, String> {
+        if !matches!(self.declarations, ReaderDeclarations::Checked { .. }) {
+            return Ok(None);
+        }
+        let input = self
+            .executable
+            .checked_input(position)?
+            .ok_or_else(|| format!("no leased checked body input for {owner}"))?;
+        Ok(Some(input.trim_start_matches("sha256:").to_owned()))
+    }
+
+    /// Validate refined declaration values at the same indexed positions as the input unit.
+    pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
+        let functions = match &self.declarations {
+            ReaderDeclarations::Checked { headers, .. } => CallableDeclarations::Headers(headers),
+            #[cfg(test)]
+            ReaderDeclarations::Positioned { preflight, signatures } => {
+                CallableDeclarations::Positioned(preflight.as_deref().map_or(signatures.as_ref(), Vec::as_slice))
+            }
+        };
+        DeclarationInputs::from_parts(refined, functions, &self.indexes)
+    }
+
+    /// Lend the preflight product roster until AST injection, metadata verification and reporting finish.
+    pub(super) fn preflight_products(&self) -> &[FunctionSlot] {
+        match &self.declarations {
+            #[cfg(test)]
+            ReaderDeclarations::Positioned { preflight, .. } => preflight.as_deref().map_or(&[], Vec::as_slice),
+            ReaderDeclarations::Checked { .. } => &[],
+        }
     }
 
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
-    pub(super) fn with_plan(&self, plan: Arc<Plan>) -> Self {
-        Self::with_inputs(plan, self.function_inputs.clone(), self.alias_inputs.clone())
+    pub(super) fn with_plan(
+        &self,
+        plan: Arc<Plan>,
+        inferred_externals: Option<Vec<usize>>,
+    ) -> Result<Self, super::PlanError> {
+        let declarations = match &self.declarations {
+            #[cfg(test)]
+            ReaderDeclarations::Positioned { preflight, signatures } => ReaderDeclarations::Positioned {
+                preflight: preflight.clone(),
+                signatures: Arc::clone(signatures),
+            },
+            ReaderDeclarations::Checked {
+                headers,
+                library,
+                report,
+                uses,
+                ..
+            } => {
+                let declarations = self.declarations_for(&plan);
+                ReaderDeclarations::Checked {
+                    headers: Arc::clone(headers),
+                    library: *library,
+                    validation: Arc::new(BodyValidation::prepare(&declarations, *library)?),
+                    report: report.clone(),
+                    uses: Arc::clone(uses),
+                }
+            }
+        };
+        Ok(Self {
+            plan,
+            declarations,
+            inferred_externals: inferred_externals
+                .map(Arc::from)
+                .or_else(|| self.inferred_externals.clone()),
+            indexes: Arc::clone(&self.indexes),
+            open_methods: Arc::clone(&self.open_methods),
+            static_names: Arc::clone(&self.static_names),
+            injected_bodies: Arc::clone(&self.injected_bodies),
+            query_owners: Arc::clone(&self.query_owners),
+            executable: Arc::clone(&self.executable),
+            function_inputs: Arc::clone(&self.function_inputs),
+            alias_inputs: Arc::clone(&self.alias_inputs),
+            named_items: OnceLock::new(),
+            partition: self.partition,
+            query_inputs: Arc::clone(&self.query_inputs),
+        })
     }
 
     /// Validate each authenticated compact definition against the existing indexed active plan exactly once.
+    #[cfg(test)]
     fn index_compact_definitions(
         &self,
         definitions: Vec<AdmittedDefinition>,
@@ -128,7 +497,7 @@ impl PlanReader {
         let mut indexed = HashMap::with_capacity(definitions.len());
         for definition in definitions {
             let function = definition.function.clone();
-            let input = self.admitted_definition_input(definition)?;
+            let input = self.admitted_definition_input(definition, true)?;
             if indexed.insert(function.clone(), input).is_some() {
                 return Err(format!("compact admission repeats native function {function}"));
             }
@@ -137,67 +506,19 @@ impl PlanReader {
     }
 
     /// Read authenticated function events and admitted definitions, requiring coverage of the active plan.
+    #[cfg(test)]
     fn read_function_inputs(
         &self,
         report: &Path,
         compact: HashMap<String, DefinitionInput>,
     ) -> Result<HashMap<String, DefinitionInput>, String> {
-        let mut paths = std::fs::read_dir(report)
-            .map_err(|error| format!("cannot read native plan report: {error}"))?
-            .map(|entry| {
-                entry
-                    .map(|value| value.path())
-                    .map_err(|error| format!("cannot list {}: {error}", report.display()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.sort();
         let mut inputs = HashMap::new();
-        for path in paths {
-            if path.extension().and_then(|value| value.to_str()) != Some("event") {
-                continue;
-            }
-            let event = incan_mir_plan_native::decode_lowering_event(
-                &std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?,
-            )
-            .map_err(|error| format!("cannot decode {}: {error}", path.display()))?;
-            if event.role == "entry" {
-                continue;
-            }
-            let product = incan_mir_plan_native::decode_plan_function_record(&event.product)
-                .map_err(|error| format!("cannot decode native function product for {}: {error}", event.function))?;
-            let key = incan_semantics_core::semantic_digest::semantic_digest(&product.inputs)
-                .map_err(|error| format!("cannot fingerprint native function inputs: {error}"))?;
-            if key.strip_prefix("sha256:") != Some(event.key.as_str()) {
-                return Err(format!("native function event key differs for {}", event.function));
-            }
-            let digest = incan_mir_plan_native::plan_function_digest(&product.function, &product.requests)
-                .map_err(|error| format!("cannot fingerprint native function product: {error}"))?;
-            if digest != product.digest {
-                return Err(format!("native function product digest differs for {}", event.function));
-            }
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&vec![
-                event.key.clone(),
-                product.digest.clone(),
-            ])
-            .map_err(|error| format!("cannot fingerprint native function record: {error}"))?;
-            if !self.contains_active_function(&event.function) {
-                return Err(format!(
-                    "native function product is outside the active plan for {}",
-                    event.function
-                ));
-            }
-            if inputs
-                .insert(
-                    event.function.clone(),
-                    DefinitionInput {
-                        name: event.function.clone(),
-                        identity: event.identity,
-                        fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
-                    },
-                )
-                .is_some()
-            {
-                return Err(format!("native plan report repeats function {}", event.function));
+        for event in incan_lowering::read_native_definition_events(report)? {
+            let definition = event?;
+            let function = definition.function.clone();
+            let input = self.admitted_definition_input(definition, true)?;
+            if inputs.insert(function.clone(), input).is_some() {
+                return Err(format!("native plan report repeats function {function}"));
             }
         }
         self.read_admitted_definitions(
@@ -225,12 +546,8 @@ impl PlanReader {
                 }
             }
         }
-        if inputs.len() != self.plan.functions.len()
-            || self
-                .plan
-                .functions
-                .iter()
-                .any(|value| !inputs.contains_key(&value.name))
+        if inputs.len() != self.query_owners.len()
+            || self.query_owners.iter().any(|owner| !inputs.contains_key(&owner.name))
         {
             return Err("native plan report does not cover every active function".into());
         }
@@ -240,6 +557,7 @@ impl PlanReader {
     /// Add the definitions a report lists in `filename` for functions that reported no event: those restored from
     /// admitted module plan records, and the native definitions of helper frames and generated functions. A function
     /// that also reported an event keeps the input its event authenticated.
+    #[cfg(test)]
     fn read_admitted_definitions(
         &self,
         report: &Path,
@@ -247,6 +565,7 @@ impl PlanReader {
         compact: &HashMap<String, DefinitionInput>,
         inputs: &mut HashMap<String, DefinitionInput>,
     ) -> Result<(), String> {
+        let checked_body = filename != incan_mir_plan_native::NATIVE_DEFINITIONS;
         let path = report.join(filename);
         if !path.is_file() {
             return Ok(());
@@ -266,13 +585,18 @@ impl PlanReader {
                 continue;
             }
             let function = definition.function.clone();
-            inputs.insert(function, self.admitted_definition_input(definition)?);
+            inputs.insert(function, self.admitted_definition_input(definition, checked_body)?);
         }
         Ok(())
     }
 
     /// Bind a scalar or compact product to the same exact active function and native fingerprint.
-    fn admitted_definition_input(&self, definition: AdmittedDefinition) -> Result<DefinitionInput, String> {
+    #[cfg(test)]
+    fn admitted_definition_input(
+        &self,
+        definition: AdmittedDefinition,
+        checked_body: bool,
+    ) -> Result<DefinitionInput, String> {
         if !self.contains_active_function(&definition.function) {
             return Err(format!(
                 "admitted function product is outside the active plan for {}",
@@ -286,49 +610,204 @@ impl PlanReader {
             name: definition.function,
             identity: definition.identity,
             fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+            checked_body,
         })
     }
 
     /// Check one definition against the existing active function index.
+    #[cfg(test)]
     fn contains_active_function(&self, name: &str) -> bool {
         #[cfg(test)]
         tests::record_active_function_probe();
-        self.by_name.contains_key(name)
+        self.indexes.function(name).is_some()
     }
 
-    /// Fingerprint every model and enum layout of the plan from its debug text, keyed and identified by its name.
+    /// Fingerprint the inputs read by the native alias query. Rustc tracks ordinary declarations and layout
+    /// access separately through their HIR and ADT queries.
     fn layout_inputs(plan: &Plan) -> Result<HashMap<String, DefinitionInput>, String> {
         let mut inputs = HashMap::new();
-        for layout in &plan.models {
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&format!("{layout:?}"))
-                .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
+        for layout in plan.models.iter().filter(|layout| !layout.library_item.is_empty()) {
+            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&(
+                &layout.library_item,
+                &layout.library_type_arguments,
+            ))
+            .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
             inputs.insert(
                 layout.name.clone(),
                 DefinitionInput {
                     name: layout.name.clone(),
                     identity: layout.name.clone(),
                     fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+                    checked_body: false,
                 },
             );
         }
-        for layout in &plan.enums {
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&format!("{layout:?}"))
-                .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
+        for layout in plan
+            .enums
+            .iter()
+            .filter(|layout| layout.carrier != crate::plan::Carrier::Declared || !layout.library_item.is_empty())
+        {
+            let fields: Vec<_> = layout.variants.iter().map(|variant| &variant.fields).collect();
+            let fingerprint = if layout.carrier == crate::plan::Carrier::Declared {
+                incan_semantics_core::semantic_digest::semantic_digest(&(
+                    &layout.carrier,
+                    &layout.library_item,
+                    &layout.library_type_arguments,
+                ))
+            } else {
+                incan_semantics_core::semantic_digest::semantic_digest(&(&layout.carrier, fields))
+            }
+            .map_err(|error| format!("cannot fingerprint native layout input: {error}"))?;
             inputs.insert(
                 layout.name.clone(),
                 DefinitionInput {
                     name: layout.name.clone(),
                     identity: layout.name.clone(),
                     fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+                    checked_body: false,
                 },
             );
         }
         Ok(inputs)
     }
 
-    /// Find one active function by its indexed name and borrow the existing slot's value.
-    pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
-        self.by_name.get(name).map(|position| &*self.plan.functions[*position])
+    /// End the preflight reader's lease after validation, metadata refinement and reporting have finished.
+    pub(super) fn release_preflight_bodies(&mut self) -> Result<(), DriverError> {
+        #[cfg(test)]
+        if let ReaderDeclarations::Positioned { preflight, signatures } = &mut self.declarations {
+            let products = preflight.take().ok_or(DriverError::State)?;
+            let mut products = Arc::try_unwrap(products).map_err(|_| {
+                DriverError::Invocation("native preflight products still have a declaration reader".into())
+            })?;
+            for slot in &mut products {
+                slot.release_executable();
+            }
+            *signatures = products.into();
+        }
+        Ok(())
+    }
+
+    /// Resolve a checked definition's generated environment without inspecting its executable blocks.
+    pub(super) fn injected_body(&self, name: &str) -> Option<&InjectedBody> {
+        self.injected_bodies.get(name)
+    }
+
+    /// Lend the owners in the same order used to index the executable leases.
+    pub(super) fn query_owners(&self) -> impl Iterator<Item = &NativeQueryOwner> {
+        self.query_owners.iter()
+    }
+
+    /// Select the checked external signature used for disambiguation or a call site's const-argument equation.
+    /// Record order is preserved when a native metadata refinement supplies inferred type arguments.
+    pub(crate) fn external(
+        &self,
+        tcx: TyCtxt<'_>,
+        path: &str,
+        types: &[crate::plan::PlanType],
+        site: ExternalSite<'_>,
+    ) -> Result<&crate::plan::ExternalFunction, super::PlanError> {
+        let at_site = match site {
+            ExternalSite::Signature => None,
+            ExternalSite::Call(span) => {
+                Some(self.checked_rows(self.indexes.externals_at(&self.externals, path, span), types))
+            }
+        };
+        let declared = self.checked_rows(self.indexes.externals(path), types);
+        let index = external_row(&self.externals, at_site, declared)
+            .ok_or_else(|| super::PlanError::UnknownCallee(path.into()))?;
+        self.query_inputs.track_external(tcx, index, site);
+        Ok(&self.externals[index])
+    }
+
+    /// The external rows among `positions` whose checked type arguments are `types`, in record order.
+    fn checked_rows<'p>(
+        &'p self,
+        positions: &'p [usize],
+        types: &'p [crate::plan::PlanType],
+    ) -> impl Iterator<Item = usize> + 'p {
+        positions.iter().copied().filter(move |&index| {
+            let external = &self.externals[index];
+            let inferred = self
+                .inferred_externals
+                .as_deref()
+                .is_some_and(|indices| indices.binary_search(&index).is_ok());
+            let checked_types = if inferred {
+                &[]
+            } else {
+                external.type_arguments.as_slice()
+            };
+            checked_types == types
+        })
+    }
+
+    /// Select only the owner emitted for this Plan function. The process dispatcher and macro-generated items
+    /// may have the same spelling without owning the record.
+    pub(super) fn function_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(usize, &NativeQueryOwner)> {
+        if tcx.def_kind(def) == DefKind::AssocFn && !self.open_methods.is_empty() {
+            return self.open_method_at(tcx, def);
+        }
+        if tcx.def_kind(def) != DefKind::Fn {
+            return None;
+        }
+        let id = def.to_def_id();
+        let name = tcx.opt_item_name(id)?;
+        let parent = tcx.parent(id);
+        if self.partition {
+            if tcx.def_kind(parent) != DefKind::Mod || !tcx.opt_parent(parent).is_some_and(DefId::is_crate_root) {
+                return None;
+            }
+            let partition = tcx.opt_item_name(parent).and_then(|module| {
+                module
+                    .as_str()
+                    .strip_prefix(super::declarations::PARTITION_MODULE_PREFIX)
+                    .and_then(|partition| partition.parse::<usize>().ok())
+            });
+            if partition != Some(self.function_partition(name.as_str())) {
+                return None;
+            }
+        } else if !parent.is_crate_root() {
+            return None;
+        }
+        let position = self.indexes.function(name.as_str())?;
+        Some((position, self.query_owners.get(position)?))
+    }
+
+    /// Select the indexed query owner admitted by a mixed rustc binding.
+    pub(super) fn query_owner(&self, name: &str) -> Option<(usize, &NativeQueryOwner)> {
+        let position = self.indexes.function(name)?;
+        Some((position, self.query_owners.get(position)?))
+    }
+
+    /// Index inherent callable owners independently of their executable products.
+    fn index_open_methods<'a>(
+        owners: impl Iterator<Item = Option<&'a incan_mir_plan_native::OpenOwner>>,
+    ) -> HashMap<String, HashMap<String, usize>> {
+        let mut methods = HashMap::<_, HashMap<_, _>>::new();
+        for (position, owner) in owners.enumerate().filter_map(|(slot, owner)| Some((slot, owner?))) {
+            methods
+                .entry(owner.item.clone())
+                .or_default()
+                .insert(owner.method.clone(), position);
+        }
+        methods
+    }
+
+    /// Resolve a driver-injected inherent item's checked body by its exact local nominal and method.
+    fn open_method_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(usize, &NativeQueryOwner)> {
+        let implementation = tcx.impl_of_assoc(def.to_def_id())?;
+        if !matches!(tcx.def_kind(implementation), DefKind::Impl { of_trait: false }) {
+            return None;
+        }
+        let owner = tcx.type_of(implementation).instantiate_identity().skip_normalization();
+        let rustc_middle::ty::Adt(owner, _) = owner.kind() else {
+            return None;
+        };
+        if !owner.did().is_local() {
+            return None;
+        }
+        let methods = self.open_methods.get(tcx.item_name(owner.did()).as_str())?;
+        let position = methods.get(tcx.item_name(def.to_def_id()).as_str())?;
+        Some((*position, self.query_owners.get(*position)?))
     }
 
     /// The authenticated record input of the active function `name`, when the report supplied one.
@@ -350,23 +829,60 @@ impl PlanReader {
             .unwrap_or_else(|| stable_partition(name))
     }
 
-    /// The first source-local function item named `name` among the session's crate items.
+    /// Lend the callable header selected by a native path without claiming its body.
+    pub(crate) fn callable_declaration(
+        &self,
+        name: &str,
+    ) -> Option<crate::native_declarations::CallableDeclaration<'_>> {
+        self.declarations_for(self).function(name)
+    }
+
+    /// Resolve a source function in its issued namespace or an adapter bridge emitted outside the Plan's roster.
     pub(crate) fn item(&self, tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+        if super::late_hir::active() {
+            return super::late_hir::item(name);
+        }
+        if let Some(function) = self.callable_declaration(name)
+            && let Some(owner) = function.open_owner
+        {
+            let native = crate::callees::native_type_item(tcx, &format!("crate::{}", owner.item)).ok()?;
+            return tcx
+                .inherent_impls(native)
+                .iter()
+                .flat_map(|implementation| tcx.associated_item_def_ids(*implementation))
+                .copied()
+                .filter_map(DefId::as_local)
+                .find(|method| {
+                    self.open_method_at(tcx, *method)
+                        .is_some_and(|(_, frame)| frame.name == name)
+                })
+                .map(LocalDefId::to_def_id);
+        }
         self.named_items
             .get_or_init(|| {
                 let mut items = HashMap::new();
                 for item in tcx.hir_crate_items(()).free_items() {
                     let definition = item.owner_id.to_def_id();
-                    if tcx.def_kind(definition) == DefKind::Fn
-                        && let Some(symbol) = tcx.opt_item_name(definition)
-                    {
-                        items.entry(symbol.as_str().to_owned()).or_insert(definition);
+                    if tcx.def_kind(definition) != DefKind::Fn {
+                        continue;
                     }
+                    let Some(symbol) = tcx.opt_item_name(definition) else {
+                        continue;
+                    };
+                    let name = symbol.as_str();
+                    if self.indexes.function(name).is_some() && self.function_at(tcx, item.owner_id.def_id).is_none() {
+                        continue;
+                    }
+                    items.entry(name.to_owned()).or_insert(definition);
                 }
                 items
             })
             .get(name)
             .copied()
+            .inspect(|def| {
+                // This per-definition read also applies when the request-local index was already populated.
+                let _ = tcx.def_kind(*def);
+            })
     }
 
     /// Emit deterministic test evidence only when explicitly requested by the caller.
@@ -374,22 +890,42 @@ impl PlanReader {
         let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_FINGERPRINT_REPORT") else {
             return Ok(());
         };
-        let mut rows = self
-            .function_inputs
-            .iter()
-            .map(|(name, input)| {
-                format!(
-                    "{}\t{}\t{}\t{}",
-                    input.identity(),
-                    name,
-                    input.fingerprint(),
-                    input.partition()
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut rows = match &self.declarations {
+            ReaderDeclarations::Checked { .. } => self.checked_fingerprint_rows().map_err(DriverError::Invocation)?,
+            #[cfg(test)]
+            ReaderDeclarations::Positioned { .. } => self
+                .function_inputs
+                .iter()
+                .map(|(name, input)| {
+                    format!(
+                        "{}\t{}\t{}\t{}",
+                        input.identity(),
+                        name,
+                        input.fingerprint(),
+                        input.partition()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        };
         rows.sort();
         std::fs::write(path, format!("{}\n", rows.join("\n")))
             .map_err(|error| DriverError::Invocation(format!("cannot write native fingerprint report: {error}")))
+    }
+
+    /// Report each executable checked owner under its native name, with the leased checked body input its tracked
+    /// rustc input carries and the codegen unit its name selects.
+    fn checked_fingerprint_rows(&self) -> Result<Vec<String>, String> {
+        let mut rows = Vec::new();
+        for (position, owner) in self.query_owners.iter().enumerate() {
+            if !owner.has_executable(self.injected_bodies.get(&owner.name)) {
+                continue;
+            }
+            if let Some(input) = self.checked_body_input(position, &owner.name)? {
+                let partition = stable_partition(&owner.name);
+                rows.push(format!("{}\t{}\t{input}\t{partition}", owner.name, owner.name));
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -404,6 +940,24 @@ fn stable_partition(value: &str) -> usize {
     usize::try_from(hash % NATIVE_CGU_PARTITIONS).unwrap_or_default()
 }
 
+/// Select the external row a lookup reads: at a call site, the site's own row; otherwise, or when the site has no row
+/// of its own, the declaration's first row. Lowering keeps a site's own row only where its path and type arguments
+/// have more than one ABI, so a call site without a row reads the shared row only when every declared row has one
+/// ABI; a missing site of a declaration with several ABIs selects no other site's equation.
+fn external_row(
+    externals: &[crate::plan::ExternalFunction],
+    at_site: Option<impl Iterator<Item = usize>>,
+    mut declared: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    let call = at_site.is_some();
+    if let Some(row) = at_site.and_then(|mut rows| rows.next()) {
+        return Some(row);
+    }
+    let first = declared.next()?;
+    let abi = |index: usize| (&externals[index].parameters, &externals[index].return_type);
+    (!call || declared.all(|index| abi(index) == abi(first))).then_some(first)
+}
+
 impl std::ops::Deref for PlanReader {
     type Target = Plan;
 
@@ -413,186 +967,13 @@ impl std::ops::Deref for PlanReader {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::PlanReader;
-    use crate::plan::{Function, Plan, PlanType, Terminator, TerminatorKind};
-    use incan_mir_plan_native::{
-        AdmittedDefinition, BasicBlock, Local, NATIVE_DEFINITIONS, NativeInterface, admitted_definitions_filename,
-        decode_lowering_event, decode_plan_function_record, decode_plan_module, decode_product,
-        encode_admitted_definitions, encode_native_interface, encode_record_plan, native_interface_filename,
-        source_span,
-    };
-    use std::sync::Arc;
+#[path = "active_plan_checked_source_tests.rs"]
+mod checked_source_tests;
 
-    thread_local! {
-        static ACTIVE_FUNCTION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
+#[cfg(test)]
+#[path = "active_plan_positioned_tests.rs"]
+mod tests;
 
-    /// Count each membership comparison on the native definition admission route.
-    pub(super) fn record_active_function_probe() {
-        ACTIVE_FUNCTION_PROBES.with(|probes| probes.set(probes.get() + 1));
-    }
-
-    fn plan(names: &[&str]) -> Plan {
-        let span = source_span("reader.incn", 1, 1);
-        let functions = names
-            .iter()
-            .map(|name| {
-                Function::new(
-                    (*name).into(),
-                    Vec::new(),
-                    PlanType::Unit,
-                    Vec::new(),
-                    Vec::new(),
-                    span.clone(),
-                )
-            })
-            .collect();
-        Plan::new(Vec::new(), Vec::new(), functions, Vec::new(), span)
-    }
-
-    fn definitions(names: &[&str]) -> Result<Vec<u8>, String> {
-        let listed: Vec<AdmittedDefinition> = names
-            .iter()
-            .map(|name| AdmittedDefinition {
-                function: (*name).into(),
-                identity: (*name).into(),
-                key: "content".into(),
-                digest: format!("sha256:{name}"),
-            })
-            .collect();
-        encode_admitted_definitions(&listed)
-    }
-
-    /// A unit without a native-interface record still gives every function its record input when the report's native
-    /// definitions name them all, so native incremental reuse can track each definition; a report naming only some
-    /// keeps the unit an ordinary compilation.
-    #[test]
-    fn native_definitions_give_every_function_an_input_without_an_interface() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let report = tempfile::tempdir()?;
-        let names = ["main", "__incan_closure_main_0"];
-        std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names)?)?;
-        ACTIVE_FUNCTION_PROBES.set(0);
-        let reader = PlanReader::new(Arc::new(plan(&names)), Some(report.path()), Vec::new())?;
-        assert_eq!(
-            ACTIVE_FUNCTION_PROBES.replace(0),
-            names.len(),
-            "native admission must make one indexed membership probe per definition"
-        );
-        assert!(reader.has_record_inputs());
-        assert!(names.iter().all(|name| reader.function_input(name).is_some()));
-        std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names[..1])?)?;
-        let partial = PlanReader::new(Arc::new(plan(&names)), Some(report.path()), Vec::new())?;
-        assert!(!partial.has_record_inputs());
-        Ok(())
-    }
-
-    /// Admit selected ordinary and synthetic native functions through one indexed reader with either report form.
-    #[test]
-    fn compact_members_and_helpers_cover_the_plan_with_both_report_forms() -> Result<(), Box<dyn std::error::Error>> {
-        let bytes = include_bytes!("../../tests/fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
-        let page = decode_plan_module(bytes)?;
-        let [member] = page.functions.as_slice() else {
-            return Err("the selected probe fixture must hold one function".into());
-        };
-        let event = decode_lowering_event(&member.event)?;
-        let product = decode_plan_function_record(&event.product)?;
-        assert_eq!(event.identity, member.symbol);
-        assert_ne!(member.identity, member.symbol);
-        let (function, externals) = decode_product(&product.function, &[])?;
-        let mut plan = plan(&["__incan_probe_helper"]);
-        let helper = plan.functions[0].make_mut();
-        helper.locals.push(Local {
-            ty: PlanType::Unit,
-            span: helper.span.clone(),
-        });
-        helper.blocks.push(BasicBlock {
-            statements: Vec::new(),
-            terminator: Terminator {
-                kind: TerminatorKind::Return,
-                span: helper.span.clone(),
-            },
-            cleanup: false,
-            span: helper.span.clone(),
-        });
-        plan.functions.push(function.into());
-        plan.externals = externals;
-        let compact = AdmittedDefinition {
-            function: member.function.clone(),
-            identity: member.symbol.clone(),
-            key: event.key.clone(),
-            digest: product.digest,
-        };
-        let fingerprint =
-            incan_semantics_core::semantic_digest::semantic_digest(&vec![compact.key.clone(), compact.digest.clone()])?;
-        let interface = encode_native_interface(&NativeInterface {
-            plan: encode_record_plan(&plan)?,
-        })?;
-        for with_interface in [false, true] {
-            let report = tempfile::tempdir()?;
-            std::fs::write(
-                report.path().join(NATIVE_DEFINITIONS),
-                definitions(&["__incan_probe_helper"])?,
-            )?;
-            if with_interface {
-                std::fs::write(report.path().join(native_interface_filename()), &interface)?;
-            }
-            ACTIVE_FUNCTION_PROBES.set(0);
-            let read = |compact| PlanReader::new(Arc::new(plan.clone()), Some(report.path()), compact);
-            let reader = read(vec![compact.clone()])?;
-            let names = ["__incan_probe_helper", "probe_run"];
-            let covered = names
-                .iter()
-                .filter(|name| reader.function_input(name).is_some())
-                .count();
-            assert_eq!(
-                covered, 2,
-                "the native reader covered {covered} definitions, expected 2"
-            );
-            assert_eq!(ACTIVE_FUNCTION_PROBES.replace(0), 2);
-            let input = reader
-                .function_input("probe_run")
-                .ok_or("the selected function has no input")?;
-            assert_eq!(input.identity(), "pub::probe::run");
-            assert_eq!(input.fingerprint(), fingerprint.trim_start_matches("sha256:"));
-            assert_eq!(
-                reader
-                    .functions
-                    .iter()
-                    .map(|function| function.name.as_str())
-                    .collect::<Vec<_>>(),
-                names
-            );
-
-            let mut outside = compact.clone();
-            outside.function = "outside_active_plan".into();
-            assert!(matches!(read(vec![outside]), Err(reason) if reason.contains("outside the active plan")));
-            assert!(matches!(
-                read(vec![compact.clone(), compact.clone()]),
-                Err(reason) if reason.contains("repeats native function")
-            ));
-            let scalar_path = report.path().join(admitted_definitions_filename());
-            let mut scalar = compact.clone();
-            scalar.identity = "legacy::probe::run".into();
-            std::fs::write(&scalar_path, encode_admitted_definitions(&[scalar])?)?;
-            assert!(matches!(
-                read(vec![compact.clone()]),
-                Err(reason) if reason.contains("repeats compact function")
-            ));
-            std::fs::write(report.path().join(format!("{}.event", compact.key)), &member.event)?;
-            let legacy = read(Vec::new())?;
-            let input = legacy
-                .function_input("probe_run")
-                .ok_or("legacy event input was lost")?;
-            assert_eq!(input.identity(), "pub::probe::run");
-            assert_eq!(input.fingerprint(), fingerprint.trim_start_matches("sha256:"));
-            std::fs::remove_file(&scalar_path)?;
-            assert!(
-                matches!(read(vec![compact.clone()]), Err(reason) if reason.contains("as a changed event")),
-                "a changed event superseded an authenticated compact definition"
-            );
-        }
-        Ok(())
-    }
-}
+#[cfg(test)]
+#[path = "active_plan_external_rows_tests.rs"]
+mod external_rows_tests;

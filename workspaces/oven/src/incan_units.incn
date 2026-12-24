@@ -12,13 +12,19 @@ same identity. A normal repeat replays them; crashes, signals, resource failures
 retryable.
 """
 
+from graph_interop import record_program_origin
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
-from rust::std::os::unix::process import CommandExt, ExitStatusExt
+from rust::std::env::consts import OS
+from rust::std::os::unix::process import CommandExt
 from trace_adapter import flush as flush_trace
-from rust::std::process import Command
+from rust::std::process import Child, Command, Stdio
+from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
+from loaf.runtime_source_positions import (
+    bundle_path, library_position_sources, positioned_file, runtime_positions, view_positioned_image,
+)
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from pub::incan_platform.process_lease import ProcessLease, held
@@ -27,11 +33,12 @@ from pub::internal_models.overload_members import MethodLookup
 from bakery import (
     bakery,
     claim,
+    fact_file,
     fact_member,
     find,
     bind_library_fact,
     find_executable_payload,
-    find_sole,
+    find_launch_executable_payload,
     view_directory,
     reached,
     seal,
@@ -44,7 +51,9 @@ from bakery import (
     has_files_under,
 )
 from bakery_records import Fact
-from bakery_roots import lease_unit, register_root
+from bakery_registration import Registration, lease_unit
+from unit_registration import registration_label
+from loaf.unit_publication import verified_payload
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs, ranked_build_pages
@@ -52,21 +61,28 @@ from compiler_refusals import (
     PreparedWarnings, check_or_replay, ordinary_compilation, retain_checked_warnings, warning_identity,
 )
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
-from compiler_worker import relay_console
+from compiler_worker import TestWorker, relay_console
 from core_process import wait_for_command
+from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
-from observation import trace, trace_launch
-from project_library import library_loaf, library_output, shared_library
+from compiler_signature_documentation import (
+    SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
+)
+from observation import file_digest, trace, trace_launch
+from project_library import (
+    library_loaf, library_output, program_executable_name, shared_library, without_project_library,
+)
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
-from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
+from verification_execution_layout import execution_file, require_short_test_path, verification_execution_root
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_compiler import (
     CheckedBodyCounts,
     checked_body_counts,
     PreparedUnitCompletion,
+    UnitCompileOptions,
     check_executable_records,
     compile_prepared_unit_completion,
     crate_name,
@@ -75,18 +91,23 @@ from unit_compiler import (
     run_compiler,
     write_unit,
 )
-from files import discard_file
+from files import discard_file, read
 from files import make_directory
 from publication import place
 from view_directory import replace_view_directory
 from view_lock import write_view_lock
+from runner_executables import RunnerExecutable, publish_runner_executable, retire_runner_executable, runner_store
 from unit_freshness import Key, unit_key
+from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
-from shared_link import carriers_present, development_link, library_witness, linkage_key
+from unit_transport import captured_check_arguments
+from shared_link import carrier_paths, carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
 from target_selection import cross_target, output_profile
+from program_authority import ProgramPolicy, catalog_path, start_governed, transport_policy
+from pub::incan_platform.children import spawn_unmasked
 
 
 pub model CheckedUnit:
@@ -122,10 +143,10 @@ pub def check_prepared(
     2. Name the page directory and the sidecar the compiler reports its bodies in.
     3. Replay the stored report for this key and format, or check and retain a certified report.
     """
-    # 1. An unchanged description is kept as it is. A whole-unit check selects the extraction a build selects.
+    # 1. A whole-unit check selects the same bounded Rust declarations as compilation.
     ready = match pages:
         Some(_) => unit
-        None => bind_request_rust_records(unit, toolchain)?
+        None => bind_request_rust_records(unit, toolchain, produce=not editor)?
     key = match keyed:
         Some(known) => known
         None => unit_key(ready, toolchain)?
@@ -159,8 +180,10 @@ pub def check_prepared(
             options.append("--retain-checked-modules")
         records = ["--graph-body-records", directory.0]
         sidecar = Some(report)
-    # The compiler reads its check options in this order: body report, retained modules, editor document, records.
+    # The compiler reads its check options in this order: body report, retained modules, editor document, captured
+    # sources, records.
     options.extend(document)
+    options.extend(captured_check_arguments(toolchain))
     options.extend(records)
     # 3. The record's identity covers the key, the report format and its products, so reports are kept apart.
     code = check_or_replay(ready, toolchain, path, format, bakery()?, key, options, products)?
@@ -192,6 +215,7 @@ pub model Made:
 
     # The compiler's exit code; zero when the output exists.
     pub code: i32
+    pub rejection: Option[CompilerRejection] = None
     # The executable view to start, also reported by the host's executable-path lookup.
     pub launch: Path
     # Whole-unit producer evaluations and published native units of an executable; a bakery hit evaluates and bakes
@@ -202,6 +226,7 @@ pub model Made:
     pub checked_output: Option[Path] = None
     # Fresh membership from owners evaluated by the ranked checker and restored by the native invocation.
     pub ranked_methods: Dict[str, list[MethodLookup]] = {}
+    pub ranked_rust_witnesses: str = ""
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
     # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
@@ -209,14 +234,19 @@ pub model Made:
     pub fact: Option[Fact] = None
     pub transaction: Option[Transaction] = None
     pub claim: Option[Rc[LockGuard]] = None
+    pub registration: Option[Rc[Registration]] = None
     # The bakery identity of the executable's unit, which a run of it leases; empty when nothing was baked.
     pub identity: str = ""
     # Uncacheable execution has no bakery payload. Its compiler output stays private until execution ends.
     pub scratch: Option[TemporaryDirectory] = None
+    # A test executable published to its runner's store, which retires it after its last test; its view is `scratch`.
+    pub runner: Option[RunnerExecutable] = None
     # The selected raw-source check's warning record, independent of positioned native code.
     pub warnings: str = ""
     # A deferred warning receipt keeps its own producer claim and payload until the request publishes.
     pub prepared_warnings: Option[PreparedWarnings] = None
+    # Authored reach of a successful shared project library.
+    pub shared_provider_paths: Option[set[str]] = None
 
 
 pub def compile_unit(
@@ -236,6 +266,7 @@ pub def make_unit(
     development: bool = false,
     provider_body_work: Option[ProviderBodyWork] = None,
     for_execution: bool = false,
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """
     Compile the described program, library or test unit to `output`, and name the file that starts it.
@@ -255,9 +286,13 @@ pub def make_unit(
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
         built = obtain_library_unit(ready, toolchain, output)?
-        return Ok(Made(code=built.code, launch=output, fact=built.library_fact))
+        return Ok(Made(
+            code=built.code, launch=output, fact=built.library_fact, rejection=built.rejection,
+            shared_provider_paths=built.shared_provider_paths,
+        ))
     return obtain_executable(
-        ready, toolchain, output, unit_key(ready, toolchain)?, development, for_execution=for_execution,
+        ready, toolchain, output, unit_key(ready, toolchain)?, development,
+        for_execution=for_execution, test_worker=test_worker,
     )
 
 
@@ -274,18 +309,32 @@ pub def prepare_project_library(
     if let Some(key) = unit.project_library:
         library_path = library_output(unit, key, native_crate_name(key))
         program = unit.kind == "program"
-        built = compile_project_library(shared_library(unit, key)?, toolchain, library_path, program, provider_body_work)?
+        mut library = shared_library(unit, key)?
+        if program:
+            library.preparation = None
+        built = compile_project_library(library, toolchain, library_path, program, provider_body_work)?
         if built.code == 0:
             mut loaf = library_loaf(unit, key, library_path)
             if let Some(fact) = built.fact:
                 loaf.dir = bind_library_fact(bakery()?, fact)?.0
             described.loaves.append(loaf)
+            if let Some(paths) = built.shared_provider_paths:
+                described.shared_provider_paths = Some(paths)
+                described.excluded_sources = [path for path in unit.excluded_sources if path not in paths]
         elif program:
-            described.project_library = None
-            described.excluded_sources = []
+            described = without_project_library(described)
         else:
+            _ = record_compiler_refusal(
+                unit.preparation, PreparationCause.DependencyLibrary,
+                project_library_refusal(built.code), built.rejection,
+            )
             return Ok((described, built.code))
     return Ok((described, 0))
+
+
+pub def project_library_refusal(code: i32) -> str:
+    """Report a project library that the requesting test requires."""
+    return f"the required project library compiler exited with {code}"
 
 
 def compile_project_library(
@@ -338,6 +387,9 @@ pub def obtain_executable(
     recompile: bool = false,
     plan_reads: PlanReads = PlanReads(),
     for_execution: bool = false,
+    launch_identity: str = "",
+    documentation: SignatureDocSelection = SignatureDocSelection(),
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -345,6 +397,7 @@ pub def obtain_executable(
     The caller reconciled the unit's inputs into `key`.
     Development linkage has its own identity, and every shared library is validated before its fact is used.
     A build places its published artifact. A run or test places a view named by the selected payload.
+    A request-specific launch identity transports an uncacheable result without changing its compiler inputs.
 
     1. Reuse a sealed fact with all its shared carriers. If a changed provider shape reached checked callers,
        publish their fresh records even when the native fact is unchanged. Otherwise replay warnings or check a raw-source miss.
@@ -358,7 +411,7 @@ pub def obtain_executable(
     """
     shared = development_link(unit, development)
     # Inputs that cannot be named portably are compiled without a Bakery record.
-    if key.refusal != "":
+    if key.refusal != "" and launch_identity == "":
         mut scratch: Option[TemporaryDirectory] = None
         mut local = output.clone()
         if for_execution:
@@ -367,41 +420,129 @@ pub def obtain_executable(
             scratch = Some(directory)
         completed = compile_staged(
             unit, toolchain, local, key, key.refusal, shared, graph_body_records, records_directory,
-            report_directory=report_directory,
+            report_directory=report_directory, test_worker=test_worker,
         )?
         return Ok(Made(code=completed.code, launch=local, evaluations=1, scratch=scratch,
             plan_module_selection_digest=completed.plan_module_selection_digest))
-    selected = linkage_key(key, shared)?
     mut store = Path("")
     match selected_store:
         Some(chosen) => store = chosen
         None => store = bakery()?
+    if launch_identity != "":
+        held = claim(store, launch_identity)?
+        return bake_executable(
+            store, launch_identity, output, unit, toolchain, key, "", shared, defer_publication, ranked,
+            graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+            test_worker=test_worker,
+        )
+    selected = linkage_key(key, shared)?
     identity = unit_identity(selected)
-    label = f"unit {crate_name(unit)} {unit.kind}"
     mut warnings = ""
     mut retained = [identity]
     if key.compiler != "" and ordinary_compilation():
         warnings = warning_identity(key)?
         retained.append(warnings)
-    register_root(store, unit.project_root, root_registration(unit), retained)?
-    # 1. An admitted retry keeps its payload only for this exact executable identity.
+    registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
+    admission = obtain_registered_executable(store, identity, output, unit, retry, recompile, documentation)?
+    # A test executable the Bakery lacks goes to the runner's store when the runner owns its lifetime.
+    runner = runner_store(unit.kind, for_execution)
+    mut made = match (admission, runner):
+        (ExecutableAdmission.Reused(fact), _) => reuse_executable(
+            store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
+            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution,
+        )?
+        (ExecutableAdmission.Held(_), Some(owned)) => runner_executable(
+            owned, output, unit, toolchain, key, shared, test_worker,
+        )?
+        (ExecutableAdmission.Held(held), None) => bake_executable(
+            store, identity, output, unit, toolchain, key, warnings, shared, defer_publication, ranked,
+            graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+            documentation, test_worker,
+        )?
+    if made.code == 0 and made.runner is None:
+        if defer_publication:
+            made.registration = Some(Rc.new(registration))
+        else:
+            registration.commit(retained)?
+    return Ok(made)
+
+
+enum ExecutableAdmission:
+    """The selected executable or the exclusive claim to fill a registered miss."""
+
+    Reused(Fact)
+    Held(LockGuard)
+
+
+def obtain_registered_executable(
+    store: Path, identity: str, output: Path, unit: UnitDescription, retry: Option[NativeUnit],
+    recompile: bool, documentation: SignatureDocSelection,
+) -> Result[ExecutableAdmission, str]:
+    """Resolve reuse before and after the producer claim, while the pending registration leases the unit."""
+    label = f"unit {crate_name(unit)} {unit.kind}"
     payload = retry_payload(retry, identity, output.name())?
-    pinned = retry is not None
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
-        made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
-            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
+    foreign_retry = retry is not None and payload is None
+    if let Some(fact) = reusable_executable(
+        store, identity, output, payload, recompile, foreign_retry, unit, documentation,
+    )?:
         trace(f"{label}: reused")
-        return Ok(made)
-    # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
+        return Ok(ExecutableAdmission.Reused(fact))
     held = claim(store, identity)?
-    # 3. A bake another command finished while this one waited is used, not repeated.
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
-        made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
-            graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
+    if let Some(fact) = reusable_executable(
+        store, identity, output, payload, recompile, foreign_retry, unit, documentation,
+    )?:
         trace(f"{label}: reused (built meanwhile by another command)")
-        return Ok(made)
-    return bake_executable(store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, held, plan_reads, for_execution)
+        return Ok(ExecutableAdmission.Reused(fact))
+    return Ok(ExecutableAdmission.Held(held))
+
+
+def runner_executable(
+    store: Path, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key, shared: bool,
+    test_worker: Option[Rc[TestWorker]],
+) -> Result[Made, str]:
+    """
+    Compile a test executable the runner owns in a private directory, publish its files to the runner's store, and
+    run its tests from a private view of the stored files. The compiled directory goes when this returns.
+    """
+    compiled = private_executable_directory(output)?
+    local = compiled.path().joinpath(output.name())
+    completed = compile_staged(
+        unit, toolchain, local, key, "the test runner owns this executable", shared, test_worker=test_worker,
+    )?
+    if completed.code != 0:
+        return Ok(Made(code=completed.code, launch=local, evaluations=1,
+            plan_module_selection_digest=completed.plan_module_selection_digest))
+    view = private_executable_directory(output)?
+    names = compiled_files(unit.kind, local, shared)?
+    published = publish_runner_executable(store, compiled.path(), names, view.path())?
+    return Ok(Made(code=0, launch=view.path().joinpath(output.name()), evaluations=1, scratch=Some(view),
+        runner=Some(published), plan_module_selection_digest=completed.plan_module_selection_digest))
+
+
+def compiled_files(kind: str, local: Path, shared: bool) -> Result[list[str], str]:
+    """The names, in the compiled directory, of every file `view_executable` would place beside this executable."""
+    mut names: list[str] = []
+    for path in executable_outputs(kind, local, shared) + [catalog_path(local)]:
+        if path.is_file():
+            names.append(path.name())
+    if local.name() not in names:
+        return Err(f"the compiler left no executable at {local.0}")
+    bundle = bundle_path(local)
+    if bundle.is_dir():
+        names.extend(files_below(bundle, bundle.name())?)
+    return Ok(names)
+
+
+def files_below(directory: Path, prefix: str) -> Result[list[str], str]:
+    """Every file below `directory`, named from the directory that holds it."""
+    mut names: list[str] = []
+    for child in io_result(directory.iterdir())?:
+        name = f"{prefix}/{child.name()}"
+        if child.is_dir():
+            names.extend(files_below(child, name)?)
+        else:
+            names.append(name)
+    return Ok(names)
 
 
 def private_executable_directory(output: Path) -> Result[TemporaryDirectory, str]:
@@ -419,13 +560,15 @@ def bake_executable(
     warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
     report_directory: Option[Path], held: LockGuard, plan_reads: PlanReads, for_execution: bool,
+    documentation: SignatureDocSelection = SignatureDocSelection(),
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
     no_methods: Dict[str, list[MethodLookup]] = {}
-    selected_pages, ranked_methods = match ranked:
+    selected_pages, ranked_methods, ranked_rust_witnesses = match ranked:
         Some(inputs) => ranked_executable_pages(store, inputs, toolchain, unit, key, graph_body_records, plan_reads)?
-        None => (graph_body_records, no_methods)
+        None => (graph_body_records, no_methods, "")
     estimate, reason = match prior_bake(store, unit_name(unit)):
         Ok(Some(size)) => (size, "inputs changed")
         _ => (0, "no stored build")
@@ -445,6 +588,7 @@ def bake_executable(
         records_directory,
         staged_warnings,
         report_directory,
+        test_worker,
     )?
     if completed.code != 0:
         _ = staged.remove_tree()
@@ -452,6 +596,11 @@ def bake_executable(
     if key.compiler != "" and not executable_inputs_match(unit, toolchain, key, warnings != "")?:
         _ = staged.remove_tree()
         return Err("unit inputs changed while the native producer ran; no unit record was published")
+    proof = read_signature_documentation(staged.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
+    if not documentation.matches(unit, proof)?:
+        _ = staged.remove_tree()
+        return Err("published signature documentation changed while the native producer ran")
+    record_program_origin(unit, staged, key.digest)?
     prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.
 
@@ -477,6 +626,7 @@ def bake_executable(
                 evaluations=1,
                 native_bakes=1,
                 ranked_methods=ranked_methods,
+                ranked_rust_witnesses=ranked_rust_witnesses,
                 plan_module_selection_digest=completed.plan_module_selection_digest,
                 fact=Some(prepared.fact),
                 transaction=Some(prepared.transaction),
@@ -487,7 +637,9 @@ def bake_executable(
             ),
         )
     fact = seal(store, identity, staged, unit.kind, unit_name(unit), reaches, f"incan {unit.kind} {unit.profile}")?
-    mut result = viewed(store, fact, output, unit.kind, shared, for_execution)?
+    mut result = viewed(
+        store, fact, output, unit.kind, shared, for_execution, library_position_sources(unit, toolchain),
+    )?
     result.evaluations = 1
     result.native_bakes = 1
     result.warnings = warnings
@@ -498,13 +650,13 @@ def bake_executable(
 def ranked_executable_pages(
     store: Path, inputs: RankedBuildInputs, toolchain: Toolchain, unit: UnitDescription, key: Key,
     graph_body_records: Option[list[SelectedBodyPage]], plan_reads: PlanReads,
-) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]]], str]:
+) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]], str], str]:
     """Move the request's selected pages into the bake and append the products of its ranked checking."""
     empty_pages: list[SelectedBodyPage] = []
     mut pages = graph_body_records.unwrap_or(empty_pages)
     products = ranked_build_pages(store, inputs, toolchain, unit, key, pages, plan_reads)?
     pages.extend(products.pages)
-    return Ok((Some(pages), products.methods))
+    return Ok((Some(pages), products.methods, products.rust_witnesses))
 
 
 def executable_inputs_match(unit: UnitDescription, toolchain: Toolchain, key: Key, checks: bool) -> Result[bool, str]:
@@ -546,16 +698,20 @@ def reuse_executable(
             selected_warnings = warning_identity(key)?
     elif warnings != "":
         prepared = executable_warnings(unit, toolchain, store, key, warnings, defer_publication)?
-    mut result = viewed(store, fact, output, unit.kind, shared, for_execution)?
+    mut result = viewed(
+        store, fact, output, unit.kind, shared, for_execution, library_position_sources(unit, toolchain),
+    )?
     result.warnings = selected_warnings
     result.prepared_warnings = prepared
     result.checked_output = checked_output
     return Ok(result)
 
 
-def viewed(store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool) -> Result[Made, str]:
+def viewed(
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool, positions: list[str],
+) -> Result[Made, str]:
     """Place only the view this request uses and keep its selected fact."""
-    destination = place_executable(store, fact, output, kind, shared, execution)?
+    destination = place_executable(store, fact, output, kind, shared, execution, positions)?
     return Ok(Made(code=0, launch=destination, fact=Some(fact), identity=fact.identity))
 
 
@@ -569,41 +725,33 @@ def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result
     return Ok(None)
 
 
-def current_executable(
-    store: Path, identity: str, output: Path, payload: Option[str], pinned: bool,
+def reusable_executable(
+    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, foreign_retry: bool,
+    unit: Borrowed[UnitDescription], documentation: SignatureDocSelection,
 ) -> Result[Option[Fact], str]:
     """
-    The sealed fact of `identity`, while its executable can still start. Its linkage key already binds the loader
-    generations admitted at link time; a shared carrier the executable loads that is gone since means linking again.
-
-    Without a `payload` the identity alone selects. A request that pins nothing builds its own output when the
-    identity holds several (`find_sole`); one that pins a payload of another identity is refused while they are
-    present, as RFC 124 refuses a lookup by unit identity alone.
+    Reuse a native payload only while its documentation answers the current queries and its carriers exist.
+    A foreign retry has no usable pin, so its unit-only lookup must refuse ambiguity under RFC 124.
+    An unpinned build can select by documentation or produce its own payload.
     """
+    if recompile:
+        return Ok(None)
     mut selected: Option[Fact] = None
     match payload:
         Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
         None =>
-            if pinned:
+            if foreign_retry:
                 selected = find(store, identity)?
             else:
-                selected = find_sole(store, identity)?
-    match selected:
-        None => return Ok(None)
-        Some(fact) =>
-            if not carriers_present(store, fact, output)?:
-                trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
-                return Ok(None)
-            return Ok(Some(fact))
-
-
-def reusable_executable(
-    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, pinned: bool,
-) -> Result[Option[Fact], str]:
-    """The current executable of `identity`, unless the capture changed what the retained plans were made from."""
-    if recompile:
-        return Ok(None)
-    return current_executable(store, identity, output, payload, pinned)
+                selected = documentation.sole_matching_fact(unit, store, identity)?
+    if let Some(fact) = selected:
+        if not carriers_present(store, fact, output)?:
+            trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
+            return Ok(None)
+        if (payload is not None or foreign_retry) and not documentation.matches_fact(unit, store, fact)?:
+            return Ok(None)
+        return Ok(Some(fact))
+    return Ok(None)
 
 
 def compile_staged(
@@ -617,11 +765,15 @@ def compile_staged(
     records_directory: Option[Path] = None,
     checked_warnings: Option[Path] = None,
     report_directory: Option[Path] = None,
+    test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile a unit to its staged name and retain its successful dispatch authority."""
     return compile_prepared_unit_completion(
-        unit, toolchain, staged, Some(key), reason, shared, graph_body_records, records_directory, checked_warnings,
-        report_directory,
+        unit, toolchain, staged, Some(key), UnitCompileOptions(
+            reason=reason, development=shared, graph_body_records=graph_body_records,
+            records_directory=records_directory, checked_warnings=checked_warnings,
+            report_directory=report_directory, test_worker=test_worker,
+        ),
     )
 
 
@@ -640,29 +792,23 @@ pub def test_report(binary: Path) -> Path:
     return Path(f"{binary.0}.tests.json")
 
 
-pub def execution_file(output: Path, identity: str, digest: str) -> Result[Path, str]:
-    """Name an entry's exact payload, even when two entries link the same bytes."""
-    if let Some(root) = verification_execution_root()?:
-        selected = selected_test_directory(root, [output.0, identity, digest])?
-        return require_short_test_path(selected.joinpath(output.name()))
-    selected = output.parent().joinpath(".selected").joinpath(identity).joinpath(digest)
-    return Ok(selected.joinpath(output.name()))
-
-
 pub def place_executable(
-    store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool,
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool, positions: list[str] = [],
 ) -> Result[Path, str]:
     """Place the normal build output or the one payload-specific view this execution can use."""
+    rows = runtime_positions(positions)?
     mut destination = output.clone()
-    if execution:
+    selected_view = execution or rows != ""
+    debug = output.parent().parent().name() == "debug"
+    if selected_view:
         member = match fact_member(fact, output.name()):
             Some(file) => file
             None => return Err(f"the selected unit has no executable named {output.name()}")
         if not member.program:
             return Err(f"the selected unit member {output.name()} is not executable")
-        destination = execution_file(output, fact.identity, member.digest)?
-    view_executable(store, fact, destination, kind, shared)?
-    if execution:
+        destination = positioned_file(output, fact.identity, member.digest, rows)?
+    view_executable(store, fact, destination, kind, shared, rows, debug)?
+    if selected_view:
         publish_execution_aliases(output, destination, fact, kind, shared)?
     return Ok(destination)
 
@@ -676,8 +822,11 @@ def publish_execution_aliases(output: Path, selected: Path, fact: Fact, kind: st
     placement = write_view_lock(output)?
     for path in executable_outputs(kind, output, shared):
         publish_execution_alias(path, targets.joinpath(path.name()), false)?
-    bundle = debug_bundle(output)
-    if has_files_under(fact, bundle.name()):
+    authority = catalog_path(output)
+    if fact_member(fact, authority.name()) is not None:
+        publish_execution_alias(authority, targets.joinpath(authority.name()), false)?
+    bundle = bundle_path(output)
+    if has_files_under(fact, bundle.name()) or bundle_path(selected).is_dir():
         publish_execution_alias(bundle, targets.joinpath(bundle.name()), true)?
     return Ok(None)
 
@@ -695,7 +844,9 @@ def publish_execution_alias(output: Path, target: Path, directory: bool) -> Resu
     return place(staged, output)
 
 
-pub def view_executable(store: Path, fact: Fact, output: Path, kind: str, shared: bool = false) -> Result[None, str]:
+pub def view_executable(
+    store: Path, fact: Fact, output: Path, kind: str, shared: bool = false, positions: str = "", debug: bool = false,
+) -> Result[None, str]:
     """
     Make `output`, and the files that belong beside it, clones of the executable fact that the user may run, edit or
     strip. A development executable with shared linkage finds its libraries through absolute search paths, so its
@@ -703,17 +854,23 @@ pub def view_executable(store: Path, fact: Fact, output: Path, kind: str, shared
     """
     # Publication may be shared by entry points of one Loaf. The lock protects this view, never its execution.
     placement = write_view_lock(output)?
+    mut authored_debug = false
     for path in executable_outputs(kind, output, shared):
-        view(store, fact, path.name(), path)?
-    bundle = debug_bundle(Path(output.name())).0
-    if has_files_under(fact, bundle):
-        view_directory(store, fact, debug_bundle(output), bundle)?
+        if path == output and positions != "":
+            if let Some(member) = fact_member(fact, output.name()):
+                authored_debug = view_positioned_image(store, member, output, positions, debug)?
+            else:
+                return Err(f"the selected unit has no executable named {output.name()}")
+        else:
+            view(store, fact, path.name(), path)?
+    authority = catalog_path(output)
+    if fact_member(fact, authority.name()) is not None:
+        view(store, fact, authority.name(), authority)?
+    bundle = bundle_path(Path(output.name())).0
+    if not authored_debug and has_files_under(fact, bundle):
+        view_directory(store, fact, bundle_path(output), bundle)?
     return Ok(None)
 
-
-def debug_bundle(binary: Path) -> Path:
-    """The debug information the linker writes beside an executable on macOS."""
-    return Path(f"{binary.0}.dSYM")
 
 
 pub class ProgramLaunch:
@@ -724,6 +881,11 @@ pub class ProgramLaunch:
     lease: Option[ProcessLease]
     scratch: Option[TemporaryDirectory] = None
     temporary: Option[NamedTemporaryFile] = None
+    digest: str = ""
+    baked: Option[tuple[Path, str, str]] = None
+    authority: Option[Rc[LaunchAuthority]] = None
+    loader_files: list[str] = []
+    runner: Option[RunnerExecutable] = None
 
     @staticmethod
     pub def rust_harness(program: str, logical: str, temporary: Option[NamedTemporaryFile]) -> ProgramLaunch:
@@ -736,18 +898,110 @@ pub class ProgramLaunch:
         if let Some(fact) = made.fact:
             if let Some(file) = fact_member(fact, binary.name()):
                 if file.program:
-                    return ProgramLaunch.prepare(bakery()?, binary, fact.identity, file.digest)
+                    return ProgramLaunch.retain_view(bakery()?, binary, fact.identity, file.digest, made.launch)
             return Err(f"the selected unit has no executable named {binary.name()}")
-        return Ok(ProgramLaunch(program=made.launch.0, logical=binary.0, lease=None, scratch=made.scratch))
+        return Ok(ProgramLaunch(
+            program=made.launch.0, logical=binary.0, lease=None, scratch=made.scratch, runner=made.runner,
+        ))
+
+    pub def runner_owner(self) -> str:
+        """The runner's owner of the executable this launch runs; empty when the runner does not own it."""
+        match self.runner:
+            Some(executable) => return executable.owner
+            None => return ""
+
+    pub def retire_runner(self) -> Result[int, str]:
+        """Retire the runner-owned executable and remove its view; the payload bytes this released."""
+        if let Some(executable) = self.runner:
+            return retire_runner_executable(executable, self.scratch)
+        return Ok(0)
 
     @staticmethod
-    pub def prepare(store: Path, binary: Path, identity: str, digest: str) -> Result[ProgramLaunch, str]:
-        """Publish the execution pin for the baked unit and its dependencies while the selection is still held."""
+    pub def prepare(
+        store: Path, binary: Path, identity: str, digest: str, positions: list[str] = [],
+    ) -> Result[ProgramLaunch, str]:
+        """Resolve the image selected by the native descriptor while the build's lease still holds."""
+        program = positioned_file(binary, identity, digest, runtime_positions(positions)?)?
+        return ProgramLaunch.retain_view(store, binary, identity, digest, program)
+
+    @staticmethod
+    def retain_view(store: Path, binary: Path, identity: str, digest: str, program: Path) -> Result[ProgramLaunch, str]:
+        """Lease the baked unit and authenticate any position-specific executable selected for this launch."""
         preparing = begin_work()
         lease = lease_unit(store, identity)?
-        program = execution_file(binary, identity, digest)?.0
-        record_work(Operation.ProgramPrepare, program, preparing)
-        return Ok(ProgramLaunch(program=program, logical=binary.0, lease=Some(lease)))
+        mut executable_digest = digest.clone()
+        if program != execution_file(binary, identity, digest)?:
+            admitted = verified_payload(program)?
+            if program != execution_file(binary, identity, admitted.identity)?:
+                return Err("positioned executable differs from its selected source positions")
+            executable_digest = admitted.payload
+        record_work(Operation.ProgramPrepare, program.0, preparing)
+        return Ok(ProgramLaunch(
+            program=program.0, logical=binary.0, lease=Some(lease), digest=executable_digest,
+            baked=Some((store, identity, digest)),
+        ))
+
+    pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
+        """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
+        if not policy.requested():
+            return Ok(None)
+        if self.digest == "":
+            self.digest = file_digest(Path(self.program))?
+        fact = self.selected_launch_fact()?
+        catalog = match rust_catalog:
+            Some(document) => document
+            None => self.authority_catalog(fact)?
+        resolved = policy.resolve(catalog, self.digest)?
+        if resolved.contained:
+            if let Some(witness) = self.launch_companion(library_witness(Path(self.program)), fact):
+                self.loader_files = carrier_paths(witness)?
+        self.authority = Some(Rc.new(resolved))
+        return Ok(None)
+
+    def selected_launch_fact(self) -> Result[Option[Fact], str]:
+        """Resolve launch companions within the retained fact for the chosen executable payload."""
+        if let Some((store, identity, code)) = self.baked:
+            name = Path(self.program).name()
+            return find_launch_executable_payload(store, identity, name, code)
+        return Ok(None)
+
+    def launch_companion(self, path: Path, selected: Borrowed[Option[Fact]]) -> Option[Path]:
+        """Select a producer-owned companion, including one in a private uncacheable compilation."""
+        if let Some((store, _, _)) = self.baked:
+            if let Some(fact) = selected:
+                return fact_file(store, fact, path.name())
+            return None
+        if self.scratch is not None and path.is_file():
+            return Some(path)
+        return None
+
+    def authority_catalog(self, selected: Borrowed[Option[Fact]]) -> Result[str, str]:
+        """Read the authenticated catalog associated with the selected executable."""
+        if let Some(path) = self.launch_companion(catalog_path(Path(self.program)), selected):
+            return read(path)
+        return Err(f"the selected executable {self.logical} has no admitted authority catalog")
+
+    pub def start(
+        self, mut command: BorrowedMut[Command], stdin: Stdio, stdout: Stdio, stderr: Stdio,
+        cases: Option[str] = None, temporary: Option[str] = None,
+    ) -> Result[Child, str]:
+        """
+        Start the selected program under the same request for CLI runs and both kinds of test harness. A contained
+        test's private `temporary` directory is the one place it may write besides its policy's grants.
+        """
+        match self.authority:
+            Some(selected) =>
+                if selected.contained:
+                    physical = io_result(Path(self.program).resolve())?
+                    return start_governed(
+                        physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases, temporary,
+                    )
+                transport_policy(command, Some(selected.policy))
+            None => transport_policy(command, None)
+        if let Some(group) = cases:
+            command.env("INCAN_TEST_CASES", group)
+        command.stdin(stdin).stdout(stdout).stderr(stderr)
+        return spawn_unmasked(command).map_err((error) => f"cannot start {self.logical}: {error}")
 
     pub def run(mut self, arguments: list[str], argv0: Option[str], wait: bool) -> Result[i32, str]:
         """
@@ -763,18 +1017,23 @@ pub class ProgramLaunch:
             command.arg(argument)
         trace_launch(self.program)
         trace_failed = flush_trace()
+        match self.authority:
+            Some(selected) =>
+                if selected.contained:
+                    if OS == "macos" and argv0 is not None and argv0 != Some(self.logical):
+                        return Err("governed launch cannot set a custom --argv0 on macOS")
+                    trace(f"program authority {selected.decision} for {self.digest}")
+                    mut child = self.start(command, Stdio.inherit(), Stdio.inherit(), Stdio.inherit())?
+                    terminal = child.wait().map_err((error) => str(error))
+                    self.release_pin()
+                    return Ok(waited_status(terminal?, "run", "the program"))
+                transport_policy(command, Some(selected.policy))
+            None => transport_policy(command, None)
         # 2. A waiting launcher ends its hold only after the child has exited.
         if wait or trace_failed or self.scratch is not None:
             finished = wait_for_command(command, self.logical)
             self.release_pin()
-            status = finished?
-            match status.code():
-                Some(code) => return Ok(code)
-                None =>
-                    if trace_failed or self.scratch is not None:
-                        if let Some(signal) = status.signal():
-                            return Ok(128i32 + signal)
-                    return Ok(1)
+            return Ok(waited_status(finished?, "run", "the program"))
         failure = command.exec()
         self.release_pin()
         return Err(f"cannot run {self.logical}: {failure}")
@@ -790,9 +1049,14 @@ pub class ProgramLaunch:
             trace(f"execution pin cleanup: {reason}")
 
 
-pub def program_binary(unit: UnitDescription) -> Path:
-    """Where a program unit's executable is stored in its project."""
-    return stored_executable(unit, "bin")
+pub def program_binary(unit: UnitDescription) -> Result[Path, str]:
+    """
+    Where a program unit's executable is stored in its project: `target/incan/<profile>/bin/<crate>`, or under its
+    declaration's name when the project declares more than one program (see `program_executable_name`).
+    """
+    match program_executable_name(unit)?:
+        Some(name) => return Ok(executable_view(Path(unit.project_root), unit.profile, "bin", name))
+        None => return Ok(stored_executable(unit, "bin"))
 
 
 pub def stored_executable(unit: UnitDescription, directory: str) -> Path:
@@ -809,14 +1073,6 @@ pub def test_source_name(unit: UnitDescription) -> str:
     if len(unit.test_batch) > 0:
         return f"{Path(unit.source).stem()}-batch"
     return Path(unit.source).stem()
-
-
-def root_registration(unit: UnitDescription) -> str:
-    """What a unit's latest result is registered as: its crate and kind, and for a test unit also its test source."""
-    registration = f"unit\t{crate_name(unit)}\t{unit.kind}"
-    if unit.kind == "test":
-        return f"{registration}\t{test_source_name(unit)}"
-    return registration
 
 
 pub def executable_view(project: Path, profile: str, directory: str, name: str) -> Path:

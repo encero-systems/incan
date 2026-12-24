@@ -1,0 +1,11 @@
+# behavior: a mixed graph traces a checked import and a native artifact to the Oven receipts
+# graph-commands:
+#   . --query defs receipt_delta
+# expect-stdout-contains:
+#   declaration interop_receipt_native::receipt_delta rust/src/lib.rs:2
+
+from rust::interop_receipt_native import receipt_delta as delta
+
+
+def main() -> None:
+    println(delta(32))

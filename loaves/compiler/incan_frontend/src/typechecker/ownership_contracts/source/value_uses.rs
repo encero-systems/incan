@@ -51,9 +51,22 @@ pub(super) struct ValueUsePlan {
     result_map_err: Option<ResultMapErrUse>,
 }
 
+/// Whether a place reads through at least one element and otherwise only stored fields: a value the caller can copy
+/// out without passing the parameter on.
+fn element_field_path(projection: &[super::Projection]) -> bool {
+    projection
+        .iter()
+        .any(|step| matches!(step, super::Projection::Element(_)))
+        && projection.iter().all(|step| match step {
+            super::Projection::Element(_) => true,
+            super::Projection::Field(field) => field.kind == SemanticSourceTargetKind::Field,
+            _ => false,
+        })
+}
+
 impl Builder<'_> {
     /// Compare two checked value types through the nominal scope this builder retained.
-    fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    pub(super) fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
         super::super::projection::same_checked_value_type_in(&self.nominal_scope, actual, expected)
     }
 
@@ -105,7 +118,11 @@ impl Builder<'_> {
             }
             ValueUseContext::ConstructorField(expected) => {
                 let kind = if self.constructor_move(value, expected)? {
-                    Some(ValueUseKind::Move)
+                    Some(if self.prospective && self.source_can_copy(expected) {
+                        ValueUseKind::Read
+                    } else {
+                        ValueUseKind::Move
+                    })
                 } else if self.constructor_read(value, expected)? {
                     Some(ValueUseKind::Read)
                 } else if self.closed_call_result(value, expected) {
@@ -125,7 +142,11 @@ impl Builder<'_> {
                 let kind = if self.closed_call_result(value, expected) {
                     Some(ValueUseKind::CallResult)
                 } else if self.aggregate_move(value, expected)? {
-                    Some(ValueUseKind::Move)
+                    Some(if self.prospective && self.source_can_copy(expected) {
+                        ValueUseKind::Read
+                    } else {
+                        ValueUseKind::Move
+                    })
                 } else {
                     None
                 };
@@ -444,7 +465,8 @@ impl Builder<'_> {
     }
 
     /// Whether an immutable slot may read this checked projection. Observing a scalar argument does not give a
-    /// constructor authority to retain the same element in a new object.
+    /// constructor authority to retain the same element in a new object. An observation of a plain parameter's element
+    /// field reads it in place, also through a read-only view of that parameter.
     fn immutable_projection_read(
         &mut self,
         value: &Spanned<Expr>,
@@ -471,7 +493,15 @@ impl Builder<'_> {
         let element_loan = path
             .through
             .is_some_and(|loan| self.independent_element_loan(loan, &path.place));
-        if (path.through.is_some() && !element_loan)
+        // A plain parameter only: explicit ownership keeps its own transfer and borrow rules.
+        let parameter_read = observation_only
+            && identity.kind == SemanticSourceTargetKind::Parameter
+            && !self.constrained.contains(&path.place.root)
+            && !self.dispatched_projection(value)
+            && path
+                .through
+                .is_none_or(|loan| self.parameter_view_loan(loan, &path.place));
+        if (path.through.is_some() && !element_loan && !parameter_read)
             || self.borrowed_inputs.contains(&path.place.root)
             || self.graph.local_loans.contains_key(identity)
             || self.graph.dependent_locals.contains_key(identity)
@@ -483,6 +513,9 @@ impl Builder<'_> {
                 .is_some_and(|permission| !permission.exclusive && !permission.writable && permission.transferable)
         {
             return false;
+        }
+        if parameter_read {
+            return element_field_path(&path.place.projection);
         }
         match path.place.projection.as_slice() {
             [super::Projection::Element(_)] => {
@@ -531,6 +564,31 @@ impl Builder<'_> {
                 Root::Binding(parameter) if parameter.kind == SemanticSourceTargetKind::Parameter)
             && !self.borrowed_inputs.contains(&lent.source.root)
             && !self.constrained.contains(&lent.source.root)
+    }
+
+    /// Whether a place expression passes through an operator the checker dispatched to a method, such as an authored
+    /// `__getitem__`: its value is that call's result, not the stored place.
+    fn dispatched_projection(&self, mut expression: &Spanned<Expr>) -> bool {
+        loop {
+            if self.checker.type_info.resolved_operator_call(expression.span).is_some() {
+                return true;
+            }
+            match &expression.node {
+                Expr::Paren(base) | Expr::Field(base, _) | Expr::Index(base, _) => expression = base,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether a loan is a read-only view of the parameter the place reads, such as the view a call returns
+    /// (`view = table.entry_view()`). The parameter is immutable, so reading through the view observes its storage.
+    fn parameter_view_loan(&self, loan: super::LoanId, place: &super::Place) -> bool {
+        self.graph.loans.get(loan.0).is_some_and(|lent| {
+            lent.kind == super::LoanKind::Shared
+                && !lent.writable
+                && lent.source.root == place.root
+                && place.projection.starts_with(&lent.source.projection)
+        })
     }
 
     /// The read-only loan a bare `name = place` declaration takes of its place (RFC 129), when this is one.
@@ -608,8 +666,6 @@ impl Builder<'_> {
             .expr_type(value.span)
             .is_some_and(|actual| self.same_source_value_type(actual, expected))
             || self.copy_value(expected)
-            || self.checker.type_holds_borrow(expected)
-            || self.checker.type_holds_native_loan(expected)
         {
             return Ok(false);
         }
@@ -639,7 +695,11 @@ impl Builder<'_> {
                             || self.source_nominal_identity(owner)
                                 .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum)));
         let owned_input = self.explicit_owned_input(&path);
-        Ok(transferable && (owned_input || plain_parameter || self.independent_local(identity, &path.place.root)))
+        let held_owner = identity.kind == SemanticSourceTargetKind::Local
+            && self.graph.dependent_locals.contains_key(identity)
+            && !self.aliases.contains_key(identity);
+        Ok(transferable
+            && (owned_input || plain_parameter || held_owner || self.independent_local(identity, &path.place.root)))
     }
 
     /// A whole local owns independent storage only while no alias, retained loan, or explicit mode constrains it.
@@ -652,8 +712,17 @@ impl Builder<'_> {
             && !self.constrained.contains(root)
     }
 
-    /// Whether one constructor field reads a scalar element from an authenticated independent local snapshot.
+    /// A borrowed field observes the referent it stores. An owned field may read a scalar element from an
+    /// authenticated independent local snapshot. Both retain an exact read for source-access authentication.
     fn constructor_read(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
+        if let Some((_, inner)) = self.borrowed_field_type(expected)
+            && self.checker.type_info.expr_type(value.span).is_some_and(|actual| {
+                self.same_source_value_type(actual, inner) || self.same_source_value_type(actual, expected)
+            })
+        {
+            return Ok(self.optional_place(value)?.is_some());
+        }
+
         if !self.immutable_projection_read(value, expected, false) {
             return Ok(false);
         }
@@ -662,6 +731,9 @@ impl Builder<'_> {
 
     /// Whether an aggregate element consumes an exact owned input or field-only stored projection.
     fn aggregate_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
+        if self.constructor_move(value, expected)? {
+            return Ok(true);
+        }
         if !self
             .checker
             .type_info

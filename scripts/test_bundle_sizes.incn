@@ -1,0 +1,112 @@
+"""Verify that a release measures each bundle component and names the ones that grew since the previous line."""
+
+from std.compression import CompressionError, zstd
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, write
+from release_git import command_text
+from bundle_sizes import (
+    ARCHIVE_COMPONENT,
+    RECORD_HEADER,
+    ComponentSize,
+    compare,
+    comparison_rows,
+    grown_lines,
+    measure_bundle,
+    parse_records,
+    previous_line_of,
+    record_rows,
+)
+
+
+def test_the_previous_line_is_the_last_one_recorded_for_the_target() -> Result[None, str]:
+    """Rows of another target or of the current line never stand for the previous line."""
+    rows = parse_records(
+        RECORD_HEADER
+        + "0.6.0-dev.14\taarch64-apple-darwin\tbin\t10\n"
+        + "0.6.0-dev.15\taarch64-apple-darwin\tbin\t12\n"
+        + "0.6.0-dev.15\tx86_64-unknown-linux-gnu\tbin\t30\n"
+        + "0.6.0-dev.16\taarch64-apple-darwin\tbin\t14\n",
+    )?
+    assert previous_line_of(rows, "aarch64-apple-darwin", "0.6.0-dev.16") == "0.6.0-dev.15"
+    assert previous_line_of(rows, "x86_64-unknown-linux-gnu", "0.6.0-dev.16") == "0.6.0-dev.15"
+    assert previous_line_of(rows, "riscv64gc-unknown-linux-gnu", "0.6.0-dev.16") == ""
+    match parse_records(RECORD_HEADER + "0.6.0-dev.15\taarch64-apple-darwin\tbin\tmany\n"):
+        Ok(_) => return Err("a row without a byte count was accepted")
+        Err(reason) => assert "malformed row" in reason, reason
+    return Ok(None)
+
+
+def test_a_grown_component_is_named_with_both_figures_and_nothing_fails() -> Result[None, str]:
+    """A larger component gets one line; an equal, smaller or new one gets none, and every row is kept."""
+    rows = parse_records(
+        RECORD_HEADER
+        + "0.6.0-dev.15\taarch64-apple-darwin\tarchive\t100\n"
+        + "0.6.0-dev.15\taarch64-apple-darwin\tbin\t40\n"
+        + "0.6.0-dev.15\taarch64-apple-darwin\tregistry\t50\n"
+        + "0.6.0-dev.15\tx86_64-unknown-linux-gnu\tbin\t1\n",
+    )?
+    sizes = [
+        ComponentSize(component="archive", bytes=90),
+        ComponentSize(component="bin", bytes=45),
+        ComponentSize(component="registry", bytes=50),
+        ComponentSize(component="loaves/incan_stdlib_new", bytes=7),
+    ]
+    compared = compare(sizes, rows, "aarch64-apple-darwin", "0.6.0-dev.15")
+    assert grown_lines(compared, "0.6.0-dev.15") == [
+        "bundle component bin grew from 40 bytes on 0.6.0-dev.15 to 45 bytes",
+    ]
+    assert comparison_rows(compared, "0.6.0-dev.15") == (
+        "component\tbytes\tprevious_line\tprevious_bytes\n"
+        + "archive\t90\t0.6.0-dev.15\t100\n"
+        + "bin\t45\t0.6.0-dev.15\t40\n"
+        + "registry\t50\t0.6.0-dev.15\t50\n"
+        + "loaves/incan_stdlib_new\t7\t0.6.0-dev.15\t\n"
+    )
+    assert record_rows(sizes[:2], "aarch64-apple-darwin", "0.6.0-dev.16") == (
+        "0.6.0-dev.16\taarch64-apple-darwin\tarchive\t90\n0.6.0-dev.16\taarch64-apple-darwin\tbin\t45\n"
+    )
+    return Ok(None)
+
+
+def test_each_tree_and_each_loaf_of_an_archive_is_measured_on_its_own() -> Result[None, str]:
+    """The archive's own bytes come first, then each top-level tree present and each Loaf, in name order."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    content = root.joinpath("content")
+    for relative in [
+        "bin/incan", "registry/index", "loaves/incan_stdlib_b/lib", "loaves/incan_stdlib_a/lib",
+        "native/support-runtime/lib.rlib", "native/.staging/lib.rlib", "native/receipt",
+    ]:
+        make_directory(content.joinpath(relative).parent())?
+        write(content.joinpath(relative), relative + "\n")?
+    plain = root.joinpath("toolchain.tar")
+    archive = root.joinpath("toolchain.tar.zst")
+    _ = command_text("tar", ["-cf", plain.0, "-C", content.0, "."])?
+    mut source = io_result(plain.open("rb"))?
+    mut target = io_result(archive.open("wb"))?
+    match zstd.compress_stream(source, target, Some(99)):
+        Ok(_) => return Err("an unsupported compression level was accepted")
+        Err(expected) =>
+            match compression_result(zstd.compress_stream(source, target, Some(99))):
+                Ok(_) => return Err("the converter accepted an unsupported compression level")
+                Err(actual) => assert actual == expected.message()
+    compression_result(zstd.compress_stream(source, target, Some(3)))?
+
+    bundle = measure_bundle(archive, root.joinpath("scratch"))?
+    sizes = bundle.sizes
+    assert [size.component for size in sizes] == [
+        ARCHIVE_COMPONENT, "bin", "loaves", "native", "registry", "loaves/incan_stdlib_a", "loaves/incan_stdlib_b",
+    ]
+    assert bundle.native_generations == ["support-runtime"]
+    for size in sizes:
+        assert size.bytes > 0, size.component
+    assert sizes[0].bytes == len(io_result(archive.read_bytes())?)
+    return Ok(None)
+
+
+def compression_result[T](result: Result[T, CompressionError]) -> Result[T, str]:
+    """Keep the codec's operation and diagnostic when a bundle fixture cannot be compressed."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

@@ -3,9 +3,9 @@ Checked-source selection contracts: a selection resolves each native path it com
 is read for its vocabulary once per generation.
 """
 
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.json import JsonValue
-from std.primitives.crumb.values import Metadata, MetadataEntry
 from callable_products import desugared_by_a_dependency, retain_callable_products
 from files import json_text
 from freshness_fixtures import fixture, publish_manifest, write
@@ -15,6 +15,7 @@ from trace_adapter import count_work, finish_counting
 from toolchain import NativeCrate
 from unit import UnitLoaf
 from unit_publication import record_payload
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Result[None, str]:
@@ -30,23 +31,29 @@ pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Resu
     shared = native.joinpath("libshared.rlib")
     write(shared, "shared native archive")?
     mut loaves: list[UnitLoaf] = []
-    for name in ["left", "middle", "right"]:
-        directory = scratch.path().joinpath("loaves").joinpath(name)
-        write(directory.joinpath(f"lib{name}.rlib"), f"{name} archive")?
+    scoped = "fixtures/middle"
+    scoped_crate = native_crate_name(scoped)
+    scoped_dir = scratch.path().joinpath("loaves").joinpath(artifact_stem(scoped))
+    for name in ["left", scoped, "right"]:
+        directory = scratch.path().joinpath("loaves").joinpath(artifact_stem(name))
+        write(directory.joinpath(f"lib{native_crate_name(name)}.rlib"), f"{name} archive")?
         binding = JsonValue.array([JsonValue.string("shared"), JsonValue.string(f"absolute:{shared.0}")])
         closure = JsonValue.object(
             {"externs": JsonValue.array([binding]), "macro_externs": JsonValue.array([]), "search": JsonValue.array(
                 [JsonValue.string(f"absolute:{native.0}")],
             )},
         )
-        write(directory.joinpath(f"{name}.native.json"), json_text(closure)?)?
-        loaves.append(UnitLoaf(key=name, name=name, dir=directory.0, standard=true))
+        write(directory.joinpath(f"{artifact_stem(name)}.native.json"), json_text(closure)?)?
+        loaves.append(UnitLoaf(key=name, name=name, dir=directory.0, standard=name != scoped))
     mut unit = setup.unit.clone()
     unit.loaves = loaves
+    facade = scoped_dir.joinpath(f"lib{scoped_crate}.rlib")
+    unit.externs.append(NativeCrate(name=scoped_crate, path=facade.0))
     count_work(native.0)
     selected = retain_callable_products(unit, setup.toolchain)?
     observed = finish_counting()
     assert selected.checked_context is not None, "the selection named no checked-source context"
+    assert [item.path for item in selected.rust_fact_facades] == [facade.0]
     assert observed.resolutions == 2, f"three closures naming one archive and its directory resolved {observed.resolutions} paths"
     return Ok(None)
 
@@ -73,12 +80,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     assert before.publication_decodes == 1, f"the build before decoded the dependency manifest {before.publication_decodes} times"
     assert edit.publication_decodes == 0, f"the edit decoded the dependency manifest the build before decoded {edit.publication_decodes} times"
     # The Loaf republished with vocabulary: another generation, read once and then answered from that reading.
-    identity = "abababababababababababababababababababababababababababababababab"
-    vocabulary = Metadata.Map([
-        MetadataEntry(key="metadata_version", value=Metadata.Integer(1i128)),
-        MetadataEntry(key="unit_identity", value=Metadata.Text(identity)),
-    ])
-    publish_manifest(manifest, "dep", "republished with vocabulary", vocabulary)?
+    publish_manifest(manifest, "dep", "republished with vocabulary", vocabulary_version=Some(1))?
     wait_past_tick(manifest)?
     count_work(dependency.0)
     assert desugared_by_a_dependency(setup.unit)?
@@ -89,13 +91,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     assert republished.publication_decodes == 1, f"the republished manifest was decoded {republished.publication_decodes} times"
     assert again.publication_decodes == 0, f"the republished manifest was decoded again {again.publication_decodes} times"
     # A checked-only manifest publishes vocabulary by the same typed metadata version.
-    digest = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
-    checked_source = Metadata.Map([MetadataEntry(key="export_digest", value=Metadata.Text(digest))])
-    checked_vocabulary = Metadata.Map([
-        MetadataEntry(key="metadata_version", value=Metadata.Integer(1i128)),
-        MetadataEntry(key="checked_source", value=checked_source),
-    ])
-    publish_manifest(manifest, "dep", "republished checked-only", checked_vocabulary)?
+    publish_manifest(manifest, "dep", "republished checked-only", vocabulary_version=Some(1))?
     wait_past_tick(manifest)?
     count_work(dependency.0)
     observed = manifest_vocabulary(manifest)?
@@ -165,7 +161,7 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
 def publish_facet(manifest: Path, abi: Path, signatures: str) -> Result[None, str]:
     """Publish a Loaf's Rust facet as the compiler does: its ABI cache and a library header naming that cache."""
     write(abi, signatures)?
-    publish_manifest(manifest, "facet", "facet", Metadata.Null, signatures)?
+    publish_manifest(manifest, "facet", "facet", rust_facet=signatures)?
     wait_past_tick(manifest)?
     return Ok(None)
 
@@ -181,16 +177,16 @@ pub def test_own_rust_facet_reuses_the_checked_context_across_archive_publicatio
     unit.own_rust_facade = "provider_native"
     unit.own_rust_signature = "selected own function signature"
     shared = scratch.path().joinpath("baseline")
-    shared.mkdir(true, true).map_err((error) => error.message())?
+    io_result(shared.mkdir(true, true))?
     mut selections: list[tuple[Option[str], Option[str]]] = []
     for generation in ["before", "after"]:
         path = scratch.path().joinpath(generation).joinpath("payload")
         write(path, generation)?
         record_payload(path, generation)?
         view = scratch.path().joinpath(generation).joinpath("search")
-        view.mkdir(true, true).map_err((error) => error.message())?
+        io_result(view.mkdir(true, true))?
         alias = view.joinpath("libprovider_native.rlib")
-        alias.symlink_to(path).map_err((error) => error.message())?
+        io_result(alias.symlink_to(path))?
         record_payload(alias, generation)?
         unit.externs = [NativeCrate(name="provider_native", path=alias.0)]
         unit.search = sorted([view.0, shared.0])

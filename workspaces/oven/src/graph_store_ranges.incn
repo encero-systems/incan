@@ -1,0 +1,155 @@
+"""Ordinal ranges for one checked kind in an immutable graph view."""
+
+from std.encoding.hex import hexlify
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::internal_models.graph_crumb_fields import integer as signed, number, text, tuple_items
+
+pub const ROW_PREFIX: str = "row/"
+pub const HEADER_ROW: str = ROW_PREFIX + "header/"
+const RANGE_PREFIX: str = "incan.codegraph/9\tkind\t"
+const PAGE_ROWS: int = 256
+
+
+pub def row_key(kind: str, identity: str) -> str:
+    """Name a data row independently of its position in any export."""
+    return ROW_PREFIX + kind + "/" + hexlify(identity.encode("utf-8"))
+
+
+def range_shape() -> StoreRow:
+    """Bind the export ordinal and row identity of each member in a typed range page."""
+    return StoreRow.define(b"cgrnge\x00", "incan.codegraph.kind-range/9", [
+        ("addresses", "list<tuple<i64,string>>"),
+        ("continued", "boolean"),
+    ])
+
+
+pub def stage_ranges(
+    selected: Snapshot, mut transaction: Transaction, ranges: Borrowed[dict[str, list[Value]]],
+) -> Result[None, str]:
+    """
+    Publish one ordered key range per kind alongside the rows it selects.
+    1. Stage bounded pages in each kind's range.
+    2. Retire range pages missing from the new export using only their keys.
+    """
+    # 1. Pages have stable keys within each kind and do not enter the semantic row journal.
+    shape = range_shape()
+    mut observed: set[str] = set()
+    for kind in ranges.keys():
+        addresses = ranges[kind]
+        for offset in range(0, len(addresses), PAGE_ROWS):
+            end = min([offset + PAGE_ROWS, len(addresses)])
+            key = range_page(kind, offset // PAGE_ROWS)
+            encoded = store_result(shape.encode(key, [
+                Value.List(addresses[offset:end]), Value.Boolean(end < len(addresses)),
+            ]))?
+            stage_put(transaction, key, encoded)
+            observed.add(key)
+    # 2. The index already owns the keys of older pages.
+    for key in store_result(keys_with_prefix(selected, RANGE_PREFIX))?:
+        if key not in observed:
+            stage_delete(transaction, key)
+    return Ok(None)
+
+
+pub def stored_address(position: int, identity: str) -> Value:
+    """Carry the ordinal separately from the semantic row's stable identity."""
+    return Value.Tuple([signed(position), Value.Text(identity)])
+
+
+pub def wanted_kinds(group: str) -> set[str]:
+    """Expand the public nodes alias and deduplicate selected kinds."""
+    mut kinds: set[str] = set()
+    for kind in group.split(","):
+        if kind == "nodes":
+            kinds.add("module")
+            kinds.add("declaration")
+        elif kind != "header" and kind != "" and "\t" not in kind:
+            kinds.add(kind)
+    return kinds
+
+
+pub def ordered_keys(selected: Snapshot, group: str) -> Result[list[str], str]:
+    """
+    Select data rows in producer order.
+    1. Open the requested kinds' page chains, or list the complete range namespace.
+    2. Merge the selected typed addresses by ordinal.
+    """
+    # 1. A filtered query opens the first page directly, then follows just that range.
+    shape = range_shape()
+    mut ordered = RangeSelection()
+    if group == "":
+        for page in store_result(keys_with_prefix(selected, RANGE_PREFIX))?:
+            _ = ordered.read_page(shape, page, required_data(selected, page)?)?
+    else:
+        for kind in wanted_kinds(group):
+            ordered.read_kind(selected, shape, kind)?
+    # 2. Each address is visited once and ordinal gaps from unselected kinds are preserved.
+    return ordered.keys(group == "")
+
+
+def range_page(kind: str, position: int) -> str:
+    """Keep pages of the exact kind contiguous and in numeric order in the record index."""
+    digits = "00000000000000000000" + str(position)
+    return RANGE_PREFIX + kind + "\t" + digits[len(digits) - 20:]
+
+
+class RangeSelection:
+    """The data keys of the requested ranges, gathered by producer ordinal."""
+
+    positions: dict[int, str] = {}
+
+    pub def read_kind(mut self, selected: Snapshot, shape: StoreRow, kind: str) -> Result[None, str]:
+        """Read a requested range without listing the owner's keys or probing past its final page."""
+        first = range_page(kind, 0)
+        if let Some(data) = store_result(get(selected, first))?:
+            mut continued = self.read_page(shape, first, data)?
+            mut position = 1
+            while continued:
+                page = range_page(kind, position)
+                continued = self.read_page(shape, page, required_data(selected, page)?)?
+                position += 1
+        return Ok(None)
+
+    pub def read_page(mut self, shape: StoreRow, page: str, raw: bytes) -> Result[bool, str]:
+        """Open one selected page and require valid, unique ordinals in its address list."""
+        parts = page[len(RANGE_PREFIX):].split("\t")
+        if len(parts) != 2 or parts[0] == "" or len(parts[1]) != 20:
+            return Err(f"invalid checked graph range key {page}")
+        fields = store_result(shape.decode(page, raw))?
+        if let Value.List(addresses) = fields[0]:
+            count = len(addresses)
+            mut previous = 0
+            for address in addresses:
+                cells = tuple_items(address, 2)?
+                position = number(cells[0])?
+                identity = text(cells[1])?
+                if position <= previous or position in self.positions or identity == "":
+                    return Err(f"invalid checked graph address in {page}")
+                self.positions[position] = row_key(parts[0], identity)
+                previous = position
+            if let Value.Boolean(continued) = fields[1]:
+                if count != 0 and count <= PAGE_ROWS and (not continued or count == PAGE_ROWS):
+                    return Ok(continued)
+        return Err(f"invalid checked graph range {page}")
+
+    pub def keys(self, complete: bool) -> Result[list[str], str]:
+        """Merge selected ordinals or walk the complete, contiguous export order in one pass."""
+        if not complete:
+            ordered = sorted([position for position in self.positions.keys()])
+            return Ok([self.positions[position] for position in ordered])
+        mut keys: list[str] = []
+        for position in range(1, len(self.positions) + 1):
+            if position not in self.positions:
+                return Err(f"checked graph is missing address {position}")
+            keys.append(self.positions[position])
+        return Ok(keys)
+
+
+pub def required_data(selected: Snapshot, key: str) -> Result[bytes, str]:
+    """Require a record in the same pinned view that selected its address."""
+    match store_result(get(selected, key))?:
+        Some(data) => return Ok(data)
+        None => return Err(f"committed codegraph row is missing: {key}")

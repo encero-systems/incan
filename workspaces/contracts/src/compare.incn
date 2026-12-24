@@ -11,7 +11,7 @@ from run import Outcome
 # What an expected output line writes for a duration the run prints in seconds, such as the native test harness's
 # `finished in 0.00s`.
 const DURATION: str = "<duration>"
-# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.15`, so a case holds
+# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.16`, so a case holds
 # for the seed of a release as well as for its candidate.
 const VERSION: str = "<version>"
 # What either stream shows for the case's own project directory.
@@ -20,6 +20,8 @@ const PROJECT: str = "<project>"
 
 pub def compare(family: str, header: Header, outcome: Outcome, project: Path) -> list[str]:
     """Every expectation of `header` that `outcome` breaks, using the case's project placeholder in both streams."""
+    if outcome.timeout is not None:
+        return [outcome.exit_text()]
     output = located(outcome, project)
     if family == "project":
         return described(header, output)
@@ -105,10 +107,10 @@ def ran(header: Header, outcome: Outcome) -> list[str]:
     if header.declares("expect-stdout"):
         expected = header.items("expect-stdout")
         if not lines_match(expected, actual):
-            failures.append(f"stdout differs\n{block("expected", expected)}\n{block("actual", actual)}")
+            failures.append(f"stdout differs\n{block("expected", expected)}")
     for line in header.items("expect-stdout-contains"):
         if len([printed for printed in actual if line_matches(line, printed)]) == 0:
-            failures.append(f"stdout has no line `{line}`\n{block("actual", actual)}")
+            failures.append(f"stdout has no line `{line}`")
     for failure in stderr_and_exit(header, outcome):
         failures.append(failure)
     return failures
@@ -121,7 +123,7 @@ def stderr_and_exit(header: Header, outcome: Outcome) -> list[str]:
         expected = header.items("expect-stderr")
         actual = lines_of(outcome.stderr)
         if not lines_match(expected, actual):
-            failures.append(f"stderr differs\n{block("expected", expected)}\n{block("actual", actual)}")
+            failures.append(f"stderr differs\n{block("expected", expected)}")
     for item in header.items("expect-stderr-contains"):
         if item not in outcome.stderr:
             failures.append(f"stderr does not contain `{item}`")
@@ -132,6 +134,17 @@ def stderr_and_exit(header: Header, outcome: Outcome) -> list[str]:
     if outcome.code != Some(header.expected_exit()):
         failures.append(f"expected exit {header.expected_exit()}; it exited {outcome.exit_text()}")
     return failures
+
+
+pub def expected_prerequisite_refusal(header: Header, diagnostic: str, project: Path) -> bool:
+    """Require an authored stderr expectation and exit one for a failed dependency without a source certificate."""
+    expected = (
+        header.items("expect-stderr") + header.items("expect-stderr-contains") + header.items("expect-stderr-once")
+    )
+    if header.expected_exit() != 1 or len([line for line in expected if line.strip() != ""]) == 0:
+        return false
+    outcome = located(Outcome(stdout="", stderr=diagnostic, code=Some(1)), project)
+    return len(stderr_and_exit(header, outcome)) == 0
 
 
 def described(header: Header, outcome: Outcome) -> list[str]:
@@ -224,7 +237,7 @@ def line_matches(expected: str, actual: str) -> bool:
     """
     Whether a printed line is the expected one. An expected line may hold one placeholder and matches a line with the
     same text around it: `<duration>` stands for a number of seconds such as `0.00s`, and `<version>` for a release
-    version such as `0.6.0-dev.15`.
+    version such as `0.6.0-dev.16`.
     """
     for placeholder in [DURATION, VERSION]:
         parts = expected.split(placeholder)

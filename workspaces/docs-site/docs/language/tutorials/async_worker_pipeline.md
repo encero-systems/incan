@@ -1,13 +1,13 @@
 # Build an asynchronous worker pipeline
 
-This tutorial runs several independent jobs, preserves their typed results, and places an explicit deadline around slow work. It requires the compiled dev.8 async standard package.
+This tutorial runs several independent jobs, preserves their typed results, and places an explicit deadline around slow work. It requires the compiled async standard package from the installed toolchain.
 
 <aside class="inc-tutorial-meta" aria-label="Tutorial details">
   <dl>
     <div><dt>Reader</dt><dd>Application or workflow developer</dd></div>
     <div><dt>Prerequisites</dt><dd>Functions, Result, match, and async basics</dd></div>
     <div><dt>Time</dt><dd>20–30 minutes</dd></div>
-    <div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.15</code></dd></div>
+    <div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.16</code></dd></div>
     <div><dt>Status</dt><dd>Requires the compiled async package</dd></div>
     <div><dt>Outcome</dt><dd>A running worker pipeline with typed joins and deadlines</dd></div>
     <div><dt>Artifacts</dt><dd>Worker-pipeline source and native executable</dd></div>

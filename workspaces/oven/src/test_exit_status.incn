@@ -1,0 +1,37 @@
+"""A waited child's exit status: its own code, or the shell's status and a line that names the signal that ended it."""
+
+from rust::std::process import Command
+from pub::incan_platform.children import signal_name
+from exit_status import settled_status
+from surfaces import invoked
+
+
+pub def test_a_signaled_child_reports_the_shell_status_and_names_the_signal() -> Result[None, str]:
+    """`SIGTERM` gives status 143 and the line that names it under the surface run; `SIGKILL` gives 137."""
+    terminated = Command.new("/bin/sh").args(["-c", "kill -TERM $$"]).status().map_err((error) => str(error))?
+    settled = settled_status(terminated, "run", "the program")
+    assert settled.code == 143i32, f"{settled.code}"
+    expected = f"{invoked()} run: the program was ended by signal 15 (SIGTERM)"
+    assert settled.report == Some(expected), f"{settled.report}"
+    killed = Command.new("/bin/sh").args(["-c", "kill -KILL $$"]).status().map_err((error) => str(error))?
+    assert settled_status(killed, "env", "script `serve`").report == Some(
+        f"{invoked()} env: script `serve` was ended by signal 9 (SIGKILL)",
+    )
+    assert settled_status(killed, "env", "script `serve`").code == 137i32
+    return Ok(None)
+
+
+pub def test_an_exited_child_keeps_its_own_status_without_a_line() -> Result[None, str]:
+    """A child that exits on its own, even with a status above 128, is reported by that status alone."""
+    exited = Command.new("/bin/sh").args(["-c", "exit 139"]).status().map_err((error) => str(error))?
+    settled = settled_status(exited, "run", "the program")
+    assert settled.code == 139i32 and settled.report is None, f"{settled.code} {settled.report}"
+    return Ok(None)
+
+
+pub def test_signal_names_follow_the_host() -> Result[None, str]:
+    """The names come from the host's own numbering; a number it does not name has none."""
+    assert signal_name(11) == Some("SIGSEGV")
+    assert signal_name(15) == Some("SIGTERM")
+    assert signal_name(0) is None
+    return Ok(None)

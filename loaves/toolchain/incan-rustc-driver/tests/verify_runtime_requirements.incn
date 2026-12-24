@@ -99,7 +99,7 @@ pub def verify(settings: Settings) -> Result[None, str]:
     unit = project.joinpath("unit.json")
     write_json(unit, consumer_unit(template, runtime, project, settings.scratch.joinpath("hex"))?)?
     identify(settings, unit, project)?
-    output = project.joinpath("consumer")
+    output = project.joinpath("runtime_requirement_consumer")
     compile(settings, unit, "runtime_requirement_consumer", output, false, project)?
     result = run(output.0, [], project, project.joinpath("run"), {})?
     if result.code != 0 or result.stdout.strip() != "core-free-consumer-ok":
@@ -162,6 +162,7 @@ def library_unit(template: JsonValue, runtime: list[JsonValue], project: Path, n
     fields["source_root"] = JsonValue.string(project.joinpath("src").0)
     fields["source"] = JsonValue.string(project.joinpath("src/lib.incn").0)
     fields["package"] = JsonValue.string(f"runtime_requirement_{name}")
+    fields["kind"] = JsonValue.string("library")
     fields["loaves"] = JsonValue.array(runtime)
     return Ok(JsonValue.object(fields))
 
@@ -182,9 +183,13 @@ def consumer_unit(
     mut loaves = [item for item in runtime]
     loaves.append(
         JsonValue.object(
-            {"dir": JsonValue.string(provider.0), "key": JsonValue.string("runtime_requirement_hex"), "name": JsonValue.string(
-                "runtime_requirement_hex",
-            ), "standard": JsonValue.bool(false), "toolchain_provided": JsonValue.bool(false)},
+            {
+                "dir": JsonValue.string(provider.0),
+                "key": JsonValue.string("runtime_requirement_hex"),
+                "name": JsonValue.string("runtime_requirement_hex"),
+                "standard": JsonValue.bool(false),
+                "toolchain_provided": JsonValue.bool(false),
+            },
         ),
     )
     fields["loaves"] = JsonValue.array(loaves)
@@ -225,7 +230,13 @@ def runtime_loaves(template: JsonValue) -> Result[list[JsonValue], str]:
 
 def identify(settings: Settings, unit: Path, project: Path) -> Result[None, str]:
     """Ask the source-built native helper to identify one projected unit."""
-    result = run(settings.builder, [settings.source_root, "identify", unit.0], project, project.joinpath("identify"), {})?
+    result = run(
+        settings.builder,
+        [settings.source_root, "identify", unit.0],
+        project,
+        project.joinpath("identify"),
+        {},
+    )?
     if result.code != 0:
         return Err(f"identify failed with status {result.code}: {result.stderr.strip()}")
     return Ok(None)
@@ -240,6 +251,12 @@ def compile(settings: Settings, unit: Path, name: str, output: Path, library: bo
     result = run(settings.driver, arguments, project, project.joinpath("build"), {"RUSTC_BOOTSTRAP": ""})?
     if result.code != 0:
         return Err(f"{name} failed with status {result.code}: {result.stderr.strip()}")
+    packet = output.parent().joinpath(output.stem() + ".rustc-handoff")
+    if packet.is_file():
+        arguments = [settings.source_root, "publish", unit.0, project.0]
+        published = run(settings.builder, arguments, project, project.joinpath("publish"), {})?
+        if published.code != 0:
+            return Err(f"{name} handoff failed with status {published.code}: {published.stderr.strip()}")
     return Ok(None)
 
 

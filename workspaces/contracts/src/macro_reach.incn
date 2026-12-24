@@ -1,0 +1,198 @@
+"""The governed macro case exercises edits, cache receipts, and external process-wide mode selection."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.json import JsonValue
+from compare import compare
+from files import io_result, items, json_text, make_directory, optional_text, parse_json, read, required, string_of, write
+from header import Header
+from run import Outcome, invoke, stop_bakery, trace_lines
+
+const CONSUMER: str = "macro_declared_read_consumer"
+
+
+pub def compare_native_macro_load(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+    """Give the program a fresh native unit identity and trace channel while using the selected Bakery."""
+    unique = io_result(TemporaryDirectory.try_new())?
+    suffix = unique.path().name().lower().replace(".", "").replace("_", "-")
+    trace = project.joinpath("target").joinpath("incan").joinpath(f"trace-native-load-{suffix}")
+    make_directory(trace)?
+    manifest = project.joinpath("loaf.toml")
+    original = read(manifest)?
+    write(manifest, original.replace('name = "macro_native_load"', f'name = "macro-native-load-{suffix}"'))?
+    checked = check_native_macro_load(incan, project, header, trace)
+    write(manifest, original)?
+    return checked
+
+
+def check_native_macro_load(incan: str, project: Path, header: Header, trace: Path) -> Result[list[str], str]:
+    """
+    Compile an ordinary Incan program whose selected runtime metadata loads macro libraries before expansion. It
+    expands no macro, and the toolchain ships every macro library it registers, so no contained compiler runs.
+    """
+    first = invoke(incan, ["run", "src/main.incn", "--profile", "release"], project, [f"INCAN_ENGINE_TRACE={trace.0}"])?
+    failures = compare("interop", header, first, project)
+    if len(failures) > 0:
+        return Ok(failures + [first.stderr])
+    started = "native macro compiler started:"
+    completions = [line for line in trace_lines(trace) if started in line]
+    if len(completions) != 0:
+        return Ok([f"expected no contained compiler, found {len(completions)}"])
+    return Ok([])
+
+
+pub def compare_external_macro_reach(
+    incan: str, project: Path, command: list[str], header: Header,
+) -> Result[list[str], str]:
+    """The normal macro succeeds, then the same compiler refuses both undeclared shared store paths."""
+    first = invoke(incan, command, project)?
+    failures = compare("interop", header, first, project)
+    if len(failures) > 0:
+        return Ok(failures + [first.stderr])
+    home = Path(get_or("INCAN_HOME", Path(get_or("HOME", "")).joinpath(".incan").0))
+    isolated = io_result(TemporaryDirectory.try_new())?
+    selected = isolated.path().joinpath("home")
+    make_directory(selected.joinpath("owners"))?
+    io_result(selected.joinpath("toolchains").symlink_to(home.joinpath("toolchains")))?
+    bakery = isolated.path().joinpath("bakery")
+    settings = [f"INCAN_HOME={selected.0}", f"INCAN_BAKERY={bakery.0}"]
+    marker = project.joinpath("consumer/value.txt")
+    original = read(marker)?
+    refused = refuse_shared_stores(incan, project, command, settings, marker, [
+        selected.joinpath("cache/native-shared"), bakery.joinpath("native-shared/link-inputs/sha256"),
+    ])
+    write(marker, original)?
+    # The private home's commands started this Bakery's engine; it stops, with that home's workers, whatever the
+    # refusals found and before the temporary directory goes.
+    stop_bakery(incan, project, bakery, selected)?
+    refused?
+    return Ok([])
+
+
+def refuse_shared_stores(
+    incan: str, project: Path, command: list[str], settings: list[str], marker: Path, stores: list[Path],
+) -> Result[None, str]:
+    """Name sandbox-visible store locations in the fixture without granting the directories themselves."""
+    for store in stores:
+        make_directory(store)?
+        write(marker, f"directory:{store.0}\n")?
+        result = invoke(incan, command, project, settings)?
+        stderr = result.stderr.lower()
+        denied = "denied" in stderr or "not permitted" in stderr
+        if result.code != Some(1) or store.0 not in result.stderr or not denied:
+            return Err(f"the macro did not identify the denied read of {store.0}")
+    return Ok(None)
+
+
+pub def compare_macro_reach(incan: str, project: Path, command: list[str], header: Header) -> Result[list[str], str]:
+    """
+    Check the macro consumer through its normal entry point.
+
+    1. Build with the declared input and prove that an edit reaches the final program.
+    2. Require an unchanged repeat to keep the producing process's receipt.
+    3. Remove the declaration and exercise incomplete and complete external mode selections.
+    """
+    first = invoke(incan, command, project)?
+    failures = compare("interop", header, first, project)
+    if len(failures) > 0:
+        return Ok(failures + [first.stderr])
+    consumer = project.joinpath("consumer")
+    input = consumer.joinpath("value.txt")
+    original = read(input)?
+    write(input, "43\n")?
+    changed = check_changed_value(incan, project, command, consumer)
+    write(input, original)?
+    changed?
+    return Ok([])
+
+
+def check_changed_value(incan: str, project: Path, command: list[str], consumer: Path) -> Result[None, str]:
+    """Keep the original governed receipt on reuse, then prove a relaxed result cannot satisfy a governed request."""
+    require_value(invoke(incan, command, project)?, "43", "declared input edit")?
+    result = receipt(project)?
+    if optional_text(result, "mode") != "governed" or optional_text(result, "mechanism") == "":
+        return Err("the edited product has no governed compiler receipt")
+    require_value(invoke(incan, command, project)?, "43", "unchanged governed run")?
+    if json_text(result)? != json_text(receipt(project)?)?:
+        return Err("the unchanged run replaced its governed compiler receipt")
+    macros = [string_of(value)? for value in items(required(result, "macros")?)?]
+    if len(macros) != 2 or macros[0] == macros[1]:
+        return Err(f"expected two selected macro digest identities, got {macros}")
+    manifest = consumer.joinpath("loaf.toml")
+    original = read(manifest)?
+    write(manifest, original.replace('inputs = ["value.txt"]', "inputs = []"))?
+    checked = check_policy(incan, project, command, consumer.joinpath("value.txt"), macros)
+    write(manifest, original)?
+    return checked
+
+
+def check_policy(incan: str, project: Path, command: list[str], input: Path, macros: list[str]) -> Result[None, str]:
+    """Use a separate user configuration alongside the runner's selected installation and existing Bakery."""
+    installed = Path(get_or("INCAN_HOME", Path(get_or("HOME", "")).joinpath(".incan").0))
+    temporary = io_result(TemporaryDirectory.try_new())?
+    home = temporary.path()
+    make_directory(home.joinpath("owners"))?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    bakery = get_or("INCAN_BAKERY", installed.joinpath("bakery").0)
+    settings = [f"INCAN_HOME={home.0}", f"INCAN_BAKERY={bakery}"]
+    config = home.joinpath("config.toml")
+    prefix = "[macro-authority]\nmode='observe'\n"
+    write(config, prefix + f"artifacts=['{macros[0]}']\n")?
+    incomplete = invoke(incan, command, project, settings)?
+    if incomplete.code != Some(1) or "uncovered" not in incomplete.stderr or macros[1] not in incomplete.stderr:
+        return Err("an incomplete mode selection did not identify the uncovered macro")
+    authorized = observe_native_reach(incan, project, command, settings, config, macros)?
+    observed = receipt(project)?
+    selected = [string_of(value)? for value in items(required(observed, "macros")?)?]
+    if optional_text(observed, "mode") != "observe" or selected != macros:
+        return Err("the observe product did not record its selected mode and both exact artifacts")
+    write(input, "47\n")?
+    require_value(invoke(incan, command, project, settings)?, "47", "unchanged observe policy after an undeclared edit")?
+    write(config, authority_config("governed", authorized))?
+    again = invoke(incan, command, project, settings)?
+    if again.code != Some(1) or "outside the reach" not in again.stderr or "consumer/value.txt" not in again.stderr:
+        return Err("the governed request after observe did not refuse the undeclared read")
+    return Ok(None)
+
+
+def observe_native_reach(
+    incan: str, project: Path, command: list[str], settings: list[str], config: Path, rust_macros: list[str],
+) -> Result[list[str], str]:
+    """Authorize the fixture's Rust facet and the standard macro artifacts its final native compiler can load."""
+    write(config, authority_config("observe", rust_macros))?
+    observed = invoke(incan, command, project, settings)?
+    marker = "incomplete procedural macro mode selection, uncovered "
+    if observed.code != Some(1) or marker not in observed.stderr:
+        require_value(observed, "43", "observe mode")?
+        return Ok(rust_macros)
+    uncovered = observed.stderr.split(marker)[1].split("\n")[0]
+    extra = ["sha256:" + value[:64] for value in uncovered.split("sha256:")[1:] if len(value) >= 64]
+    if len(extra) == 0:
+        return Err("the native compiler did not name the remaining artifacts")
+    complete = sorted(list(set(rust_macros + extra)))
+    write(config, authority_config("observe", complete))?
+    require_value(invoke(incan, command, project, settings)?, "43", "observe mode for the complete native reach")?
+    return Ok(complete)
+
+
+def authority_config(mode: str, artifacts: list[str]) -> str:
+    """Name the selected fixture artifacts explicitly in the external policy."""
+    names = "','".join(artifacts)
+    return f"[macro-authority]\nmode='{mode}'\nartifacts=['{names}']\n"
+
+
+def require_value(outcome: Outcome, expected: str, phase: str) -> Result[None, str]:
+    """Keep the failure's compiler output and label the invocation that produced it."""
+    if outcome.code != Some(0) or outcome.stdout.strip() != expected:
+        return Err(f"{phase}: expected {expected}, got {outcome.exit_text()}")
+    return Ok(None)
+
+
+def receipt(project: Path) -> Result[JsonValue, str]:
+    """Read the consumer view's process receipt from the isolated case workspace."""
+    for path in io_result(project.rglob("macro-compiler.json"))?:
+        selected = parse_json(read(path)?)?
+        if optional_text(selected, "unit") == CONSUMER:
+            return Ok(selected)
+    return Err(f"{project.0}: no compiler receipt for {CONSUMER}")

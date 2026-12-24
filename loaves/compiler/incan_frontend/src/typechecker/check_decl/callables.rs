@@ -1,27 +1,18 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
-use super::{
-    AsyncFixtureYieldShape, CallableCheckRestore, CallableMarkerOwner, Declaration, Decorator, DecoratorId, Expr,
-    FieldDecl, FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind,
-    PreparedCallableCheck, PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
-    SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
-    SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
-    TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
-    body_has_return_value, declarations_may_contain_testing_fixture, decorators, errors, fixture_function_span,
-    is_possible_testing_fixture_decorator, local_type_for_param, resolve_testing_fixture_marker_args,
-    validate_async_fixture_yield_shape,
-};
+use crate::ast::Program;
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
 
-/// Keep return sites only for declarations that can enter shared method-decorator planning. That plan requires
-/// written callable shapes, and a decorator factory must spell its returned callable.
-fn method_decorator_return_owner(function: &FunctionDecl, span: Span) -> Option<Span> {
-    (matches!(function.return_type.node, Type::Function(..))
-        || function
-            .params
-            .first()
-            .is_some_and(|parameter| matches!(parameter.node.ty.node, Type::Function(..))))
-    .then_some(span)
-}
+use super::{
+    AsyncFixtureYieldShape, CallableCheckRestore, Declaration, Decorator, DecoratorId, Expr, FieldDecl,
+    FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind, PreparedCallableCheck,
+    PreparedFunctionCheck, PreparedMethodCheck, Receiver, ResolvedType, ScopeKind, SemanticRegistrySubjectKind,
+    SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier, SurfaceModifierTypeCheck, Symbol, SymbolKind,
+    TestingFixtureMarkerArgs, TestingMarkerSemantics, Type, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam,
+    VariableInfo, YieldContext, any_expr_in_body, body_has_return_value, declarations_may_contain_testing_fixture,
+    decorators, errors, fixture_function_span, is_possible_testing_fixture_decorator, local_type_for_param,
+    resolve_testing_fixture_marker_args, validate_async_fixture_yield_shape,
+};
 
 impl TypeChecker {
     /// Collect fixture names before function bodies are checked so dependency metadata is independent of declaration
@@ -87,53 +78,62 @@ impl TypeChecker {
 
     /// Enforce source-language ordering and default rules for `*args` / `**kwargs` declarations.
     pub(super) fn validate_callable_rest_params(&mut self, params: &[Spanned<Param>]) {
+        self.validate_callable_param_order(params.iter().map(|param| {
+            (
+                param.node.kind,
+                param.node.name.as_str(),
+                param.node.default.is_some(),
+                param.span,
+            )
+        }));
+    }
+
+    /// Validate the same parameter ordering and omission rules for declarations and function signatures.
+    pub(in crate::typechecker) fn validate_callable_param_order<'a>(
+        &mut self,
+        params: impl Iterator<Item = (ParamKind, &'a str, bool, Span)>,
+    ) {
         let mut saw_rest_positional = false;
         let mut saw_rest_keyword = false;
-        let mut saw_rest = false;
 
-        for param in params {
-            match param.node.kind {
-                ParamKind::Normal => {
+        for (kind, name, omittable, span) in params {
+            match kind {
+                ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => {
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a `**kwargs` rest parameter",
-                            param.span,
+                            span,
                         ));
-                    } else if saw_rest {
+                    } else if saw_rest_positional && kind.accepts_position() {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a rest parameter",
-                            param.span,
+                            span,
                         ));
                     }
                 }
                 ParamKind::RestPositional => {
                     if saw_rest_positional {
-                        self.errors.push(errors::duplicate_rest_parameter("*args", param.span));
+                        self.errors.push(errors::duplicate_rest_parameter("*args", span));
                     }
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "`*args` must appear before `**kwargs`",
-                            param.span,
+                            span,
                         ));
                     }
-                    if param.node.default.is_some() {
-                        self.errors
-                            .push(errors::rest_parameter_default_not_allowed(&param.node.name, param.span));
+                    if omittable {
+                        self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_positional = true;
-                    saw_rest = true;
                 }
                 ParamKind::RestKeyword => {
                     if saw_rest_keyword {
-                        self.errors
-                            .push(errors::duplicate_rest_parameter("**kwargs", param.span));
+                        self.errors.push(errors::duplicate_rest_parameter("**kwargs", span));
                     }
-                    if param.node.default.is_some() {
-                        self.errors
-                            .push(errors::rest_parameter_default_not_allowed(&param.node.name, param.span));
+                    if omittable {
+                        self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_keyword = true;
-                    saw_rest = true;
                 }
             }
         }
@@ -221,7 +221,7 @@ impl TypeChecker {
             decl_span,
             SemanticRegistrySubjectKind::Function,
         );
-        self.check_provider_operation_decorators(func, decl_span);
+        let provider_operation = self.resolve_provider_operation_decorator(func, decl_span);
         self.validate_callable_rest_params(&func.params);
         let fixture_args = self.check_function_fixture_marker(func);
         self.validate_surface_modifier_typecheck_actions(&func.surface_modifiers, &func.return_type);
@@ -238,6 +238,9 @@ impl TypeChecker {
             None,
         );
         let return_type = self.resolve_callable_return_annotation(&route.result, route.source.is_some());
+        if let Some(operation) = provider_operation {
+            self.record_provider_operation(operation, &return_type, func.return_type.span);
+        }
         if let Some(source) = route.native_source {
             self.check_native_result_elision(&func.name, &func.params, source, None);
         }
@@ -255,6 +258,7 @@ impl TypeChecker {
             &func.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
@@ -285,6 +289,8 @@ impl TypeChecker {
                 .module_declaration_identity(&func.name, SemanticSourceTargetKind::Function, decl_span);
         let body_return_type = self.returned_value_type(&function_identity, &return_type);
         self.symbols.set_return_type(body_return_type.clone());
+        self.symbols
+            .set_return_display(self.alias_surface_type_name(&func.return_type.node));
 
         // Set error type for ? checking: the value type, so a view carried in the error compares as its value.
         self.current_return_error_type = body_return_type.result_err_type().cloned();
@@ -304,7 +310,7 @@ impl TypeChecker {
                 yield_context,
                 true,
             ),
-            function: method_decorator_return_owner(func, decl_span),
+            function: self.method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -338,6 +344,7 @@ impl TypeChecker {
             &func.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
@@ -348,6 +355,8 @@ impl TypeChecker {
             |identity| self.returned_value_type(identity, &binding.return_type),
         );
         self.symbols.set_return_type(body_return_type.clone());
+        self.symbols
+            .set_return_display(self.alias_surface_type_name(&func.return_type.node));
         self.current_return_error_type = body_return_type.result_err_type().cloned();
         let previous_c_abi_raw_call_owner =
             self.current_c_abi_raw_call_owner
@@ -364,7 +373,7 @@ impl TypeChecker {
                 YieldContext::Disallowed,
                 true,
             ),
-            function: method_decorator_return_owner(func, decl_span),
+            function: self.method_decorator_return_owner(func, decl_span),
             c_abi_raw_call_owner: std::mem::replace(
                 &mut self.current_c_abi_raw_call_owner,
                 previous_c_abi_raw_call_owner,
@@ -390,7 +399,6 @@ impl TypeChecker {
                 SemanticSourceTargetKind::GenericBinder,
             );
         }
-        self.refuse_unsupported_callable_markers(&func.type_params, CallableMarkerOwner::Callable);
         let mut active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
         self.activate_signature_bounds(span, &mut active_bounds);
         self.current_type_param_bound_details.push(active_bounds);
@@ -405,7 +413,7 @@ impl TypeChecker {
         func: &FunctionDecl,
         span: Span,
         prepared: PreparedFunctionCheck,
-        record_program: Option<&Program>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
     ) {
         let body_trace = self.owner_body_trace(span);
         let _trace = body_trace.enter();
@@ -413,7 +421,8 @@ impl TypeChecker {
         let previous_raw_owner =
             std::mem::replace(&mut self.current_c_abi_raw_call_owner, prepared.c_abi_raw_call_owner);
         let (restore, yield_context) = self.enter_prepared_callable(prepared.callable);
-        let reused = record_program.is_some_and(|program| match self.reuse_graph_body_record(program, span) {
+        let record_program = positions.as_deref().map(DiagnosticPositions::program);
+        let reused = positions.is_some_and(|positions| match self.reuse_graph_body_record(positions, span) {
             Ok(reused) => reused,
             Err(error) => {
                 tracing::debug!(target: "incan::invocation", ?span, ?error, "graph body selection refused");
@@ -541,8 +550,9 @@ impl TypeChecker {
     }
 
     /// Check one callable's statements inside its already bound declaration frame. Defaults and declaration validation
-    /// remain with the caller and are not repeated here. Iterator and C-span flow state belongs to this body and is
-    /// restored before another body enters; checked output and pending decisions stay in the active body's writer.
+    /// remain with the caller and are not repeated here. Iterator, C-span and local callable state belongs to this body
+    /// and is restored before another body enters; checked output and pending decisions stay in the active body's
+    /// writer.
     pub(in crate::typechecker) fn check_callable_body_in_frame(
         &mut self,
         body: &[Spanned<Statement>],
@@ -557,6 +567,7 @@ impl TypeChecker {
         let previous_constructors = std::mem::take(&mut self.unbound_c_abi_span_constructors);
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
+        let previous_function_values = self.mutation.replace_function_values(Default::default());
 
         self.check_statement_block(body);
         self.finalize_comprehension_collection_sources();
@@ -567,6 +578,7 @@ impl TypeChecker {
         self.unbound_c_abi_span_constructors = previous_constructors;
         self.c_abi_span_bindings = previous_spans;
         self.consumed_c_abi_span_bindings = previous_consumed_spans;
+        self.mutation.replace_function_values(previous_function_values);
         self.in_async_body = previous_async;
         self.current_yield_context = previous_yield;
     }
@@ -583,7 +595,7 @@ impl TypeChecker {
             }
             if func.is_async() {
                 match validate_async_fixture_yield_shape(&func.body) {
-                    AsyncFixtureYieldShape::Valid { .. } => {}
+                    AsyncFixtureYieldShape::Valid => {}
                     AsyncFixtureYieldShape::Missing => {
                         self.errors
                             .push(errors::async_fixture_requires_yield(&func.name, fixture_span));
@@ -617,7 +629,7 @@ impl TypeChecker {
             .current_body_identity()
             .and_then(|identity| self.checked_input_contract(identity, slot))
             .cloned();
-        if param.node.is_mut && param.node.kind == ParamKind::Normal {
+        if param.node.is_mut && param.node.kind.is_fixed() {
             if let Some(contract) = &input {
                 self.type_info.declarations.mut_param_markers.insert(
                     (param.span, param.node.name.clone()),
@@ -712,8 +724,9 @@ impl TypeChecker {
                 let annotation = self.parameter_annotation(param, explicit_borrows);
                 let param_ty = self.resolve_type_checked_for_input(&annotation, defer_inputs);
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
+                let param_ty = self.callable_value_annotation(param_ty, &annotation.node, param.node.is_mut);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
-                if param.node.kind != ParamKind::Normal {
+                if !param.node.kind.is_fixed() {
                     return param_ty;
                 }
                 let Some(default) = &param.node.default else {
@@ -731,8 +744,10 @@ impl TypeChecker {
                 };
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
-                if !self.types_compatible(&default_ty, &value_ty)
-                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default.span)
+                if !(value_ty.stored_callable_signature().is_some()
+                    && self.check_stored_callable(default, &default_ty, &value_ty, &param.node.name))
+                    && !self.types_compatible(&default_ty, &value_ty)
+                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default)
                 {
                     self.errors.push(errors::type_mismatch(
                         &self.diagnostic_type(&value_ty),
@@ -829,14 +844,14 @@ impl TypeChecker {
         method_span: Span,
         owner: &str,
         owner_params: &[TypeParam],
-        program: Option<&Program>,
+        positions: Option<&mut DiagnosticPositions<'_>>,
     ) {
         let index = self.body_checks.len();
         let prepared = self.check_declaration_owner(method_span, |checker| {
             checker.prepare_owned_method(method, method_span, owner, owner_params)
         });
         if let Some((prepared, previous_owner)) = prepared {
-            self.check_prepared_method(method, method_span, prepared, program);
+            self.check_prepared_method(method, method_span, prepared, positions);
             #[cfg(test)]
             if self.graph_body_records.ranked_owner().is_none() {
                 self.observe_body_local(method_span);

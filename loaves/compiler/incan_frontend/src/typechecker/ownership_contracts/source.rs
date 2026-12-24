@@ -28,6 +28,7 @@ pub(super) mod calls;
 mod closures;
 mod comprehensions;
 mod dictionaries;
+mod held_values;
 mod matches;
 mod observers;
 mod operations;
@@ -130,7 +131,7 @@ pub(super) enum ViewSource {
 struct Builder<'a> {
     checker: &'a TypeChecker,
     /// Full source-time nominal scope retained for exact comparison while the current checked body is active.
-    nominal_scope: Arc<BTreeMap<String, CanonicalSymbolId>>,
+    nominal_scope: Arc<incan_semantics_core::body_ir::IdentityScope>,
     owner: CanonicalSymbolId,
     /// Whether an ordinary iteration-only profile may evaluate fresh aggregate list elements. Explicit ownership
     /// profiles keep their established refusal until retained aggregate storage has a complete transfer proof.
@@ -376,6 +377,7 @@ fn checked_local_permissions(checker: &TypeChecker) -> BTreeMap<CanonicalSymbolI
                         exclusive: variable.is_mutable,
                         writable: variable.is_mutable,
                         transferable: true,
+                        caller_visible: false,
                     },
                 )
             })
@@ -398,8 +400,10 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         pending_alias_accesses: Vec::new(),
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
+        builtin_store_reads: BTreeSet::new(),
         pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
+        held: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         owned_locals: BTreeMap::new(),
         value_uses: BTreeMap::new(),
@@ -475,6 +479,7 @@ impl<'a> Builder<'a> {
                 exclusive: writable,
                 writable,
                 transferable: false,
+                caller_visible: writable,
             },
         );
         Ok(Some(root))
@@ -524,6 +529,9 @@ impl<'a> Builder<'a> {
         incoming: Vec<usize>,
         consume: bool,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self.bound_method_value(expression) {
+            return self.independent_closure_value(expression, incoming);
+        }
         if let Some(result) = self.retained_result(expression, incoming.clone(), false)? {
             return Ok(result.incoming);
         }
@@ -534,6 +542,15 @@ impl<'a> Builder<'a> {
             return Ok(incoming);
         }
         self.require_operator_call_access(expression)?;
+        if let Expr::Index(base, index) = &expression.node
+            && self
+                .checker
+                .type_info
+                .selected_index_input_call(expression.span)
+                .is_some()
+        {
+            return self.apply_selected_call(Some(base), &[], Some(index), expression.span, incoming);
+        }
         if let Some(projection) = call_results::call_result_projection(&self.checker.type_info, expression) {
             return self
                 .read_call_result_projection(expression, projection, incoming)
@@ -615,7 +632,7 @@ impl<'a> Builder<'a> {
             {
                 self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
-            Expr::Dict(_) | Expr::Set(_) if self.prospective => {
+            Expr::Dict(_) | Expr::Set(_) => {
                 let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
                     span: expression.span,
                     reason: "display has no checked storage type".into(),
@@ -723,6 +740,11 @@ impl<'a> Builder<'a> {
                 .checker
                 .type_info
                 .selected_length_input_call(expression.span)
+                .is_none()
+            && self
+                .checker
+                .type_info
+                .selected_index_input_call(expression.span)
                 .is_none()
         {
             let stop = Unavailable {
@@ -854,9 +876,8 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    /// Evaluate a method call: a checker-resolved variant or enum-view constructor builds its value, a builtin
-    /// `str.encode` and a builtin place method follow their builtin access rules, and every other call applies its
-    /// selected callable's access facts.
+    /// Evaluate a method call using its selected variant, builtin access, or callable access. A byte slice view
+    /// reads the receiver's storage, and the enclosing expression can retain that same place.
     fn method_call_expression(
         &mut self,
         expression: &Spanned<Expr>,
@@ -865,6 +886,15 @@ impl<'a> Builder<'a> {
         arguments: &[CallArg],
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .expressions
+            .signature_reflections
+            .contains_key(&expression.span)
+        {
+            return Ok(incoming);
+        }
         if self
             .checker
             .type_info
@@ -899,6 +929,9 @@ impl<'a> Builder<'a> {
         }
         if self.selected_constructor_fields(expression.span).is_some() {
             return self.model_construction(expression, arguments, expression.span, incoming);
+        }
+        if let Some(receiver) = super::builtins::byte_slice_view(&self.checker.type_info, expression) {
+            return self.expression(receiver, incoming, false);
         }
         if let Some(receiver) = super::builtins::builtin_str_encode_receiver(&self.checker.type_info, expression) {
             let incoming = self.expression(receiver, incoming, false)?;
@@ -1131,12 +1164,11 @@ impl<'a> Builder<'a> {
             && !self.checker.type_holds_borrow(result_ty)
             && !self.checker.type_holds_native_loan(result_ty);
         let builtin_text = *result_ty == ResolvedType::Str && self.checker.is_builtin_text_slice_base(base_ty);
-        let builtin_bytes = *result_ty == ResolvedType::Bytes
-            && (matches!(base_ty, ResolvedType::Bytes) || super::super::helpers::is_frozen_bytes(base_ty));
+        let builtin_bytes = *result_ty == ResolvedType::Bytes && self.checker.is_builtin_bytes_slice_base(base_ty);
         if !builtin_list && !builtin_text && !builtin_bytes {
             return Err(Unavailable {
                 span,
-                reason: "slice needs builtin borrow-free list or text facts".into(),
+                reason: "slice needs builtin borrow-free list, text, or bytes facts".into(),
             });
         }
         let mut outgoing = self.expression(base, incoming, false)?;

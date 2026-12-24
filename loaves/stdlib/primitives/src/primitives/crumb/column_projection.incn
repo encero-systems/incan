@@ -1,16 +1,42 @@
 """Independently retained selected field handles, including packed and enum-backed fields."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_block_data import BlockData
-from crate.primitives.crumb.column_block_read import block_at
-from crate.primitives.crumb.column_errors import ColumnError, shared, primitive, in_field
-from crate.primitives.crumb.column_group_read import GroupData
-from crate.primitives.crumb.column_data_read import column_at
-from crate.primitives.crumb.column_key_read import ColumnKeys
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.encoding_errors import BinaryFailure, failure
-from crate.primitives.crumb.types import TypeNode, AbsentPolicy, NominalKind
-from crate.primitives.crumb.values import Value, ValueField
+from rust::std::rc import Rc
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.cell_read import absent as absent_value, read_field_cell
+from loaf.primitives.crumb.column_block_data import BlockData
+from loaf.primitives.crumb.column_block_read import block_at
+from loaf.primitives.crumb.column_data_read import column_at
+from loaf.primitives.crumb.column_errors import ColumnError, shared, primitive, in_field
+from loaf.primitives.crumb.column_group_read import GroupData
+from loaf.primitives.crumb.column_key_read import ColumnKeys
+from loaf.primitives.crumb.column_runs_read import admitted_run_cell
+from loaf.primitives.crumb.column_types import BlockEncoding
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.descriptions import StoredVariant
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor
+from loaf.primitives.crumb.encoding_errors import BinaryFailure, failure
+from loaf.primitives.crumb.encoding_index import read_record_index, selected
+from loaf.primitives.crumb.row_projection import field_index, location
+from loaf.primitives.crumb.types import TypeNode, AbsentPolicy, NominalKind
+from loaf.primitives.crumb.values import Value
+from loaf.primitives.views import MappedView
+
+
+pub model EnumFieldSelection:
+    """Exact stored field coordinates and its admitted presence or absence."""
+
+    pub description: int
+    pub variant: int
+    pub field: int
+    pub bitmap_origin: int
+    pub cell: Option[tuple[MappedView, int]]
+
+    pub def read(self, dictionary: Borrowed[Dictionary], mut budget: Budget) -> Result[Value, ColumnError]:
+        """Decode only the selected cell using the variant's stored field type."""
+        declared = dictionary.entries[self.description].variants[self.variant].fields[self.field]
+        match self.cell:
+            Some((view, origin)) => return read_field_cell(declared, view, origin, dictionary, budget).map_err(shared)
+            None => return absent_value(declared, self.bitmap_origin).map_err(shared)
 
 
 pub class ColumnField:
@@ -20,83 +46,65 @@ pub class ColumnField:
     node: TypeNode
     absent: AbsentPolicy
     keys: Option[ColumnKeys]
-    dictionary: Dictionary
+    dictionary: Rc[Dictionary]
     position: int
     identity: bytes
-    enum_field: bool
+    enum_field: Option[EnumFieldSelection]
 
     @staticmethod
     pub def create(
-        block: BlockData,
-        node: TypeNode,
-        absent: AbsentPolicy,
-        keys: Option[ColumnKeys],
-        dictionary: Dictionary,
-        position: int,
-        identity: bytes,
-        enum_field: bool,
+        block: BlockData, node: TypeNode, absent: AbsentPolicy, keys: Option[ColumnKeys],
+        dictionary: Rc[Dictionary], position: int, identity: bytes, enum_field: Option[EnumFieldSelection],
     ) -> Self:
-        """Retain the complete private decoding context for one independently usable field handle."""
+        """Retain the selected block, shared dictionary, and optional enum member location."""
         return ColumnField(
-            block=block,
-            node=node,
-            absent=absent,
-            keys=keys,
-            dictionary=dictionary,
-            position=position,
-            identity=identity,
-            enum_field=enum_field,
+            block=block, node=node, absent=absent, keys=keys, dictionary=dictionary,
+            position=position, identity=identity, enum_field=enum_field,
         )
 
     pub def read(self, mut budget: Budget) -> Result[Value, ColumnError]:
         """Decode this field after the set can leave scope; every native range retains immutable backing."""
-        value = block_at(self.block, self.node, self.absent, self.keys, self.dictionary, self.position, budget).map_err(
-            (e) => in_field(e, self.identity),
-        )?
-        if self.enum_field:
-            match value:
-                Value.Enum(_, fields) => return enum_member(fields, self.identity, budget)
-                _ => return Err(shared(failure(BinaryFailure.InvalidCell, self.block.origin)))
-        return Ok(value)
+        if let Some(selected) = self.enum_field:
+            return selected.read(self.dictionary.as_ref(), budget).map_err((e) => in_field(e, self.identity))
+        return block_at(
+            self.block, self.node, self.absent, self.keys, self.dictionary.as_ref(), self.position, budget,
+        ).map_err((e) => in_field(e, self.identity))
 
 
 pub def project(
-    group: GroupData,
+    group: Borrowed[GroupData],
     position: int,
     identity: bytes,
-    dictionary: Dictionary,
+    dictionary: Rc[Dictionary],
     mut budget: Budget,
 ) -> Result[ColumnField, ColumnError]:
     """Select a root field by its stored identity; unknown identities differ from valid absent values."""
     if position < 0 or position >= group.rows:
         return Err(shared(failure(BinaryFailure.RecordIndex, 0)))
-    index = group.description
+    description = dictionary.as_ref().entries[group.description]
     mut selected = -1
-    is_enum = dictionary.entries[index].kind == NominalKind.Enum
+    is_enum = description.kind == NominalKind.Enum
     if is_enum:
         selected = 0
     else:
-        for field_index in range(len(dictionary.entries[index].fields)):
+        for field_index in range(len(description.fields)):
             budget.charge_elements(1).map_err((e) => primitive(e, 0))?
-            if dictionary.entries[index].fields[field_index].shape.identity == identity:
+            if description.fields[field_index].shape.identity == identity:
                 selected = field_index
                 break
     if selected < 0:
         return Err(shared(failure(BinaryFailure.MissingField, 0)))
     budget.charge_bytes(128).map_err((e) => primitive(e, 0))?
-    result = ColumnField.create(
-        group.columns[selected].blocks[position // 256],
-        group.columns[selected].node,
-        group.columns[selected].absent,
-        group.columns[selected].keys,
-        dictionary,
-        position % 256,
-        identity,
-        is_enum,
-    )
+    block = group.columns[selected].blocks[position // 256]
+    mut enum_field: Option[EnumFieldSelection] = None
     if is_enum:
-        result.read(budget)?
-    return Ok(result)
+        enum_field = Some(select_enum(block, position % 256, group.description, description.variants, identity, budget)?)
+    return Ok(
+        ColumnField.create(
+            block, group.columns[selected].node, group.columns[selected].absent, group.columns[selected].keys,
+            dictionary, position % 256, identity, enum_field,
+        ),
+    )
 
 
 pub def project_value(
@@ -122,21 +130,37 @@ pub def project_value(
                 break
     if selected < 0:
         return Err(shared(failure(BinaryFailure.MissingField, 0)))
-    value = column_at(group.columns[selected], position, dictionary, budget).map_err((e) => in_field(e, identity))?
     if is_enum:
-        match value:
-            Value.Enum(_, fields) => return enum_member(fields, identity, budget)
-            _ =>
-                return Err(
-                    shared(failure(BinaryFailure.InvalidCell, group.columns[selected].blocks[position // 256].origin)),
-                )
-    return Ok(value)
+        block = group.columns[selected].blocks[position // 256]
+        member = select_enum(block, position % 256, index, dictionary.entries[index].variants, identity, budget)?
+        return member.read(dictionary, budget).map_err((e) => in_field(e, identity))
+    return column_at(group.columns[selected], position, dictionary, budget).map_err((e) => in_field(e, identity))
 
 
-def enum_member(fields: list[ValueField], identity: bytes, mut budget: Budget) -> Result[Value, ColumnError]:
-    """Root enums store a complete typed cell; finding one payload field may decode that one enum value."""
-    for field in fields:
-        budget.charge_elements(1).map_err((e) => primitive(e, 0))?
-        if field.identity == identity:
-            return Ok(field.value)
-    return Err(shared(failure(BinaryFailure.MissingField, 0)))
+def select_enum(
+    block: Borrowed[BlockData], position: int, description: int, variants: Borrowed[list[StoredVariant]],
+    identity: bytes, mut budget: Budget,
+) -> Result[EnumFieldSelection, ColumnError]:
+    """Resolve the selected variant and its field range without materializing the enum payload."""
+    raw, origin = enum_cell(block, position, budget)?
+    mut cursor = EncodingCursor.create(raw, origin).map_err(shared)?
+    variant = cursor.length(budget).map_err(shared)?
+    if variant >= len(variants):
+        return Err(shared(failure(BinaryFailure.VariantIndex, origin)))
+    index = read_record_index(variants[variant].fields, cursor, budget).map_err(shared)?
+    field = field_index(variants[variant].fields, identity, 0, budget).map_err(shared)?
+    cell = location(variants[variant].fields[field], index, budget).map_err(shared)?
+    return Ok(EnumFieldSelection(
+        description=description, variant=variant, field=field, bitmap_origin=index.bitmap_origin, cell=cell,
+    ))
+
+
+def enum_cell(
+    block: Borrowed[BlockData], position: int, mut budget: Budget,
+) -> Result[tuple[MappedView, int], ColumnError]:
+    """Locate a root enum cell through either supported physical encoding."""
+    if block.encoding == BlockEncoding.Runs:
+        return admitted_run_cell(block, position, budget)
+    if let Some(cells) = block.cells:
+        return selected(cells, position, budget).map_err(shared)
+    return Err(shared(failure(BinaryFailure.InvalidCell, block.origin)))

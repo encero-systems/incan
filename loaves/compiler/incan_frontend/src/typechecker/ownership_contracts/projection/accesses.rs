@@ -247,6 +247,13 @@ impl SourceAccesses<'_, '_> {
             });
             if moved {
                 self.place_evaluation(expression)?;
+                // A moved local that holds loans reads them first, as any use of it does.
+                if let flow::Root::Binding(root) = &place.root
+                    && let Some(loans) = self.proof.graph.dependent_locals.get(root)
+                {
+                    let loans = loans.clone();
+                    self.closure_capture_accesses(expression.span, &loans)?;
+                }
                 return self.access(expression.span, &place, through, flow::Access::Move);
             }
             if self.has_access(expression.span) {
@@ -443,8 +450,9 @@ impl SourceAccesses<'_, '_> {
         Ok(())
     }
 
-    /// A selected equality must keep the original left receiver and its single right operand at slot zero.
-    fn equality_access(
+    /// A selected equality or index operator must keep the original receiver and its single right operand at slot
+    /// zero.
+    fn right_operand_access(
         &mut self,
         span: HirSourceSpan,
         left: &Spanned<Expr>,
@@ -455,13 +463,13 @@ impl SourceAccesses<'_, '_> {
             .graph
             .invocations
             .get(&span)
-            .ok_or("selected equality has no invocation")?;
+            .ok_or("selected operator has no invocation")?;
         let [argument] = invocation.arguments.as_slice() else {
-            return Err("selected equality has no single right operand");
+            return Err("selected operator has no single right operand");
         };
         let loan = invocation.receiver.and_then(|loan| self.proof.graph.loans.get(loan.0));
         if argument.slot != 0 || argument.written_position != 0 || !loan.is_some_and(|loan| loan.span == left.span) {
-            return Err("selected equality operands differ from the checked invocation");
+            return Err("selected operator operands differ from the checked invocation");
         }
         self.fresh_method_receiver(left, invocation)?;
         self.invocation_argument(span, Some(left), argument, right, &[])
@@ -477,6 +485,9 @@ impl SourceAccesses<'_, '_> {
         }
         match &expression.node {
             _ if self.proof.facts.immutable_ownership_value(expression) => {}
+            Expr::Index(base, index) if self.proof.facts.selected_index_input_call(expression.span).is_some() => {
+                self.right_operand_access(expression.span, base, index)?
+            }
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => {
                 self.stored_place_access(expression, consume)?
             }
@@ -502,7 +513,7 @@ impl SourceAccesses<'_, '_> {
             }
             Expr::Binary(left, _, right) => {
                 if self.proof.facts.selected_equality_input_call(expression.span).is_some() {
-                    self.equality_access(expression.span, left, right)?;
+                    self.right_operand_access(expression.span, left, right)?;
                 } else {
                     self.expression(left, false)?;
                     self.expression(right, false)?;
@@ -528,6 +539,22 @@ impl SourceAccesses<'_, '_> {
             Expr::Tuple(elements) => {
                 for value in elements {
                     self.expression(value, false)?;
+                }
+            }
+            Expr::Set(elements) => {
+                for value in elements {
+                    self.retained_source(value, false)?;
+                }
+            }
+            Expr::Dict(entries) => {
+                for entry in entries {
+                    match entry {
+                        crate::ast::DictEntry::Pair(key, value) => {
+                            self.retained_source(key, false)?;
+                            self.retained_source(value, false)?;
+                        }
+                        crate::ast::DictEntry::Spread(value) => self.expression(value, false)?,
+                    }
                 }
             }
             Expr::ListComp(comprehension) => self.comprehension(&comprehension.clauses, &[&comprehension.expr])?,
@@ -577,6 +604,10 @@ impl SourceAccesses<'_, '_> {
                 if matches!(expression.node, Expr::Index(..)) {
                     self.place_evaluation(expression)?;
                 }
+                if let Some((place, _)) = self.place(expression)? {
+                    let loans = self.proof.graph.stored_dependencies(&place).to_vec();
+                    self.closure_capture_accesses(expression.span, &loans)?;
+                }
                 let expected = if value_use.kind == flow::ValueUseKind::Read {
                     flow::Access::Read
                 } else {
@@ -625,7 +656,7 @@ impl SourceAccesses<'_, '_> {
         self.retained_source(iter, consume)
     }
 
-    /// Validate one method call according to its selected lazy, builtin-list, native or ordinary invocation policy.
+    /// Validate one method call against its selected policy. A signature description has no evaluated inputs.
     fn method_access(
         &mut self,
         expression: &Spanned<Expr>,
@@ -633,6 +664,15 @@ impl SourceAccesses<'_, '_> {
         arguments: &[CallArg],
         consume: bool,
     ) -> Result<(), &'static str> {
+        if self
+            .proof
+            .facts
+            .expressions
+            .signature_reflections
+            .contains_key(&expression.span)
+        {
+            return Ok(());
+        }
         if self
             .proof
             .facts
@@ -659,7 +699,9 @@ impl SourceAccesses<'_, '_> {
             }
             return Ok(());
         }
-        if let Some(receiver) = super::super::builtins::builtin_str_encode_receiver(self.proof.facts, expression) {
+        if let Some(receiver) = super::super::builtins::byte_slice_view(self.proof.facts, expression)
+            .or_else(|| super::super::builtins::builtin_str_encode_receiver(self.proof.facts, expression))
+        {
             self.expression(receiver, false)?;
             return Ok(());
         }
@@ -837,6 +879,22 @@ impl SourceAccesses<'_, '_> {
             return self.closure_invocation_accesses(callee, expression.span);
         }
         if let Some(invocation) = self.proof.graph.invocations.get(&expression.span) {
+            if let Some(access) = self
+                .proof
+                .facts
+                .resolved_operator_call(expression.span)
+                .and_then(|call| super::super::callable_receiver_access(call.kind))
+                && let Some((place, through)) = self.place(callee)?
+            {
+                self.place_evaluation(callee)?;
+                if let flow::Root::Binding(root) = &place.root
+                    && let Some(loans) = self.proof.graph.dependent_locals.get(root)
+                {
+                    let loans = loans.clone();
+                    self.closure_capture_accesses(callee.span, &loans)?;
+                }
+                self.access(callee.span, &place, through, access)?;
+            }
             return self.invocation_arguments(expression.span, None, invocation, arguments);
         }
         let carrier = super::super::builtins::carrier_constructor(self.proof.facts, callee).is_some();
@@ -1117,6 +1175,9 @@ impl SourceAccesses<'_, '_> {
         self.expression(condition, false)?;
         let mut reaches = self.block(&branch.then_body)?;
         for (condition, body) in &branch.elif_branches {
+            let Condition::Expr(condition) = condition else {
+                return Err("source access requires expression conditions");
+            };
             self.expression(condition, false)?;
             reaches |= self.block(body)?;
         }

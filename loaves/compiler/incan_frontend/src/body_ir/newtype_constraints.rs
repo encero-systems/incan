@@ -5,8 +5,30 @@ use super::{BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, bir};
 use crate::ast::TypeConstraintKey;
 use crate::symbols::NewtypePrimitiveConstraint;
 
+/// Normalize an ingress predicate once into its checked operator, exact carrier limit, and failure label.
+pub(super) fn checked_predicate(constraint: &NewtypePrimitiveConstraint, float: bool) -> bir::NewtypePredicate {
+    let (operation, key) = match constraint.key {
+        TypeConstraintKey::Gt => (bir::BinOp::Gt, "gt"),
+        TypeConstraintKey::Ge => (bir::BinOp::Ge, "ge"),
+        TypeConstraintKey::Lt => (bir::BinOp::Lt, "lt"),
+        TypeConstraintKey::Le => (bir::BinOp::Le, "le"),
+    };
+    let limit = if float {
+        bir::Constant::TypedNumeric(bir::TypedNumericConstant::F64 {
+            bits: constraint.float_limit().to_bits(),
+        })
+    } else {
+        bir::Constant::Int(constraint.value)
+    };
+    bir::NewtypePredicate {
+        operation,
+        limit,
+        description: format!("{key}={}", constraint.repr),
+    }
+}
+
 impl BodyBuilder<'_, '_> {
-    /// Evaluate the checker's ordered predicates over one saved input and retain legacy's aggregate constraint label.
+    /// Test the saved input once per ordered predicate and format the rejected value only on failure.
     #[allow(clippy::too_many_arguments)]
     fn validate_newtype_constraints(
         &mut self,
@@ -21,23 +43,11 @@ impl BodyBuilder<'_, '_> {
         let mut condition = bir::Operand::Constant(bir::Constant::Bool(true));
         let mut descriptions = Vec::with_capacity(constraints.len());
         for constraint in constraints {
-            let (operation, key) = match constraint.key {
-                TypeConstraintKey::Gt => (bir::BinOp::Gt, "gt"),
-                TypeConstraintKey::Ge => (bir::BinOp::Ge, "ge"),
-                TypeConstraintKey::Lt => (bir::BinOp::Lt, "lt"),
-                TypeConstraintKey::Le => (bir::BinOp::Le, "le"),
-            };
-            let limit = if float {
-                let magnitude = crate::numeric_conversions::nearest_f64(u128::from(constraint.value.unsigned_abs()));
-                let number = if constraint.value.is_negative() {
-                    -magnitude
-                } else {
-                    magnitude
-                };
-                bir::Constant::TypedNumeric(bir::TypedNumericConstant::F64 { bits: number.to_bits() })
-            } else {
-                bir::Constant::Int(constraint.value)
-            };
+            let bir::NewtypePredicate {
+                operation,
+                limit,
+                description,
+            } = checked_predicate(constraint, float);
             let comparison = self.push_assign_temp(
                 bir::Rvalue::BinaryOp(operation, value.clone(), bir::Operand::Constant(limit)),
                 IncanType::Primitive(IncanPrimitiveType::Bool),
@@ -52,21 +62,47 @@ impl BodyBuilder<'_, '_> {
                 span,
                 out,
             );
-            descriptions.push(format!("{key}={}", constraint.repr));
+            descriptions.push(description);
         }
+        let mut failure = Vec::new();
+        let explanation = self.push_assign_temp(
+            bir::Rvalue::Format(vec![
+                bir::FormatPart::Literal(format!("{} (value ", descriptions.join(", "))),
+                bir::FormatPart::Expr {
+                    operand: Box::new(value.clone()),
+                    style: bir::FormatStyle::Display,
+                },
+                bir::FormatPart::Literal(")".into()),
+            ]),
+            IncanType::Primitive(IncanPrimitiveType::Str),
+            scope,
+            span,
+            &mut failure,
+        );
         self.push_call_temp(
             bir::Callee::Helper(bir::HelperOp::NewtypeConstraintValidate),
             fixed_elements(vec![
-                condition,
+                bir::Operand::Constant(bir::Constant::Bool(false)),
                 bir::Operand::Constant(bir::Constant::Str(name.to_owned())),
-                bir::Operand::Constant(bir::Constant::Str(descriptions.join(", "))),
+                explanation,
             ]),
             IncanType::Primitive(IncanPrimitiveType::Unit),
             scope,
             span,
             true,
-            out,
+            &mut failure,
         );
+        out.push(bir::Statement {
+            kind: bir::StatementKind::If {
+                cond: condition,
+                then_block: bir::Block {
+                    scope,
+                    stmts: Vec::new(),
+                },
+                else_block: Some(bir::Block { scope, stmts: failure }),
+            },
+            span,
+        });
     }
 
     /// Save a constrained input once and compare it with limits in its checked integer or float carrier.

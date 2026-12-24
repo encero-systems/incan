@@ -81,11 +81,16 @@ pub fn encode_plan_function_record(record: &PlanFunctionRecord) -> Result<Vec<u8
 
 /// Decode exactly one retained-product row without a legacy JSON fallback.
 pub fn decode_plan_function_record(encoded: &[u8]) -> Result<PlanFunctionRecord, String> {
-    let owner = take_mapped_bytes(&mut encoded.to_vec())?;
-    let view = complete_view(&owner).ok_or("plan-function record has no complete view")?;
-    let (mut metadata, function) = open_plan_function_record(&view)?;
+    let (mut metadata, function) = take_plan_function_record(encoded.to_vec())?;
     metadata.function = function.0.as_bytes().to_vec();
     Ok(metadata)
+}
+
+/// Transfer an owned record into the same admitted view used for mapped Plan products.
+pub fn take_plan_function_record(mut encoded: Vec<u8>) -> Result<(PlanFunctionRecord, MappedView), String> {
+    let owner = take_mapped_bytes(&mut encoded)?;
+    let view = complete_view(&owner).ok_or("plan-function record has no complete view")?;
+    open_plan_function_record(&view)
 }
 
 /// Read a product's witness and requests while lending its function bytes from the same authenticated backing.
@@ -94,12 +99,12 @@ pub fn decode_plan_function_record(encoded: &[u8]) -> Result<PlanFunctionRecord,
 pub fn open_plan_function_record(view: &MappedView) -> Result<(PlanFunctionRecord, MappedView), String> {
     let mut product = admit_root_view(view, PLAN_FUNCTION_ROOT, &PLAN_FUNCTION_SCHEMA, "Plan function")?;
     let function = product.binary_view(b"funct_")?;
-    let inputs = text_values(&product.row.read_field(b"inputs")?)?;
+    let inputs = text_values(product.row.read_field(b"inputs")?)?;
     let digest = validate_product_header(&mut product, inputs.is_empty(), view_len(&function))?;
-    let requests = items(&product.row.read_field(b"reques")?)?
-        .iter()
-        .map(binary_value)
-        .collect::<Result<_, _>>()?;
+    let Wire::List(requests) = product.row.read_field(b"reques")? else {
+        return Err("plan-function requests are not a Crumb list".into());
+    };
+    let requests = requests.into_iter().map(binary_value).collect::<Result<_, _>>()?;
     Ok((
         PlanFunctionRecord {
             digest,
@@ -126,14 +131,14 @@ pub fn plan_function_digest(function: &[u8], requests: &[Vec<u8>]) -> Result<Str
 }
 
 /// Lowercase hexadecimal digits of a digest.
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Require binary Crumb data.
-fn binary_value(value: &Wire) -> Result<Vec<u8>, String> {
+fn binary_value(value: Wire) -> Result<Vec<u8>, String> {
     match value {
-        Wire::Binary(data) => Ok(data.clone()),
+        Wire::Binary(data) => Ok(data),
         _ => Err("plan-function payload requires binary Crumb data".to_owned()),
     }
 }
@@ -199,9 +204,15 @@ fn text_value(value: &Wire) -> Result<String, String> {
 }
 
 /// Require one logical Crumb list containing only strings.
-fn text_values(value: &Wire) -> Result<Vec<String>, String> {
+fn text_values(value: Wire) -> Result<Vec<String>, String> {
     match value {
-        Wire::List(items) => items.iter().map(text_value).collect(),
+        Wire::List(items) => items
+            .into_iter()
+            .map(|field| match field {
+                Wire::Text(text) => Ok(text),
+                _ => Err("plan-function Crumb field is not text".into()),
+            })
+            .collect(),
         _ => Err("plan-function Crumb field is not a text list".to_owned()),
     }
 }
@@ -275,7 +286,8 @@ pub fn encode_entry_record(entry: &str, inputs: &[String]) -> Result<Vec<u8>, St
 /// Authenticate an admitted entry against its current selection, generation and complete ordered inputs.
 pub fn verify_entry_record(encoded: &[u8], entry: &str, inputs: &[String]) -> Result<(), String> {
     let fields = decode_graph_row(encoded, b"plnent\x00", &PLAN_ENTRY_SCHEMA, 2)?;
-    if text_value(&fields[0].value)? != entry || text_values(&fields[1].value)? != inputs {
+    let [entry_field, input_field]: [_; 2] = fields.try_into().map_err(|_| "invalid plan entry fields")?;
+    if text_value(&entry_field.value)? != entry || text_values(input_field.value)? != inputs {
         return Err("selected plan-function(entry) disagrees with its complete inputs".to_owned());
     }
     Ok(())

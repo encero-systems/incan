@@ -1,10 +1,11 @@
 """Pack the installed toolchain's named closure, rewriting paths at the archive boundary."""
 
 from pub::incan_platform.store import sync_durable
+from pub::internal_models.library_fact_archive import FactSetReceipt
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
-from bakery_views import FILE_VIEW_SUFFIX
+from bakery_views import FILE_VIEW_SUFFIX, LEGACY_VIEW, VIEW_RECORD
 from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
 from rust::std::mem import drop
@@ -15,14 +16,16 @@ from std.environ import get_or
 from std.json import JsonValue
 from std.hash import sha256
 from std.encoding.hex import hexlify
-from files import json_text, make_directory, read, read_json, remove, write
+from files import json_text, make_directory, read, read_bytes, read_json, remove, write
 from store_path_conversion import store_path
-from home import TOOLCHAIN, home, standard_packages
+from home import TOOLCHAIN, home, standard_library_dir, standard_packages
 from home_paths import qualify_generation
+from intake import ManifestReader, read_manifest_snapshot
+from manifest_intent import intent_from_snapshot
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
-from compiler_facts import rust_fact_files, rust_fact_members
+from compiler_facts import SIGNATURE_CELLS, rust_fact_files, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -43,15 +46,19 @@ from native_references import (
     native_anchors,
 )
 from rust_registry import read_registry_units
+from rust_macro_files import macro_receipt_name, macro_sdk_receipt, verify_macro_sdk
 from target_selection import cross_target
 from toolchain_target_pack import target_installation
 from rust_target import decoded
+from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_RELEASE, rust_install_command
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
 from archive_graph_refresh import ArchiveGraphRefresh, RefreshedGraph
 from graph_cache import GraphUnit, read_origins_of
 from observation import FileMetadata, file_digest, observe, observed_metadata
-from unit_publication import packing_payload, publication, published_identity, record_path, record_verified_payload
+from unit_publication import (
+    packing_payload, publication, published_identity, record_path, record_verified_payload, restate_packed_payload,
+)
 from toolchain_tar import ArchivePayloads
 from cli_help import render, unknown_option
 from jec import begin, record
@@ -62,7 +69,7 @@ from toolchain_switch import DECOMPRESSED_ARCHIVE, InstallSwitch, SIGNER_DIRECTO
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
-from error_text import json_result
+from error_text import intake_result, json_result
 from source_identity_inputs import LIBRARY_SOURCES, OVEN_SOURCE
 from pub::incan_platform.error_text import io_result
 
@@ -82,8 +89,6 @@ const RESTATED_RECORD_SUFFIX: str = "native.json.oven-unit"
 pub const PACK_USAGE: str = "incan toolchain pack OUT"
 pub const INSTALL_USAGE: str = "incan toolchain install ARCHIVE"
 pub const VERIFY_USAGE: str = "incan toolchain verify ASSET"
-const RUST_TOOLCHAIN: str = "1.98.0"
-const RUST_INSTALL_COMMAND: str = "rustup toolchain install 1.98.0 --profile minimal --component rustc-dev"
 
 
 pub def help_text(command: str) -> str:
@@ -252,11 +257,22 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
         description = replaced(description, "editor_document", JsonValue.bool(true))?
     if toolchain.captured_source_inputs:
         description = replaced(description, "captured_source_inputs", JsonValue.bool(true))?
+    if toolchain.captured_source_checks:
+        description = replaced(description, "captured_source_checks", JsonValue.bool(true))?
     write_json(stage.joinpath("toolchain.json"), description)?
     # The release signer the installation carries travels inside the archive (DD-0016).
     _ = ship(directory, stage)?
     # 5. Published equivalents become tar hardlinks while their individual receipts travel with both profiles.
     return contents.write_archive(output, refreshed)
+
+
+model StagedRecordMember:
+    """The original producer observation of a record archive or its facts receipt before packing can share cells."""
+
+    relative: str
+    source: Path
+    observed: FileMetadata
+    digest: str
 
 
 pub class ToolchainStage:
@@ -265,6 +281,7 @@ pub class ToolchainStage:
     pub path: Path
     payloads: ArchivePayloads = ArchivePayloads()
     registry_graphs: list[str] = []
+    record_members: list[StagedRecordMember] = []
 
     pub def write_archive(mut self, output: Path, refreshed: Dict[str, RefreshedGraph] = {}) -> Result[None, str]:
         """Publish the complete stage after selecting shareable bytes from its final graph publications."""
@@ -275,6 +292,17 @@ pub class ToolchainStage:
                 None =>
                     observed = observed_metadata(path)?
                     self.payloads.retain(path, observed, relative, file_digest(path)?)?
+        mut rewritten: Dict[str, str] = {}
+        for member in self.record_members:
+            path = self.path.joinpath(member.relative)
+            if path.is_symlink():
+                self.payloads.retain(member.source, member.observed, member.relative, member.digest)?
+            else:
+                if path.0 not in rewritten:
+                    facts, facts_digest, archive_path, archive_digest = restate_archive_transport(path)?
+                    rewritten[facts] = facts_digest
+                    rewritten[archive_path] = archive_digest
+                self.payloads.retain(path, observed_metadata(path)?, member.relative, rewritten[path.0])?
         return archive(self.path, output, self.payloads)
 
     pub def registry(mut self, toolchain: Toolchain) -> Result[set[str], str]:
@@ -373,15 +401,18 @@ pub class ToolchainStage:
 
     pub def standard_loaves(mut self, source: Path) -> Result[None, str]:
         """
-        Ship compiled standard Loaves and their portable native closures, excluding unit descriptions and build logs.
+        Ship compiled standard Loaves and their portable native closures.
 
-        Only the `debug` and `release` profiles travel; a builder's other directories, such as a replaced profile kept
-        while its successor was built, are never part of the toolchain. Build logs remain with the builder because
-        diagnostics may contain its private source paths; they are not inputs to an installed compilation.
+        Only the `debug` and `release` profiles travel. Unit descriptions, build logs, and native macro process receipts
+        stay with the builder because they describe its invocation and physical paths.
         """
         if not source.is_dir():
             return Err(f"no standard Loaves at {source.0}")
-        for package in sorted([entry.name() for entry in io_result(source.iterdir())?]):
+        cells = source.joinpath(SIGNATURE_CELLS)
+        if cells.is_file():
+            link_file(cells, self.path.joinpath("loaves").joinpath(SIGNATURE_CELLS))?
+        packages = [entry.name() for entry in io_result(source.iterdir())? if entry.name() != SIGNATURE_CELLS]
+        for package in sorted(packages):
             profiles = io_result(source.joinpath(package).iterdir())?
             for profile in profiles:
                 if ".previous." in profile.name():
@@ -407,7 +438,12 @@ pub class ToolchainStage:
                         self.payloads.retain(artifact, observed, relative, digest)?
                     else:
                         link_file(artifact, destination)?
-                        self.payloads.retain(artifact, observed, relative, proof.payload)?
+                        if name.endswith(".incnrecords") or name.endswith(".incnfacts"):
+                            self.record_members.append(StagedRecordMember(
+                                relative=relative, source=artifact, observed=observed, digest=proof.payload,
+                            ))
+                        else:
+                            self.payloads.retain(artifact, observed, relative, proof.payload)?
         return Ok(None)
 
     def native_document(
@@ -528,7 +564,7 @@ pub class ToolchainStage:
         make_directory(destination)?
         for name in sorted([entry.name() for entry in io_result(source.iterdir())?]):
             entry = source.joinpath(name)
-            if name in OBSERVATION_CACHES or name.endswith(RESTATED_RECORD_SUFFIX) or not entry.is_file():
+            if not portable_artifact(entry):
                 continue
             if name == "native.json" or name.endswith(".native.json"):
                 self.native_document(entry, destination.joinpath(name), prefix)?
@@ -617,6 +653,21 @@ def require_graph_batch(toolchain: Toolchain, graphs: list[GraphUnit]) -> Result
     return Ok(None)
 
 
+def restate_archive_transport(path: Path) -> Result[tuple[str, str, str, str], str]:
+    """Read the typed repack result once and replace both producer receipts in the same private stage."""
+    stem = path.parent().joinpath(path.stem()).0
+    facts = Path(stem + ".incnfacts")
+    archive = Path(stem + ".incnrecords")
+    raw = read_bytes(facts)?
+    digest = hexlify(sha256.digest(raw))
+    result = FactSetReceipt.decode(raw)?
+    if result.signature_atlas != "" and result.signature_atlas != SIGNATURE_CELLS:
+        return Err(f"{facts.0}: the repacked archive names an unrelated signature atlas")
+    restate_packed_payload(facts, digest)?
+    restate_packed_payload(archive, result.record_set_payload)?
+    return Ok((facts.0, digest, archive.0, result.record_set_payload))
+
+
 def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Result[CompilerRecordPin, str]:
     """Seal the compiler records of the staged Loaves into the stage, exporting them from a view of their manifests."""
     shipped_manifests(stage, manifests)?
@@ -645,6 +696,9 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
     from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
     which already authenticates each record set's files.
     """
+    cells = stage.joinpath("loaves").joinpath(SIGNATURE_CELLS)
+    if cells.is_file():
+        link_file(cells, view.joinpath("loaves").joinpath(SIGNATURE_CELLS))?
     mut pending = [stage]
     mut index = 0
     rust_facts = stage.joinpath(PACKED_RUST_FACTS)
@@ -841,15 +895,60 @@ def standard_archive_member(artifact: Path) -> bool:
     """Keep shipped standard members and receipts while leaving local view proofs and producer diagnostics behind."""
     name = artifact.name()
     return (
-        artifact.is_file() and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
-        and not name.endswith(RESTATED_RECORD_SUFFIX) and not name.endswith(FILE_VIEW_SUFFIX)
+        portable_artifact(artifact) and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
+        and name != macro_receipt_name() and name != macro_sdk_receipt(Path(macro_receipt_name())).name()
+    )
+
+
+def portable_artifact(artifact: Path) -> bool:
+    """Leave builder-local views, observation caches, and the receipts of restated documents with the builder."""
+    name = artifact.name()
+    return (
+        name not in OBSERVATION_CACHES and name != VIEW_RECORD and name != LEGACY_VIEW
+        and not name.endswith(FILE_VIEW_SUFFIX) and not name.endswith(RESTATED_RECORD_SUFFIX) and artifact.is_file()
     )
 
 
 def stage_standard_sources(stage: Path) -> Result[None, str]:
-    """Ship each standard package's sources under `stdlib/`, so an installation needs no checkout to find them."""
-    for package in standard_packages()?:
-        stage_source_tree(Path(package.root), stage.joinpath("stdlib").joinpath(Path(package.root).name()))?
+    """Ship the standard Loaves and their declared local build dependencies in the same relative layout."""
+    reader = ManifestReader()
+    stdlib = standard_library_dir()?
+    mut roots = [Path(package.root) for package in standard_packages(reader)?]
+    macros = stdlib.joinpath("derive")
+    if macros.is_dir():
+        roots.extend([entry for entry in io_result(macros.iterdir())? if entry.joinpath("loaf.toml").is_file()])
+    return stage_standard_source_closure(stage, stdlib, roots, reader)
+
+
+pub def stage_standard_source_closure(
+    stage: Path, stdlib: Path, mut pending: list[Path], reader: ManifestReader,
+) -> Result[None, str]:
+    """
+    1. Stage each selected Loaf once at its source-root-relative path.
+    2. Follow its production path declarations, including Rust dependencies.
+    """
+    source = stdlib.parent()
+    prefix = source.0 + "/"
+    standard_prefix = stdlib.0 + "/"
+    mut staged: set[str] = set()
+    while len(pending) > 0:
+        # 1. The source layout must fit in the installation without rebinding a manifest's path edges.
+        root = io_result(pending.pop().resolve())?
+        if not root.0.startswith(prefix):
+            return Err(f"standard source Loaf {root.0} is outside {source.0}")
+        if root.0 in staged:
+            continue
+        staged.add(root.0)
+        snapshot = intake_result(read_manifest_snapshot(root, reader))?
+        intent = intake_result(intent_from_snapshot(snapshot, standard=true))?
+        relative = match root.0.startswith(standard_prefix):
+            true => "stdlib/" + root.0[len(standard_prefix):]
+            false => root.0[len(prefix):]
+        stage_source_tree(root, stage.joinpath(relative))?
+
+        # 2. A packed source manifest reaches the same Loaf as the one that built the installation.
+        for path in intent.dependency_paths():
+            pending.append(root.joinpath(path))
     return Ok(None)
 
 
@@ -1053,6 +1152,10 @@ def install_staged(
     )?
     if io_result(sysroot_link.resolve())?.0 != sysroot.root():
         return Err(f"{sysroot_link.0}: staged loader alias differs from the verified Rust runtime")
+    native = stage.joinpath("native")
+    if native.is_dir():
+        for receipt in io_result(native.rglob(macro_receipt_name()))?:
+            verify_macro_sdk(receipt, sysroot.root())?
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
     pin = installed_records(toolchain.driver, stage, shipped_pin(document)?, toolchain.compiler_record_export_crumb)?
@@ -1143,12 +1246,12 @@ def local_sysroot() -> Result[Path, str]:
             .map_err((error) => f"INCAN_SYSROOT: cannot {error.message()}")?
         require_rust_components(sysroot)?
         return Ok(sysroot)
-    output = command_text("rustup", ["run", RUST_TOOLCHAIN, "rustc", "--print", "sysroot"]).map_err(
-        (_) => f"Rust {RUST_TOOLCHAIN} with rustc-dev is required; run: {RUST_INSTALL_COMMAND}",
+    output = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--print", "sysroot"]).map_err(
+        (_) => f"Rust {RUST_RELEASE} with {RUST_DRIVER_COMPONENT} is required; run: {rust_install_command()}",
     )?
     sysroot = Path(output.strip())
         .resolve()
-        .map_err((error) => f"the Rust {RUST_TOOLCHAIN} sysroot: cannot {error.message()}")?
+        .map_err((error) => f"the Rust {RUST_RELEASE} sysroot: cannot {error.message()}")?
     require_rust_components(sysroot)?
     return Ok(sysroot)
 
@@ -1157,11 +1260,12 @@ pub def require_rust_components(sysroot: Path) -> Result[None, str]:
     """Require the compiler libraries the installed driver links against, before verifying that driver."""
     manifest = sysroot.joinpath("lib/rustlib/components")
     components = read(manifest).map_err(
-        (_) => f"Rust {RUST_TOOLCHAIN} has no component manifest at {manifest.0}; run: {RUST_INSTALL_COMMAND}",
+        (_) => f"Rust {RUST_RELEASE} has no component manifest at {manifest.0}; run: {rust_install_command()}",
     )?
-    if not has_component(components, "rustc-dev"):
+    if not has_component(components, RUST_DRIVER_COMPONENT):
         return Err(
-            f"Rust {RUST_TOOLCHAIN} is missing required component rustc-dev; run: rustup component add --toolchain {RUST_TOOLCHAIN} rustc-dev",
+            f"Rust {RUST_RELEASE} is missing required component {RUST_DRIVER_COMPONENT}; "
+            + f"run: rustup component add --toolchain {RUST_RELEASE} {RUST_DRIVER_COMPONENT}",
         )
     return Ok(None)
 

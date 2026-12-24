@@ -4,8 +4,10 @@
 @derive(Eq)
 pub enum StoreFailure(str):
     """
-    Why the store refused: damage its owner repairs, a request or descriptor it does not accept, a write that lost a
-    race, a host operation that failed, a snapshot collection did not retain, or a collection deferred by new leases.
+    Why the store refused a read, publication, snapshot admission or collection.
+
+    Kinds distinguish content damage, invalid requests, conflicting writes, host I/O, expired selections,
+    concurrent collection activity and exhausted working resources.
     """
 
     Integrity = "integrity"
@@ -14,3 +16,5 @@ pub enum StoreFailure(str):
     Io = "io"
     Expired = "expired"
     Busy = "busy"
+    # An allocation or decode exceeds the operation's working allowance, without lock contention.
+    Resource = "resource"

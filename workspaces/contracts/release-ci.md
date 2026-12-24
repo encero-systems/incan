@@ -33,7 +33,7 @@ The seed census is read back instead of run when a finished census of the same t
 
 The candidate census must have the same case keys as the seed census over the same committed fixture tree, preserve every seed PASS, and preserve the committed baseline. A fresh installation at another source, home, and Rust-sysroot path must reproduce every direct candidate outcome. Linux additionally pulls the pinned Clang artifact with oras and unpacks it through Incan libraries; macOS evidence does not establish that branch.
 
-The toolchain version directory remains `0.6.0-dev.15` because it is the installed release identity, not an orchestration name.
+The toolchain version directory remains `0.6.0-dev.16` because it is the installed release identity, not an orchestration name.
 
 ## Publication
 
@@ -48,4 +48,4 @@ The program validates both complete bundles before publishing either, pushes eac
 
 ## Baseline maintenance
 
-`pass-baseline.txt` is measured evidence, not a desired-result list. Preserve its keys when updating it and investigate any lost key before removal. `oven-tests.txt` is likewise the exact expected passing test-id set for the installed release gate. Linux and macOS share the same minimum semantic baseline; each host still requires native release evidence.
+`pass-baseline.txt` is measured evidence, not a desired-result list. Preserve its keys when updating it and investigate any lost key before removal. `oven-tests.txt` is likewise the exact expected passing test-id set for the installed release gate. `oven-tests-only-on.txt` declares each id that runs only on some hosts, as the id, a tab and its comma-separated hosts; the gate does not expect that id on any other host, and an id it names must be in `oven-tests.txt`. Linux and macOS share the same minimum semantic baseline; each host still requires native release evidence.

@@ -74,7 +74,30 @@ impl TypeCheckInfo {
 
     /// The retained source body for this declaration, before lowering applies any checked decorator chain.
     pub fn selected_callable_body(&self, span: Span) -> Option<&incan_semantics_core::body_ir::Body> {
-        self.reused_callable_bodies.get(&span)
+        self.reused_callable_bodies.get(&span).map(|selected| &selected.body)
+    }
+
+    /// Lend producer meanings only for complete selected bodies whose physical inputs this checker admitted.
+    /// The caller captures these before releasing the owning source facts, and settles current call reads separately.
+    pub fn selected_callable_meanings(&self) -> impl Iterator<Item = (&incan_semantics_core::CompilerNodeId, &str)> {
+        self.reused_callable_bodies
+            .values()
+            .filter_map(|selected| Some((&selected.body.direct_call_id, selected.meaning.as_deref()?)))
+    }
+
+    /// Lend native proofs from physically admitted source owners before Body IR construction retires these facts.
+    /// Runtime preparation must still match each proof's complete prepared nominal scope.
+    pub fn selected_native_meanings(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &incan_semantics_core::CompilerNodeId,
+            &std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>,
+        ),
+    > {
+        self.reused_callable_bodies
+            .values()
+            .filter_map(|selected| Some((&selected.body.direct_call_id, selected.native_meaning.as_ref()?)))
     }
 
     /// Return the final compiler-selected type of a binding introduced by an assignment statement.
@@ -162,6 +185,39 @@ impl TypeCheckInfo {
     /// Return a compiler-proven source target for the expression at `span`, if one was recorded.
     pub fn source_target(&self, span: Span) -> Option<&SourceTargetInfo> {
         self.expressions.source_targets.get(&span)
+    }
+
+    /// Return checked occurrences that can read a stored callable's ABI. Lowering joins these to its exact settled
+    /// storage targets, so other references incur no additional record dependencies.
+    pub fn stored_callable_layout_reads(&self) -> impl Iterator<Item = (Span, &CanonicalSymbolId)> {
+        self.calls
+            .stored_callable_evidence
+            .calls
+            .iter()
+            .map(|call| (call.span, &call.slot))
+            .chain(
+                self.calls
+                    .stored_callable_places
+                    .iter()
+                    .map(|(span, slot)| (*span, slot)),
+            )
+            .chain(
+                self.calls
+                    .stored_callable_producers
+                    .iter()
+                    .map(|(span, owner)| (*span, owner)),
+            )
+            .chain(
+                self.references
+                    .resolved_identities
+                    .iter()
+                    .filter_map(|(span, slot)| (slot.kind == SemanticSourceTargetKind::Field).then_some((*span, slot))),
+            )
+    }
+
+    /// Retain the checked receiver events supplied by this positioned namespace.
+    pub fn stored_callable_evidence(&self) -> &super::super::StoredCallableEvidence {
+        &self.calls.stored_callable_evidence
     }
 
     /// Return the RFC 120 canonical identity resolved for the reference at `span`, if resolution proved one.
@@ -517,35 +573,17 @@ impl TypeCheckInfo {
     /// reconciliation exists for receiver-free defaults, which retain no resolved receiver dispatch.
     pub fn resolved_adopted_default_identity(&self, span: Span) -> Option<&CanonicalSymbolId> {
         let selected = self.resolved_identity(span)?;
-        let owner = self
-            .calls
-            .compiler_generated_member_identities
-            .get(selected)
-            .or_else(|| {
-                self.declarations.named_type_identities.values().find(|owner| {
-                    owner.origin == selected.origin
-                        && owner.scope_discriminant == selected.scope_discriminant
-                        && owner.declaration_span == selected.declaration_span
-                })
-            })?;
-        let owner_name = self
-            .declarations
-            .named_type_identities
-            .iter()
-            .find_map(|(name, identity)| (identity == owner).then_some(name))?;
-        let mut matches = self
-            .declarations
-            .body_ir_trait_adoptions
-            .get(owner_name)?
-            .iter()
-            .filter_map(|adoption| adoption.methods.as_ref())
-            .flatten()
-            .filter(|identity| {
-                identity.declaration_name == selected.declaration_name
-                    && self.traits.default_method_identities.contains(identity)
-            });
-        let selected = matches.next()?;
-        matches.all(|identity| identity == selected).then_some(selected)
+        let owner = self.calls.compiler_generated_member_identities.get(selected);
+        self.declarations.adopted_defaults.resolve(owner, selected)
+    }
+
+    /// Publish the exact default slot index once canonical adopters and their checked adoptions are both complete.
+    pub(in crate::typechecker) fn publish_adopted_defaults(&mut self) {
+        self.declarations.adopted_defaults = super::declaration_artifacts::AdoptedDefaults::from_checked(
+            &self.declarations.body_ir_trait_adoptions,
+            &self.declarations.named_type_identities,
+            &self.traits.default_method_identities,
+        );
     }
 
     /// Return custom iteration protocol metadata for `span`, if any.
@@ -609,6 +647,7 @@ impl TypeCheckInfo {
             checked_rust_function_value: self.rust.checked_function_values.remove(&key),
             body_ir_reexport_call: self.calls.body_ir_reexport_calls.remove(&key),
             body_ir_string_slice_member: self.calls.body_ir_string_slice_members.remove(&key),
+            body_ir_stored_callable_field: self.calls.body_ir_stored_callable_fields.remove(&key),
             inferred_constructor_type: self.calls.inferred_constructor_types.remove(&key),
             inferred_call_result_type: self.calls.inferred_call_result_types.remove(&key),
             method_call: self.calls.resolved_method_calls.remove(&key),
@@ -640,6 +679,7 @@ impl TypeCheckInfo {
         self.rust.checked_function_values.remove(&key);
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
+        self.calls.body_ir_stored_callable_fields.remove(&key);
         self.calls.membership_operand_checks.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
         self.calls.body_ir_generic_newtype_constructors.remove(&key);
@@ -671,14 +711,7 @@ impl TypeCheckInfo {
             }
         }
         let key = span;
-        self.protocols.explicit_input_calls.remove(&key);
-        if let Some(call) = facts.explicit_input_call {
-            self.protocols.explicit_input_calls.insert(key, call);
-        }
-        self.protocols.call_input_overlaps.remove(&key);
-        if let Some(overlaps) = facts.call_input_overlaps {
-            self.protocols.call_input_overlaps.insert(key, overlaps);
-        }
+        self.restore_call_input_protocols(key, facts.explicit_input_call, facts.call_input_overlaps);
         put(&mut self.rust.checked_calls, key, facts.checked_rust_call);
         put(
             &mut self.rust.checked_function_values,
@@ -690,6 +723,11 @@ impl TypeCheckInfo {
             &mut self.calls.body_ir_string_slice_members,
             key,
             facts.body_ir_string_slice_member,
+        );
+        put(
+            &mut self.calls.body_ir_stored_callable_fields,
+            key,
+            facts.body_ir_stored_callable_field,
         );
         put(
             &mut self.calls.body_ir_self_result_methods,
@@ -774,6 +812,25 @@ impl TypeCheckInfo {
             key,
             facts.body_ir_inferred_method_identity,
         );
+    }
+
+    /// Restore the selected input protocol and overlap obligations together at their original call slot.
+    fn restore_call_input_protocols(
+        &mut self,
+        span: Span,
+        input: Option<crate::typechecker::ownership_contracts::InputCall>,
+        overlaps: Option<crate::typechecker::ownership_contracts::CallInputOverlaps>,
+    ) {
+        if let Some(input) = input {
+            self.protocols.explicit_input_calls.insert(span, input);
+        } else {
+            self.protocols.explicit_input_calls.remove(&span);
+        }
+        if let Some(overlaps) = overlaps {
+            self.protocols.call_input_overlaps.insert(span, overlaps);
+        } else {
+            self.protocols.call_input_overlaps.remove(&span);
+        }
     }
 
     /// Preserve a resolved trait's defining module across an adapter chain that returns the same trait.

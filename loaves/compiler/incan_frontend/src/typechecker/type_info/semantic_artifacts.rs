@@ -1,5 +1,7 @@
 //! Trait, derivation, expression, reference and const artifacts recorded for lowering.
 
+use super::ExpressionTypeIdentities;
+
 use super::{
     BTreeMap, CallableParam, CanonicalSymbolId, ComputedPropertyAccessInfo, ConstValue, HashMap, HashSet, IdentKind,
     MethodInfo, ResolvedType, SourceTargetInfo, Span, ValidatedNewtypeCoercionInfo, const_eval,
@@ -126,6 +128,8 @@ pub(crate) struct BodyIrEmptyCollectionRequirement {
 /// Expression-local resolution facts keyed by source spans.
 #[derive(Debug, Default, Clone)]
 pub struct ExpressionArtifacts {
+    /// Checked schema used by a standard Restriction constructor at this call span.
+    pub restriction_declarations: HashMap<crate::ast::Span, String>,
     /// Opaque wire values for checked helper arguments, lowered as ordinary byte literals.
     pub(crate) vocabulary_helper_tokens: HashMap<Span, Vec<u8>>,
     /// Unbounded source call binders awaiting constraints from their exact lexical result values.
@@ -162,8 +166,10 @@ pub struct ExpressionArtifacts {
     /// Canonical named-type leaves of each checked expression type, addressed by generic/tuple child indices.
     ///
     /// The checker selects these identities while its accepted type bindings are available. Consumers retain the
-    /// structural path and identity; an import alias is never a runtime type or layout key.
-    pub expression_type_identities: HashMap<crate::ast::Span, BTreeMap<Vec<usize>, CanonicalSymbolId>>,
+    /// structural path and identity; an import alias is never a runtime type or layout key. Each completed map is
+    /// immutable and shared between its body result, module publication and native fact guards. Cloning a view retains
+    /// the payload until its last consumer releases it, without copying its tree or canonical identities.
+    pub expression_type_identities: HashMap<crate::ast::Span, ExpressionTypeIdentities>,
     /// Final checked type of an assignment binding, keyed by the assignment statement span.
     ///
     /// This differs from the initializer expression type when contextual numeric typing or a validated coercion
@@ -190,6 +196,9 @@ pub struct ExpressionArtifacts {
     /// (`box.count = small` for an `i8` value and an `int` field). Lowering wraps such a value in the `Some` layers
     /// the destination adds and widens it to the numeric type the destination holds.
     pub value_destination_types: HashMap<crate::ast::Span, ResolvedType>,
+    /// An adapting nominal callable's checked adoption signature, keyed by the supplied value's span.
+    /// The nominal type remains the value's actual type until its checked adapter is constructed.
+    pub(crate) nominal_callable_projections: HashMap<crate::ast::Span, ResolvedType>,
     /// Explicitly admitted numeric conversions keyed by the complete boundary expression span. Unlike ordinary
     /// lossless destination adaptation, these facts authorize a source conversion that compatibility alone rejects.
     /// Body IR materializes the selected destination through its ordinary numeric assignment machinery.
@@ -217,6 +226,26 @@ pub struct ExpressionArtifacts {
     ///
     /// Lowering evaluates the target's receiver once, when the partial is built, and calls this method on it.
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
+    /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
+    pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
+    /// Callable descriptions selected by compiler-known signature queries.
+    pub(crate) signature_reflections:
+        HashMap<crate::ast::Span, crate::typechecker::signature_reflection::CheckedSignatureReflection>,
+}
+
+/// An instance method selected at a value read. Its resolved identity is retained at the same expression span.
+#[derive(Debug, Clone)]
+pub struct BoundMethodValue {
+    /// Declaration name after a source method alias is resolved.
+    pub method: String,
+    /// Whether reading the method lends its receiver exclusively until the value's last use.
+    pub mutable: bool,
+    /// Whether the receiver is a temporary the bound value owns, as in `make().send`, instead of a place it lends.
+    pub owned_receiver: bool,
+    /// The original signature retained when the read result has a decorator's caller-facing signature.
+    pub(crate) undecorated: Option<ResolvedType>,
+    /// Checked decorator applications specialized to this read's receiver and signature.
+    pub(crate) read_decorators: Vec<super::MethodReadDecorator>,
 }
 
 /// One accepted source call's independent inference scope; unresolved and conflicting groups grant no storage.

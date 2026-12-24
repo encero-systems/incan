@@ -1,0 +1,29 @@
+"""Consume a token through the standard library's source-owned cursor."""
+
+from loaf.primitives.crumb.text_types import TextError
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.text_tokens import TextTokenKind, tokenize
+
+def test_cursor_copies_one_token() -> Result[None, str]:
+    """Take a word while preserving its source position."""
+    mut budget = crumb_result(Budget.create(bytes=64, elements=64, depth=4))?
+    mut tokens = comic_text_result(tokenize("word", budget))?
+    token = comic_text_result(tokens.take())?
+    assert token.kind == TextTokenKind.Word
+    assert token.start == 0
+    return Ok(None)
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the CrumbError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def comic_text_result[T](result: Result[T, TextError]) -> Result[T, str]:
+    """Preserve the TextError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

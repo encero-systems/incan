@@ -7,6 +7,58 @@ use super::{
 };
 use crate::typechecker::MethodDecoratorReceiverRole;
 use incan_lang::lang::decorators;
+use std::sync::Arc;
+
+/// The parts of a replacement initializer that its decorator chain adds to the original declaration.
+///
+/// The initializer is the original declaration without parameters, with this result type, frame and statements: it
+/// evaluates the chain once against the original callable value.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecoratorApplication {
+    pub(crate) return_type: IncanType,
+    pub(crate) locals: Vec<bir::LocalDecl>,
+    pub(crate) scopes: Vec<bir::ScopeInfo>,
+    pub(crate) block: Arc<bir::Block>,
+    pub(crate) callable_representation: Option<bir::CallableRepresentation>,
+}
+
+impl DecoratorApplication {
+    /// Separate the application from an initializer, whose other fields are its original's.
+    pub(crate) fn of(initializer: &bir::Body) -> Self {
+        Self {
+            return_type: initializer.return_type.clone(),
+            locals: initializer.locals.clone(),
+            scopes: initializer.scopes.clone(),
+            block: Arc::clone(&initializer.block),
+            callable_representation: initializer.callable_representation.clone(),
+        }
+    }
+
+    /// Complete the replacement initializer of this original declaration.
+    pub(crate) fn initializer(self, original: &bir::Body) -> bir::Body {
+        let mut body = original.clone();
+        body.return_type = self.return_type;
+        // Applying decorators initializes a callable value synchronously even when the original callable constructs a
+        // future. Async-ness belongs only to the separately retained original body.
+        body.is_async = false;
+        body.locals = self.locals;
+        body.params.clear();
+        body.param_locals.clear();
+        body.scopes = self.scopes;
+        body.block = self.block;
+        body.callable_representation = self.callable_representation;
+        body
+    }
+}
+
+/// Declare the storage a replacement initializes, under its original declaration's identity.
+pub(crate) fn replacement_storage(original: &bir::Body, initializer: bir::Body) -> Option<bir::StaticDeclaration> {
+    Some(bir::StaticDeclaration {
+        canonical: original.canonical.clone()?,
+        ty: initializer.return_type.clone(),
+        initial: bir::StaticInitializer::Computed(Box::new(initializer)),
+    })
+}
 
 /// Admit a checked, nongeneric nominal method chain whose passing signature has unchanged inputs.
 pub(super) fn supports_method(method: &ast::MethodDecl, owner: &str, type_info: &TypeCheckInfo) -> bool {
@@ -54,7 +106,7 @@ pub(super) fn planned_type(ty: IncanType, type_info: &TypeCheckInfo) -> IncanTyp
         let replacements = match slot.role {
             MethodDecoratorReceiverRole::Decorator => vec![accepted, Some(result)],
             MethodDecoratorReceiverRole::Factory => {
-                if let IncanType::Function { params, return_type } = &result {
+                if let IncanType::Function { params, return_type } = result.callable_view_signature() {
                     vec![params.first().map(|param| param.ty.clone()), Some(*return_type.clone())]
                 } else {
                     Vec::new()
@@ -73,28 +125,37 @@ pub(super) fn planned_type(ty: IncanType, type_info: &TypeCheckInfo) -> IncanTyp
     apply_shared_shapes(ty, &shapes)
 }
 
-/// Rewrite a planned callable shape once, including the callable shapes nested in factory results.
-fn apply_shared_shapes(mut ty: IncanType, shapes: &[IncanType]) -> IncanType {
-    if shapes.contains(&ty) {
-        return shared_callable_receiver(ty);
-    }
-    if let IncanType::Function { params, return_type } = &mut ty {
-        for parameter in params {
-            parameter.ty = apply_shared_shapes(parameter.ty.clone(), shapes);
+/// Project the receiver-passing contract inside a checked legacy decorator chain. The chain may only return a
+/// declared replacement or the original callable, so those positions keep function-item storage. Other callable
+/// positions keep their checked storage and the source-level `Callable` annotation remains authoritative.
+fn apply_shared_shapes(ty: IncanType, shapes: &[IncanType]) -> IncanType {
+    let signature = ty.callable_view_signature();
+    let IncanType::Function { params, return_type } = signature else {
+        return ty;
+    };
+    if shapes.iter().any(|shape| shape.callable_view_signature() == signature) {
+        let mut params = params.clone();
+        if let Some(receiver) = params.first_mut() {
+            receiver.ty = IncanType::Ref(Box::new(receiver.ty.clone()));
         }
-        **return_type = apply_shared_shapes(*return_type.clone(), shapes);
+        return IncanType::Function {
+            params,
+            return_type: return_type.clone(),
+        };
     }
-    ty
-}
-
-/// Replace the first input of a proven shared callable shape with its passing reference.
-fn shared_callable_receiver(mut shape: IncanType) -> IncanType {
-    if let IncanType::Function { params, .. } = &mut shape
-        && let Some(receiver) = params.first_mut()
-    {
-        receiver.ty = IncanType::Ref(Box::new(receiver.ty.clone()));
+    let new_result = apply_shared_shapes((**return_type).clone(), shapes);
+    let mut new_params = params.clone();
+    for parameter in &mut new_params {
+        parameter.ty = apply_shared_shapes(parameter.ty.clone(), shapes);
     }
-    shape
+    if new_params == *params && new_result == **return_type {
+        ty
+    } else {
+        IncanType::Function {
+            params: new_params,
+            return_type: Box::new(new_result),
+        }
+    }
 }
 
 /// Admit checked source callables with an initializer template per generic instantiation, including signatures using
@@ -263,14 +324,12 @@ fn retain_binding(
     retained: &mut Vec<bir::DecoratedBinding>,
     statics: &mut Vec<bir::StaticDeclaration>,
 ) {
-    let Some(canonical) = body.canonical.clone() else {
+    if body.canonical.is_none() {
         return;
-    };
+    }
     let initializer = initializer(decorators, span, facts, body, &original_ty, &ty);
-    let replacement = bir::StaticDeclaration {
-        canonical,
-        ty,
-        initial: bir::StaticInitializer::Computed(Box::new(initializer)),
+    let Some(replacement) = replacement_storage(body, initializer) else {
+        return;
     };
     let original_body = body.clone();
     if let Some(wrapper) = wrapper(&original_body, &replacement) {
@@ -363,34 +422,52 @@ fn initializer(
         else {
             break;
         };
-        value = replacement;
+        if !builder
+            .type_info
+            .declarations
+            .body_ir_decorator_identity_results
+            .contains(&decorator.span)
+        {
+            value = replacement;
+        }
     }
 
     // ---- Context: the completed once-initialized replacement frame ----
+    let returned_type = match &value {
+        bir::Operand::Place(operand) if operand.place.projection.is_empty() => operand
+            .place
+            .local_id()
+            .and_then(|local| builder.locals.get(local.index()))
+            .map(|local| &local.ty)
+            .filter(|ty| {
+                matches!(ty, IncanType::Generic { .. })
+                    && matches!(ty.callable_view_signature(), IncanType::Function { .. })
+            }),
+        _ => None,
+    };
+    let return_type = returned_type.unwrap_or(replacement_ty).clone();
     statements.push(bir::Statement {
         kind: bir::StatementKind::Return { value: Some(value) },
         span: hir_span(span),
     });
-    let mut body = original.clone();
-    body.return_type = replacement_ty.clone();
-    // Applying decorators initializes a callable value synchronously even when the original callable constructs a
-    // future. Async-ness belongs only to the separately retained original body.
-    body.is_async = false;
-    body.locals = builder.locals;
-    body.params.clear();
-    body.param_locals.clear();
-    body.scopes = builder.scopes;
-    body.block = bir::Block {
-        scope,
-        stmts: statements,
-    };
-    body.callable_representation = Some(bir::CallableRepresentation {
-        function_pointer_locals: builder.function_pointer_locals,
-        closure_holding_locals: Vec::new(),
-        closure_holding_parameters: Vec::new(),
-        closure_holding_return: false,
-    });
-    body
+    DecoratorApplication {
+        return_type,
+        locals: builder.locals,
+        scopes: builder.scopes,
+        block: bir::Block {
+            scope,
+            stmts: statements,
+        }
+        .into(),
+        callable_representation: Some(bir::CallableRepresentation {
+            callable_result_dependency: Default::default(),
+            function_pointer_locals: builder.function_pointer_locals,
+            closure_holding_locals: Vec::new(),
+            closure_holding_parameters: Vec::new(),
+            closure_holding_return: false,
+        }),
+    }
+    .initializer(original)
 }
 
 /// Lower one validated decorator application, preserving a named refusal for any missing expression or signature.
@@ -424,7 +501,8 @@ fn lower_application(
         builder.type_overrides.insert(decorator.span, builder.checked_type(&ty));
     }
     let callable = builder.lower_expr_to_operand(&path, scope, statements);
-    let IncanType::Function { return_type, .. } = builder.resolve_ty(decorator.span) else {
+    let callable_type = builder.resolve_ty(decorator.span);
+    let IncanType::Function { return_type, .. } = callable_type.callable_view_signature() else {
         builder.push_unsupported_stmt(
             "decorator callable signature".to_string(),
             hir_span(decorator.span),
@@ -432,6 +510,12 @@ fn lower_application(
         );
         return None;
     };
+    let mut result_type = return_type.as_ref().clone();
+    if !decorator.node.is_call {
+        builder
+            .lowering_facts
+            .retain_stored_return(builder.type_info.resolved_identity(decorator.span), &mut result_type);
+    }
     let bir::Operand::Place(operand) = callable else {
         builder.push_unsupported_stmt(
             "decorator callable value".to_string(),
@@ -449,7 +533,7 @@ fn lower_application(
     Some(builder.push_call_temp(
         callee,
         fixed_elements(vec![value]),
-        *return_type,
+        result_type,
         scope,
         hir_span(decorator.span),
         false,
@@ -520,8 +604,8 @@ fn forwarded_arguments(body: &bir::Body) -> Vec<bir::Operand> {
 }
 
 /// Build the visible callable with the final checked signature; every invocation reads the initialized replacement.
-fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option<bir::Body> {
-    let IncanType::Function { params, return_type } = &replacement.ty else {
+pub(crate) fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option<bir::Body> {
+    let IncanType::Function { params, return_type } = replacement.ty.callable_view_signature() else {
         return None;
     };
     if params.len() != original.params.len() {
@@ -555,6 +639,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
         name: None,
         identity: None,
         ty: replacement.ty.clone(),
+        inferred_loan: false,
         origin: bir::LocalOrigin::Temporary,
         scope,
         span: body.span,
@@ -565,6 +650,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
         name: None,
         identity: None,
         ty: body.return_type.clone(),
+        inferred_loan: false,
         origin: bir::LocalOrigin::Temporary,
         scope,
         span: body.span,
@@ -576,9 +662,14 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
     };
     let argument_values = forwarded_arguments(&body);
     let stmts = wrapper_statements(&body, callable, result, global, argument_values);
-    body.block = bir::Block { scope, stmts };
+    body.block = bir::Block { scope, stmts }.into();
     body.callable_representation = Some(bir::CallableRepresentation {
-        function_pointer_locals: vec![callable],
+        callable_result_dependency: Default::default(),
+        function_pointer_locals: if matches!(&replacement.ty, IncanType::Function { .. }) {
+            vec![callable]
+        } else {
+            Vec::new()
+        },
         closure_holding_locals: Vec::new(),
         closure_holding_parameters: Vec::new(),
         closure_holding_return: false,

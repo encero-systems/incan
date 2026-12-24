@@ -6,17 +6,23 @@ use super::{
     Arc, CanonicalSymbolId, Declaration, DependencyMemberReexport, ExportedSymbol, FunctionOverloadInfo, HashMap,
     ImportPath, ModuleDependencyInterface, Program, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol,
     SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, identity_owned_by, ownership_contracts, provider_input_contract,
-    provider_transitive_semantics,
+    provider_layouts,
 };
 #[cfg(test)]
 use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
-use crate::typechecker::PUBLIC_LIBRARY_NAMESPACE;
-use incan_semantics_core::SemanticRegistryValue;
+use crate::typechecker::nominal_names::DeclarationScope;
+use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 
+mod declarations;
 mod member_identities;
+mod registry_subjects;
 mod wire;
+use declarations::{
+    OVERLOAD_KEY_SEPARATOR, declaration_identity_keys, declared_identity, namespace_declaration_name,
+    namespace_declaration_span, namespace_declaration_symbol, namespace_exports, namespace_numeric_const,
+};
 use member_identities::NamespaceMemberIdentities;
 pub use wire::executable_frames;
 pub use wire::{
@@ -24,7 +30,18 @@ pub use wire::{
     executable_scope_value, restore_executable_body_value, restore_executable_module_value,
     restore_executable_scope_value, to_atom, to_cell,
 };
-pub(crate) use wire::{Project as CheckedCellProjection, callable_fields as callable_projection};
+pub(crate) use wire::{
+    Project as CheckedCellProjection, callable_fields as callable_projection, contract_projection, install_projection,
+    source_span_field_ids,
+};
+
+/// The restored declaration frontier used to assemble one installable namespace.
+struct RestoredDeclarations {
+    symbols: HashMap<String, SymbolKind>,
+    reexports: HashMap<String, DependencyMemberReexport>,
+    registry_consts: HashMap<CanonicalSymbolId, Result<SemanticRegistryValue, String>>,
+    symbol_rows: Vec<(Symbol, Option<CanonicalSymbolId>)>,
+}
 
 /// Durable checked surface of one editable source namespace.
 ///
@@ -49,12 +66,16 @@ pub struct CheckedNamespaceInterface {
         CanonicalSymbolId,
         Vec<Option<ownership_contracts::defaults::DefaultValue>>,
     )>,
-    nominal_scope: Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>,
+    /// What its private nominal declarations store, by carrier key.
+    private_borrows: Arc<std::collections::BTreeMap<String, crate::ownership_metadata::StoredBorrows>>,
+    nominal_scope: incan_semantics_core::body_ir::SharedIdentities,
     /// Keys in the lexical scope the completed provider actually admitted for consumer Body IR.
     provider_carriers: Option<Vec<String>>,
     compiled_libraries: BTreeSet<String>,
     compiled_providers: Vec<LoafIdentity>,
     compiled_types: BTreeMap<String, NamespaceCompiledType>,
+    /// Allowed subject kinds of checked public registry statics, in binding order. The API owns their static types.
+    registry_subjects: Vec<(String, Vec<SemanticRegistrySubjectKind>)>,
 }
 
 /// One checked binding into the compiled Loaf environment already admitted by the unit.
@@ -71,7 +92,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 11;
+    pub const SCHEMA: u32 = 15;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -103,7 +124,7 @@ impl CheckedNamespaceInterface {
         }) {
             return Ok(None);
         }
-        let mut api = crate::api_metadata::collect_checked_api_metadata(program, checker, module_path.to_vec());
+        let mut api = crate::api_metadata::collect_checked_namespace_api(program, checker, module_path.to_vec());
         api.declarations.retain(
             |declaration| !matches!(declaration, crate::api_metadata::ApiDeclaration::Alias(alias) if !alias.is_public),
         );
@@ -147,13 +168,7 @@ impl CheckedNamespaceInterface {
                 }
             }
         }
-        let mut nominal_scope = checker.type_info().declarations.named_type_identities.clone();
-        for (name, identity) in &checker.type_info().declarations.body_ir_native_type_identities {
-            nominal_scope.entry(name.clone()).or_insert_with(|| identity.clone());
-            if let Some(key) = incan_semantics_core::body_ir::nominal_carrier_key(identity) {
-                nominal_scope.entry(key).or_insert_with(|| identity.clone());
-            }
-        }
+        let nominal_scope = Self::capture_nominal_scope(checker);
         let mut constructor_defaults: Vec<_> = checker
             .constructor_defaults
             .0
@@ -162,12 +177,22 @@ impl CheckedNamespaceInterface {
             .map(|(owner, fields)| (owner.clone(), fields.clone()))
             .collect();
         constructor_defaults.sort_by(|(left, _), (right, _)| left.cmp(right));
-        let compiled_libraries = checker.cached_pub_libraries.iter().cloned().collect();
+        let compiled_libraries = checker.cached_pub_libraries.keys().cloned().collect();
         let (compiled_providers, compiled_types) =
             Self::capture_compiled_types(checker, &nominal_scope).map_err(CheckedNamespaceError::Invalid)?;
+        let mut registry_subjects: Vec<_> = checker
+            .type_info()
+            .registry
+            .definitions
+            .iter()
+            .filter(|(_, definition)| definition.is_public)
+            .map(|(name, definition)| (name.clone(), definition.subjects.clone()))
+            .collect();
+        registry_subjects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         let retained = Self {
             schema: Self::SCHEMA,
             constructor_defaults,
+            private_borrows: Arc::clone(&checker.private_storage.own),
             module_name: module_name.to_owned(),
             module_path: module_path.to_vec(),
             api,
@@ -178,6 +203,7 @@ impl CheckedNamespaceInterface {
             compiled_libraries,
             compiled_providers,
             compiled_types,
+            registry_subjects,
         };
         // A partial ownership projection cannot replace the ordinary provider. Compare the projected contracts
         // with the completed source check before this namespace is made available for future builds.
@@ -190,6 +216,22 @@ impl CheckedNamespaceInterface {
             }
         }
         Ok(projected.is_empty().then_some(retained))
+    }
+
+    /// Share checked lexical bindings and add only missing native nominal names, preserving lexical precedence.
+    fn capture_nominal_scope(checker: &TypeChecker) -> incan_semantics_core::body_ir::IdentityScope {
+        let mut nominal_scope = checker.type_info().declarations.named_type_identities.clone();
+        for (name, identity) in &checker.type_info().declarations.body_ir_native_type_identities {
+            if !nominal_scope.contains_key(name) {
+                nominal_scope.insert(name.clone(), identity.clone());
+            }
+            if let Some(key) = incan_semantics_core::body_ir::nominal_carrier_key(identity) {
+                if !nominal_scope.contains_key(&key) {
+                    nominal_scope.insert(key, identity.clone());
+                }
+            }
+        }
+        nominal_scope
     }
 
     /// Use the declaration interface chosen by ordinary dependency checking, including an import component's
@@ -220,12 +262,12 @@ impl CheckedNamespaceInterface {
     /// Keep exact provider identities once per namespace and refer to the existing canonical scope where possible.
     fn capture_compiled_types(
         checker: &TypeChecker,
-        scope: &BTreeMap<String, CanonicalSymbolId>,
+        scope: &incan_semantics_core::body_ir::IdentityScope,
     ) -> Result<(Vec<LoafIdentity>, BTreeMap<String, NamespaceCompiledType>), String> {
         let providers: BTreeSet<_> = checker
             .public_library_type_identities
-            .values()
-            .filter_map(|identity| identity.selected_provider.as_ref())
+            .own_rows()
+            .filter_map(|(_, identity)| identity.selected_provider.as_ref())
             .collect();
         let positions = providers
             .iter()
@@ -239,7 +281,7 @@ impl CheckedNamespaceInterface {
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         let bindings = checker
             .public_library_type_identities
-            .iter()
+            .own_rows()
             .map(|(name, identity)| {
                 let scope_binding = scope
                     .get(name)
@@ -370,13 +412,79 @@ impl CheckedNamespaceInterface {
         self.validate()?;
         let mut converter = TypeChecker::new();
         let foreign_aliases = checked_namespace_foreign_nominal_remapping(&self.api);
+        let keys = declaration_identity_keys(&self.api.declarations);
+        let RestoredDeclarations {
+            symbols,
+            reexports,
+            registry_consts,
+            symbol_rows,
+        } = self.restore_declared_symbols(&mut converter, &foreign_aliases, &keys)?;
+        let (exports, mut identities) = self.exports_and_identities(&keys);
+        identities.retain(|name, _| !reexports.contains_key(name));
+        self.retain_interface_nominal_scope(&mut converter, &symbols, &identities)?;
+        let layouts = provider_layouts(&symbols, &identities);
+        let registry_definitions = self.restore_registry_definitions(&symbols)?;
+        let symbols = Arc::new(symbols);
+        let identities = Arc::new(identities);
+        let interface = ModuleDependencyInterface {
+            module_name: self.module_name.clone(),
+            module_path: self.module_path.clone(),
+            public_only: true,
+            exports: Arc::from(exports),
+            member_symbols: Arc::clone(&symbols),
+            member_type_aliases: Arc::default(),
+            registry_definitions,
+            registry_consts: Arc::new(registry_consts),
+            const_witnesses: Arc::default(),
+            member_keys: Arc::new(
+                self.members
+                    .values()
+                    .flat_map(|members| members.method_keys.iter().cloned())
+                    .collect(),
+            ),
+            member_partial_projections: Arc::default(),
+            direct_member_symbols: symbols,
+            direct_member_type_aliases: Arc::default(),
+            direct_member_identities: identities,
+            nominal_type_param_bounds: std::mem::take(&mut converter.nominal_type_param_bounds),
+            declaration_nominal_scopes: Arc::new(std::mem::take(&mut converter.declaration_nominal_scopes)),
+            retained_nominal_carriers: Arc::new(std::mem::take(&mut converter.retained_nominal_carriers)),
+            declaration_callables: Arc::new(std::mem::take(&mut converter.declaration_callables)),
+            input_contracts: Arc::new(self.projected_input_contracts()?),
+            // This branch already recovered the same facts in each projected API method.
+            method_read_decorators: None,
+            constructor_defaults: Arc::new(self.constructor_defaults.iter().cloned().collect()),
+            private_borrows: Arc::clone(&self.private_borrows),
+            member_reexports: Arc::new(reexports),
+            body_ir_pub_reexports: Arc::default(),
+            direct_member_partial_projections: Arc::default(),
+            derivable_modules: Arc::default(),
+            derivable_trait_identities: Arc::default(),
+            module_traits: Arc::default(),
+            trait_rust_derive_paths: Arc::default(),
+            transitive_public_types: Arc::new(layouts.types),
+            transitive_public_traits: Arc::new(layouts.traits),
+            compiled_libraries: self.compiled_libraries.iter().cloned().collect(),
+            public_library_type_identities: Arc::new(self.restore_compiled_types()?),
+            symbol_rows: Arc::from(symbol_rows),
+            state: Default::default(),
+        };
+        Ok(Arc::new(interface))
+    }
+
+    /// Restore checked declaration rows in source order. Unmaterialized aliases retain their exact facade links.
+    fn restore_declared_symbols(
+        &self,
+        converter: &mut TypeChecker,
+        foreign_aliases: &HashMap<String, String>,
+        keys: &[String],
+    ) -> Result<RestoredDeclarations, String> {
         let mut symbols = HashMap::new();
         let mut reexports = HashMap::new();
         let mut registry_consts = HashMap::new();
         let mut symbol_rows = Vec::new();
-        let keys = declaration_identity_keys(&self.api.declarations);
-        let mut overload_sets = self.overload_sets(&mut converter, &foreign_aliases, &keys)?;
-        for (declaration, key) in self.api.declarations.iter().zip(&keys) {
+        let mut overload_sets = self.overload_sets(converter, foreign_aliases, keys)?;
+        for (declaration, key) in self.api.declarations.iter().zip(keys) {
             let name = namespace_declaration_name(declaration)
                 .ok_or("checked namespace interface contains an unsupported declaration")?;
             // An overload set is installed once, where its first member is declared, as the checker declared it.
@@ -402,7 +510,7 @@ impl CheckedNamespaceInterface {
                 .get(key)
                 .ok_or_else(|| format!("checked namespace declaration `{name}` has no identity"))?
                 .clone();
-            let kind = namespace_declaration_symbol(&mut converter, declaration, &identity);
+            let kind = namespace_declaration_symbol(converter, declaration, &identity);
             let Some(mut kind) = kind else {
                 let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
                     return Err(format!("checked namespace declaration `{name}` has no semantic symbol"));
@@ -421,7 +529,7 @@ impl CheckedNamespaceInterface {
                 );
                 continue;
             };
-            converter.remap_checked_namespace_aliases(&mut kind, &self.nominal_scope, &foreign_aliases);
+            converter.remap_checked_namespace_aliases(&mut kind, &self.nominal_scope, foreign_aliases);
             if let Some(members) = self.members.get(name) {
                 members.restore(&mut kind, declaration);
             }
@@ -440,53 +548,12 @@ impl CheckedNamespaceInterface {
                 Some(identity),
             ));
         }
-        let (exports, mut identities) = self.exports_and_identities(&keys);
-        identities.retain(|name, _| !reexports.contains_key(name));
-        self.retain_interface_nominal_scope(&mut converter, &symbols, &identities);
-        let (transitive_public_types, transitive_public_traits) = provider_transitive_semantics(&symbols, &identities);
-        let symbols = Arc::new(symbols);
-        let identities = Arc::new(identities);
-        let interface = ModuleDependencyInterface {
-            module_name: self.module_name.clone(),
-            module_path: self.module_path.clone(),
-            public_only: true,
-            exports: Arc::from(exports),
-            member_symbols: Arc::clone(&symbols),
-            member_type_aliases: Arc::default(),
-            registry_definitions: None,
-            registry_consts: Arc::new(registry_consts),
-            const_witnesses: Arc::default(),
-            member_keys: Arc::new(
-                self.members
-                    .values()
-                    .flat_map(|members| members.method_keys.iter().cloned())
-                    .collect(),
-            ),
-            member_partial_projections: Arc::default(),
-            direct_member_symbols: symbols,
-            direct_member_type_aliases: Arc::default(),
-            direct_member_identities: identities,
-            nominal_type_param_bounds: std::mem::take(&mut converter.nominal_type_param_bounds),
-            declaration_nominal_scopes: Arc::new(std::mem::take(&mut converter.declaration_nominal_scopes)),
-            retained_nominal_carriers: Arc::new(std::mem::take(&mut converter.retained_nominal_carriers)),
-            declaration_callables: Arc::new(std::mem::take(&mut converter.declaration_callables)),
-            input_contracts: Arc::new(self.projected_input_contracts()?),
-            constructor_defaults: Arc::new(self.constructor_defaults.iter().cloned().collect()),
-            member_reexports: Arc::new(reexports),
-            body_ir_pub_reexports: Arc::default(),
-            direct_member_partial_projections: Arc::default(),
-            derivable_modules: Arc::default(),
-            derivable_trait_identities: Arc::default(),
-            module_traits: Arc::default(),
-            trait_rust_derive_paths: Arc::default(),
-            transitive_public_types: Arc::new(transitive_public_types),
-            transitive_public_traits: Arc::new(transitive_public_traits),
-            compiled_libraries: self.compiled_libraries.iter().cloned().collect(),
-            public_library_type_identities: Arc::new(self.restore_compiled_types()?),
-            symbol_rows: Arc::from(symbol_rows),
-            snapshot: std::sync::OnceLock::new(),
-        };
-        Ok(Arc::new(interface))
+        Ok(RestoredDeclarations {
+            symbols,
+            reexports,
+            registry_consts,
+            symbol_rows,
+        })
     }
 
     /// The names the interface exports and the identity of each single declaration. Every member of an overload set
@@ -513,24 +580,29 @@ impl CheckedNamespaceInterface {
     }
 
     /// Retain the nominal scopes of the installed declarations, and the provider's carriers: its recorded carrier
-    /// keys, or, for a direct in-memory projection, the provider's own admitted declarations.
+    /// keys, or, for a direct in-memory projection, the provider's own admitted declarations. Reject a recorded carrier
+    /// that has no binding before admitting incomplete namespace evidence.
     fn retain_interface_nominal_scope(
         &self,
         converter: &mut TypeChecker,
         symbols: &HashMap<String, SymbolKind>,
         identities: &HashMap<String, CanonicalSymbolId>,
-    ) {
+    ) -> Result<(), String> {
         let nominal_scope = &self.nominal_scope;
+        let shared = Arc::new(DeclarationScope::Published(Arc::clone(nominal_scope)));
         let mut retained_scope = false;
         for (name, kind) in symbols {
             if let Some(identity) = identities.get(name) {
-                retained_scope |= converter.retain_declaration_nominal_scope(identity, kind, nominal_scope);
+                retained_scope |= converter.retain_declaration_nominal_scope(identity, kind, &shared);
             }
         }
         if let Some(keys) = &self.provider_carriers {
-            converter
-                .retained_nominal_carriers
-                .extend(keys.iter().map(|key| (nominal_scope[key].clone(), key.clone())));
+            for key in keys {
+                let identity = nominal_scope
+                    .get(key)
+                    .ok_or("checked namespace has no recorded carrier binding")?;
+                converter.admit_nominal_carrier(identity, key);
+            }
         } else if retained_scope {
             converter.retain_nominal_scope_carriers(
                 nominal_scope
@@ -538,6 +610,7 @@ impl CheckedNamespaceInterface {
                     .filter(|identity| identity_owned_by(identity, &self.module_path)),
             );
         }
+        Ok(())
     }
 
     /// Rebuild each overload set the checker declared, by name: every member with its own identity, its declared
@@ -736,191 +809,6 @@ fn checked_namespace_foreign_nominal_remapping(
     remapping
 }
 
-/// Project a provider's evaluated numeric constant into the existing structural const table.
-fn namespace_numeric_const(declaration: &crate::api_metadata::ApiDeclaration) -> Option<SemanticRegistryValue> {
-    use crate::api_metadata::{ApiDeclaration, SafeMetadataValue};
-    let ApiDeclaration::Const(item) = declaration else {
-        return None;
-    };
-    match item.value.as_ref()? {
-        SafeMetadataValue::Int(value) => crate::typechecker::ConstValue::Int(*value).registry_numeric_value(),
-        SafeMetadataValue::Float(value) => crate::typechecker::ConstValue::Float(*value).registry_numeric_value(),
-        _ => None,
-    }
-}
-
-/// Return the declaration spelling shared by the frozen API row, symbol table and stable identity map.
-fn namespace_declaration_name(declaration: &crate::api_metadata::ApiDeclaration) -> Option<&str> {
-    match declaration {
-        crate::api_metadata::ApiDeclaration::Function(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Model(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Class(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Trait(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Enum(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Newtype(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::TypeAlias(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Const(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Static(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Alias(item) => Some(&item.name),
-        crate::api_metadata::ApiDeclaration::Partial(item) => Some(&item.name),
-    }
-}
-
-/// Separates an overload's name from its position among its set in an identity key; no declaration name contains it.
-const OVERLOAD_KEY_SEPARATOR: char = '#';
-
-/// The identity key of each API declaration, in declaration order: its name, or for each function of a spelling two
-/// or more functions declare, the name and the function's position among them.
-fn declaration_identity_keys(declarations: &[crate::api_metadata::ApiDeclaration]) -> Vec<String> {
-    use crate::api_metadata::ApiDeclaration;
-    let mut functions = HashMap::<&str, usize>::new();
-    for declaration in declarations {
-        if let ApiDeclaration::Function(function) = declaration {
-            *functions.entry(function.name.as_str()).or_default() += 1;
-        }
-    }
-    let mut positions = HashMap::<&str, usize>::new();
-    declarations
-        .iter()
-        .map(|declaration| match declaration {
-            ApiDeclaration::Function(function)
-                if functions.get(function.name.as_str()).is_some_and(|count| *count > 1) =>
-            {
-                let position = positions.entry(function.name.as_str()).or_default();
-                let key = format!("{}{OVERLOAD_KEY_SEPARATOR}{position}", function.name);
-                *position += 1;
-                key
-            }
-            _ => declaration.name().to_owned(),
-        })
-        .collect()
-}
-
-/// The canonical identity the checker declared for one API declaration under its identity `key`: the symbol's own,
-/// or for a member of an overload set, the overload declared at the declaration's span. An imported overload keeps no
-/// span here, so its position in the set finds it, and a re-export of the whole set is named by its first member. A
-/// member without an identity is refused.
-fn declared_identity(
-    checker: &TypeChecker,
-    symbol_id: crate::symbols::SymbolId,
-    declaration: &crate::api_metadata::ApiDeclaration,
-    key: &str,
-) -> Result<CanonicalSymbolId, String> {
-    let name = declaration.name();
-    if let Some(Symbol {
-        kind: SymbolKind::FunctionOverloads(overloads),
-        ..
-    }) = checker.symbols.get(symbol_id)
-    {
-        let span = namespace_declaration_span(declaration);
-        let position = key
-            .rsplit_once(OVERLOAD_KEY_SEPARATOR)
-            .and_then(|(_, position)| position.parse::<usize>().ok());
-        let reexport = matches!(declaration, crate::api_metadata::ApiDeclaration::Alias(_));
-        let overload = overloads
-            .iter()
-            .find(|overload| overload.span == span)
-            .or_else(|| position.and_then(|position| overloads.get(position)))
-            .or_else(|| if reexport { overloads.first() } else { None })
-            .ok_or_else(|| format!("checked namespace overload `{name}` has no checked member at its declaration"))?;
-        return overload
-            .identity
-            .clone()
-            .ok_or_else(|| format!("checked namespace overload `{name}` has no canonical identity"));
-    }
-    checker
-        .symbols
-        .identity_of(symbol_id)
-        .cloned()
-        .ok_or_else(|| format!("checked namespace declaration `{name}` has no canonical identity"))
-}
-
-/// Return the checked source anchor shared by every currently supported namespace declaration.
-fn namespace_declaration_span(declaration: &crate::api_metadata::ApiDeclaration) -> crate::ast::Span {
-    match declaration {
-        crate::api_metadata::ApiDeclaration::Function(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Model(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Class(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Trait(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Enum(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Newtype(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::TypeAlias(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Const(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Static(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Alias(item) => item.anchor.span,
-        crate::api_metadata::ApiDeclaration::Partial(item) => item.anchor.span,
-    }
-}
-
-/// Materialize declarations owned by this namespace. A Loaf callable alias keeps its checked link so consumers
-/// bind the current publication using the same dependency member resolver as source collection.
-fn namespace_declaration_symbol(
-    converter: &mut TypeChecker,
-    declaration: &crate::api_metadata::ApiDeclaration,
-    identity: &CanonicalSymbolId,
-) -> Option<SymbolKind> {
-    if let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration
-        && identity.kind == SemanticSourceTargetKind::Function
-        && alias
-            .target_path
-            .first()
-            .is_some_and(|root| root == PUBLIC_LIBRARY_NAMESPACE)
-    {
-        return None;
-    }
-    namespace_rust_import(declaration, identity)
-        .or_else(|| converter.symbol_kind_from_api_declaration(None, declaration))
-}
-
-/// Restore a public Rust import from its checked alias and existing canonical item identity.
-/// The consumer's Rust metadata remains the authority for the item's callable and layout contracts.
-fn namespace_rust_import(
-    declaration: &crate::api_metadata::ApiDeclaration,
-    identity: &CanonicalSymbolId,
-) -> Option<SymbolKind> {
-    let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
-        return None;
-    };
-    if !alias.is_public
-        || alias.target_path.first().map(String::as_str) != Some(incan_lang::lang::decorators::RUST_NAMESPACE)
-        || identity.kind != SemanticSourceTargetKind::RustItem
-    {
-        return None;
-    }
-    let SymbolOrigin::RustCrate(path) = &identity.origin else {
-        return None;
-    };
-    let crate_name = path.first()?.clone();
-    Some(SymbolKind::RustItem(crate::symbols::RustItemInfo {
-        crate_name,
-        path: path.join("::"),
-        binding: crate::symbols::RustImportBindingKind::FromImport,
-        metadata: None,
-    }))
-}
-
-/// Project one supported frozen API row into the source module's public export table.
-fn namespace_exports(declaration: &crate::api_metadata::ApiDeclaration) -> Vec<ExportedSymbol> {
-    match declaration {
-        crate::api_metadata::ApiDeclaration::Function(item) => vec![ExportedSymbol::Function(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Model(item) => vec![ExportedSymbol::Type(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Class(item) => vec![ExportedSymbol::Type(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Trait(item) => vec![ExportedSymbol::Trait(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Enum(item) => std::iter::once(ExportedSymbol::Type(item.name.clone()))
-            .chain(item.variants.iter().map(|variant| ExportedSymbol::Variant {
-                enum_name: item.name.clone(),
-                variant_name: variant.name.clone(),
-            }))
-            .collect(),
-        crate::api_metadata::ApiDeclaration::Newtype(item) => vec![ExportedSymbol::Type(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::TypeAlias(item) => vec![ExportedSymbol::Type(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Const(item) => vec![ExportedSymbol::Const(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Static(item) => vec![ExportedSymbol::Static(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Alias(item) => vec![ExportedSymbol::Reexported(item.name.clone())],
-        crate::api_metadata::ApiDeclaration::Partial(item) => vec![ExportedSymbol::Function(item.name.clone())],
-    }
-}
-
 #[cfg(test)]
 mod import_refusals;
 
@@ -964,7 +852,29 @@ mod tests {
     /// A retained editable interface must install the same nominal ownership tables used by ordinary dependencies.
     #[test]
     fn installable_retains_nominal_scopes_carriers_and_layouts() -> Result<(), String> {
-        let source = "@requires(quantity: int)\npub trait Counted:\n    def count(self) -> int:\n        return self.quantity\n\npub model Order with Counted:\n    pub quantity: int\n    pub unit_price: float = 1.0 + 2.0\n\npub def total(order: Order, factor: float = 2.0 + 1.0) -> float:\n    return float(order.quantity) * order.unit_price * factor\n";
+        let source = concat!(
+            "@requires(quantity: int)\n",
+            "pub trait Counted:\n",
+            "    def count(self) -> int:\n",
+            "        return self.quantity\n",
+            "\n",
+            "pub model Order with Counted:\n",
+            "    pub quantity: int\n",
+            "    pub unit_price: float = 1.0 + 2.0\n",
+            "\n",
+            "static COUNT: int = 17\n",
+            "static SAVED: Order = Order(quantity=2, unit_price=3.0)\n",
+            "\n",
+            "pub def total(order: Order, factor: float = 2.0 + 1.0) -> float:\n",
+            "    return float(order.quantity) * order.unit_price * factor\n",
+            "\n",
+            "def decorate[F](func: F) -> F:\n",
+            "    return func\n",
+            "\n",
+            "@decorate\n",
+            "def saved[T](value: T) -> Order:\n",
+            "    return SAVED\n",
+        );
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let module_path = vec!["domain".to_string()];
@@ -982,8 +892,9 @@ mod tests {
             incan_semantics_core::HirSourceSpan::new(1, 9).with_expansion(Some([11; 32])),
         );
         Arc::make_mut(&mut retained.nominal_scope).insert("PrivateState".into(), external.clone());
-        let reopened_scope = restore_executable_scope_value(executable_scope_value(&retained.nominal_scope))?;
-        assert_eq!(reopened_scope, retained.nominal_scope);
+        let checked_scope = Arc::clone(&retained.nominal_scope);
+        let reopened_scope = restore_executable_scope_value(executable_scope_value(&checked_scope))?;
+        assert_eq!(reopened_scope, checked_scope);
         let providers = crate::body_ir::ProviderOperationCatalog::new();
         let expected = crate::body_ir::build_body_ir_module(
             &program,
@@ -995,6 +906,7 @@ mod tests {
                 registry_package: None,
                 library_package: None,
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             },
         );
         wire::verify_executable_codec(expected)?;
@@ -1137,7 +1049,7 @@ mod tests {
             .declarations
             .named_type_identities
             .insert("Packet".into(), owner);
-        checker.cached_pub_libraries.insert("compiled".into());
+        checker.cached_pub_libraries.insert("compiled".into(), ());
         let proof = CheckedNamespaceInterface::from_checked("facade", &path, &program, &checker)?
             .ok_or("facade namespace was not captured")?;
         assert!(proof.compiled_types["Packet"].scope_binding);

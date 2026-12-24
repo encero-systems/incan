@@ -176,6 +176,10 @@ pub mod rust {
     pub const RUNTIME_FN_ONCE: &str = "incan_std_primitives::task::RuntimeFnOnce";
     /// Compatibility path retained by the higher-level async Rust facet.
     pub const LEGACY_RUNTIME_FN_ONCE: &str = "incan_std_async::task::RuntimeFnOnce";
+    /// The winner-callback bridge of a race arm.
+    pub const RUNTIME_RACE_CALLBACK: &str = "incan_std_primitives::race::RuntimeRaceCallback";
+    /// Compatibility path retained by the higher-level async Rust facet.
+    pub const LEGACY_RUNTIME_RACE_CALLBACK: &str = "incan_std_async::race::RuntimeRaceCallback";
 
     // Compiler-provided Incan reflection capabilities
     pub const INCAN_CLASS_NAME: &str = "incan_std_primitives::reflection::HasClassName";

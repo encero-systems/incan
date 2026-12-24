@@ -71,19 +71,34 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
         }
         let message = match conflict.kind {
             ConflictKind::Permission => "This operation requires access not granted by its ownership contract",
+            ConflictKind::ActiveLoan(_)
+                if matches!(
+                    operation.event,
+                    Event::Access {
+                        access: Access::Move,
+                        ..
+                    }
+                ) =>
+            {
+                "Moving this value conflicts with a live borrow of the same storage"
+            }
             ConflictKind::ActiveLoan(_) => "This operation conflicts with a live borrow of the same storage",
             ConflictKind::Moved(_) => "This storage may already have been moved on a path reaching this operation",
             ConflictKind::UnavailableLoan(_) => "This borrow has not been established on every path reaching its use",
+            ConflictKind::Outlives(_) => "This stored value keeps a borrow that ends before its holder",
         };
         let error = CompileError::type_error(message.into(), operation.span).with_stable_code("INCAN-T0126");
         let error = match conflict.kind {
-            ConflictKind::Permission => permission_origin(error, graph, &operation.event),
+            ConflictKind::Permission => permission_origin(error, graph, facts, &operation.event),
             ConflictKind::Moved(origin) => error
                 .with_related_span(graph.nodes[origin].span, "ownership transferred here")
                 .with_hint("Use the value before transferring it, or reinitialize the moved place before using it"),
             ConflictKind::UnavailableLoan(loan) => error
                 .with_related_span(graph.loans[loan.0].span, "this borrow is established here")
                 .with_hint("Establish the borrow on every path that reaches its use"),
+            ConflictKind::Outlives(loan) => error
+                .with_related_span(graph.loans[loan.0].span, "the borrowed storage is reached here")
+                .with_hint("Store a value that owns what it holds, or keep the holder local to this function"),
             ConflictKind::ActiveLoan(loan) => {
                 let use_ = dependent_use(graph, analysis, conflict.node, loan);
                 let mut error = error;
@@ -95,7 +110,11 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
                 }
                 error = error.with_related_span(graph.loans[loan.0].span, "conflicting borrow starts here");
                 if let Some(use_) = use_ {
-                    error = error.with_related_span(use_.span, "this reachable use keeps the borrow live");
+                    let message = use_.holder.as_ref().map_or_else(
+                        || "this reachable use keeps the borrow live".to_owned(),
+                        |holder| format!("this use of '{}' keeps the borrow live", holder.declaration_name),
+                    );
+                    error = error.with_related_span(use_.span, message);
                 }
                 error.with_hint("Finish the dependent use before accessing the overlapping place")
             }
@@ -113,16 +132,12 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
 /// the precise iteration refusal and the general graph conflict, so consolidation preserves both projections.
 fn explicit_flow_required(graph: &Graph, facts: &TypeCheckInfo) -> bool {
     facts.declarations.ownership_contracts.contains_key(&graph.owner)
-        || facts
-            .protocols
-            .explicit_local_modes
-            .values()
-            .any(|mode| mode.owner == graph.owner)
+        || facts.protocols.explicit_local_modes.has_owner(&graph.owner)
         || facts
             .protocols
             .explicit_input_calls
-            .values()
-            .any(|call| call.owner.as_ref() == Some(&graph.owner) && call.kind == super::InputCallKind::Explicit)
+            .of(&graph.owner)
+            .any(|(_, call)| call.kind == super::InputCallKind::Explicit)
 }
 
 /// One emitted diagnostic and the lazy-reader identity used to collapse graph-level duplicates and cascades.
@@ -184,7 +199,9 @@ fn builtin_conflict_loan(
     conflict: &super::flow::Conflict,
 ) -> Option<LoanId> {
     let direct = match conflict.kind {
-        ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) => Some(loan),
+        ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) | ConflictKind::Outlives(loan) => {
+            Some(loan)
+        }
         ConflictKind::Permission | ConflictKind::Moved(_) => match graph.nodes[conflict.node].event {
             Event::Access {
                 through: Some(loan), ..
@@ -438,14 +455,15 @@ pub(super) fn display_place(place: &super::flow::Place) -> String {
 
 /// Explain the exact source grant used for permission checking. A reborrow derives access from its parent rather
 /// than upgrading to its original owner's permissions; local mutability cannot grant shared storage writes.
-fn permission_origin(error: CompileError, graph: &Graph, event: &Event) -> CompileError {
+fn permission_origin(error: CompileError, graph: &Graph, facts: &TypeCheckInfo, event: &Event) -> CompileError {
     let (place, through, request) = match event {
         Event::Borrow(id) => {
             let loan = &graph.loans[id.0];
             (
                 &loan.source,
                 loan.parent,
-                "Borrowing does not upgrade the source's access permission",
+                writable_alias_hint(graph, facts, *id)
+                    .unwrap_or_else(|| "Borrowing does not upgrade the source's access permission".into()),
             )
         }
         Event::Access { place, access, through } => (
@@ -455,7 +473,8 @@ fn permission_origin(error: CompileError, graph: &Graph, event: &Event) -> Compi
                 Access::Read => "Preserve the source's declared access permission",
                 Access::Write | Access::Replace => "Writing requires a writable owner or a writable exclusive borrow",
                 Access::Move => "A borrowed place does not grant ownership transfer",
-            },
+            }
+            .into(),
         ),
         Event::Nothing => return error,
     };
@@ -471,6 +490,38 @@ fn permission_origin(error: CompileError, graph: &Graph, event: &Event) -> Compi
         },
     };
     error.with_hint(request)
+}
+
+/// Name the `mut` local that would be a writable alias of a read-only binding (RFC 129), and the two spellings that
+/// run: a copy of the value, or a writable source. Only a whole binding aliased by a declared local has this hint.
+fn writable_alias_hint(graph: &Graph, facts: &TypeCheckInfo, borrow: LoanId) -> Option<String> {
+    use incan_semantics_core::SemanticSourceTargetKind;
+
+    let loan = graph.loans.get(borrow.0)?;
+    let Root::Binding(source) = &loan.source.root else {
+        return None;
+    };
+    if !loan.writable || !loan.source.projection.is_empty() {
+        return None;
+    }
+    let alias = graph
+        .local_loans
+        .iter()
+        .find_map(|(local, id)| (*id == borrow).then_some(&local.declaration_name))?;
+    let name = &source.declaration_name;
+    let writable = match source.kind {
+        SemanticSourceTargetKind::Parameter => format!(
+            "receive it writable with `def {}(mut {name}: {})`",
+            graph.owner.declaration_name,
+            facts.checked_signature_type_name(facts.expr_type(loan.span)?)
+        ),
+        SemanticSourceTargetKind::Local => format!("declare it writable with `mut {name} = ...`"),
+        _ => return None,
+    };
+    Some(format!(
+        "`mut {alias} = {name}` makes `{alias}` a writable alias of `{name}`, which is read-only here; copy the value \
+         with `mut {alias} = {name}.clone()`, or {writable}"
+    ))
 }
 
 /// Recover the original shared field loan only through the captured binding and its checked parent.
@@ -532,9 +583,32 @@ pub(super) fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize,
                     return Some(DependentUse {
                         span: node.span,
                         loan: used,
+                        holder: None,
                     });
                 }
                 ancestor = graph.loans[id.0].parent;
+            }
+        }
+        let place = match &node.event {
+            Event::Access { place, .. } => Some(place),
+            Event::Borrow(used) => graph.loans.get(used.0).map(|loan| &loan.source),
+            Event::Nothing => None,
+        };
+        if let Some(Root::Binding(holder)) = place.map(|place| &place.root)
+            && let Some(loans) = analysis.held_before.get(index).and_then(|held| held.get(holder))
+        {
+            for &used in loans {
+                let mut ancestor = Some(used);
+                while let Some(id) = ancestor {
+                    if id == loan {
+                        return Some(DependentUse {
+                            span: node.span,
+                            loan: used,
+                            holder: Some(holder.clone()),
+                        });
+                    }
+                    ancestor = graph.loans[id.0].parent;
+                }
             }
         }
         pending.extend(node.successors.iter().copied());
@@ -546,4 +620,5 @@ pub(super) fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize,
 pub(super) struct DependentUse {
     pub(super) span: Span,
     loan: LoanId,
+    holder: Option<incan_semantics_core::CanonicalSymbolId>,
 }

@@ -195,7 +195,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                         .iter()
                         .map(|(name, ty)| CodegraphCapabilityScopeDimension {
                             name: name.clone(),
-                            ty: ty.clone(),
+                            ty: ty.to_string(),
                         })
                         .collect(),
                     requires: declaration.requires.iter().map(codegraph_canonical_identity).collect(),
@@ -225,6 +225,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 module_id: module_id.to_string(),
                 registry_identity: entry.registry_identity.clone(),
                 registry_public: entry.registry_public,
+                owner_types: entry.owner_types.clone(),
                 key: checked_registry_value_json(&entry.key),
                 descriptor: checked_registry_value_json(&entry.descriptor),
                 subject_kind: checked_registry_subject_kind(entry.subject_kind).to_string(),
@@ -471,7 +472,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                         degraded,
                     )));
                     if summary.visibility == Visibility::Public {
-                        self.records.push(CodegraphRecord::Export(export_record(
+                        self.push_export(export_record(
                             module,
                             module_id,
                             &declaration_id,
@@ -481,11 +482,23 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                             wire_identity,
                             wire_stable_identity,
                             degraded,
-                        )));
+                        ));
                     }
                     self.collect_declaration_body_records(module, module_id, &declaration_id, declaration, degraded);
                 }
             }
         }
+    }
+
+    /// Emit one export record. An export ID names the module, the exported name and the export kind, which overloads
+    /// share, so each export after the first under one ID adds its collision-local ordinal in declaration order. A
+    /// name exported once keeps the ID it always had.
+    pub(super) fn push_export(&mut self, mut export: super::CodegraphExportRecord) {
+        let earlier = self.export_ids.entry(export.id.clone()).or_default();
+        if *earlier > 0 {
+            export.id = format!("{}:overload:{earlier}", export.id);
+        }
+        *earlier += 1;
+        self.records.push(CodegraphRecord::Export(export));
     }
 }

@@ -1,9 +1,10 @@
 //! Handwritten semantic admission for structural artifact leaves that are not blind container serialization.
 
 use super::{
-    CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, Span, next, parameter_fields,
-    read_number, read_parameters, read_type, stable_member_identity, type_fields,
+    CanonicalSymbolId, NodeBindingError, Positions, Rows, SemanticSourceTargetKind, Span, next, parameter_fields,
+    read_bool, read_number, read_parameters, read_type, stable_member_identity, type_fields,
 };
+use internal_models_native::OperatorKind;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::symbols::{ImplementationTraitBoundInfo, ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo};
@@ -12,35 +13,41 @@ use crate::typechecker::type_info::{
     ResolvedMethodCall, ResolvedMethodDispatch, ResolvedOperatorKind,
 };
 
-/// Spell a resolved operator kind as its stable artifact tag; `read_operator_kind` is the inverse.
-pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> &'static str {
+/// The record schema's kind for a resolved operator, whose spelling the schema owns; `read_operator_kind` is the
+/// inverse. Both matches are exhaustive, so a kind the schema can't admit doesn't compile.
+pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> OperatorKind {
     match kind {
-        ResolvedOperatorKind::Binary => "binary",
-        ResolvedOperatorKind::Unary => "unary",
-        ResolvedOperatorKind::Index => "index",
-        ResolvedOperatorKind::Slice => "slice",
-        ResolvedOperatorKind::IndexAssign => "index-assign",
-        ResolvedOperatorKind::Truthiness => "truthiness",
-        ResolvedOperatorKind::Len => "len",
-        ResolvedOperatorKind::Contains => "contains",
-        ResolvedOperatorKind::Call => "call",
+        ResolvedOperatorKind::Binary => OperatorKind::Binary,
+        ResolvedOperatorKind::Unary => OperatorKind::Unary,
+        ResolvedOperatorKind::Index => OperatorKind::Index,
+        ResolvedOperatorKind::Slice => OperatorKind::Slice,
+        ResolvedOperatorKind::IndexAssign => OperatorKind::IndexAssign,
+        ResolvedOperatorKind::Truthiness => OperatorKind::Truthiness,
+        ResolvedOperatorKind::Len => OperatorKind::Len,
+        ResolvedOperatorKind::Contains => OperatorKind::Contains,
+        ResolvedOperatorKind::Call => OperatorKind::Call,
+        ResolvedOperatorKind::ConsumingCall => OperatorKind::ConsumingCall,
+        ResolvedOperatorKind::MutableCall => OperatorKind::MutableCall,
     }
 }
 
 /// Decode an operator-kind tag, refusing any tag outside the closed set as a missing node.
 pub(super) fn read_operator_kind(value: &str) -> Result<ResolvedOperatorKind, NodeBindingError> {
-    Ok(match value {
-        "binary" => ResolvedOperatorKind::Binary,
-        "unary" => ResolvedOperatorKind::Unary,
-        "index" => ResolvedOperatorKind::Index,
-        "slice" => ResolvedOperatorKind::Slice,
-        "index-assign" => ResolvedOperatorKind::IndexAssign,
-        "truthiness" => ResolvedOperatorKind::Truthiness,
-        "len" => ResolvedOperatorKind::Len,
-        "contains" => ResolvedOperatorKind::Contains,
-        "call" => ResolvedOperatorKind::Call,
-        _ => return Err(NodeBindingError::MissingNode),
-    })
+    Ok(
+        match OperatorKind::from_value(value).ok_or(NodeBindingError::MissingNode)? {
+            OperatorKind::Binary => ResolvedOperatorKind::Binary,
+            OperatorKind::Unary => ResolvedOperatorKind::Unary,
+            OperatorKind::Index => ResolvedOperatorKind::Index,
+            OperatorKind::Slice => ResolvedOperatorKind::Slice,
+            OperatorKind::IndexAssign => ResolvedOperatorKind::IndexAssign,
+            OperatorKind::Truthiness => ResolvedOperatorKind::Truthiness,
+            OperatorKind::Len => ResolvedOperatorKind::Len,
+            OperatorKind::Contains => ResolvedOperatorKind::Contains,
+            OperatorKind::Call => ResolvedOperatorKind::Call,
+            OperatorKind::ConsumingCall => ResolvedOperatorKind::ConsumingCall,
+            OperatorKind::MutableCall => ResolvedOperatorKind::MutableCall,
+        },
+    )
 }
 
 /// Encode a fixed unpack plan as its kind and count, followed by the positional types or the keyword names.
@@ -87,7 +94,7 @@ pub(super) fn read_fixed_unpack<'a>(
 pub(super) fn project_body_ir_reexport_calls(
     positions: &Positions,
     values: &HashMap<Span, BodyIrReexportCallInfo>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -125,7 +132,7 @@ fn project_constructor_bindings(
     positions: &Positions,
     values: &HashMap<Span, (CanonicalSymbolId, ConstructorFieldBinding)>,
     selector: &str,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, (owner, binding)) in values {
         let mut row = vec![
@@ -182,7 +189,7 @@ fn read_constructor_binding<'a>(
 /// `constructor_binding_codec!(project_bindings, restore_bindings, "bindings")` expands to:
 ///
 /// ```ignore
-/// pub(super) fn project_bindings(positions: &Positions, values: &HashMap<..>, fields: &mut Fields)
+/// pub(super) fn project_bindings(positions: &Positions, values: &HashMap<..>, fields: &mut Rows)
 ///     -> Result<(), NodeBindingError> {
 ///     project_constructor_bindings(positions, values, "bindings", fields)
 /// }
@@ -199,7 +206,7 @@ macro_rules! constructor_binding_codec {
         pub(super) fn $project(
             positions: &Positions,
             values: &HashMap<Span, (CanonicalSymbolId, ConstructorFieldBinding)>,
-            fields: &mut Fields,
+            fields: &mut Rows,
         ) -> Result<(), NodeBindingError> {
             project_constructor_bindings(positions, values, $selector, fields)
         }
@@ -236,7 +243,7 @@ constructor_binding_codec!(
 pub(super) fn project_isinstance_targets(
     positions: &Positions,
     values: &HashMap<Span, IsInstanceTargetInfo>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -417,20 +424,11 @@ fn read_implementation_bound<'a>(
     })
 }
 
-/// Decode a canonical lowercase boolean.
-fn read_bool(values: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
-    match next(values)? {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(NodeBindingError::MissingNode),
-    }
-}
-
 /// Project all resolved method calls through their selected trait dispatch.
 pub(super) fn project_resolved_method_calls(
     positions: &Positions,
     values: &HashMap<Span, ResolvedMethodCall>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -468,7 +466,7 @@ pub(super) fn restore_resolved_method_calls<'a>(
 pub(super) fn project_compiler_generated_member_identities(
     positions: &Positions,
     values: &HashMap<CanonicalSymbolId, CanonicalSymbolId>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     if values.is_empty() {
         return Ok(());
@@ -496,6 +494,24 @@ pub(super) fn project_compiler_generated_member_identities(
     }
     fields.push(row);
     Ok(())
+}
+
+/// The compiler-generated members a body's record names, with their owners.
+pub(super) fn recorded_generated_members(
+    positions: &Positions,
+    fields: &Rows,
+) -> Result<HashMap<CanonicalSymbolId, CanonicalSymbolId>, NodeBindingError> {
+    let mut members = HashMap::new();
+    for row in fields {
+        if let [family, path, selector, values @ ..] = row.as_slice()
+            && family == "artifact-call"
+            && selector == "compiler_generated_member_identities"
+        {
+            let span = positions.span(path)?;
+            restore_compiler_generated_member_identities(positions, &mut members, span, &mut values.iter())?;
+        }
+    }
+    Ok(members)
 }
 
 /// Restore compiler-generated member identities from the owner's row, refusing a row anchored elsewhere. Identities
@@ -546,7 +562,7 @@ pub(super) fn restore_compiler_generated_member_identities<'a>(
 pub(super) fn project_error_message_display_types(
     positions: &Positions,
     values: &HashMap<String, ErrorMessageDisplay>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     if values.is_empty() {
         return Ok(());
@@ -632,5 +648,190 @@ pub(super) fn restore_error_message_display_types<'a>(
             return Err(NodeBindingError::MissingNode);
         }
     }
+    Ok(())
+}
+
+/// Preserve one checked storage event at its remappable semantic source anchor.
+fn stored_callable_row(
+    positions: &Positions,
+    span: Span,
+    selector: &str,
+    values: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, NodeBindingError> {
+    let mut row = vec![
+        "artifact-call".into(),
+        positions.nodes.anchor(span)?.path,
+        selector.into(),
+    ];
+    row.extend(values);
+    Ok(row)
+}
+
+/// Preserve each call and the source reach that participates in the declaring unit's settlement.
+pub(super) fn project_stored_callable_calls(
+    positions: &Positions,
+    calls: &[crate::typechecker::stored_callable_contracts::SlotCall],
+    fields: &mut Rows,
+) -> Result<(), NodeBindingError> {
+    for call in calls {
+        fields.push(stored_callable_row(
+            positions,
+            call.span,
+            "stored_callable_calls",
+            [
+                positions.identity(&call.slot)?,
+                positions.identity(&call.caller)?,
+                call.mutable_reach.to_string(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore the selected field or element identity and the caller that grants invocation access.
+pub(super) fn restore_stored_callable_calls(
+    positions: &Positions,
+    calls: &mut Vec<crate::typechecker::stored_callable_contracts::SlotCall>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    let slot = positions.canonical(next(values)?)?;
+    let caller = positions.canonical(next(values)?)?;
+    let mutable_reach = next(values)?
+        .parse::<bool>()
+        .map_err(|_| NodeBindingError::MissingNode)?;
+    calls.push(crate::typechecker::stored_callable_contracts::SlotCall {
+        slot,
+        caller,
+        span,
+        mutable_reach,
+    });
+    Ok(())
+}
+
+/// Retain deferred supplier diagnostics without repeating expression checking.
+pub(super) fn project_stored_callable_supplies(
+    positions: &Positions,
+    supplies: &[crate::typechecker::stored_callable_contracts::SlotSupply],
+    fields: &mut Rows,
+) -> Result<(), NodeBindingError> {
+    for supply in supplies {
+        fields.push(stored_callable_row(
+            positions,
+            supply.span,
+            "stored_callable_supplies",
+            [
+                positions.identity(&supply.slot)?,
+                supply.label.clone(),
+                supply.owner.clone(),
+                supply.slot_name.clone(),
+                supply.signature.clone(),
+                supply.carrier.clone(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore the supplier's original diagnostic vocabulary and exact selected storage.
+pub(super) fn restore_stored_callable_supplies(
+    positions: &Positions,
+    supplies: &mut Vec<crate::typechecker::stored_callable_contracts::SlotSupply>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    supplies.push(crate::typechecker::stored_callable_contracts::SlotSupply {
+        slot: positions.canonical(next(values)?)?,
+        label: next(values)?.to_owned(),
+        owner: next(values)?.to_owned(),
+        slot_name: next(values)?.to_owned(),
+        signature: next(values)?.to_owned(),
+        carrier: next(values)?.to_owned(),
+        span,
+    });
+    Ok(())
+}
+
+/// Preserve each owned callable return or checked forwarding edge for unit-wide result settlement.
+pub(super) fn project_stored_callable_returns(
+    positions: &Positions,
+    returns: &[crate::typechecker::stored_callable_contracts::SlotReturn],
+    fields: &mut Rows,
+) -> Result<(), NodeBindingError> {
+    for returned in returns {
+        let producer = returned
+            .producer
+            .as_ref()
+            .map(|producer| positions.identity(producer))
+            .transpose()?;
+        fields.push(stored_callable_row(
+            positions,
+            returned.span,
+            "stored_callable_returns",
+            [
+                positions.identity(&returned.owner)?,
+                producer.unwrap_or_default(),
+                returned.carrier.clone(),
+                returned.mutable.to_string(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore a direct supplier's receiver or the exact declaration a return forwards.
+pub(super) fn restore_stored_callable_returns(
+    positions: &Positions,
+    returns: &mut Vec<crate::typechecker::stored_callable_contracts::SlotReturn>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    let owner = positions.canonical(next(values)?)?;
+    let producer = next(values)?;
+    let producer = (!producer.is_empty())
+        .then(|| positions.canonical(producer))
+        .transpose()?;
+    returns.push(crate::typechecker::stored_callable_contracts::SlotReturn {
+        owner,
+        span,
+        producer,
+        carrier: next(values)?.to_owned(),
+        mutable: read_bool(values)?,
+    });
+    Ok(())
+}
+
+/// Preserve each read-only invocation that needs the settled guarantee of a result.
+pub(super) fn project_stored_callable_return_invocations(
+    positions: &Positions,
+    invocations: &[crate::typechecker::stored_callable_contracts::ReturnInvocation],
+    fields: &mut Rows,
+) -> Result<(), NodeBindingError> {
+    for invocation in invocations {
+        fields.push(stored_callable_row(
+            positions,
+            invocation.span,
+            "stored_callable_return_invocations",
+            [
+                positions.identity(&invocation.producer)?,
+                invocation.read_only_binding.clone(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore the precise binding and producer needed to check an invocation of a returned value.
+pub(super) fn restore_stored_callable_return_invocations(
+    positions: &Positions,
+    invocations: &mut Vec<crate::typechecker::stored_callable_contracts::ReturnInvocation>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    invocations.push(crate::typechecker::stored_callable_contracts::ReturnInvocation {
+        producer: positions.canonical(next(values)?)?,
+        span,
+        read_only_binding: next(values)?.to_owned(),
+    });
     Ok(())
 }

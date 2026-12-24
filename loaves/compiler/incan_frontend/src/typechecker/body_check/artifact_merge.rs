@@ -40,12 +40,16 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         computed_property_accesses,
         ident_kinds,
         value_destination_types,
+        nominal_callable_projections,
         numeric_conversion_destinations,
         read_only_dict_lookups,
         chained_values_written_per_target,
         validated_newtype_coercions,
         source_targets,
         local_partial_method_targets,
+        restriction_declarations,
+        bound_method_values,
+        signature_reflections,
     } = local;
     target.vocabulary_helper_tokens.extend(vocabulary_helper_tokens);
     target.body_ir_open_calls.extend(body_ir_open_calls);
@@ -71,6 +75,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
     target.computed_property_accesses.extend(computed_property_accesses);
     target.ident_kinds.extend(ident_kinds);
     target.value_destination_types.extend(value_destination_types);
+    target.nominal_callable_projections.extend(nominal_callable_projections);
     target
         .numeric_conversion_destinations
         .extend(numeric_conversion_destinations);
@@ -81,6 +86,9 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
     target.validated_newtype_coercions.extend(validated_newtype_coercions);
     target.source_targets.extend(source_targets);
     target.local_partial_method_targets.extend(local_partial_method_targets);
+    target.restriction_declarations.extend(restriction_declarations);
+    target.bound_method_values.extend(bound_method_values);
+    target.signature_reflections.extend(signature_reflections);
 }
 
 /// Consume all references fields into the compatibility view; field additions require an explicit ownership choice.
@@ -107,6 +115,11 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         body_ir_constructor_field_requirements,
         body_ir_reexport_calls,
         body_ir_string_slice_members,
+        stored_callable_places,
+        stored_callable_producers,
+        stored_callable_result_bindings,
+        stored_callable_evidence,
+        body_ir_stored_callable_fields,
         body_ir_self_result_methods,
         body_ir_async_call_targets,
         body_ir_native_constructor_bindings,
@@ -148,6 +161,15 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         .extend(body_ir_constructor_field_requirements);
     target.body_ir_reexport_calls.extend(body_ir_reexport_calls);
     target.body_ir_string_slice_members.extend(body_ir_string_slice_members);
+    target.stored_callable_places.extend(stored_callable_places);
+    target.stored_callable_producers.extend(stored_callable_producers);
+    target
+        .stored_callable_result_bindings
+        .extend(stored_callable_result_bindings);
+    target.stored_callable_evidence.append(stored_callable_evidence);
+    target
+        .body_ir_stored_callable_fields
+        .extend(body_ir_stored_callable_fields);
     target.body_ir_self_result_methods.extend(body_ir_self_result_methods);
     target.body_ir_async_call_targets.extend(body_ir_async_call_targets);
     target
@@ -217,6 +239,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
         explicit_input_flow,
         mutation_flows,
         explicit_input_copy,
+        explicit_input_type_answers,
         body_ir_truthiness_receivers,
         body_ir_iterations,
         iterations,
@@ -232,6 +255,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
     target.explicit_input_flow.extend(explicit_input_flow);
     target.mutation_flows.extend(mutation_flows);
     target.explicit_input_copy.extend(explicit_input_copy);
+    target.explicit_input_type_answers.extend(explicit_input_type_answers);
     target.body_ir_truthiness_receivers.extend(body_ir_truthiness_receivers);
     target.body_ir_iterations.extend(body_ir_iterations);
     target.iterations.extend(iterations);
@@ -246,6 +270,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
 /// Consume all rust fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_rust(target: &mut RustInteropArtifacts, local: RustInteropArtifacts) {
     let RustInteropArtifacts {
+        layout_demands,
         storage_types,
         owner_parameters,
         copy_receivers,
@@ -281,6 +306,11 @@ pub(super) fn append_rust(target: &mut RustInteropArtifacts, local: RustInteropA
         await_conversions,
         type_aliases,
     } = local;
+    for (owner, kind) in layout_demands {
+        if target.layout_demands.get(&owner) != Some(&internal_models_native::NativeLayoutKind::Struct) {
+            target.layout_demands.insert(owner, kind);
+        }
+    }
     target.storage_types.extend(storage_types);
     target.owner_parameters.extend(owner_parameters);
     target.copy_receivers.extend(copy_receivers);

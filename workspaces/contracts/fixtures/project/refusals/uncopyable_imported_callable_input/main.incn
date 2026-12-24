@@ -14,4 +14,4 @@
 from reading import Reading, take
 
 def main() -> None:
-    callback: (Borrowed[Reading]) -> bool = take
+    callback: Callable[(Borrowed[Reading]) -> bool] = take

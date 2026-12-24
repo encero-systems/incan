@@ -33,25 +33,30 @@ use super::{OWNERSHIP_MANIFEST_FORMAT, ownership, type_projection, with_checked_
 
 mod checked_conversion;
 mod declaration_exports;
+mod export_identities;
 mod identity_graph;
 mod manifest_impls;
 mod provider_metadata;
 mod type_exports;
 
-pub(crate) use checked_conversion::function_export_from_checked;
+pub(crate) use checked_conversion::{
+    ParameterDefaults, function_export_from_checked, partial_export_from_checked, type_bound_from_checked,
+    type_param_from_checked,
+};
 use checked_conversion::{
     alias_export_from_checked, class_export_from_checked, const_export_from_checked, enum_export_from_checked,
-    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, partial_export_from_checked,
-    rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
+    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, rewrite_type_ref_names,
+    static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
 };
 pub use checked_conversion::{param_default_from_checked, params_from_checked};
 pub use declaration_exports::{
     ClassExport, ConstExport, EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport,
-    EnumVariantExport, FieldRequirementExport, FunctionExport, MethodExport, ModelExport, NewtypeConstraintExport,
-    NewtypeConstraintKeyExport, NewtypeExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport,
-    ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport, StaticExport, TraitExport,
-    TypeAliasExport,
+    EnumVariantExport, FieldRequirementExport, FunctionExport, MethodExport, MethodReadDecoratorExport, ModelExport,
+    NewtypeConstraintExport, NewtypeConstraintKeyExport, NewtypeExport, ParamDefaultCallArgExport,
+    ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
+    StaticExport, TraitExport, TypeAliasExport,
 };
+pub use export_identities::ExportIdentities;
 pub(in crate::library_manifest) use identity_graph::legacy_library_contract_metadata;
 use identity_graph::legacy_library_identity_graph;
 pub(crate) use identity_graph::validate_source_signature;
@@ -64,7 +69,7 @@ pub use identity_graph::{
 pub use provider_metadata::{
     ClassReceiverSectionExport, CompiledProviderMetadata, ExecutableRepresentationExport, LibraryContractMetadata,
     ProviderDependencyKind, ProviderDependencyMetadata, ProviderFactKind, ProviderFactRequirement,
-    ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata,
+    ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata, StoredCallableWitnessExport,
 };
 pub use type_exports::{
     FieldExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport,
@@ -270,7 +275,9 @@ impl VocabExports {
 
     /// Encode one vocabulary record through the private wire shape shared with complete library manifests.
     pub fn encode_fact_value(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        crate::library_manifest::fact_value::encode(&RawVocabExports::from_semantic(self))
+        use internal_models_native::{library_fact_values::project, library_vocabulary_facts};
+        let checked = project(&RawVocabExports::from_semantic(self)).map_err(LibraryManifestError::Serialize)?;
+        library_vocabulary_facts::encode(checked).map_err(LibraryManifestError::Serialize)
     }
 
     /// Decode one authenticated vocabulary record without exposing the private manifest wire type.

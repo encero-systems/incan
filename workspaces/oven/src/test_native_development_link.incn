@@ -6,15 +6,18 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from files import parse_json, read, write
+from files import parse_json, read, read_bytes, write
 from observation import file_digest
-from engine_protocol_fixtures import json_text_is, stop_engine
-from lowering_record_fixtures import FINGERPRINT_NAME_COLUMN, FINGERPRINT_VALUE_COLUMN, command_proof, proof_count
+from engine_protocol_fixtures import json_text_is
+from dwarf_line_program import LineAnchor
+from macho_debug_object import authored_debug_object
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from error_text import json_result
-from json_fields import required_flag, required_text, string_value
+from json_fields import required_text, string_value
 from pub::incan_platform.error_text import io_result
+from bakery_registration import canonical_digest
 from shared_link import library_witness
 
 # Where each column sits in a native plan report's `mono-item` line, as the driver writes it: the item's category, its
@@ -52,8 +55,71 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     outcome = exercise_development_link(root, binary)
     if root.joinpath("bakery/CURRENT").is_file():
-        stop_engine(root.joinpath("bakery"), binary)?
-    return outcome
+        stop_example_engine(binary, root.joinpath("bakery"))?
+    outcome?
+    return exercise_query_edits(root, binary)
+
+
+pub def test_a_c_object_keeps_its_own_debug_version() -> Result[None, str]:
+    """
+    A C member of a native archive passes through the debug rewrite unchanged, whatever DWARF version it carries.
+
+    Apple's C compiler writes DWARF 5 by default, so blake3, zstd and lzma objects do not match the compiler's own units.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    source = root.joinpath("member.c")
+    write(source, "int member(int value) { return value + 1; }\n")?
+    positions: Dict[str, list[LineAnchor]] = {"source/main.incn": []}
+    for version in ["4", "5"]:
+        object = root.joinpath(f"member-{version}.o")
+        arguments = ["clang", f"-gdwarf-{version}", "-c", source.0, "-o", object.0]
+        built = Command.new("/usr/bin/xcrun").args(arguments).output().map_err((error) => str(error))?
+        if not built.status.success():
+            return Err(f"clang could not compile the DWARF {version} member")
+        if let Some(_) = authored_debug_object(read_bytes(object)?, positions)?:
+            return Err(f"the DWARF {version} member was rewritten")
+    return Ok(None)
+
+
+pub def test_joined_line_units_pass_unless_one_is_authored() -> Result[None, str]:
+    """
+    An object with several line units passes through unchanged, as the members of Rust's runtime library do.
+
+    One of those units naming an authored file is refused, because its rows would otherwise keep their compiler positions.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    positions: Dict[str, list[LineAnchor]] = {"source/main.incn": []}
+    runtime = joined_line_units(root, "runtime", ["one.rs", "two.rs"])?
+    if let Some(_) = authored_debug_object(runtime, positions)?:
+        return Err("an object of joined runtime units was rewritten")
+    authored = joined_line_units(root, "authored", ["one.rs", "source/main.incn"])?
+    match authored_debug_object(authored, positions):
+        Ok(_) => return Err("an authored line unit joined with another was accepted")
+        Err(message) => assert "authored line unit of source/main.incn" in message, message
+    return Ok(None)
+
+
+def joined_line_units(root: Path, name: str, files: list[str]) -> Result[bytes, str]:
+    """Assemble one object whose line section holds an empty version 4 unit for each file."""
+    mut rows = [".section __DWARF,__debug_line,regular,debug"]
+    for file in files:
+        header = 24 + len(file)
+        rows.append(f".long {header + 6}\n.short 4\n.long {header}\n.byte 1, 1, 1, -5, 14, 13")
+        rows.append(f".byte 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0\n.asciz \"{file}\"\n.byte 0, 0, 0, 0")
+    source = root.joinpath(f"{name}.s")
+    write(source, "\n".join(rows) + "\n")?
+    object = root.joinpath(f"{name}.o")
+    arguments = ["clang", "-c", source.0, "-o", object.0]
+    built = Command.new("/usr/bin/xcrun").args(arguments).output().map_err((error) => str(error))?
+    if not built.status.success():
+        return Err(f"clang could not assemble {name}")
+    return read_bytes(object)
 
 
 def exercise_development_link(root: Path, binary: str) -> Result[None, str]:
@@ -61,7 +127,6 @@ def exercise_development_link(root: Path, binary: str) -> Result[None, str]:
     trace = root.joinpath("trace")
     io_result(trace.mkdir(true, true))?
     seed = link_edit(root, binary, "hello", [])?
-    signature = verify_main_signature(root, trace)
     seen = trace_names(trace)?
     warm = link_edit(root, binary, "hullo", seen)?
     if (
@@ -79,7 +144,7 @@ def exercise_development_link(root: Path, binary: str) -> Result[None, str]:
     if seed.main_hashes != 1 or seed.greeting_hashes != 1 or warm.greeting_hashes != 1:
         return Err(f"unexpected development-link setup: seed main={seed.main_hashes} seed greeting={seed.greeting_hashes} warm greeting={warm.greeting_hashes}")
     assert warm.main_hashes == 0, f"selected unchanged main regular object rehashed on edit: {warm.main_hashes}, expected 0"
-    return signature
+    return Ok(None)
 
 
 def link_edit(root: Path, binary: str, greeting: str, seen: list[str]) -> Result[EditLink, str]:
@@ -196,101 +261,200 @@ def require_loader_witness(executable: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def verify_main_signature(root: Path, trace: Path) -> Result[None, str]:
-    """Join a completed natural signature to the seed's independently issued main input."""
-    report = read(root.joinpath("native.fingerprints"))?
-    mut selected: list[str] = []
-    for line in report.split("\n"):
+model NativeQuery:
+    """Rustc's dependency-graph outcome for an authored owner in this compilation."""
+
+    owner: str
+    color: str
+    loaded: bool
+    evaluated: bool
+
+
+model NativeEditBytes:
+    """The warm Plan and executable that an independent build must reproduce."""
+
+    plan: bytes
+    executable: bytes
+
+
+def exercise_query_edits(root: Path, binary: str) -> Result[None, str]:
+    """Observe three edits against one seeded rustc graph and compare each revision with a fresh build."""
+    queries = root.joinpath("queries")
+    io_result(queries.mkdir(true, false))?
+    bakery = queries.joinpath("bakery")
+    outcome = verify_query_edits(queries, binary)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
+    """Keep authored definition paths, physical paths and linked crates the same throughout the comparison."""
+    seed = query_edit(root, binary, "str", '"hello"', "hello", 1)?
+    body = query_edit(root, binary, "str", '"hullo"', "hullo", 1)?
+    verify_queries("body", seed, body, [], ["greeting"])?
+    body_bytes = native_edit_bytes(root)?
+
+    discarded = query_edit(root, binary, "str", '"hullo"', "hullo", 2)?
+    verify_discarded_edit(body, discarded)?
+    discarded_bytes = native_edit_bytes(root)?
+    assert body_bytes.plan == discarded_bytes.plan, "discarded literal changed the Plan"
+
+    signature = query_edit(root, binary, "int", "1234567", "1234567", 2)?
+    verify_queries("signature", discarded, signature, ["greeting"], ["greeting", "main"])?
+    signature_bytes = native_edit_bytes(root)?
+
+    # Keep one warm owner throughout the edit sequence before opening independent sessions at the same paths.
+    verify_fresh_edit(root, binary, "body", "str", '"hullo"', "hullo", 1, body_bytes)?
+    verify_fresh_edit(root, binary, "discarded", "str", '"hullo"', "hullo", 2, discarded_bytes)?
+    return verify_fresh_edit(root, binary, "signature", "int", "1234567", "1234567", 2, signature_bytes)
+
+
+def native_edit_bytes(root: Path) -> Result[NativeEditBytes, str]:
+    """Capture one revision before another edit replaces its outputs."""
+    return Ok(NativeEditBytes(
+        plan=read_bytes(root.joinpath("native.plan"))?,
+        executable=read_bytes(root.joinpath("target/incan/debug/bin/main"))?,
+    ))
+
+
+def verify_fresh_edit(
+    root: Path,
+    binary: str,
+    phase: str,
+    kind: str,
+    value: str,
+    expected: str,
+    discarded: int,
+    warm: NativeEditBytes,
+) -> Result[None, str]:
+    """Compare a fresh target and registry at the same path as the sampled warm revision."""
+    executable = root.joinpath("target/incan/debug/bin/main")
+    target = root.joinpath("target")
+    bakery = root.joinpath("bakery")
+    warm_target = root.joinpath(f"{phase}-warm-target")
+    warm_bakery = root.joinpath(f"{phase}-warm-bakery")
+    stop_example_engine(binary, bakery)?
+    _ = io_result(target.rename(warm_target))?
+    _ = io_result(bakery.rename(warm_bakery))?
+    io_result(bakery.mkdir(true, false))?
+    # Keep the loader's content store at the same path while entering a fresh rustc session.
+    shared = bakery.joinpath("native-shared")
+    saved_shared = warm_bakery.joinpath("native-shared")
+    _ = io_result(saved_shared.rename(shared))?
+    fresh = query_edit(root, binary, kind, value, expected, discarded)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    for row in fresh?.values():
+        assert row.color == "unknown" and not row.loaded, f"{phase} fresh query reused a previous result"
+    assert warm.plan == read_bytes(root.joinpath("native.plan"))?, f"{phase} warm and fresh Plans differ"
+    assert warm.executable == read_bytes(executable)?, f"{phase} warm and fresh native executables differ"
+
+    _ = io_result(shared.rename(saved_shared))?
+    _ = io_result(target.rename(root.joinpath(f"{phase}-fresh-target")))?
+    _ = io_result(bakery.rename(root.joinpath(f"{phase}-fresh-bakery")))?
+    _ = io_result(warm_target.rename(target))?
+    _ = io_result(warm_bakery.rename(bakery))?
+    return Ok(None)
+
+
+def query_edit(
+    root: Path,
+    binary: str,
+    kind: str,
+    value: str,
+    expected: str,
+    discarded: int,
+) -> Result[Dict[str, NativeQuery], str]:
+    """Run an ordinary Debug Records build and collect the adapter's projection of rustc's dependency graph."""
+    source = root.joinpath("main.incn")
+    text = (
+        "def steady() -> Option[int]:\n    return Some(9)\n\n"
+        + f"def greeting() -> {kind}:\n    {discarded}\n    return {value}\n\n"
+        + "def main() -> None:\n    println(steady().unwrap_or(0))\n    println(greeting())\n"
+    )
+    write(source, text)?
+    fingerprints = root.joinpath("native.fingerprints")
+    write(fingerprints, "")?
+    child = Command.new(binary)
+        .args(["run", source.0, "--profile", "debug", "--engine-report"])
+        .current_dir(root.0)
+        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .env("INCAN_NATIVE_PLAN_REPORT", root.joinpath("native.plan").0)
+        .env("INCAN_NATIVE_FINGERPRINT_REPORT", fingerprints.0)
+        .env("INCAN_NATIVE_TIMING", "incremental")
+        .env_remove("INCAN_RUST_INCREMENTAL")
+        .output()
+        .map_err((error) => str(error))?
+    output = from_utf8(child.stdout).map_err((error) => str(error))?
+    errors = from_utf8(child.stderr).map_err((error) => str(error))?
+    assert child.status.success() and output.endswith(f"9\n{expected}\n") and errors == "", f"{output}\n{errors}"
+    proof = command_proof(child.stdout)?
+    assert proof_count(proof, "native_bakes")? == 1, "the native query comparison replayed a completed program"
+    assert proof_count(proof, "whole_unit_compiles")? == 0, "the native query comparison compiled outside Records"
+    return read_query_rows(fingerprints)
+
+
+def read_query_rows(path: Path) -> Result[Dict[str, NativeQuery], str]:
+    """Require one graph row per authored query and exercise at least one concrete alias."""
+    mut rows: Dict[str, NativeQuery] = {}
+    mut aliases = 0
+    for line in read(path)?.split("\n"):
+        if not line.startswith("query\t"):
+            continue
         fields = line.split("\t")
-        if (
-            len(fields) == 4 and fields[0] != "" and fields[FINGERPRINT_NAME_COLUMN] == "main"
-            and len(fields[FINGERPRINT_VALUE_COLUMN]) == 64
-        ):
-            selected.append(line)
-    if len(selected) != 1:
-        return Err("seed did not issue one selected native main")
-    input = selected[0]
-    fields = input.split("\t")
-    fingerprint = fields[FINGERPRINT_VALUE_COLUMN]
-    source = root.joinpath("main.incn").0
-    mut counts: list[int] = []
-    for entry in io_result(trace.iterdir())?:
-        if entry.is_file() and entry.name().startswith("engine-compiler-"):
-            if let Some(count) = main_signature_count(read(entry)?, source, input, fingerprint)?:
-                counts.append(count)
-    if len(counts) != 1:
-        return Err("seed did not produce one complete resident native span for main")
-    count = counts[0]
-    if count != 1:
-        return Err(f"expected one exact completed native main signature before analysis, observed {count}")
+        assert len(fields) == 7 and fields[3] != "", f"invalid native query row: {line}"
+        key = fields[1] + ":" + fields[2]
+        assert key not in rows, f"repeated native query: {key}"
+        rows[key] = NativeQuery(
+            owner=fields[3], color=fields[4], loaded=fields[5] == "true", evaluated=fields[6] == "true",
+        )
+        if fields[1] == "type_of":
+            aliases += 1
+    assert aliases > 0, "rustc reported no native alias query"
+    for function in ["greeting", "main", "steady"]:
+        for kind in ["fn_sig", "mir_built", "mir_drops_elaborated_and_const_checked", "optimized_mir"]:
+            assert kind + ":" + function in rows, f"missing {kind} for {function}"
+    return Ok(rows)
+
+
+def verify_queries(
+    phase: str, before: Dict[str, NativeQuery], after: Dict[str, NativeQuery],
+    signatures: list[str], bodies: list[str],
+) -> Result[None, str]:
+    """Check Rustc reuse for every observed signature, alias and authored optimized body."""
+    assert sorted([key for key in before.keys()]) == sorted([key for key in after.keys()]), phase
+    for key in after.keys():
+        row = after[key]
+        assert before[key].owner == row.owner, f"{phase} changed rustc owner for {key}"
+        kind = key.split(":")[0]
+        name = key.split(":")[1]
+        changes = (
+            (kind == "fn_sig" and name in signatures)
+            or (kind in ["mir_built", "mir_drops_elaborated_and_const_checked", "optimized_mir"] and name in bodies)
+        )
+        mut expected = "green"
+        if changes:
+            expected = "red"
+        assert row.color == expected, f"{phase} {key}: expected {expected}, observed {row.color}, loaded={row.loaded}"
+        assert not changes or not row.loaded, f"{phase} {key} loaded a changed query from disk"
+        if kind in ["fn_sig", "type_of"]:
+            assert row.evaluated == changes, f"{phase} {key}: unexpected provider evaluation={row.evaluated}"
+        if kind == "mir_built" and changes:
+            assert row.evaluated, f"{phase} {key} did not build the changed body"
+        println(f"{phase}\t{key}\t{row.color}\t{row.loaded}\t{row.evaluated}")
     return Ok(None)
 
 
-def main_signature_count(lines: str, source: str, input: str, fingerprint: str) -> Result[Option[int], str]:
-    """Count only observations inside the seed's native span before its analysis completion."""
-    mut compile = ""
-    mut native = ""
-    mut count = 0
-    mut analysis = 0
-    mut completed = false
-    for line in lines.split("\n"):
-        if line == "":
-            continue
-        row = parse_json(line)?
-        if json_text_is(row, "kind", "begin"):
-            if json_text_is(row, "function", "incan_rustc_driver::compile_unit"):
-                fields = json_result(row.require("fields"))?
-                if json_text_is(fields, "input", source):
-                    if compile != "" or completed:
-                        return Err("seed compiler observed main twice")
-                    compile = signature_text(row, "id")?
-            if compile != "" and json_text_is(row, "parent", compile) and json_text_is(row, "function", "incan_rustc_driver::native_compile"):
-                if native != "" or completed:
-                    return Err("seed compiler observed main's native span twice")
-                native = signature_text(row, "id")?
-        if compile != "" and json_text_is(row, "kind", "end") and json_text_is(row, "id", compile):
-            if not completed:
-                return Err("seed compiler did not complete main's native span")
-            compile = ""
-        if native == "":
-            continue
-        if json_text_is(row, "kind", "end") and json_text_is(row, "id", native):
-            if analysis != 1:
-                return Err(f"seed native span recorded {analysis} analysis completions")
-            native = ""
-            completed = true
-            continue
-        if not json_text_is(row, "kind", "line") or not json_text_is(row, "operation", "native_timing"):
-            continue
-        key = signature_text(row, "key")?
-        if key.startswith("native-time: "):
-            timing = parse_json(key[len("native-time: "):])?
-            if json_text_is(timing, "boundary", "rustc_analysis"):
-                analysis += 1
-        if key.startswith("native-fn-sig: "):
-            value = parse_json(key[len("native-fn-sig: "):])?
-            if (
-                analysis != 0
-                or not json_text_is(value, "source", source)
-                or not json_text_is(value, "input", input)
-                or not json_text_is(value, "marker", fingerprint)
-                or signature_text(value, "owner")? == ""
-            ):
-                return Err("native signature completion did not match its selected declaration and analysis")
-            for field in ["selected", "closed", "typed_equal"]:
-                if not required_flag(value, field)?:
-                    return Err(f"native main signature did not prove {field}")
-            count += 1
-    if compile != "" or native != "":
-        return Err("seed native span did not close")
-    if completed:
-        return Ok(Some(count))
+def verify_discarded_edit(before: Dict[str, NativeQuery], after: Dict[str, NativeQuery]) -> Result[None, str]:
+    """Keep the same query owners and results when rebuilding MIR for a discarded literal."""
+    assert sorted([key for key in before.keys()]) == sorted([key for key in after.keys()]), "discarded edit query set"
+    for key in after.keys():
+        row = after[key]
+        assert before[key].owner == row.owner, f"discarded edit changed rustc owner for {key}"
+        assert row.color == "green", f"discarded edit {key}: expected green, observed {row.color}"
+        assert row.evaluated == (key == "mir_built:greeting"), f"discarded edit {key}: evaluated={row.evaluated}"
     return Ok(None)
-
-
-def signature_text(row: JsonValue, field: str) -> Result[str, str]:
-    """Read a required string from the existing trace format."""
-    return required_text(row, field)
 
 
 def select_callable(native: str, debug_map: str, source: Path, bakery: Path, name: str) -> Result[CallableObject, str]:
@@ -360,7 +524,7 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
                 continue
             fields = json_result(json_result(row.require("fields"))?.expect_object())?
             path = Path(string_value(fields["input"])?)
-            if not path.0.startswith(root.joinpath("target/incan/units").0 + "/") or not path.parent().name().endswith(".rustc-output") or not path.name().endswith(".rcgu.o"):
+            if not regular_link_operand(root, path):
                 continue
             if path.name().startswith(f"main.{main.group}."):
                 main_count += 1
@@ -371,6 +535,24 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
     if len(found) != 1:
         return Err("the new program linker and its changed regular source operand were not uniquely observed")
     return Ok(found[0])
+
+
+def regular_link_operand(root: Path, path: Path) -> bool:
+    """Recognize a compiler-staged object before the linker publishes its content-addressed copy."""
+    outputs = path.parent()
+    if not outputs.name().endswith(".rustc-output") or not path.name().endswith(".rcgu.o"):
+        return false
+    if path.0.startswith(root.joinpath("target/incan/units").0 + "/"):
+        return true
+    exchange = outputs.parent().parent()
+    owner_and_exchange = exchange.name().split(".")
+    return (
+        outputs.parent().name() == "out"
+        and len(owner_and_exchange) == 2
+        and canonical_digest(owner_and_exchange[0])
+        and owner_and_exchange[1].startswith("native-compiler-")
+        and exchange.parent().0 == root.joinpath("bakery/staging").0
+    )
 
 
 @test_fixture(autouse=true)

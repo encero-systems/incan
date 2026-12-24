@@ -1,5 +1,8 @@
 //! Source module import resolution, source roots, and logical module paths.
 
+use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+use incan_semantics_core::source_modules::source_module_candidates;
+
 use super::{
     Declaration, ImportDecl, ImportKind, ImportPath, MissingSourceModule, Path, PathBuf, Program,
     ResolvedProgramSourceImport, SourceModuleImportResolution, SourceModuleRef, stdlib,
@@ -9,7 +12,7 @@ use super::{
 ///
 /// `base_dir` is the directory of `program`'s source file. `source_root` is optional but should be supplied by CLI and
 /// test-runner flows that already resolved the project source root; when it is absent, manifest/layout discovery is
-/// used as a fallback for crate-root imports and source-root fallback behavior.
+/// used for explicit source-root imports and as a fallback for bare imports.
 ///
 /// `from std.<namespace> import <item>, ...` depends on each item that is a stdlib submodule, and on the namespace's
 /// own module only when some item is not a submodule. An import of submodules alone reads nothing from the namespace's
@@ -207,7 +210,7 @@ pub(super) fn is_zen_import(import: &ImportDecl) -> bool {
 /// Describe a source import that resolved in none of `bases`, the directories it resolves from in resolution order.
 pub(super) fn missing_source_module(path: &ImportPath, bases: &[PathBuf]) -> MissingSourceModule {
     let mut spelling = if path.is_absolute {
-        "crate.".to_string()
+        format!("{LOAF_IMPORT_ROOT}.")
     } else if path.parent_levels > 0 {
         ".".repeat(path.parent_levels + 1)
     } else {
@@ -250,7 +253,12 @@ pub(super) fn classify_local_source_import(
     import_path: &[String],
     can_use_root_import: bool,
 ) -> SourceModuleImportResolution {
-    if current_source_file.is_some_and(|source_file| source_files_match(source_file, &module_ref.file_path)) {
+    if current_source_file.is_some_and(|source_file| {
+        source_file == module_ref.file_path
+            || source_file
+                .canonicalize()
+                .is_ok_and(|physical| physical == module_ref.physical_path)
+    }) {
         return SourceModuleImportResolution::SelfImport {
             module_ref,
             import_path: import_path.to_vec(),
@@ -258,14 +266,6 @@ pub(super) fn classify_local_source_import(
         };
     }
     SourceModuleImportResolution::Local(module_ref)
-}
-
-/// Return whether two source paths name the same file, accounting for canonical and relative spellings.
-pub(super) fn source_files_match(left: &Path, right: &Path) -> bool {
-    match (left.canonicalize(), right.canonicalize()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
-    }
 }
 
 /// Render the common diagnostic for an accidental source-module self import.
@@ -280,7 +280,7 @@ pub fn self_import_diagnostic_message(
     );
     if can_use_root_import && module_ref.path_segments != import_path {
         format!(
-            "{message} or use `crate::{}` to import a project-root module",
+            "{message} or use `{LOAF_IMPORT_ROOT}.{}` to import a project-root module",
             import_path.join(".")
         )
     } else {
@@ -295,7 +295,7 @@ pub fn self_import_diagnostic_message(
 /// explicitly.
 pub fn resolve_import_path(base_dir: &Path, import: &ImportDecl) -> Option<PathBuf> {
     match resolve_source_module_import(base_dir, None, import) {
-        SourceModuleImportResolution::Local(module_ref) => Some(module_ref.file_path),
+        SourceModuleImportResolution::Local(module_ref) => Some(module_ref.physical_path),
         SourceModuleImportResolution::SelfImport { .. }
         | SourceModuleImportResolution::Stdlib { .. }
         | SourceModuleImportResolution::Missing(_)
@@ -356,6 +356,9 @@ fn parent_import_above_source_root(
     primary_base: &Path,
 ) -> Option<String> {
     let root = source_root.filter(|_| path.parent_levels > 0 && !path.is_absolute)?;
+    if base_dir.starts_with(root) {
+        return (!primary_base.starts_with(root)).then(|| missing_source_module(path, &[]).spelling);
+    }
     let canonical = |directory: &Path| directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf());
     let root = canonical(root);
     (canonical(base_dir).starts_with(&root) && !canonical(primary_base).starts_with(&root))
@@ -525,9 +528,7 @@ pub fn logical_module_segments_from_file(base: &Path, module_file: &Path) -> Opt
 
 /// Resolves an Incan module file under `base` from import path segments (e.g. `foo.bar` → `foo/bar`).
 ///
-/// Tries, in order: `segments.incn`, `segments.incan`, `segments/mod.incn`, `segments/mod.incan`,
-/// `segments/__init__.incn`, `segments/__init__.incan`. Returns the first path that exists on disk, canonicalized when
-/// possible, and appends every path tried before it to `probes`. Returns `None` if none match.
+/// Returns the first authored candidate in language search order and records each preceding miss in `probes`.
 pub(super) fn resolve_module_path_from_base(
     base: &Path,
     path: &[String],
@@ -536,17 +537,9 @@ pub(super) fn resolve_module_path_from_base(
     let file_path = path
         .iter()
         .fold(base.to_path_buf(), |directory, segment| directory.join(segment));
-    let candidates = [
-        file_path.with_extension("incn"),
-        file_path.with_extension("incan"),
-        file_path.join("mod.incn"),
-        file_path.join("mod.incan"),
-        file_path.join("__init__.incn"),
-        file_path.join("__init__.incan"),
-    ];
-    for candidate in candidates {
+    for candidate in source_module_candidates(&file_path) {
         if candidate.exists() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
+            return Some(candidate);
         }
         probes.push(candidate);
     }

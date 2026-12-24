@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use incan_frontend::ast::Span;
-use incan_frontend::checker_records::NamespaceReceiverCall;
+use incan_frontend::checker_records::{NamespaceReceiverCall, NamespaceReceiverDemand};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, LocalOrigin, SharedIdentities};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, canonical_module_identity};
 
+use super::ReceiverDeclaration;
 use crate::diagnostics::CliDiagnosticFailure;
 
 /// The linked receiver sections and the checked source namespaces that a request can borrow by exact identity.
@@ -19,7 +20,7 @@ pub(super) struct RetainedReceiverFrames<'a, 'sources, N, R> {
 
 impl<'a, 'sources, N, R> RetainedReceiverFrames<'a, 'sources, N, R>
 where
-    N: Fn(usize) -> Result<Option<&'a BodyIrModule>, CliDiagnosticFailure>,
+    N: Fn(usize, NamespaceReceiverDemand<'_>) -> Result<Option<ReceiverDeclaration<'a>>, CliDiagnosticFailure>,
     R: Fn(usize) -> Result<Option<&'a [NamespaceReceiverCall]>, CliDiagnosticFailure>,
 {
     /// Index reached Loaf frames without opening any additional provider or copying executable bodies.
@@ -45,15 +46,10 @@ where
         &self,
         method: &CanonicalSymbolId,
     ) -> Result<Option<(CanonicalSymbolId, Span)>, CliDiagnosticFailure> {
-        let Some(module) = self.module(method)? else {
+        let Some(module) = self.module(method, NamespaceReceiverDemand::Method(method))? else {
             return Ok(None);
         };
-        let body = module
-            .inherited_receiver_bodies
-            .iter()
-            .map(std::sync::Arc::as_ref)
-            .chain(&module.bodies)
-            .find(|body| body.canonical.as_ref() == Some(method));
+        let body = module.body(method, true);
         let Some(body) = body else { return Ok(None) };
         let Some(receiver) = body
             .locals
@@ -100,21 +96,17 @@ where
         owner: &CanonicalSymbolId,
         caller: &Body,
     ) -> Result<bool, CliDiagnosticFailure> {
-        let Some(module) = self.module(target)? else {
+        let Some(module) = self.module(target, NamespaceReceiverDemand::Parameter(target, slot))? else {
             return Ok(false);
         };
-        if let Some(frame) = module.body_for_canonical_target(target) {
+        if let Some(frame) = module.body(target, false) {
             return Ok(frame
                 .params
                 .get(slot)
                 .and_then(|param| nominal_owner(&param.ty, &frame.named_type_identities))
                 == Some(owner));
         }
-        let Some(callable) = module
-            .loaf_callables
-            .iter()
-            .find(|callable| &callable.canonical == target)
-        else {
+        let Some(callable) = module.callable(target) else {
             return Ok(false);
         };
         let Some(ty) = callable.parameters.get(slot) else {
@@ -127,16 +119,20 @@ where
     }
 
     /// Borrow the module that owns this declaration. Restored source modules open just their admitted namespace.
-    fn module(&self, identity: &CanonicalSymbolId) -> Result<Option<&'a BodyIrModule>, CliDiagnosticFailure> {
+    fn module(
+        &self,
+        identity: &CanonicalSymbolId,
+        demand: NamespaceReceiverDemand<'_>,
+    ) -> Result<Option<ReceiverDeclaration<'a>>, CliDiagnosticFailure> {
         let Some(key) = canonical_module_identity(identity) else {
             return Ok(None);
         };
         if let Some(module) = self.published.get(key.as_str()) {
-            return Ok(Some(*module));
+            return Ok(Some(ReceiverDeclaration::Resident(module)));
         }
         self.authored
             .get(&key)
-            .map_or(Ok(None), |&index| (self.namespace)(index))
+            .map_or(Ok(None), |&index| (self.namespace)(index, demand))
     }
 }
 

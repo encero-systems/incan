@@ -25,7 +25,7 @@ from files import (
     write_bytes,
 )
 from header import Header
-from run import Outcome, invoke, invoke_side_by_side
+from run import Outcome, invoke, invoke_side_by_side, stop_bakery
 from graph_context_contract import check_context
 from graph_relocation_contract import check_relocation
 from graph_mcp_contract import check_mcp
@@ -35,9 +35,12 @@ from graph_document import GraphDocument, check_reader, document
 from graph_preparation_contract import check_registry_preparation, check_source_preparation
 from graph_page_contract import check_warm_pages
 from graph_mixed_contract import build_mixed_fixture, check_mixed_receipt
+from graph_native_commands import CHECKED_PROVIDER, graph_publication_builds
 
 
-pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt: bool = false) -> Result[list[str], str]:
+pub def compare_graph(
+    incan: str, selected: Path, header: Header, mixed_receipt: bool = false, check_patterns: bool = false,
+) -> Result[list[str], str]:
     """
     Run the declared inspections twice, compare warm answers, and compare their observable output.
 
@@ -74,8 +77,6 @@ pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt:
     # 2. The answers together, with the project path removed, meet the header's expectations.
     for failure in compare("graph", header, Outcome(stdout=stdout, stderr=stderr, code=code), project):
         failures.append(failure)
-    if len(failures) > 0 and stderr.strip() != "":
-        failures.append(stderr)
     # 3. Successful inspections have documents. For the untrusted vocabulary case, the editor reports the stop.
     if code == Some(0):
         if mixed_receipt:
@@ -85,7 +86,7 @@ pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt:
         check_registry_preparation(incan, project)?
         check_source_preparation(incan, project)?
         check_warm_pages(incan, project)?
-        for failure in check_documents(incan, project, existing)?:
+        for failure in check_documents(incan, project, existing, check_patterns)?:
             failures.append(failure)
     elif len(failures) == 0 and "error[INCAN-T0134]" in header.items("expect-stderr-contains"):
         check_untrusted_vocabulary(incan, project)?
@@ -163,7 +164,7 @@ def check_expansion_sites(records: list[JsonValue]) -> Result[None, str]:
     return Ok(None)
 
 
-def check_documents(incan: str, project: Path, existing: list[str]) -> Result[list[str], str]:
+def check_documents(incan: str, project: Path, existing: list[str], check_patterns: bool) -> Result[list[str], str]:
     """
     JSON and JSONL agree; changed bytes invalidate the cache while declaration identities survive line movement.
 
@@ -199,8 +200,8 @@ def check_documents(incan: str, project: Path, existing: list[str]) -> Result[li
     # 4. A failing unit costs its siblings nothing, and a published provider graph is read as it was published.
     check_tolerant_export(incan, project)?
     check_published_graph(incan, project)?
-    check_lsp(incan, project)?
     package = string_field(original_records[0].get("package").unwrap_or(JsonValue.null()), "name")
+    check_lsp(incan, project, check_patterns)?
     coverage = match package:
         "relationships" => Some(CoverageFixture(covered="src/main.incn", unreported="src/provider.incn"))
         "rust_relationships" => Some(
@@ -257,7 +258,7 @@ def check_source_edits(incan: str, project: Path, original: GraphDocument, snaps
     if refused.code == Some(0):
         failures.append("strict export of broken source reused a checked cached graph")
     if "is unchecked" not in invalid.stderr or invalid.digest == original.digest:
-        failures.append(f"broken source was not exported as an unchecked unit with a warning: {invalid.stderr}")
+        failures.append("broken source was not exported as an unchecked unit with a warning")
     return Ok(failures)
 
 
@@ -373,18 +374,18 @@ def check_tolerant_export(incan: str, project: Path) -> Result[None, str]:
     # 2. A sibling unit's answer is unchanged, and the failing unit is named by exactly one warning.
     warnings = [line for line in sibling.stderr.split("\n") if line.startswith("warning:")]
     if sibling.code != Some(0) or "graph_checked::main::checked_helper" not in sibling.stdout:
-        return Err(f"a failing sibling unit changed a checked answer: {sibling.stderr}")
+        return Err("a failing sibling unit changed a checked answer")
     if "(unchecked)" in sibling.stdout:
-        return Err(f"a failing sibling unit changed a checked answer: {sibling.stderr}")
+        return Err("a failing sibling unit changed a checked answer")
     if len(warnings) != 1 or "graph_context is unchecked" not in warnings[0]:
-        return Err(f"a failing unit was not named by exactly one warning line: {sibling.stderr}")
+        return Err("a failing unit was not named by exactly one warning line")
     # 3. The failing unit's facts are marked unchecked, a warm query repeats the warning, and `--strict` refuses.
     if broken.code != Some(0) or "contextual_helper" not in broken.stdout or "(unchecked)" not in broken.stdout:
-        return Err(f"an unchecked unit's parseable facts were not marked: {broken.stdout}{broken.stderr}")
+        return Err("an unchecked unit's parseable facts were not marked")
     if repeated.stdout != broken.stdout or repeated.stderr != broken.stderr or repeated.code != broken.code:
         return Err("a warm query dropped or changed the unchecked warning")
     if strict.code == Some(0) or "graph_context" not in strict.stderr:
-        return Err(f"strict export accepted a unit that fails checking: {strict.stderr}")
+        return Err("strict export accepted a unit that fails checking")
     # 4. The raw record retains the compiler's evidence and attributes the quoted source to the workspace.
     check_diagnostic_author(raw, source, line)?
     # 5. The bare export refuses the same error as explicit strict, even after a tolerant export warmed the inputs.
@@ -469,7 +470,7 @@ def check_bare_snapshot_modes(
 def export_snapshot(outcome: Outcome) -> Result[str, str]:
     """Take the snapshot directly from a successful ordinary JSONL export."""
     if outcome.code != Some(0):
-        return Err(f"snapshot export failed: {outcome.stderr}")
+        return Err("snapshot export failed")
     return required_text(parse_json(outcome.stdout.split("\n")[0])?, "snapshot_id")
 
 
@@ -496,7 +497,7 @@ def require_snapshot_status(
 def check_diagnostic_author(raw: Outcome, source: Path, line: int) -> Result[None, str]:
     """Require one compiler diagnostic with its exact authored anchor and separate workspace author."""
     if raw.code != Some(0):
-        return Err(f"tolerant raw diagnostic export failed: {raw.stderr}")
+        return Err("tolerant raw diagnostic export failed")
     lines = raw.stdout.split("\n")
     header = parse_json(lines[0])?
     if string_field(header, "mode") != "allow_errors" or required(header, "degraded")?.as_bool() != Some(true):
@@ -541,7 +542,15 @@ def check_identity_queries(incan: str, project: Path, document: GraphDocument) -
     records = document.records
     declarations = [record for record in records if string_field(record, "record") == "declaration"]
     if len(declarations) > 0:
-        check_definition_selection(incan, project, string_field(declarations[0], "id"))?
+        identifier = string_field(declarations[0], "id")
+        check_definition_selection(incan, project, identifier, identifier)?
+    for declaration in declarations:
+        canonical = required(declaration, "canonical_identity")?
+        if canonical.as_object().is_some():
+            identifier = string_field(declaration, "id")
+            term = json_text(canonical)?
+            check_definition_selection(incan, project, term, identifier)?
+            break
     # Each unique project declaration is asked for by its short name and by its full ID; the queries only read the
     # built graph, so they run side by side.
     mut names: list[str] = []
@@ -574,17 +583,19 @@ def check_identity_queries(incan: str, project: Path, document: GraphDocument) -
     return Ok(None)
 
 
-def check_definition_selection(incan: str, project: Path, identifier: str) -> Result[None, str]:
+def check_definition_selection(incan: str, project: Path, term: str, identifier: str) -> Result[None, str]:
     """An exact structured definition request bounds both its records and its digest metadata by the hit limit."""
-    arguments = ["inspect", "codegraph", ".", "--query", "defs", identifier, "--format", "json", "--limit"]
+    arguments = ["inspect", "codegraph", ".", "--query", "defs", term, "--format", "json", "--limit"]
     for limit in [0, 1]:
         result = invoke(incan, arguments + [str(limit)], project)?
         if result.code != Some(0):
-            return Err(f"a structured definition query failed: {result.stderr}")
+            return Err("a structured definition query failed")
         records = items(parse_json(result.stdout)?)?
         digests = json_result(required(records[0], "declaration_digests")?.expect_object())?
         if len(records) != limit + 1 or len(digests) > limit:
             return Err("a structured definition answer contains unselected records or digest metadata")
+        if limit == 1 and string_field(records[1], "id") != identifier:
+            return Err("a structured definition returned a different declaration")
         remaining = json_result(required(records[0], "remaining_hits")?.expect_int())?
         if remaining != 1 - limit:
             return Err("a structured definition answer lost its exact truncation count")
@@ -603,33 +614,42 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
 
     A provider admitted by copy is read from the copy, so steps 3 to 5 act on the consumer's view of the copy's graph.
     """
-    provider = project.joinpath("deps").joinpath("checked")
-    source = provider.joinpath("src").joinpath("lib.incn")
-    if not source.is_file():
+    provider = project.joinpath(CHECKED_PROVIDER)
+    if not provider.joinpath("src/lib.incn").is_file():
         return Ok(None)
     bakery = project.joinpath("target").joinpath("graph-contract-bakery")
+    published = check_graph_publication(incan, project, provider, bakery)
+    # Whatever the contract found, its Bakery's engine stops before the case ends.
+    stop_bakery(incan, project, bakery, bakery.joinpath("stop-home"))?
+    return published
+
+
+def check_graph_publication(incan: str, project: Path, provider: Path, bakery: Path) -> Result[None, str]:
+    """Steps 1 to 5 of `check_published_graph`, with every command on the contract's own Bakery."""
+    source = provider.joinpath("src").joinpath("lib.incn")
     environment = [f"INCAN_BAKERY={bakery.0}"]
     selection = ["--query", "defs", "checked_helper", "--format", "json"]
     checked = invoke(incan, ["inspect", "codegraph", provider.0] + selection, project, environment)?
     if checked.code != Some(0):
-        return Err(f"provider inspection failed: {checked.stderr}")
+        return Err("provider inspection failed")
     checked_digest = helper_digest(checked.stdout)?
     # 1. Native compilation does not pay for inspection until publication is explicitly requested.
     publications_before = published_graph_identities(project, provider)?
-    built = invoke(incan, ["build", source.0], project, environment)?
+    builds = graph_publication_builds(provider)
+    built = invoke(incan, builds[0], project, environment)?
     if built.code != Some(0):
-        return Err(f"provider build failed: {built.stderr}")
+        return Err("provider build failed")
     if published_graph_identities(project, provider)? != publications_before:
         return Err("an ordinary provider build collected an unrequested graph")
     native_before = library_artifacts(provider)?
-    requested = invoke(incan, ["build", source.0, "--codegraph"], project, environment)?
+    requested = invoke(incan, builds[1], project, environment)?
     if requested.code != Some(0):
-        return Err(f"provider graph publication failed: {requested.stderr}")
+        return Err("provider graph publication failed")
     if library_artifacts(provider)? != native_before:
         return Err("requesting a graph recompiled an unchanged native library")
-    consumer = invoke(incan, ["build", "src/main.incn"], project, environment)?
+    consumer = invoke(incan, builds[2], project, environment)?
     if consumer.code != Some(0):
-        return Err(f"consumer preparation failed: {consumer.stderr}")
+        return Err("consumer preparation failed")
     mut publications = published_graphs(project, provider)
     if len(publications) == 0:
         return Err("provider build published no graph")
@@ -650,7 +670,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     write(source, "invalid dependency source {")?
     published = invoke(incan, arguments, project, environment)?
     if original.code != Some(0) or published.code != Some(0) or original.stdout != published.stdout:
-        return Err(f"published dependency graph was rechecked from source: {published.stderr}")
+        return Err("published dependency graph was rechecked from source")
     write(source, before)?
     # 3. Views are restored automatically; stored damage requires explicit verified re-admission.
     bodies = library_artifacts(project)?
@@ -659,7 +679,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
         write_bytes(graph, b"\x7f\x00\x00\x00")?
     restored = invoke(incan, arguments, project, environment)?
     if restored.code != Some(0) or restored.stdout != original.stdout:
-        return Err(f"a corrupt view in target/ reached the published graph: {restored.stderr}")
+        return Err("a corrupt view in target/ reached the published graph")
     if read_bytes(publications[0])? == b"\x7f\x00\x00\x00":
         return Err("a corrupt view in target/ was not restored from the published graph")
     if library_artifacts(project)? != bodies:
@@ -669,7 +689,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     corrupt_fact(stored)?
     refused = invoke(incan, arguments, project, environment)?
     if refused.code == Some(0) or "store integrity error" not in refused.stderr:
-        return Err(f"stored damage was not reported: {refused.stderr}")
+        return Err("stored damage was not reported")
     # Repair belongs to the project surface: the same `incan`, started as `oven`.
     repaired = invoke(
         incan,
@@ -679,10 +699,10 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
         Some("oven"),
     )?
     if repaired.code != Some(0):
-        return Err(f"verified graph re-admission failed: {repaired.stderr}")
+        return Err("verified graph re-admission failed")
     restored_fact = invoke(incan, arguments, project, environment)?
     if restored_fact.code != Some(0) or restored_fact.stdout != original.stdout:
-        return Err(f"re-admitted graph differs from its publication: {restored_fact.stderr}")
+        return Err("re-admitted graph differs from its publication")
     # 4. A provider with no published graph is exported once, and a second export gives the same answer.
     for graph in publications:
         remove(graph)?
@@ -692,7 +712,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     repeated = invoke(incan, arguments, project, environment)?
     stable = legacy.stdout == repeated.stdout and legacy.code == repeated.code
     if legacy.code != Some(0) or legacy.stdout != original.stdout or not stable:
-        return Err(f"older artifact did not receive a stable cached graph export: {legacy.stderr}")
+        return Err("older artifact did not receive a stable cached graph export")
     # 5. A linked directory is itself damaged; repair must never follow it into another directory.
     if len(publications_before) == 0:
         check_linked_view(incan, project, publications[0], arguments, original.stdout, environment)?
@@ -717,7 +737,7 @@ def check_linked_view(
     remove(referent.joinpath(graph.name()))?
     restored = invoke(incan, arguments, project, environment)?
     if restored.code != Some(0) or restored.stdout != expected:
-        return Err(f"linked library view could not be restored: {restored.stderr}")
+        return Err("linked library view could not be restored")
     if directory.is_symlink() or referent.joinpath(graph.name()).is_file():
         return Err("graph repair followed a linked directory and changed its referent")
     if library_artifacts(referent)? != bodies:

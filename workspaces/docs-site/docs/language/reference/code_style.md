@@ -144,8 +144,7 @@ def register_source(session: Session, source: Source) -> Result[None, SessionErr
 Keep import runs and grouped `const` / `static` declarations tight unless they border a top-level declaration that requires the two-blank-line rule.
 
 ```incan
-from std.io import File
-from std.path import Path
+from std.fs import File, Path
 
 const DEFAULT_PORT: int = 8080
 static active_clients: int = 0

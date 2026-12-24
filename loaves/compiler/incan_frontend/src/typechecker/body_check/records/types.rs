@@ -212,6 +212,8 @@ pub(super) fn parameter_fields(parameters: &[CallableParam], fields: &mut Vec<St
         fields.push(
             match parameter.kind {
                 ParamKind::Normal => "normal",
+                ParamKind::PositionalOnly => "positional-only",
+                ParamKind::KeywordOnly => "keyword-only",
                 ParamKind::RestPositional => "rest",
                 ParamKind::RestKeyword => "keywords",
             }
@@ -254,13 +256,15 @@ fn read_parameters_at(
         };
         let kind = match next(fields)? {
             "normal" => ParamKind::Normal,
+            "positional-only" => ParamKind::PositionalOnly,
+            "keyword-only" => ParamKind::KeywordOnly,
             "rest" => ParamKind::RestPositional,
             "keywords" => ParamKind::RestKeyword,
             _ => return Err(NodeBindingError::MissingNode),
         };
-        let has_default = flag(fields)?;
-        let is_partial_preset = flag(fields)?;
-        let is_mut = flag(fields)?;
+        let has_default = read_bool(fields)?;
+        let is_partial_preset = read_bool(fields)?;
+        let is_mut = read_bool(fields)?;
         parameters.push(CallableParam {
             name,
             surface_type_name: None,
@@ -275,7 +279,7 @@ fn read_parameters_at(
 }
 
 /// Reject malformed booleans instead of treating an unknown spelling as false.
-fn flag(fields: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
+pub(super) fn read_bool(fields: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
     match next(fields)? {
         "true" => Ok(true),
         "false" => Ok(false),

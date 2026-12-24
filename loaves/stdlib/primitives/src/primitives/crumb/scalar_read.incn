@@ -1,14 +1,16 @@
 """Decode exact scalar cells without normalization that could conceal malformed physical bytes."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.scalar_cells import float_cell, valid_integer_width
-from crate.primitives.crumb.types import ScalarKind
-from crate.primitives.crumb.values import IntegerValue, Value
-from crate.primitives.crumb.wide_integer import WideInteger
-from crate.primitives.views import MappedView
-from crate.primitives.reflection import DecimalValue
+from rust::std::primitive import f64 as RustF64
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.scalar_cells import float_cell, valid_integer_width
+from loaf.primitives.crumb.scalars import float64_bits
+from loaf.primitives.crumb.types import ScalarKind
+from loaf.primitives.crumb.values import IntegerValue, Value
+from loaf.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.views import MappedView
+from loaf.primitives.reflection import DecimalValue
 
 
 pub def scalar(kind: ScalarKind, view: MappedView, origin: int, mut budget: Budget) -> Result[Value, BinaryError]:
@@ -21,10 +23,8 @@ pub def scalar(kind: ScalarKind, view: MappedView, origin: int, mut budget: Budg
             data = copied(view, origin, budget)?
             return Ok(Value.Integer(fixed_integer(data, signed, origin)?))
         None => pass
-    match kind:
-        ScalarKind.Fp32 => return floating(view, 32, origin, budget)
-        ScalarKind.Fp64 => return floating(view, 64, origin, budget)
-        _ => pass
+    if let Some(width) = kind.float_width():
+        return Ok(Value.Float(width, checked_float_bits(view, width, origin, budget)?))
     mut cursor = EncodingCursor.create(view, origin)?
     mut result = Value.NoneValue
     match kind:
@@ -53,8 +53,8 @@ pub def scalar(kind: ScalarKind, view: MappedView, origin: int, mut budget: Budg
     return Ok(result)
 
 
-def floating(view: MappedView, width: int, origin: int, mut budget: Budget) -> Result[Value, BinaryError]:
-    """NaN canonicalization is checked against original bits, not silently applied by the decoder."""
+def checked_float_bits(view: MappedView, width: int, origin: int, mut budget: Budget) -> Result[bytes, BinaryError]:
+    """Validate the stored width and canonical NaN before exposing its bits."""
     if view.len() != width // 8:
         return Err(failure(BinaryFailure.InvalidCell, origin))
     data = copied(view, origin, budget)?
@@ -63,7 +63,23 @@ def floating(view: MappedView, width: int, origin: int, mut budget: Budget) -> R
     canonical = float_cell(width, bits, width, budget).map_err((e) => primitive(e, origin))?
     if canonical != data:
         return Err(failure(BinaryFailure.NoncanonicalNan, origin))
-    return Ok(Value.Float(width, bits))
+    return Ok(bits)
+
+
+pub def typed_float(kind: ScalarKind, view: MappedView, origin: int, mut budget: Budget) -> Result[f64, BinaryError]:
+    """Read the exact IEEE value from a canonical field at its declared width."""
+    width = match kind.float_width():
+        Some(width) => width
+        None => return Err(failure(BinaryFailure.InvalidCell, origin))
+    bits = checked_float_bits(view, width, origin, budget)?
+    wide = float64_bits(width, bits, budget).map_err((error) => primitive(error, origin))?
+    mut raw: u64 = 0u64
+    for byte in wide:
+        raw = (raw << 8) | byte.saturating_resize[u64]()
+    value = RustF64.from_bits(raw)
+    if width == 32 and not value.is_finite():
+        return Err(failure(BinaryFailure.InvalidCell, origin))
+    return Ok(value)
 
 
 pub def decimal(

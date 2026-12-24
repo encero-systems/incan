@@ -2,7 +2,7 @@
 
 use super::{
     CallArg, Condition, Declaration, DictEntry, Expr, HashMap, ListEntry, MatchBody, Program, RaceForBody,
-    ScopedSymbolLspContext, ScopedSymbolLspDescriptor, Spanned, Statement, SurfaceExprPayload, parser,
+    ScopedSymbolLspContext, ScopedSymbolLspDescriptor, Span, Spanned, Statement, SurfaceExprPayload, parser,
 };
 
 /// Return scoped symbol descriptors eligible for completion at the given document offset.
@@ -10,14 +10,15 @@ pub(super) fn active_scoped_symbol_completions<'a>(
     ast: &'a Program,
     surfaces: &'a parser::ImportedLibraryDslSurfaces,
     offset: usize,
+    context: &ScopedSymbolLspContext,
 ) -> Vec<ScopedSymbolLspDescriptor<'a>> {
-    let Some(context) = scoped_symbol_context_at_offset(ast, offset) else {
+    if context.vocab_stack.is_empty() {
         return Vec::new();
-    };
+    }
     let mut candidates = Vec::new();
     for (dependency_key, surface) in active_imported_dsl_surfaces(ast, surfaces, offset) {
         for descriptor in &surface.scoped_symbols {
-            let Some(depth) = scoped_symbol_depth_in_context(descriptor, &context) else {
+            let Some(depth) = scoped_symbol_depth_in_context(descriptor, context) else {
                 continue;
             };
             candidates.push(ScopedSymbolLspDescriptor {
@@ -137,22 +138,19 @@ pub(super) fn scoped_symbol_eligibility_depth(
     }
 }
 
-/// Derive the DSL block stack and call-argument target active at a document offset.
-pub(super) fn scoped_symbol_context_at_offset(ast: &Program, offset: usize) -> Option<ScopedSymbolLspContext> {
+/// Derive the DSL and branch scopes active at a document offset.
+pub(super) fn scoped_symbol_context_at_offset(ast: &Program, offset: usize) -> ScopedSymbolLspContext {
     let mut context = ScopedSymbolLspContext {
         vocab_stack: Vec::new(),
         call_target: None,
+        branch_patterns: Vec::new(),
     };
     for decl in &ast.declarations {
         if decl.span.start <= offset && offset <= decl.span.end {
             scoped_symbol_context_in_declaration(decl, offset, &mut context);
         }
     }
-    if context.vocab_stack.is_empty() {
-        None
-    } else {
-        Some(context)
-    }
+    context
 }
 
 /// Update scoped symbol completion context from one declaration containing the offset.
@@ -241,10 +239,15 @@ pub(super) fn scoped_symbol_context_in_statement(
             }
         }
         Statement::If(if_stmt) => {
-            scoped_symbol_context_in_condition(&if_stmt.condition, offset, context);
-            scoped_symbol_context_in_statements(&if_stmt.then_body, offset, context);
-            for (condition, body) in &if_stmt.elif_branches {
-                scoped_symbol_context_in_expr(condition, offset, context);
+            for (condition, body) in if_stmt.branches() {
+                scoped_symbol_context_in_condition(condition, offset, context);
+                if let Condition::Let { pattern, .. } = condition
+                    && let (Some(first), Some(last)) = (body.first(), body.last())
+                    && first.span.start <= offset
+                    && offset <= last.span.end
+                {
+                    context.branch_patterns.push(pattern.span);
+                }
                 scoped_symbol_context_in_statements(body, offset, context);
             }
             if let Some(body) = &if_stmt.else_body {

@@ -1,23 +1,30 @@
 //! Graph executable provenance and nominal-scope attachments around the shared checked Body IR.
 
 use super::{Cell, CheckedNamespaceError, Project, read_fields, restore_executable_module_value, to_atom, to_cell};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, SharedIdentities};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, EncodedIdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, executable_owner_scopes,
-    executable_scope_directory,
+    EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, PreparedNativeMeaning,
+    executable_scope_directory, visit_executable_namespace_scopes,
 };
-use incan_semantics_core::{CompilerNodeId, encode_incan_symbol_identity};
+use incan_semantics_core::{CompilerNodeId, encode_checked_declaration_identity};
 use internal_models::{NamespaceAtom, PreparedWireReader};
+use internal_models_native::lowered_inputs::LoweredInput;
 use internal_models_native::namespace_rows::{decode_prepared_checked_projection, encode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
+use super::executable::decorated::{DecoratedBindingRow, DecoratedPositions, StaticRow};
+
+#[cfg(test)]
+mod decorated_growth_tests;
 pub mod nominal_planning;
 mod planning_roster;
+mod scope_bytes;
 
 pub use planning_roster::{
-    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, open_namespace_plan_roster,
+    NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations, encode_namespace_plan_roster,
+    has_deferred_declaration, open_namespace_plan_roster,
 };
 
 static OWNER_WIRE: LazyLock<Result<PreparedWireReader, String>> =
@@ -35,6 +42,8 @@ pub struct ExecutableOwnerInputs<'a> {
     pub identity: &'a str,
     /// Exact physical-input evidence when this body qualifies for scalar placement.
     pub physical_inputs: Option<[u8; 32]>,
+    /// Checked implementation digest produced for these exact body bytes before call-read qualification.
+    pub meaning: Option<&'a str>,
     /// Stable syntax-path locations. The optional physical witness authenticates them.
     pub coordinates: &'a [(u32, u32)],
     /// The existing typed receipt for any checked executable calls made by this owner.
@@ -57,14 +66,19 @@ pub struct ExecutableScopeRecords {
     pub digests: Vec<Option<String>>,
     /// The original shared maps in the same first-use order as their wire digests.
     pub bindings: Vec<SharedIdentities>,
-    /// Scope slots for visible bodies, models, enums, aliases and decorator originals, in that order.
+    /// Scope slots for visible owners followed by their embedded initializer and default bodies.
     pub slots: Vec<usize>,
     /// Exact typed source-module records by complete value digest.
-    pub values: BTreeMap<String, Vec<u8>>,
+    pub values: BTreeMap<String, Arc<EncodedIdentityScope>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PACK_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ExecutableScopeRecords {
-    /// Serialize each distinct nonempty map once for the matching namespace and standalone owners.
+    /// Lend unchanged source records and encode only distinct scopes without their own publication proof.
     pub fn pack(source: &str, module: &mut BodyIrModule) -> Result<Self, CheckedNamespaceError> {
         let source = source.to_owned();
         let (maps, slots) = executable_scope_directory(module);
@@ -75,15 +89,29 @@ impl ExecutableScopeRecords {
                 digests.push(None);
                 continue;
             }
+            if let Some(record) = map.encoded_scope(&source) {
+                digests.push(Some(record.digest.clone()));
+                values.insert(record.digest.clone(), Arc::clone(record));
+                continue;
+            }
             let NamespaceAtom::Mapping(entries) = to_atom(map.project()) else {
                 return Err(CheckedNamespaceError::Restore(
                     "expected checked executable scope mapping".into(),
                 ));
             };
-            let encoded =
-                internal_models::encode_executable_scope(&source, &entries).map_err(CheckedNamespaceError::Codec)?;
+            let mut held = Some(entries);
+            let encoded = internal_models::encode_executable_scope(&source, LoweredInput::lowered(&mut held))
+                .map_err(CheckedNamespaceError::Codec)?;
+            #[cfg(test)]
+            PACK_DIGESTS.with(|count| count.set(count.get() + 1));
             let digest = hex::encode(Sha256::digest(&encoded));
-            if values.insert(digest.clone(), encoded).is_some() {
+            let record = Arc::new(EncodedIdentityScope {
+                source: source.clone(),
+                digest: digest.clone(),
+                bytes: Arc::new(encoded),
+            });
+            map.retain_encoded_scope(Arc::clone(&record));
+            if values.insert(digest.clone(), record).is_some() {
                 return Err(CheckedNamespaceError::Invalid(
                     "distinct executable scopes share an encoded identity".into(),
                 ));
@@ -108,24 +136,50 @@ pub fn open_graph_executable_scope(
     if hex::encode(Sha256::digest(encoded)) != digest {
         return Err(scope_digest_mismatch());
     }
-    let entries = internal_models::decode_executable_scope(&encoded.to_vec(), &source.to_owned())
-        .map_err(CheckedNamespaceError::Codec)?;
-    restore_executable_scope_entries(entries)
+    let encoded = encoded.to_vec();
+    let entries =
+        internal_models::decode_executable_scope(&encoded, &source.to_owned()).map_err(CheckedNamespaceError::Codec)?;
+    let bindings = restore_executable_scope_entries(entries)?;
+    retain_scope_record(&bindings, source, digest, Arc::new(encoded));
+    Ok(bindings)
 }
 
-/// Keep the selected scope encoded in the leased store view until decoding its requested bindings.
+/// Restore a scope from the store's authenticated selection, comparing its already computed complete value digest.
+/// The digest and view must come from the same `select_executable_scope` result; no raw view grants admission.
 pub fn open_mapped_graph_executable_scope(
     reader: &internal_models::PreparedWireReader,
-    view: &internal_models::MappedView,
+    selected: &internal_models::ExecutableScopeSelection,
     source: &str,
     digest: &str,
-) -> Result<SharedIdentities, CheckedNamespaceError> {
-    if hex::encode(Sha256::digest(view.0.as_bytes())) != digest {
-        return Err(scope_digest_mismatch());
+) -> Result<SharedIdentities, crate::checker_records::NamespacePlanningError> {
+    use crate::checker_records::NamespacePlanningError;
+
+    if selected.value_digest != digest {
+        return Err(NamespacePlanningError::Admission(scope_digest_mismatch().to_string()));
     }
-    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())
-        .map_err(CheckedNamespaceError::Codec)?;
-    restore_executable_scope_entries(entries)
+    let view = selected
+        .value
+        .as_ref()
+        .ok_or_else(|| NamespacePlanningError::Projection("scope selection omitted its authenticated value".into()))?;
+    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
+    let bindings = restore_executable_scope_entries(entries)
+        .map_err(|error| NamespacePlanningError::Projection(error.to_string()))?;
+    retain_scope_record(&bindings, source, digest, scope_bytes::mapped(view));
+    Ok(bindings)
+}
+
+/// Keep the existing immutable payload owner with its decoded bindings; a mapped range retains its own backing.
+fn retain_scope_record(
+    bindings: &SharedIdentities,
+    source: &str,
+    digest: &str,
+    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+) {
+    bindings.retain_encoded_scope(Arc::new(EncodedIdentityScope {
+        source: source.to_owned(),
+        digest: digest.to_owned(),
+        bytes,
+    }));
 }
 
 /// The refusal of a scope value whose bytes are not the ones its selected digest names.
@@ -152,14 +206,16 @@ const fn field(name: &[u8; 6]) -> u64 {
     u64::from_be_bytes([0, 0, name[0], name[1], name[2], name[3], name[4], name[5]])
 }
 
-const OWNER_FIELDS: [u64; 11] = [
+const OWNER_FIELDS: [u64; 13] = [
     field(b"bodyir"),
     field(b"calls_"),
     field(b"canon_"),
     field(b"coords"),
     field(b"ident_"),
+    field(b"mean__"),
     field(b"module"),
     field(b"name__"),
+    field(b"native"),
     field(b"physic"),
     field(b"reader"),
     field(b"scope_"),
@@ -190,7 +246,7 @@ fn validate_coordinates(physical_inputs: Option<[u8; 32]>, coordinates: &[(u32, 
 fn lowering_identity(body: &Body) -> String {
     body.canonical
         .as_ref()
-        .map(encode_incan_symbol_identity)
+        .map(encode_checked_declaration_identity)
         .unwrap_or_default()
 }
 
@@ -208,6 +264,52 @@ pub fn encode_graph_executable_owner(
     input: ExecutableOwnerInputs<'_>,
     body: &mut Body,
 ) -> Result<Vec<u8>, CheckedNamespaceError> {
+    prepare_graph_executable_owner(input, body)?
+        .encode(None)
+        .map_err(CheckedNamespaceError::Codec)
+}
+
+/// An invocation-owned source projection encoded once after its final native fact is available. It owns the same
+/// transient logical cells the ordinary writer already creates; no Body IR payload is cloned or decoded again.
+pub struct PreparedExecutableOwner {
+    value: NamespaceAtom,
+    reader: CompilerNodeId,
+    physical: bool,
+}
+
+impl PreparedExecutableOwner {
+    /// A native proof can be published only for an owner whose complete current physical inputs were retained.
+    pub fn native_reader(&self) -> Option<&CompilerNodeId> {
+        self.physical.then_some(&self.reader)
+    }
+
+    /// Complete the existing typed owner with its optional native proof and encode its source projection once.
+    pub fn encode(mut self, native: Option<&PreparedNativeMeaning>) -> Result<Vec<u8>, String> {
+        if native.is_some() && !self.physical {
+            return Err("native meaning requires complete physical owner inputs".into());
+        }
+        let NamespaceAtom::Fields(fields) = &mut self.value else {
+            return Err("prepared executable owner lost its record root".into());
+        };
+        let native_field = fields
+            .iter_mut()
+            .find(|value| value.identity == field(b"native"))
+            .ok_or("prepared executable owner lost its native attachment")?;
+        native_field.value = to_atom(
+            native
+                .map(|proof| ((proof.body.clone(), proof.scope.clone()), proof.documentation.clone()))
+                .project(),
+        );
+        encode_prepared_checked_projection(OWNER_WIRE.as_ref().map_err(Clone::clone)?, &self.value)
+    }
+}
+
+/// Project the current source owner before runtime preparation extends its nominal bindings. Native compilation
+/// keeps these logical cells until its full-frame meaning is known; checking encodes them immediately.
+pub fn prepare_graph_executable_owner(
+    input: ExecutableOwnerInputs<'_>,
+    body: &mut Body,
+) -> Result<PreparedExecutableOwner, CheckedNamespaceError> {
     validate_owner_provenance(&input, body).map_err(CheckedNamespaceError::Invalid)?;
     let scope_present = !body.named_type_identities.is_empty();
     if input.scope_digest.is_some() != scope_present
@@ -221,7 +323,11 @@ pub fn encode_graph_executable_owner(
     let scope = std::mem::take(&mut body.named_type_identities);
     let body_value = body.project();
     body.named_type_identities = scope;
-    encode_owner_projection(input, body, body_value).map_err(CheckedNamespaceError::Codec)
+    Ok(PreparedExecutableOwner {
+        reader: body.direct_call_id.clone(),
+        physical: input.physical_inputs.is_some(),
+        value: owner_projection(input, body, body_value),
+    })
 }
 
 /// Project the private callable's checked nominal bindings inline through the existing authored owner codec.
@@ -236,6 +342,7 @@ pub(crate) fn encode_inline_executable_owner(
         source,
         identity,
         physical_inputs: None,
+        meaning: None,
         coordinates: &[],
         call_witness: None,
         scope_digest: None,
@@ -244,25 +351,34 @@ pub(crate) fn encode_inline_executable_owner(
     encode_owner_projection(input, body, body.project())
 }
 
-/// Assemble the shared owner root after the caller supplies its exact checked nominal scope placement.
+/// Encode a standalone owner with no native graph preparation attachment.
 fn encode_owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, body_value: Cell) -> Result<Vec<u8>, String> {
+    PreparedExecutableOwner {
+        reader: body.direct_call_id.clone(),
+        physical: false,
+        value: owner_projection(input, body, body_value),
+    }
+    .encode(None)
+}
+
+/// Assemble the source record cells while their source body and provenance are still available.
+fn owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, body_value: Cell) -> NamespaceAtom {
     let values = [
         body_value,
         input.call_witness.map(<[u8]>::to_vec).project(),
         Cell::Text(lowering_identity(body)),
         <(u32, u32)>::project_list(input.coordinates),
         Cell::Text(input.identity.to_owned()),
+        input.meaning.map(str::to_owned).project(),
         input.module.project(),
         body.name.project(),
+        Option::<((String, String), Option<String>)>::None.project(),
         input.physical_inputs.project(),
         Cell::Text(body.direct_call_id.path().to_owned()),
         input.scope_digest.map(str::to_owned).project(),
         Cell::Text(input.source.to_owned()),
     ];
-    encode_prepared_checked_projection(
-        OWNER_WIRE.as_ref().map_err(Clone::clone)?,
-        &to_atom(Cell::Record(OWNER_FIELDS.into_iter().zip(values).collect())),
-    )
+    to_atom(Cell::Record(OWNER_FIELDS.into_iter().zip(values).collect()))
 }
 
 /// The caller chooses where its checked nominal bindings live before interpreting any owner fields.
@@ -299,8 +415,10 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
         canonical,
         coordinates,
         identity,
+        meaning,
         module,
         name,
+        native,
         physical,
         reader,
         scope,
@@ -314,6 +432,32 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
     let scope_digest = Option::<String>::restore(scope)?;
     let coordinates = Vec::<(u32, u32)>::restore(coordinates)?;
     let physical_inputs = Option::<[u8; 32]>::restore(physical)?;
+    let meaning = Option::<String>::restore(meaning)?;
+    let native_meaning =
+        Option::<((String, String), Option<String>)>::restore(native)?.map(|((body, scope), documentation)| {
+            Arc::new(PreparedNativeMeaning {
+                body,
+                scope,
+                documentation,
+            })
+        });
+    if native_meaning.is_some() && physical_inputs.is_none() {
+        return Err("native meaning requires complete physical owner inputs".into());
+    }
+    if native_meaning.as_ref().is_some_and(|proof| {
+        [&proof.body, &proof.scope]
+            .into_iter()
+            .any(|value| !value.strip_prefix("sha256:").is_some_and(valid_scope_digest))
+    }) {
+        return Err("checked executable owner has an invalid native meaning".into());
+    }
+
+    if meaning
+        .as_deref()
+        .is_some_and(|value| !value.strip_prefix("sha256:").is_some_and(valid_scope_digest))
+    {
+        return Err("checked executable owner has an invalid body meaning".into());
+    }
     if source.is_empty()
         || identity.is_empty()
         || String::restore(name)? != body.name
@@ -335,6 +479,8 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
             if scope_digest.is_some()
                 || call_witness.is_some()
                 || physical_inputs.is_some()
+                || meaning.is_some()
+                || native_meaning.is_some()
                 || !coordinates.is_empty() =>
         {
             return Err("standalone callable owner contains graph attachments".into());
@@ -352,6 +498,8 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
             source,
             identity,
             physical_inputs,
+            meaning,
+            native_meaning,
             coordinates,
             call_witness,
             body,
@@ -381,7 +529,7 @@ fn validate_scope_slots(scopes: &[Option<String>], slots: &[usize]) -> Result<()
     Ok(())
 }
 
-/// Share directory scopes across the outer bodies, decorator originals, models, enums and aliases of a namespace.
+/// Publish each distinct scope once for the namespace, including the executable bodies nested in declarations.
 pub fn encode_graph_executable_namespace(
     source: &str,
     module: &mut BodyIrModule,
@@ -390,22 +538,26 @@ pub fn encode_graph_executable_namespace(
 ) -> Result<Vec<u8>, CheckedNamespaceError> {
     validate_scope_slots(scopes, slots).map_err(CheckedNamespaceError::Invalid)?;
     let empty = SharedIdentities::default();
-    let original: Vec<_> = executable_owner_scopes(module)
-        .map(|scope| std::mem::replace(scope, Arc::clone(&empty)))
-        .collect();
+    let mut original = Vec::with_capacity(slots.len());
+    visit_executable_namespace_scopes(module, |scope| {
+        original.push(std::mem::replace(scope, Arc::clone(&empty)));
+    });
     let valid = !source.is_empty()
         && original.len() == slots.len()
         && original
             .iter()
             .zip(slots)
             .all(|(scope, slot)| scopes[*slot].is_some() != scope.is_empty());
-    let body = valid.then(|| module.project());
-    for (scope, original) in executable_owner_scopes(module).zip(original) {
-        *scope = original;
-    }
+    let body = valid.then(|| super::executable_module_value(module));
+    let mut original = original.into_iter();
+    visit_executable_namespace_scopes(module, |scope| {
+        if let Some(saved) = original.next() {
+            *scope = saved;
+        }
+    });
     let body = body.ok_or_else(|| {
         CheckedNamespaceError::Invalid("executable namespace scope directory does not cover its exact owners".into())
-    })?;
+    })??;
     let values = [
         body,
         Option::<String>::project_list(scopes),
@@ -420,53 +572,6 @@ pub fn encode_graph_executable_namespace(
         &to_atom(Cell::Record(NAMESPACE_FIELDS.into_iter().zip(values).collect())),
     )
     .map_err(CheckedNamespaceError::Codec)
-}
-
-/// Project the authored declaration tables and frame roster with the same scope directory as the executable.
-///
-/// Statement blocks, panic sites and the lexical scope tree belong to the independently addressed executable.
-/// Parameter defaults remain part of the declaration contract because a different callable can evaluate them.
-pub fn encode_graph_namespace_declarations(
-    source: &str,
-    module: &mut BodyIrModule,
-    scopes: &[Option<String>],
-    slots: &[usize],
-) -> Result<Vec<u8>, CheckedNamespaceError> {
-    let executables = module
-        .bodies
-        .iter_mut()
-        .map(|body| {
-            (
-                std::mem::take(&mut body.block.stmts),
-                std::mem::take(&mut body.panic_facts),
-                std::mem::take(&mut body.scopes),
-            )
-        })
-        .collect::<Vec<_>>();
-    let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
-    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
-        body.block.stmts = statements;
-        body.panic_facts = panics;
-        body.scopes = lexical_scopes;
-    }
-    encoded
-}
-
-/// Restore the declaration projection from a verified planning companion and the selected scope directory.
-pub fn restore_graph_namespace_declarations(
-    value: NamespaceAtom,
-    source: &str,
-    resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
-) -> Result<BodyIrModule, String> {
-    let module = restore_graph_executable_namespace(value, source, resolve)?;
-    if module
-        .bodies
-        .iter()
-        .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty())
-    {
-        return Err("namespace declarations contain executable callable statements".into());
-    }
-    Ok(module)
 }
 
 /// Install the exact namespace's independently admitted scope map into each checked owner before lowering. The
@@ -484,10 +589,211 @@ pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
             None => Ok(SharedIdentities::default()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    for (scope, slot) in executable_owner_scopes(&mut module).zip(slots) {
-        *scope = Arc::clone(&maps[slot]);
-    }
+    let mut position = 0;
+    visit_executable_namespace_scopes(&mut module, |scope| {
+        *scope = Arc::clone(&maps[slots[position]]);
+        position += 1;
+    });
     Ok(module)
+}
+
+/// Select the computed static range in the existing graph order. Decorator initializers
+/// follow this range, while ordinary scopes and model defaults precede it.
+pub fn static_initializer_scope_range(
+    module: &BodyIrModule,
+    scope_count: usize,
+) -> Result<std::ops::Range<usize>, String> {
+    use incan_semantics_core::body_ir::StaticInitializer;
+    let computed_statics = module
+        .static_declarations
+        .iter()
+        .filter(|declaration| matches!(declaration.initial, StaticInitializer::Computed(_)))
+        .count();
+    let decorator_initializers = module
+        .decorated_bindings
+        .iter()
+        .filter(|binding| binding.initializer.is_some())
+        .count();
+    let end = scope_count
+        .checked_sub(decorator_initializers)
+        .ok_or("missing decorator scope owners")?;
+    let start = end
+        .checked_sub(computed_statics)
+        .filter(|start| *start >= module.bodies.len())
+        .ok_or("missing static initializer scope owners")?;
+    Ok(start..end)
+}
+
+/// One selected namespace's original body rows and their exact nominal scopes.
+pub struct GraphExecutableBodyRows {
+    rows: internal_models_native::namespace_rows::ExecutableBodyRows,
+    scopes: Vec<Option<String>>,
+    slots: Vec<usize>,
+    decorated: OnceLock<Result<DecoratedPositions, String>>,
+}
+
+impl GraphExecutableBodyRows {
+    /// Validate the row directory against the source and declaration roster already admitted by the request.
+    pub fn open(
+        reader: &internal_models::PreparedWireReader,
+        view: &internal_models::MappedView,
+        source: &str,
+        module: &CompilerNodeId,
+        bodies: usize,
+        scope_owners: usize,
+    ) -> Result<Self, String> {
+        let (rows, directory) = internal_models_native::namespace_rows::index_executable_body_rows(reader, view)?;
+        if source.is_empty()
+            || String::restore(to_cell(directory.source)?)? != source
+            || &CompilerNodeId::restore(to_cell(directory.module)?)? != module
+        {
+            return Err("executable namespace belongs to another source module".into());
+        }
+        let scopes = Vec::<Option<String>>::restore(to_cell(directory.scopes)?)?;
+        let slots = Vec::<usize>::restore(to_cell(directory.slots)?)?;
+        validate_scope_slots(&scopes, &slots)?;
+        if rows.body_count != bodies || slots.len() != scope_owners {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        Ok(Self {
+            rows,
+            scopes,
+            slots,
+            decorated: OnceLock::new(),
+        })
+    }
+
+    /// Read one checked frame, rebuilding a decorated binding's wrapper from its original, and resolve just its scope
+    /// through the selected snapshot.
+    pub fn body(
+        &self,
+        position: usize,
+        frame: &Body,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
+        let body = Body::restore(to_cell(self.rows.body(position)?)?)?;
+        let body = match self.decorated()?.binding_at(position) {
+            Some(binding) => self.decorated_row(binding)?.rebuild(&body)?.wrapper,
+            None => body,
+        };
+        self.restore_selected_scope(body, frame, position, resolve)
+    }
+
+    /// Restore the selected static's computed body with its admitted nominal scope.
+    pub fn static_initializer(
+        &self,
+        position: usize,
+        frame: &Body,
+        scope_position: usize,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
+        use incan_semantics_core::body_ir::StaticInitializer;
+
+        let body = match self.decorated()?.static_row(position) {
+            StaticRow::Decorated(binding) => {
+                let row = self.decorated_row(binding)?;
+                row.rebuild(&self.frame_original(row.frame)?)?.initializer()?
+            }
+            StaticRow::Stored(position) => {
+                let row = self.rows.static_initializer(position)?;
+                let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
+                    return Err("selected namespace storage has no computed initializer".into());
+                };
+                *body
+            }
+        };
+        self.restore_selected_scope(body, frame, scope_position, resolve)
+    }
+
+    /// Restore the exact decorated original and its scope through the selected declaration.
+    pub fn decorator_original(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        let original = self
+            .rows
+            .decorators()?
+            .item_field(position, DecoratedBindingRow::FRAME)?;
+        let body = self.frame_original(usize::restore(to_cell(original)?)?)?;
+        Self::restore_embedded_scope(body, frame)
+    }
+
+    /// Restore the independently addressed generic decorator computation and its nominal scope.
+    pub fn decorator_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        let row = self.decorated_row(position)?;
+        if row.storage.is_some() {
+            return Err("selected checked decorator has no per-instance initializer".into());
+        }
+        let body = row.rebuild(&self.frame_original(row.frame)?)?.initializer()?;
+        Self::restore_embedded_scope(body, frame)
+    }
+
+    /// Index the decorated bindings' frame and storage positions at the first row demand.
+    fn decorated(&self) -> Result<&DecoratedPositions, String> {
+        self.decorated
+            .get_or_init(|| {
+                let rows = self.rows.decorators()?;
+                DecoratedPositions::read(rows.len(), |binding, field| rows.item_field(binding, field))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Read one decorated binding's row.
+    fn decorated_row(&self, binding: usize) -> Result<DecoratedBindingRow, String> {
+        DecoratedBindingRow::restore(to_cell(self.rows.decorators()?.item(binding)?)?)
+    }
+
+    /// Read the original that a decorated binding's frame position holds in the record.
+    fn frame_original(&self, frame: usize) -> Result<Body, String> {
+        Body::restore(to_cell(self.rows.body(frame)?)?)
+    }
+
+    /// Attach the exact owner-positioned scope, admitting the executable owner before reading any scope.
+    fn restore_selected_scope(
+        &self,
+        body: Body,
+        frame: &Body,
+        position: usize,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
+        Self::restore_body_scope(body, frame, || {
+            let slot = *self
+                .slots
+                .get(position)
+                .ok_or("executable namespace omits its selected scope owner")?;
+            self.scopes[slot].as_deref().map(resolve).transpose()
+        })
+    }
+
+    /// The admitted planning roster retains the full nominal map on embedded frames.
+    fn restore_embedded_scope(body: Body, frame: &Body) -> Result<Body, String> {
+        Self::restore_body_scope(body, frame, || Ok(Some(Arc::clone(&frame.named_type_identities))))
+    }
+
+    /// Check the selected owner and empty wire scope before attaching the map supplied by the admitted records.
+    fn restore_body_scope(
+        mut body: Body,
+        frame: &Body,
+        resolve: impl FnOnce() -> Result<Option<SharedIdentities>, String>,
+    ) -> Result<Body, String> {
+        Self::verify_owner(&body, frame)?;
+        if !body.named_type_identities.is_empty() {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        if let Some(scope) = resolve()? {
+            body.named_type_identities = scope;
+        }
+        Ok(body)
+    }
+
+    /// Bind an opened executable to the same canonical and direct-call authority that selected its address.
+    fn verify_owner(body: &Body, frame: &Body) -> Result<(), String> {
+        if body.direct_call_id != frame.direct_call_id || body.canonical != frame.canonical {
+            return Err(format!(
+                "namespace executable omits its selected frame {}",
+                frame.direct_call_id,
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Restore a namespace's checked module and its validated scope directory, before any scope value is resolved.
@@ -512,9 +818,13 @@ fn restore_namespace_directory(
     let scopes = Vec::<Option<String>>::restore(scopes).map_err(restore)?;
     let slots = Vec::<usize>::restore(slots).map_err(restore)?;
     validate_scope_slots(&scopes, &slots).map_err(CheckedNamespaceError::Invalid)?;
-    if executable_owner_scopes(&mut module).count() != slots.len()
-        || executable_owner_scopes(&mut module).any(|scope| !scope.is_empty())
-    {
+    let mut owners = 0;
+    let mut has_inline_scope = false;
+    visit_executable_namespace_scopes(&mut module, |scope| {
+        owners += 1;
+        has_inline_scope |= !scope.is_empty();
+    });
+    if owners != slots.len() || has_inline_scope {
         return Err(CheckedNamespaceError::Invalid(
             "executable namespace has conflicting scope ownership".into(),
         ));
@@ -528,6 +838,59 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     let source = "src/domain.incn";
     let identity = "function:domain::total";
     let packed = ExecutableScopeRecords::pack(source, &mut module)?;
+    let before = PACK_DIGESTS.with(std::cell::Cell::get);
+    let retained = ExecutableScopeRecords::pack(source, &mut module)?;
+    assert_eq!(
+        PACK_DIGESTS.with(std::cell::Cell::get),
+        before,
+        "retained scopes must not hash again"
+    );
+    assert_eq!(packed.digests, retained.digests);
+    assert_eq!(packed.values, retained.values);
+    let mut mixed = module.clone();
+    let mut edited = mixed.bodies.first().ok_or("missing mixed scope body")?.clone();
+    Arc::make_mut(&mut edited.named_type_identities).make_mut();
+    mixed.bodies.insert(0, edited);
+    let mixed = ExecutableScopeRecords::pack(source, &mut mixed)?;
+    assert_eq!(mixed.values, packed.values);
+    assert_eq!(
+        PACK_DIGESTS.with(std::cell::Cell::get),
+        before,
+        "a fresh first owner must retain an equal later owner's encoded scope proof"
+    );
+    for (digest, bytes) in &packed.values {
+        assert!(Arc::ptr_eq(
+            bytes,
+            retained.values.get(digest).ok_or("missing retained scope bytes")?
+        ));
+        let decoded = open_graph_executable_scope(bytes, source, digest)?;
+        let original = decoded.encoded_scope(source).ok_or("restored scope lost its record")?;
+        assert_eq!(original.as_slice(), bytes.as_slice());
+        scope_bytes::verify_mapped_record(source, digest, bytes.as_slice())?;
+        assert!(decoded.encoded_scope("src/other.incn").is_none());
+        scope_bytes::verify_mutations(&decoded, source)?;
+        let mut changed = Arc::clone(&decoded);
+        Arc::make_mut(&mut changed).make_mut();
+        assert!(
+            changed.encoded_scope(source).is_none(),
+            "mutable bindings invalidate their encoded record"
+        );
+        assert!(
+            decoded.encoded_scope(source).is_some(),
+            "copy-on-write preserves the original owner"
+        );
+    }
+    let mut independent = module.clone();
+    visit_executable_namespace_scopes(&mut independent, |scope| {
+        Arc::make_mut(scope).make_mut();
+    });
+    let fresh = ExecutableScopeRecords::pack(source, &mut independent)?;
+    assert_eq!(fresh.digests, packed.digests);
+    assert_eq!(
+        fresh.values, packed.values,
+        "retained records must be byte-equal to independent encoding"
+    );
+    assert_eq!(PACK_DIGESTS.with(std::cell::Cell::get) - before, fresh.values.len());
     let body = module.bodies.first_mut().ok_or("missing executable frame test body")?;
     let slot = packed.slots.first().ok_or("missing executable owner scope slot")?;
     let scope = packed.digests.get(*slot).and_then(Option::as_deref);
@@ -540,6 +903,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             source,
             identity,
             physical_inputs: Some([17; 32]),
+            meaning: None,
             coordinates: &coords,
             call_witness: Some(&witness),
             scope_digest: scope,
@@ -574,25 +938,28 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     })?;
     assert_eq!(reads.len(), packed.values.len());
     assert_eq!(restored, module);
-    let declarations = encode_graph_namespace_declarations(source, &mut module, &packed.digests, &packed.slots)?;
-    let projected = restore_graph_namespace_declarations(
-        internal_models::decode_executable_namespace_frame(&declarations)?,
-        source,
-        |digest| {
-            packed
-                .values
-                .get(digest)
-                .ok_or_else(|| "missing declaration scope".to_owned())
-                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
-        },
-    )?;
+    let mut projected = restored.clone();
+    for (frame, _) in projected.executable_roles_mut() {
+        planning_roster::take_body_execution(frame);
+    }
     let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
+    assert!(planning.starts_with(b"CRMB"));
+    use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};
+    let plan_only = NamespaceDeclarationUse::NativePreparation(&Default::default());
+    assert!(matches!(
+        open_namespace_plan_roster(&planning, "other.incn", plan_only, |_, _, _| {
+            Err(NamespacePlanningError::MissingScope)
+        }),
+        Err(NamespacePlanningError::Owner(_))
+    ));
     let default_rows = NamespaceDefaultRows::open(&planning)?;
-    let native = open_namespace_plan_roster(&planning, source, None, |_, reason, owner| {
-        Err(format!(
+    let native = open_namespace_plan_roster(&planning, source, plan_only, |_, reason, owner| {
+        Err(NamespacePlanningError::Projection(format!(
             "native preparation opened full nominal bindings of {owner}: {reason}"
-        ))
+        )))
     })?;
+    verify_positioned_planning(source, &planning, &native)?;
+    verify_indexed_embedded_scopes(source, bytes, packed.slots.len(), &native, &restored)?;
     use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
     for (live, planned) in restored.nominal_declarations.iter().zip(&native.nominal_declarations) {
         assert_eq!(
@@ -606,13 +973,22 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             enum_layout_witness(planned).map_err(|error| error.to_string())?
         );
     }
-    let mut receiver = open_namespace_plan_roster(&planning, source, Some("receiver inheritance"), |digest, _, _| {
-        packed
-            .values
-            .get(digest)
-            .ok_or_else(|| "missing planning scope".to_owned())
-            .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
-    })?;
+    verify_selected_planning_scopes(&planning, source, &packed, &native, &projected)?;
+    let mut receiver = open_namespace_plan_roster(
+        &planning,
+        source,
+        NamespaceDeclarationUse::ReceiverInheritance,
+        |digest, _, _| {
+            packed
+                .values
+                .get(digest)
+                .ok_or(NamespacePlanningError::MissingScope)
+                .and_then(|bytes| {
+                    open_graph_executable_scope(bytes, source, digest)
+                        .map_err(|error| NamespacePlanningError::Projection(error.to_string()))
+                })
+        },
+    )?;
     verify_planning_defaults(&mut receiver, &default_rows, &planning, source)?;
     assert_eq!(receiver, projected);
     let field_default = receiver
@@ -626,6 +1002,214 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
         assert!(declaration.scopes.is_empty());
         assert_eq!(declaration.params, executable.params);
     }
+    Ok(())
+}
+
+/// One selected signature is read once before native preparation fills the remaining positions.
+#[cfg(test)]
+fn verify_positioned_planning(source: &str, planning: &[u8], native: &BodyIrModule) -> Result<(), String> {
+    use crate::checker_records::{
+        NamespaceDeclarationUse, NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow,
+    };
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+
+    let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        module: source.into(),
+        interface: vec![1],
+        body_ir: planning.to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|why| format!("{why:?}"))?;
+    let view = decode_owned_namespace_view(&record).map_err(|why| format!("{why:?}"))?;
+    let roster = NamespacePlanRoster::open(view.body_ir, source)?;
+    let (position, target) = native
+        .bodies
+        .iter()
+        .enumerate()
+        .find_map(|(index, body)| body.canonical.as_ref().map(|identity| (index, identity)))
+        .ok_or("missing selected callable test declaration")?;
+    assert!(native.bodies.len() > 1);
+    let mut selected = roster.positioned()?.ok_or("typed roster has no positioned rows")?;
+    let demand = NamespaceReceiverDemand::Parameter(target, 0);
+    let first = selected.read(demand)?.ok_or("missing positioned declaration")?;
+    let again = selected.read(demand)?.ok_or("missing reopened declaration")?;
+    assert!(Arc::ptr_eq(&first, &again));
+    let NamespaceReceiverRow::Body(body) = first.as_ref() else {
+        return Err("position selected a row outside the body directory".into());
+    };
+    assert_eq!(body, &native.bodies[position]);
+    drop((first, again));
+    let prepared = roster.finish_positioned(
+        selected,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err(NamespacePlanningError::MissingScope),
+    )?;
+    assert_eq!(&prepared, native);
+    Ok(())
+}
+
+/// Restore the full nominal scopes of independently indexed initializer and decorator rows.
+#[cfg(test)]
+fn verify_indexed_embedded_scopes(
+    source: &str,
+    bytes: Vec<u8>,
+    scope_owners: usize,
+    native: &BodyIrModule,
+    executable: &BodyIrModule,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::StaticInitializer;
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+
+    let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        module: source.into(),
+        interface: vec![1],
+        body_ir: bytes,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|error| format!("{error:?}"))?;
+    let view = decode_owned_namespace_view(&record).map_err(|error| format!("{error:?}"))?;
+    let rows = GraphExecutableBodyRows::open(
+        &internal_models::prepare_executable_namespace_reader()?,
+        &view.body_ir,
+        source,
+        &native.module_id,
+        native.bodies.len(),
+        scope_owners,
+    )?;
+    let [_, declaration] = native.static_declarations.as_slice() else {
+        return Err("missing the stored and computed static fixtures".into());
+    };
+    let StaticInitializer::Computed(frame) = &declaration.initial else {
+        return Err("missing computed static frame in the planning roster".into());
+    };
+    let [_, expected] = executable.static_declarations.as_slice() else {
+        return Err("missing original static declarations".into());
+    };
+    let StaticInitializer::Computed(expected) = &expected.initial else {
+        return Err("missing computed static body in the executable".into());
+    };
+    assert!(frame.block.stmts.is_empty());
+    assert!(!expected.block.stmts.is_empty());
+    assert!(expected.named_type_identities.contains_key("Order"));
+    assert_eq!(frame.named_type_identities, expected.named_type_identities);
+    let mut scope_positions = static_initializer_scope_range(native, scope_owners)?;
+    let position = scope_positions.next().ok_or("missing selected static scope position")?;
+    let expected_scope = &expected.named_type_identities;
+    let mut demand_count = 0;
+    let restored = rows.static_initializer(1, frame, position, |_| {
+        demand_count += 1;
+        Ok(Arc::clone(expected_scope))
+    })?;
+    assert_eq!(demand_count, 1);
+    assert!(
+        rows.static_initializer(0, frame, position, |_| panic!("scope read for the wrong static"))
+            .is_err()
+    );
+
+    let [binding] = native.decorated_bindings.as_slice() else {
+        return Err("missing the planned decorator binding".into());
+    };
+    let [expected_binding] = executable.decorated_bindings.as_slice() else {
+        return Err("missing the executable decorator binding".into());
+    };
+    let initializer = binding
+        .initializer
+        .as_deref()
+        .ok_or("missing planned decorator initializer")?;
+    let expected_initializer = expected_binding
+        .initializer
+        .as_deref()
+        .ok_or("missing executable decorator initializer")?;
+    assert!(
+        expected_binding
+            .original_body
+            .named_type_identities
+            .contains_key("Order")
+    );
+    assert_eq!(
+        binding.original_body.named_type_identities,
+        expected_binding.original_body.named_type_identities
+    );
+    let original = rows.decorator_original(0, &binding.original_body)?;
+    let computed = rows.decorator_initializer(0, initializer)?;
+    assert_eq!(
+        (
+            &restored.named_type_identities,
+            &original.named_type_identities,
+            &computed.named_type_identities,
+        ),
+        (
+            &expected.named_type_identities,
+            &expected_binding.original_body.named_type_identities,
+            &expected_initializer.named_type_identities,
+        ),
+    );
+    assert_eq!(restored, **expected);
+    assert_eq!(original, expected_binding.original_body);
+    assert_eq!(computed, *expected_initializer);
+    Ok(())
+}
+
+/// One selected member joins its full scope once. Peers keep their compact bindings and original positions.
+#[cfg(test)]
+fn verify_selected_planning_scopes(
+    bytes: &[u8],
+    source: &str,
+    packed: &ExecutableScopeRecords,
+    native: &BodyIrModule,
+    full: &BodyIrModule,
+) -> Result<(), String> {
+    use crate::checker_records::NamespaceDeclarationUse;
+
+    let selected = full
+        .bodies
+        .iter()
+        .zip(&native.bodies)
+        .position(|(whole, compact)| {
+            whole.canonical.is_some() && whole.named_type_identities != compact.named_type_identities
+        })
+        .ok_or("missing fixture member with projected bindings")?;
+    let frame = &full.bodies[selected];
+    let selections = [frame
+        .canonical
+        .as_ref()
+        .ok_or("selected fixture member has no identity")?]
+    .into();
+    use crate::checker_records::NamespacePlanningError;
+    let mut reads = 0;
+    let opened = open_namespace_plan_roster(
+        bytes,
+        source,
+        NamespaceDeclarationUse::NativePreparation(&selections),
+        |digest, reason, owner| {
+            assert_eq!(reason, "checked source member");
+            assert_eq!(owner, frame.direct_call_id.path());
+            reads += 1;
+            let value = packed.values.get(digest).ok_or(NamespacePlanningError::MissingScope)?;
+            open_graph_executable_scope(value, source, digest)
+                .map_err(|error| NamespacePlanningError::Projection(error.to_string()))
+        },
+    )?;
+    assert_eq!(reads, 1);
+    let actual = opened.bodies.iter().map(|body| &body.named_type_identities);
+    let expected = native.bodies.iter().enumerate().map(|(index, body)| {
+        if index == selected {
+            &frame.named_type_identities
+        } else {
+            &body.named_type_identities
+        }
+    });
+    assert!(actual.eq(expected));
     Ok(())
 }
 

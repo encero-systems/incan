@@ -8,8 +8,9 @@ from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
 from observation import Observation, file_digest, matches_recorded_digest, observe, verify_watched_payload
 from publication import publish, publish_binary
-from pub::internal_models.unit_admission import encode_unit_admission, decode_unit_admission
-from home_paths import home
+from pub::internal_models_bindings.unit_admission import encode_unit_admission, decode_unit_admission
+from pub::internal_models.library_fact_archive import published_archive_semantic_facts
+from home_paths import home, located
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
@@ -42,32 +43,23 @@ def registry_store_admitted(entries: str) -> Result[bool, str]:
     return Ok(entries in stores)
 
 
-def located(directory: Path, path: str) -> str:
-    """Locate one closure artifact lexically, so deriving registry authority performs no filesystem observation."""
-    if path.startswith("/"):
-        return path
-    mut parts = directory.0.split("/")
-    for part in path.split("/"):
-        if part == "..":
-            if len(parts) > 1:
-                parts = parts[:len(parts) - 1]
-        elif part != "." and part != "":
-            parts.append(part)
-    return "/".join(parts)
-
-
 pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
     """
     Capture an admitted payload's proof before publishing its containing installation by rename.
 
     An entry of the selected closure's registry is frozen with its installation, whose admission validated it: its
-    proof is read from that admission and the artifact is not observed. Any other payload must still be the file
-    generation its record names.
+    proof is read from that admission and the artifact is not observed. An artifact of another admitted registry
+    store that has no producer record is admitted under its entry's identity the first time it is named. Any other
+    payload must still be the file generation its record names.
     """
     if let Some(proof) = frozen_payload(path)?:
         return Ok(proof)
-    location = available_record(path)?
-    record = match read_evidence(location, path):
+    mut location = available_record(path)?
+    if not location.is_file():
+        if let Some(entry) = admitted_registry_identity(path)?:
+            import_payload_at(path, entry, "")?
+            location = available_record(path)?
+    mut record = match read_evidence(location, path):
         Ok(value) => value
         Err(reason) =>
             if not location.is_file():
@@ -75,20 +67,20 @@ pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
             return Err(reason)
     if admitted_registry_identity(path)? == Some(record.identity):
         return Ok(record)
-    if let Some(proof) = current_payload(path, record)?:
-        return Ok(proof)
+    if refresh_payload(path, record)?:
+        return Ok(record)
     return Err(f"{path.0}: published payload changed; admission is required")
 
 
-def current_payload(path: Path, mut proof: PayloadAdmission) -> Result[Option[PayloadAdmission], str]:
-    """Rebind an earlier loose receipt only after checking its digest against the current stable file."""
+def refresh_payload(path: Path, mut proof: PayloadAdmission) -> Result[bool, str]:
+    """Rebind the caller's receipt when its digest still covers the current stable file."""
     current = observe(path)?.stamp
     if not matches_recorded_digest(path, proof.observation, current, proof.payload)?:
-        return Ok(None)
+        return Ok(false)
     if current != proof.observation:
         proof.observation = current
         write_imported(path, proof)?
-    return Ok(Some(proof))
+    return Ok(true)
 
 
 pub def relocate_payload(path: Path, admission: PayloadAdmission) -> Result[None, str]:
@@ -162,6 +154,22 @@ pub def record_verified_payload(
     )
 
 
+pub def record_imported_payload(
+    path: Path, identity: str, payload: str, observation: str, provenance: list[str],
+) -> Result[None, str]:
+    """Keep a verified native relocation in the requesting home, preserving transported source origins."""
+    if observe(path)?.stamp != observation:
+        return Err(f"{path.0}: verified payload changed before admission")
+    verify_watched_payload(path, observation)
+    mut proof = PayloadAdmission(identity=identity, payload=payload, observation=observation, provenance=provenance)
+    if record_path(path).is_file():
+        transported = read_evidence(record_path(path), path)?
+        if transported.identity == identity and transported.payload == payload:
+            proof.provenance = transported.provenance
+            proof.facts = transported.facts
+    return write_imported(path, proof)
+
+
 pub def source_origins(path: Path) -> Result[list[str], str]:
     """Read a payload's original source provenance for relocating its retained dependency evidence."""
     if not record_path(path).is_file():
@@ -183,7 +191,8 @@ pub def published_identity(path: Path) -> Result[str, str]:
         if let Some(entry) = admitted_registry_identity(path)?:
             return Ok(entry)
         return Err(missing_producer(path))
-    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+    mut proof = read_evidence(record, path)?
+    if refresh_payload(path, proof)?:
         return accepted_identity(proof)
     return Err(f"{path.0}: published payload changed; admission is required")
 
@@ -229,7 +238,25 @@ pub def registry_entry_location(path: Path) -> Option[Tuple[Path, str]]:
 
 pub def import_payload(path: Path, identity: str, expected_payload: str = "") -> Result[None, str]:
     """
-    Admit an artifact whose producer identity arrived in a trusted registry closure or publication record.
+    Admit an artifact from a trusted registry closure or publication record.
+
+    An inherited extern may name a registry entry by its physical path while a candidate's own closure names it
+    through an entries link. Bind the verified generation at both spellings when they select the same entry.
+    """
+    import_payload_at(path, identity, expected_payload)?
+    if let Some((_store, entry)) = registry_entry_location(path):
+        if entry == identity:
+            physical = path.resolve().map_err((error) => f"cannot {error.message()}")?
+            if physical.0 != path.0:
+                if let Some((_seed, producer)) = registry_entry_location(physical):
+                    if producer == identity:
+                        return relocate_payload(physical, verified_payload(path)?)
+    return Ok(None)
+
+
+def import_payload_at(path: Path, identity: str, expected_payload: str) -> Result[None, str]:
+    """
+    Verify one imported payload and retain the producer's proof at the selected spelling.
 
     1. Reuse an already admitted unchanged generation without reading its bytes.
     2. Verify external changes against the retained payload digest.
@@ -336,8 +363,27 @@ pub def admit_payload(path: Path) -> Result[None, str]:
     return publish_record(record_path(path), path, identity, expected, before, source_provenance(document)?, recorded_refusal(document)?, recorded_facts(document)?)
 
 
+pub def restate_packed_payload(path: Path, payload: str) -> Result[None, str]:
+    """Restate only a private packing stage's physical digest and preserve its original producer evidence."""
+    destination = record_path(path)
+    document = read_json(destination)?
+    if required_text(document, "schema")? != PUBLICATION_SCHEMA:
+        return Err(f"{destination.0}: unsupported unit publication record")
+    mut fields = json_result(document.expect_object())?
+    fields["payload"] = JsonValue.string(payload)
+    fields["observation"] = JsonValue.string("")
+    return publish(destination, json_text(JsonValue.object(fields))?)
+
+
 pub def record_path(path: Path) -> Path:
-    """The portable producer record that accompanies one artifact."""
+    """Keep the producer record with its artifact, outside Apple's directory of debugger images."""
+    dwarf = path.parent()
+    if dwarf.name() == "DWARF":
+        resources = dwarf.parent()
+        contents = resources.parent()
+        if resources.name() == "Resources" and contents.name() == "Contents":
+            if contents.parent().name().endswith(".dSYM"):
+                return resources.joinpath(path.name() + ".oven-unit")
     return Path(f"{path.0}.oven-unit")
 
 
@@ -360,6 +406,9 @@ def available_record(path: Path) -> Result[Path, str]:
         if let Some(stamp) = document.get("observation"):
             if string_value(stamp)? == observe(path)?.stamp:
                 return Ok(local)
+    elif local.parent() != path.parent():
+        # A relocated bundle receipt must exist before a cached admission can refresh its observation.
+        return Ok(local)
     imported = imported_record(path)?
     if imported.is_file():
         return Ok(imported)
@@ -436,10 +485,7 @@ def manifest_facts(path: Path, payload: str) -> Result[Option[str], str]:
     published = facts_path(path)
     if not published.is_file():
         return Ok(None)
-    document = read_json(published)?
-    if required_text(document, "schema")? != LOAF_FACTS_SCHEMA or required_text(document, "manifest_digest")? != payload:
-        return Ok(None)
-    return Ok(Some(required_text(document, "semantic_facts")?))
+    return published_archive_semantic_facts(published.0, payload)
 
 
 pub def published_facts(path: Path) -> Result[Option[str], str]:
@@ -454,7 +500,8 @@ pub def published_facts(path: Path) -> Result[Option[str], str]:
     record = available_record(path)?
     if not record.is_file():
         return Ok(None)
-    if let Some(proof) = current_payload(path, read_evidence(record, path)?)?:
+    mut proof = read_evidence(record, path)?
+    if refresh_payload(path, proof)?:
         if proof.facts != "":
             return Ok(Some(proof.facts))
     return Ok(None)
@@ -483,10 +530,6 @@ pub def source_provenance(document: JsonValue) -> Result[list[str], str]:
             for origin in array_value(value)?:
                 origins.append(string_value(origin)?)
     return Ok(origins)
-
-
-# The schema of the semantic facts a library's compiler publishes beside its manifest (RFC 179).
-pub const LOAF_FACTS_SCHEMA: str = "incan.loaf-facts/1"
 
 
 pub def facts_path(manifest: Path) -> Path:

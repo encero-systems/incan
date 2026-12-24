@@ -10,7 +10,7 @@ use crate::diagnostics::errors;
 use crate::module::{ExportedSymbol, canonicalize_source_module_segments};
 use crate::symbols::{ModuleInfo, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInfo};
 use crate::typechecker::collect::loaf_imports::LoafImport;
-use crate::typechecker::{ImportedRegistryDefinitionInfo, PartialProjectionInfo, TypeChecker};
+use crate::typechecker::{PartialProjectionInfo, TypeChecker};
 use incan_lang::lang::stdlib::{self, is_typechecker_only_stdlib};
 use incan_semantics_core::CanonicalSymbolId;
 
@@ -483,32 +483,6 @@ impl TypeChecker {
         self.define_import_symbol(name, path, false, None, span);
     }
 
-    /// Define one imported item under its local alias after root namespace validation.
-    ///
-    /// The proven declaring identity is attached to the binding and recorded as a checked fact: lowering keys a
-    /// stdlib trait's protocol on that identity, and a spelling alone cannot tell `std.serde.json.Serialize` from an
-    /// unrelated trait of the same name (#1431).
-    pub(super) fn define_from_import_symbol(
-        &mut self,
-        module: &ImportPath,
-        item: &ImportItem,
-        kind: SymbolKind,
-        span: Span,
-    ) {
-        let local_name = Self::import_item_local_name(item);
-        let target_identity = self.dependency_member_identity(module, &item.name);
-        let symbol_id =
-            self.define_named_import_symbol(module, item, local_name.clone(), kind, target_identity.clone(), span);
-        if let Some(identity) = target_identity
-            && self.symbols.is_active_lookup_binding(symbol_id)
-        {
-            self.type_info
-                .declarations
-                .resolved_import_identities
-                .insert(local_name, identity);
-        }
-    }
-
     /// Return the exact source dependency member targeted by a `from module import item` declaration.
     pub(super) fn imported_source_dependency_symbol_kind(
         &self,
@@ -565,6 +539,14 @@ impl TypeChecker {
         }
 
         if let Some(member) = target {
+            if matches!(kind, SymbolKind::Static(_))
+                && let Some(definition) = self.source_registry_definition(&member.identity)
+            {
+                self.type_info
+                    .registry
+                    .imported_definitions
+                    .insert(local_name.clone(), definition);
+            }
             self.type_info
                 .declarations
                 .resolved_import_identities
@@ -574,8 +556,7 @@ impl TypeChecker {
         if matches!(kind, SymbolKind::Type(TypeInfo::TypeAlias))
             && let Some(target) = self.dependency_member_type_alias_for_path(resolved_module, &item.name)
         {
-            self.record_dependency_import_type_alias_before_change(&local_name);
-            self.type_aliases.insert(local_name.clone(), target);
+            self.set_type_alias_target(local_name.clone(), target);
         }
         if let Some(target_kind) = Self::source_target_kind(&kind) {
             self.source_import_targets.insert(
@@ -588,19 +569,6 @@ impl TypeChecker {
             );
         }
         self.record_imported_function_binding(&local_name, &kind);
-        if matches!(kind, SymbolKind::Static(_))
-            && let Some((definition, owner_module_path)) =
-                self.dependency_registry_definition_for_path(resolved_module, &item.name)
-        {
-            self.type_info.registry.imported_definitions.insert(
-                local_name.clone(),
-                ImportedRegistryDefinitionInfo {
-                    definition,
-                    owner_module_path,
-                    owner_binding: item.name.clone(),
-                },
-            );
-        }
         if let Some(mut projection) = projection {
             projection.name.clone_from(&local_name);
             self.type_info.record_partial_projection(projection);
@@ -700,7 +668,7 @@ impl TypeChecker {
             return refused;
         };
         let exported_names = exported_symbol_names(&exports);
-        let written = incan_module_spelling(module);
+        let written = module.to_incan_path();
         for item_name in &item_names {
             if exported_names.contains(item_name) || self.source_submodule_path(module, item_name).is_some() {
                 continue;
@@ -708,12 +676,8 @@ impl TypeChecker {
             let exporters = self.dependency_modules_exporting(item_name, &exports);
             if exporters.is_empty() {
                 let exported_list: Vec<String> = exported_names.iter().cloned().collect();
-                self.errors.push(errors::import_not_exported(
-                    item_name,
-                    &module.to_rust_path(),
-                    &exported_list,
-                    span,
-                ));
+                self.errors
+                    .push(errors::import_not_exported(item_name, &written, &exported_list, span));
                 refused.insert(item_name.clone(), None);
                 continue;
             }
@@ -849,15 +813,4 @@ fn exported_symbol_names(exports: &[ExportedSymbol]) -> HashSet<String> {
             ExportedSymbol::Variant { variant_name, .. } => variant_name.clone(),
         })
         .collect()
-}
-
-/// An import's module path as Incan source spells it: `std.fs`, `crate.config`, `super.common`.
-fn incan_module_spelling(module: &ImportPath) -> String {
-    let mut parts = Vec::new();
-    if module.is_absolute {
-        parts.push("crate".to_owned());
-    }
-    parts.extend(std::iter::repeat_n("super".to_owned(), module.parent_levels));
-    parts.extend(module.segments.iter().cloned());
-    parts.join(".")
 }

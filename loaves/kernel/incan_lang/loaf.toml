@@ -7,7 +7,7 @@ description = "Shared language vocabulary and semantic helpers for the Incan com
 license = "Apache-2.0"
 name = "incan_lang"
 private = true
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.16"
 
 [rust]
 edition = "2024"
@@ -21,3 +21,7 @@ path = "src/bin/generate_lang_reference.rs"
 [[rust.bin]]
 name = "generate_vscode_grammar_keywords"
 path = "src/bin/generate_vscode_grammar_keywords.rs"
+
+# Registry tests read the standard Loaves and the editor grammar outside this Loaf, and nothing else.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read:path=../../stdlib", "host.fs.read:path=../../../workspaces/ide/vscode/incan.tmLanguage.json"]

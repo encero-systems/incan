@@ -3,10 +3,62 @@
 from std.fs import Path
 from std.json import JsonValue
 from reference_cache import CensusInputs
-from release_helpers import command_text, manifest_string, read_json
+from release_git import command_text
+from release_helpers import manifest_string, read_json
 from release_run import ReleasePaths
-from release_support import digest, verification_toolchain
+from release_support import ReleaseOptions, digest, verification_toolchain
 from check_support import io_result
+
+
+pub const FIXED_POINT_SOURCE_TARGETS: FrozenList[str] = [
+    "workspaces/oven/target",
+    "workspaces/contracts/target",
+    "loaves/toolchain/incan-rustc-driver/target",
+    "loaves/compiler/incan_native_runtime/target",
+]
+
+
+pub def verification_bakery(paths: ReleasePaths) -> Path:
+    """The fresh installation's own work store, independent of the candidate build."""
+    return paths.output.joinpath("verification-home/bakery")
+
+
+pub def fixed_point_before_verification(options: ReleaseOptions) -> bool:
+    """Finish local fixed-point work before allocating the installed verifier's fresh work trees."""
+    return options.prove_fixed_point and options.verified_bundle == "" and not options.keep_trees
+
+
+pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]) -> Result[list[Path], str]:
+    """Release the finished proof's source and products, preserving only a verifier-selected Bakery under its home."""
+    mut retired = [paths.lane, paths.source]
+    if let Some(selected) = verifier_bakery:
+        if selected == paths.home.joinpath("bakery").0:
+            entries = io_result(paths.home.iterdir())?
+            return Ok(retired + [path for path in entries if path.0 != selected])
+        if selected == paths.home.0 or selected.startswith(paths.home.0 + "/"):
+            return Ok(retired)
+    retired.append(paths.home)
+    return Ok(retired)
+
+
+pub def packed_build_scratch(
+    paths: ReleasePaths, options: ReleaseOptions, verifier_bakery: Option[str],
+) -> list[Path]:
+    """
+    Select packed build products whose last reader has finished. Fixed point still uses the qualified source,
+    compiler views, build home, and published helper. Installed verification may use the build Bakery, so the build
+    home stays whenever the verifier selects it or an override.
+    """
+    if options.keep_trees or options.verified_bundle != "":
+        return []
+    lsp_target = paths.source.joinpath("loaves/toolchain/incan-lsp/target")
+    if options.prove_fixed_point:
+        return [lsp_target, paths.lane.joinpath("support-build")]
+    mut scratch = [lsp_target, paths.lane]
+    scratch += [paths.source.joinpath(target) for target in FIXED_POINT_SOURCE_TARGETS]
+    if verifier_bakery is None or verifier_bakery == Some(verification_bakery(paths).0):
+        scratch.append(paths.home)
+    return scratch
 
 
 pub def verified_installation(

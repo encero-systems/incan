@@ -1,11 +1,13 @@
 //! Project the argument ownership settled by the frontend onto actual authored call targets.
 use super::{bir, shared_reads};
 use incan_semantics_core::{
-    CanonicalSymbolId, SymbolOrigin, decode_incan_symbol_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, decode_checked_declaration_identity,
+    encode_checked_declaration_identity,
     semantic_digest::{DigestError, semantic_digest},
     stable_identity::StableDeclarationId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// A consumer reads the positional access contract of the declaration selected by the checker.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -48,12 +50,13 @@ impl From<SettledCallError> for String {
     }
 }
 
-/// Exact checked targets, indexed once for an activation. A stable locator collision keeps the physical
-/// identity of each candidate so moving an ambiguous declaration can only cause a cache miss.
+/// Exact checked targets, indexed once for an activation. When method names collide, their checked signatures can
+/// distinguish them across edits. Targets still ambiguous after signature selection retain their physical identities.
 pub struct SettledCallInputs {
     by_owner: HashMap<CanonicalSymbolId, String>,
     contracts: BTreeMap<String, String>,
     ambiguous: BTreeSet<String>,
+    storage: super::stored_callable_reads::StoredCallableReads,
 }
 
 impl SettledCallInputs {
@@ -61,16 +64,18 @@ impl SettledCallInputs {
     /// ownership and mutability. Bodies whose locators collide are keyed by their physical identity instead, and a key
     /// left with two different digests is ambiguous.
     pub fn from_modules(modules: &[bir::BodyIrModule]) -> Result<Self, SettledCallError> {
-        Self::with_loaf_suppliers(modules, &[], &HashSet::new(), &HashSet::new())
+        Self::with_loaf_suppliers(modules, &[], &HashSet::new(), &HashSet::new(), |_| None)
     }
 
     /// Index the authored unit and the exact Loaf declarations its call overlaps or retained call witnesses read.
     /// The imported declaration frame publishes the same parameters that native argument lowering consumes.
-    pub fn with_loaf_suppliers(
+    /// `source_identity` supplies the declaring checker's signature when authored methods share a locator.
+    pub fn with_loaf_suppliers<'a>(
         modules: &[bir::BodyIrModule],
         providers: &[bir::BodyIrModule],
         demanded: &HashSet<&CanonicalSymbolId>,
         retained: &HashSet<&str>,
+        source_identity: impl Fn(&CanonicalSymbolId) -> Option<&'a StableDeclarationId>,
     ) -> Result<Self, SettledCallError> {
         let authored = modules.iter().flat_map(|module| {
             module
@@ -85,7 +90,7 @@ impl SettledCallInputs {
                 let body = callable.declaration_frame()?;
                 (demanded.contains(id)
                     || retained.contains(contract_key(id).as_str())
-                    || retained.contains(encode_incan_symbol_identity(id).as_str()))
+                    || retained.contains(encode_checked_declaration_identity(id).as_str()))
                 .then_some((id, body))
             })
         });
@@ -127,9 +132,18 @@ impl SettledCallInputs {
         let mut ambiguous = BTreeSet::new();
         for (name, targets) in entries {
             let multiple = targets.len() > 1;
+            let mut signatures = if multiple {
+                signed_method_keys(&targets, &source_identity)
+            } else {
+                Vec::new()
+            }
+            .into_iter();
             for (id, digest) in targets {
                 let key = if multiple {
-                    encode_incan_symbol_identity(&id)
+                    signatures
+                        .next()
+                        .flatten()
+                        .unwrap_or_else(|| encode_checked_declaration_identity(&id))
                 } else {
                     name.clone()
                 };
@@ -146,8 +160,19 @@ impl SettledCallInputs {
             by_owner,
             contracts,
             ambiguous,
+            storage: super::stored_callable_reads::StoredCallableReads::default(),
         })
     }
+    /// Index the settled storage modes in the same graph as ordinary argument contracts.
+    pub fn retain_stored_callable_contracts(
+        &mut self,
+        modules: &[bir::BodyIrModule],
+        contracts: &crate::typechecker::StoredCallableContracts,
+    ) -> Result<(), SettledCallError> {
+        self.storage.index(modules, contracts, &self.by_owner)?;
+        Ok(())
+    }
+
     /// The checked target and its current parameter contract, independent of any caller's stored witness.
     pub fn supplied_by(&self, owner: &CanonicalSymbolId) -> Option<(&str, &str)> {
         let target = self.by_owner.get(owner)?;
@@ -159,12 +184,15 @@ impl SettledCallInputs {
         if self.ambiguous.contains(target) {
             return None;
         }
-        self.contracts.get(target).map(String::as_str)
+        self.contracts
+            .get(target)
+            .map(String::as_str)
+            .or_else(|| self.storage.contract(target))
     }
 
     /// Whether `read` still names an unambiguous target whose current contract digest equals the one it recorded.
     pub fn matches(&self, read: &SettledCallRead) -> bool {
-        !self.ambiguous.contains(&read.target) && self.contracts.get(&read.target) == Some(&read.digest)
+        self.contract(&read.target) == Some(read.digest.as_str())
     }
 
     /// Identify the package origin in a stable declaration rendering or its canonical encoded fallback.
@@ -176,21 +204,32 @@ impl SettledCallInputs {
                 .strip_prefix(keywords::as_str(KeywordId::Pub))
                 .is_some_and(|path| path.starts_with("::"));
         }
-        matches!(decode_incan_symbol_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
+        matches!(decode_checked_declaration_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
     }
 
-    /// The settled reads the bodies of `module` make: one per calling body and direct function or method target indexed
-    /// here, with that target's contract digest, deduplicated and sorted.
+    /// The settled reads each executable role makes, deduplicated and sorted by its owner and the called declaration.
     pub fn reads(&self, module: &mut bir::BodyIrModule) -> Vec<SettledCallRead> {
-        let mut result = BTreeSet::new();
-        for body in module.bodies.iter_mut().chain(
-            module
-                .decorated_bindings
-                .iter_mut()
-                .map(|binding| &mut binding.original_body),
-        ) {
-            let reader = body.direct_call_id.path();
-            shared_reads::walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+        self.collect_reads(module, BTreeSet::new())
+    }
+
+    /// Retain the same argument reads plus this module's exact stored callable ABI dependencies.
+    pub fn reads_with_storage(
+        &self,
+        module: &mut bir::BodyIrModule,
+        info: &crate::typechecker::TypeCheckInfo,
+    ) -> Vec<SettledCallRead> {
+        self.collect_reads(module, self.storage.reads(module, info))
+    }
+
+    /// Walk the bodies' direct checked calls and finish the combined witness list in stable order.
+    fn collect_reads(
+        &self,
+        module: &mut bir::BodyIrModule,
+        mut result: BTreeSet<SettledCallRead>,
+    ) -> Vec<SettledCallRead> {
+        for (body, role) in module.executable_roles_mut() {
+            let reader = role.record_owner(&body.direct_call_id);
+            shared_reads::walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
                 let bir::StatementKind::Call { callee, .. } = &statement.kind else {
                     return;
                 };
@@ -202,7 +241,7 @@ impl SettledCallInputs {
                 if let Some(target) = owner.and_then(|owner| self.by_owner.get(owner)) {
                     if let Some(digest) = self.contracts.get(target) {
                         result.insert(SettledCallRead {
-                            reader: reader.to_owned(),
+                            reader: reader.as_ref().to_owned(),
                             target: target.clone(),
                             digest: digest.clone(),
                         });
@@ -214,18 +253,44 @@ impl SettledCallInputs {
     }
 }
 
+/// Give each collided method the declaration key its source checker published, when that key names exactly one target.
+/// A duplicated signature leaves each matching slot unresolved so the caller still uses its exact physical witness.
+fn signed_method_keys<'a>(
+    targets: &BTreeSet<(CanonicalSymbolId, String)>,
+    source_identity: &impl Fn(&CanonicalSymbolId) -> Option<&'a StableDeclarationId>,
+) -> Vec<Option<String>> {
+    let mut unique = BTreeMap::<&StableDeclarationId, Option<usize>>::new();
+    for (index, (id, _)) in targets.iter().enumerate() {
+        if id.kind == SemanticSourceTargetKind::Method
+            && let Some(identity) = source_identity(id).filter(|identity| identity.signature.is_some())
+        {
+            unique
+                .entry(identity)
+                .and_modify(|ordinal| *ordinal = None)
+                .or_insert(Some(index));
+        }
+    }
+    let mut keys = vec![None; targets.len()];
+    for (identity, ordinal) in unique {
+        if let Some(ordinal) = ordinal {
+            keys[ordinal] = Some(identity.render_compact());
+        }
+    }
+    keys
+}
+
 /// Keep ordinary declarations independent of edited coordinates, with the established collision fallback.
 fn contract_key(id: &CanonicalSymbolId) -> String {
     StableDeclarationId::from_canonical(id, None, None)
         .map(|stable| stable.render_compact())
-        .unwrap_or_else(|| encode_incan_symbol_identity(id))
+        .unwrap_or_else(|| encode_checked_declaration_identity(id))
 }
 
 /// Before any per-owner read witness has been staged, a partial restore can still keep a body
 /// without project callsites. The source checker and its settled semantic fields remain admissible otherwise.
 pub fn needs_call_witness(body: &mut bir::Body) -> bool {
     let mut needed = false;
-    shared_reads::walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+    shared_reads::walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         let bir::StatementKind::Call { callee, .. } = &statement.kind else {
             return;
         };

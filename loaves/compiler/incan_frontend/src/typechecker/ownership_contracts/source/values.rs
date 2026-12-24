@@ -155,55 +155,34 @@ impl Builder<'_> {
             {
                 incoming = self.apply_value_use(item, plan, incoming)?;
             } else {
-                self.require_source_profile(Unavailable {
-                    span: item.span,
-                    reason: "tuple element needs checked retained-owner projection".into(),
-                })?;
                 incoming = self.stored_value(item, expected, incoming)?;
             }
         }
         Ok(incoming)
     }
 
-    /// Mark constructor arguments whose selected stored field is itself a view type. This is the direct-field form of
-    /// the older generic-carrier projection below; both use the checked argument-slot binding and declaration order.
-    pub(super) fn constructor_view_fields(&self, span: Span) -> Option<Vec<bool>> {
-        let ty = self.checker.type_info.expr_type(span)?;
-        let (owner, arguments) = match ty {
-            ResolvedType::Named(owner) => (owner, &[][..]),
-            ResolvedType::Generic(owner, arguments) => (owner, arguments.as_slice()),
-            _ => return None,
-        };
-        let (parameters, fields, order) = match self.checker.lookup_type_info(owner)? {
-            TypeInfo::Model(info) => (&info.type_params, &info.fields, &info.field_order),
-            TypeInfo::Class(info) => (&info.type_params, &info.fields, &info.field_order),
-            TypeInfo::Newtype(info) => {
-                let underlying =
-                    substitute_resolved_type(&info.underlying, &type_param_subst_map(&info.type_params, arguments));
-                return Some(vec![self.checker.type_holds_borrow(&underlying)]);
+    /// A stored reference uses the canonical ownership mode, including source wrappers not yet projected to native
+    /// reference types. Same-spelled user types retain their ordinary owned field behavior.
+    pub(super) fn borrowed_field_type<'ty>(&self, ty: &'ty ResolvedType) -> Option<(bool, &'ty ResolvedType)> {
+        match ty {
+            ResolvedType::Ref(inner) => Some((false, inner)),
+            ResolvedType::RefMut(inner) => Some((true, inner)),
+            ResolvedType::Generic(name, arguments) => {
+                let [inner] = arguments.as_slice() else { return None };
+                match self.checker.explicit_ownership_mode(name)? {
+                    OwnershipMode::Borrowed => Some((false, inner)),
+                    OwnershipMode::BorrowedMut | OwnershipMode::Reference => Some((true, inner)),
+                    OwnershipMode::Owned => None,
+                }
             }
-            _ => return None,
-        };
-        let substitution = type_param_subst_map(parameters, arguments);
-        let binding = self.selected_constructor_fields(span)?;
-        Some(
-            binding
-                .argument_slots
-                .iter()
-                .map(|slot| {
-                    order.get(*slot).and_then(|name| fields.get(name)).is_some_and(|field| {
-                        let ty = substitute_resolved_type(&field.ty, &substitution);
-                        self.checker.type_holds_borrow(&ty)
-                    })
-                })
-                .collect(),
-        )
+            _ => None,
+        }
     }
 
     /// The field type each written constructor argument at `span` fills, in written order, with the owner's type
     /// arguments substituted; a newtype yields its substituted underlying type. `None` without a checked nominal owner
     /// or field binding.
-    fn constructor_argument_types(&self, span: Span) -> Option<Vec<ResolvedType>> {
+    pub(super) fn constructor_argument_types(&self, span: Span) -> Option<Vec<ResolvedType>> {
         let ty = self.checker.type_info.expr_type(span)?;
         let (owner, arguments) = match ty {
             ResolvedType::Named(owner) => (owner, &[][..]),
@@ -299,10 +278,6 @@ impl Builder<'_> {
             };
             if !self.fresh_or_copy_field(value) {
                 let Some(place) = self.optional_place(value)? else {
-                    self.require_source_profile(Unavailable {
-                        span: value.span,
-                        reason: "non-Copy variant payload needs checked ownership transfer materialization".into(),
-                    })?;
                     let destination = self
                         .checker
                         .type_info
@@ -385,8 +360,9 @@ impl Builder<'_> {
         )
     }
 
-    /// Evaluate a list that stores returned views, retaining each substituted source loan under the list value.
-    /// Non-view elements keep the same Copy-scalar boundary as an ordinary admitted list literal.
+    /// Evaluate a list that stores returned views or lazy results, retaining each substituted source loan under the
+    /// list value. Non-view elements keep the same Copy-scalar boundary as an ordinary admitted list literal. A list of
+    /// stored values that hold loans is an ordinary held store instead.
     pub(super) fn dependent_list(
         &mut self,
         entries: &[ListEntry],
@@ -396,13 +372,6 @@ impl Builder<'_> {
         for entry in entries {
             let ListEntry::Element(value) = entry else { continue };
             if self.retains_lazy_value(value) {
-                has_dependency = true;
-                break;
-            }
-            if let Some(path) = self.optional_place(value)?
-                && let super::Root::Binding(root) = path.place.root
-                && self.graph.dependent_locals.contains_key(&root)
-            {
                 has_dependency = true;
                 break;
             }
@@ -511,6 +480,15 @@ impl Builder<'_> {
                     });
                 }
             };
+            // A returned view needs the typed store boundary even when its presented payload is an ordinary value.
+            if self.call_relation(value)?.is_some() {
+                let element = element_type.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "list storage has no checked element type".into(),
+                })?;
+                incoming = self.stored_value(value, element, incoming)?;
+                continue;
+            }
             let copy_scalar = matches!(
                 self.checker.type_info.expr_type(value.span),
                 Some(
@@ -537,10 +515,6 @@ impl Builder<'_> {
                 continue;
             }
             if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: "list element needs checked retained-owner projection".into(),
-                })?;
                 let element = element_type.ok_or(Unavailable {
                     span: value.span,
                     reason: "list storage has no checked element type".into(),
@@ -575,6 +549,29 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// A fresh local accepts a constructor result with loans carried by its stored callable fields.
+    pub(super) fn stored_callable_constructor(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        let Expr::Call(callee, _, arguments) = &expression.node else {
+            return Ok(None);
+        };
+        let Some(types) = self.constructor_argument_types(expression.span) else {
+            return Ok(None);
+        };
+        if !arguments
+            .iter()
+            .zip(&types)
+            .any(|(argument, expected)| stored_callable_literal(argument, expected).is_some())
+        {
+            return Ok(None);
+        }
+        self.evaluate_model_construction(callee, arguments, expression.span, incoming)
+            .map(Some)
+    }
+
     /// A complete source constructor field binding constructs fresh storage after evaluating and transferring its
     /// supplied values in written order. Only proven closed defaults can omit caller accesses.
     pub(super) fn model_construction(
@@ -582,8 +579,26 @@ impl Builder<'_> {
         callee: &Spanned<Expr>,
         arguments: &[CallArg],
         span: Span,
-        mut incoming: Vec<usize>,
+        incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let result = self.evaluate_model_construction(callee, arguments, span, incoming)?;
+        if !result.loans.is_empty() {
+            return Err(Unavailable {
+                span,
+                reason: "a constructor retaining callable capture loans needs an owned local destination".into(),
+            });
+        }
+        Ok(result.incoming)
+    }
+
+    /// Evaluate all constructor arguments once and retain the loans of its admitted callable literals.
+    fn evaluate_model_construction(
+        &mut self,
+        callee: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
         let facts = &self.checker.type_info;
         let projected = facts.constructor_field_binding(span).is_none();
         if projected && !self.prospective {
@@ -593,7 +608,11 @@ impl Builder<'_> {
             })?;
         }
         if let Some(owner) = facts.body_ir_native_constructor_identity(span) {
-            return self.native_construction(owner, arguments, span, incoming);
+            let incoming = self.native_construction(owner, arguments, span, incoming)?;
+            return Ok(RetainedResult {
+                incoming,
+                loans: Vec::new(),
+            });
         }
         let owner = if self.prospective || projected {
             facts
@@ -619,6 +638,7 @@ impl Builder<'_> {
         }
         self.require_complete_field_binding(owner, arguments.len(), span)?;
         let argument_types = self.constructor_argument_types(span);
+        let mut loans = Vec::new();
         for (index, argument) in arguments.iter().enumerate() {
             let value = match argument {
                 CallArg::Positional(value) | CallArg::Named(_, value) => value,
@@ -630,22 +650,24 @@ impl Builder<'_> {
                 }
             };
             let expected = argument_types.as_ref().and_then(|types| types.get(index));
+            if let Some(closure) = expected.and_then(|expected| stored_callable_literal(argument, expected)) {
+                let captured = self.inline_closure_input(closure, incoming)?;
+                incoming = captured.incoming;
+                loans.extend(captured.loans);
+                continue;
+            }
             let stores_view = expected.is_some_and(|ty| self.checker.type_holds_borrow(ty));
             if stores_view {
                 self.validate_view_field_source(value)?;
             }
             let fresh_loop_index = expected.is_some_and(|expected| self.fresh_loop_index_field(value, expected));
             let fresh_loop_slice = expected.is_some_and(|expected| self.fresh_loop_slice_field(value, expected));
-            let classified = if stores_view {
-                None
-            } else {
-                expected
-                    .map(|expected| {
-                        self.classify_value_use(value, super::value_uses::ValueUseContext::ConstructorField(expected))
-                    })
-                    .transpose()?
-                    .flatten()
-            };
+            let classified = expected
+                .map(|expected| {
+                    self.classify_value_use(value, super::value_uses::ValueUseContext::ConstructorField(expected))
+                })
+                .transpose()?
+                .flatten();
             if let Some(plan) = classified {
                 incoming = self.apply_value_use(value, plan, incoming)?;
                 self.record_store_read(value, &incoming);
@@ -676,7 +698,7 @@ impl Builder<'_> {
             }
             incoming = self.expression(value, incoming, false)?;
         }
-        Ok(incoming)
+        Ok(RetainedResult { incoming, loans })
     }
 
     /// Project a foreign constructor from the checked layout and the same slots used for lowering. Native defaults
@@ -1031,4 +1053,19 @@ impl Builder<'_> {
             _ => false,
         }
     }
+}
+
+/// Identify the callable literal occupying an explicitly checked stored view field.
+fn stored_callable_literal<'a>(argument: &'a CallArg, expected: &ResolvedType) -> Option<&'a Spanned<Expr>> {
+    let CallArg::Named(_, value) = argument else {
+        return None;
+    };
+    if expected.stored_callable_signature().is_none() {
+        return None;
+    }
+    let mut value = value;
+    while let Expr::Paren(inner) = &value.node {
+        value = inner;
+    }
+    matches!(value.node, Expr::Closure(..)).then_some(value)
 }

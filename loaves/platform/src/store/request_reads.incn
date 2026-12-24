@@ -1,9 +1,11 @@
 """Request-local authentication and independent measurement of immutable store frames."""
 
 from std.primitives.hex import hexlify
-from crate.store.index import Location
-from crate.store.path import StorePath as Path
-from crate.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
+from loaf.store.index import Location
+from loaf.store.page_request import begin_page_request, end_page_request
+from loaf.store.codec import binding_revision
+from loaf.store.path import StorePath as Path
+from loaf.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
 
 pub type FrameAddress = str
 
@@ -16,12 +18,16 @@ class RequestFrames:
 
     pub def find(self, address: Option[FrameAddress]) -> Option[Lookup]:
         """Return an authenticated view, if this request already read that address."""
+        if not self.active:
+            return None
         if let Some(key) = address:
             return self.frames.get(key)
         return None
 
     pub def keep(mut self, address: Option[FrameAddress], selected: Lookup) -> None:
         """Retain the original mapped bytes without making a payload copy."""
+        if not self.active:
+            return
         if let Some(key) = address:
             self.frames[key] = selected
 
@@ -51,6 +57,7 @@ pub def retain_frame(address: Option[FrameAddress], selected: Lookup) -> None:
 
 pub def begin_request_reads() -> None:
     """Open the current request's reader for the snapshots it independently selects."""
+    begin_page_request()
     begin_segment_reads()
     request_frames.start()
 
@@ -59,6 +66,7 @@ pub def end_request_reads() -> None:
     """Release the active request's authenticated frame views."""
     request_frames.finish()
     end_segment_reads()
+    end_page_request()
 
 
 pub enum Lookup:
@@ -91,7 +99,7 @@ class FrameReadMeasurement:
     pub def record(mut self, key: str, location: Location, value_size: int) -> None:
         """Count one authenticated read by frame revision during the active observation."""
         if self.active:
-            revision = hexlify(location.digest)
+            revision = binding_revision(key, location)
             if revision in self.frames:
                 previous = self.frames[revision]
                 self.frames[revision] = FrameRead(key=key, revision=revision, reads=previous.reads + 1,
@@ -127,8 +135,11 @@ pub def finish_frame_reads() -> list[FrameRead]:
 
 
 pub def frame_address(path: Path, key: str, location: Location) -> Option[FrameAddress]:
-    """Name an exact physical frame only while an owner has opened a request reader."""
-    if not request_frames.active:
-        return None
-    physical = f"{location.offset}:{location.length}:{hexlify(location.digest)}:{location.tombstone}"
-    return Some(f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}{physical}:{key}")
+    """Bind a frame's complete physical coordinate for request reads and owner-scoped authentication receipts."""
+    digest = hexlify(location.digest)
+    shared = location.is_shared()
+    physical = f"{location.offset}:{location.length}:{digest}:{location.tombstone}:{shared}:{location.inline_value}"
+    binding = match shared:
+        true => ""
+        false => key
+    return Some(f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}{physical}:{binding}")

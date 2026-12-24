@@ -4,10 +4,12 @@
 use super::input_flow::CaptureLayout;
 use super::input_flow::{self, Reader};
 use super::types::{parameter_fields, read_parameters, read_type, type_fields};
-use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
+use super::{BodyLocal, NodeBindingError, Positions, Rows, Span, span_of, value_uses};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
+use crate::symbols::ResolvedType;
 use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingSlot};
+use crate::typechecker::ownership_contracts::type_answers::{TypeAnswers, TypeQuestion};
 use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps, OverlapRepair};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
@@ -19,14 +21,7 @@ use std::collections::HashMap;
 mod tests;
 
 /// Persist calls, local modes and whole control-flow graphs independently of declaration ownership metadata.
-pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fields) -> Result<(), NodeBindingError> {
-    if local.protocols.explicit_input_flow.values().any(|flow| {
-        matches!(flow,
-            InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. }
-                if !graph.value_uses.is_empty())
-    }) {
-        return Err(NodeBindingError::Unsupported("current-source value classification"));
-    }
+pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Rows) -> Result<(), NodeBindingError> {
     for (owner, decisions) in &local.protocols.explicit_input_copy {
         let mut row = vec![
             "input-copy".into(),
@@ -36,12 +31,33 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
             positions.identity(owner)?,
         ];
         let mut entries = Vec::with_capacity(decisions.len());
-        for (ty, supported) in decisions {
+        for (ty, copies) in decisions {
             let mut entry = Vec::new();
             type_fields(ty, &mut entry)?;
             let key = input_flow::canonical_key(&entry);
-            entry.push(supported.to_string());
+            entry.push(copies.to_string());
             entries.push((key, entry));
+        }
+        input_flow::ordered_fields(entries, &mut row)?;
+        fields.push(row);
+    }
+    for (owner, answers) in &local.protocols.explicit_input_type_answers {
+        let mut row = vec![
+            "input-copy".into(),
+            positions.nodes.anchor(span_of(owner))?.path,
+            "answers".into(),
+            "1".into(),
+            positions.identity(owner)?,
+        ];
+        let mut entries = Vec::new();
+        for (question, types) in answers {
+            for (ty, answer) in types {
+                let mut entry = vec![question.as_str().into()];
+                type_fields(ty, &mut entry)?;
+                let key = input_flow::canonical_key(&entry);
+                entry.push(answer.to_string());
+                entries.push((key, entry));
+            }
         }
         input_flow::ordered_fields(entries, &mut row)?;
         fields.push(row);
@@ -109,6 +125,9 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
     }
     for (owner, flow) in &local.protocols.explicit_input_flow {
         fields.push(project_input_flow(positions, owner, flow)?);
+        if let InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. } = flow {
+            value_uses::project(positions, graph, fields)?;
+        }
     }
     Ok(())
 }
@@ -132,11 +151,9 @@ fn project_input_flow(
     ];
     project_flow_schema(&mut row, if ordinary { "10" } else { "5" }, capture_layout);
     match flow {
-        InputFlow::Checked { graph, analysis } => {
-            if &graph.owner != owner || flow::analyze(graph).as_ref() != Ok(analysis) {
-                return Err(NodeBindingError::InvalidField(
-                    "ownership graph analysis mismatch".into(),
-                ));
+        InputFlow::Checked { graph, .. } => {
+            if &graph.owner != owner {
+                return Err(NodeBindingError::InvalidField("ownership graph owner mismatch".into()));
             }
             row.push("checked".into());
             input_flow::project(positions, graph, ordinary, capture_layout, &mut row)?;
@@ -152,10 +169,8 @@ fn project_input_flow(
             reason.reason.clone(),
         ]),
         InputFlow::Invalid { graph, fault } => {
-            if &graph.owner != owner || flow::analyze(graph).as_ref().err() != Some(fault) {
-                return Err(NodeBindingError::InvalidField(
-                    "ownership graph refusal mismatch".into(),
-                ));
+            if &graph.owner != owner {
+                return Err(NodeBindingError::InvalidField("ownership graph owner mismatch".into()));
             }
             row.push("invalid".into());
             input_flow::project(positions, graph, ordinary, capture_layout, &mut row)?;
@@ -277,7 +292,12 @@ fn restore_read_only_indices(reader: &mut Reader<'_>, graph: &mut flow::Graph) -
 }
 
 /// Decode one complete ownership protocol row. Neither missing owners nor duplicate rows can introduce authority.
-pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[String]) -> Result<(), NodeBindingError> {
+pub(super) fn restore(
+    positions: &Positions,
+    local: &mut BodyLocal,
+    row: &[String],
+    held: &[internal_models_native::CheckedHeldStore],
+) -> Result<(), NodeBindingError> {
     let anchor = positions.span(&row[1])?;
     let mut reader = Reader::new(positions, &row[4..]);
     let version = row.get(3).map(String::as_str);
@@ -294,6 +314,7 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
     let schema = match base {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         Some("5") => 5,
         Some("6") => 6,
         Some("7") => 7,
@@ -303,12 +324,21 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
     };
     match (row[0].as_str(), row[2].as_str()) {
         ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
+        ("input-copy", "answers") => restore_type_answers(&mut reader, local, anchor, schema)?,
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
         ("input-call", "overlap") if matches!(schema, 1 | 2) => {
             restore_call_input_overlaps(&mut reader, local, anchor, schema)?;
         }
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
-        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema, capture_layout)?,
+        ("input-flow", "graph") => {
+            restore_input_flow(&mut reader, local, anchor, schema, capture_layout, &row[1], held)?
+        }
+        ("input-flow", "pattern-reads") if schema == 1 => {
+            value_uses::restore_pattern_reads(&mut reader, value_uses::graph(local, anchor)?)?;
+        }
+        ("input-flow", "value-uses") if schema == 1 => {
+            value_uses::restore(&mut reader, value_uses::graph(local, anchor)?)?;
+        }
         _ => return Err(NodeBindingError::MissingNode),
     }
     reader.finish()
@@ -381,22 +411,58 @@ fn restore_input_copy(
     let mut previous = String::new();
     for _ in 0..reader.count()? {
         let before = reader.values.as_slice();
-        let ty = read_type(&mut reader.values)?;
-        let mut canonical = Vec::new();
-        type_fields(&ty, &mut canonical)?;
-        let consumed = before.len() - reader.values.len();
-        if canonical.as_slice() != &before[..consumed] {
-            return Err(NodeBindingError::InvalidField("noncanonical checked Copy type".into()));
-        }
+        let ty = canonical_type(reader)?;
         input_flow::ordered_key(&mut previous, before, reader.values.len())?;
-        let supported = reader.boolean()?;
-        if decisions.insert(ty, supported).is_some() {
+        if decisions.insert(ty, reader.boolean()?).is_some() {
             return Err(NodeBindingError::InvalidField("duplicate checked Copy type".into()));
         }
     }
     reader.finish()?;
     local.protocols.explicit_input_copy.insert(owner, decisions);
     Ok(())
+}
+
+/// The answers one owner's ownership graph was built from, by question and checked type in canonical order.
+fn restore_type_answers(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    anchor: Span,
+    schema: usize,
+) -> Result<(), NodeBindingError> {
+    if schema != 1 {
+        return Err(NodeBindingError::Unsupported("type answer record schema"));
+    }
+    let owner = reader.identity()?;
+    if span_of(&owner) != anchor || local.protocols.explicit_input_type_answers.contains_key(&owner) {
+        return Err(NodeBindingError::WrongOwner);
+    }
+    let mut answers = TypeAnswers::new();
+    let mut previous = String::new();
+    for _ in 0..reader.count()? {
+        let before = reader.values.as_slice();
+        let question = TypeQuestion::from_record(reader.token()?).ok_or(NodeBindingError::MissingNode)?;
+        let ty = canonical_type(reader)?;
+        input_flow::ordered_key(&mut previous, before, reader.values.len())?;
+        let answer = reader.boolean()?;
+        if answers.entry(question).or_default().insert(ty, answer).is_some() {
+            return Err(NodeBindingError::InvalidField("duplicate type answer".into()));
+        }
+    }
+    reader.finish()?;
+    local.protocols.explicit_input_type_answers.insert(owner, answers);
+    Ok(())
+}
+
+/// Read one checked type, and refuse a spelling that the record would not write itself.
+fn canonical_type(reader: &mut Reader<'_>) -> Result<ResolvedType, NodeBindingError> {
+    let before = reader.values.as_slice();
+    let ty = read_type(&mut reader.values)?;
+    let mut canonical = Vec::new();
+    type_fields(&ty, &mut canonical)?;
+    if canonical.as_slice() != &before[..before.len() - reader.values.len()] {
+        return Err(NodeBindingError::InvalidField("noncanonical checked type".into()));
+    }
+    Ok(ty)
 }
 
 /// An explicit input call contract at its site.
@@ -515,6 +581,8 @@ fn restore_input_flow(
     anchor: Span,
     schema: usize,
     capture_layout: CaptureLayout,
+    graph_anchor: &str,
+    held: &[internal_models_native::CheckedHeldStore],
 ) -> Result<(), NodeBindingError> {
     if !matches!(schema, 5 | 6 | 9 | 10) {
         return Err(NodeBindingError::Unsupported("input-flow record schema"));
@@ -538,6 +606,7 @@ fn restore_input_flow(
             if schema >= 10 {
                 restore_read_only_indices(reader, &mut graph)?;
             }
+            super::held_values::restore_graph(reader.positions, &mut graph, graph_anchor, held)?;
             let owner = graph.owner.clone();
             let analysis = flow::analyze(&graph);
             let flow = if checked {

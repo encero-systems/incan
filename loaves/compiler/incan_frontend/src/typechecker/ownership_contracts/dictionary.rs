@@ -49,6 +49,7 @@ impl TypeChecker {
                 == Some(BuiltinMethodId::Dict(DictMethodId::Get))
             && let Some(identity) = self.current_body_identity().cloned()
         {
+            self.candidate_set_write(|checker| &mut checker.dictionary_lookup_bodies, &identity);
             self.dictionary_lookup_bodies.insert(identity);
         }
     }
@@ -214,7 +215,9 @@ fn lookup_is_read_only(graph: &Graph, analysis: &Analysis, lookup: &DictionaryLo
 /// Associate permission and active-loan conflicts with the dictionary loan that caused them.
 fn conflict_uses_loan(graph: &Graph, conflict: &Conflict, loan: LoanId) -> bool {
     match conflict.kind {
-        ConflictKind::ActiveLoan(active) | ConflictKind::UnavailableLoan(active) => descends_from(graph, active, loan),
+        ConflictKind::ActiveLoan(active) | ConflictKind::UnavailableLoan(active) | ConflictKind::Outlives(active) => {
+            descends_from(graph, active, loan)
+        }
         ConflictKind::Permission | ConflictKind::Moved(_) => matches!(
             graph.nodes.get(conflict.node).map(|node| &node.event),
             Some(Event::Access { through: Some(used), .. }) if descends_from(graph, *used, loan)

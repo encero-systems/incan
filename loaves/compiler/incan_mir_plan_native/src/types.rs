@@ -1,9 +1,19 @@
 //! Plan value types and source spans: scalars, sized numerics, list leaves, tuple elements and their projections.
 
-use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use incan_semantics_core::native_positions::{NativePositionMap, SourceCoordinate};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::record_types::CanonicalSymbolId;
 use crate::span_file::SpanFile;
+
+/// Namespace reserved for checked Option and Result layouts scoped to one open callable.
+pub const OPEN_CARRIER_PREFIX: &str = "__IncanCarrierOpen_";
 
 /// One tuple element's layout: a scalar, owned or frozen text, an owned collection, or a model or enum carrier.
 /// A Copy function pointer, exact scalar, nominal or slice reference, or nested tuple retains its full layout.
@@ -40,15 +50,131 @@ pub enum TupleElement {
     FrozenCollection(String, Vec<PlanType>),
     /// An owned, uninhabited field retains the checked type even in a tuple no expression can construct.
     Never,
+    /// An owned, read-only callable view retains its exact invocation signature as a tuple field.
+    Closure(Vec<PlanType>),
+    /// An owned callable view invoked through exclusive access to its tuple field.
+    ExclusiveClosure(Vec<PlanType>),
+    /// An element whose type is bound by the open callable's native signature.
+    Parameter(u32, String),
+    /// A native nominal applied to the open callable's arguments.
+    Applied(String, Vec<PlanType>),
+}
+
+/// One rare native type payload that would reserve space in every Plan type if held inline.
+///
+/// Copies keep the same immutable allocation, and writers serialize the payload in its original shape.
+#[derive(PartialEq, Eq)]
+pub struct SharedPlanValue<T>(Arc<T>);
+
+/// One retained tuple element layout shared by a zip owner and its checked references.
+pub type ZipElement = SharedPlanValue<TupleElement>;
+
+impl<T> Clone for SharedPlanValue<T> {
+    /// Share the payload without copying its layout or declaration identity.
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedPlanValue<T> {
+    /// Render exactly the original value in Plan diagnostics and native alias names.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.0.as_ref(), formatter)
+    }
+}
+
+impl<T> From<T> for SharedPlanValue<T> {
+    /// Move the selected payload into one allocation reused by its Plan carriers.
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> Deref for SharedPlanValue<T> {
+    type Target = T;
+
+    /// Read the checked payload without allocating storage for another carrier.
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> SharedPlanValue<T> {
+    /// Reclaim an owned payload when its consumer needs to move it to a different representation.
+    pub fn into_value(self) -> T {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl<T: Serialize> Serialize for SharedPlanValue<T> {
+    /// Persist the original value without including the sharing handle.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for SharedPlanValue<T> {
+    /// Restore the same value written by the previous inline representation.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// One-based location retaining a shared file handle, so copying a span never copies its path text. The handle
 /// serializes as its path, and decoding a plan restores one shared handle per file.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct SourceSpan {
     pub file: SpanFile,
     pub line: i64,
     pub column: i64,
+}
+
+thread_local! {
+    static NATIVE_POSITIONS: RefCell<Option<Arc<BTreeMap<String, NativePositionMap>>>> = const { RefCell::new(None) };
+}
+
+/// Serialize the native position projection for a producer digest. Ordinary transported plan records keep their
+/// authored positions so the adapter or an inspecting tool can choose its own coordinate presentation.
+pub fn with_native_positions<T>(positions: &Arc<BTreeMap<String, NativePositionMap>>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<BTreeMap<String, NativePositionMap>>>);
+
+    impl Drop for Restore {
+        /// Restore the caller's encoding, including on an error path.
+        fn drop(&mut self) {
+            NATIVE_POSITIONS.with(|active| active.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(NATIVE_POSITIONS.with(|active| active.replace(Some(Arc::clone(positions)))));
+    work()
+}
+
+/// Project one authored coordinate of `file` as a producer digest's span serialization does. Outside a digest scope,
+/// or for a file without a position map, the authored coordinate stands.
+pub fn native_coordinate(file: &str, authored: SourceCoordinate) -> SourceCoordinate {
+    NATIVE_POSITIONS.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .and_then(|positions| positions.get(file))
+            .map_or(authored, |positions| positions.native(authored))
+    })
+}
+
+impl Serialize for SourceSpan {
+    /// Preserve the transport shape while choosing the coordinates appropriate to this output.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let authored = SourceCoordinate {
+            line: self.line,
+            column: self.column,
+        };
+        let point = native_coordinate(self.file.as_str(), authored);
+        let mut span = serializer.serialize_struct("SourceSpan", 3)?;
+        span.serialize_field("file", &self.file)?;
+        span.serialize_field("line", &point.line)?;
+        span.serialize_field("column", &point.column)?;
+        span.end()
+    }
 }
 
 /// Scalar, flat tuple, Copy function pointer, and exact retained nominal/carrier leaves; hash keys still require
@@ -90,6 +216,14 @@ pub enum ListLeaf {
     Reference(Vec<PlanType>),
     /// An uninhabited element type still gives an empty collection an exact layout.
     Never,
+    /// An owned, read-only callable view stored as a collection element or dictionary value.
+    Closure(Vec<PlanType>),
+    /// An owned callable view invoked through exclusive access to its collection element.
+    ExclusiveClosure(Vec<PlanType>),
+    /// An element whose type is bound by the open callable's native signature.
+    Parameter(u32, String),
+    /// A native nominal applied to the open callable's arguments.
+    Applied(String, Vec<PlanType>),
 }
 
 /// Exact sized carrier retained by an overflow pair.
@@ -206,9 +340,9 @@ pub enum PlanType {
     /// A source range value: four Copy scalar fields in declared range field order.
     RangeValue,
     /// Lazy zip over independent owned list snapshots; references retain poll authority.
-    ZipIterator(TupleElement, TupleElement),
-    ZipIteratorRef(TupleElement, TupleElement),
-    ZipIteratorMutRef(TupleElement, TupleElement),
+    ZipIterator(ZipElement, ZipElement),
+    ZipIteratorRef(ZipElement, ZipElement),
+    ZipIteratorMutRef(ZipElement, ZipElement),
     /// Lazy runtime generators retain the admitted immediate element representation.
     Generator(ListLeaf, i64),
     GeneratorMutRef(ListLeaf, i64),
@@ -254,7 +388,125 @@ pub enum PlanType {
     Boxed(Vec<PlanType>),
     /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type. This remains last so older
     /// serialized plan discriminants keep their existing values.
-    Trait(CanonicalSymbolId),
+    Trait(SharedPlanValue<CanonicalSymbolId>),
+    /// A body-local standard hash iterator lending one value or a key and value from its owner.
+    HashedIterator(Vec<PlanType>),
+    /// A temporary native FnMut environment owned by a call-only parameter.
+    LendingClosure(Vec<PlanType>),
+    /// One invocation loans the call-only parameter's callable receiver.
+    LendingClosureRef(Vec<PlanType>),
+    /// A native type binder, indexed in declaration order, with its source name for the Rust signature.
+    Parameter(u32, String),
+    /// Application of the defining Loaf's native generic nominal declaration.
+    Applied(String, Vec<PlanType>),
+}
+
+impl PlanType {
+    /// Determine whether this value must be named inside a Rust generic binder's scope.
+    pub fn uses_open_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(..) => true,
+            Self::Enum(_, name) | Self::EnumRef(_, name) | Self::EnumMutRef(_, name) => {
+                name.starts_with(OPEN_CARRIER_PREFIX)
+            }
+            Self::Applied(_, types)
+            | Self::ScalarRef(types)
+            | Self::ScalarMutRef(types)
+            | Self::FrozenCollection(_, types)
+            | Self::FrozenCollectionRef(_, types)
+            | Self::TypeToken(types)
+            | Self::FunctionPointer(types)
+            | Self::FunctionItem(_, types)
+            | Self::Closure(types)
+            | Self::ClosureRef(types)
+            | Self::ClosureOnce(types)
+            | Self::NativeClosure(types, _, _)
+            | Self::SharedCallable(types)
+            | Self::BorrowingClosure(types)
+            | Self::BorrowingClosureRef(types)
+            | Self::ExclusiveClosure(types)
+            | Self::ExclusiveClosureRef(types)
+            | Self::LendingClosure(types)
+            | Self::LendingClosureRef(types)
+            | Self::CallableArguments(types)
+            | Self::Future(types)
+            | Self::NativeSlice(types)
+            | Self::SliceRef(types)
+            | Self::SliceMutRef(types)
+            | Self::NativeArray(types, _)
+            | Self::NativeArrayRef(types, _)
+            | Self::NativeArrayMutRef(types, _)
+            | Self::RawPointer(_, types)
+            | Self::Boxed(types)
+            | Self::HashedIterator(types) => types.iter().any(Self::uses_open_parameter),
+            Self::List(element, _)
+            | Self::ListRef(element, _)
+            | Self::ListMutRef(element, _)
+            | Self::ListIntoIter(element, _)
+            | Self::ListIntoIterMutRef(element, _)
+            | Self::Set(element)
+            | Self::SetRef(element)
+            | Self::SetMutRef(element)
+            | Self::Generator(element, _)
+            | Self::GeneratorMutRef(element, _)
+            | Self::GeneratorYield(element, _)
+            | Self::GeneratorYieldRef(element, _) => element.uses_open_parameter(),
+            Self::Dict(key, value) | Self::DictRef(key, value) | Self::DictMutRef(key, value) => {
+                key.uses_open_parameter() || value.uses_open_parameter()
+            }
+            Self::Tuple(elements) | Self::TupleRef(elements) | Self::TupleMutRef(elements) => {
+                elements.iter().any(TupleElement::uses_open_parameter)
+            }
+            Self::ZipIterator(left, right)
+            | Self::ZipIteratorRef(left, right)
+            | Self::ZipIteratorMutRef(left, right) => left.uses_open_parameter() || right.uses_open_parameter(),
+            _ => false,
+        }
+    }
+}
+
+impl ListLeaf {
+    /// Follow open binders through an element without copying its stored nested layout.
+    fn uses_open_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(..) => true,
+            Self::Enum(_, name) => name.starts_with(OPEN_CARRIER_PREFIX),
+            Self::Applied(_, types)
+            | Self::FrozenCollection(_, types)
+            | Self::FunctionPointer(types)
+            | Self::TypeToken(types)
+            | Self::Reference(types)
+            | Self::Closure(types)
+            | Self::ExclusiveClosure(types) => types.iter().any(PlanType::uses_open_parameter),
+            Self::List(elements, _) | Self::Dict(elements) | Self::Set(elements) => {
+                elements.iter().any(Self::uses_open_parameter)
+            }
+            Self::Tuple(elements) => elements.iter().any(TupleElement::uses_open_parameter),
+            _ => false,
+        }
+    }
+}
+
+impl TupleElement {
+    /// Follow open binders through a tuple's checked component storage.
+    fn uses_open_parameter(&self) -> bool {
+        match self {
+            Self::Parameter(..) => true,
+            Self::Enum(_, name) => name.starts_with(OPEN_CARRIER_PREFIX),
+            Self::Applied(_, types)
+            | Self::FunctionPointer(types)
+            | Self::Reference(_, types)
+            | Self::SliceRef(types)
+            | Self::SliceMutRef(types)
+            | Self::FrozenCollection(_, types)
+            | Self::Closure(types)
+            | Self::ExclusiveClosure(types) => types.iter().any(PlanType::uses_open_parameter),
+            Self::Tuple(elements) => elements.iter().any(Self::uses_open_parameter),
+            Self::List(element, _) | Self::Set(element) => element.uses_open_parameter(),
+            Self::Dict(key, value) => key.uses_open_parameter() || value.uses_open_parameter(),
+            _ => false,
+        }
+    }
 }
 
 /// Recover one admitted leaf's exact representation for lowering and adapter consumers.
@@ -264,6 +516,8 @@ pub enum PlanType {
 pub fn list_leaf_type(leaf: &ListLeaf) -> PlanType {
     match leaf {
         ListLeaf::Int => PlanType::Int,
+        ListLeaf::Parameter(index, name) => PlanType::Parameter(*index, name.clone()),
+        ListLeaf::Applied(path, args) => PlanType::Applied(path.clone(), args.clone()),
         ListLeaf::Float => PlanType::Float,
         ListLeaf::Bool => PlanType::Bool,
         ListLeaf::Str => PlanType::String,
@@ -280,6 +534,8 @@ pub fn list_leaf_type(leaf: &ListLeaf) -> PlanType {
         ListLeaf::FrozenBytes => PlanType::FrozenBytes,
         ListLeaf::FrozenCollection(name, elements) => PlanType::FrozenCollection(name.clone(), elements.clone()),
         ListLeaf::FunctionPointer(signature) => PlanType::FunctionPointer(signature.clone()),
+        ListLeaf::Closure(signature) => PlanType::Closure(signature.clone()),
+        ListLeaf::ExclusiveClosure(signature) => PlanType::ExclusiveClosure(signature.clone()),
         ListLeaf::TypeToken(represented) => PlanType::TypeToken(represented.clone()),
         ListLeaf::List(element, depth) => match element.first() {
             Some(first) => PlanType::List(first.clone(), *depth),
@@ -327,6 +583,8 @@ pub fn range_field_types() -> Vec<PlanType> {
 /// Recover a tuple field's exact local type from the admitted layout.
 pub fn tuple_element_type(element: &TupleElement) -> PlanType {
     match element {
+        TupleElement::Parameter(index, name) => PlanType::Parameter(*index, name.clone()),
+        TupleElement::Applied(path, args) => PlanType::Applied(path.clone(), args.clone()),
         TupleElement::Int => PlanType::Int,
         TupleElement::Float => PlanType::Float,
         TupleElement::Numeric(kind) => sized_plan_type(kind),
@@ -341,6 +599,8 @@ pub fn tuple_element_type(element: &TupleElement) -> PlanType {
         TupleElement::Enum(owner, name) => PlanType::Enum(*owner, name.clone()),
         TupleElement::Tuple(elements) => PlanType::Tuple(elements.clone()),
         TupleElement::FunctionPointer(signature) => PlanType::FunctionPointer(signature.clone()),
+        TupleElement::Closure(signature) => PlanType::Closure(signature.clone()),
+        TupleElement::ExclusiveClosure(signature) => PlanType::ExclusiveClosure(signature.clone()),
         TupleElement::Reference(mutable, elements) => reference_type(*mutable, elements),
         TupleElement::ModelRef(index, name) => PlanType::ModelRef(*index, name.clone()),
         TupleElement::ModelMutRef(index, name) => PlanType::ModelMutRef(*index, name.clone()),
@@ -365,6 +625,17 @@ fn reference_type(mutable: bool, referent: &[PlanType]) -> PlanType {
             PlanType::String => return PlanType::StringRef,
             PlanType::Enum(owner, name) if mutable => return PlanType::EnumMutRef(*owner, name.clone()),
             PlanType::Enum(owner, name) => return PlanType::EnumRef(*owner, name.clone()),
+            PlanType::List(leaf, depth) if mutable => return PlanType::ListMutRef(leaf.clone(), *depth),
+            PlanType::List(leaf, depth) => return PlanType::ListRef(leaf.clone(), *depth),
+            PlanType::Set(leaf) if mutable => return PlanType::SetMutRef(leaf.clone()),
+            PlanType::Set(leaf) => return PlanType::SetRef(leaf.clone()),
+            PlanType::Dict(key, value) if mutable => return PlanType::DictMutRef(key.clone(), value.clone()),
+            PlanType::Dict(key, value) => return PlanType::DictRef(key.clone(), value.clone()),
+            PlanType::Tuple(elements) if mutable => return PlanType::TupleMutRef(elements.clone()),
+            PlanType::Tuple(elements) => return PlanType::TupleRef(elements.clone()),
+            PlanType::FrozenCollection(name, elements) if !mutable => {
+                return PlanType::FrozenCollectionRef(name.clone(), elements.clone());
+            }
             _ => {}
         }
     }

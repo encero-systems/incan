@@ -5,7 +5,7 @@
 //! Loaves, the vocabulary they bring and the active features are decided once per unit.
 
 use incan_loaf_names::artifact_stem;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -16,11 +16,11 @@ use crate::diagnostics::CliDiagnosticFailure;
 use crate::error::{CliError, CliResult};
 use crate::modules::SourceModuleImports;
 pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
-use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
+use crate::typecheck::receiver_inheritance::{ReceiverDeclaration, SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
 use crate::unit::UnitDescription;
 use incan_frontend::ast::{Program, Span};
-use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord};
+use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord, NamespaceReceiverDemand};
 use incan_frontend::contract_metadata::{
     CanonicalModelBundle, materialize_contract_models, read_project_model_bundles,
 };
@@ -46,8 +46,10 @@ pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
     source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     pub(crate) callable_inputs: crate::body_ir::CallableInputChecks,
-    type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
-    type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
+    pub(crate) stored_callable_contracts: incan_frontend::typechecker::StoredCallableContracts,
+    type_infos: Vec<Arc<TypeCheckInfo>>,
+    type_info_by_path: BTreeMap<PathBuf, usize>,
+    type_info_by_module_path: BTreeMap<Vec<String>, usize>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
     namespace_bodies: NamespaceBodies,
     pub(crate) namespace_package_roots: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
@@ -55,9 +57,17 @@ pub struct CompilationAnalysis {
 }
 
 impl CompilationAnalysis {
-    /// Return the checked facts of one collected source file.
+    /// The complete declaring compilation's settled callable storage guarantees.
+    pub fn stored_callable_contracts(&self) -> &incan_frontend::typechecker::StoredCallableContracts {
+        &self.stored_callable_contracts
+    }
+
+    /// Return the checked facts of one collected source file. Native compilation keeps only its outstanding
+    /// source-diagnostic and call-settlement facts after it builds the module's Body IR.
     pub fn type_info_for_path(&self, path: &Path) -> Option<&TypeCheckInfo> {
-        self.type_info_by_path.get(path).map(Arc::as_ref)
+        self.type_info_by_path
+            .get(path)
+            .map(|&index| self.type_infos[index].as_ref())
     }
 
     /// Return the checked facts of one compiler module identity.
@@ -65,7 +75,9 @@ impl CompilationAnalysis {
     /// Identity is distinct from a source file path because the test runner may create multiple compiler modules rooted
     /// at the same file.
     pub fn type_info_for_module_path(&self, path: &[String]) -> Option<&TypeCheckInfo> {
-        self.type_info_by_module_path.get(path).map(Arc::as_ref)
+        self.type_info_by_module_path
+            .get(path)
+            .map(|&index| self.type_infos[index].as_ref())
     }
 
     /// Return portable HIR and semantic fact snapshots keyed by source path.
@@ -73,10 +85,22 @@ impl CompilationAnalysis {
         &self.semantic_snapshots_by_path
     }
 
+    /// Release the facts a source module's final Body IR reader consumed. The editor keeps its own analysis
+    /// and never enters this boundary. Several synthetic modules sharing a path retire that path together.
+    pub(crate) fn release_module_body_facts(&mut self, path: &Path) {
+        if let Some(&index) = self.type_info_by_path.get(path)
+            && let Some(facts) = Arc::get_mut(&mut self.type_infos[index])
+        {
+            facts.release_body_ir_facts();
+        }
+    }
+
     /// Release source facts after Body IR construction and checked call settlement.
     /// Namespace admission and lowering witnesses remain available to graph publication.
     pub fn release_source_check_facts(&mut self) {
         self.source_receivers = Vec::new();
+        self.callable_inputs = Default::default();
+        self.type_infos.clear();
         self.type_info_by_path.clear();
         self.type_info_by_module_path.clear();
     }
@@ -84,6 +108,17 @@ impl CompilationAnalysis {
     /// Identify an authenticated source namespace without reading its executable frame.
     pub fn namespace_admitted(&self, path: &Path) -> bool {
         self.namespace_bodies.contains(path)
+    }
+
+    /// Identify only retained namespaces that contributed an exact external requirement to this check.
+    pub fn namespaces_requiring(
+        &self,
+        identity: &incan_semantics_core::CanonicalSymbolId,
+    ) -> impl Iterator<Item = &str> {
+        self.lowering_namespaces
+            .iter()
+            .filter(move |header| header.package_roots.contains(identity))
+            .map(|header| header.source.as_str())
     }
 
     /// Borrow the exact executable frame for a selected source when a consumer needs its body.
@@ -120,7 +155,26 @@ impl CompilationAnalysis {
         &mut self,
         modules: &[ParsedModule],
     ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
-        self.namespace_bodies.take_planning_modules(modules, &self.imports)
+        // Cold compilation already owns its checked modules. Only a selected companion can need these bindings.
+        if !self.namespace_bodies.has_planning() {
+            return self.namespace_bodies.take_planning_modules(modules, &HashSet::new());
+        }
+        let selected = modules
+            .iter()
+            .filter(|module| !self.namespace_bodies.contains(&module.file_path))
+            .filter_map(|module| self.type_info_by_path.get(&module.file_path))
+            .flat_map(|&index| self.type_infos[index].native_declaration_selections())
+            .chain(self.callable_inputs.targets())
+            .filter(|identity| {
+                use incan_semantics_core::{SemanticSourceTargetKind as Kind, SymbolOrigin};
+                matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+                    && !matches!(
+                        identity.kind,
+                        Kind::Local | Kind::Parameter | Kind::Receiver | Kind::GenericBinder
+                    )
+            })
+            .collect();
+        self.namespace_bodies.take_planning_modules(modules, &selected)
     }
 
     /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
@@ -132,23 +186,25 @@ impl CompilationAnalysis {
         ReceiverSelection::collect(
             modules,
             &self.source_receivers,
-            |index| self.namespace_bodies.declarations(&modules[index].file_path),
+            |index, demand| self.namespace_bodies.declarations(&modules[index].file_path, demand),
             package,
         )
     }
 
     /// Validate inherited receiver arguments in the same authenticated selection the request passes to lowering.
+    /// Validation is the last reader of the source receiver facts, so it takes their ownership from the analysis.
     pub fn validate_receiver_inheritance(
-        &self,
+        &mut self,
         selection: &ReceiverSelection,
         modules: &[ParsedModule],
         published: &[incan_semantics_core::body_ir::BodyIrModule],
         package: Option<&str>,
     ) -> Result<(), CliDiagnosticFailure> {
+        let source_receivers = std::mem::take(&mut self.source_receivers);
         selection.validate(
             modules,
-            &self.source_receivers,
-            |index| self.namespace_bodies.declarations(&modules[index].file_path),
+            &source_receivers,
+            |index, demand| self.namespace_bodies.declarations(&modules[index].file_path, demand),
             |index| {
                 let source = &modules[index].file_path;
                 let Some(planning) = self.namespace_planning(source) else {
@@ -188,6 +244,8 @@ impl CompilationAnalysis {
 pub struct RustFactsSetup {
     /// The installed record sets, in lookup order.
     pub caches: Vec<PathBuf>,
+    /// The local Rust declarations resolved in the same rustc session as the Incan compilation.
+    pub local_headers: Option<Arc<incan_frontend::rust_abi_cache::RustAbiCache>>,
 }
 
 /// Fallback scalar products for a module that enters ordinary checking after namespace selection.
@@ -211,6 +269,8 @@ pub struct CompilationSession {
     /// Where Rust facts no ABI cache holds come from, when the compiler can read them.
     /// Whether this session checks source metadata without native verification or worker expansion.
     checked_metadata: bool,
+    /// Whether this check requested its entry module's authored token stream.
+    retain_document_tokens: bool,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
     pub(crate) vocab_runtime: Arc<Mutex<vocab_desugar_pass::NativeDesugarerRuntime>>,
     /// Node-local expansion failures retained while the rest of each module undergoes ordinary checking.
@@ -311,6 +371,7 @@ impl CompilationSession {
         };
         Ok(Self {
             checked_metadata: false,
+            retain_document_tokens: false,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
             source_root: unit.source_root.clone(),
@@ -362,6 +423,35 @@ impl CompilationSession {
         Ok(())
     }
 
+    /// Publish the vocabulary reply references of a completed collection of this unit's own entry, whose selected
+    /// module set is `modules`. This is the project's publication boundary for vocabulary replies: the unit's
+    /// references are replaced, the evidence projection is written once, and replies no published reference names any
+    /// more are retired. A collection of another entry, or a session that runs no desugarer, publishes nothing. Reply
+    /// persistence never changes compilation: a publication whose index cannot be written keeps the previous
+    /// references, and every failure is traced.
+    pub(crate) fn publish_vocabulary_replies(&self, entry: &Path, modules: &[ParsedModule]) {
+        // A native attempt collects from the canonical spelling of the unit's source.
+        let source = &self.unit.source;
+        let own_entry = entry == source.as_path() || source.canonicalize().is_ok_and(|source| source == entry);
+        if self.checked_metadata || !own_entry {
+            return;
+        }
+        let Ok(mut runtime) = self.vocab_runtime.lock() else {
+            return;
+        };
+        let modules = modules.iter().map(|module| module.file_path.as_path());
+        if let Err(error) = runtime.publish(self.unit.kind.as_str(), &self.unit.source, modules) {
+            incan_frontend::trace_flags::emit(
+                incan_frontend::trace_flags::Category::VocabRuntime,
+                &format!(
+                    "oven: cannot publish the vocabulary replies of {} unit {}: {error}",
+                    self.unit.kind.as_str(),
+                    self.unit.source.display()
+                ),
+            );
+        }
+    }
+
     /// Move the capture provenance to the checked program so native compilation can select those exact texts.
     pub fn take_captured_source_paths(&self) -> CliResult<BTreeSet<String>> {
         let mut paths = self
@@ -390,6 +480,11 @@ impl CompilationSession {
         self.graph_body_records = Arc::new(records);
     }
 
+    /// Give the checking attempt access to this invocation's native lookup evidence, including work saved on retry.
+    pub fn capture_rust_lookup_witnesses(&mut self, capture: &incan_frontend::loaf_index::RustLookupCapture) {
+        Arc::make_mut(&mut self.loaves).capture_rust_lookup_witnesses(capture);
+    }
+
     /// The compiled Loaves the program imports from.
     pub fn loaves(&self) -> &Arc<LoafIndex> {
         &self.loaves
@@ -397,6 +492,9 @@ impl CompilationSession {
 
     /// Admit the selected toolchain's frozen record sets into the same index used for request-selected Rust facts.
     pub fn with_rust_facts(mut self, setup: &RustFactsSetup) -> CliResult<Self> {
+        if let Some(headers) = &setup.local_headers {
+            self.admit_local_rust_headers(Arc::clone(headers));
+        }
         for cache in &setup.caches {
             Arc::make_mut(&mut self.loaves)
                 .admit_rust_abi_cache(cache)
@@ -411,6 +509,11 @@ impl CompilationSession {
                 .map(|native| (native.name.as_str(), native.path.as_path())),
         );
         Ok(self)
+    }
+
+    /// Admit the local Rust projection to an already collected mixed unit before its body check.
+    pub fn admit_local_rust_headers(&mut self, headers: Arc<incan_frontend::rust_abi_cache::RustAbiCache>) {
+        Arc::make_mut(&mut self.loaves).add_rust_abi_cache(headers);
     }
 
     /// Bind the record set selected for checking the Rust paths imported by these modules.
@@ -523,13 +626,15 @@ impl CompilationSession {
         let mut semantic_snapshots_by_path = BTreeMap::new();
         let mut namespace_bodies = BTreeMap::new();
         let selected = checked.namespace_bodies.into_iter().zip(checked.header_admitted);
-        for ((module, type_info), (namespace_body, header)) in modules.iter().zip(checked.type_infos).zip(selected) {
+        for (index, ((module, type_info), (namespace_body, header))) in
+            modules.iter().zip(&checked.type_infos).zip(selected).enumerate()
+        {
             if collect_semantic_snapshots {
-                let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, &type_info);
+                let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, type_info);
                 semantic_snapshots_by_path.insert(module.file_path.clone(), snapshot);
             }
-            type_info_by_path.insert(module.file_path.clone(), Arc::clone(&type_info));
-            type_info_by_module_path.insert(module.path_segments.clone(), type_info);
+            type_info_by_path.insert(module.file_path.clone(), index);
+            type_info_by_module_path.insert(module.path_segments.clone(), index);
             if let Some(header) = header {
                 namespace_bodies.insert(
                     module.file_path.clone(),
@@ -545,6 +650,8 @@ impl CompilationSession {
             imports,
             source_receivers: checked.source_receivers,
             callable_inputs: checked.callable_inputs,
+            type_infos: checked.type_infos,
+            stored_callable_contracts: checked.stored_callable_contracts,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,
@@ -570,23 +677,25 @@ impl CompilationSession {
         let retained = (0..modules.len())
             .map(|_| std::cell::OnceCell::new())
             .collect::<Vec<_>>();
-        let namespace = |index: usize| {
+        let namespace = |index: usize, demand: NamespaceReceiverDemand<'_>| {
             if let Some(header) = &checked.header_admitted[index] {
+                if let Some(planning) = &header.planning {
+                    return planning
+                        .read_receiver_declaration(demand)
+                        .map(|row| row.map(ReceiverDeclaration::Restored))
+                        .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source)));
+                }
                 retained[index]
-                    .get_or_init(|| match &header.planning {
-                        Some(planning) => planning
-                            .read_declarations(
-                                incan_frontend::checker_records::NamespaceDeclarationUse::ReceiverInheritance,
-                            )
-                            .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source))),
-                        None => admitted_namespace_body(&self.graph_body_records, &header.source)
-                            .map(|record| record.body_ir),
+                    .get_or_init(|| {
+                        admitted_namespace_body(&self.graph_body_records, &header.source).map(|record| record.body_ir)
                     })
                     .as_ref()
-                    .map(Some)
+                    .map(|module| Some(ReceiverDeclaration::Resident(module)))
                     .map_err(Clone::clone)
             } else {
-                Ok(checked.namespace_bodies[index].as_ref())
+                Ok(checked.namespace_bodies[index]
+                    .as_ref()
+                    .map(ReceiverDeclaration::Resident))
             }
         };
         let selection = ReceiverSelection::collect(modules, &checked.source_receivers, namespace, &self.unit.package)?;
@@ -712,6 +821,16 @@ impl CompilationSession {
         })
     }
 
+    /// Retain the current parse's tokens for the document projected from the checked entry module.
+    pub(crate) fn retain_document_tokens(&mut self, requested: bool) {
+        self.retain_document_tokens = requested;
+    }
+
+    /// The one module whose lexer allocation the document projection will borrow.
+    pub(crate) fn document_tokens_requested(&self, file: &Path) -> bool {
+        self.retain_document_tokens && file == self.unit.source
+    }
+
     /// Lex and parse one source file using the project-aware vocabulary surfaces, without running desugarers or
     /// compile-time materialization passes.
     ///
@@ -726,6 +845,7 @@ impl CompilationSession {
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
         let file_path_display = file_path.to_string_lossy();
         self.parse_source_in_context(Some(file_path_display.as_ref()), source)
+            .map(|(program, _)| program)
     }
 
     /// Parse syntax for formatting with the unit's vocabulary, without enforcing source-file placement rules.
@@ -733,15 +853,15 @@ impl CompilationSession {
     /// Formatting a standalone module must preserve public reexports even before that module is placed under `src/`.
     /// Compilation and collection retain their actual module path and its context-sensitive diagnostics.
     pub fn parse_source_for_formatting(&self, source: &str) -> Result<Program, Vec<diagnostics::CompileError>> {
-        self.parse_source_in_context(None, source)
+        self.parse_source_in_context(None, source).map(|(program, _)| program)
     }
 
-    /// Share vocabulary activation and tolerant fragment lexing across contextual parsing and syntax-only formatting.
+    /// Parse in the active vocabulary context, returning the original lexer allocation for callers that retain it.
     fn parse_source_in_context(
         &self,
         module_path: Option<&str>,
         source: &str,
-    ) -> Result<Program, Vec<diagnostics::CompileError>> {
+    ) -> Result<(Program, Vec<lexer::Token>), Vec<diagnostics::CompileError>> {
         match lexer::lex(source) {
             Ok(tokens) => parser::parse_with_source(
                 &tokens,
@@ -749,7 +869,8 @@ impl CompilationSession {
                 Some(&self.library_imported_vocab),
                 Some(&self.library_imported_dsl_surfaces),
                 source,
-            ),
+            )
+            .map(|program| (program, tokens)),
             Err(_) => {
                 let (tokens, lex_errors) = lexer::lex_tolerant(source);
                 parser::parse_with_source_and_lex_errors(
@@ -760,6 +881,7 @@ impl CompilationSession {
                     source,
                     lex_errors,
                 )
+                .map(|program| (program, tokens))
             }
         }
     }
@@ -782,8 +904,37 @@ impl CompilationSession {
         source: &str,
         materialize_models: bool,
     ) -> Result<Program, Vec<diagnostics::CompileError>> {
+        self.parse_source_with_trivia(file_path, source, materialize_models, None, None)
+    }
+
+    /// Parse and desugar authored source, retaining only the lexer products requested by native or editor projection.
+    pub(crate) fn parse_source_with_trivia(
+        &self,
+        file_path: &Path,
+        source: &str,
+        materialize_models: bool,
+        trivia: Option<&mut Vec<Span>>,
+        document_tokens: Option<&mut Vec<lexer::Token>>,
+    ) -> Result<Program, Vec<diagnostics::CompileError>> {
         let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::parse_desugar_source", input = %file_path.display()).entered();
-        let mut ast = self.parse_source_for_collection(file_path, source)?;
+        let (mut ast, tokens) = if let Some(trivia) = trivia {
+            let (tokens, lex_errors) = lexer::lex_with_trivia(source, trivia);
+            let ast = parser::parse_with_source_and_trivia(
+                &tokens,
+                Some(file_path.to_string_lossy().as_ref()),
+                Some(&self.library_imported_vocab),
+                Some(&self.library_imported_dsl_surfaces),
+                source,
+                lex_errors,
+                trivia,
+            )?;
+            (ast, tokens)
+        } else {
+            self.parse_source_in_context(Some(file_path.to_string_lossy().as_ref()), source)?
+        };
+        if let Some(document_tokens) = document_tokens {
+            *document_tokens = tokens;
+        }
         if self.unit.vocabulary {
             crate::vocabulary::validate_source(&ast, &self.unit, file_path)?;
         }

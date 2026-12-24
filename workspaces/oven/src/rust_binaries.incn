@@ -13,19 +13,23 @@ from codegen import (
 from darwin_executable import normalize_release_executable
 from files import remove
 from loaf_local_graph import LocalFacet
+from compiler_facts import fact_identity
 from observation import trace, trace_boundary
 from publication import place
 from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
 from unit_freshness import Key, fingerprint
+from rust_freshness import has_macro_grant
+from rust_macro_files import macro_receipt_name, macro_sdk_receipt, place_macro_receipt, verify_macro_sdk
 from rust_freshness import compilation_observations, dependency_arguments, inputs_unchanged, library_key
 from rust_freshness import relocate_dependencies
 from rust_bakery import claim_rust, rust_claim, rust_store, rust_unit_name, view_prior_evidence
 from bakery import fact_member, find, seal, staging, view
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration, lease_build_unit
+from rust_activation import DependencyDomain
 from rust_manifest import RustBinary, RustFacet, package_environment
 from sysroot_access import declared_libraries
-from target_selection import cross_target
+from target_selection import baked_selection, cross_target
 from target_link import target_compiler_sysroot
 from toolchain import Toolchain, load_toolchain, rust_compiler
 from toolchain_types import InstalledRuntime
@@ -37,7 +41,7 @@ from rust_build import (
     ToolchainLibraries,
     artifact_context,
     incremental_directory,
-    invoke_rustc,
+    invoke_rust_source,
     library_arguments,
     linking,
     materialized_arguments,
@@ -57,6 +61,99 @@ pub model BuiltBinary:
     pub temporary: Option[NamedTemporaryFile] = None
 
 
+model PreparedRustBinary:
+    """Own the two placement paths and registration for one executable producer."""
+
+    name: str
+    output_name: str
+    directory: Path
+    binary: Path
+    dependencies: Path
+    store: Path
+    unit_name: str
+    registration: Registration
+    execute: bool
+
+    def reuse(self, key: Key, sysroot: str) -> Result[Option[BuiltBinary], str]:
+        """Resolve the same admitted producer during both dependency lookup phases."""
+        return view_baked_binary(
+            self.store, key, self.name, self.output_name, self.directory, self.registration, self.execute, sysroot,
+        )
+
+    def compile(
+        self, facet: LocalFacet, declared: RustFacet, request: RustBuild, toolchain: Toolchain,
+        selected_binary: RustBinary, arguments: list[str], link: SelectedExecutableLink, unstable: bool,
+        discovered_dependencies: Path, inputs: Key,
+    ) -> Result[BuiltBinary, str]:
+        """Emit the admitted binary and verify its original input observations before placement."""
+        trace(f"unit {self.name} rust binary: compiled (not baked)")
+        observations = compilation_observations(
+            Path(facet.project), discovered_dependencies, arguments, link.inputs, toolchain,
+        )?
+        staged = staging(self.store, f"binary-{self.name}", 0, rust_claim(f"binary {inputs.digest}")?)?
+        staged_binary = staged.joinpath(self.output_name)
+        staged_dependencies = staged.joinpath(f"{self.output_name}.d")
+        emitted = materialized_arguments(arguments, inputs) + [
+            "--emit",
+            f"link,dep-info={staged_dependencies.0}",
+            "-o",
+            staged_binary.0,
+        ]
+        scratch = incremental_directory(request, facet, self.output_name)
+        trace_boundary(f"rust-binary.{self.output_name}.emit-link")
+        invoke_rust_source(
+            facet.project,
+            declared.source_root,
+            request.rustc,
+            emitted + rust_incremental_arguments(scratch, arguments) + link.arguments,
+            link.environment,
+            unstable,
+            self.name,
+            toolchain,
+            Some(staged.joinpath(f"{self.output_name}.{macro_receipt_name()}")),
+        )?
+        trace_boundary(f"rust-binary.{self.output_name}.emitted-linked")
+        normalize_release_executable(staged_binary, request.profile)?
+        link.require_current(self.name)?
+        current = binary_key(
+            self.directory, staged_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
+        )?
+        if current.digest != inputs.digest or not inputs_unchanged(
+            staged_dependencies, observations, Some(Path(facet.project)), arguments,
+        )?:
+            return Err(f"Rust producer inputs changed while compiling {self.name}")
+
+        return self.publish(staged, staged_binary, staged_dependencies, current, Path(facet.project), toolchain.sysroot)
+
+    def publish(
+        self, staged: Path, staged_binary: Path, staged_dependencies: Path, current: Key, project: Path, sysroot: str,
+    ) -> Result[BuiltBinary, str]:
+        """Place local outputs or seal and register the complete reusable native producer."""
+        receipt = staged.joinpath(f"{self.output_name}.{macro_receipt_name()}")
+        if current.refusal != "":
+            place_macro_receipt(receipt, self.directory)?
+            if self.execute:
+                local = io_result(NamedTemporaryFile.try_new_with(".harness-", "", Some(self.directory)))?
+                if verification_execution_root()? is not None:
+                    _ = require_short_test_path(local.path())?
+                place_unbaked_binary(staged_binary, staged_dependencies, local.path(), self.dependencies)?
+                return Ok(BuiltBinary(view=self.binary.0, launch=local.path().0, temporary=Some(local)))
+            place_unbaked_binary(staged_binary, staged_dependencies, self.binary, self.dependencies)?
+            println(f"compiled {self.name}")
+            return Ok(BuiltBinary(view=self.binary.0, launch=self.binary.0))
+        if has_macro_grant(current) and not receipt.is_file():
+            return Err(f"{self.name}: governed Rust binary has no procedural macro compiler receipt")
+        relocate_dependencies(staged_dependencies, project)?
+        lease = lease_build_unit(self.store, current.digest)?
+        fact = seal(self.store, current.digest, staged, "rust binary", self.unit_name, [], "rust binary")?
+        selected = view_binary(
+            self.store, fact, self.output_name, self.directory, current.provenance, self.execute, sysroot,
+        )?
+        self.registration.commit([current.digest])?
+        println(f"compiled {self.name}")
+        return Ok(selected)
+
+
 pub def compile_binary(
     selected_binary: RustBinary,
     facet: LocalFacet,
@@ -71,9 +168,11 @@ pub def compile_binary(
     execute: bool = false,
 ) -> Result[BuiltBinary, str]:
     """
-    Reuse the binary only after keying its current sources and link inputs. A prior Bakery scan can supply the inputs
-    to check in an empty view. On a miss, discover the current dependencies before compiling.
+    1. Prepare native inputs and take the executable placement and registration owners.
+    2. Try the known dependency evidence, then discover and claim the exact current producer on a miss.
+    3. Emit and publish only while the producer claim and placement guard are held.
     """
+    # 1. The output guard spans the initial lookup, discovery and final placement.
     name = selected_binary.name.clone()
     mut output_name = name.clone()
     if testing:
@@ -87,7 +186,9 @@ pub def compile_binary(
     )?
     directory = binary_directory(output, libraries, testing and execute)?
     binary = directory.joinpath(output_name)
-    unstable = selected_binary.unstable()
+    unstable = selected_binary.unstable() or (
+        testing and selected_binary.source == declared.library and declared.library_unstable()
+    )
     if let Some(selected) = libraries:
         arguments = arguments + runpath_arguments(selected)
     dependencies = directory.joinpath(f"{output_name}.d")
@@ -96,17 +197,26 @@ pub def compile_binary(
     link = select_executable_link(request, environment, libraries)?
     store = rust_store()?
     unit_name = rust_unit_name("binary", output_name, "")
+    context = artifact_context(facet, declared, request.profile)?
+    variant = baked_selection(context, declared.version, facet.domain == DependencyDomain.Host)
+    registration = Registration.start(store, facet.project, rust_unit_name("binary", output_name, variant))?
+    prepared = PreparedRustBinary(
+        name=name, output_name=output_name, directory=directory, binary=binary, dependencies=dependencies,
+        store=store, unit_name=unit_name, registration=registration, execute=execute,
+    )
+    # 2. Reuse the known dependency evidence or discover it in a private directory.
     mut discovery_scratch: Option[TemporaryDirectory] = None
     mut proposed = dependencies.clone()
     if link.refusal == "" and not dependencies.is_file():
         prior = io_result(TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)))?
         proposed = prior.path().joinpath(f"prior-{dependencies.name()}")
-        view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
+        _ = view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
         discovery_scratch = Some(prior)
-    mut inputs = binary_key(directory, proposed, facet, request, arguments, link, selected_binary)?
+    mut inputs = binary_key(directory, proposed, facet, request, arguments, link, selected_binary, declared.source_root)?
     link.require_current(name)?
+    toolchain = selected_toolchain(request)?
     trace_boundary(f"rust-binary.{output_name}.lookup")
-    if let Some(selected) = view_baked_binary(store, inputs, name, output_name, directory, facet.project, execute)?:
+    if let Some(selected) = prepared.reuse(inputs, toolchain.sysroot)?:
         trace_boundary(f"rust-binary.{output_name}.reuse")
         return Ok(selected)
     # Discover into a private file. Failed emits leave the selected binary and its published scan in place.
@@ -116,63 +226,25 @@ pub def compile_binary(
     discovered_dependencies = discovery.path().joinpath(dependencies.name())
     discovered = dependency_arguments(arguments, discovered_dependencies)
     trace_boundary(f"rust-binary.{output_name}.scan")
-    invoke_rustc(request.rustc, discovered, link.environment, unstable, name)?
+    invoke_rust_source(
+        facet.project, declared.source_root, request.rustc, discovered, link.environment, unstable, name, toolchain,
+    )?
     trace_boundary(f"rust-binary.{output_name}.scanned")
-    inputs = binary_key(directory, discovered_dependencies, facet, request, arguments, link, selected_binary)?
+    inputs = binary_key(
+        directory, discovered_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
+    )?
     trace_boundary(f"rust-binary.{output_name}.claim")
     held = claim_rust(store, f"binary {inputs.digest}")?
     trace_boundary(f"rust-binary.{output_name}.claimed")
     link.require_current(name)?
-    if let Some(selected) = view_baked_binary(store, inputs, name, output_name, directory, facet.project, execute)?:
+    if let Some(selected) = prepared.reuse(inputs, toolchain.sysroot)?:
         trace_boundary(f"rust-binary.{output_name}.reuse")
         return Ok(selected)
-    trace(f"unit {name} rust binary: compiled (not baked)")
-    toolchain = selected_toolchain(request)?
-    observations = compilation_observations(
-        Path(facet.project), discovered_dependencies, arguments, link.inputs, toolchain,
-    )?
-    staged = staging(store, f"binary-{name}", 0, rust_claim(f"binary {inputs.digest}")?)?
-    staged_binary = staged.joinpath(output_name)
-    staged_dependencies = staged.joinpath(f"{output_name}.d")
-    emitted = materialized_arguments(arguments, inputs) + [
-        "--emit",
-        f"link,dep-info={staged_dependencies.0}",
-        "-o",
-        staged_binary.0,
-    ]
-    scratch = incremental_directory(request, facet, output_name)
-    trace_boundary(f"rust-binary.{output_name}.emit-link")
-    invoke_rustc(
-        request.rustc,
-        emitted + rust_incremental_arguments(scratch, arguments) + link.arguments,
-        link.environment,
-        unstable,
-        name,
-    )?
-    trace_boundary(f"rust-binary.{output_name}.emitted-linked")
-    normalize_release_executable(staged_binary, request.profile)?
-    link.require_current(name)?
-    current = binary_key(directory, staged_dependencies, facet, request, arguments, link, selected_binary)?
-    if current.digest != inputs.digest or not inputs_unchanged(
-        staged_dependencies, observations, Some(Path(facet.project)), arguments,
-    )?:
-        return Err(f"Rust producer inputs changed while compiling {name}")
-    if current.refusal != "":
-        if execute:
-            local = io_result(NamedTemporaryFile.try_new_with(".harness-", "", Some(directory)))?
-            if verification_execution_root()? is not None:
-                _ = require_short_test_path(local.path())?
-            place_unbaked_binary(staged_binary, staged_dependencies, local.path(), dependencies)?
-            return Ok(BuiltBinary(view=binary.0, launch=local.path().0, temporary=Some(local)))
-        place_unbaked_binary(staged_binary, staged_dependencies, binary, dependencies)?
-        println(f"compiled {name}")
-        return Ok(BuiltBinary(view=binary.0, launch=binary.0))
-    relocate_dependencies(staged_dependencies, Path(facet.project))?
-    fact = seal(store, current.digest, staged, "rust binary", unit_name, [], "rust binary")?
-    register_root(store, facet.project, unit_name, [current.digest])?
-    selected = view_binary(store, fact, output_name, directory, current.provenance, execute)?
-    println(f"compiled {name}")
-    return Ok(selected)
+    # 3. Keep the claim and initial placement guard alive through final publication.
+    return prepared.compile(
+        facet, declared, request, toolchain, selected_binary, arguments, link,
+        unstable, discovered_dependencies, inputs,
+    )
 
 
 def place_unbaked_binary(staged_binary: Path, staged_dependencies: Path, binary: Path, dependencies: Path) -> Result[None, str]:
@@ -192,24 +264,28 @@ def view_baked_binary(
     name: str,
     output_name: str,
     directory: Path,
-    project: str,
+    registration: Borrowed[Registration],
     execute: bool,
+    sysroot: str,
 ) -> Result[Option[BuiltBinary], str]:
-    """View and report a baked binary with its dep-info; no selection on a miss or refused identity."""
+    """View a leased binary and register it only after successful placement."""
     if key.refusal != "":
         return Ok(None)
+    lease = lease_build_unit(store, key.digest)?
     match find(store, key.digest)?:
         None => return Ok(None)
         Some(fact) =>
-            register_root(store, project, rust_unit_name("binary", output_name, ""), [key.digest])?
-            result = view_binary(store, fact, output_name, directory, key.provenance, execute)?
+            if has_macro_grant(key) and fact_member(fact, f"{output_name}.{macro_receipt_name()}") is None:
+                return Err(f"{name}: governed Rust binary has no procedural macro compiler receipt")
+            result = view_binary(store, fact, output_name, directory, key.provenance, execute, sysroot)?
+            registration.commit([key.digest])?
             trace(f"unit {name} rust binary: reused")
             println(f"reused {name}")
             return Ok(Some(result))
 
 
 def view_binary(
-    store: Path, fact: Fact, output: str, directory: Path, origins: list[str], execute: bool,
+    store: Path, fact: Fact, output: str, directory: Path, origins: list[str], execute: bool, sysroot: str,
 ) -> Result[BuiltBinary, str]:
     """
     Publish the dependency scan and executable. A test harness keeps a payload-named file in the same directory,
@@ -227,6 +303,13 @@ def view_binary(
     view(store, fact, output, launch, Some(origins))?
     dependencies = f"{output}.d"
     view(store, fact, dependencies, directory.joinpath(dependencies), Some(origins))?
+    receipt = f"{output}.{macro_receipt_name()}"
+    if fact_member(fact, receipt) is not None:
+        view(store, fact, receipt, directory.joinpath(receipt))?
+        sdk = macro_sdk_receipt(directory.joinpath(receipt))
+        if fact_member(fact, sdk.name()) is not None:
+            view(store, fact, sdk.name(), sdk)?
+        verify_macro_sdk(directory.joinpath(receipt), sysroot)?
     return Ok(BuiltBinary(view=binary.0, launch=launch.0))
 
 
@@ -254,7 +337,13 @@ pub def binary_arguments(
     elif library not in built:
         return Err(f"Rust test graph has no selected production library {library}")
     if library in built and (not testing or source != declared.library):
-        selected = selected + ["--extern", f"{declared.crate_name}={built[library].artifact}"]
+        provider = built[library]
+        artifact = match declared.mixed:
+            true => provider.native_artifact
+            false => provider.artifact
+        if artifact == "":
+            return Err(f"Rust binary {name} has no compiled mixed library for {declared.crate_name}")
+        selected.extend(["--extern", f"{declared.crate_name}={artifact}"])
     context = fingerprint(
         [artifact_context(facet, declared, request.profile)?, declared.package, declared.version, name, str(testing)],
     )?
@@ -334,12 +423,18 @@ def binary_key(
     arguments: list[str],
     link: SelectedExecutableLink,
     binary: RustBinary,
+    source_root: str,
 ) -> Result[Key, str]:
     """
     Use the same observed-source identity as libraries, refusing location-dependent embedded runtime paths. Evidence
     that is absent or stale names no identity, so the caller scans before anything is hashed.
     """
     facts = arguments + [f"domain={facet.domain.value()}", f"unstable={binary.unstable()}"] + binary.access.identity_lines()
+    toolchain = selected_toolchain(request)?
+    mut compiler = link.identity.clone()
+    if source_root != "":
+        # A scoped binary also consumes the driver's source-reach verdict.
+        compiler = fingerprint([compiler, fact_identity(Path(toolchain.driver))?])?
     key = library_key(
         Path(facet.project),
         directory,
@@ -347,8 +442,10 @@ def binary_key(
         facts,
         link.environment,
         [],
-        selected_toolchain(request)?,
-        link.identity,
+        toolchain,
+        compiler,
+        source_root=source_root,
+        source_pass=request.source_pass,
     )?
     if link.refusal != "":
         return Ok(refuse_binary_reuse(key, link.refusal))

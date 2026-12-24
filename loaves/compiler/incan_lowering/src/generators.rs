@@ -12,8 +12,10 @@ use crate::checked_values::location;
 use crate::classes::function_name;
 use crate::collections::{leaf_type, primitive_leaf};
 use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, terminate_call, value_type};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::frame_parameters;
 use crate::layout_types::native_source_type;
+use crate::native_calls::ClaimedCall;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::{generic_tuple_type, tuple_type, type_name};
@@ -34,7 +36,10 @@ pub fn generator_type(ty: &IncanType) -> Option<Result<PlanType, String>> {
         && let Ok(PlanType::Tuple(elements)) = iterator_pair_type(&args[0])
         && elements.len() == 2
     {
-        return Some(Ok(PlanType::ZipIterator(elements[0].clone(), elements[1].clone())));
+        return Some(Ok(PlanType::ZipIterator(
+            elements[0].clone().into(),
+            elements[1].clone().into(),
+        )));
     }
     match generator_item(&args[0]) {
         Ok((leaf, depth)) => Some(Ok(PlanType::Generator(leaf, depth))),
@@ -89,8 +94,8 @@ pub fn generator_element(leaf: &ListLeaf, depth: i64) -> PlanType {
     PlanType::List(leaf.clone(), depth)
 }
 
-/// Move the implicit yield handle into parameter slot one after lowering the ordinary Body IR frame.
-pub fn producer_frame(function: &mut Function, handle: i64, leaf: &ListLeaf, depth: i64) {
+/// Move the implicit yield handle into slot one and attach its checked declaration.
+pub fn producer_frame(function: &mut Function, handle: i64, yield_parameter: Parameter) {
     // Body IR's local mapping remains unchanged during lowering. Only the completed plan is permuted, so the implicit
     // runtime argument never impersonates a checked source local or changes evaluation order.
     let handle_slot = table_position(handle);
@@ -99,14 +104,7 @@ pub fn producer_frame(function: &mut Function, handle: i64, leaf: &ListLeaf, dep
     } else {
         function.locals[1] = function.locals[handle_slot].clone();
     }
-    function.parameters.insert(
-        0,
-        Parameter {
-            name: "__incan_yield".into(),
-            ty: PlanType::GeneratorYield(leaf.clone(), depth),
-            span: function.span.clone(),
-        },
-    );
+    function.parameters.insert(0, yield_parameter);
     for block in &mut function.blocks {
         for statement in &mut block.statements {
             swap_statement(&mut statement.kind, handle);
@@ -171,6 +169,7 @@ fn swap_rvalue(value: &mut RvalueKind, handle: i64) {
         | RvalueKind::Tuple(values)
         | RvalueKind::Range(values)
         | RvalueKind::Model(_, values)
+        | RvalueKind::OpenModel(_, values)
         | RvalueKind::Enum(_, _, values) => swap_operands(values, handle),
         RvalueKind::Discriminant(place)
         | RvalueKind::IsVariant(place, _)
@@ -225,8 +224,7 @@ pub fn producer_name(name: &str) -> String {
     format!("__incan_generator_producer_{name}")
 }
 
-/// Retain the canonical lazy constructor beside its separately named producer in either entrypoint; the step
-/// `program_refusals::append_generator_constructor` names.
+/// Retain the canonical lazy constructor beside its separately named producer.
 pub fn append_generator_constructor(
     constructors: &ConstructorIndex,
     functions: &mut Vec<FunctionSlot>,
@@ -237,9 +235,25 @@ pub fn append_generator_constructor(
     intrinsics: &[EnumDeclaration],
     generator: bool,
 ) -> Result<(), String> {
-    if !generator {
-        return Ok(());
+    if generator {
+        functions.push(
+            declare_generator_constructor(constructors, module, body, source, file, intrinsics)?
+                .lower()?
+                .into(),
+        );
     }
+    Ok(())
+}
+
+/// Declare the lazy wrapper from the checked source result and parameter carriers, without opening either body.
+pub(crate) fn declare_generator_constructor(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    body: &Body,
+    source: &str,
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+) -> Result<GeneratorConstructor, String> {
     let ty = native_source_type(
         constructors,
         &module.nominal_declarations,
@@ -252,75 +266,113 @@ pub fn append_generator_constructor(
     let Some((leaf, depth)) = generator_shape(&ty) else {
         return Err("unsupported Body IR generator return type".into());
     };
-    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, generator)?;
-    functions.push(
-        generator_constructor(
-            &function_name(module, body),
-            parameters,
-            &leaf,
-            depth,
-            &location(&body.span, source, file),
-        )
-        .into(),
-    );
-    Ok(())
+    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, true)?;
+    let name = function_name(module, body);
+    let span = location(&body.span, source, file);
+    // An f32 input is validated by the constructor before the deferred producer captures it.
+    let validation = parameters
+        .iter()
+        .any(|parameter| parameter.ty == PlanType::F32)
+        .then(|| FrameRuntimeCall::ValidateFloat.declare(&span));
+    let spawn = Callee {
+        kind: CalleeKind::SpawnGenerator(producer_name(&name), leaf.clone(), depth),
+        span,
+    };
+    Ok(GeneratorConstructor {
+        name,
+        parameters,
+        result: PlanType::Generator(leaf, depth),
+        spawn,
+        validation,
+    })
 }
 
-/// Construct the lazy runtime wrapper without executing the producer's prefix.
-pub fn generator_constructor(
-    name: &str,
+/// Exact ABI of the lazy constructor and the producer rustc can inject before either executable is available.
+#[derive(serde::Serialize)]
+pub(crate) struct GeneratorConstructor {
+    name: String,
     parameters: Vec<Parameter>,
-    leaf: &ListLeaf,
-    depth: i64,
-    span: &SourceSpan,
-) -> Function {
-    let result = PlanType::Generator(leaf.clone(), depth);
-    let output = plan_place(0, span);
-    let call = Callee {
-        kind: CalleeKind::SpawnGenerator(producer_name(name), leaf.clone(), depth),
-        span: span.clone(),
-    };
-    let mut locals = vec![Local {
-        ty: result.clone(),
-        span: span.clone(),
-    }];
-    let mut captures = Vec::with_capacity(parameters.len());
-    let mut blocks = Vec::new();
-    for (index, parameter_declaration) in parameters.iter().enumerate() {
-        locals.push(Local {
-            ty: parameter_declaration.ty.clone(),
-            span: parameter_declaration.span.clone(),
-        });
-        let parameter = plan_place(plan_index(index) + 1, span);
-        captures.push(read_place(parameter.clone(), true, span));
-        // Legacy validates exact f32 ingress before constructing the deferred producer.
-        if parameter_declaration.ty == PlanType::F32 {
-            let checked = Callee {
-                kind: CalleeKind::External("incan_std_primitives::num::require_finite_f32".into()),
-                span: span.clone(),
-            };
-            let next = plan_index(blocks.len()) + 1;
-            blocks.push(plan_block(
-                Vec::new(),
-                TerminatorKind::Call(
-                    checked,
+    result: PlanType,
+    spawn: Callee,
+    /// The input validation selected with the header; each f32 input calls this declaration.
+    validation: Option<ExternalFunction>,
+}
+
+impl GeneratorConstructor {
+    /// Name the generated frame in the same scope as its checked producer.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Lend the full callable and explicit spawn declarations independently of their executable representation.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.spawn.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: (!self.parameters.is_empty()).then_some(&self.spawn),
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Construct just this lazy runtime wrapper without executing any of the checked producer's statements.
+    pub(crate) fn lower(self) -> Result<Function, String> {
+        let Self {
+            name,
+            parameters,
+            result,
+            spawn,
+            validation,
+        } = self;
+        let span = &spawn.span;
+        let output = plan_place(0, span);
+        let mut locals = vec![Local {
+            ty: result.clone(),
+            span: span.clone(),
+        }];
+        let mut captures = Vec::with_capacity(parameters.len());
+        let mut blocks = Vec::new();
+        for (index, parameter_declaration) in parameters.iter().enumerate() {
+            locals.push(Local {
+                ty: parameter_declaration.ty.clone(),
+                span: parameter_declaration.span.clone(),
+            });
+            let parameter = plan_place(plan_index(index) + 1, span);
+            captures.push(read_place(parameter.clone(), true, span));
+            // Validate f32 ingress before constructing the deferred producer.
+            if parameter_declaration.ty == PlanType::F32
+                && let Some(validation) = &validation
+            {
+                let next = plan_index(blocks.len()) + 1;
+                let validate = ClaimedCall::of(validation).terminator(
                     vec![read_place(parameter.clone(), false, span)],
                     parameter,
                     next,
                     Unwind::Continue,
-                ),
-                span,
-            ));
+                    span,
+                )?;
+                blocks.push(plan_block(Vec::new(), validate, span));
+            }
         }
+        let span = span.clone();
+        let next = plan_index(blocks.len()) + 1;
+        blocks.push(plan_block(
+            Vec::new(),
+            TerminatorKind::Call(spawn, captures, output, next, Unwind::Continue),
+            &span,
+        ));
+        blocks.push(plan_block(Vec::new(), TerminatorKind::Return, &span));
+        Ok(Function::new(name, parameters, result, locals, blocks, span))
     }
-    let next = plan_index(blocks.len()) + 1;
-    blocks.push(plan_block(
-        Vec::new(),
-        TerminatorKind::Call(call, captures, output, next, Unwind::Continue),
-        span,
-    ));
-    blocks.push(plan_block(Vec::new(), TerminatorKind::Return, span));
-    Function::new(name.to_owned(), parameters, result, locals, blocks, span.clone())
 }
 
 /// Send one owned value through the existing runtime's rendezvous yield handle.
@@ -387,33 +439,43 @@ pub fn generator_reference(builder: &mut Builder, receiver: Place, span: &Source
     Ok(read_place(reference, true, span))
 }
 
-/// Retain one exact Incan-runtime signature, generic over the generator element, alongside its call.
-#[allow(clippy::too_many_arguments)] // The Incan helper's eight parts of one runtime call.
-pub fn generator_runtime_call(
+/// Emit one generator operation into its selected result storage, leaving ownership to the cursor.
+pub(crate) fn emit_generator_declaration(
     builder: &mut Builder,
-    name: &str,
-    element: PlanType,
-    parameters: Vec<PlanType>,
-    result: PlanType,
+    declaration: ExternalFunction,
     operands: Vec<Operand>,
     output: Place,
-    span: &SourceSpan,
-) {
-    let path = format!("incan_native_runtime::{name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
+) -> Result<(), String> {
+    let span = declaration.span.clone();
+    builder
+        .claim_declared(declaration, &span)?
+        .emit_unowned(builder, operands, output, &span)
+}
+
+/// Select the allocation, poll and item read used by an ordinary lazy generator cursor.
+pub(crate) fn generator_poll_declarations(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> [ExternalFunction; 3] {
+    let element = generator_element(leaf, depth);
+    let buffer = PlanType::ListMutRef(leaf.clone(), depth + 1);
+    let declaration = |path: &str, parameters, return_type| ExternalFunction {
+        path: path.into(),
         type_arguments: vec![element.clone()],
         parameters,
-        return_type: result,
+        return_type,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, vec![element]),
-        operands,
-        output,
-        span,
-    );
+    };
+    [
+        declaration(
+            "incan_native_runtime::empty_list",
+            Vec::new(),
+            PlanType::List(leaf.clone(), depth + 1),
+        ),
+        declaration(
+            "incan_native_runtime::poll_generator",
+            vec![PlanType::GeneratorMutRef(leaf.clone(), depth), buffer.clone()],
+            PlanType::Bool,
+        ),
+        declaration("incan_native_runtime::pop_list", vec![buffer], element.clone()),
+    ]
 }
 
 /// Poll one lazy item, branching to the existing loop exit on exhaustion without replaying the prefix.
@@ -424,19 +486,9 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     let Some((leaf, depth)) = generator_shape(&builder.locals[table_position(receiver.local)].ty) else {
         return Err("unsupported Body IR generator poll receiver".into());
     };
-    let element = generator_element(&leaf, depth);
-    let storage_type = PlanType::List(leaf.clone(), depth + 1);
-    let storage = temporary(builder, storage_type.clone(), span);
-    generator_runtime_call(
-        builder,
-        "empty_list",
-        element.clone(),
-        Vec::new(),
-        storage_type,
-        Vec::new(),
-        storage.clone(),
-        span,
-    );
+    let [allocate, poll, read] = generator_poll_declarations(&leaf, depth, span);
+    let storage = temporary(builder, allocate.return_type.clone(), span);
+    emit_generator_declaration(builder, allocate, Vec::new(), storage.clone())?;
     builder.owned.push(storage.local);
     let buffer_type = PlanType::ListMutRef(leaf.clone(), depth + 1);
     let item_reference = temporary(builder, buffer_type.clone(), span);
@@ -447,16 +499,12 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     ));
     let reference = generator_reference(builder, receiver, span)?;
     let available = temporary(builder, PlanType::Bool, span);
-    generator_runtime_call(
+    emit_generator_declaration(
         builder,
-        "poll_generator",
-        element.clone(),
-        vec![PlanType::GeneratorMutRef(leaf, depth), buffer_type.clone()],
-        PlanType::Bool,
+        poll,
         vec![reference, read_place(item_reference, true, span)],
         available.clone(),
-        span,
-    );
+    )?;
     let exhausted = builder.new_block(span);
     let selected = builder.new_block(span);
     // The selected branch resumes from the owners live before the exhausted branch drops the poll buffer.
@@ -478,17 +526,14 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
         RvalueKind::MutBorrow(storage.clone()),
         span,
     ));
-    generator_runtime_call(
+    let owns_item = read.return_type == PlanType::String || depth > 0;
+    emit_generator_declaration(
         builder,
-        "pop_list",
-        element.clone(),
-        vec![buffer_type],
-        element.clone(),
+        read,
         vec![read_place(final_reference, true, span)],
         output.clone(),
-        span,
-    );
-    if element == PlanType::String || depth > 0 {
+    )?;
+    if owns_item {
         builder.owned.push(output.local);
     }
     drop_owned(builder, storage.local, span);
@@ -497,9 +542,41 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
 
 #[cfg(test)]
 mod tests {
+    use incan_mir_plan_native::{
+        Callee, CalleeKind, ListLeaf, Parameter, PlanType, TerminatorKind, source_span as plan_span,
+    };
     use incan_semantics_core::IncanType;
 
-    /// A generator whose item has no list layout is refused with the item's own refusal, which names the leaf.
+    /// The constructor validates each f32 input with the declaration its header selected, not one chosen while
+    /// lowering: a header naming another validation emits that one.
+    #[test]
+    fn generator_constructor_validates_with_its_declared_runtime_call() -> Result<(), String> {
+        let span = plan_span("constructor.incn", 1, 1);
+        let mut validation = crate::frame_runtime::FrameRuntimeCall::ValidateFloat.declare(&span);
+        validation.path = "selected::validation".into();
+        let constructor = super::GeneratorConstructor {
+            name: "produce".into(),
+            parameters: vec![Parameter {
+                name: "value".into(),
+                ty: PlanType::F32,
+                span: span.clone(),
+            }],
+            result: PlanType::Generator(ListLeaf::Int, 0),
+            spawn: Callee {
+                kind: CalleeKind::SpawnGenerator("produce_producer".into(), ListLeaf::Int, 0),
+                span: span.clone(),
+            },
+            validation: Some(validation),
+        };
+        let function = constructor.lower()?;
+        let Some(TerminatorKind::Call(callee, ..)) = function.blocks.first().map(|block| &block.terminator.kind) else {
+            return Err("the constructor does not validate its f32 input first".into());
+        };
+        assert!(matches!(&callee.kind, CalleeKind::External(path) if path == "selected::validation"));
+        Ok(())
+    }
+
+    /// Generators retain every numeric list leaf and its nesting; an item without a layout names its own refusal.
     #[test]
     fn a_generator_of_an_unsupported_item_names_the_item_s_refusal() -> Result<(), String> {
         let ty = IncanType::Generic {
@@ -514,6 +591,65 @@ mod tests {
             refusal.starts_with("unsupported Body IR type ")
                 && refusal.contains(": unsupported Body IR collection leaf"),
             "{refusal}"
+        );
+        for numeric in incan_lang::lang::types::numerics::NUMERIC_TYPES {
+            let primitive = if numeric.id == incan_lang::lang::types::numerics::NumericTypeId::Bool {
+                incan_semantics_core::IncanPrimitiveType::Bool
+            } else {
+                incan_semantics_core::IncanPrimitiveType::Numeric(numeric.id)
+            };
+            let item = IncanType::Primitive(primitive.clone());
+            let expected = crate::types::primitive_type(&primitive)?;
+            let leaf = crate::layout_types::collection_leaf(&expected)?;
+            for depth in 0..=2 {
+                let mut nested = item.clone();
+                for _ in 0..depth {
+                    nested = IncanType::Generic {
+                        base: "List".into(),
+                        args: vec![nested],
+                    };
+                }
+                let generator = IncanType::Generic {
+                    base: "Generator".into(),
+                    args: vec![nested],
+                };
+                assert_eq!(
+                    super::generator_type(&generator),
+                    Some(Ok(PlanType::Generator(leaf.clone(), depth)))
+                );
+                let result = PlanType::Generator(leaf.clone(), depth);
+                let item = super::generator_element(&leaf, depth);
+                for captures in [false, true] {
+                    let chain = crate::generator_expressions::chain_declaration(
+                        item.clone(),
+                        captures,
+                        result.clone(),
+                        result.clone(),
+                        &plan_span("numeric-generator.incn", 1, 1),
+                    )?;
+                    let signature = vec![item.clone(), result.clone()];
+                    let callable = if captures {
+                        PlanType::Closure(signature)
+                    } else {
+                        PlanType::FunctionPointer(signature)
+                    };
+                    assert_eq!(chain.parameters, vec![result.clone(), callable]);
+                    assert_eq!(chain.return_type, result);
+                }
+            }
+        }
+        let result = PlanType::Generator(ListLeaf::Decimal, 0);
+        assert!(crate::generator_expressions::step_capture_type(&PlanType::Decimal));
+        let chain = crate::generator_expressions::chain_declaration(
+            PlanType::Decimal,
+            true,
+            result.clone(),
+            result.clone(),
+            &plan_span("decimal-generator.incn", 1, 1),
+        )?;
+        assert_eq!(
+            chain.parameters,
+            vec![result.clone(), PlanType::Closure(vec![PlanType::Decimal, result])]
         );
         Ok(())
     }

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use incan_loaf_names::native_crate_name;
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -42,18 +43,20 @@ pub fn own_public_identities(manifest: &LibraryManifest) -> BTreeSet<CanonicalSy
         .collect()
 }
 
-/// The runtime callables `manifest` binds for native lowering: every export with a two-segment public path that names
-/// a function the Loaf itself declares, as its public path and canonical identity.
+/// Bind the native ABI spelling of each root function the Loaf declares to its separate canonical package identity.
 pub fn runtime_bindings(manifest: &LibraryManifest) -> Vec<RuntimeCallableBinding> {
+    let crate_name = native_crate_name(&manifest.name);
     manifest
         .contract_metadata
         .identity_graph
         .exports
         .iter()
-        .filter(|export| export.public_path.len() == 2)
         .filter_map(|export| {
+            let [_, member] = export.public_path.as_slice() else {
+                return None;
+            };
             Some(RuntimeCallableBinding {
-                path: export.public_path.join("::"),
+                path: format!("{crate_name}::{member}"),
                 canonical: export.canonical.as_ref()?.hydrate()?,
             })
         })

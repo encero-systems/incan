@@ -9,7 +9,7 @@ use incan_frontend::checker_records::{
     GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, NamespacePlanningSource, RecordAdapterFault,
 };
 use incan_frontend::diagnostics::{CompileError, ErrorKind};
-use incan_frontend::typechecker::ModuleDependencyInterface;
+use incan_frontend::typechecker::{DependencyInterfaceRelease, ModuleDependencyInterface};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
 use internal_models::NamespaceReference;
 use internal_models_native::MappedView;
@@ -143,25 +143,71 @@ impl PlanningReads {
 /// Verified frame revisions in the existing resident program's scope. The decoded interface owns its tables.
 #[derive(Debug, Default)]
 pub(super) struct ResidentInterfaces {
-    installed: Mutex<HashMap<FrameRevision, Weak<ModuleDependencyInterface>>>,
+    installed: Mutex<HashMap<Arc<FrameRevision>, InterfaceRegistration>>,
+}
+
+/// Index ownership of a callback remains live only while this interface is registered at the revision.
+#[derive(Debug)]
+struct InterfaceRegistration {
+    interface: Weak<ModuleDependencyInterface>,
+    _release: DependencyInterfaceRelease,
 }
 
 impl ResidentInterfaces {
     /// Borrow tables only from the exact authenticated revision currently selected in this program.
     fn get(&self, revision: &FrameRevision) -> Option<Arc<ModuleDependencyInterface>> {
-        self.installed.lock().ok()?.get(revision)?.upgrade()
+        self.installed.lock().ok()?.get(revision)?.interface.upgrade()
     }
 
-    /// Retain the frame witness without extending the lifetime of the immutable tables it identifies.
-    fn remember(&self, revision: FrameRevision, interface: &Arc<ModuleDependencyInterface>) {
+    /// Keep a revision witness until its exact interface allocation releases this registration.
+    fn remember(self: &Arc<Self>, revision: FrameRevision, interface: &Arc<ModuleDependencyInterface>) {
+        use std::collections::hash_map::Entry;
+
         let Ok(mut interfaces) = self.installed.lock() else {
             return;
         };
-        if interfaces.len() >= MAX_INSTALLED_INTERFACES {
-            interfaces.retain(|_, interface| interface.strong_count() > 0);
+        let has_capacity = interfaces.len() < MAX_INSTALLED_INTERFACES;
+        let revision = Arc::new(revision);
+        let installed = Arc::downgrade(interface);
+        let entry = interfaces.entry(Arc::clone(&revision));
+        match &entry {
+            Entry::Occupied(entry) if entry.get().interface.ptr_eq(&installed) => return,
+            Entry::Vacant(_) if !has_capacity => return,
+            _ => {}
         }
-        if interfaces.len() < MAX_INSTALLED_INTERFACES {
-            interfaces.insert(revision, Arc::downgrade(interface));
+        let index = Arc::downgrade(self);
+        let allocation = installed.clone();
+        let Some(release) = interface.on_release(move || {
+            if let Some(index) = index.upgrade() {
+                index.release(&revision, &allocation);
+            }
+        }) else {
+            return;
+        };
+        let registration = InterfaceRegistration {
+            interface: installed,
+            _release: release,
+        };
+        match entry {
+            Entry::Occupied(mut entry) => {
+                entry.insert(registration);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(registration);
+            }
+        }
+    }
+
+    /// Remove only the registration for the releasing owner, even if its revision has been installed again.
+    fn release(&self, revision: &FrameRevision, released: &Weak<ModuleDependencyInterface>) {
+        let Ok(mut installed) = self.installed.lock() else {
+            return;
+        };
+        if installed
+            .get(revision)
+            .is_some_and(|present| present.interface.ptr_eq(released))
+        {
+            installed.remove(revision);
         }
     }
 }
@@ -304,6 +350,7 @@ pub(super) fn admit_header(
         package_roots: checked_package_roots(value.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
         planning,
+        stored_callable_evidence: checked_stored_callables(&value.stored_callable_evidence)?,
         interface: Arc::new(FrameInterface {
             source: source.to_owned(),
             name: identity.name,
@@ -323,7 +370,7 @@ pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[Canonic
     encoded
         .into_iter()
         .map(|encoded| {
-            incan_semantics_core::decode_incan_symbol_identity(&encoded)
+            incan_semantics_core::decode_checked_declaration_identity(&encoded)
                 .ok()
                 .flatten()
                 .filter(|identity| matches!(identity.origin, SymbolOrigin::Package { .. }))
@@ -332,6 +379,18 @@ pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[Canonic
                 })
         })
         .collect()
+}
+
+/// Decode the evidence witnessed by this exact positioned namespace, leaving old empty records empty.
+pub(super) fn checked_stored_callables(
+    encoded: &[u8],
+) -> Result<Arc<incan_frontend::typechecker::StoredCallableEvidence>, RecordAdapterFault> {
+    if encoded.is_empty() {
+        return Ok(Arc::default());
+    }
+    let evidence =
+        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    Ok(Arc::new(evidence))
 }
 
 /// Admit the same positioned warnings whether the request selected the entire namespace or only its header.
@@ -427,6 +486,53 @@ impl GraphNamespaceInterface for FrameInterface {
 
     fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
         self.open()?.lowering_member_owners()
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::{Arc, FrameRevision, RecordKey, ResidentInterfaces};
+    use incan_frontend::typechecker::TypeChecker;
+
+    /// A replaced entry survives the old interface's release, and leaves the index after its last reader drops.
+    #[test]
+    fn resident_interface_index_releases_the_exact_registration() -> Result<(), String> {
+        let tokens = incan_frontend::lexer::lex("pub def value() -> int:\n    return 1\n")
+            .map_err(|errors| format!("{errors:?}"))?;
+        let program = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let revision = || FrameRevision {
+            key: RecordKey {
+                family: String::new(),
+                identity: "value.incn".into(),
+                identity_profile: String::new(),
+                origin: String::new(),
+                facet: String::new(),
+                context: String::new(),
+            },
+            frame_digest: vec![1],
+            value_digest: "value".into(),
+            proof: Arc::default(),
+        };
+        let resident = Arc::new(ResidentInterfaces::default());
+        let original = checker.seal_current_module_dependency_interface("value", &program, Arc::default(), true);
+        let replacement = checker.seal_current_module_dependency_interface("value", &program, Arc::default(), true);
+        resident.remember(revision(), &original);
+        resident.remember(revision(), &replacement);
+        resident.release(&revision(), &Arc::downgrade(&original));
+        drop(original);
+        let reader = resident
+            .get(&revision())
+            .ok_or("replacement registration was removed")?;
+        assert!(Arc::ptr_eq(&reader, &replacement));
+        drop(replacement);
+        assert!(resident.get(&revision()).is_some());
+        drop(reader);
+        assert!(resident.installed.lock().map_err(|error| error.to_string())?.is_empty());
+        Ok(())
     }
 }
 

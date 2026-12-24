@@ -1,4 +1,4 @@
-"""The first named-project capture and its native descriptor use the compiler's selected source graph."""
+"""The first program capture and its native descriptor use the compiler's selected source graph."""
 
 from rust::incan_stdlib::testing import TestEnv
 from rust::std::fs import File, FileTimes
@@ -20,6 +20,7 @@ from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
 from lowering_record_fixtures import stop_example_engine
+from observation import file_digest, observed_metadata
 from project_lock import LockCommand, lock_project
 from request_environment import oven_environment
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -32,6 +33,90 @@ from pub::incan_platform.error_text import io_result, store_result
 const VIEW: str = "named-project-capture"
 const HEAD: str = "incan.engine.capture-head\t"
 const EPOCH: str = "incan.engine.build-epoch\t"
+
+
+pub def test_standalone_projection_preserves_the_first_capture() -> Result[None, str]:
+    """Creating the build output directory leaves the first standalone capture reusable by the live engine."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    project = root.joinpath("standalone")
+    make_directory(project)?
+    source = project.joinpath("hello.incn")
+    message = f"standalone capture {process_id()}"
+    write(source, f'def main() -> None:\n    println("{message}")\n')?
+    store = root.joinpath("bakery")
+    make_directory(store)?
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    mut child = launch_service(binary, store, identity, {})?
+    mut channel = await_service(store, identity)?
+    channel.transport.wait_at_most(600)
+    result = standalone_projection(channel, store, source, (message + "\n").encode("utf-8"))
+    channel.transport.close()?
+    await_exit(child, true)?
+    return result
+
+
+def standalone_projection(mut channel: Channel, store: Path, source: Path, output: bytes) -> Result[None, str]:
+    """Create the output directory beside the source and submit the same program to the same resident."""
+    first_epoch, first = completed_request(channel, store, source, 1, output)?
+    make_directory(source.parent().joinpath("out"))?
+    repeated_epoch, repeated = completed_request(channel, store, source, 2, output)?
+    assert repeated.digest == first.digest, "projecting an unchanged standalone program published a capture"
+    assert repeated_epoch == first_epoch
+    return Ok(None)
+
+
+pub def test_standalone_repeat_after_reusing_an_executable_writes_no_segment() -> Result[None, str]:
+    """
+    1. Build one standalone source and reuse its executable from a second project.
+    2. Repeat the second build with the same resident owner and verify identity and work.
+    """
+    # 1. Only the first project needs the compiler.
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    trace = root.joinpath("trace")
+    make_directory(trace)?
+    first = root.joinpath("first")
+    second = root.joinpath("second")
+    source = f'def main() -> None:\n    println("reused standalone capture {process_id()}")\n'
+    for project in [first, second]:
+        make_directory(project)?
+        write(project.joinpath("hello.incn"), source)?
+
+    built = build_standalone(binary, first, store, trace)?
+    cold = compiler_requests(trace)?
+    assert cold == (1, 1)
+
+    reused = build_standalone(binary, second, store, trace)?
+    digest = file_digest(reused)?
+    assert digest == file_digest(built)?
+    inode = observed_metadata(reused)?
+    assert compiler_requests(trace)? == cold, "reusing the executable invoked the compiler"
+    segments = store.joinpath("segments")
+    before = sorted([path.0 for path in io_result(segments.glob("*.seg"))?])
+
+    # 2. The repeat selects the same file and leaves the Bakery untouched.
+    repeated = build_standalone(binary, second, store, trace)?
+    assert inode.same_inode(observed_metadata(repeated)?)
+    assert file_digest(repeated)? == digest
+    after = sorted([path.0 for path in io_result(segments.glob("*.seg"))?])
+    assert after == before, "the repeated build published a segment"
+    assert compiler_requests(trace)? == cold, "repeating the build invoked the compiler"
+    return Ok(None)
+
+
+def build_standalone(binary: str, project: Path, store: Path, trace: Path) -> Result[Path, str]:
+    """Project the ordinary CLI output and return the native executable selected for the project."""
+    mut command = Command.new(binary)
+    command.current_dir(project.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    command.args(["build", "hello.incn", "out", "--profile", "release"])
+    result = command.output().map_err((error) => str(error))?
+    assert result.status.success(), result.stderr.decode("utf-8", "replace").unwrap_or("")
+    return Ok(project.joinpath("target/incan/release/bin/hello"))
 
 
 pub def test_first_named_project_capture_uses_the_baked_program_reach() -> Result[None, str]:

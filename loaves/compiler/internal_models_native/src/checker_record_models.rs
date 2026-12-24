@@ -38,7 +38,65 @@ pub enum CheckedFamily {
     Final,
 }
 
+/// One checked signature reflection at its canonical node, carried as its typed `sigref` record.
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedReflection {
+    pub node: String,
+    pub record: Vec<u8>,
+}
+
+/// Native storage a checked owner requires from its currently admitted metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NativeLayoutKind {
+    /// An inaccessible native Copy carrier whose fields are not exposed.
+    OpaqueCopy,
+    /// The complete ordered fields of a native struct.
+    Struct,
+    /// The complete variants and payloads of a native enum.
+    Enum,
+}
+
+/// One canonical native owner and the storage projection selected while checking this body.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedNativeLayout {
+    /// Complete public Rust item path, independent of the consumer's import spelling.
+    pub owner: String,
+    /// Storage evidence the original checker requested.
+    pub kind: NativeLayoutKind,
+}
+crate::incan_debug::incan_debug!(CheckedReflection { node, record });
+
+/// Native callback parameter slots selected against a callee's complete generic binder order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedNativeCallback {
+    /// Complete native callable path, independent of the consumer's import spelling.
+    pub owner: String,
+    /// Each callable parameter slot and the corresponding native type-argument slot.
+    pub slots: Vec<(u32, u32)>,
+}
+
+/// A stored value's loan dependencies at one event of its structurally identified graph.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedHeldStore {
+    /// Structural source anchor of the owning callable graph.
+    pub graph: String,
+    /// Graph-local event ordinal at which the holder receives its value.
+    pub node: u32,
+    /// Stable declaration handle of the destination holder.
+    pub holder: String,
+    /// Whether this store replaces the entire previous value.
+    pub replaces: bool,
+    /// Strictly ordered graph-local loan ordinals created for the value.
+    pub loans: Vec<u32>,
+    /// Strictly ordered stable handles of contributing holders.
+    pub sources: Vec<String>,
+}
+
 /// One checked owner; owner is its checked stable source identity, root its position-free semantic syntax.
+///
+/// Signature reflections and value-held dependencies are typed records beside the positional fields.
+///
+/// Defaults: typed reflection, native-demand and held-store lists are empty.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CheckedRecord {
     pub profile: String,
@@ -46,13 +104,47 @@ pub struct CheckedRecord {
     pub root: String,
     pub family: CheckedFamily,
     pub fields: Vec<CanonicalField>,
+    pub reflections: Vec<CheckedReflection>,
+    /// Body-owned native storage requirements, ordered uniquely by canonical owner.
+    pub native_layouts: Vec<CheckedNativeLayout>,
+    /// Native callback slots required by the module callable catalog, ordered uniquely by callee.
+    pub native_callbacks: Vec<CheckedNativeCallback>,
+    /// Typed value-held dependencies, ordered by graph anchor and event ordinal.
+    pub held: Vec<CheckedHeldStore>,
 }
 crate::incan_debug::incan_debug!(CheckedRecord {
     profile,
     owner,
     root,
     family,
-    fields
+    fields,
+    reflections,
+    native_layouts,
+    native_callbacks,
+    held
+});
+
+/// The transient native form of one checker record: positional rows for its field families, and its typed signature
+/// reflections and holder dependencies beside them.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckerFields {
+    pub rows: Vec<Vec<String>>,
+    pub reflections: Vec<CheckedReflection>,
+    /// Typed native storage requirements beside the legacy positional families.
+    pub native_layouts: Vec<CheckedNativeLayout>,
+    /// Native callback slots required by the module callable catalog, ordered uniquely by callee.
+    pub native_callbacks: Vec<CheckedNativeCallback>,
+    /// Typed value-held dependencies, carried by the Crumb codec and excluded from the legacy serde adapter.
+    #[serde(skip)]
+    pub held: Vec<CheckedHeldStore>,
+}
+crate::incan_debug::incan_debug!(CheckerFields {
+    rows,
+    reflections,
+    native_layouts,
+    native_callbacks,
+    held
 });
 
 /// One graph-selected owner's checker values and opaque kernel-owned executable frame.
@@ -74,8 +166,8 @@ crate::incan_debug::incan_debug!(GraphBodyValue {
 #[derive(Clone, PartialEq, Eq)]
 pub struct GraphBodyFields {
     pub identity: String,
-    pub local: Vec<Vec<String>>,
-    pub final_fields: Vec<Vec<String>>,
+    pub local: CheckerFields,
+    pub final_fields: CheckerFields,
     pub body_ir: Vec<u8>,
 }
 crate::incan_debug::incan_debug!(GraphBodyFields {
@@ -108,6 +200,8 @@ pub struct GraphNamespaceValue {
     pub call_reads: Vec<SettledCallRead>,
     pub call_reads_known: bool,
     pub identity_proof: Vec<u8>,
+    /// Positioned receiver evidence supplied to the declaring compilation's settled storage contract.
+    pub stored_callable_evidence: Vec<u8>,
 }
 crate::incan_debug::incan_debug!(GraphNamespaceValue {
     module,
@@ -117,7 +211,8 @@ crate::incan_debug::incan_debug!(GraphNamespaceValue {
     package_roots,
     call_reads,
     call_reads_known,
-    identity_proof
+    identity_proof,
+    stored_callable_evidence
 });
 
 /// A checked namespace whose large interface and executable payloads retain the admitted envelope.
@@ -130,6 +225,8 @@ pub struct GraphNamespaceView {
     pub call_reads: Vec<SettledCallRead>,
     pub call_reads_known: bool,
     pub identity_proof: Vec<u8>,
+    /// Positioned receiver evidence supplied to the declaring compilation's settled storage contract.
+    pub stored_callable_evidence: Vec<u8>,
     /// Opaque positioned checker diagnostics. Empty only in a predecessor's wire schema.
     pub warnings: Option<MappedView>,
 }

@@ -4,8 +4,10 @@
 //! identity, and each checked call retains the concrete carrier occupying that input's declaration slot.
 
 use super::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir};
-use crate::body_ir::ContextModules;
+use crate::body_ir::declaration_index::ContextIndex;
+use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 mod inference;
 
@@ -17,17 +19,37 @@ pub(super) struct TraitInputs {
     annotations: Vec<(IncanType, CanonicalSymbolId)>,
 }
 
+impl TraitInputs {
+    /// Whether the callable has no trait input.
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+/// The trait inputs of a module's own functions and of the callables its context declares.
+struct InputSignatures<'a> {
+    own: HashMap<CanonicalSymbolId, TraitInputs>,
+    context: ContextIndex<'a>,
+}
+
+impl InputSignatures<'_> {
+    /// The trait inputs of a selected callable. A published contract comes before the module's own.
+    fn get(&self, callable: &CanonicalSymbolId) -> Option<&TraitInputs> {
+        self.context.trait_inputs(callable).or_else(|| self.own.get(callable))
+    }
+}
+
 /// Retain the generic representation of trait inputs and the concrete argument bindings that instantiate it.
 /// Unknown carriers and unbound arguments stay open so native admission refuses rather than guessing a layout.
 pub(super) fn retain_inputs(
     module: &mut bir::BodyIrModule,
     program: &ast::Program,
     facts: &TypeCheckInfo,
-    context: ContextModules<'_>,
+    context: ContextIndex<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let adoptions = super::collect::collect_trait_argument_witnesses(program, facts, &module.nominal_declarations);
-    let mut signatures = HashMap::new();
+    let mut own = HashMap::new();
     for body in &mut module.bodies {
         let Some(identity) = body.canonical.clone() else {
             continue;
@@ -41,18 +63,11 @@ pub(super) fn retain_inputs(
             retain_annotation_identities(body, program, facts);
             retain_body_inputs(body)
         };
-        if !inputs.slots.is_empty() {
-            signatures.insert(identity, inputs);
+        if !inputs.is_empty() {
+            own.insert(identity, inputs);
         }
     }
-    for body in context.iter().flat_map(|module| module.callable_declaration_frames()) {
-        let inputs = published_inputs(body);
-        if let Some(identity) = &body.canonical
-            && !inputs.slots.is_empty()
-        {
-            signatures.insert(identity.clone(), inputs);
-        }
-    }
+    let signatures = InputSignatures { own, context };
     for body in &mut module.bodies {
         if super::body_is_selected(body, selected) {
             continue;
@@ -89,14 +104,14 @@ pub(super) fn published_inputs(body: &bir::Body) -> TraitInputs {
 
 /// Apply already selected trait input and adoption contracts to one body's arguments. The caller owns declaration
 /// and candidate selection; this operation does not collect signatures or inspect any sibling body.
-pub(super) fn retain_body_arguments(
+fn retain_body_arguments(
     body: &mut bir::Body,
-    signatures: &HashMap<CanonicalSymbolId, TraitInputs>,
+    signatures: &InputSignatures<'_>,
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
 ) {
     retain_block_inputs(
-        &mut body.block,
+        Arc::make_mut(&mut body.block),
         &mut body.locals,
         signatures,
         nominals,
@@ -127,7 +142,14 @@ fn retain_annotation_identities(body: &mut bir::Body, program: &ast::Program, fa
         };
         let name = match &parameter.ty {
             IncanType::Named(name) => name,
-            IncanType::Generic { base, .. } => base,
+            IncanType::Generic { base, .. }
+                if !matches!(
+                    base.as_str(),
+                    incan_semantics_core::OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+                ) =>
+            {
+                base
+            }
             _ => continue,
         };
         super::nominal_carriers::retain_binding(&mut body.named_type_identities, name, identity);
@@ -161,7 +183,9 @@ pub(super) fn retain_body_inputs(body: &mut bir::Body) -> TraitInputs {
         }
         annotations.push((parameter.ty.clone(), identity.clone()));
         body.type_parameters.push(hidden.clone());
-        std::sync::Arc::make_mut(&mut body.named_type_identities).insert(hidden.clone(), identity);
+        std::sync::Arc::make_mut(&mut body.named_type_identities)
+            .make_mut()
+            .insert(hidden.clone(), identity);
         parameter.ty = IncanType::TypeVar(hidden);
         body.locals[parameter.local.index()].ty = parameter.ty.clone();
         slots.push(slot);
@@ -178,10 +202,10 @@ pub(super) fn retain_body_inputs(body: &mut bir::Body) -> TraitInputs {
 fn retain_block_inputs(
     block: &mut bir::Block,
     locals: &mut [bir::LocalDecl],
-    signatures: &HashMap<CanonicalSymbolId, TraitInputs>,
+    signatures: &InputSignatures<'_>,
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
 ) {
     for statement in &mut block.stmts {
         match &mut statement.kind {
@@ -229,14 +253,14 @@ fn retain_block_inputs(
 }
 
 /// Authorize this projection only for a named type whose checked identity is a trait, including instantiated traits.
-fn is_trait_type(ty: &IncanType, identities: &BTreeMap<String, CanonicalSymbolId>) -> bool {
+fn is_trait_type(ty: &IncanType, identities: &dyn NominalLookup) -> bool {
     let name = match ty {
         IncanType::Named(name) => name,
         IncanType::Generic { base, .. } => base,
         _ => return false,
     };
     identities
-        .get(name)
+        .binding(name)
         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Trait)
 }
 
@@ -245,10 +269,10 @@ fn retain_call_inputs(
     target: &mut bir::NamedCallableTarget,
     args: &[bir::ArgumentElement],
     locals: &[bir::LocalDecl],
-    signatures: &HashMap<CanonicalSymbolId, TraitInputs>,
+    signatures: &InputSignatures<'_>,
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
 ) {
     let Some(inputs) = target.canonical.as_ref().and_then(|identity| signatures.get(identity)) else {
         return;

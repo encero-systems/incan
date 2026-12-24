@@ -2,12 +2,12 @@
 
 from rust::std::primitive import i128 as RustI128
 from rust::std::str import FromStr
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbFailure
-from crate.primitives.crumb.text_syntax import last_segment
-from crate.primitives.crumb.text_names import require_name, require_path
-from crate.primitives.crumb.text_tokens import TextToken, TextTokenKind, TextTokens, tokenize
-from crate.primitives.crumb.text_types import (
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbFailure
+from loaf.primitives.crumb.text_syntax import last_segment
+from loaf.primitives.crumb.text_names import require_name, require_path
+from loaf.primitives.crumb.text_tokens import TextToken, TextTokenKind, TextTokens, tokenize
+from loaf.primitives.crumb.text_types import (
     TextContext,
     TextDescription,
     TextDocument,
@@ -16,11 +16,11 @@ from crate.primitives.crumb.text_types import (
     TextPosition,
     TextRootValue,
 )
-from crate.primitives.crumb.text_values import ValueReader
-from crate.primitives.crumb.identity import member_identity
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
-from crate.primitives.crumb.values import Metadata, MetadataEntry
-from crate.primitives.text import decode_utf8
+from loaf.primitives.crumb.text_values import ValueReader
+from loaf.primitives.crumb.identity import member_identity
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.text import decode_utf8
 
 
 pub class DocumentReader:

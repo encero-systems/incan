@@ -1,0 +1,256 @@
+"""Count what rustc compiles again after an edit, across engines, changed macros, damaged state and worker limits."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from engine_client_fixtures import traced
+from files import make_directory, read, write
+from governed_macro_fixtures import REGISTERED, governed_project
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+const PROGRAM: str = """def steady() -> int:
+    return 9 + offset()
+
+
+def greeting() -> str:
+    return "hello"
+
+
+def main() -> None:
+    println(steady())
+    println(greeting())
+"""
+const MACRO_PROJECT: str = """[project]
+name = "macro_session"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+consumer = { loaf = "macro_session_consumer", path = "./consumer" }
+
+[workspace]
+members = ["consumer", "answers"]
+"""
+const MACRO_CONSUMER: str = """[project]
+name = "macro_session_consumer"
+version = "1.0.0"
+
+[dependencies]
+answers = { loaf = "macro_session_answers", path = "../answers" }
+
+[rust]
+type = "lib"
+edition = "2024"
+"""
+const MACRO_ANSWERS: str = """[project]
+name = "macro_session_answers"
+version = "1.0.0"
+
+[rust]
+type = "proc-macro"
+edition = "2024"
+"""
+const MACRO_SOURCE: str = """use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    "41".parse().unwrap()
+}
+"""
+
+
+model Edits:
+    """One program compiled again after each edit, with the counts of its last compile."""
+
+    root: Path
+    binary: str
+
+    def bakery(self) -> Path:
+        """The program's own store, whose engine this test starts and stops."""
+        return self.root.joinpath("bakery")
+
+    def run(self, text: str, expected: str, settings: dict[str, str] = {}) -> Result[Dict[str, str], str]:
+        """Compile and run `text`, and return rustc's color for the optimized body of each function."""
+        source = self.root.joinpath("src/main.incn")
+        write(source, text)?
+        counts = self.root.joinpath("native.fingerprints")
+        write(counts, "")?
+        mut command = Command.new(self.binary)
+        command.args(["run", source.0, "--profile", "debug"]).current_dir(self.root.0)
+        command.env("INCAN_BAKERY", self.bakery().0).env("INCAN_ENGINE_TRACE", self.root.joinpath("trace").0)
+        command.env("INCAN_NATIVE_FINGERPRINT_REPORT", counts.0).env("INCAN_NATIVE_TIMING", "incremental")
+        for name in settings.keys():
+            command.env(name, settings[name])
+        result = command.output().map_err((error) => str(error))?
+        if not result.status.success():
+            return Err(str(from_utf8(result.stderr).map_err((error) => str(error))?))
+        output = from_utf8(result.stdout).map_err((error) => str(error))?
+        assert output == expected, f"expected {expected}, printed {output}"
+        mut colors: Dict[str, str] = {}
+        for line in read(counts)?.split("\n"):
+            fields = line.split("\t")
+            if len(fields) == 7 and fields[0] == "query" and fields[1] == "optimized_mir":
+                colors[fields[2]] = fields[4]
+        return Ok(colors)
+
+    def stop(self) -> Result[None, str]:
+        """End the engine, and with it the compiler that holds the previous compile in memory."""
+        if self.bakery().joinpath("CURRENT").is_file():
+            return stop_example_engine(self.binary, self.bakery())
+        return Ok(None)
+
+    def sessions(self) -> Result[list[Path], str]:
+        """The saved state of the project's units, one folder for each set of macros."""
+        mut found: list[Path] = []
+        for unit in io_result(self.root.joinpath("target/incan/units").iterdir())?:
+            if unit.name().endswith(".macro-session"):
+                found.extend([entry for entry in io_result(unit.iterdir())? if entry.is_dir()])
+        return Ok(found)
+
+
+def started(root: Path) -> Result[Edits, str]:
+    """Bind the engine under test to one new project."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("trace"))?
+    return Ok(Edits(root=root, binary=get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")))
+
+
+def program(greeting: str) -> str:
+    """A program of three functions, of which an edit to `greeting` changes one."""
+    return REGISTERED + "\n\n" + PROGRAM.replace("hello", greeting)
+
+
+pub def test_an_edit_in_a_new_engine_compiles_only_the_edited_body() -> Result[None, str]:
+    """
+    1. Compile a program that registers its project's macro library, and end its engine and that compiler.
+    2. Edit one body. A new compiler continues from the state on disk: only that body is compiled again.
+    """
+    scratch = scratch_directory()?
+    edits = started(io_result(scratch.path().resolve())?)?
+    _ = governed_project(edits.root)?
+    outcome = continue_across_engines(edits)
+    edits.stop()?
+    return outcome
+
+
+def continue_across_engines(edits: Edits) -> Result[None, str]:
+    """Compare the colors of a first compile with those of an edit in another process."""
+    seed = edits.run(program("hello"), "9\nhello\n")?
+    assert seed == {"steady": "unknown", "greeting": "unknown", "main": "unknown"}, f"{seed}"
+    edits.stop()?
+    edited = edits.run(program("hullo"), "9\nhullo\n")?
+    assert edited == {"steady": "green", "greeting": "red", "main": "green"}, f"{edited}"
+    return Ok(None)
+
+
+pub def test_a_damaged_session_builds_the_right_program_from_nothing() -> Result[None, str]:
+    """
+    1. Compile a program and end its engine.
+    2. Overwrite every saved object, which rustc itself would hand to the linker as it is.
+    3. Edit another body. The program prints what its source says, and nothing of the damaged state is used.
+    """
+    scratch = scratch_directory()?
+    edits = started(io_result(scratch.path().resolve())?)?
+    _ = governed_project(edits.root)?
+    outcome = compile_over_damage(edits)
+    edits.stop()?
+    return outcome
+
+
+def compile_over_damage(edits: Edits) -> Result[None, str]:
+    """Damage the saved objects between two compiles of one program."""
+    _ = edits.run(program("hello"), "9\nhello\n")?
+    edits.stop()?
+    sessions = edits.sessions()?
+    assert len(sessions) == 1, f"{sessions}"
+    damaged = damage_objects(sessions[0])?
+    assert damaged > 0, "the first compile saved no object"
+    edited = edits.run(program("hullo"), "9\nhullo\n")?
+    assert edited == {"steady": "unknown", "greeting": "unknown", "main": "unknown"}, f"{edited}"
+    return Ok(None)
+
+
+def damage_objects(directory: Path) -> Result[int, str]:
+    """Overwrite every object below `directory`, and count them."""
+    mut damaged = 0
+    for entry in io_result(directory.iterdir())?:
+        if entry.is_dir() and not entry.is_symlink():
+            damaged += damage_objects(entry)?
+        elif entry.name().endswith(".o"):
+            write(entry, "damaged")?
+            damaged += 1
+    return Ok(damaged)
+
+
+pub def test_a_changed_macro_reads_nothing_an_earlier_one_could_write() -> Result[None, str]:
+    """
+    1. Compile a program whose Rust dependency expands a macro of the project's own.
+    2. Leave a file in its saved state, as the macro could.
+    3. Change the macro. The next compile starts from nothing in a folder of its own, and the old folder is gone.
+    """
+    scratch = scratch_directory()?
+    edits = started(io_result(scratch.path().resolve())?)?
+    outcome = replace_macro(edits)
+    edits.stop()?
+    return outcome
+
+
+def replace_macro(edits: Edits) -> Result[None, str]:
+    """Compile one unchanged program under two editions of the macro its dependency expands."""
+    root = edits.root.clone()
+    write(root.joinpath("loaf.toml"), MACRO_PROJECT)?
+    for name in ["consumer/src", "answers/src"]:
+        make_directory(root.joinpath(name))?
+    write(root.joinpath("consumer/loaf.toml"), MACRO_CONSUMER)?
+    write(root.joinpath("answers/loaf.toml"), MACRO_ANSWERS)?
+    write(root.joinpath("consumer/src/lib.rs"), "pub fn value() -> u32 {\n    answers::answer!()\n}\n")?
+    text = "from rust::consumer import value\n\n\ndef main() -> None:\n    println(value())\n"
+    write_macro(root, 41)?
+    _ = edits.run(text, "41\n")?
+    earlier = edits.sessions()?
+    assert len(earlier) == 1, f"{earlier}"
+    write(earlier[0].joinpath("left-by-a-macro"), "earlier")?
+    write_macro(root, 42)?
+    replaced = edits.run(text, "42\n")?
+    assert replaced == {"main": "unknown"}, f"{replaced}"
+    later = edits.sessions()?
+    assert len(later) == 1 and later[0] != earlier[0], f"{earlier} {later}"
+    assert not earlier[0].exists() and not later[0].joinpath("left-by-a-macro").exists(), f"{later}"
+    return Ok(None)
+
+
+def write_macro(root: Path, answer: int) -> Result[None, str]:
+    """Write the macro crate with the number its macro expands to."""
+    return write(root.joinpath("answers/src/lib.rs"), MACRO_SOURCE.replace("41", str(answer)))
+
+
+pub def test_a_compiler_over_its_ceiling_is_replaced_before_it_goes_idle() -> Result[None, str]:
+    """
+    A ceiling of one byte is below what any compiler holds, so each edit's compiler ends with its compile. The next
+    one still compiles only the edited body.
+    """
+    scratch = scratch_directory()?
+    edits = started(io_result(scratch.path().resolve())?)?
+    _ = governed_project(edits.root)?
+    outcome = replace_large_compilers(edits)
+    edits.stop()?
+    return outcome
+
+
+def replace_large_compilers(edits: Edits) -> Result[None, str]:
+    """Edit one body twice, and count the compilers the three compiles started."""
+    settings = {"INCAN_WORKER_FOOTPRINT_BOUND": "1"}
+    _ = edits.run(program("hello"), "9\nhello\n", settings)?
+    for word in ["hullo", "hallo"]:
+        edited = edits.run(program(word), f"9\n{word}\n", settings)?
+        assert edited == {"steady": "green", "greeting": "red", "main": "green"}, f"{word}: {edited}"
+    trace = edits.root.joinpath("trace")
+    assert len(traced(trace, "native macro compiler started:")?) == 3
+    assert len(traced(trace, "native macro compiler retired:")?) == 3
+    assert len(traced(trace, "native macro compiler reused:")?) == 0
+    return Ok(None)

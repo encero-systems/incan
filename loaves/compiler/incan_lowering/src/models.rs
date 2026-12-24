@@ -8,7 +8,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ConstructorTarget, EnumDeclaration as SourceEnumDeclaration, NOMINAL_CARRIER_KEY_PREFIX,
-    NominalDeclaration, Place as SourcePlace, PlaceElem, nominal_carrier_key,
+    NominalDeclaration, Place as SourcePlace, PlaceElem,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
@@ -17,7 +17,9 @@ use crate::collections::primitive_leaf;
 use crate::compiler_record_adapters::authored_plan_symbol_id;
 use crate::generators::generator_type;
 use crate::layout_types::{native_source_type as retained_type, stored_field_type};
-use crate::native_type_identity::{ConstructorIndex, native_owner, representation_arguments};
+use crate::native_type_identity::{
+    ConstructorIndex, carrier_positions, declared_positions, native_owner, representation_arguments,
+};
 use crate::nominal_instances::nominal_symbol;
 use crate::plan_indices::{plan_index, table_position};
 use crate::ranges::range_field;
@@ -40,9 +42,23 @@ pub fn model_type(
         return result;
     }
     match ty {
+        IncanType::TypeVar(name) if !constructors.binders.is_empty() => {
+            if let Some(argument) = constructors.layout_arguments.get(name) {
+                return Ok(argument.clone());
+            }
+            let slot = constructors
+                .binders
+                .iter()
+                .position(|binder| binder == name)
+                .ok_or_else(|| format!("unbound native type parameter {name}"))?;
+            Ok(PlanType::Parameter(
+                u32::try_from(slot).map_err(|error| error.to_string())?,
+                name.clone(),
+            ))
+        }
         IncanType::Never => Ok(PlanType::Never),
         IncanType::RustInteropPath(path) => Err(format!("unsupported Body IR type RustInteropPath {path}")),
-        IncanType::Named(name) => named_model_type(declarations, name),
+        IncanType::Named(name) => named_model_type(constructors, declarations, name),
         IncanType::Primitive(primitive) => primitive_type(primitive),
         IncanType::TypeToken(represented) => Ok(PlanType::TypeToken(vec![model_type(
             constructors,
@@ -50,12 +66,15 @@ pub fn model_type(
             represented,
             source_file,
         )?])),
-        IncanType::Trait(identity) => Ok(PlanType::Trait(authored_plan_symbol_id(
-            identity,
-            source_file,
-            &constructors.source_files,
-            &constructors.package_versions,
-        )?)),
+        IncanType::Trait(identity) => Ok(PlanType::Trait(
+            authored_plan_symbol_id(
+                identity,
+                source_file,
+                &constructors.source_files,
+                &constructors.package_versions,
+            )?
+            .into(),
+        )),
         IncanType::Function { params, return_type } => function_pointer_type(params, return_type),
         IncanType::Tuple(_) => retained_model_type(constructors, declarations, ty),
         IncanType::Decimal { .. } => Ok(PlanType::Decimal),
@@ -79,38 +98,20 @@ pub fn model_type(
 }
 
 /// A named nominal: a canonical carrier key selects its one authenticated owner; a plain name its one declaration.
-fn named_model_type(declarations: &[NominalDeclaration], retained_name: &str) -> Result<PlanType, String> {
-    let carrier_query = retained_name.starts_with(NOMINAL_CARRIER_KEY_PREFIX);
-    let mut canonical_owner_count = 0;
-    let mut authenticated_owner_count = 0;
-    let mut authenticated_owner = None;
-    let mut legacy_owner_count = 0;
-    let mut legacy_owner = None;
-    for (position, declaration) in declarations.iter().enumerate() {
-        if carrier_query {
-            if nominal_carrier_key(&declaration.canonical).as_deref() != Some(retained_name) {
-                continue;
-            }
-            canonical_owner_count += 1;
-            if !declaration.type_parameters.is_empty() || declaration.type_parameter_count != 0 {
-                continue;
-            }
-            if declaration.carrier_name() != retained_name {
-                continue;
-            }
-            authenticated_owner_count += 1;
-            authenticated_owner = Some(position);
-        } else if declaration.name == retained_name {
-            legacy_owner_count += 1;
-            legacy_owner = Some(position);
-        }
-    }
-    let owner = if carrier_query && canonical_owner_count == 1 && authenticated_owner_count == 1 {
-        authenticated_owner
-    } else if !carrier_query && legacy_owner_count == 1 {
-        legacy_owner
+fn named_model_type(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    retained_name: &str,
+) -> Result<PlanType, String> {
+    let owner = if retained_name.starts_with(NOMINAL_CARRIER_KEY_PREFIX) {
+        sole(carrier_positions(constructors, declarations, retained_name)).filter(|position| {
+            let declaration = &declarations[*position];
+            declaration.type_parameters.is_empty()
+                && declaration.type_parameter_count == 0
+                && declaration.carrier_name() == retained_name
+        })
     } else {
-        None
+        sole(declared_positions(constructors, declarations, retained_name))
     };
     if let Some(owner) = owner {
         return Ok(PlanType::Model(
@@ -118,8 +119,14 @@ fn named_model_type(declarations: &[NominalDeclaration], retained_name: &str) ->
             model_symbol(&declarations[owner].name),
         ));
     }
-    let source_name = rejected_nominal_name(declarations, retained_name);
+    let source_name = rejected_nominal_name(constructors, declarations, retained_name);
     Err(format!("unsupported Body IR nominal type {source_name}"))
+}
+
+/// The only position, or none when several declarations answer: an ambiguous name selects no owner.
+fn sole(mut positions: impl Iterator<Item = usize>) -> Option<usize> {
+    let first = positions.next()?;
+    positions.next().is_none().then_some(first)
 }
 
 /// Normalize one queried specialization once and name the retained sibling keys when its closed layout is missing.
@@ -138,19 +145,16 @@ fn retained_nominal_type(
     } else {
         nominal_symbol(base, arguments)
     };
-    let mut retained: Vec<String> = Vec::new();
-    for (index, declaration) in declarations.iter().enumerate() {
-        if declaration.canonical != template.canonical {
-            continue;
-        }
-        retained.push(declaration.name.clone());
-        if declaration.name == name {
-            return Ok(Some(PlanType::Model(
-                plan_index(index),
-                model_symbol(&declaration.name),
-            )));
-        }
+    let sibling = |declaration: &NominalDeclaration| declaration.canonical == template.canonical;
+    let closed = declared_positions(constructors, declarations, &name).find(|index| sibling(&declarations[*index]));
+    if let Some(index) = closed {
+        return Ok(Some(PlanType::Model(plan_index(index), model_symbol(&name))));
     }
+    let retained: Vec<&str> = declarations
+        .iter()
+        .filter(|declaration| sibling(declaration))
+        .map(|declaration| declaration.name.as_str())
+        .collect();
     Err(format!(
         "unsupported Body IR unretained nominal specialization {name}; retained siblings {retained:?}"
     ))
@@ -179,19 +183,21 @@ pub fn runtime_storage_marker(ty: &IncanType) -> Option<PlanType> {
 }
 
 /// A rejected carrier's source name, only through its retained canonical owner.
-fn rejected_nominal_name(declarations: &[NominalDeclaration], name: &str) -> String {
-    for declaration in declarations {
-        if nominal_carrier_key(&declaration.canonical).as_deref() == Some(name) {
-            return declaration.canonical.declaration_name.clone();
-        }
+fn rejected_nominal_name(constructors: &ConstructorIndex, declarations: &[NominalDeclaration], name: &str) -> String {
+    match carrier_positions(constructors, declarations, name).next() {
+        Some(position) => declarations[position].canonical.declaration_name.clone(),
+        None => name.to_owned(),
     }
-    name.to_owned()
 }
 
 /// Admit a model key by its checked carrier and retain the same native slot and symbol as any other model value.
-pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Result<ListLeaf, String> {
-    if let IncanType::Named(name) = ty
-        && let Ok(PlanType::Model(index, symbol)) = named_model_type(declarations, name)
+pub fn hashed_element(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    ty: &IncanType,
+) -> Result<ListLeaf, String> {
+    if matches!(ty, IncanType::Named(_) | IncanType::Generic { .. })
+        && let Ok(PlanType::Model(index, symbol)) = model_type(constructors, declarations, ty, "")
     {
         let declaration = &declarations[table_position(index)];
         if model_equality(declaration) && has_derive(&declaration.derives, DeriveId::Hash) {
@@ -253,6 +259,15 @@ pub fn model_prefix(
         })
     };
     let slot_type = &locals[table_position(index + offset)].ty;
+    if let Some((prefix, primitive)) = primitive_receiver_payload(tables.constructors, slot_type, value)
+        && count == prefix
+    {
+        return place(if slot_type == primitive {
+            Projection::Whole
+        } else {
+            Projection::Deref(primitive.clone())
+        });
+    }
     // RFC 164: a projection of what a reference-valued local borrows (`(*x).field`) is a projection of the local,
     // which reaches its referent's fields itself.
     if count > 1 && matches!(value.projection.first(), Some(PlaceElem::Deref)) {
@@ -318,6 +333,26 @@ pub fn model_prefix(
         return place(Projection::Field(field.slot, field.ty));
     }
     place(Projection::Fields(fields))
+}
+
+/// Match the authenticated adapter's receiver field, which is stored directly in the native primitive borrow.
+pub(crate) fn primitive_receiver_payload<'a>(
+    constructors: &'a ConstructorIndex,
+    root: &PlanType,
+    source: &SourcePlace,
+) -> Option<(usize, &'a PlanType)> {
+    let (payload, primitive) = constructors.open_primitive_receiver.as_ref()?;
+    let projections = source.projection.as_slice();
+    let position = usize::from(matches!(projections.first(), Some(PlaceElem::Deref)));
+    let PlaceElem::Field {
+        canonical: Some(field), ..
+    } = projections.get(position)?
+    else {
+        return None;
+    };
+    let same_storage = root == primitive
+        || crate::explicit_arguments::reference_contract(root).is_ok_and(|(referent, _)| &referent == primitive);
+    (field == payload && same_storage).then_some((position + 1, primitive))
 }
 
 /// Resolve ordered checked carrier payloads and canonical fields; indices and slices keep their separate lowering.
@@ -449,6 +484,12 @@ fn field_projection(
             )?;
             Ok(FieldProjection::new(plan_index(slot), ty))
         }
+        PlanType::Applied(path, arguments) => {
+            let declaration = open_layout_declaration(tables.constructors, path)?;
+            let slot = field_slot(projection, declaration)?;
+            let ty = open_field_type(tables, declaration, arguments, slot)?;
+            Ok(FieldProjection::new(plan_index(slot), ty))
+        }
         PlanType::Tuple(elements) => {
             let slot = tuple_slot(projection, plan_index(elements.len()))?;
             Ok(FieldProjection::new(
@@ -461,6 +502,56 @@ fn field_projection(
             "unsupported Body IR model index or slice projection at root {root:?}; projection {projection:?}"
         )),
     }
+}
+
+/// Open fields are authenticated by the template declaration that supplied the exact native item.
+pub(crate) fn open_layout_declaration<'a>(
+    constructors: &'a ConstructorIndex,
+    path: &str,
+) -> Result<&'a NominalDeclaration, String> {
+    let templates = constructors
+        .open_templates
+        .as_ref()
+        .ok_or("no open nominal layout inventory")?;
+    let position = constructors
+        .open_layout_positions
+        .get(path)
+        .ok_or("no checked declaration of the applied nominal")?
+        .ok_or("applied native nominal has more than one checked declaration")?;
+    templates
+        .nominal_declarations
+        .get(position)
+        .ok_or_else(|| "open nominal layout index is invalid".into())
+}
+
+/// Substitute the applied nominal's arguments in declaration order, then use its ordinary field layout.
+pub(crate) fn open_field_type(
+    tables: PlaceTables<'_>,
+    declaration: &NominalDeclaration,
+    arguments: &[PlanType],
+    slot: usize,
+) -> Result<PlanType, String> {
+    if declaration.type_parameters.len() != arguments.len() {
+        return Err("invalid checked open layout arity".into());
+    }
+    let mut constructors = tables.constructors.clone();
+    constructors.layout_arguments = std::sync::Arc::new(
+        declaration
+            .type_parameters
+            .iter()
+            .cloned()
+            .zip(arguments.iter().cloned())
+            .collect(),
+    );
+    stored_field_type(
+        &constructors,
+        tables.declarations,
+        tables.enums,
+        tables.unions,
+        declaration,
+        slot,
+        tables.intrinsics,
+    )
 }
 
 /// Retain each reference layer traversed before a canonical field, including references stored in tuple slots. A

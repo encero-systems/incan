@@ -5,6 +5,7 @@
 
 pub mod capabilities;
 mod checked_replay;
+mod checked_signature;
 pub mod compiler_records;
 mod declaration_facts;
 pub mod declaration_records;
@@ -20,6 +21,7 @@ pub(crate) mod ownership;
 pub mod package_internal;
 pub mod public_identities;
 mod publication_marker;
+mod root_signature;
 mod signature_positions;
 mod type_projection;
 mod type_refs;
@@ -38,29 +40,33 @@ pub use model::{
     AliasExport, CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
     CanonicalIdentitySpanExport, ClassExport, ClassReceiverSectionExport, CompiledProviderMetadata, ConstExport,
     EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport, EnumVariantExport,
-    ExecutableRepresentationExport, ExportIdentity, ExportIdentityKind, ExportIdentityProjection, FieldExport,
-    FieldRequirementExport, FunctionExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport,
-    ImplementationTraitBoundOriginExport, ImplementationTypeParamExport, LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
-    LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LibraryContractMetadata, LibraryExports, LibraryIdentityGraph,
-    LibraryManifest, LibraryManifestError, LibraryRustAbi, MadePrivateExport, MadePrivateTypeExport,
-    MemberVisibilityExport, MethodExport, ModelExport, NativeUnionExport, NativeUnionOwnerExport,
-    NativeUnionProjection, NewtypeConstraintExport, NewtypeConstraintKeyExport, NewtypeExport, NominalTypeOriginExport,
-    ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
-    PresetModelFieldExport, PresetValueExport, PropertyExport, ProviderDependencyKind, ProviderDependencyMetadata,
-    ProviderFactKind, ProviderFactRequirement, ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata,
-    ReceiverExport, SoftKeywordActivation, SoftKeywordExports, StaticExport, TraitExport, TypeAliasExport,
+    ExecutableRepresentationExport, ExportIdentities, ExportIdentity, ExportIdentityKind, ExportIdentityProjection,
+    FieldExport, FieldRequirementExport, FunctionExport, ImplementationAssociatedTypeExport,
+    ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport,
+    LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LibraryContractMetadata,
+    LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, LibraryRustAbi, MadePrivateExport,
+    MadePrivateTypeExport, MemberVisibilityExport, MethodExport, MethodReadDecoratorExport, ModelExport,
+    NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection, NewtypeConstraintExport,
+    NewtypeConstraintKeyExport, NewtypeExport, NominalTypeOriginExport, ParamDefaultCallArgExport,
+    ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
+    PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport, PresetModelFieldExport,
+    PresetValueExport, PropertyExport, ProviderDependencyKind, ProviderDependencyMetadata, ProviderFactKind,
+    ProviderFactRequirement, ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata, ReceiverExport,
+    SoftKeywordActivation, SoftKeywordExports, StaticExport, StoredCallableWitnessExport, TraitExport, TypeAliasExport,
     TypeBoundExport, TypeParamExport, TypeRef, VocabDesugarerArtifact, VocabExports, VocabProvenance,
     param_default_from_checked, params_from_checked,
 };
-pub(crate) use model::{function_export_from_checked, validate_source_signature};
+pub(crate) use model::{
+    ParameterDefaults, function_export_from_checked, partial_export_from_checked, type_bound_from_checked,
+    type_param_from_checked, validate_source_signature,
+};
 pub(crate) use native_publication::NativeLibraryReader;
 pub use native_publication::{select_rust_declaration, write_rust_library_records};
 pub use ownership::OwnershipExport;
 pub use package_internal::{MemberPartialExport, PackageInternalExports, SourceDefaultExport};
 pub use type_projection::{
-    VisitTypeRefs, contains_native_union, visit_copied_type_refs, with_checked_type_origins, with_checked_type_routes,
-    with_native_nominal_origins, with_self_owned_native_unions,
+    TypeOriginLookup, VisitTypeRefs, contains_native_union, visit_copied_type_refs, with_checked_type_origins,
+    with_checked_type_routes, with_native_nominal_origins, with_self_owned_native_unions,
 };
 pub use type_refs::resolved_type_from_manifest_type_ref;
 pub use type_refs::type_ref_from_resolved;

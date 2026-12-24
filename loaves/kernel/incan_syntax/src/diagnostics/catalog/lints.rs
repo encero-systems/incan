@@ -40,6 +40,13 @@ pub fn unreachable_code_after_return(unreachable: Span, return_span: Span) -> Co
         .with_hint("Remove the unreachable statements, or move them above the `return`")
 }
 
+/// Warn that a later branch cannot be selected because an earlier pattern matches every value of its subject.
+pub fn unreachable_branch_after_pattern(branch: Span, pattern: Span) -> CompileError {
+    CompileError::warning("Unreachable branch after a covering pattern".to_string(), branch)
+        .with_stable_code("INCAN-T0101")
+        .with_related_span(pattern, "This pattern matches every value of its subject")
+}
+
 /// Warn when two different names in one source scope have the same UTS #39 skeleton.
 pub fn confusable_identifier(name: &str, earlier: &str, span: Span, earlier_span: Span) -> CompileError {
     CompileError::warning(

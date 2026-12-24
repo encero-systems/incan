@@ -134,7 +134,7 @@ pub(super) fn source_surface_hover(
         let markdown = format!("```incan\n@{}\n```\n\n{}", info.canonical, info.description);
         return Some(source_markdown_hover(&doc.source, markdown, None));
     }
-    let loaves = doc.loaves.as_deref()?;
+    let loaves = doc.loaf_index()?;
     if let Some((markdown, span)) = loaves::import_item_hover(ast, &doc.source, offset, loaves) {
         return Some(source_markdown_hover(&doc.source, markdown, Some(span)));
     }
@@ -213,6 +213,36 @@ pub(super) fn resolved_value_hover(
             Some(*span),
         )));
     }
+    let callable = doc
+        .checked_identities
+        .callable_surfaces
+        .iter()
+        .filter(|site| site.token.start <= offset && offset < site.token.end)
+        .min_by_key(|site| {
+            (
+                site.token.end.saturating_sub(site.token.start),
+                site.arguments.is_some(),
+            )
+        });
+    if let Some(preview) = preview_at(&doc.previews, PreviewKind::StoredCallable, offset) {
+        let markdown = callable.map_or_else(
+            || preview.markdown.clone(),
+            |site| format!("```incan\n{}\n```\n\n{}", site.label, preview.markdown),
+        );
+        return Some(ResolvedValueHover::Ready(source_markdown_hover(
+            &doc.source,
+            markdown,
+            Some(preview.span),
+        )));
+    }
+    if let Some(site) = callable {
+        let hover = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset)
+            .map(|occurrence| checked_identity_hover(&doc.source, &occurrence, Some(&site.label)))
+            .unwrap_or_else(|| {
+                source_markdown_hover(&doc.source, format!("```incan\n{}\n```", site.label), Some(site.token))
+            });
+        return Some(ResolvedValueHover::Ready(hover));
+    }
     if let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) {
         return Some(if occurrence.private_function {
             ResolvedValueHover::PrivateFunction(occurrence)
@@ -226,7 +256,7 @@ pub(super) fn resolved_value_hover(
         });
     }
     if let Some((ident, span)) = &identifier
-        && let Some(markdown) = unchecked_lookup_hover(&doc.source, &doc.value_types, ident, *span)
+        && let Some(markdown) = unchecked_lookup_hover(&doc.source, doc, ident, *span)
     {
         return Some(ResolvedValueHover::Ready(source_markdown_hover(
             &doc.source,

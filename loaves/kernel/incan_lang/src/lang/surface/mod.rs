@@ -14,6 +14,7 @@ pub mod constructors;
 pub mod functions;
 pub mod method_arity;
 pub mod methods;
+pub mod scoped_dsl;
 pub mod types;
 
 // Re-export method registries for backwards-compatible paths:

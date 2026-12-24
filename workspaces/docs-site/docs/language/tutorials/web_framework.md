@@ -5,7 +5,7 @@ This page is the task-oriented guide to Incan's web framework. For a linear firs
 Incan's web surface currently lowers to [Axum](https://docs.rs/axum/latest/axum/), giving Flask/FastAPI-shaped route declarations a native async server design.
 
 !!! info "Runtime requirements"
-    Complete programs require compiled web, async and data standard packages for the selected dev.8 profile. Short fragments with ellipses illustrate local concepts rather than complete programs.
+    Complete programs require compiled web, async and data standard packages in the installed toolchain for the selected profile. Short fragments with ellipses illustrate local concepts rather than complete programs.
 
 ## Quick Start
 
@@ -230,12 +230,7 @@ Parameters:
 
 ## How It Works
 
-When the application is compiled against the 0.5 full-standard-library Loaf:
-
-1. **Routes are collected** from `@route` decorators
-2. **Handlers become async Rust functions** with Axum extractors
-3. **Models with `@derive(json)`** get serde derives
-4. **`App.run()`** becomes Axum router setup + tokio server
+The native build links the web, async, and data standard packages used by the application. The route declarations bind paths and request inputs to checked handlers. `App.run()` starts the Axum-backed server.
 
 The compiled server uses:
 
@@ -262,7 +257,7 @@ The Axum-backed design targets:
 - **Deterministic ownership** — compiled code does not depend on a tracing garbage collector
 - **Workload-dependent performance** — latency and memory use still depend on handlers, dependencies, traffic, and deployment settings, so benchmark the service you intend to run
 
-These are architectural properties, not benchmark results. The 0.5 release envelope can build and run this guide through its checked web closure, but latency and resource behavior still depend on the service and deployment you actually ship. Benchmark that concrete workload rather than inferring performance from the generated architecture.
+These are architectural properties, not benchmark results. Latency and resource use depend on the service and its deployment. Benchmark the workload you plan to ship.
 
 ## See Also
 

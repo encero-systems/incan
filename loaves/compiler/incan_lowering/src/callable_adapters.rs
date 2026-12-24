@@ -5,7 +5,7 @@ use incan_semantics_core::body_ir::{CallableParam, Operand, OwnershipFact};
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::owned_collection;
-use crate::callable_values::{call_closure, callable_object};
+use crate::callable_values::{CallableView, call_closure};
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
 use crate::closure_lifting::{move_closure, synthesize};
@@ -13,7 +13,7 @@ use crate::closures::{callable_copy_type, callable_signature, closure_arguments,
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::{explicit_place_argument, reference_contract};
 use crate::frame::{Builder, place_type, read_place, temporary, terminate_call, value_type};
-use crate::function_items::{FunctionItem, function_item_callee};
+use crate::function_items::FunctionItem;
 use crate::hashed_collections::cloned_collection;
 use crate::list_values::cloned_list;
 use crate::plan_indices::{plan_index, table_position};
@@ -21,14 +21,16 @@ use crate::slice_inputs::read_only_list_slot;
 use crate::statements::{finish_return, is_nominal_type, is_owned_callable};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
-/// The callable known to a forwarding frame, either by its checked declaration or as one captured operand.
+/// The callable known to a forwarding frame: a named item, with a Loaf item's declared call, or one captured operand.
 enum ForwardedCallable {
-    Item(CalleeKind),
+    Item(String, Option<incan_mir_plan_native::ExternalFunction>),
     Held(PlanType),
 }
 
-/// Forward a checked named item only when its native input frame differs from the explicit destination.
-/// A matching frame keeps the original function item, including its identity and every invocation.
+/// Forward a checked named item only when its native input frame differs from the destination.
+/// A matching frame keeps the original function item, including its identity and every invocation. Besides authored
+/// input contracts and defaults, a frame that takes a collection owned where the callable type lends it is forwarded,
+/// and the forwarder copies that collection once.
 pub(crate) fn adapt_item(
     builder: &mut Builder,
     destination: &incan_mir_plan_native::Place,
@@ -38,34 +40,36 @@ pub(crate) fn adapt_item(
 ) -> Result<FunctionItem, String> {
     let Some(IncanType::Function { params, .. }) = builder
         .checked_local_types
-        .get(table_position(destination.local.saturating_sub(1)))
+        .get(table_position(destination.local - builder.local_offset - 1))
+        .map(IncanType::callable_view_signature)
     else {
         return Ok(item);
     };
-    if !params.iter().any(|parameter| {
-        matches!(
-            parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
-        )
-    }) {
-        return Ok(item);
-    }
-    let wanted = callable_signature(&place_type(&builder.locals, destination))?;
-    let actual = callable_signature(&item.1)?;
-    if wanted == actual {
-        return Ok(item);
-    }
+    let defaults = builder.item_defaults.get(&item.0);
     let accesses = params
         .iter()
         .map(|parameter| parameter.input_access)
         .collect::<Vec<_>>();
-    let name = format!("__incan_callable_inputs_{}_{}", builder.name, builder.synthesized.len());
-    let target = function_item_callee(builder, &item.0, span).kind;
+    let explicit = defaults.is_some() || accesses.iter().any(|access| explicit_access(*access));
+    let actual = callable_signature(&item.1)?;
+    let inputs = actual.len().saturating_sub(1);
+    if !explicit && !actual[..inputs].iter().any(owned_collection) {
+        return Ok(item);
+    }
+    let wanted = callable_signature(&place_type(&builder.locals, destination))?;
+    if wanted == actual || !explicit && !InputTransfer::copies_any(&wanted, &actual, &accesses) {
+        return Ok(item);
+    }
+    let defaults = defaults.cloned();
+    let name = item_adapter_name(&builder.name, &builder.helper_site_suffix());
     let source = source.iter().map(|parameter| parameter.input_access);
     let forwarded = forward_callable(
         builder,
         &name,
-        ForwardedCallable::Item(target),
+        ForwardedCallable::Item(
+            item.0.clone(),
+            crate::function_items::item_declaration(builder, &item.0, &actual, span),
+        ),
         &wanted,
         &actual,
         &accesses,
@@ -73,7 +77,32 @@ pub(crate) fn adapt_item(
         span,
     )?;
     builder.synthesized.push(forwarded);
+    if let Some(defaults) = defaults {
+        crate::function_items::save_item_defaults(builder, &name, defaults)?;
+    }
     Ok((name.clone(), PlanType::FunctionItem(name, wanted), item.2))
+}
+
+/// Whether an input contract is authored or published rather than left to the caller's ordinary inference.
+pub(crate) fn explicit_access(access: IncanInputAccess) -> bool {
+    matches!(
+        access,
+        IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
+    )
+}
+
+/// Name a checked function item's input forwarder by the position selecting its contextual type.
+pub(crate) fn item_adapter_name(owner: &str, suffix: &str) -> String {
+    format!("__incan_callable_inputs_{owner}{suffix}")
+}
+
+/// Declare one forwarded argument with the same stable native name as emission.
+pub(crate) fn adapter_argument(index: usize, ty: &PlanType, span: &SourceSpan) -> Parameter {
+    Parameter {
+        name: format!("argument_{index}"),
+        ty: ty.clone(),
+        span: span.clone(),
+    }
 }
 
 /// Capture the original callable once and build a forwarding frame only when the checked destination changes
@@ -86,16 +115,12 @@ pub(crate) fn adapt_held(
 ) -> Result<bool, String> {
     let Some(IncanType::Function { params, .. }) = builder
         .checked_local_types
-        .get(table_position(destination.local.saturating_sub(1)))
+        .get(table_position(destination.local - builder.local_offset - 1))
+        .map(IncanType::callable_view_signature)
     else {
         return Ok(false);
     };
-    if !params.iter().any(|parameter| {
-        matches!(
-            parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
-        )
-    }) {
+    if !params.iter().any(|parameter| explicit_access(parameter.input_access)) {
         return Ok(false);
     }
     let Operand::Place(read) = value else { return Ok(false) };
@@ -125,13 +150,14 @@ pub(crate) fn adapt_held(
             (pointer_type, operand, false)
         }
     } else {
-        let operand = callable_object(builder, source, &actual, span)?;
-        (value_type(builder, &operand)?, operand, true)
+        let view = CallableView::declare(source_type, &actual)?;
+        let carrier = view.carrier().clone();
+        (carrier, view.emit(builder, source, span), true)
     };
     let name = format!(
-        "__incan_held_callable_inputs_{}_{}",
+        "__incan_held_callable_inputs_{}{}",
         builder.name,
-        builder.synthesized.len()
+        builder.helper_site_suffix()
     );
     let forwarded = forward_callable(
         builder,
@@ -145,7 +171,7 @@ pub(crate) fn adapt_held(
     )?;
     synthesize(builder, forwarded);
     let constructor = format!("{name}_new");
-    let environment = closure_constructor(
+    let mut environment = closure_constructor(
         &constructor,
         &name,
         &[capture],
@@ -156,6 +182,9 @@ pub(crate) fn adapt_held(
         false,
         lending,
     );
+    if lending {
+        crate::callable_values::use_lending_storage(&mut environment, &wanted);
+    }
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);
     terminate_call(
@@ -205,7 +234,7 @@ fn forward_callable(
     }
     let capture = match &target {
         ForwardedCallable::Held(capture) => Some(capture),
-        ForwardedCallable::Item(_) => None,
+        ForwardedCallable::Item(..) => None,
     };
     let offset = i64::from(capture.is_some());
     let mut locals = Vec::with_capacity(wanted.len() + usize::from(capture.is_some()));
@@ -231,11 +260,7 @@ fn forward_callable(
             ty: ty.clone(),
             span: span.clone(),
         });
-        parameters.push(Parameter {
-            name: format!("argument_{index}"),
-            ty: ty.clone(),
-            span: span.clone(),
-        });
+        parameters.push(adapter_argument(index, ty, span));
         if *ty == PlanType::String || is_nominal_type(ty) || owned_collection(ty) || is_owned_callable(ty) {
             owned.push(plan_index(index) + offset + 1);
         }
@@ -268,7 +293,10 @@ fn forward_callable(
     }
     let output = temporary(&mut forwarder, result.clone(), span);
     match target {
-        ForwardedCallable::Item(callee) => terminate_call(&mut forwarder, callee, arguments, output.clone(), span),
+        ForwardedCallable::Item(item, declaration) => {
+            let callee = crate::function_items::item_callee(&mut forwarder, &item, declaration, span)?;
+            terminate_call(&mut forwarder, callee, arguments, output.clone(), span);
+        }
         ForwardedCallable::Held(PlanType::FunctionPointer(_)) => {
             let callee = CalleeKind::Value(read_place(place(1, span), false, span));
             terminate_call(&mut forwarder, callee, arguments, output.clone(), span);
@@ -302,40 +330,110 @@ fn forward_input(
     span: &SourceSpan,
 ) -> Result<incan_mir_plan_native::Operand, String> {
     let source = place(local, span);
-    if provided == required {
-        return Ok(read_place(source, builder.owned.contains(&local), span));
-    }
-    if let PlanType::List(leaf, depth) | PlanType::ListRef(leaf, depth) = provided
-        && read_only_list_slot(PlanType::ListRef(leaf.clone(), *depth)) == *required
-    {
-        return crate::slice_inputs::shared_list_view(builder, source, span).map(|(operand, _)| operand);
-    }
-    if matches!(access, IncanInputAccess::Inferred | IncanInputAccess::Owned)
-        && reference_contract(required).is_ok_and(|(referent, writable)| referent == *provided && !writable)
-    {
-        return explicit_place_argument(
+    match InputTransfer::select(provided, required, access, source_access)? {
+        InputTransfer::Direct => Ok(read_place(source, builder.owned.contains(&local), span)),
+        InputTransfer::ViewList => {
+            crate::slice_inputs::shared_list_view(builder, source, span).map(|(operand, _)| operand)
+        }
+        InputTransfer::Borrow => explicit_place_argument(
             builder,
             source,
             OwnershipFact::Borrow,
             required,
             IncanInputAccess::Shared,
             span,
-        );
+        ),
+        InputTransfer::Materialize => materialize_input(builder, source, provided, required, span),
     }
-    if access.is_shared()
-        && source_access.is_inferred()
-        && reference_contract(provided).is_ok_and(|(referent, writable)| referent == *required && !writable)
-    {
-        let operand = match provided {
-            PlanType::ListRef(..) => read_place(cloned_list(builder, source, span)?, true, span),
-            PlanType::SetRef(_) | PlanType::DictRef(..) => cloned_collection(builder, source, span)?,
-            _ => boundary_plan_operand(builder, read_place(source, false, span), required, span)?,
-        };
-        if value_type(builder, &operand)? == *required {
-            return Ok(operand);
+}
+
+/// Copy the value that a callable type lends once, for a function or closure that takes it owned.
+pub(crate) fn materialize_input(
+    builder: &mut Builder,
+    source: incan_mir_plan_native::Place,
+    provided: &PlanType,
+    required: &PlanType,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::Operand, String> {
+    let operand = match provided {
+        PlanType::ListRef(..) => read_place(cloned_list(builder, source, span)?, true, span),
+        PlanType::SetRef(_) | PlanType::DictRef(..) => cloned_collection(builder, source, span)?,
+        _ => boundary_plan_operand(builder, read_place(source, false, span), required, span)?,
+    };
+    if value_type(builder, &operand)? != *required {
+        return Err(format!(
+            "invalid native callable input materialization for {required:?}"
+        ));
+    }
+    Ok(operand)
+}
+
+/// The argument transfer selected by the checked pair of callable input contracts.
+pub(crate) enum InputTransfer {
+    /// Pass the existing carrier with its checked ownership.
+    Direct,
+    /// View a retained vector through a shared slice.
+    ViewList,
+    /// Lend the owned caller input to the original callable.
+    Borrow,
+    /// Materialize a value from the contextual input's shared reference: an explicitly shared input, or an inferred
+    /// collection loan that the function takes owned.
+    Materialize,
+}
+
+impl InputTransfer {
+    /// Resolve the native transfer before declaration or executable emission.
+    pub(crate) fn select(
+        provided: &PlanType,
+        required: &PlanType,
+        access: IncanInputAccess,
+        source_access: IncanInputAccess,
+    ) -> Result<Self, String> {
+        if provided == required {
+            return Ok(Self::Direct);
         }
+        if let PlanType::List(leaf, depth) | PlanType::ListRef(leaf, depth) = provided
+            && read_only_list_slot(PlanType::ListRef(leaf.clone(), *depth)) == *required
+        {
+            return Ok(Self::ViewList);
+        }
+        if matches!(access, IncanInputAccess::Inferred | IncanInputAccess::Owned)
+            && reference_contract(required).is_ok_and(|(referent, writable)| referent == *provided && !writable)
+        {
+            return Ok(Self::Borrow);
+        }
+        if access.is_shared()
+            && source_access.is_inferred()
+            && reference_contract(provided).is_ok_and(|(referent, writable)| referent == *required && !writable)
+        {
+            return Ok(Self::Materialize);
+        }
+        if source_access.is_inferred() && Self::copies(provided, required, access) {
+            return Ok(Self::Materialize);
+        }
+        Err(format!(
+            "The function cannot accept the callable type's input access: {access:?} {provided:?}, requires {source_access:?} {required:?}"
+        ))
     }
-    Err(format!(
-        "The function cannot accept the callable type's input access: {access:?} {provided:?}, requires {source_access:?} {required:?}"
-    ))
+
+    /// Whether the function takes owned the collection that the callable type lends at an inferred input. A direct
+    /// call hands such a collection over; a callable value lends it, so its forwarder copies it once.
+    fn copies(provided: &PlanType, required: &PlanType, access: IncanInputAccess) -> bool {
+        access == IncanInputAccess::Inferred
+            && matches!(
+                provided,
+                PlanType::ListRef(..) | PlanType::SetRef(_) | PlanType::DictRef(..)
+            )
+            && reference_contract(provided).is_ok_and(|(referent, _)| referent == *required)
+    }
+
+    /// Whether any input of a function with the `required` signature copies a collection that the callable type with
+    /// the `provided` signature and input `accesses` lends.
+    pub(crate) fn copies_any(provided: &[PlanType], required: &[PlanType], accesses: &[IncanInputAccess]) -> bool {
+        provided
+            .iter()
+            .zip(required)
+            .zip(accesses)
+            .any(|((provided, required), access)| Self::copies(provided, required, *access))
+    }
 }

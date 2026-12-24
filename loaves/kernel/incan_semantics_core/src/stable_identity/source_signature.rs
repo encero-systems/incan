@@ -1,19 +1,16 @@
 //! Position-independent source signatures, before executable carrier selection.
 
-use std::collections::BTreeMap;
-
 use serde::Serialize;
 
 use super::{DeclarationSignature, StableDeclarationId};
 use crate::body_ir::ImplementedTrait;
-use crate::facts::CanonicalSymbolId;
 use crate::types::{IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType};
 
 /// Versioned identity profile shared by declaration producers and codegraph consumers.
 pub const SOURCE_SIGNATURE_PROFILE: &str = "incan.source-signature/2";
 
 /// Checked source types retain nominal declaration authority separately from structural spelling.
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 enum SourceType {
     /// A checked nominal reference, excluding its diagnostic coordinates.
     Nominal(StableDeclarationId),
@@ -36,7 +33,7 @@ enum SourceType {
 }
 
 /// Source parameter contract without a binding name or executable ownership decision.
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct SourceParameter {
     /// Fixed or rest argument shape.
     kind: IncanCallableParamKind,
@@ -54,7 +51,7 @@ struct SourceParameter {
 /// Inputs already resolved by the checker, never a resolver over raw source annotations.
 pub struct SourceSignatureContext<'a> {
     /// The declaration's own checked nominal lookup environment, including aliases and imported owners.
-    pub nominals: &'a BTreeMap<String, CanonicalSymbolId>,
+    pub nominals: &'a dyn crate::body_ir::NominalLookup,
     /// Checked type parameters in lexical order; inner binders shadow outer ones.
     pub binders: &'a [String],
 }
@@ -135,12 +132,12 @@ impl SourceSignatureContext<'_> {
     /// Read a checked nominal's edit-stable identity. Body semantic projections use this same boundary for native
     /// carrier keys; callers must supply checked bindings rather than infer authority from the key's bytes.
     pub(crate) fn nominal_identity(&self, name: &str) -> Option<StableDeclarationId> {
-        StableDeclarationId::from_canonical(self.nominals.get(name)?, None, None)
+        StableDeclarationId::from_canonical(self.nominals.binding(name)?, None, None)
     }
 
     /// Resolve nominal references through checked identities; never infer one by parsing a carrier name.
     fn named(&self, name: &str) -> Option<SourceType> {
-        if self.nominals.contains_key(name) {
+        if self.nominals.binding(name).is_some() {
             return self.nominal_identity(name).map(SourceType::Nominal);
         }
         // Builtin structural constructors have no source declaration. Arbitrary unknown names fail closed.
@@ -153,15 +150,23 @@ impl SourceSignatureContext<'_> {
         None
     }
 
-    /// Recursively project checked source shape without invoking Body IR's representation rewrite.
+    /// Project the checked source shape, reading through Body IR storage for callable values.
     fn ty(&self, ty: &IncanType) -> Option<SourceType> {
-        Some(match ty {
+        Some(match ty.callable_view_signature() {
             IncanType::Named(name) => return self.named(name),
             IncanType::TypeVar(name) => SourceType::Parameter(self.binders.iter().rposition(|binder| binder == name)?),
-            IncanType::Generic { base, args } => SourceType::Apply(
-                Box::new(self.named(base)?),
-                args.iter().map(|argument| self.ty(argument)).collect::<Option<_>>()?,
-            ),
+            IncanType::Generic { base, args } => {
+                let mut args = args
+                    .iter()
+                    .map(|argument| self.ty(argument))
+                    .collect::<Option<Vec<_>>>()?;
+                // Checking orders a union's members by source name and a lowered body by carrier name. Neither order
+                // is part of the type, so the members take the order of their checked identities.
+                if ty.is_union() {
+                    args.sort();
+                }
+                SourceType::Apply(Box::new(self.named(base)?), args)
+            }
             IncanType::Function { params, return_type } => {
                 SourceType::Callable(self.parameters(params)?, Box::new(self.ty(return_type)?))
             }

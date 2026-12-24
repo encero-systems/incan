@@ -1,5 +1,4 @@
-# behavior: The result of one explicit call passed straight into another explicit call (RFC 164).
-# pending: INCAN-T0123 refuses the body: "temporary argument needs retained dependency facts", and its producer: "non-Copy constructor field needs checked ownership transfer materialization".
+# behavior: A text read through a shared input can build a temporary that another explicit call borrows (RFC 164).
 # expect-stdout:
 #   3
 
@@ -21,4 +20,6 @@ def measure(name: Borrowed[str]) -> Result[int, str]:
 
 
 def main() -> None:
-    println(measure("abc").unwrap())
+    match measure("abc"):
+        Ok(length) => println(length)
+        Err(message) => println(message)

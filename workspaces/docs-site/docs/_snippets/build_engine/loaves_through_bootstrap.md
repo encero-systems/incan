@@ -220,7 +220,7 @@ Per-scalar field loads use counters inside the enclosing record-read span; they 
 
 Clock durations are monotonic within one run. Cross-process traces share the host monotonic clock contract, and elapsed durations are not reconstructed from wall-clock timestamps. No trace ever enters compared program stdout/stderr. Enabling observation must not change fixture success or diagnostic text.
 
-Default trace retention is request-scoped. Explicit `--record-engine-run` retains a `RunObservation` root. Operational surfaces are `oven inspect run <id>`, `oven inspect run <id> --spans ... --limit ...`, and `oven inspect run <id> --proofs`. A command's `--engine-report` prints the proof summary on a dedicated requested report destination, never implicitly appending it to the program console. Existing `OVEN_TRACE` can export a compatibility stream from these records. These are proposed extensions to Oven's inspection surface, not shipped command claims.
+The design keeps normal trace data request-scoped and calls for opt-in retention of spans. Run a supported command with `--engine-report` to retain its proof report and obtain a run ID. Read the report with `oven inspect run ID --proofs`. Separate span selection and a dedicated report destination are design targets.
 
 #### 11.2 Proof rows
 

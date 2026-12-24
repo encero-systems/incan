@@ -101,7 +101,7 @@ def declaration_markdown(declaration: JsonValue) -> Result[str, str]:
     name = text_or(declaration.get("name"), "")
     if kind == "function":
         generics = type_parameters(declaration)?
-        returned = type_name(field(declaration, "return_type"))?
+        returned = authored_type(declaration, "return_surface_type_name", field(declaration, "return_type"))?
         signature = f"pub def {name}{generics}({parameters(declaration)?}) -> {returned}"
         mut section = signature_section(name, signature)
         docstring = text_or(declaration.get("docstring"), "").strip()
@@ -119,8 +119,29 @@ def declaration_markdown(declaration: JsonValue) -> Result[str, str]:
             section += f"- Presets: {", ".join(presets)}\n"
         return Ok(section + "\n")
     match summary(kind, name, declaration)?:
-        Some(signature) => return Ok(signature_section(name, signature))
+        Some(signature) =>
+            section = signature_section(name, signature)
+            members = stored_callable_members(declaration)?
+            if members == "":
+                return Ok(section)
+            return Ok(section + members + "\n")
         None => return Ok("")
+
+
+def stored_callable_members(declaration: JsonValue) -> Result[str, str]:
+    """Render the checked guarantees of fields and method results on a nominal declaration."""
+    mut lines = ""
+    for member in items(declaration.get("fields"))?:
+        ty = field(member, "ty")
+        if stored_callable_type(ty)?:
+            name = text_or(member.get("name"), "")
+            lines += f"- `{name}`: {type_name(ty)?}\n"
+    for method in items(declaration.get("methods"))?:
+        ty = field(method, "return_type")
+        if stored_callable_type(ty)?:
+            name = text_or(method.get("name"), "")
+            lines += f"- `{name}()` returns {type_name(ty)?}\n"
+    return Ok(lines)
 
 
 def summary(kind: str, name: str, declaration: JsonValue) -> Result[Option[str], str]:
@@ -133,7 +154,9 @@ def summary(kind: str, name: str, declaration: JsonValue) -> Result[Option[str],
             keyword = "rusttype"
         return Ok(Some(f"pub {keyword} {name} = {type_name(field(declaration, "underlying"))?}"))
     if kind == "type_alias":
-        return Ok(Some(f"pub type {name} = {type_name(field(field(declaration, "type_alias"), "target"))?}"))
+        checked = field(field(declaration, "type_alias"), "target")
+        target = authored_type(declaration, "target_surface_type_name", checked)?
+        return Ok(Some(f"pub type {name} = {target}"))
     if kind == "const":
         return Ok(Some(f"pub const {name}: {type_name(field(declaration, "ty"))?}"))
     if kind == "static":
@@ -168,7 +191,7 @@ def type_parameters(callable: JsonValue) -> Result[str, str]:
 def type_bound(bound: JsonValue) -> Result[str, str]:
     """Spell a checked bound with its type arguments, when present."""
     name = text_or(bound.get("source_name"), text_or(bound.get("name"), ""))
-    arguments = type_names(bound.get("type_args"))?
+    arguments = type_names(bound.get("type_args"), signature_component=true)?
     if arguments == "":
         return Ok(name)
     return Ok(f"{name}[{arguments}]")
@@ -190,11 +213,38 @@ def parameters(callable: JsonValue) -> Result[str, str]:
         if flag(parameter.get("has_default")):
             default = " = ..."
         name = text_or(parameter.get("name"), "")
-        spelled.append(f"{prefix}{name}: {type_name(field(parameter, "ty"))?}{default}")
+        spelled.append(f"{prefix}{name}: {parameter_type(parameter)?}{default}")
     return Ok(", ".join(spelled))
 
 
-def type_name(reference: JsonValue) -> Result[str, str]:
+def parameter_type(parameter: JsonValue) -> Result[str, str]:
+    """A parameter's type as its author spelled it when that spelling names a type alias, otherwise its checked type."""
+    return authored_type(parameter, "surface_type_name", field(parameter, "ty"))
+
+
+def authored_type(owner: JsonValue, spelling: str, checked: JsonValue) -> Result[str, str]:
+    """The written spelling the checked metadata keeps for presentation when it names a type alias, else the type."""
+    authored = text_or(owner.get(spelling), "")
+    if authored != "":
+        return Ok(authored)
+    return type_name(checked)
+
+
+def stored_callable_type(reference: JsonValue) -> Result[bool, str]:
+    """Whether a checked field contains a stored callable view."""
+    match reference.get("Applied"):
+        None => return Ok(False)
+        Some(applied) =>
+            name = text_or(applied.get("name"), "")
+            if name in ["<owned-callable>", "<mutable-callable>"]:
+                return Ok(True)
+            for argument in items(applied.get("args"))?:
+                if stored_callable_type(argument)?:
+                    return Ok(True)
+            return Ok(False)
+
+
+def type_name(reference: JsonValue, signature_component: bool = false) -> Result[str, str]:
     """A checked type reference as Markdown signatures spell it."""
     if let Some(unit) = reference.as_str():
         if unit == "SelfType":
@@ -210,9 +260,18 @@ def type_name(reference: JsonValue) -> Result[str, str]:
     if variant in ["Named", "TypeParam"]:
         return Ok(text_or(body.get("name"), ""))
     if variant == "Applied":
-        return Ok(f"{text_or(body.get("name"), "")}[{type_names(body.get("args"))?}]")
+        name = text_or(body.get("name"), "")
+        arguments = body.get("args")
+        if name == "<owned-callable>":
+            return Ok(f"Callable[{type_names(arguments, True)?}] (read-only)")
+        if name == "<mutable-callable>":
+            return Ok(f"Callable[{type_names(arguments, True)?}] (requires mutable access)")
+        return Ok(f"{name}[{type_names(arguments)?}]")
     if variant == "Function":
-        return Ok(f"Callable[[{type_names(body.get("params"))?}], {type_name(field(body, "return_type"))?}]")
+        signature = f"({type_names(body.get("params"))?}) -> {type_name(field(body, "return_type"))?}"
+        if signature_component:
+            return Ok(signature)
+        return Ok(f"Callable[{signature}]")
     if variant == "TypeToken":
         return Ok(f"Type[{type_name(field(body, "inner"))?}]")
     if variant == "Tuple":
@@ -232,9 +291,9 @@ def type_name(reference: JsonValue) -> Result[str, str]:
     return Err(f"unknown type reference `{variant}`")
 
 
-def type_names(references: Option[JsonValue]) -> Result[str, str]:
+def type_names(references: Option[JsonValue], signature_component: bool = false) -> Result[str, str]:
     """Type references joined with commas."""
-    return Ok(", ".join([type_name(reference)? for reference in items(references)?]))
+    return Ok(", ".join([type_name(reference, signature_component)? for reference in items(references)?]))
 
 
 def ownership_mode(mode: str) -> str:

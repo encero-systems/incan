@@ -3,11 +3,12 @@
 from rust::std::process import id, exit as process_exit
 from rust::std::string import String as RustString
 from std.primitives.environ import read as read_environment
-from crate.trace.schema import Clock, Operation, WorkObserver
-from crate.store.failure_kind import StoreFailure
-from crate.store.index import IndexError, unreadable_kind
-from crate.store.path import StoreIoError, StorePath as Path
-from crate.store.segment_data import SegmentData
+from loaf.trace.schema import Clock, Operation, WorkObserver
+from loaf.store import sync_graph
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import IndexError, unreadable_kind
+from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.segment_data import SegmentData
 
 static WORK: WorkObserver = WorkObserver()
 
@@ -33,7 +34,7 @@ pub def record_work(operation: Operation, key: str, clock: Option[Clock]) -> Non
 
 
 pub model StoreError:
-    """A named store failure: integrity, format, conflict, I/O, an expired snapshot, or deferred busy collection."""
+    """A named store failure of integrity, format, conflict, I/O, retention, contention or working resources."""
 
     pub kind: StoreFailure
     pub object: str
@@ -95,6 +96,11 @@ pub def natural(text: str) -> Option[int]:
     return Some(int(text))
 
 
+pub def publication_staging(root: Path) -> Path:
+    """The scratch namespace used only while holding this store's publication lock."""
+    return root.joinpath("publication-staging")
+
+
 pub def remove_tree(path: Path) -> None:
     """Remove a staging directory; a failure leaves it for recovery and never fails a commit."""
     match path.store_remove_tree():
@@ -110,19 +116,44 @@ pub def ensure_directory(path: Path) -> Result[None, StoreError]:
 pub def sync_file(path: Path) -> Result[None, StoreError]:
     """Order one staged object's contents through its placement."""
     clock = begin_work()
-    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, path.value, error.message()))
+    location = path.value
+    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, location, error.message()))
     record_work(Operation.StoreFileSync, path.value, clock)
     return result
 
 
 pub def place_synced(target: Path, data: bytes) -> Result[None, StoreError]:
     """Write a complete object beside its destination, synchronize it, then atomically publish its name."""
+    return place_ordered(target, data, FileOrder.Contents)
+
+
+pub def place_barriered(target: Path, data: bytes) -> Result[None, StoreError]:
+    """Order mutable metadata's bytes on the device before replacing a name readers can select."""
+    return place_ordered(target, data, FileOrder.Device)
+
+
+enum FileOrder:
+    """The ordering a staged file needs before its installation."""
+    Contents
+    Device
+    Selection
+
+    def synchronize(self, path: Path) -> Result[None, StoreError]:
+        """Submit object contents, fence mutable metadata, or fence the full selected graph."""
+        match self:
+            FileOrder.Contents => return sync_file(path)
+            FileOrder.Device => return path.store_barrier().map_err((error) => io_failure(path, error))
+            FileOrder.Selection => return order_selection(path)
+
+
+def place_ordered(target: Path, data: bytes, order: FileOrder) -> Result[None, StoreError]:
+    """Submit a complete staged object through its publication barrier before renaming it."""
     ensure_directory(target.parent())?
     temporary = target.at(f"{target.value}.{id()}.tmp")
     writing = begin_work()
     temporary.store_write_bytes(data).map_err((error) => io_failure(temporary, error))?
     record_work(Operation.StoreFileWrite, target.value, writing)
-    return replace_synced(temporary, target)
+    return replace_synced(temporary, target, order)
 
 
 pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError]:
@@ -132,15 +163,15 @@ pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError
     writing = begin_work()
     name = temporary.store_write_segment(data).map_err((error) => io_failure(temporary, error))?
     record_work(Operation.StoreFileWrite, target.value, writing)
-    replace_synced(temporary, target)?
+    replace_synced(temporary, target, FileOrder.Contents)?
     return Ok(name)
 
 
-def replace_synced(temporary: Path, target: Path) -> Result[None, StoreError]:
+def replace_synced(temporary: Path, target: Path, order: FileOrder) -> Result[None, StoreError]:
     """Order the complete object and preserve its publication boundaries before installing its staging name."""
     boundary = publication_kind(target)
     publication_boundary(f"{boundary}-written")
-    sync_file(temporary)?
+    order.synchronize(temporary)?
     publication_boundary(f"{boundary}-synced")
     renaming = begin_work()
     temporary.store_replace(target).map_err((error) => io_failure(target, error))?
@@ -162,30 +193,37 @@ pub def place_selection(
     """
     current = root.joinpath("CURRENT")
     if marker[0] and not first:
-        place_synced(current, selection)?
+        place_ordered(current, selection, FileOrder.Selection)?
         return sync_directory(root)
     ensure_directory(root.joinpath("locks"))?
     gate = root.joinpath("locks/lifecycle").store_lock_exclusive().map_err((error) => io_failure(root, error))?
     if not first:
-        place_synced(root.joinpath("FORMAT"), marker[1])?
+        place_barriered(root.joinpath("FORMAT"), marker[1])?
         sync_directory(root)?
-        place_synced(current, selection)?
+        place_ordered(current, selection, FileOrder.Selection)?
         return sync_directory(root)
     pending = root.joinpath("PENDING")
     writing = begin_work()
     pending.store_write_bytes(selection).map_err((error) => io_failure(pending, error))?
     record_work(Operation.StoreFileWrite, current.value, writing)
     publication_boundary("current-written")
-    sync_file(pending)?
-    publication_boundary("current-synced")
     if not marker[0]:
-        place_synced(root.joinpath("FORMAT"), marker[1])?
+        place_barriered(root.joinpath("FORMAT"), marker[1])?
         sync_directory(root)?
+    order_selection(pending)?
+    publication_boundary("current-synced")
     renaming = begin_work()
     pending.store_replace(current).map_err((error) => io_failure(current, error))?
     record_work(Operation.StoreFileRename, current.value, renaming)
     publication_boundary("current-replaced")
     return sync_directory(root)
+
+
+def order_selection(staged: Path) -> Result[None, StoreError]:
+    """Fence both the graph and the staged pointer before the pointer's visibility can reach the device."""
+    sync_graph(staged)?
+    publication_boundary("objects-ordered")
+    return Ok(None)
 
 
 def publication_kind(target: Path) -> str:
@@ -213,7 +251,8 @@ pub def publication_boundary(name: str) -> None:
 pub def sync_directory(path: Path) -> Result[None, StoreError]:
     """Order directory entries through the placement, separately from record encoding and locks."""
     clock = begin_work()
-    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, path.value, error.message()))
+    location = path.value
+    result = path.store_sync_ordered().map_err((error) => failure(StoreFailure.Io, location, error.message()))
     record_work(Operation.StoreDirectorySync, path.value, clock)
     return result
 

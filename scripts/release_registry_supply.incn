@@ -1,5 +1,6 @@
 """Publish the registry graphs required during release compilation and qualification."""
 
+from rust_release_pin import RUST_RELEASE
 from std.fs import Path
 from std.json import JsonValue
 from std.toml import TomlValue
@@ -17,7 +18,8 @@ from registry_pin_transition import RegistryPinTransition
 from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
-from release_helpers import command_text, read_json, replace_json
+from release_git import command_text
+from release_helpers import read_json, replace_json
 from release_registry_index import RegistryIndex, enroll_index, prepare_index, quoted
 from release_support import digest, write_json
 
@@ -94,7 +96,7 @@ pub def refresh_registry_pins(
     physical = io_result(root.resolve())?
     oven = oven_surface(physical, Path(context.builder))?
     environment = publisher_environment(context, index.root.parent())
-    rustc = command_text("rustup", ["run", "1.98.0", "rustc", "--version"])?.strip()
+    rustc = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--version"])?.strip()
     mut by_profile: Dict[str, list[RegistryLock]] = {}
     mut locks: list[RegistryLock] = []
     profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
@@ -199,7 +201,7 @@ def resolve_and_publish(
     locks = lock_declarations(context, root, oven, environment, screen.demands)?
     profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
     stage_missing_archives(context, index, locks, profiles)?
-    rustc = command_text("rustup", ["run", "1.98.0", "rustc", "--version"])?.strip()
+    rustc = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--version"])?.strip()
     mut producers: list[RegistryProducerSelection] = []
     mut modes = screen.entries.clone()
     for profile in profiles:

@@ -11,6 +11,7 @@ from std.fs import Path
 from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
+from home_paths import installed_native_state
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
@@ -168,6 +169,16 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
     scratch = scratch_directory()?
     verify_equal_linked_content(scratch.path().joinpath("equal-content"))?
     setup = rust_crate(scratch.path())?
+    # A home may supply another archive for the same producer; rustc still requires its exact crate metadata.
+    producer = verified_payload(setup.dependency)?.identity
+    previous_payload = rust_pass(setup, "compiler", "std")?.key
+    write(setup.dependency, "another payload from the same producer")?
+    record_payload(setup.dependency, producer)?
+    assert rust_pass(setup, "compiler", "std")?.key != previous_payload, (
+        "iteration reused a Rust consumer against another linked payload of the same producer"
+    )
+    write(setup.dependency, "core one")?
+    record_payload(setup.dependency, producer)?
     sources = setup.facet.joinpath("rust").joinpath("src")
     # Unchanged, the key is the same and costs no hashing or listing.
     wait_past_ticks([
@@ -714,7 +725,34 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     stamp = installed.joinpath("library.oven-inputs")
     record(stamp, key, [artifact, graph, dependencies])?
     record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
-    # The graph-wide preflight uses this same proof before any output directory or replacement producer exists.
+    record_portable(installed, key, [artifact, graph, dependencies])?
+    verify_installed_producer_preflight(facet, declared, request, built, artifact)?
+    # 2. The selected producer is returned, rather than creating a consumer-local library with the same identity.
+    output = scratch.joinpath("must-not-build")
+    request.toolchain_search = [scratch.joinpath("unrelated-standard-directory").0]
+    retained = compile_rust_library(facet, declared, output, request, built, [])?
+    assert retained.reused and retained.artifact == artifact.0
+    assert not output.is_dir()
+    verify_changed_dependency_symbols(facet, declared, request, built, toolchain, installed)?
+    closure = installed.joinpath("native.json")
+    write(closure, "immutable installed closure")?
+    publish_native_inputs(facet, request, built, [], retained)?
+    assert read(closure)? == "immutable installed closure"
+    # The intentionally invalid closure belongs only to the immutability assertion.
+    remove(closure)?
+    verify_relocated_rust_producer(facet, declared, output, request, built, artifact)?
+    verify_installed_graph_refresh(facet, declared, output, request, built, artifact, graph, dependencies, included)?
+    # 3. Each proof dimension independently prevents reuse.
+    return verify_installed_producer_refusals(
+        facet, declared, request, built, output, artifact, graph, dependencies, included, key,
+    )
+
+
+def verify_installed_producer_preflight(
+    facet: LocalFacet, declared: RustFacet, mut request: BorrowedMut[RustBuild],
+    built: Dict[str, BuiltUnit], artifact: Path,
+) -> Result[None, str]:
+    """Check exact preflight reuse before there is an output directory or a replacement producer."""
     match require_coherent_installed_producer(facet, declared, request, built, [])?:
         None =>
             assert false, "fresh installed producer requested a rebuild"
@@ -730,20 +768,17 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     request.native_compiler = "different pinned native compiler"
     assert require_coherent_installed_producer(facet, declared, request, built, [])? is None
     request.native_compiler = "pinned native compiler"
-    # 2. The selected producer is returned, rather than creating a consumer-local library with the same identity.
-    output = scratch.joinpath("must-not-build")
-    request.toolchain_search = [scratch.joinpath("unrelated-standard-directory").0]
-    retained = compile_rust_library(facet, declared, output, request, built, [])?
-    assert retained.reused and retained.artifact == artifact.0
-    assert not output.is_dir()
-    verify_changed_dependency_symbols(facet, declared, request, built, toolchain, installed)?
-    closure = installed.joinpath("native.json")
-    write(closure, "immutable installed closure")?
-    publish_native_inputs(facet, request, built, [], retained)?
-    assert read(closure)? == "immutable installed closure"
-    verify_relocated_rust_producer(facet, declared, output, request, built, artifact)?
-    verify_installed_graph_refresh(facet, declared, output, request, built, artifact, graph, dependencies, included)?
-    # 3. Each proof dimension independently prevents reuse.
+    return Ok(None)
+
+
+def verify_installed_producer_refusals(
+    mut facet: BorrowedMut[LocalFacet], mut declared: BorrowedMut[RustFacet], mut request: BorrowedMut[RustBuild],
+    built: Dict[str, BuiltUnit], output: Path, artifact: Path, graph: Path, dependencies: Path, included: Path,
+    key: Key,
+) -> Result[None, str]:
+    """Restore each changed proof dimension before testing the next refusal against the same producer."""
+    installed = artifact.parent()
+    stamp = installed.joinpath("library.oven-inputs")
     request.installed["data"] = [artifact.0, artifact.0]
     require_installed_refusal(facet, declared, output, request, built, "unique")?
     request.installed["data"] = [artifact.0]
@@ -897,6 +932,8 @@ def verify_installed_graph_refresh(
     3. Reuse its graph, then refuse a changed source before invoking another observer generation.
     """
     # 1. The test driver accepts only the graph observation command.
+    refreshed_graph = installed_native_state(graph.parent())?.joinpath(graph.name())
+    original_graph = read(graph)?
     selected = request.clone()
     toolchain = match selected.toolchain:
         Some(value) => value
@@ -912,7 +949,8 @@ def verify_installed_graph_refresh(
     # 2. A new graph generation must retain both native outputs verbatim.
     refreshed = compile_rust_library(facet, declared, output, selected, built, [])?
     assert refreshed.reused and refreshed.artifact == artifact.0
-    assert io_result(graph.read_text("utf-8", "strict"))? == "new checked graph"
+    assert read(refreshed_graph)? == "new checked graph"
+    assert read(graph)? == original_graph
     assert artifact_identity(artifact)? == native_before
     assert artifact_identity(dependencies)? == dependencies_before
     # 3. No second analysis is needed, and stale source never authorizes a graph refresh.
@@ -933,7 +971,8 @@ def verify_installed_graph_refresh(
             assert false, "graph refresh certified a source mutation"
         Err(error) =>
             assert "inputs changed while refreshing data" in error, error
-    assert io_result(graph.read_text("utf-8", "strict"))? == "new checked graph"
+    assert read(refreshed_graph)? == "new checked graph"
+    assert read(graph)? == original_graph
     assert artifact_identity(artifact)? == native_before
     assert artifact_identity(dependencies)? == dependencies_before
     # The mutating observer stays with this case; later cases refresh graphs with the ordinary one.
@@ -1036,7 +1075,7 @@ def verify_standard_package_refusal(root: Path) -> Result[None, str]:
     """A source rebuild of `std.testing` refuses its changed native facet before compiling any replacement."""
     stdlib = root.joinpath("standard-checkout/loaves/stdlib")
     testing = stdlib.joinpath("testing")
-    manifest = "[project]\nname = \"incan_stdlib_testing\"\nversion = \"0.5.0\"\nprivate = true\n"
+    manifest = "[project]\nname = \"std/testing\"\nversion = \"0.5.0\"\nprivate = true\n"
     write(
         testing.joinpath("loaf.toml"),
         manifest + "[rust]\nname = \"incan_std_testing\"\ntype = \"lib\"\nedition = \"2024\"\n[rust.source]\nroot = \"rust\"\n",

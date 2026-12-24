@@ -1,0 +1,9 @@
+[project]
+name = "concrete_type_bounds_select_across_a_loaf"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+typed = { path = "deps/typed" }

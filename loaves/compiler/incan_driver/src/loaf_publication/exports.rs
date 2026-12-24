@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use incan_frontend::ast::{Declaration, ImportItem, ImportKind};
-use incan_frontend::library_exports::{CheckedNamedExport, LibraryExportBindingRegistry};
+use incan_frontend::library_exports::{
+    CheckedExportsByName, CheckedNamedExport, LibraryExportBindingRegistry, checked_exports_by_name,
+};
 use incan_frontend::module::canonicalize_source_module_segments;
 use incan_frontend::{ParsedModule, diagnostics};
 
@@ -16,12 +18,16 @@ pub fn module_key(path_segments: &[String]) -> String {
 /// Resolves a library entry module's public names over checked exports.
 pub struct LibraryReexportResolver<'a> {
     /// Checked exports keyed by canonical source-module name, then by source export name.
-    pub module_exports: &'a HashMap<String, HashMap<String, Vec<CheckedNamedExport>>>,
+    module_exports: HashMap<String, CheckedExportsByName<'a>>,
 }
 
 impl<'a> LibraryReexportResolver<'a> {
-    /// Create a resolver over checked exports grouped by canonical source-module name and source export name.
-    pub fn new(module_exports: &'a HashMap<String, HashMap<String, Vec<CheckedNamedExport>>>) -> Self {
+    /// Index the checked publication's borrowed exports only while resolving its entrypoint.
+    pub fn new(modules: &'a [(Vec<String>, Vec<CheckedNamedExport>)]) -> Self {
+        let module_exports = modules
+            .iter()
+            .map(|(path, exports)| (module_key(path), checked_exports_by_name(exports)))
+            .collect();
         Self { module_exports }
     }
 
@@ -75,8 +81,11 @@ impl<'a> LibraryReexportResolver<'a> {
                         continue;
                     }
 
-                    let Some(exports) = exports_by_name.get(&exported_name) else {
-                        let available: Vec<String> = exports_by_name.keys().cloned().collect();
+                    let Some(exports) = exports_by_name.get(exported_name.as_str()) else {
+                        let available = exports_by_name
+                            .keys()
+                            .map(|name| (*name).to_owned())
+                            .collect::<Vec<_>>();
                         errors.push(diagnostics::errors::import_not_exported(
                             &item.name,
                             &source_path,
@@ -85,7 +94,7 @@ impl<'a> LibraryReexportResolver<'a> {
                         ));
                         continue;
                     };
-                    resolved.extend(exports.iter().cloned());
+                    resolved.extend(exports.iter().copied().cloned());
                 }
                 continue;
             }
@@ -98,7 +107,7 @@ impl<'a> LibraryReexportResolver<'a> {
             let module_name = module_key(&module.segments);
             let Some(exports_by_name) = self.module_exports.get(&module_name) else {
                 errors.push(diagnostics::errors::library_reexport_unknown_module(
-                    &module.to_rust_path(),
+                    &module.to_incan_path(),
                     &known_modules,
                     decl.span,
                 ));
@@ -112,21 +121,27 @@ impl<'a> LibraryReexportResolver<'a> {
                     continue;
                 }
 
-                let Some(exports) = exports_by_name.get(&item.name) else {
-                    let available: Vec<String> = exports_by_name.keys().cloned().collect();
+                let Some(exports) = exports_by_name.get(item.name.as_str()) else {
+                    let available = exports_by_name
+                        .keys()
+                        .map(|name| (*name).to_owned())
+                        .collect::<Vec<_>>();
                     errors.push(diagnostics::errors::import_not_exported(
                         &item.name,
-                        &module.to_rust_path(),
+                        &module.to_incan_path(),
                         &available,
                         decl.span,
                     ));
                     continue;
                 };
 
+                let candidates = entrypoint_exports
+                    .and_then(|exports| exports.get(exported_name.as_str()))
+                    .map_or(&[][..], Vec::as_slice);
                 resolved.extend(
                     exports
                         .iter()
-                        .map(|export| export.projected_through_reexport(&exported_name, entrypoint_exports)),
+                        .map(|export| export.projected_through_reexport(&exported_name, candidates)),
                 );
             }
         }
@@ -167,7 +182,7 @@ impl<'a> LibraryReexportResolver<'a> {
                     && module.parent_levels == 0
                     && module.segments.first().is_some_and(|root| root == "std") =>
             {
-                Some((module.to_rust_path(), items))
+                Some((module.to_incan_path(), items))
             }
             _ => None,
         }
@@ -177,14 +192,14 @@ impl<'a> LibraryReexportResolver<'a> {
     /// registry remains shared with later import projections so distinct reexports still receive their diagnostics.
     fn append_direct_public_exports(
         lib_module: &ParsedModule,
-        exports_by_name: &HashMap<String, Vec<CheckedNamedExport>>,
+        exports_by_name: &CheckedExportsByName<'_>,
         exported_names: &mut LibraryExportBindingRegistry,
         resolved: &mut Vec<CheckedNamedExport>,
         errors: &mut Vec<diagnostics::CompileError>,
     ) {
         let mut direct_groups = HashSet::new();
         for (export_name, export_span) in Self::direct_public_exports(lib_module) {
-            let exports = exports_by_name.get(&export_name);
+            let exports = exports_by_name.get(export_name.as_str());
             if exports.is_some() && !direct_groups.insert(export_name.clone()) {
                 continue;
             }
@@ -193,7 +208,7 @@ impl<'a> LibraryReexportResolver<'a> {
                 continue;
             }
             if let Some(exports) = exports {
-                resolved.extend(exports.iter().cloned());
+                resolved.extend(exports.iter().copied().cloned());
             }
         }
     }

@@ -12,7 +12,9 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.fs.locking import FileLock
+from std.testing import feature, skipif
 from bakery import (
+    bind_library_fact,
     claim,
     fact_file,
     find,
@@ -32,11 +34,28 @@ from bakery import (
 from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, record_key, staging_root
 from bakery_views import VIEW_RECORD, layout_identity, read_view
 from view_lock import read_view_lock, write_view_lock
+from view_directory import view_test_dependencies
+from verification_execution_layout import verification_library_view
+from request_environment import (
+    EnvironmentEntry, TEST_DEPENDENCY_VIEW_PROJECT, TEST_EXECUTION_ROOT, begin_environment, end_environment,
+)
 from store_selection_records import read_binding
-from bakery_roots import collect, lease_unit, leased_units, register_root
+from bakery_roots import collect, collection_preview, lease_unit, leased_units, project_roots, register_root
+from bakery_registration import Registration
+from bakery_selection_roots import missing_project_views
+from engine_capture import BuildEpoch, CapturedInput, InputRole, InputSelection
+from engine_epoch_records import encode_epoch, encode_head
+from engine_program_records import (
+    NativeUnit, SELECTION_KEY, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key,
+)
+from engine_programs import index_program, prepare_selection
 from pub::incan_platform.process_lease import ProcessLease
-from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get, keys, put, segments
-from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
+from pub::incan_platform.store import (
+    Snapshot, SnapshotAdmission, begin, commit, delete, fork, get, keys, keys_with_prefix, put, segments,
+)
+from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot, store_path
+from graph_bindings import BOUND, graph_directory
+from graph_store import ROWS_ENTRY
 from files import json_text, make_directory, read, read_bytes, write as write_file
 from incan_units import compile_executable, obtain_executable
 from home import dependency_artifact_dir
@@ -171,6 +190,32 @@ pub def test_two_projects_with_the_same_unit_compile_it_once_and_target_holds_on
     assert verification_entries() > 0
     forget_verified()
     assert verification_entries() == 0, "request teardown retained verified payload metadata"
+    return prove_shared_path_dependency(root.joinpath("shared"))
+
+
+def prove_shared_path_dependency(root: Path) -> Result[None, str]:
+    """Two normal project builds link their dependency paths to one verified publication."""
+    write(root.joinpath("leaf/loaf.toml"), "[project]\nname = \"leaf\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("leaf/src/lib.incn"), "pub def value() -> int:\n    return 17\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    mut copies: set[str] = set()
+    for name in ["first", "second"]:
+        project = root.joinpath(name)
+        manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+        script = "[project.scripts]\nmain = \"src/main.incn\"\n"
+        dependency = "[dependencies]\nleaf = { path = \"../leaf\" }\n"
+        write(project.joinpath("loaf.toml"), manifest + script + dependency)?
+        source = "from pub::leaf import value\n\ndef main() -> None:\n    println(value())\n"
+        write(project.joinpath("src/main.incn"), source)?
+        result = Command.new(binary).current_dir(project.0).args(["build", "src/main.incn"])
+            .env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+        if not result.status.success():
+            return Err(result.stderr.decode("utf-8", "replace").unwrap_or("dependency build failed"))
+        placed = dependency_artifact_dir(project.0, "leaf", "debug").joinpath("libleaf.rlib")
+        copies.add(io_result(placed.resolve())?.0)
+    stop_example_engine(binary, store)?
+    assert len(copies) == 1, f"two consumers placed {len(copies)} copies of one dependency archive"
     return Ok(None)
 
 
@@ -241,6 +286,7 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     return Ok(None)
 
 
+@skipif(feature("running-as-root"), "root can write through the stored payload's read-only mode")
 pub def test_a_killed_baker_leaves_no_claim_and_a_damaged_unit_is_baked_again() -> Result[None, str]:
     """
     A dead baker releases its claim; damage is reported until explicit recomputation or verified re-admission.
@@ -363,6 +409,55 @@ pub def test_view_replaces_a_different_payload_with_the_same_size_and_timestamp(
     return Ok(None)
 
 
+pub def test_private_rust_test_dependencies_share_only_immutable_products() -> Result[None, str]:
+    """Share admitted inputs within the assigned verifier project and keep ordinary outputs editable."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("project")
+    nested = project.joinpath("fixture")
+    begin_environment(
+        Some([
+            EnvironmentEntry(name=str(TEST_EXECUTION_ROOT).encode("utf-8"), value=root.0.encode("utf-8")),
+            EnvironmentEntry(name=str(TEST_DEPENDENCY_VIEW_PROJECT).encode("utf-8"), value=project.0.encode("utf-8")),
+        ]),
+    )
+    assigned = verification_library_view(dependency_artifact_dir(project.0, "dep", "release"))
+    fixture = verification_library_view(dependency_artifact_dir(nested.0, "dep", "release"))
+    end_environment()
+    assert assigned?
+    assert not fixture?
+
+    store = root.joinpath("bakery")
+    identity = digest_of("ce")
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    products = ["libdep.rlib", "dep.incngraph", "dep.incngraph.rustabi", "dep.incnchecked"]
+    for member in products + ["library.d"]:
+        write(staged.joinpath(member), member)?
+    fact = seal(store, identity, staged, "rust", "private test dependency", [], "test")?
+    drop(held)
+    view = root.joinpath("private")
+    assert view_test_dependencies(store, fact, view)?
+    for member in products:
+        path = view.joinpath(member)
+        assert path.is_symlink(), f"{member} occupied its own file in verifier scratch"
+        payload = match fact_file(store, fact, member):
+            Some(found) => found
+            None => return Err(f"missing payload for {member}")
+        assert io_result(path.resolve())?.0 == io_result(payload.resolve())?.0
+    assert not view.joinpath("library.d").is_symlink()
+    replaced = view_test_dependencies(store, fact, view)?
+    assert not replaced
+    assert view_directory(store, fact, view)?
+    replaced_writable = view_test_dependencies(store, fact, view)?
+    assert not replaced_writable, "the verifier replaced intact writable outputs and would have to restore them"
+    for member in products:
+        assert not view.joinpath(member).is_symlink()
+        write_file(view.joinpath(member), "edited output")?
+        assert payload_text(store, identity, member)? == member
+    return Ok(None)
+
+
 pub def test_collection_preserves_published_units_for_cold_and_warm_readers() -> Result[None, str]:
     """Collection between publication and view selection preserves both cold and warm unit readers and payloads."""
     scratch = scratch_directory()?
@@ -371,21 +466,28 @@ pub def test_collection_preserves_published_units_for_cold_and_warm_readers() ->
     orphan = digest_of("f6")
     assert bake(store, library, "library")?
     assert bake(store, orphan, "orphan")?
+    orphan_payload = stored_payload(store, orphan, "payload")?
     project = scratch.path().joinpath("project")
     make_directory(project)?
     register_root(store, project.0, "library\tfixture", [library])?
     abandoned = scratch.path().joinpath("abandoned")
     write(abandoned, "uncommitted payload")?
     digest = abandoned_digest(store, abandoned)?
-    collect(store, -1)?
+    # A producer's claim and the live project each protect a unit. Once the claim ends the unregistered unit goes.
+    building = claim(store, orphan)?
+    assert collection_preview(store)?.collectable.units == 0
+    assert collect(store, -1)?.kept == 2, "collection removed the producer's unit"
+    assert found(find(store, orphan)?)
+    drop(building)
+    assert collection_preview(store)?.collectable.units == 1
+    assert collect(store, -1)?.removed == 1
+    assert not found(find(store, orphan)?) and not orphan_payload.exists()
     assert not payload_path(store, digest).exists(), "abandoned payload was retained"
     for _turn in range(2):
         collected = collect(store, -1)?
-        assert collected.kept == 2 and collected.removed == 0
+        assert collected.kept == 1 and collected.removed == 0
         assert found(find(store, library)?)
-        assert found(find(store, orphan)?)
         assert payload_text(store, library, "payload")? == "library"
-        assert payload_text(store, orphan, "payload")? == "orphan"
         match find(store, library)?:
             None => return Err("published unit disappeared before view selection")
             Some(fact) =>
@@ -409,19 +511,18 @@ pub def test_collection_preserves_published_units_for_cold_and_warm_readers() ->
     _ = collect(store, 86400)?
     assert payload_text(store, library, "payload")? == "library"
     prove_prepared_payload_survives_collection(store, scratch.path())?
-    prove_superseded_payloads_are_collected(store, scratch.path())?
+    prove_superseded_payloads_are_collected(scratch.path().joinpath("history-bakery"), scratch.path())?
     active = prove_active_staging_survives(store)?
     reclaimed = collect(store, -1)?
-    assert reclaimed.staging_cleared > 0 and not active.exists(), "abandoned staging was retained"
+    assert reclaimed.staging_cleared == 1 and not active.exists(), "abandoned staging was retained"
+    assert reclaimed.staging_bytes == len("active producer")
     return Ok(None)
 
 
 pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]:
     """
-    Collection expires a record only a superseded or orphaned registration used, with its payload and name entry. A
-    record a live registration reaches, directly or through another record, stays, however long ago it was
-    registered, and so does a record no registration ever named, and one whose library the installation links,
-    whichever project registered it.
+    Collection expires unreachable units, their payloads and name bindings. A live or installed registration
+    keeps its closure regardless of age. Supersession happens only after a newer result of the same slot commits.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -444,30 +545,157 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     register_root(store, project.0, "program\tapp", [old])?
     register_root(store, removed.0, "program\ttool", [gone])?
     register_root(store, removed.0, "program\tlinked", [linked])?
+    removed_view = retain_removed_selection(store, removed, gone)?
+    gone_payload = stored_payload(store, gone, "payload")?
     old_payload = stored_payload(store, old, "payload")?
-    # A live registration keeps what it names; `--keep-days` expires nothing by age.
+    # Starting an incomplete replacement and committing an unrelated variant leave the current result live.
+    stalled = Registration.start(store, project.0, "program\tapp", [recent])?
+    register_root(store, project.0, "program\tapp\tdifferent-variant", [shared])?
     kept = collect(store, 0)?
-    assert kept.removed == 0 and kept.roots_dropped == 0 and found(find(store, old)?), "a live registration expired"
-    # A newer result of the same registration supersedes the earlier one; removing a project orphans its own.
-    register_root(store, project.0, "program\tapp", [recent])?
+    assert kept.removed == 1 and kept.roots_dropped == 0 and found(find(store, old)?), "a live registration expired"
+    assert not found(find(store, unrooted)?), "a never-registered unit survived collection"
+    # A newer operation commits first. The older operation's late completion cannot replace it.
+    newer = Registration.start(store, project.0, "program\tapp")?
+    newer.commit([recent])?
+    stalled.commit([old])?
+    for root in project_roots(store)?:
+        if root.project == project.0:
+            assert root.registrations["program\tapp"] == [recent]
+            assert root.registrations["program\tapp\tdifferent-variant"] == [shared]
+    # Keep the selection while its project directory exists, even after its captured manifest disappears.
+    io_result(removed.joinpath("loaf.toml").unlink())?
+    assert removed_view not in missing_project_views(store_result(snapshot(store))?)?
+    # Removing a project orphans its own registrations.
     remove_dir_all(removed.0).map_err((error) => str(error))?
     linked_fact = match find(store, linked)?:
         Some(fact) => fact
         None => return Err("the linked unit was not baked")
     installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    gone_layout = bind_library_fact(store, baked(store, gone)?)?
+    linked_layout = bind_library_fact(store, linked_fact)?
+    preview = collection_preview(store, installed)?
+    assert gone in preview.expiring and linked not in preview.expiring
+    before = len(read_bytes(gone_payload)?)
     collected = collect(store, -1, installed)?
+    remaining = match gone_payload.exists():
+        true => len(read_bytes(gone_payload)?)
+        false => 0
+    println(
+        f"Removed project payload bytes kept {before} -> {remaining}. "
+        + f"Total collection bytes released {collected.payload_bytes_reclaimed}.",
+    )
     assert collected.removed == 2 and collected.roots_dropped == 1, "expiry removed the wrong records or projects"
     assert found(find(store, linked)?), "a record whose library the installation links expired with its project"
     assert not found(find(store, old)?), "a record only a superseded registration used was kept"
     assert not found(find(store, gone)?), "a record only an orphaned project used was kept"
+    assert store_result(snapshot(store, removed_view))?.index == "", "the removed project's view survived"
+    home = store_result(snapshot(store))?
+    assert store_result(get(home, STANDALONE_PROGRAM_PREFIX + "gone"))? is None
+    assert not gone_payload.exists()
     assert not old_payload.exists(), "an expired record's payload was kept"
+    assert not gone_layout.exists(), "an expired library's filename bindings were kept"
+    assert linked_layout.joinpath("payload").is_file(), "an installed library lost its filename bindings"
     assert not named(lookup(store, "app-old")?) and not named(lookup(store, "tool")?), "an expired name was kept"
     assert found(find(store, recent)?) and named(lookup(store, "app")?), "the current result expired"
     assert found(find(store, shared)?), "a record the current result reaches through another record expired"
-    assert found(find(store, unrooted)?), "a record no registration named expired"
     assert payload_text(store, shared, "payload")? == "shared"
-    again = collect(store, -1)?
+    again = collect(store, -1, installed)?
     assert again.removed == 0 and again.roots_dropped == 0, "a second collection expired more"
+    return Ok(None)
+
+
+pub def test_a_standalone_index_stays_while_its_unit_is_registered() -> Result[None, str]:
+    """
+    Collection keeps a standalone index while its unit is registered, though the warning unit it names, which a later
+    request looks for, was never stored. Once the unit expires, its index leaves with it.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    identity = digest_of("e1")
+    warnings = digest_of("e2")
+    assert bake(store, identity, "indexed program", [], "app")?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    label = "unit-v2\tprogram\tapp\tvariant"
+    register_root(store, project.0, label, [identity, warnings])?
+    key = STANDALONE_PROGRAM_PREFIX + digest_of("e3")
+    unit = NativeUnit(identity=identity, payload="", binary="", warnings=warnings)
+    match index_program(store, Some(key), unit, None, false)?:
+        Some(transaction) => _ = store_result(commit(transaction))?
+        None => return Err("a standalone index staged nothing")
+    _ = collect(store, 0)?
+    kept = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert kept == [key], "collection removed the index of a registered unit whose warnings were never stored"
+    register_root(store, project.0, label, [])?
+    _ = collect(store, 0)?
+    left = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert len(left) == 0 and not found(find(store, identity)?), "the index or its unit outlived its registration"
+    return Ok(None)
+
+
+def retain_removed_selection(store: Path, project: Path, identity: str) -> Result[str, str]:
+    """Publish a legacy capture, project selection and standalone cache entry for the same unit."""
+    view = "project-" + digest_of("deca")
+    handle = f"program:{identity}:{view}"
+    unit = NativeUnit(identity=identity, payload="", binary="")
+    entry = project.joinpath("main.incn")
+    write_file(entry, "def main() -> None:\n    pass\n")?
+    manifest = project.joinpath("loaf.toml")
+    body = '[project]\nname = "removed"\nversion = "0.1.0"\n'
+    write_file(manifest, body)?
+    observed = match file_metadata(manifest)?:
+        Some(value) => value
+        None => return Err("the removed-project fixture could not read its captured manifest")
+    input = CapturedInput(
+        path=manifest.0, role=InputRole.Manifest, metadata=observed,
+        digest=hexlify(sha256.digest(body.encode())), settled=true,
+    )
+    captured = BuildEpoch(
+        roots=[entry.0], inputs=[input], absent=[], selection=InputSelection(command="run", profile="release"),
+    )
+    epoch = encode_epoch(captured)?
+    revision = hexlify(sha256.digest(epoch))
+    mut selected = begin(store_result(snapshot(store, view))?)
+    selected = put(selected, "incan.engine.capture-head\tfixture", encode_head(revision, captured.identity()?)?)
+    selected = put(selected, "incan.engine.build-epoch\t" + revision, epoch)
+    selected = put(selected, SELECTION_KEY, encode_selection(view, handle)?)
+    key = program_key(handle)
+    selected = put(selected, key, unit.encoded(key)?)
+    _ = store_result(commit(selected))?
+    standalone = STANDALONE_PROGRAM_PREFIX + "gone"
+    home = begin(store_result(snapshot(store))?)
+    _ = store_result(commit(put(home, standalone, unit.encoded(standalone, entry_only=true)?)))?
+    return Ok(view)
+
+
+pub def test_selections_publish_their_owner_and_standalone_indexes_stay_bounded() -> Result[None, str]:
+    """
+    A selection written with its project owner is retired once that directory is gone, though its view holds no capture
+    history. Writing a standalone index removes the indexes beyond the Bakery's bound in the same request.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    project = scratch.path().joinpath("owned")
+    make_directory(project)?
+    identity = digest_of("d4")
+    view = "project-" + digest_of("0e")
+    unit = NativeUnit(identity=identity, payload="", binary="")
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    selection = prepare_selection(admission, view, unit, f"program:{identity}:{view}", owner=project.0)?
+    match selection.transaction:
+        Some(transaction) => _ = store_result(commit(transaction))?
+        None => return Err("a new selection staged nothing")
+    assert view not in missing_project_views(store_result(snapshot(store))?)?, "a live owner's selection was retired"
+    remove_dir_all(project.0).map_err((error) => str(error))?
+    assert view in missing_project_views(store_result(snapshot(store))?)?, "the removed owner's selection was kept"
+    for position in range(STANDALONE_CACHE_LIMIT + 2):
+        key = STANDALONE_PROGRAM_PREFIX + digest_of(f"{position + 100}")
+        match index_program(store, Some(key), unit, None, false)?:
+            Some(transaction) => _ = store_result(commit(transaction))?
+            None => return Err("a standalone index staged nothing")
+    indexed = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert len(indexed) == STANDALONE_CACHE_LIMIT, f"{len(indexed)} standalone indexes remain"
+    assert STANDALONE_PROGRAM_PREFIX + digest_of(f"{STANDALONE_CACHE_LIMIT + 101}") in indexed
     return Ok(None)
 
 
@@ -495,9 +723,11 @@ pub def test_prefixed_unit_identities_register_and_expire() -> Result[None, str]
     project = scratch.path().joinpath("project")
     make_directory(project)?
     register_root(store, project.0, "unit\tapp\tprogram", [old])?
+    pending = lease_unit(store, recent)?
     kept = collect(store, -1)?
     assert kept.removed == 0 and found(find(store, old)?), "a registered program unit expired"
     register_root(store, project.0, "unit\tapp\tprogram", [recent])?
+    drop(pending)
     collected = collect(store, -1)?
     assert collected.removed == 1 and not found(find(store, old)?), "a replaced program unit was kept"
     assert found(find(store, recent)?), "the current program unit expired"
@@ -546,6 +776,48 @@ pub def test_a_running_program_keeps_its_leased_unit_through_collection() -> Res
     return Ok(None)
 
 
+pub def test_superseded_library_generations_expire_from_test_slots() -> Result[None, str]:
+    """
+    A test slot whose executable or selected Rust records, transient or not, reach an older generation of its project's
+    library is not a root once the library slot names a newer one, and its units and that generation expire. A test
+    slot built on the current generation stays. The replaced slot's registration stays, so its next run takes its place.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    library = "app\t0.1.0\tlibrary\tdebug\t"
+    older = digest_of("c1")
+    newer = digest_of("c2")
+    stale = digest_of("c3")
+    current = digest_of("c4")
+    stale_records = digest_of("c5")
+    session_records = digest_of("c6")
+    assert bake(store, older, "older library", [], library)?
+    assert bake(store, newer, "newer library", [], library)?
+    assert bake(store, stale, "stale test", [older], "app-test-stale")?
+    assert bake(store, current, "current test", [newer], "app-test-current")?
+    assert bake(store, stale_records, "stale test records", [older], "app-test-stale-records")?
+    assert bake(store, session_records, "session test records", [older], "app-test-session-records")?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    register_root(store, project.0, "unit-v2\tlibrary\tapp\tlibrary-variant", [newer])?
+    register_root(store, project.0, "unit-v2\ttest\tapp\tstale-variant", [stale])?
+    register_root(store, project.0, "unit-v2\ttest\tapp\tcurrent-variant", [current])?
+    register_root(store, project.0, "selected-rust-records\tunit-v2\ttest\tapp\tstale-variant", [stale_records])?
+    session = "selected-rust-records\tunit-v2\ttest\tapp\tstale-variant\ttransient"
+    register_root(store, project.0, session, [session_records])?
+    collected = collect(store, 0)?
+    observed = f"superseded {collected.tests_superseded}, removed {collected.removed}"
+    assert collected.tests_superseded == 3 and collected.removed == 4, observed
+    assert not found(find(store, stale)?) and not found(find(store, older)?), "a replaced library generation was kept"
+    assert not found(find(store, stale_records)?), "the stale slot's selected Rust records were kept"
+    assert not found(find(store, session_records)?), "the stale slot's transient Rust records were kept"
+    assert found(find(store, current)?) and found(find(store, newer)?), "the current test or library expired"
+    for root in project_roots(store)?:
+        if root.project == project.0:
+            assert root.registrations["unit-v2\ttest\tapp\tstale-variant"] == [stale]
+    return Ok(None)
+
+
 pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[None, str]:
     """The name record returns the identity a name was last baked under, across merged deltas."""
     scratch = scratch_directory()?
@@ -561,7 +833,7 @@ pub def test_the_name_record_answers_the_latest_identity_of_a_name() -> Result[N
 
 
 pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Result[None, str]:
-    """A foreign project view grants no compiled interface and remains reusable in its original Bakery."""
+    """A foreign project view grants no compiled interface, including after collection of its checked graph."""
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("app")
@@ -581,7 +853,49 @@ pub def test_a_graph_query_uses_source_when_its_bakery_has_no_view_unit() -> Res
         assert graph_project_command(binary, project, second, arguments)? == expected
         assert read_bytes(marker)? == selected
         assert graph_project_command(binary, project, first, arguments)? == expected
+    arguments = ["inspect", "codegraph", "src/main.incn"]
+    before = graph_project_command(binary, project, second, arguments)?
+    expired = bound_graph_units(second)?
+    assert len(expired) > 0
+    kept_project = root.joinpath("kept")
+    write_graph_project(kept_project, f"{root.name()}-kept")?
+    kept_graph = graph_project_command(binary, kept_project, second, arguments)?
+    kept = [identity for identity in bound_graph_units(second)? if identity not in expired]
+    assert len(kept) > 0
+    expired_rows = bound_graph_rows(second, expired)
+    kept_rows = bound_graph_rows(second, kept)
+    assert len(expired_rows) > 0 and len(kept_rows) > 0, "both selections must publish checked rows"
+    register_root(second, kept_project.0, "graph-retention-test", kept)?
+    collector = f"{get_or("INCAN_HOME", "")}/bin/oven"
+    collection = ["bakery", "gc", "--keep-days", "0"]
+    _ = graph_project_command(collector, project, second, collection)?
+    _ = graph_project_command(collector, project, second, collection)?
+    for identity in expired:
+        assert not graph_directory(second).joinpath(identity).exists(), identity
+        assert not found(find(second, identity)?), identity
+    for identity in kept:
+        assert graph_directory(second).joinpath(identity).joinpath(BOUND).is_file(), identity
+        assert found(find(second, identity)?), identity
+    for rows in expired_rows:
+        assert not rows.exists(), rows.0
+    for rows in kept_rows:
+        assert rows.is_file(), rows.0
+    assert graph_project_command(binary, kept_project, second, arguments)? == kept_graph
+    assert graph_project_command(binary, project, second, arguments)? == before
     return Ok(None)
+
+
+def bound_graph_units(store: Path) -> Result[list[str], str]:
+    """Name the units whose checked graph is bound to Bakery payloads."""
+    entries = io_result(graph_directory(store).iterdir())?
+    return Ok([entry.name() for entry in entries if entry.joinpath(BOUND).is_file()])
+
+
+def bound_graph_rows(store: Path, units: list[str]) -> list[Path]:
+    """Find committed row references inside the named graph bindings before collection."""
+    bindings = graph_directory(store)
+    paths = [bindings.joinpath(identity).joinpath(ROWS_ENTRY) for identity in units]
+    return [path for path in paths if path.is_file()]
 
 
 def write_graph_project(project: Path, nonce: str) -> Result[None, str]:
@@ -879,6 +1193,7 @@ def prove_superseded_payloads_are_collected(store: Path, root: Path) -> Result[N
     """Explicitly dropped unit roots reclaim their payloads; an old live snapshot retains its late payload reads."""
     first = digest_of("100")
     assert bake(store, first, "old live payload", [], "history")?
+    register_root(store, root.0, "history", [first])?
     old_path = stored_payload(store, first, "payload")?
     mut old = store_result(snapshot(store))?
     mut previous = first.clone()
@@ -890,7 +1205,7 @@ def prove_superseded_payloads_are_collected(store: Path, root: Path) -> Result[N
         content = f"replacement unit generation {index}"
         assert bake(store, identity, content, [], "history")?
         previous_path = stored_payload(store, previous, "payload")?
-        store_result(commit(delete(begin(store_result(snapshot(store))?), "incan.bakery.unit\t" + previous)))?
+        register_root(store, root.0, "history", [identity])?
         reclaimed = collect(store, -1)?
         bytes += reclaimed.bytes_reclaimed
         payload_bytes += reclaimed.payload_bytes_reclaimed

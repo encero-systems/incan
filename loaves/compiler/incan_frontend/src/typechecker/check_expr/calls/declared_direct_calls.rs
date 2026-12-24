@@ -1,10 +1,10 @@
 //! Direct calls to declared types, functions, Rust items, legacy constructors, decorated generics and values.
 
+use super::args::CallParameterSlots;
 use super::{
-    CallArg, CallableParam, DeriveId, DirectCallSite, Expr, FieldInfo, FunctionInfo, IdentKind, ResolvedCallSite,
-    ResolvedType, RustItemInfo, RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind,
-    TypeArgumentOrigin, TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors,
-    metadata_free_function_signature, rust_path_last_segment_looks_like_type, stdlib, substitute_resolved_type,
+    CallArg, CallableParam, DeriveId, DirectCallSite, Expr, FunctionInfo, IdentKind, ResolvedCallSite, ResolvedType,
+    RustItemInfo, RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind, TypeArgumentOrigin,
+    TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors, stdlib, substitute_resolved_type,
 };
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
@@ -112,22 +112,19 @@ impl TypeChecker {
                 .insert(callee.span, IdentKind::TypeName);
             return self.check_newtype_constructor_call(name, name, newtype, call.selected(), constructor_context);
         }
-        let ctor_fields = match type_info {
-            TypeInfo::Model(info) => Some((info.fields.clone(), info.field_order.clone())),
-            TypeInfo::Class(info) => Some((info.fields.clone(), info.field_order.clone())),
-            _ => None,
-        };
-        let Some((mut fields, field_order)) = ctor_fields else {
+        let Some(fields) = self.select_constructor_fields(type_info, args) else {
             return self.check_constructor(name, args, span);
         };
         self.record_direct_callee_identity(name, callee.span);
-        if let Some((_, type_bindings)) = &constructor_context {
-            for field in fields.values_mut() {
-                field.ty = substitute_resolved_type(&field.ty, type_bindings);
-            }
-        }
         let errors_before_constructor = self.errors.len();
-        let constructor_ty = self.check_model_or_class_constructor_call(name, name, &fields, &field_order, args, span);
+        let constructor_ty = self.check_model_or_class_constructor_call(
+            name,
+            name,
+            fields,
+            constructor_context.as_ref().map(|(_, bindings)| bindings),
+            args,
+            span,
+        );
         if self.errors.len() == errors_before_constructor {
             self.retain_body_ir_constructor_type(name, type_info, constructor_context.as_ref(), args, span);
             if constructor_context.is_none() && !self.expected_type_names_declaration(expected_return_ty, name) {
@@ -227,7 +224,7 @@ impl TypeChecker {
         result
     }
 
-    /// Use authoritative Rust signatures or constructible layout metadata before metadata-free fallback. An accepted
+    /// Use authoritative Rust signatures or constructible layout metadata. An accepted
     /// call through metadata retains that import's identity at the authored callee token.
     pub(super) fn check_declared_rust_direct_call(
         &mut self,
@@ -241,23 +238,28 @@ impl TypeChecker {
             span,
             expected_return_ty,
         } = call;
-        if let Some(sig) = compiler_owned_function_signature(info.path.as_str()) {
-            return Some(self.validate_and_record_rust_import_function_call(
-                info.path.as_str(),
-                &sig,
-                type_args,
-                args,
-                span,
-                callee_span,
-                expected_return_ty,
-            ));
-        }
         let metadata = info
             .metadata
             .clone()
             .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
         if let Some(meta) = metadata.as_ref() {
             self.observe_attached_rust_metadata(&info.path, meta);
+            let origin = self.loaves.attached_rust_origin(&info.path, meta);
+            if let Some(definition) = origin
+                .as_deref()
+                .filter(|record| record.defining_library == "incan_std_primitives")
+                && let Some(sig) = compiler_owned_function_signature(definition.definition_path())
+            {
+                return Some(self.validate_and_record_rust_import_function_call(
+                    info.path.as_str(),
+                    &sig,
+                    type_args,
+                    args,
+                    span,
+                    callee_span,
+                    expected_return_ty,
+                ));
+            }
             let errors_before = self.errors.len();
             let result = self.check_rust_metadata_direct_call(&info.path, &meta.kind, call);
             if self.errors.len() == errors_before
@@ -269,20 +271,6 @@ impl TypeChecker {
                 self.type_info.record_resolved_identity(callee_span, identity);
             }
             return Some(result);
-        }
-        if let Some(sig) = metadata_free_function_signature(info.path.as_str()) {
-            return Some(self.validate_and_record_rust_import_function_call(
-                info.path.as_str(),
-                &sig,
-                type_args,
-                args,
-                span,
-                callee_span,
-                expected_return_ty,
-            ));
-        }
-        if rust_path_last_segment_looks_like_type(info.path.as_str()) {
-            return Some(self.check_metadata_free_rust_named_field_constructor_call(info.path.as_str(), args, span));
         }
         None
     }
@@ -405,18 +393,9 @@ impl TypeChecker {
             return Some(ResolvedType::Unknown);
         }
 
-        // Model/class constructor calls: validate field arguments at the Incan level.
-        // NOTE: `lookup_type_info` returns a reference into `self`, so we clone the needed field map to avoid
-        // borrow conflicts (we need `&mut self` for validation).
-        let ctor_fields: Option<(std::collections::HashMap<String, FieldInfo>, Vec<String>)> =
-            self.lookup_type_info(name).and_then(|info| match info {
-                TypeInfo::Model(m) => Some((m.fields.clone(), m.field_order.clone())),
-                TypeInfo::Class(c) => Some((c.fields.clone(), c.field_order.clone())),
-                _ => None,
-            });
-        if let Some((fields, field_order)) = ctor_fields {
-            let constructor_ty =
-                self.check_model_or_class_constructor_call(name, name, &fields, &field_order, args, span);
+        // Bind constructor arguments to the selected model or class fields.
+        if let Some(fields) = self.select_local_constructor_fields(name, args) {
+            let constructor_ty = self.check_model_or_class_constructor_call(name, name, fields, None, args, span);
             self.record_expr_type(callee.span, ResolvedType::Named(name.to_owned()));
             self.type_info
                 .expressions
@@ -459,6 +438,7 @@ impl TypeChecker {
             && let ResolvedType::Function(params, ret) = binding.ty
         {
             let info = FunctionInfo {
+                result_dependency: Default::default(),
                 params,
                 return_type: *ret,
                 is_async: binding.is_async,
@@ -491,6 +471,16 @@ impl TypeChecker {
             return never;
         }
 
+        if callee_ty.stored_callable_requires_mut()
+            && !matches!(callee.node, Expr::Field(..) | Expr::Index(..) | Expr::Paren(_))
+        {
+            self.check_mutable_stored_invocation(callee, span);
+        }
+        let callee_ty = if let Some(signature) = callee_ty.stored_callable_signature() {
+            signature.clone()
+        } else {
+            callee_ty
+        };
         match callee_ty {
             ResolvedType::Function(params, ret) => {
                 let mut value = callee;
@@ -512,7 +502,7 @@ impl TypeChecker {
                 let arg_types = self.check_call_arg_types(args);
                 let first_error = self.errors.len();
                 let result = self
-                    .resolve_call_dunder(&ty, args, &arg_types, span)
+                    .resolve_call_dunder(callee, &ty, args, &arg_types, span)
                     .unwrap_or(ResolvedType::Unknown);
                 if self.errors.len() == first_error {
                     self.retain_callable_bound_input_call(callee, span);
@@ -537,7 +527,7 @@ impl TypeChecker {
 
     /// Check arguments against the held function's signature. Retain the checked slots when evaluation can reach the
     /// call. An argument of type `Never` ends evaluation before binding.
-    pub(super) fn check_function_value_call(
+    pub(in crate::typechecker::check_expr) fn check_function_value_call(
         &mut self,
         name: &str,
         params: &[CallableParam],
@@ -569,13 +559,14 @@ impl TypeChecker {
         }
         let resolved_params = Self::substitute_callable_params(params, &type_bindings);
         let value_params = self.function_value_parameters(&resolved_params);
-        let arg_types = checked_args.unwrap_or_else(|| self.check_call_arg_types_for_params(call.args, &value_params));
+        let slots = CallParameterSlots::new(&value_params);
+        let arg_types = checked_args.unwrap_or_else(|| self.check_call_arg_types_for_slots(call.args, &slots));
         if let Some(never) = Self::never_after_operands(&arg_types) {
             return never;
         }
-        self.validate_callable_arg_bindings(
-            "<callable>",
-            &value_params,
+        self.validate_declared_callable_arg_slots(
+            ("<callable>", None),
+            &slots,
             call.args,
             &arg_types,
             &mut type_bindings,
@@ -591,6 +582,25 @@ impl TypeChecker {
                 .record_call_site_callable_params_exact(call.span, &final_params);
         }
         self.check_capturing_value_call_arguments(name, params, call.args);
+        if self.errors.len() == first_error
+            && let Some(mut called) = expression
+        {
+            while let Expr::Paren(inner) = &called.node {
+                called = inner;
+            }
+            match &called.node {
+                Expr::Index(..) => {
+                    self.record_stored_element_call(called, call.span);
+                }
+                Expr::Field(receiver, _) => self.record_stored_field_call(receiver, called.span, call.span, None),
+                Expr::Ident(binding) => {
+                    if !self.record_stored_element_call(called, call.span) {
+                        self.record_stored_result_call(binding, call.span);
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.errors.len() == first_error
             && let Some(callee_span) = call.callee_span
         {

@@ -8,6 +8,7 @@
 //! - a builtin `list`, `dict` or `set` method answers from its registry entry (`changes_receiver`);
 //! - a method of a `Generator` is an iterator method, and each one advances or consumes the generator;
 //! - `Option.as_mut` lends its receiver exclusively; other `Option` methods only read it;
+//! - an exclusive reference uses the receiver contract of the value it lends;
 //! - the methods of a tuple, `Result`, a frozen collection, a string, bytes or a number only read it;
 //! - a method of a declared `model`, `class`, `enum` or newtype answers from its declarations: its own methods and
 //!   overloads, an alias resolved to its target, and when it declares none by that name, the methods of the traits it
@@ -79,6 +80,7 @@ impl TypeChecker {
         span: Span,
     ) -> ReceiverChange {
         match receiver_ty {
+            ResolvedType::RefMut(value) => self.method_receiver_change(value, method, span),
             ResolvedType::Generic(name, _) => match collection_type_id(name.as_str()) {
                 Some(CollectionTypeId::List) => {
                     ReceiverChange::from_registry(list_methods::from_str(method).map(list_methods::changes_receiver))

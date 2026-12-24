@@ -19,8 +19,7 @@ pub const SCHEMA: &str = "incan.compiler-worker/1";
 pub const PANIC_STATUS: i64 = 101;
 const MAX_STATUS: i64 = 255;
 pub const MISMATCH: &str = "compiler worker generation or protocol mismatch";
-const UNSERVED: &str =
-    "a compiler worker accepts only --unit, --check, --fmt, --source-files and --rust-imports requests";
+const UNSERVED: &str = "unsupported compiler worker command";
 
 /// The compiler commands a worker serves, each the entry point its short-lived command runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +34,8 @@ pub enum WorkerCommand {
     SourceFiles,
     /// `--rust-imports UNIT`: list the Rust crate requests of a unit's authored source graph.
     RustImports,
+    /// Collect or finish the census that a test caller owns across compiler requests.
+    TestPlan,
 }
 
 impl WorkerCommand {
@@ -151,6 +152,7 @@ fn command_of(arguments: &[String]) -> Result<WorkerCommand, String> {
         "--fmt" => (WorkerCommand::Format, 3, &[1]),
         "--source-files" => (WorkerCommand::SourceFiles, 2, &[]),
         "--rust-imports" => (WorkerCommand::RustImports, 2, &[1]),
+        "--test-plan" => (WorkerCommand::TestPlan, 2, &[]),
         _ => return Err(UNSERVED.to_owned()),
     };
     if arguments.len() < minimum {

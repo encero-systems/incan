@@ -5,7 +5,7 @@ use super::{
     CallableParamDefault, CallableTarget, Callee, CanonicalSymbolId, CoverageReason, DictEntry,
     FieldlessEnumVariantTarget, FormatPart, IncanType, MethodTarget, Operand, Pattern, Place, PlaceElem, PlaceRoot,
     PublicationAudit, Rvalue, Statement, StatementKind, SymbolOrigin, TryErrorRouting, binder_belongs_to,
-    declaration_id, generated_value_enum_member_owner, generic_metadata_belongs_to, is_well_formed_source_binding,
+    declaration_id, generic_metadata_belongs_to, is_well_formed_source_binding,
 };
 use crate::{CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, body_ir::ConstructorTarget};
 
@@ -52,9 +52,16 @@ impl<'a> PublicationAudit<'a> {
         let name = match target.operation {
             TypeMetadataOperation::ClassName => as_str(MagicMethodId::ClassName),
             TypeMetadataOperation::FieldCount | TypeMetadataOperation::Fields => as_str(MagicMethodId::Fields),
+            TypeMetadataOperation::SignatureTypeDisplay => as_str(MagicMethodId::Signature),
         };
         if target.member != target.owner.generated_member(name, SemanticSourceTargetKind::Method) {
             return Err(CoverageReason::UnresolvedReference);
+        }
+        if target.operation == TypeMetadataOperation::SignatureTypeDisplay {
+            if !target.is_signature_type_display() {
+                return Err(CoverageReason::UnresolvedReference);
+            }
+            return self.ty(&target.receiver_type);
         }
         if target.owner.kind != SemanticSourceTargetKind::GenericBinder {
             let receiver = match &target.receiver_type {
@@ -98,7 +105,7 @@ impl<'a> PublicationAudit<'a> {
         module: &'a BodyIrModule,
         library: &'a str,
         eligible: &'a BTreeSet<CanonicalSymbolId>,
-        checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
+        checked_nominal_types: &'a dyn crate::body_ir::NominalLookup,
     ) -> Self {
         // ---- Declarations: source-owned nominal identities ----
         let mut nominal_types = BTreeMap::new();
@@ -144,8 +151,8 @@ impl<'a> PublicationAudit<'a> {
             eligible,
             nominal_types,
             checked_nominal_types,
-            value_enum_declarations: &module.value_enum_declarations,
             nominal_declarations: &module.nominal_declarations,
+            trait_declarations: &module.trait_declarations,
             native_types: crate::body_ir::held_rust_items(std::slice::from_ref(module))
                 .into_iter()
                 .map(|declaration| (declaration.name, declaration.canonical))
@@ -177,13 +184,10 @@ impl<'a> PublicationAudit<'a> {
         match &identity.origin {
             SymbolOrigin::Package { library, .. } => {
                 if library == self.library && !self.eligible.contains(identity) {
-                    if let Some(mut owner) =
-                        generated_value_enum_member_owner(identity, self.value_enum_declarations, self.library)
-                    {
-                        self.identity(&mut owner, true)?;
-                    } else {
-                        return Err(CoverageReason::PrivateDependency);
+                    if let Some(mut owner) = self.required_field_owner(identity) {
+                        return self.identity(&mut owner, true);
                     }
+                    return Err(CoverageReason::PrivateDependency);
                 }
                 if required {
                     self.requirements.insert(identity.clone());
@@ -198,11 +202,27 @@ impl<'a> PublicationAudit<'a> {
         }
     }
 
+    /// A checked required field uses its trait's canonical context and has no separate portable declaration.
+    fn required_field_owner(&self, field: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
+        if field.kind != SemanticSourceTargetKind::Field || field.namespace != SymbolNamespace::Member {
+            return None;
+        }
+        self.trait_declarations
+            .iter()
+            .filter(|owner| owner.declaration_span == field.declaration_span)
+            .find_map(|owner| {
+                let mut owner = owner.clone();
+                self.rebase(&mut owner);
+                (owner.generated_member(&field.declaration_name, SemanticSourceTargetKind::Field) == *field)
+                    .then_some(owner)
+            })
+    }
+
     /// Admit concrete types and declared binders, retaining the canonical declaration behind each named type.
     ///
-    /// Native unsized `str` and slice referents, and checked awaitable outputs, retain structural identity rather than
-    /// a source nominal declaration. References may cross the body boundary; lowering still rejects unsized values in
-    /// owned frame storage.
+    /// Native unsized `str` and slice referents, checked awaitable outputs, and owned callable views retain
+    /// structural identity. References may cross the body boundary; lowering still rejects unsized values in owned
+    /// frame storage.
     pub(super) fn ty(&mut self, ty: &IncanType) -> Result<(), CoverageReason> {
         match ty {
             IncanType::NativePointer { .. } | IncanType::NativeCChar => Err(CoverageReason::UnsupportedConstruct),
@@ -220,6 +240,17 @@ impl<'a> PublicationAudit<'a> {
                 Ok(())
             }
             IncanType::RustInteropPath(path) if path == "str" => Ok(()),
+            IncanType::Generic { base, args }
+                if matches!(
+                    base.as_str(),
+                    crate::OWNED_CALLABLE_STORAGE | crate::MUTABLE_CALLABLE_STORAGE
+                ) =>
+            {
+                match args.as_slice() {
+                    [signature @ IncanType::Function { .. }] => self.ty(signature),
+                    _ => Err(CoverageReason::UnresolvedReference),
+                }
+            }
             IncanType::Generic { base, args }
                 if matches!(base.as_str(), "[]" | "Awaitable" | "$FrozenList" | "$FrozenSet") =>
             {
@@ -284,7 +315,7 @@ impl<'a> PublicationAudit<'a> {
     /// select an exact native identity already present in the executable storage inventory.
     pub(super) fn named_type(&mut self, name: &str) -> Result<(), CoverageReason> {
         let local = self.nominal_types.get(name);
-        let checked = self.checked_nominal_types.get(name);
+        let checked = self.checked_nominal_types.binding(name);
         if matches!((local, checked), (Some(local), Some(checked)) if local != checked) {
             return Err(CoverageReason::UnresolvedReference);
         }
@@ -779,13 +810,25 @@ impl<'a> PublicationAudit<'a> {
                 for ty in &target.type_args {
                     self.ty(ty)?;
                 }
-                if let Some(identity) = &mut target.canonical {
+                if let Some(mut owner) = target.callable_trait_owner() {
+                    self.identity(&mut owner, true)?;
+                    if let Some(identity) = &mut target.canonical {
+                        identity.origin = owner.origin;
+                    }
+                } else if let Some(identity) = &mut target.canonical {
                     self.identity(identity, true)?;
                 }
             }
             Callee::Helper(_) => {}
             Callee::TypeMetadata(target) => self.type_metadata(target)?,
-            Callee::ProviderOperation(_) | Callee::CheckedForeign(_) | Callee::CheckedBridge(_) => {
+            Callee::ProviderOperation(plan) => {
+                self.identity(&mut plan.operation, true)?;
+                self.rebase(&mut plan.required_capability);
+                for input in &mut plan.inputs {
+                    self.ty(&mut input.ty)?;
+                }
+            }
+            Callee::CheckedForeign(_) | Callee::CheckedBridge(_) => {
                 return Err(CoverageReason::UnsupportedConstruct);
             }
         }

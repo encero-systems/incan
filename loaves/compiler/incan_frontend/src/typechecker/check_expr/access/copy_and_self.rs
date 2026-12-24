@@ -8,6 +8,7 @@ use super::{
     ImplementationTypeParamInfo, MethodInfo, ResolvedType, Spanned, SurfaceTypeId, TraitId, TypeChecker, TypeInfo,
     collection_type_id, core_traits, substitute_resolved_type, surface_types, type_param_subst_map,
 };
+use crate::typechecker::ownership_contracts::type_answers::TypeQuestion;
 
 impl TypeChecker {
     /// Check if a type is copyable.
@@ -22,6 +23,7 @@ impl TypeChecker {
                 | ResolvedType::Unit
                 | ResolvedType::Ref(_)
                 | ResolvedType::RefMut(_)
+                | ResolvedType::TypeToken(_)
         )
     }
 
@@ -29,8 +31,17 @@ impl TypeChecker {
     ///
     /// The derive relation answers wherever it knows the type, including every stdlib surface type the registry
     /// records (so `Mutex[T]` clones and `JoinHandle[T]` does not). An unknown answer keeps this check's own policy:
-    /// a type parameter by its active bounds, a Rust-origin type refused, an unresolved type admitted.
+    /// a type parameter by its active bounds, a Rust-origin type refused, an unresolved type admitted. A stored
+    /// callable view carries an object-safe clone operation for its concrete environment.
     pub(in crate::typechecker) fn is_clone_type(&self, ty: &ResolvedType) -> bool {
+        self.answer_type(TypeQuestion::Clones, ty, || self.derived_clone_type(ty))
+    }
+
+    /// Read the derive relation without keeping the answer for a body's record.
+    fn derived_clone_type(&self, ty: &ResolvedType) -> bool {
+        if ty.stored_callable_signature().is_some() {
+            return !ty.stored_callable_requires_mut();
+        }
         match self.derive_support(ty, DeriveId::Clone) {
             DeriveSupport::Supported => return true,
             DeriveSupport::Missing(_) => return false,
@@ -47,16 +58,16 @@ impl TypeChecker {
             | ResolvedType::FrozenStr
             | ResolvedType::FrozenBytes
             | ResolvedType::Unit => true,
-            ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => self.is_clone_type(inner),
-            ResolvedType::FrozenDict(k, v) => self.is_clone_type(k) && self.is_clone_type(v),
-            ResolvedType::Tuple(items) => items.iter().all(|t| self.is_clone_type(t)),
+            ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => self.derived_clone_type(inner),
+            ResolvedType::FrozenDict(k, v) => self.derived_clone_type(k) && self.derived_clone_type(v),
+            ResolvedType::Tuple(items) => items.iter().all(|t| self.derived_clone_type(t)),
             ResolvedType::Generic(name, args) => {
                 if let Some(id) = surface_types::from_str(name.as_str()) {
                     return match id {
-                        SurfaceTypeId::Vec => args.first().is_none_or(|t| self.is_clone_type(t)),
+                        SurfaceTypeId::Vec => args.first().is_none_or(|t| self.derived_clone_type(t)),
                         SurfaceTypeId::HashMap => {
-                            let key_ok = args.first().is_none_or(|t| self.is_clone_type(t));
-                            let val_ok = args.get(1).is_none_or(|t| self.is_clone_type(t));
+                            let key_ok = args.first().is_none_or(|t| self.derived_clone_type(t));
+                            let val_ok = args.get(1).is_none_or(|t| self.derived_clone_type(t));
                             key_ok && val_ok
                         }
                         _ => false,
@@ -64,21 +75,21 @@ impl TypeChecker {
                 }
                 match collection_type_id(name.as_str()) {
                     Some(CollectionTypeId::List) | Some(CollectionTypeId::Set) | Some(CollectionTypeId::Option) => {
-                        args.first().is_none_or(|t| self.is_clone_type(t))
+                        args.first().is_none_or(|t| self.derived_clone_type(t))
                     }
                     Some(CollectionTypeId::Dict) => {
-                        let key_ok = args.first().is_none_or(|t| self.is_clone_type(t));
-                        let val_ok = args.get(1).is_none_or(|t| self.is_clone_type(t));
+                        let key_ok = args.first().is_none_or(|t| self.derived_clone_type(t));
+                        let val_ok = args.get(1).is_none_or(|t| self.derived_clone_type(t));
                         key_ok && val_ok
                     }
                     Some(CollectionTypeId::Result) => {
-                        let ok_ok = args.first().is_none_or(|t| self.is_clone_type(t));
-                        let err_ok = args.get(1).is_none_or(|t| self.is_clone_type(t));
+                        let ok_ok = args.first().is_none_or(|t| self.derived_clone_type(t));
+                        let err_ok = args.get(1).is_none_or(|t| self.derived_clone_type(t));
                         ok_ok && err_ok
                     }
                     // A generator is a one-shot runtime iterator; it has no copy.
                     Some(CollectionTypeId::Generator) => false,
-                    _ => args.iter().all(|t| self.is_clone_type(t)),
+                    _ => args.iter().all(|t| self.derived_clone_type(t)),
                 }
             }
             ResolvedType::Named(name) => {

@@ -2,16 +2,18 @@
 
 use super::type_asts::return_ty;
 use super::{
-    DeriveId, Function, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident,
-    placeholder, thin_vec, tuple_element_type, ty, type_tokens, visibility,
+    DeriveId, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident, placeholder,
+    thin_vec, tuple_element_type, ty, type_tokens, visibility,
 };
+use crate::native_declarations::{CallableDeclaration, DeclarationIndexes, DeclarationInputs};
 
 /// Inject one source-named function's declaration with no authored body in the AST. Future boxing constructors tie
 /// their explicit reference inputs and boxed result to the same lifetime before rustc checks the native call; a
 /// carried view's result exposes its payload loan to the retained lifetime contract.
 pub fn function(
-    plan: &crate::plan::Plan,
-    function: &Function,
+    declarations: &DeclarationInputs<'_>,
+    function: &CallableDeclaration<'_>,
+    injected: Option<&crate::native_requirements::InjectedBody>,
     span: Span,
 ) -> Result<Box<ast::Item>, crate::error::PlanError> {
     let inputs = function
@@ -23,7 +25,19 @@ pub fn function(
             ty: crate::closures::constructor_parameter_type(function, index, span),
             pat: Box::new(ast::Pat {
                 id: ast::DUMMY_NODE_ID,
-                kind: ast::PatKind::Ident(ast::BindingMode::NONE, ident(&parameter.name, span), None),
+                kind: ast::PatKind::Ident(
+                    if injected
+                        .and_then(|body| body.closure.as_ref())
+                        .and_then(|closure| closure.transfers.get(index))
+                        .is_some_and(|transfer| matches!(transfer, crate::closures::CaptureTransfer::BorrowOwned))
+                    {
+                        ast::BindingMode(ast::ByRef::No, ast::Mutability::Mut)
+                    } else {
+                        ast::BindingMode::NONE
+                    },
+                    ident(&parameter.name, span),
+                    None,
+                ),
                 span,
                 tokens: None,
             }),
@@ -36,12 +50,22 @@ pub fn function(
         crate::closures::constructor_return_type(function, span)
             .or_else(|| crate::futures::constructor_return_type(function, span))
             .or_else(|| {
-                crate::validation::carried_output(plan, function).map(|carrier| carried_output_ty(carrier, span))
+                crate::validation::carried_output(
+                    declarations.enums,
+                    function.return_type,
+                    function.signature_lifetimes,
+                )
+                .map(|carrier| carried_output_ty(carrier, span))
             })
-            .unwrap_or_else(|| return_ty(&function.return_type, span)),
+            .unwrap_or_else(|| return_ty(function.return_type, span)),
     );
     let mut declaration = ast::FnDecl { inputs, output };
-    crate::signature_lifetimes::prepare_model_lifetimes(plan, &mut declaration, span)?;
+    crate::signature_lifetimes::prepare_model_lifetimes(
+        declarations.models,
+        declarations.enums,
+        &mut declaration,
+        span,
+    )?;
     let mut generics = crate::futures::constructor_generics(function, span);
     generics
         .params
@@ -49,6 +73,21 @@ pub fn function(
     generics
         .params
         .extend(crate::signature_lifetimes::apply(function, &mut declaration, span)?.params);
+    generics.params.extend(function.open_parameters.iter().map(|parameter| {
+        ast::GenericParam {
+            id: ast::DUMMY_NODE_ID,
+            ident: ident(&parameter.name, span),
+            attrs: ThinVec::new(),
+            bounds: parameter
+                .bounds
+                .iter()
+                .map(|bound| crate::open_traits::bound_ast(bound, span))
+                .collect(),
+            is_placeholder: false,
+            kind: ast::GenericParamKind::Type { default: None },
+            colon_span: None,
+        }
+    }));
     let signature = ast::FnSig {
         header: ast::FnHeader {
             coroutine_kind: function.is_async.then_some(ast::CoroutineKind::Async {
@@ -61,25 +100,116 @@ pub fn function(
         decl: Box::new(declaration),
         span,
     };
+    let body = declaration_body(declarations, function, injected, span);
     Ok(item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
             defaultness: ast::Defaultness::Implicit,
-            ident: ident(&function.name, span),
+            ident: ident(function.name, span),
             generics,
             sig: signature,
             contract: None,
             define_opaque: None,
-            body: Some(
-                crate::captured_generators::declaration_body(function, span)
-                    .or_else(|| crate::closures::declaration_body(function, span))
-                    .or_else(|| crate::shared_callables::declaration_body(function, span))
-                    .or_else(|| crate::futures::declaration_body(function, span))
-                    .unwrap_or_else(|| placeholder(span)),
-            ),
+            body: Some(body),
             eii_impls: ThinVec::new(),
         })),
         span,
     ))
+}
+
+/// Supply only the placeholder AST needed to type the native constructor and keep its generic callees reachable.
+fn declaration_body(
+    declarations: &DeclarationInputs<'_>,
+    function: &CallableDeclaration<'_>,
+    injected: Option<&crate::native_requirements::InjectedBody>,
+    span: Span,
+) -> Box<ast::Block> {
+    let mut body = injected
+        .and_then(|injected| {
+            injected
+                .generator
+                .as_ref()
+                .and_then(|producer| crate::captured_generators::declaration_body(&function.parameters, producer, span))
+                .or_else(|| {
+                    let closure = injected.closure.as_ref()?;
+                    crate::closures::declaration_body(function, closure, span)
+                })
+                .or_else(|| {
+                    if injected.shared
+                        && let PlanType::SharedCallable(signature) = &function.return_type
+                    {
+                        Some(crate::shared_callables::declaration_body(signature, span))
+                    } else {
+                        None
+                    }
+                })
+        })
+        .or_else(|| crate::futures::declaration_body(function, span))
+        .unwrap_or_else(|| placeholder(span));
+    if let Some(calls) = injected.map(|injected| injected.open_callees.as_slice()) {
+        retain_open_callees(declarations, calls, &mut body, span);
+    }
+    body
+}
+
+/// Give rustc's source reachability query the private generic callees whose MIR downstream codegen needs.
+/// The function's executable body still comes from its checked plan.
+fn retain_open_callees(
+    declarations: &DeclarationInputs<'_>,
+    calls: &[crate::plan::Callee],
+    body: &mut ast::Block,
+    span: Span,
+) {
+    use crate::plan::CalleeKind;
+    let mut references = ThinVec::new();
+    let mut reached = std::collections::BTreeSet::new();
+    for callee in calls {
+        let CalleeKind::Instantiated(path, types) = &callee.kind else {
+            continue;
+        };
+        let Some(name) = path.strip_prefix("crate::") else {
+            continue;
+        };
+        let Some(target) = declarations
+            .function(name)
+            .filter(|frame| !frame.open_parameters.is_empty())
+        else {
+            continue;
+        };
+        if !reached.insert(name) {
+            continue;
+        }
+        let path = if let Some(owner) = target.open_owner {
+            let Some(binders) = types.get(..owner.binders) else {
+                continue;
+            };
+            let mut receiver = crate::generic_layouts::applied_path(
+                &format!("crate::{}", owner.item),
+                binders.iter().map(|ty| self::ty(ty, span)),
+                span,
+            );
+            let member = crate::generic_layouts::applied_path(
+                &owner.method,
+                types[owner.binders..].iter().map(|ty| self::ty(ty, span)),
+                span,
+            );
+            receiver.segments.extend(member.segments);
+            receiver
+        } else {
+            crate::generic_layouts::applied_path(path, types.iter().map(|ty| self::ty(ty, span)), span)
+        };
+        references.push(crate::ast_build::expression(ast::ExprKind::Path(None, path), span));
+    }
+    if !references.is_empty() {
+        let expression = crate::ast_build::expression(ast::ExprKind::Tup(references), span);
+        body.stmts.insert(
+            0,
+            ast::Stmt {
+                id: ast::DUMMY_NODE_ID,
+                span,
+                kind: ast::StmtKind::Semi(expression),
+            },
+        );
+    }
 }
 
 /// Build an item without source tokens; rustc assigns node identities after injection.
@@ -100,6 +230,68 @@ pub(crate) fn item(kind: ast::ItemKind, span: Span) -> Box<ast::Item> {
 
 /// Names a crate-root module that holds one partition of a unit's planned callables.
 pub(crate) const PARTITION_MODULE_PREFIX: &str = "__incan_unit_";
+
+/// The private owner of compiler-generated mixed-crate definitions.
+pub(crate) const GENERATED_MODULE: &str = "__incan_generated";
+
+/// Reserve the owner before resolution. Its compiler-private children enter HIR after Incan body checking.
+fn generated_module(span: Span) -> Box<ast::Item> {
+    let mut module = item(
+        ast::ItemKind::Mod(
+            ast::Safety::Default,
+            ident(GENERATED_MODULE, span),
+            ast::ModKind::Loaded(
+                ThinVec::new(),
+                ast::Inline::Yes,
+                ast::ModSpans {
+                    inner_span: span,
+                    inject_use_span: span,
+                },
+            ),
+        ),
+        span,
+    );
+    module.vis.kind = ast::VisibilityKind::Inherited;
+    module
+}
+
+/// Project the written Incan declarations before Rust expansion. The mixed continuation adds lifted callables after
+/// checking bodies.
+pub(crate) fn mixed_items(
+    krate: &mut ast::Crate,
+    plan: &crate::plan::Plan,
+    attributes: &ast::attr::AttrIdGenerator,
+    declaration_spans: Option<&std::collections::BTreeMap<String, Span>>,
+) -> Result<(), crate::error::PlanError> {
+    let span = krate.spans.inner_span;
+    let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = DeclarationInputs::from_plan(plan, &indexes);
+    for declaration in &plan.functions {
+        let owner = declaration_spans
+            .and_then(|spans| spans.get(&declaration.name))
+            .copied()
+            .unwrap_or(span);
+        krate.items.push(function(
+            &declarations,
+            &CallableDeclaration::from(&**declaration),
+            None,
+            owner,
+        )?);
+    }
+    for model in &plan.models {
+        krate.items.extend(model_items(plan, model, attributes, span)?);
+    }
+    let static_names = crate::static_native_names::StaticNativeNames::new(&plan.statics, &plan.exports);
+    krate.items.extend(crate::library_exports::items(
+        &plan.exports,
+        &[],
+        &static_names,
+        attributes,
+        span,
+    )?);
+    krate.items.push(generated_module(span));
+    Ok(())
+}
 
 /// One module holding a group of callables with every crate-root name in scope, re-exported at the crate root so
 /// each callable keeps its root path. Returns the module and its root re-export.
@@ -265,11 +457,16 @@ pub(crate) fn model_items(
 /// contract. Callable signatures bind their own inputs and are deliberately not traversed.
 fn stores_exclusive_view(ty: &PlanType) -> bool {
     match ty {
+        PlanType::List(leaf, _) | PlanType::Set(leaf) => stores_exclusive_view(&super::list_leaf_type(leaf)),
+        PlanType::Dict(key, value) => {
+            stores_exclusive_view(&super::list_leaf_type(key)) || stores_exclusive_view(&super::list_leaf_type(value))
+        }
         PlanType::Tuple(elements) => elements
             .iter()
             .any(|element| stores_exclusive_view(&tuple_element_type(&element))),
         PlanType::NativeArray(elements, _) | PlanType::Boxed(elements) => elements.iter().any(stores_exclusive_view),
-        PlanType::TupleMutRef(_)
+        PlanType::ExclusiveClosure(_)
+        | PlanType::TupleMutRef(_)
         | PlanType::ScalarMutRef(_)
         | PlanType::StringMutRef
         | PlanType::EnumMutRef(..)

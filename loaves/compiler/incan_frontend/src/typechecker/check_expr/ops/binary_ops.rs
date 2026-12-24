@@ -3,10 +3,9 @@
 use super::{
     BinaryOp, CallArg, CollectionTypeId, ConstructorId, Expr, NumericTy, NumericTypeId, ResolvedOperatorKind,
     ResolvedType, Span, Spanned, TypeChecker, binary_operator_dunder, collection_type_id, comparison_dunders,
-    decimal_shape, errors, integer_literal_fits, is_empty_list_literal, is_exact_integer_type, is_runtime_list,
-    is_str_like, is_unsuffixed_integer_literal, numeric_only_operator_dunder, numeric_op_from_ast,
-    numeric_ty_from_resolved, numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
-    runtime_list_elem_type,
+    decimal_shape, errors, integer_literal_fits, is_exact_integer_type, is_str_like, is_unsuffixed_integer_literal,
+    numeric_only_operator_dunder, numeric_op_from_ast, numeric_ty_from_resolved, numeric_type_id_for_compat, numerics,
+    pow_exponent_kind_from_ast, result_numeric_type,
 };
 use crate::typechecker::helpers::is_none_literal;
 use incan_lang::{NumericOp, PowExponentKind};
@@ -196,29 +195,69 @@ impl TypeChecker {
         self.check_binary_with_expected(left, op, right, span, None)
     }
 
-    /// Give an empty list literal compared against a list the partner operand's type, and record it (#1476).
-    ///
-    /// `values == []` checks `[]` as `List[Unknown]` and accepts the comparison by compatibility, but the recorded
-    /// expression type is what lowering carries onto the literal and what emission spells. A bare `vec![]` beside a
-    /// `Vec<String>` leaves rustc with an ambiguous `PartialEq` (E0283), and nothing downstream of the checker knows
-    /// the element type: the comparison is the only place the two operands meet. Re-checking the empty literal
-    /// against the partner's type records the unified `List[T]` for its span. A populated literal, a non-list
-    /// partner, or a partner whose own element type is still unknown is left as checked, and no compatibility rule
-    /// changes: an empty literal already compares against any list.
-    pub(super) fn adopt_partner_type_for_empty_list_operand(
+    /// Retain the matching concrete collection type of a comparison partner at an empty literal's own span.
+    /// Compatibility alone admits an unknown element but cannot supply its native storage. Only an empty literal or
+    /// a checker-selected empty collection constructor receives this context; user calls and populated values keep
+    /// their checked types. No element representation is invented when both operands are still open.
+    pub(super) fn adopt_partner_type_for_empty_collection_operand(
         &mut self,
         operand: &Spanned<Expr>,
         operand_ty: ResolvedType,
         partner_ty: &ResolvedType,
     ) -> ResolvedType {
-        if !is_empty_list_literal(&operand.node) {
+        let kind = self.empty_collection_operand_kind(operand);
+        let ResolvedType::Generic(name, arguments) = partner_ty else {
             return operand_ty;
+        };
+        if kind.is_some()
+            && kind == collection_type_id(name)
+            && arguments
+                .iter()
+                .all(|ty| self.collection_operand_context_is_determined(ty))
+        {
+            self.check_expr_with_expected(operand, Some(partner_ty))
+        } else {
+            operand_ty
         }
-        match runtime_list_elem_type(partner_ty) {
-            Some(elem_ty) if !matches!(elem_ty, ResolvedType::Unknown) => {
-                self.check_expr_with_expected(operand, Some(partner_ty))
+    }
+
+    /// Identify an empty literal or a checker-selected empty constructor, looking through parentheses.
+    fn empty_collection_operand_kind(&self, operand: &Spanned<Expr>) -> Option<CollectionTypeId> {
+        match &operand.node {
+            Expr::Paren(inner) => self.empty_collection_operand_kind(inner),
+            Expr::List(items) if items.is_empty() => Some(CollectionTypeId::List),
+            Expr::Dict(items) if items.is_empty() => Some(CollectionTypeId::Dict),
+            Expr::Set(items) if items.is_empty() => Some(CollectionTypeId::Set),
+            Expr::Call(_, _, args) if args.is_empty() => self.type_info.resolved_collection_constructor(operand.span),
+            _ => None,
+        }
+    }
+
+    /// An active declaration binder determines native storage on instantiation, even inside another collection.
+    fn collection_operand_context_is_determined(&self, ty: &ResolvedType) -> bool {
+        if self.active_type_param_name(ty).is_some() {
+            return true;
+        }
+        match ty {
+            ResolvedType::Generic(_, items) | ResolvedType::Tuple(items) => items
+                .iter()
+                .all(|item| self.collection_operand_context_is_determined(item)),
+            ResolvedType::Ref(inner)
+            | ResolvedType::RefMut(inner)
+            | ResolvedType::FrozenList(inner)
+            | ResolvedType::FrozenSet(inner)
+            | ResolvedType::TypeToken(inner) => self.collection_operand_context_is_determined(inner),
+            ResolvedType::FrozenDict(key, value) => {
+                self.collection_operand_context_is_determined(key)
+                    && self.collection_operand_context_is_determined(value)
             }
-            _ => operand_ty,
+            ResolvedType::Function(parameters, result) => {
+                parameters
+                    .iter()
+                    .all(|parameter| self.collection_operand_context_is_determined(&parameter.ty))
+                    && self.collection_operand_context_is_determined(result)
+            }
+            _ => self.body_ir_requirement_is_closed(ty),
         }
     }
 
@@ -303,6 +342,10 @@ impl TypeChecker {
         };
         if let Some(never) = Self::never_after_operands(evaluated.into_iter().flatten()) {
             return never;
+        }
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            self.require_truth_value(&left_ty, left, left.span);
+            self.require_truth_value(&right_ty, right, right.span);
         }
 
         match op {
@@ -460,17 +503,14 @@ impl TypeChecker {
         right_ty: &ResolvedType,
         span: Span,
     ) -> Option<ResolvedType> {
-        if !matches!(op, BinaryOp::Add)
-            || !is_runtime_list(left_ty)
-            || !is_runtime_list(right_ty)
-            || !self.types_compatible(left_ty, right_ty)
-        {
+        if !matches!(op, BinaryOp::Add) {
             return None;
         }
-        if let Some(element) = runtime_list_elem_type(left_ty)
-            && !self.is_copy_type(element)
-            && !self.is_clone_type(element)
-        {
+        let element = Self::list_element_type(left_ty)?;
+        if Self::list_element_type(right_ty).is_none() || !self.types_compatible(left_ty, right_ty) {
+            return None;
+        }
+        if !self.is_copy_type(element) && !self.is_clone_type(element) {
             self.errors
                 .push(errors::list_concat_requires_clone(&self.diagnostic_type(element), span));
             return Some(ResolvedType::Unknown);
@@ -599,11 +639,27 @@ impl TypeChecker {
     ) -> ResolvedType {
         let (left, left_ty) = left;
         let (right, right_ty) = right;
-        let left_ty = self.adopt_partner_type_for_empty_list_operand(left, left_ty, &right_ty);
-        let right_ty = self.adopt_partner_type_for_empty_list_operand(right, right_ty, &left_ty);
+        let left_ty = self.adopt_partner_type_for_empty_collection_operand(left, left_ty, &right_ty);
+        let right_ty = self.adopt_partner_type_for_empty_collection_operand(right, right_ty, &left_ty);
         let left_ty = self.adopt_partner_type_for_open_result_constructor_operand(left, left_ty, &right_ty);
         let right_ty = self.adopt_partner_type_for_open_result_constructor_operand(right, right_ty, &left_ty);
         let equality = matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+        if equality
+            && let Some(kind) = self.empty_collection_operand_kind(left)
+            && self.empty_collection_operand_kind(right) == Some(kind)
+            && !self.collection_operand_context_is_determined(&left_ty)
+            && !self.collection_operand_context_is_determined(&right_ty)
+        {
+            self.errors.push(
+                crate::diagnostics::CompileError::type_error(
+                    "Empty collection comparison needs a concrete element or entry type".to_string(),
+                    span,
+                )
+                .with_hint("Bind one operand to a local with an explicit list[T], set[T], or dict[K, V] annotation"),
+            );
+            return ResolvedType::Unknown;
+        }
+
         // A written None does not provide a payload comparison, regardless of which side holds the option.
         let none_on_left = equality && right_ty.option_inner_type().is_some() && is_none_literal(&left.node);
         let none_on_right = equality && left_ty.option_inner_type().is_some() && is_none_literal(&right.node);
@@ -731,7 +787,7 @@ impl TypeChecker {
             if !text_probe_for_text_member && self.types_compatible(&left_ty, member_ty) {
                 // A numeric probe of a narrower type is widened to the member type where it is lowered.
                 self.record_read_destination_if_compatible(left.span, &left_ty, member_ty);
-                self.refuse_operator_only_comparison(
+                self.refuse_operation_without_comparison(
                     member_ty,
                     incan_lang::lang::derives::DeriveId::PartialEq,
                     &op.to_string(),

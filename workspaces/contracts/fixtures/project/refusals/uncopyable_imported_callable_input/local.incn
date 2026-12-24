@@ -7,4 +7,4 @@ pub def take(value: Reading) -> bool:
     return consume(value)
 
 def main() -> None:
-    callback: (Borrowed[Reading]) -> bool = take
+    callback: Callable[(Borrowed[Reading]) -> bool] = take

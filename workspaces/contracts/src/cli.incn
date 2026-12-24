@@ -4,12 +4,15 @@ from std.fs import Path
 from std.json import parse
 from compare import compare
 from header import Header
+from plan_comparison import PlanLocks
 from run import Outcome, invoke, surface, trace_file, trace_lines, traced_setting
 from workers import Invocation, invoke_many
 from files import io_result, make_directory, string_of
 
 
-pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+pub def compare_cli(
+    incan: str, project: Path, header: Header, mut locks: BorrowedMut[PlanLocks], launch: list[str] = [],
+) -> Result[list[str], str]:
     """
     Return the expectations broken by each command, identifying the invocation beside every failure.
 
@@ -27,15 +30,16 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
         # 1. Each command runs afresh with its own streams and status; under `trace-invariant:` it first runs traced.
         name, arguments = surface(words(command))
         mut traced: Option[Outcome] = None
+        locks.observe(index, arguments, project)
         channel = project.joinpath("target").joinpath("trace-invariant").joinpath(str(index))
         index += 1
         if header.trace_invariant:
             make_directory(channel)?
-            environment = header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
+            environment = launch + header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
             traced = Some(invoke(incan, arguments, project, environment, name)?)
         before = trace_lines(trace_file(project))
         # Under `trace-invariant:` the comparison run has tracing off.
-        mut plain = settings(project, header)?
+        mut plain = launch + settings(project, header)?
         if header.trace_invariant:
             plain.append("INCAN_ENGINE_TRACE=")
         outcome = invoke(incan, arguments, project, plain, name)?
@@ -51,7 +55,7 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
             if expected not in added:
                 failures.append(f"{shown(command)}: Oven's trace does not contain `{expected}`")
     # 4. Concurrent commands start at once, each in its own process.
-    failures = failures + concurrent(incan, project, header)?
+    failures = failures + concurrent(incan, project, header, locks, index, launch)?
     # 5. Work that must happen once across every command, concurrent ones included.
     traced = since(start, trace_lines(trace_file(project)))
     for expected in header.items("expect-trace-at-most-once"):
@@ -61,7 +65,9 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
     return Ok(failures)
 
 
-def concurrent(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+def concurrent(
+    incan: str, project: Path, header: Header, mut locks: BorrowedMut[PlanLocks], first: int, launch: list[str],
+) -> Result[list[str], str]:
     """Run every `cli-concurrent:` command at the same time and compare each outcome."""
     commands = header.items("cli-concurrent")
     if len(commands) == 0:
@@ -69,13 +75,14 @@ def concurrent(incan: str, project: Path, header: Header) -> Result[list[str], s
     mut requests: list[Invocation] = []
     for index in range(len(commands)):
         name, arguments = surface(words(commands[index]))
+        locks.observe(first + index, arguments, project)
         requests.append(
             Invocation(
                 program=incan,
                 arguments=arguments,
                 project=project,
                 selector=None,
-                environment=settings(project, header)?,
+                environment=launch + settings(project, header)?,
                 capture=f"-concurrent-{index}",
                 arg0=name,
             ),
@@ -133,9 +140,9 @@ def trace_invariance(traced: Outcome, plain: Outcome, channel: Path) -> Result[l
     """
     mut failures: list[str] = []
     if traced.stdout != plain.stdout:
-        failures.append(f"tracing changed stdout: traced `{traced.stdout}`, untraced `{plain.stdout}`")
+        failures.append("tracing changed stdout")
     if traced.stderr != plain.stderr:
-        failures.append(f"tracing changed stderr: traced `{traced.stderr}`, untraced `{plain.stderr}`")
+        failures.append("tracing changed stderr")
     if traced.code != plain.code:
         failures.append(f"tracing changed the exit status: traced {traced.exit_text()}, untraced {plain.exit_text()}")
     mut reasoned = false

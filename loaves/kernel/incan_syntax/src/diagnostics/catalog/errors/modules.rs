@@ -78,33 +78,6 @@ pub fn python_import_unsupported(package: &str, span: Span) -> CompileError {
     .with_hint("Import an Incan module (`import pkg`, `from pub::pkg import item`) or a Rust crate (`from rust::crate import item`)")
 }
 
-/// A known SDK provider owns this module, but the project did not enable its component.
-pub fn sdk_component_disabled(module: &str, component: &str, span: Span) -> CompileError {
-    CompileError::new(
-        format!(
-            "`{module}` is provided by SDK component `{component}`, but that component is disabled for this project"
-        ),
-        span,
-    )
-    .with_stable_code("INCAN-I0101")
-    .with_hint(format!(
-        "Add `{component}` to `[sdk].components` or select a profile that includes it"
-    ))
-}
-
-/// A project-enabled SDK component is known but absent from the active installation.
-pub fn sdk_component_unavailable(module: &str, component: &str, sdk_identity: &str, span: Span) -> CompileError {
-    CompileError::new(
-        format!("`{module}` requires SDK component `{component}`, but that component is unavailable"),
-        span,
-    )
-    .with_stable_code("INCAN-I0102")
-    .with_note(format!("Active SDK: {sdk_identity}"))
-    .with_hint(format!(
-        "Install an SDK distribution containing `{component}`; compilation will not download it automatically"
-    ))
-}
-
 /// Import path `std.<module>` is known, but the requested item is not part of that stdlib module's public surface.
 pub fn stdlib_import_not_exported(name: &str, module: &str, span: Span) -> CompileError {
     CompileError::new(
@@ -118,7 +91,7 @@ pub fn stdlib_import_not_exported(name: &str, module: &str, span: Span) -> Compi
 /// An item of `from std import …` names something other than a standard-library submodule.
 ///
 /// The standard-library root binds its submodules (`from std import toml`) and nothing else. The traits the root's own
-/// source imports (`Debug`, `Eq`, `Clone`, `From`, `Add`, `Error`, `Index`, `Callable1`, …) are not members of the
+/// source imports (`Debug`, `Eq`, `Clone`, `From`, `Add`, `Error`, `Index`, `Callable`, …) are not members of the
 /// root: each is declared in a `std.*` module, which `declaring_module` names when the compiler knows it. Without one,
 /// the hint lists the modules the root does bind.
 pub fn std_root_member_not_exported(name: &str, declaring_module: Option<&str>, span: Span) -> CompileError {

@@ -14,8 +14,8 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::{
     CallableParam, CapabilityInfo, CapabilityRequirement, ClassInfo, EnumInfo, FieldInfo, FunctionInfo,
     FunctionOverloadInfo, MethodInfo, MethodScope, ModelInfo, NewtypeInfo, NewtypePrimitiveConstraint, PropertyInfo,
-    ResolvedType, StaticInfo, Symbol, SymbolId, SymbolKind, TraitInfo, TypeBoundInfo, TypeInfo, ValueEnumBacking,
-    ValueEnumInfo, ValueEnumValue, VariableInfo, VariantInfo, overloaded_function_emitted_name,
+    ResolvedType, ScopeKind, StaticInfo, Symbol, SymbolId, SymbolKind, TraitInfo, TypeBoundInfo, TypeInfo,
+    ValueEnumBacking, ValueEnumInfo, ValueEnumValue, VariableInfo, VariantInfo, overloaded_function_emitted_name,
 };
 use crate::typechecker::helpers::freeze_const_type;
 use incan_lang::lang::decorators::{self as core_decorators, DecoratorId};
@@ -27,8 +27,9 @@ use super::{
 };
 
 mod aliases_and_partials;
+mod callable_results;
 pub(super) mod decl_helpers;
-mod declaration_scopes;
+pub(super) mod declaration_scopes;
 pub(super) mod decorators;
 mod forward_references;
 mod functions;
@@ -101,7 +102,7 @@ pub(in crate::typechecker) type PartialCallableSignature = (
 );
 
 /// Extract constrained-primitive predicates from a newtype underlying annotation.
-fn newtype_constraints(ty: &Type) -> Vec<NewtypePrimitiveConstraint> {
+fn newtype_constraints(ty: &Type, check_known_values: bool) -> Vec<NewtypePrimitiveConstraint> {
     let Type::ConstrainedPrimitive(_, constraints) = ty else {
         return Vec::new();
     };
@@ -111,6 +112,7 @@ fn newtype_constraints(ty: &Type) -> Vec<NewtypePrimitiveConstraint> {
             key: constraint.node.key,
             value: constraint.node.value.value,
             repr: constraint.node.value.repr.clone(),
+            check_known_values,
         })
         .collect()
 }

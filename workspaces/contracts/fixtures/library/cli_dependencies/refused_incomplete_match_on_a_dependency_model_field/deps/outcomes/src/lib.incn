@@ -1,0 +1,5 @@
+"""Failure kinds and the record that carries one."""
+
+import failures
+import failures.kinds
+import failures.records

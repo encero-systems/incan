@@ -1,5 +1,6 @@
-# behavior: a consumer that omits an argument whose dependency default calls a builtin is refused at check time for the missing argument
-# expect-diagnostic: INCAN-T0001
+# behavior: A consumer omits an argument whose default calls a builtin in its dependency's declaration frame
+# expect-stdout:
+#   3
 
 from pub::shapes import absolute
 

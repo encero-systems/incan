@@ -97,7 +97,8 @@ def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValu
 
 pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, str]:
     """
-    A library built by the records engine with `--codegraph` publishes its checked graph and callable ownership.
+    A library built by the records engine with `--codegraph` publishes its checked registry values and callable
+    ownership. The portable artifact needs the registry's closed types even when an option value is absent.
     A declared Rust-only alias that the source never imports leaves its checked API unchanged.
     """
     scratch = scratch_directory()?
@@ -108,7 +109,34 @@ pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, 
     nominal = "\npub model RetainedInline:\n    pub value: int\n"
     write(project.joinpath("src/lib.incn"), scalar + nominal)?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    store = scratch.path().joinpath("store")
+    build_library_graph(binary, project, scratch.path().joinpath("store"), "graphlib")?
+    verify_typed_callable_owner(project)?
+    verify_registry_graph_export(binary, scratch.path())?
+    return verify_unused_rust_metadata(binary, scratch.path().joinpath("unused-rust"))
+
+
+def verify_registry_graph_export(binary: str, scratch: Path) -> Result[None, str]:
+    """Build a graph whose absent option requires the checked registry owner's description."""
+    project = scratch.joinpath("registrygraph")
+    io_result(project.joinpath("src").mkdir(true, true))?
+    write(project.joinpath("loaf.toml"), "[project]\nname = \"registrygraph\"\nversion = \"0.1.0\"\n")?
+    write(project.joinpath("src/lib.incn"), """from std.registry import Registry, SubjectKind, describe
+
+@derive(Descriptor)
+pub model HelperDescription:
+    pub count: Option[int]
+
+pub static helpers: Registry[str, HelperDescription] = Registry.define(subjects=[SubjectKind.Function])
+
+@describe(helpers, "helper", HelperDescription(count=None))
+pub def helper() -> int:
+    return 7
+""")?
+    return build_library_graph(binary, project, scratch.joinpath("registry-store"), "registrygraph")
+
+
+def build_library_graph(binary: str, project: Path, store: Path, package: str) -> Result[None, str]:
+    """Require ordinary library publication to leave a portable graph in the public output directory."""
     outcome = Command
         .new(binary)
         .current_dir(project.0)
@@ -116,15 +144,14 @@ pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, 
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?
+    stop_example_engine(binary, store)?
     output = from_utf8(outcome.stdout).map_err((error) => str(error))?
     errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
     if not outcome.status.success():
         return Err(f"library graph build: status={outcome.status.code()} stdout={output} stderr={errors}")
-    graph = project.joinpath("target/incan/loaves/graphlib/debug/graphlib.incngraph")
+    graph = project.joinpath(f"target/incan/loaves/{package}/debug/{package}.incngraph")
     assert graph.is_file(), f"no graph at {graph.0}; stderr={errors}"
-    stop_example_engine(binary, store)?
-    verify_typed_callable_owner(project)?
-    return verify_unused_rust_metadata(binary, scratch.path().joinpath("unused-rust"))
+    return Ok(None)
 
 
 def verify_unused_rust_metadata(binary: str, project: Path) -> Result[None, str]:

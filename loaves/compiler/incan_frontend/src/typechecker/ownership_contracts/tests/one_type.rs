@@ -7,8 +7,10 @@ use super::{
 };
 use std::sync::Arc;
 
+use crate::loaf_index::LoafIndex;
+
 /// Parse one module's source.
-fn parsed(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
+pub(super) fn parsed(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
 }
@@ -26,11 +28,32 @@ fn consumer_errors(
 }
 
 /// Check both authentic dependency routes while retaining their complete source-flow facts for ownership tests.
-pub(super) fn consumer_checkers(
+pub(in crate::typechecker) fn consumer_checkers(
     provider: &str,
     consumer: &str,
 ) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
-    consumer_checkers_with_package_path(provider, consumer, None, vec!["views".to_string()])
+    consumer_checkers_with_facts(
+        provider,
+        consumer,
+        [LoafIndex::default().into(), LoafIndex::default().into()],
+    )
+}
+
+/// Check both dependency routes with the Rust facts of each route's modules: `collected` for the consumer that collects
+/// the provider from source, and `declaring` for the provider that seals its interface. The consumer of a sealed
+/// interface gets no facts, so it can only answer from the interface.
+pub(in crate::typechecker) fn consumer_checkers_with_facts(
+    provider: &str,
+    consumer: &str,
+    [collected, declaring]: [Arc<LoafIndex>; 2],
+) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
+    checkers(
+        provider,
+        consumer,
+        None,
+        vec!["views".to_string()],
+        [collected, declaring],
+    )
 }
 
 /// Check both dependency routes inside one real package, so imported sibling-module identities remain Package.
@@ -48,16 +71,35 @@ fn consumer_checkers_with_package_path(
     package: Option<&str>,
     path: Vec<String>,
 ) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
+    checkers(
+        provider,
+        consumer,
+        package,
+        path,
+        [LoafIndex::default().into(), LoafIndex::default().into()],
+    )
+}
+
+/// Check the consumer against the provider's source and against its sealed interface.
+fn checkers(
+    provider: &str,
+    consumer: &str,
+    package: Option<&str>,
+    path: Vec<String>,
+    [collected_facts, declaring_facts]: [Arc<LoafIndex>; 2],
+) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
     let provider_program = parsed(provider)?;
     let consumer_program = parsed(consumer)?;
     let dependencies = [("views", &provider_program)];
     let mut collected = TypeChecker::default();
+    collected.set_loaves(collected_facts);
     collected.set_current_package_identity(package.map(str::to_owned));
     collected.register_dependency_module_path_segments("views", path.clone());
     if let Err(errors) = collected.check_test_program_with_imports(&consumer_program, &dependencies) {
         collected.errors = errors;
     }
     let mut builder = TypeChecker::default();
+    builder.set_loaves(declaring_facts);
     builder.set_current_package_identity(package.map(str::to_owned));
     builder.set_current_module_path(Some(path.clone()));
     builder
@@ -75,18 +117,16 @@ fn consumer_checkers_with_package_path(
     Ok(vec![("collected", collected), ("sealed", sealed)])
 }
 
-/// Only the canonical `incan_stdlib_system::fs::path::Path.joinpath` call returns an independently owned lexical
-/// value without an explicit `Owned` source signature. Same-spelled package methods, a different receiver nominal,
-/// and a changed result nominal must retain the ordinary dependency refusal.
+/// The standard path method keeps its canonical identity. Ordinary methods with closed result types can also
+/// return storage for a later invocation, including through either imported declaration route.
 #[test]
-fn standard_path_joinpath_independent_result_requires_exact_canonical_surface() -> Result<(), Box<dyn std::error::Error>>
-{
+fn path_and_source_method_results_supply_temporary_receivers() -> Result<(), Box<dyn std::error::Error>> {
     let path_module = vec!["fs".to_string(), "path".to_string()];
     let provider = "pub type Path = newtype str:\n    pub def joinpath(self, segment: str) -> Path:\n        return Path(self.0 + segment)\n";
     let consumer = "from views import Path\n\ndef owned_child(root: Borrowed[Path]) -> Owned[Path]:\n    return root.joinpath(\"/\").joinpath(\"owned\")\n";
     let receiver_spans = joinpath_receiver_spans(consumer)?;
     for (route, checker) in
-        consumer_checkers_with_package_path(provider, consumer, Some("incan_stdlib_system"), path_module.clone())?
+        consumer_checkers_with_package_path(provider, consumer, Some("std/system"), path_module.clone())?
     {
         let (owner, flow) = checker
             .type_info
@@ -123,7 +163,7 @@ fn standard_path_joinpath_independent_result_requires_exact_canonical_surface() 
         }
         assert!(checker.errors.is_empty(), "{route}: {:?}", checker.errors);
     }
-    assert_lookalike_joinpaths_are_refused(provider, consumer, path_module)
+    assert_ordinary_joinpath_temporaries(provider, consumer, path_module)
 }
 
 /// The two `joinpath` calls of `owned_child`'s return, each paired with its receiver's span: the outer call's
@@ -166,7 +206,7 @@ fn assert_canonical_joinpath_selection(
     assert!(
         matches!(&call.callee.origin,
             incan_semantics_core::SymbolOrigin::Package { library, module_path }
-                if library == "incan_stdlib_system"
+                if library == "std/system"
                     && module_path.iter().map(String::as_str).eq(["fs", "path"])),
         "{route}: {:?}",
         call.callee
@@ -247,7 +287,7 @@ fn assert_joinpath_identities_agree(
     assert!(
         matches!(&result_identity.origin,
             incan_semantics_core::SymbolOrigin::Package { library, module_path }
-                if library == "incan_stdlib_system"
+                if library == "std/system"
                     && module_path.iter().map(String::as_str).eq(["fs", "path"])),
         "{route}: {result_identity:?}"
     );
@@ -295,9 +335,8 @@ fn assert_joinpath_identities_agree(
     Ok(())
 }
 
-/// A same-spelled `joinpath` in another package, on a different receiver nominal, or with a changed result nominal
-/// keeps the ordinary dependency refusal.
-fn assert_lookalike_joinpaths_are_refused(
+/// Check ordinary temporary receivers across package, owner and result type changes.
+fn assert_ordinary_joinpath_temporaries(
     provider: &str,
     consumer: &str,
     path_module: Vec<String>,
@@ -305,28 +344,15 @@ fn assert_lookalike_joinpaths_are_refused(
     let wrong_package =
         consumer_checkers_with_package_path(provider, consumer, Some("lookalike_system"), path_module.clone())?;
     for (route, checker) in wrong_package {
-        assert_unavailable_reason(
-            route,
-            &checker,
-            "owned_child",
-            "temporary argument needs retained dependency facts",
-        )?;
+        assert_joinpath_temporary(route, &checker)?;
     }
 
     let other_provider = "pub type Other = newtype str:\n    pub def joinpath(self, segment: str) -> Other:\n        return Other(self.0 + segment)\n";
     let other_consumer = "from views import Other\n\ndef owned_child(root: Borrowed[Other]) -> Owned[Other]:\n    return root.joinpath(\"/\").joinpath(\"owned\")\n";
-    for (route, checker) in consumer_checkers_with_package_path(
-        other_provider,
-        other_consumer,
-        Some("incan_stdlib_system"),
-        path_module.clone(),
-    )? {
-        assert_unavailable_reason(
-            route,
-            &checker,
-            "owned_child",
-            "temporary argument needs retained dependency facts",
-        )?;
+    for (route, checker) in
+        consumer_checkers_with_package_path(other_provider, other_consumer, Some("std/system"), path_module.clone())?
+    {
+        assert_joinpath_temporary(route, &checker)?;
     }
 
     let changed_result_provider = "pub type Branch = newtype str:\n    pub def joinpath(self, segment: str) -> Branch:\n        return Branch(self.0 + segment)\n\npub type Path = newtype str:\n    pub def joinpath(self, segment: str) -> Branch:\n        return Branch(self.0 + segment)\n";
@@ -334,15 +360,10 @@ fn assert_lookalike_joinpaths_are_refused(
     for (route, checker) in consumer_checkers_with_package_path(
         changed_result_provider,
         changed_result_consumer,
-        Some("incan_stdlib_system"),
+        Some("std/system"),
         path_module,
     )? {
-        assert_unavailable_reason(
-            route,
-            &checker,
-            "owned_child",
-            "temporary argument needs retained dependency facts",
-        )?;
+        assert_joinpath_temporary(route, &checker)?;
     }
     Ok(())
 }
@@ -377,7 +398,7 @@ fn standard_path_wrapped_slot_survives_the_complete_value_lifecycle() -> Result<
     for (route, mut checker) in consumer_checkers_with_package_path(
         provider,
         consumer,
-        Some("incan_stdlib_system"),
+        Some("std/system"),
         vec!["fs".to_string(), "path".to_string()],
     )? {
         assert_no_lifecycle_refusals(route, &checker, &expected)?;
@@ -424,7 +445,7 @@ fn standard_path_wrapped_slot_survives_the_complete_value_lifecycle() -> Result<
             assert!(
                 matches!(&identity.origin,
                     incan_semantics_core::SymbolOrigin::Package { library, module_path }
-                        if library == "incan_stdlib_system"
+                        if library == "std/system"
                             && module_path.iter().map(String::as_str).eq(["fs", "path"])),
                 "{route}: {identity:?}"
             );
@@ -495,8 +516,9 @@ fn assert_tampered_stored_identity_is_refused(
     let crate::ast::Declaration::Function(function) = &declaration.node else {
         return Err("stored_path is not a function".into());
     };
-    let unavailable = source::build(checker, CallableSource::Function(function), declaration.span, owner)
-        .expect_err("tampered wrapped-slot identity retained source-flow authority");
+    let Err(unavailable) = source::build(checker, CallableSource::Function(function), declaration.span, owner) else {
+        return Err(format!("{route}: accepted a tampered wrapped-slot identity").into());
+    };
     assert_eq!(unavailable.reason, "field lacks a checked stored identity", "{route}");
     assert_eq!(
         consumer.get(unavailable.span.start..unavailable.span.end),
@@ -506,25 +528,30 @@ fn assert_tampered_stored_identity_is_refused(
     Ok(())
 }
 
-/// Require one named callable to remain on the expected source-flow refusal route.
-fn assert_unavailable_reason(
-    route: &str,
-    checker: &TypeChecker,
-    callable: &str,
-    expected: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// Confirm that a closed method result supplies its own temporary loan without retaining a receiver dependency.
+fn assert_joinpath_temporary(route: &str, checker: &TypeChecker) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(checker.errors.is_empty(), "{route}: {:?}", checker.errors);
     let state = checker
         .type_info
         .protocols
         .explicit_input_flow
         .iter()
-        .find(|(owner, _)| owner.declaration_name == callable)
+        .find(|(owner, _)| owner.declaration_name == "owned_child")
         .map(|(_, state)| state)
-        .ok_or_else(|| format!("{route}: missing {callable} flow"))?;
-    let InputFlow::Unavailable(unavailable) = state else {
-        return Err(format!("{route}: {callable} unexpectedly acquired checked flow: {state:?}").into());
+        .ok_or_else(|| format!("{route}: missing owned_child flow"))?;
+    let InputFlow::Checked { graph, .. } = state else {
+        return Err(format!("{route}: owned_child was refused: {state:?}").into());
     };
-    assert_eq!(unavailable.reason, expected, "{route}");
+    assert_eq!(graph.invocations.len(), 2, "{route}");
+    assert!(
+        graph.invocations.values().any(|invocation| {
+            invocation.receiver_dependencies.is_empty()
+                && invocation
+                    .receiver
+                    .is_some_and(|loan| matches!(graph.loans[loan.0].source.root, flow::Root::Temporary { .. }))
+        }),
+        "{route}: missing independent temporary receiver"
+    );
     Ok(())
 }
 
@@ -833,7 +860,7 @@ fn imported_explicit_input_takes_its_value_type() -> Result<(), Box<dyn std::err
 /// iteration and comparison act as on that value (shape B2).
 #[test]
 fn imported_explicit_result_reads_as_its_value_type() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model Entry:\n    pub name: str\n    pub count: int\n\n    pub def label(self) -> str:\n        return self.name\n\npub def borrowed_table[T](values: Borrowed[list[T]]) -> Borrowed[list[T]] from values:\n    return values\n";
+    let provider = "@derive(Eq)\npub model Entry:\n    pub name: str\n    pub count: int\n\n    pub def label(self) -> str:\n        return self.name\n\npub def borrowed_table[T](values: Borrowed[list[T]]) -> Borrowed[list[T]] from values:\n    return values\n";
     let consumer = "from views import Entry, borrowed_table\n\ndef main() -> int:\n    entries = [Entry(name=\"a\", count=1)]\n    table = borrowed_table(entries)\n    mut total = len(table)\n    for entry in table:\n        total += entry.count\n    if table[0].label() == \"a\" and table == entries:\n        total += table[0].count\n    return total\n";
     for (route, errors) in consumer_errors(provider, consumer)? {
         assert!(errors.is_empty(), "{route}: {errors:?}");
@@ -874,7 +901,7 @@ fn native_reference_is_an_explicit_view_value() -> Result<(), Box<dyn std::error
 /// two callable types are one type (shape C). An owned parameter still differs from a borrowed one.
 #[test]
 fn explicit_view_parameters_are_native_reference_parameters() -> Result<(), Box<dyn std::error::Error>> {
-    let declarations = "def compare(left: Borrowed[float], right: Borrowed[float]) -> int:\n    return 0\n\ndef owned(left: Owned[float], right: Owned[float]) -> int:\n    return 0\n\ndef apply(order: (&float, &float) -> int) -> int:\n    return 0\n\n";
+    let declarations = "def compare(left: Borrowed[float], right: Borrowed[float]) -> int:\n    return 0\n\ndef owned(left: Owned[float], right: Owned[float]) -> int:\n    return 0\n\ndef apply(order: Callable[(&float, &float) -> int]) -> int:\n    return 0\n\n";
     let admitted = format!("{declarations}def main() -> int:\n    return apply(compare)\n");
     let checker = checked(&admitted)?;
     let mismatches: Vec<_> = checker
@@ -919,4 +946,152 @@ fn property_view_result_reads_as_its_value_type() -> Result<(), Box<dyn std::err
         .collect();
     assert!(reads.is_empty(), "{reads:?}");
     Ok(())
+}
+
+/// Replace a checked storage layout without replacing its source spelling. Both positive and negative prior answers
+/// must follow the selected declaration. A sibling layout can change under its checked module identity too.
+#[test]
+fn borrow_layout_cache_matches_the_active_storage_revision() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::symbols::{SymbolKind, TypeInfo};
+    use incan_lang::lang::types::ownership::OwnershipMode;
+
+    let mut checker = checked("type Packet = newtype int\n")?;
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let name = ResolvedType::Named("Packet".into());
+    let borrowed = ResolvedType::Generic(OwnershipMode::Borrowed.as_str().into(), vec![ResolvedType::Int]);
+    assert!(checker.type_holds_borrow(&borrowed));
+    assert!(!checker.type_holds_borrow(&name));
+    assert!(!checker.type_holds_borrow(&name));
+
+    let id = checker.symbols.lookup("Packet").ok_or("missing checked Packet")?;
+    {
+        let symbol = checker.symbols.get_mut(id).ok_or("missing Packet symbol")?;
+        let SymbolKind::Type(TypeInfo::Newtype(layout)) = &mut symbol.kind else {
+            return Err("Packet has no newtype layout".into());
+        };
+        layout.underlying = borrowed;
+        layout.stored_borrows = None;
+    }
+    assert!(checker.type_holds_borrow(&name));
+    let owned_layout = {
+        let symbol = checker.symbols.get_mut(id).ok_or("missing Packet symbol")?;
+        let SymbolKind::Type(TypeInfo::Newtype(layout)) = &mut symbol.kind else {
+            return Err("Packet has no newtype layout".into());
+        };
+        let owned_layout = TypeInfo::Newtype(layout.clone());
+        layout.underlying = ResolvedType::Int;
+        layout.stored_borrows = None;
+        owned_layout
+    };
+    assert!(!checker.type_holds_borrow(&name));
+    let module = vec!["other".into()];
+    checker.register_dependency_module_path_segments("other", module.clone());
+    let remote = ResolvedType::Named(crate::symbols::module_qualified_nominal_name(&module, "Packet"));
+    let symbols = [("Packet".into(), SymbolKind::Type(owned_layout))]
+        .into_iter()
+        .collect();
+    checker
+        .dependency_direct_member_symbols
+        .insert("other".into(), Arc::new(symbols));
+    assert!(checker.type_holds_borrow(&remote));
+    let local = checker
+        .lookup_type_info("Packet")
+        .ok_or("missing owned Packet")?
+        .clone();
+    let symbols = [("Packet".into(), SymbolKind::Type(local))].into_iter().collect();
+    checker
+        .dependency_direct_member_symbols
+        .insert("other".into(), Arc::new(symbols));
+    assert!(!checker.type_holds_borrow(&remote));
+    Ok(())
+}
+
+/// The stable codes of a checker's errors, in the order it reported them.
+pub(super) fn error_codes(checker: &TypeChecker) -> Vec<Option<&'static str>> {
+    checker.errors.iter().map(|error| error.stable_code()).collect()
+}
+
+/// A view type that a signature brings into a module keeps its loan there, whether or not the module imports the type:
+/// each caller sees what a caller in the declaring module sees.
+#[test]
+fn imported_signatures_keep_the_loans_of_their_view_types() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = r#"pub class Reader:
+    pub values: list[int]
+
+pub class Selection:
+    pub reader: Borrowed[Reader]
+
+pub class Pair:
+    pub first: Selection
+
+pub def select(reader: Borrowed[Reader]) -> Selection from reader:
+    return Selection(reader=reader)
+
+pub def pair(reader: Borrowed[Reader]) -> Pair from reader:
+    return Pair(first=Selection(reader=reader))
+
+pub def consume(reader: Owned[Reader]) -> int:
+    return len(reader.values)
+
+pub def size(selection: Borrowed[Selection]) -> int:
+    return len(selection.reader.values)
+
+pub def same[T](value: T) -> T:
+    return value
+"#;
+    let moved_while_borrowed = [Some("INCAN-T0126"), Some("INCAN-T0126")];
+    let selected = "    reader = Reader(values=[1])\n    selection = select(reader)\n";
+    let cases: [(&str, String, &[Option<&str>]); 4] = [
+        (
+            "a generic call returns its view",
+            format!("{selected}    kept = same(selection)\n    gone = consume(reader)\n    return gone + size(kept)\n"),
+            &moved_while_borrowed,
+        ),
+        (
+            "the caller's own generic call returns its view",
+            format!("{selected}    kept = echo(selection)\n    gone = consume(reader)\n    return gone + size(kept)\n"),
+            &moved_while_borrowed,
+        ),
+        (
+            "a field of a call's result is a view",
+            "    reader = Reader(values=[1])\n    kept = pair(reader).first\n    gone = consume(reader)\n    return gone + size(kept)\n".into(),
+            &moved_while_borrowed,
+        ),
+        (
+            "the last use of a view precedes the move",
+            format!("{selected}    kept = same(selection)\n    seen = size(kept)\n    return seen + consume(reader)\n"),
+            &[],
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let caller = format!("def echo[T](value: T) -> T:\n    return value\n\ndef main() -> int:\n{body}");
+        let mut declaring = TypeChecker::default();
+        if let Err(errors) = declaring.check_test_program(&parsed(&format!("{provider}\n{caller}"))?) {
+            declaring.errors = errors;
+        }
+        assert_eq!(error_codes(&declaring), expected, "{name}: in the declaring module");
+        for types in ["Pair, Reader, Selection", "Reader"] {
+            let consumer = format!("from views import {types}, consume, pair, same, select, size\n\n{caller}");
+            for (route, checker) in consumer_checkers(provider, &consumer)? {
+                assert_eq!(error_codes(&checker), expected, "{name}: {route}, importing {types}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A declaration whose layout the checker doesn't have can store a borrow; a type parameter's spelling is none.
+#[test]
+fn a_declaration_without_a_layout_may_hold_a_borrow() {
+    let checker = TypeChecker::default();
+    for unknown in [
+        "__incan_carrier_class_5_7669657773_9_53656c656374696f6e",
+        "pub::views::Selection",
+    ] {
+        assert!(
+            checker.type_holds_borrow(&ResolvedType::Named(unknown.into())),
+            "{unknown}"
+        );
+    }
+    assert!(!checker.type_holds_borrow(&ResolvedType::Named("T".into())));
 }

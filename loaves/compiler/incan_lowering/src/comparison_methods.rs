@@ -2,6 +2,7 @@
 
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{
@@ -32,7 +33,7 @@ pub fn standard_comparison_slot(identity: &CanonicalSymbolId, name: &str) -> boo
     match &identity.origin {
         SymbolOrigin::Module(path) => path.iter().map(String::as_str).eq(["std", "derives", "comparison"]),
         SymbolOrigin::Package { library, module_path } => {
-            library == "incan_stdlib_primitives" && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
+            library == STDLIB_PRIMITIVES_LOAF && module_path.iter().map(String::as_str).eq(["derives", "comparison"])
         }
         _ => false,
     }
@@ -139,7 +140,7 @@ fn comparison_symbols(
     if witness.is_some_and(|witness| witness != equality) {
         return Err("unsupported Body IR mismatched native equality witness".into());
     }
-    let Some(symbol) = comparison_body(constructors, module, owner, equality, true, intrinsics)? else {
+    let Some(symbol) = comparison_body(constructors, module, owner, equality, intrinsics)? else {
         return Ok(Vec::new());
     };
     let mut symbols = vec![symbol];
@@ -147,7 +148,7 @@ fn comparison_symbols(
         for slot in ORDERING {
             let identity = selected_slot(module, owner.identity, slot)?
                 .ok_or("unsupported Body IR missing native ordering slot")?;
-            let symbol = comparison_body(constructors, module, owner, identity, false, intrinsics)?
+            let symbol = comparison_body(constructors, module, owner, identity, intrinsics)?
                 .ok_or("unsupported Body IR unavailable native ordering body")?;
             symbols.push(symbol);
         }
@@ -161,7 +162,6 @@ fn comparison_body(
     module: &BodyIrModule,
     owner: &Owner<'_>,
     identity: &CanonicalSymbolId,
-    equality: bool,
     intrinsics: &[EnumDeclaration],
 ) -> Result<Option<String>, String> {
     let nominals = &module.nominal_declarations;
@@ -182,7 +182,7 @@ fn comparison_body(
             continue;
         }
         let input = parameter(operand)?;
-        if (input == owner.reference && equality) || (input == owner.value && owner.cloneable) {
+        if input == owner.reference || (input == owner.value && owner.cloneable) {
             return Ok(Some(function_name(module, body)));
         }
         return Ok(None);

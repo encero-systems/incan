@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use incan_semantics_core::body_ir::SharedIdentities;
+use incan_semantics_core::body_ir::{IdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::ExecutableRepresentationError;
+use incan_semantics_core::{CanonicalSymbolId, TraitTokenIdentity};
 
 use crate::numeric_conversions::recorded_length;
 
@@ -70,6 +71,10 @@ pub(crate) trait Project: Sized {
     fn project(&self) -> Cell;
     /// Rebuild a value from the cell `project` produced, refusing a cell of the wrong shape.
     fn restore(value: Cell) -> Result<Self, String>;
+    /// Whether an optional extension has the default value and can be omitted from its record.
+    fn is_empty_extension(&self) -> bool {
+        false
+    }
     /// Represent a slice as a list cell of its projected items; bytes override this with one binary cell.
     fn project_list(values: &[Self]) -> Cell {
         Cell::List(values.iter().map(Self::project).collect())
@@ -103,9 +108,11 @@ pub(crate) trait Project: Sized {
 macro_rules! scalar {
     ($ty:ty, $tag:ident) => {
         impl Project for $ty {
+            /// Emit the ordinary fields and the collection only when it has checked values.
             fn project(&self) -> Cell {
                 Cell::$tag(self.clone())
             }
+            /// Restore both authenticated shapes, using an empty collection when the extension is absent.
             fn restore(value: Cell) -> Result<Self, String> {
                 match value {
                     Cell::$tag(value) => Ok(value),
@@ -216,6 +223,11 @@ impl<T: Project> Project for Box<T> {
     }
 }
 impl<T: Project> Project for Vec<T> {
+    /// An empty collection carries no extension fact.
+    fn is_empty_extension(&self) -> bool {
+        self.is_empty()
+    }
+
     /// Project through the item type's `project_list`, so a byte vector becomes one binary cell.
     fn project(&self) -> Cell {
         T::project_list(self)
@@ -225,6 +237,32 @@ impl<T: Project> Project for Vec<T> {
         T::restore_list(value)
     }
 }
+impl Project for incan_semantics_core::body_ir::CallableResultDependency {
+    /// An absent extension represents an unknown dependency.
+    fn is_empty_extension(&self) -> bool {
+        self.is_unknown()
+    }
+
+    /// An empty list holds no proof. A one-element list carries either independence or an exact input slot.
+    fn project(&self) -> Cell {
+        match self {
+            Self::Unknown => Cell::List(Vec::new()),
+            Self::Independent => Cell::List(vec![Cell::None]),
+            Self::Retains(slot) => Cell::List(vec![Some(*slot).project()]),
+        }
+    }
+
+    /// Restore the single authenticated result fact, refusing a list with conflicting proofs.
+    fn restore(value: Cell) -> Result<Self, String> {
+        match Vec::<Option<usize>>::restore(value)?.as_slice() {
+            [] => Ok(Self::Unknown),
+            [None] => Ok(Self::Independent),
+            [Some(slot)] => Ok(Self::Retains(*slot)),
+            _ => Err("expected at most one checked callable result dependency".into()),
+        }
+    }
+}
+
 impl<T: Project> Project for Option<T> {
     /// Project `None` as the none cell and a present value as a some cell around its projection.
     fn project(&self) -> Cell {
@@ -304,6 +342,33 @@ impl<K: Project + Ord, T: Project> Project for BTreeMap<K, T> {
         Ok(result)
     }
 }
+impl Project for IdentityScope {
+    /// Encode checked and native bindings in their common, sorted nominal map form.
+    fn project(&self) -> Cell {
+        Cell::Map(
+            self.iter()
+                .map(|(name, binding)| (name.project(), binding.project()))
+                .collect(),
+        )
+    }
+
+    /// Admit the same flat map and duplicate-key checks used for other checked typed maps.
+    fn restore(value: Cell) -> Result<Self, String> {
+        BTreeMap::<String, CanonicalSymbolId>::restore(value).map(Self::from)
+    }
+}
+
+impl Project for TraitTokenIdentity {
+    /// Project the original canonical identity for a type token in a checked namespace.
+    fn project(&self) -> Cell {
+        (**self).project()
+    }
+
+    /// Restore the canonical identity through the same namespace schema.
+    fn restore(value: Cell) -> Result<Self, String> {
+        CanonicalSymbolId::restore(value).map(Self::from)
+    }
+}
 
 /// Arrange a record's fields in the order of the `expected` member identities and return their cells. Fields may arrive
 /// in any order; a field count other than `N` or a missing identity is refused.
@@ -340,14 +405,57 @@ fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> 
 /// }
 /// ```
 ///
-/// Naming every field in the destructuring makes adding a field to the model a compile error here, which a generic
-/// impl over field lists could not give.
-macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Project for $ty {
-    /// Project the model as a record cell of its fields under their member identities.
-    fn project(&self) -> Cell { let Self{$($f),*}=self; Cell::Record(vec![$(($id,$f.project())),*]) }
-    /// Restore the model from a record cell carrying exactly its member identities, in any order.
-    fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
-}}; }
+/// Project named fields under their member identities and default explicitly omitted invocation fields.
+macro_rules! model {
+    ($ty:ty { $($f:ident : $id:expr),* $(,)? } $(default [$($omitted:ident),+])?) => {
+        impl Project for $ty {
+            /// Project the persisted fields while checking that every model field is accounted for.
+            fn project(&self) -> Cell {
+                let Self { $($f),* $($(, $omitted: _)+)? } = self;
+                Cell::Record(vec![$(($id, $f.project())),*])
+            }
+
+            /// Restore the exact persisted fields and initialize the invocation-only fields to their defaults.
+            fn restore(value: Cell) -> Result<Self, String> {
+                let Cell::Record(fields) = value else {
+                    return Err(concat!("expected namespace model ", stringify!($ty)).into());
+                };
+                let [$($f),*] = read_fields(fields, [$($id),*])?;
+                Ok(Self { $($f: Project::restore($f)?),* $($(, $omitted: Default::default())+)? })
+            }
+        }
+    };
+}
+
+/// Project the required fields and emit the collection extension only when it has checked values.
+macro_rules! model_with_empty {
+    ($ty:ty { $($f:ident : $id:literal),* $(,)? ; $extra:ident : $extra_id:literal $(,)? }) => {
+        impl Project for $ty {
+            fn project(&self) -> Cell {
+                let Self { $($f),*, $extra } = self;
+                let mut fields = vec![$(($id, $f.project())),*];
+                if !$extra.is_empty_extension() {
+                    fields.push(($extra_id, $extra.project()));
+                }
+                Cell::Record(fields)
+            }
+
+            fn restore(value: Cell) -> Result<Self, String> {
+                let Cell::Record(mut fields) = value else {
+                    return Err(concat!("expected namespace model ", stringify!($ty)).into());
+                };
+                let $extra = fields
+                    .iter()
+                    .position(|(id, _)| *id == $extra_id)
+                    .map(|index| Project::restore(fields.swap_remove(index).1))
+                    .transpose()?
+                    .unwrap_or_default();
+                let [$($f),*] = read_fields(fields, [$($id),*])?;
+                Ok(Self { $($f: Project::restore($f)?),*, $extra })
+            }
+        }
+    };
+}
 /// Implement [`Project`] for a sum type: each variant is a tagged `Cell::Variant` whose payload fields, positional
 /// or named, travel under fixed member identities.
 ///
@@ -386,10 +494,13 @@ macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:li
 
 mod atoms;
 pub(crate) mod callable_fields;
+pub(crate) mod contract_projection;
 mod declarations;
 mod executable;
 pub mod executable_frames;
+pub(crate) mod install_projection;
 pub use atoms::{to_atom, to_cell};
+pub(crate) use declarations::source_span_field_ids;
 #[cfg(test)]
 pub(super) use executable::verify_executable_codec;
 pub use executable::{

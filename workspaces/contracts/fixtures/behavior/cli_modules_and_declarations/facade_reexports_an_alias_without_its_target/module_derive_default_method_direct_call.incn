@@ -1,4 +1,4 @@
-# Former case module_derive_default_method_direct_call: the default method a user module's derive bundle gives a model is callable directly on the model, whether the bundle is applied under its plain or its aliased import binding, or the trait is derived by its imported name
+# Former case module_derive_default_method_direct_call: qualified pure Incan and Rust-backed derives supply callable defaults on each nominal kind
 
 import codec
 import codec as formats
@@ -20,6 +20,30 @@ model Third:
     value: int
 
 
+@derive(formats.Label)
+model Pure:
+    value: int
+
+
+@derive(codec.Encode)
+model Backed:
+    value: int
+
+
+@derive(formats.Label, codec.Encode)
+class ClassItem:
+    pub value: int
+
+
+@derive(formats.Label, codec.Encode)
+enum EnumItem:
+    Item
+
+
+@derive(formats.Label, codec.Encode)
+type NewtypeItem = newtype int
+
+
 pub def main() -> None:
     item = Item(value=1)
     println(item.value)
@@ -30,3 +54,11 @@ pub def main() -> None:
     third = Third(value=3)
     println(third.value)
     println(third.tag())
+    println(Pure(value=4).label())
+    println(Backed(value=5).tag())
+    class_item = ClassItem(value=6)
+    println(class_item.label(), class_item.tag())
+    enum_item = EnumItem.Item
+    println(enum_item.label(), enum_item.tag())
+    newtype_item = NewtypeItem(7)
+    println(newtype_item.label(), newtype_item.tag())

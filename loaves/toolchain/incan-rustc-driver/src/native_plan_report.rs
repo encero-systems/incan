@@ -1,12 +1,22 @@
 //! Opt-in native-plan and monomorphization measurements for one completed analysis.
 
 use crate::plan::{CalleeKind, Function, Plan, TerminatorKind, Unwind};
+use incan_mir_plan_native::FunctionSlot;
+pub(crate) use incan_semantics_core::wire_digest::WireDigest as PlanDigest;
+use rustc_middle::mir;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{InstanceKind, ShimKind, TyCtxt};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io::{self, BufWriter};
+use std::ops::Deref;
+use std::path::PathBuf;
+
+mod ordered;
+use ordered::OrderedBodies;
 
 /// One unique monomorphized symbol and every codegen unit that contains it.
 struct MonoRecord {
@@ -16,18 +26,62 @@ struct MonoRecord {
     codegen_units: Vec<String>,
 }
 
-/// Write the requested plan census after rustc analysis, forcing the same cached monomorphization query codegen uses.
-/// `INCAN_NATIVE_PLAN_REPORT` names the output; ordinary compilations do not run the query early or write a report.
-pub(crate) fn write(plan: &Plan, tcx: TyCtxt<'_>) -> Result<(), String> {
-    let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT") else {
-        return Ok(());
-    };
-    let mut report = String::from("incan-native-plan-report\t2\n");
-    let (bytes, sha256) = whole_plan_digest(plan)?;
-    writeln!(report, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
-    write_plan(plan, &mut report)?;
-    write_monomorphization(tcx, &mut report)?;
-    std::fs::write(&path, report).map_err(|error| format!("cannot write native plan report: {error}"))
+/// The selected output and a compact report snapshot of the refined native input.
+pub(crate) struct PlanReport {
+    path: PathBuf,
+    rows: String,
+}
+
+impl PlanReport {
+    /// Keep a report snapshot only when requested, after metadata has settled every native declaration.
+    pub(crate) fn capture(plan: &Plan, functions: &[FunctionSlot]) -> Option<Result<Self, String>> {
+        let path = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT")?;
+        Some(Self::capture_from(
+            path.into(),
+            plan,
+            functions.len(),
+            |position| {
+                (
+                    functions[position].span.file.as_str(),
+                    functions[position].name.as_str(),
+                )
+            },
+            |position| Ok(&*functions[position]),
+        ))
+    }
+
+    /// Gather a canonical native report from ordered executable readers. Each product is lent or reopened once.
+    pub(crate) fn capture_from<'a, Body: Deref<Target = Function>>(
+        path: PathBuf,
+        plan: &Plan,
+        count: usize,
+        owner: impl Fn(usize) -> (&'a str, &'a str),
+        read: impl Fn(usize) -> Result<Body, String>,
+    ) -> Result<Self, String> {
+        let mut rows = String::from("incan-native-plan-report\t2\n");
+        let census = RefCell::new(PlanCensus::new(count));
+        let bodies = OrderedBodies::new(count, read, &census);
+        let encoded = whole_plan_digest(plan, &bodies);
+        if let Some(refusal) = bodies.refusal.into_inner() {
+            return Err(refusal);
+        }
+        let (bytes, sha256) = encoded?;
+        writeln!(rows, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
+        census.into_inner().write(&mut rows, owner)?;
+        Ok(Self { path, rows })
+    }
+
+    /// Append the native analysis of the same unit, using the cached monomorphization query codegen consumes.
+    pub(crate) fn write(mut self, tcx: TyCtxt<'_>) -> Result<(), String> {
+        write_monomorphization(tcx, &mut self.rows)?;
+        self.finish("")
+    }
+
+    /// Publish the ordered rows, followed by any analysis lent by a completed native activation.
+    pub(crate) fn finish(mut self, analysis: &str) -> Result<(), String> {
+        self.rows.push_str(analysis);
+        std::fs::write(&self.path, self.rows).map_err(|error| format!("cannot write native plan report: {error}"))
+    }
 }
 
 /// The refusal for a report row that cannot be formatted, naming the report it belonged to.
@@ -36,69 +90,216 @@ fn format_error(error: std::fmt::Error) -> String {
 }
 
 /// Hash every ordered input to the adapter without allocating a second encoded native plan.
-fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
-    let writer = postcard::to_io(plan, BufWriter::with_capacity(64 * 1024, PlanDigest::new(io::sink())))
-        .map_err(|error| format!("cannot encode the native plan for its digest: {error}"))?;
+fn whole_plan_digest(plan: &Plan, functions: &(impl Serialize + ?Sized)) -> Result<(usize, [u8; 32]), String> {
+    let writer = postcard::to_io(
+        &plan.serializable_with_functions(functions),
+        BufWriter::with_capacity(64 * 1024, PlanDigest::new(io::sink())),
+    )
+    .map_err(|error| format!("cannot encode the native plan for its digest: {error}"))?;
     let digest = writer
         .into_inner()
         .map_err(|error| format!("cannot flush the native plan digest: {error}"))?;
     Ok(digest.finish())
 }
 
-/// Count and fingerprint the bytes an existing serialization feeds to its writer.
-pub(crate) struct PlanDigest<W> {
-    writer: W,
-    bytes: usize,
-    sha256: Sha256,
-}
-
-impl<W> PlanDigest<W> {
-    /// Observe a new byte stream forwarded to `writer`.
-    pub(crate) fn new(writer: W) -> Self {
-        Self {
-            writer,
-            bytes: 0,
-            sha256: Sha256::new(),
+/// Bind native library symbols to the compiled inputs, target and logical compiler options.
+/// Emission requests select output and evidence destinations, so they are excluded from symbol identity.
+pub(crate) fn library_metadata(
+    target: &str,
+    args: &mut [String],
+    compiled_inputs: impl FnOnce() -> Result<[u8; 32], String>,
+) -> Result<Option<usize>, String> {
+    let Some(metadata) = args.iter().position(|arg| {
+        arg.starts_with("-Cmetadata=incan-unit-") || arg.starts_with("-Cmetadata=incan-mixed-library-")
+    }) else {
+        return Ok(None);
+    };
+    let compiled_inputs = compiled_inputs()?;
+    let options = args.iter().enumerate().filter_map(|(index, arg)| {
+        let emission = arg == "--emit" || arg.starts_with("--emit=") || index > 0 && args[index - 1] == "--emit";
+        if index == metadata || arg == "--remap-path-prefix" || emission {
+            None
+        } else {
+            let follows_remap = index > 0 && args[index - 1] == "--remap-path-prefix";
+            let remap = if follows_remap {
+                Some(arg.as_str())
+            } else {
+                arg.strip_prefix("--remap-path-prefix=")
+            };
+            Some(
+                remap
+                    .and_then(|mapping| mapping.rsplit_once('='))
+                    .map_or(arg.as_str(), |(_, dest)| dest),
+            )
         }
+    });
+    let mut digest = Sha256::new();
+    digest.update(compiled_inputs);
+    for input in std::iter::once(target).chain(options) {
+        digest.update(input.len().to_string());
+        digest.update(b":");
+        digest.update(input);
     }
-
-    /// Consume a completed observation and return its byte count and SHA-256.
-    pub(crate) fn finish(self) -> (usize, [u8; 32]) {
-        (self.bytes, self.sha256.finalize().into())
-    }
-}
-
-impl<W: io::Write> io::Write for PlanDigest<W> {
-    /// Forward this write and fingerprint the exact prefix the destination accepted.
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let accepted = self.writer.write(bytes)?;
-        self.sha256.update(&bytes[..accepted]);
-        self.bytes += accepted;
-        Ok(accepted)
-    }
-
-    /// Flush the underlying stream before its caller releases the digest.
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
+    args[metadata] = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest.finalize()));
+    Ok(Some(metadata))
 }
 
 #[cfg(test)]
 mod digest_tests {
-    use super::{Digest, Plan, PlanDigest, Sha256, whole_plan_digest};
+    use super::{Plan, library_metadata, whole_plan_digest};
+    use std::path::Path;
+
+    /// Path Loaf admission changes the remap source while code and the logical destination stay the same.
+    #[test]
+    fn library_metadata_uses_logical_remap_destinations() -> Result<(), String> {
+        let target = "aarch64-apple-darwin";
+        let mut metadata = Vec::new();
+        for (root, mapping) in [
+            ("/admitted/first", "/admitted/first=source"),
+            ("/admitted/second", "/admitted/second=source"),
+            ("/admitted/second", "/admitted/second=other"),
+        ] {
+            let file = format!("{root}/src/lib.incn");
+            let span = incan_mir_plan_native::source_span(&file, 1, 1);
+            let plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
+            let mut args = vec![
+                "-Cmetadata=incan-unit-input".to_owned(),
+                "--remap-path-prefix".to_owned(),
+                mapping.to_owned(),
+            ];
+            library_metadata(target, &mut args, || {
+                incan_mir_plan_native::with_logical_span_paths(Path::new(root), || {
+                    whole_plan_digest(&plan, &plan.functions).map(|(_, digest)| digest)
+                })
+            })?;
+            metadata.push(args.remove(0));
+        }
+        assert_ne!(metadata[0], "-Cmetadata=incan-unit-input");
+        assert_eq!(metadata[0], metadata[1]);
+        assert_ne!(metadata[1], metadata[2]);
+        library_metadata_ignores_emission_destinations()
+    }
+
+    /// A governed macro worker writes dependency evidence to its private exchange, not to a semantic input.
+    fn library_metadata_ignores_emission_destinations() -> Result<(), String> {
+        let metadata = |options: &[&str]| -> Result<String, String> {
+            let mut args = vec!["-Cmetadata=incan-unit-input".to_owned()];
+            args.extend(options.iter().map(|option| (*option).to_owned()));
+            library_metadata("aarch64-apple-darwin", &mut args, || Ok([7; 32]))?;
+            assert_eq!(&args[1..], options, "emission destinations must still reach rustc");
+            Ok(args.remove(0))
+        };
+        let first = metadata(&["--emit=link,dep-info=/exchange/first/out/compile.d"])?;
+        let second = metadata(&["--emit=link,dep-info=/exchange/second/out/compile.d"])?;
+        assert_eq!(
+            first, second,
+            "worker evidence paths changed the native library identity"
+        );
+        assert_eq!(first, metadata(&[])?);
+        assert_eq!(
+            first,
+            metadata(&["--emit", "link,dep-info=/exchange/third/out/compile.d"])?
+        );
+        assert_ne!(first, metadata(&["-Copt-level=1"])?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checked_digest_tests {
+    use super::{Function, Plan, PlanDigest, PlanReport, whole_plan_digest};
+    use crate::plan::PlanType;
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// The report covers the exact serialized plan, including the buffered tail and entry order.
     #[test]
     fn native_plan_digest_covers_exact_postcard_bytes() -> Result<(), String> {
         let span = incan_mir_plan_native::source_span("fixture.incn", 1, 1);
-        let mut plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
+        let frame = Function::new(
+            "first".into(),
+            Vec::new(),
+            PlanType::Unit,
+            Vec::new(),
+            Vec::new(),
+            span.clone(),
+        );
+        let mut plan = Plan::new(Vec::new(), Vec::new(), vec![frame], Vec::new(), span);
         plan.programs = vec!["first".repeat(14_000), String::from("second")];
         let bytes = postcard::to_allocvec(&plan).map_err(|error| format!("cannot encode the test plan: {error}"))?;
         let expected: [u8; 32] = Sha256::digest(&bytes).into();
-        assert_eq!(whole_plan_digest(&plan)?, (bytes.len(), expected));
+        assert_eq!(whole_plan_digest(&plan, &plan.functions)?, (bytes.len(), expected));
+        let retained = plan.functions[0].clone();
+        let digest = retained.positioned_digest()?;
+        let frame = postcard::to_allocvec(&retained).map_err(|error| error.to_string())?;
+        assert_eq!(*digest, <[u8; 32]>::from(Sha256::digest(&frame)));
+        assert!(std::ptr::eq(digest, plan.functions[0].positioned_digest()?));
         plan.programs.swap(0, 1);
-        assert_ne!(whole_plan_digest(&plan)?, (bytes.len(), expected));
+        assert_ne!(whole_plan_digest(&plan, &plan.functions)?, (bytes.len(), expected));
+        plan.functions[0].make_mut().span.line += 1;
+        assert_ne!(digest, plan.functions[0].positioned_digest()?);
+        assert_eq!(retained.positioned_digest()?, digest);
+        Ok(())
+    }
+
+    /// Reopen each independently published body once, preserving report bytes and a missing owner's refusal.
+    #[test]
+    fn native_plan_report_reads_ordered_body_products_once() -> Result<(), String> {
+        let span = incan_mir_plan_native::source_span("fixture.incn", 1, 1);
+        let function = |name: &str| {
+            Function::new(
+                name.into(),
+                Vec::new(),
+                PlanType::Unit,
+                Vec::new(),
+                Vec::new(),
+                span.clone(),
+            )
+        };
+        let mut plan = Plan::new(
+            Vec::new(),
+            Vec::new(),
+            vec![function("second"), function("first")],
+            Vec::new(),
+            span,
+        );
+        let owner_slots = std::mem::take(&mut plan.functions);
+        let owner = |position: usize| {
+            (
+                owner_slots[position].span.file.as_str(),
+                owner_slots[position].name.as_str(),
+            )
+        };
+        let loaned = PlanReport::capture_from(PathBuf::new(), &plan, owner_slots.len(), owner, |position| {
+            Ok(&*owner_slots[position])
+        })?;
+
+        let bytes = owner_slots
+            .iter()
+            .map(postcard::to_allocvec)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|why| why.to_string())?;
+        let next = Cell::new(0);
+        let reopened = PlanReport::capture_from(PathBuf::new(), &plan, bytes.len(), owner, |position| {
+            assert_eq!(position, next.get());
+            next.set(position + 1);
+            postcard::from_bytes::<incan_mir_plan_native::FunctionSlot>(&bytes[position]).map_err(|why| why.to_string())
+        })?;
+        assert_eq!(next.get(), bytes.len());
+        assert_eq!(reopened.rows, loaned.rows);
+        assert!(
+            reopened
+                .rows
+                .contains("plan\tfunctions\t2\tlocals\t0\tblocks\t0\tstatements\t0")
+        );
+
+        let refused = PlanReport::capture_from(PathBuf::new(), &plan, bytes.len(), owner, |position| match position {
+            0 => Ok(&*owner_slots[position]),
+            _ => Err("first body product is missing".into()),
+        });
+        assert!(matches!(refused, Err(refusal) if refusal == "first body product is missing"));
         Ok(())
     }
 
@@ -159,116 +360,168 @@ impl CloneCounts {
     }
 }
 
-/// Record aggregate plan nodes and rank authored functions by their exact retained body-node counts.
-fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
-    let mut functions = Vec::with_capacity(plan.functions.len());
-    let mut total_locals = 0;
-    let mut total_blocks = 0;
-    let mut total_statements = 0;
-    let mut total_calls = 0;
-    let mut total_drops = 0;
-    let mut total_cleanup_blocks = 0;
-    let mut total_cleanup_drops = 0;
-    let mut total_cleanup_roots = 0;
-    let mut total_unique_cleanup_roots = 0;
-    let mut total_cleanup_chain_steps = 0;
-    let mut maximum_cleanup_chain = 0;
-    let mut total_clones = CloneCounts::default();
-    for function in &plan.functions {
-        let blocks = function.blocks.len();
-        let statements = function
-            .blocks
-            .iter()
-            .map(|block| block.statements.len())
-            .sum::<usize>();
-        let calls = function
-            .blocks
-            .iter()
-            .filter(|block| matches!(block.terminator.kind, TerminatorKind::Call(..)))
-            .count();
-        let drops = function
-            .blocks
-            .iter()
-            .filter(|block| matches!(block.terminator.kind, TerminatorKind::Drop(..)))
-            .count();
-        let cleanup = cleanup_metrics(function);
-        let clones = CloneCounts::for_function(function);
-        total_locals += function.locals.len();
-        total_blocks += blocks;
-        total_statements += statements;
-        total_calls += calls;
-        total_drops += drops;
-        total_cleanup_blocks += cleanup.blocks;
-        total_cleanup_drops += cleanup.drops;
-        total_cleanup_roots += cleanup.roots;
-        total_unique_cleanup_roots += cleanup.unique_roots;
-        total_cleanup_chain_steps += cleanup.chain_steps;
-        maximum_cleanup_chain = maximum_cleanup_chain.max(cleanup.maximum_chain);
-        total_clones.add(&clones);
-        functions.push((
-            statements + blocks + function.locals.len(),
-            statements,
+/// Nodes and calls attributable to one body, independent of how it was lent to the report.
+#[derive(Default)]
+struct BodyMetrics {
+    locals: usize,
+    blocks: usize,
+    statements: usize,
+    calls: usize,
+    drops: usize,
+    cleanup: CleanupMetrics,
+    clones: CloneCounts,
+}
+
+impl BodyMetrics {
+    /// Count a function's native executable and cleanup with its product still borrowed.
+    fn for_function(function: &Function) -> Self {
+        let mut metrics = Self {
+            locals: function.locals.len(),
+            blocks: function.blocks.len(),
+            cleanup: cleanup_metrics(function),
+            clones: CloneCounts::for_function(function),
+            ..Self::default()
+        };
+        for block in &function.blocks {
+            metrics.statements += block.statements.len();
+            match block.terminator.kind {
+                TerminatorKind::Call(..) => metrics.calls += 1,
+                TerminatorKind::Drop(..) => metrics.drops += 1,
+                _ => {}
+            }
+        }
+        metrics
+    }
+
+    /// Keep the native report's existing ordering key for function rows.
+    fn nodes(&self) -> usize {
+        self.statements + self.blocks + self.locals
+    }
+
+    /// Add one body's counts to the whole-unit census and retain its maximum cleanup chain.
+    fn add(&mut self, body: &Self) {
+        self.locals += body.locals;
+        self.blocks += body.blocks;
+        self.statements += body.statements;
+        self.calls += body.calls;
+        self.drops += body.drops;
+        self.cleanup.add(&body.cleanup);
+        self.clones.add(&body.clones);
+    }
+}
+
+/// A compact observation of the body after its executable allocation can be released.
+struct BodyCensus {
+    position: usize,
+    metrics: BodyMetrics,
+}
+
+/// The native report retains a summary of each function, with a single aggregate census.
+struct PlanCensus {
+    functions: Vec<BodyCensus>,
+    totals: BodyMetrics,
+}
+
+impl PlanCensus {
+    /// Reserve one compact report row per expected function.
+    fn new(count: usize) -> Self {
+        Self {
+            functions: Vec::with_capacity(count),
+            totals: BodyMetrics::default(),
+        }
+    }
+
+    /// Record one function while calculating the wire digest.
+    fn record(&mut self, position: usize, function: &Function) {
+        let metrics = BodyMetrics::for_function(function);
+        self.totals.add(&metrics);
+        self.functions.push(BodyCensus { position, metrics });
+    }
+
+    /// Write aggregate rows and rank functions by their retained node counts, then by name.
+    fn write<'a>(mut self, report: &mut String, owner: impl Fn(usize) -> (&'a str, &'a str)) -> Result<(), String> {
+        self.functions.sort_by(|left, right| {
+            right
+                .metrics
+                .nodes()
+                .cmp(&left.metrics.nodes())
+                .then_with(|| owner(left.position).1.cmp(owner(right.position).1))
+        });
+        let BodyMetrics {
+            locals,
             blocks,
-            function.locals.len(),
+            statements,
             calls,
             drops,
-            cleanup.blocks,
-            cleanup.drops,
-            cleanup.roots,
-            cleanup.unique_roots,
-            cleanup.chain_steps,
-            cleanup.maximum_chain,
+            cleanup,
             clones,
-            function.span.file.as_str(),
-            function.name.as_str(),
-        ));
-    }
-    functions.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.14.cmp(right.14)));
-    let CloneCounts {
-        model: total_model_clones,
-        enum_value: total_enum_clones,
-        closure: total_closure_clones,
-        list: total_list_clones,
-    } = total_clones;
-    writeln!(
-        report,
-        "plan\tfunctions\t{}\tlocals\t{total_locals}\tblocks\t{total_blocks}\tstatements\t{total_statements}\tcalls\t{total_calls}\tdrops\t{total_drops}\tcleanup-blocks\t{total_cleanup_blocks}\tcleanup-drops\t{total_cleanup_drops}\tcleanup-roots\t{total_cleanup_roots}\tunique-cleanup-roots\t{total_unique_cleanup_roots}\tcleanup-chain-steps\t{total_cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{total_model_clones}\tenum-clones\t{total_enum_clones}\tclosure-clones\t{total_closure_clones}\tlist-clones\t{total_list_clones}",
-        plan.functions.len(),
-    )
-    .map_err(format_error)?;
-    for (
-        nodes,
-        statements,
-        blocks,
-        locals,
-        calls,
-        drops,
-        cleanup_blocks,
-        cleanup_drops,
-        cleanup_roots,
-        unique_cleanup_roots,
-        cleanup_chain_steps,
-        maximum_cleanup_chain,
-        CloneCounts {
+        } = &self.totals;
+        let CleanupMetrics {
+            blocks: cleanup_blocks,
+            drops: cleanup_drops,
+            roots: cleanup_roots,
+            unique_roots: unique_cleanup_roots,
+            chain_steps: cleanup_chain_steps,
+            maximum_chain: maximum_cleanup_chain,
+        } = cleanup;
+        let CloneCounts {
             model: model_clones,
             enum_value: enum_clones,
             closure: closure_clones,
             list: list_clones,
-        },
-        file,
-        name,
-    ) in functions
-    {
+        } = clones;
+        writeln!(
+            report,
+            "plan\tfunctions\t{}\tlocals\t{locals}\tblocks\t{blocks}\tstatements\t{statements}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\tlist-clones\t{list_clones}",
+            self.functions.len(),
+        )
+        .map_err(format_error)?;
+        for function in self.functions {
+            let (file, name) = owner(function.position);
+            function.write(report, file, name)?;
+        }
+        Ok(())
+    }
+}
+
+impl BodyCensus {
+    /// Write the same row for a loaned product or an independently reopened product.
+    fn write(self, report: &mut String, file: &str, name: &str) -> Result<(), String> {
+        let metrics = self.metrics;
+        let nodes = metrics.nodes();
+        let BodyMetrics {
+            locals,
+            blocks,
+            statements,
+            calls,
+            drops,
+            cleanup,
+            clones,
+        } = metrics;
+        let CleanupMetrics {
+            blocks: cleanup_blocks,
+            drops: cleanup_drops,
+            roots: cleanup_roots,
+            unique_roots: unique_cleanup_roots,
+            chain_steps: cleanup_chain_steps,
+            maximum_chain: maximum_cleanup_chain,
+        } = cleanup;
+        let CloneCounts {
+            model: model_clones,
+            enum_value: enum_clones,
+            closure: closure_clones,
+            list: list_clones,
+        } = clones;
         writeln!(
             report,
             "plan-function\t{nodes}\tstatements\t{statements}\tblocks\t{blocks}\tlocals\t{locals}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\tlist-clones\t{list_clones}\t{file}\t{name}",
         )
-        .map_err(format_error)?;
+        .map_err(format_error)
     }
-    Ok(())
 }
 
 /// Physical cleanup nodes and the rooted chain lengths that fallible terminators can enter.
+#[derive(Default)]
 struct CleanupMetrics {
     blocks: usize,
     drops: usize,
@@ -276,6 +529,18 @@ struct CleanupMetrics {
     unique_roots: usize,
     chain_steps: usize,
     maximum_chain: usize,
+}
+
+impl CleanupMetrics {
+    /// Add ordered body observations while keeping the longest chain across all observed functions.
+    fn add(&mut self, body: &Self) {
+        self.blocks += body.blocks;
+        self.drops += body.drops;
+        self.roots += body.roots;
+        self.unique_roots += body.unique_roots;
+        self.chain_steps += body.chain_steps;
+        self.maximum_chain = self.maximum_chain.max(body.maximum_chain);
+    }
 }
 
 /// Count cleanup storage separately from ordinary drops and follow every unwind root through its drop tail.
@@ -352,9 +617,10 @@ fn cleanup_chain_length(function: &Function, root: i64) -> usize {
 }
 
 /// Record rustc's codegen partitions and rank unique mono items by rustc's MIR-derived size estimate.
-fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), String> {
+pub(crate) fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), String> {
     let partitions = tcx.collect_and_partition_mono_items(());
     let mut records: BTreeMap<String, MonoRecord> = BTreeMap::new();
+    let mut cross_crate_calls = BTreeSet::new();
     let mut placements = 0;
     for unit in partitions.codegen_units {
         writeln!(
@@ -369,6 +635,9 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
             placements += 1;
             let symbol = item.symbol_name(tcx).to_string();
             let (category, definition) = mono_identity(tcx, *item);
+            if !records.contains_key(&symbol) {
+                record_cross_crate_calls(tcx, *item, &definition, &mut cross_crate_calls);
+            }
             let record = records.entry(symbol).or_insert_with(|| MonoRecord {
                 category,
                 definition,
@@ -409,7 +678,53 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
         )
         .map_err(format_error)?;
     }
+    for (caller, callee, inlined, available, eligible) in cross_crate_calls {
+        let action = if inlined { "mir-inline" } else { "mir-call" };
+        writeln!(
+            report,
+            "{action}\t{caller}\t{callee}\tmetadata-mir\t{available}\teligible\t{eligible}"
+        )
+        .map_err(format_error)?;
+    }
     Ok(())
+}
+
+/// Observe external calls and inlined source scopes in the consumer's optimized MIR. Record the callee's
+/// metadata bits alongside the call so an available body is distinguishable from an actual inline.
+fn record_cross_crate_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    caller: &str,
+    rows: &mut BTreeSet<(String, String, bool, bool, bool)>,
+) {
+    let MonoItem::Fn(instance) = item else {
+        return;
+    };
+    if !matches!(instance.def, InstanceKind::Item(def) if def.is_local()) {
+        return;
+    }
+    let body = tcx.instance_mir(instance.def);
+    let inlined = body
+        .source_scopes
+        .iter()
+        .filter_map(|scope| scope.inlined.map(|(callee, _)| (callee.def_id(), true)));
+    let calls = body.basic_blocks.iter().filter_map(|block| {
+        let terminator = block.terminator.as_ref()?;
+        let (mir::TerminatorKind::Call { func, .. } | mir::TerminatorKind::TailCall { func, .. }) = &terminator.kind
+        else {
+            return None;
+        };
+        func.const_fn_def().map(|(callee, _)| (callee, false))
+    });
+    for (callee, inlined) in inlined.chain(calls).filter(|(callee, _)| !callee.is_local()) {
+        rows.insert((
+            caller.to_owned(),
+            tcx.def_path_str(callee),
+            inlined,
+            tcx.is_mir_available(callee),
+            tcx.cross_crate_inlinable(callee),
+        ));
+    }
 }
 
 /// Give each mono item a stable diagnostic category and a readable defining path.

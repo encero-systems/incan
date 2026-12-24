@@ -7,13 +7,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[path = "../../../stdlib/primitives/rust/src/unicode_names.rs"]
-mod unicode_names;
-
-/// Crumb's native encoders, at the path the standard library's row sources name them by (`artifact::crumb`).
-#[path = "../../../stdlib/primitives/rust/src/crumb/encoders.rs"]
-mod crumb;
-
 pub mod artifact;
 
 /// Current codegraph JSONL schema version.
@@ -174,6 +167,12 @@ pub enum CodegraphProvenance {
     Syntax,
     /// Fact came from checked compiler artifacts.
     Checked,
+    /// Fact came from a Rust item observed by rustc.
+    RustInspection,
+    /// Fact came from a selected Oven plan or its completed payload receipt.
+    OvenResolved,
+    /// Fact describes a generated native artifact or its recorded origin.
+    Generated,
     /// Fact came from checked compiler diagnostics.
     Diagnostic,
     /// Fact came from manifest/tooling context.
@@ -575,6 +574,9 @@ pub struct CodegraphRegistryRecord {
     pub key: Value,
     /// Complete compiler-checked structural descriptor value.
     pub descriptor: Value,
+    /// Checked owner types used by the binary artifact writer. The inspection wire projection omits these.
+    #[serde(skip)]
+    pub owner_types: Option<std::sync::Arc<incan_semantics_core::registry_value_types::RegistryValueTypes>>,
     /// Subject category: function, method, compilation_unit, or package.
     pub subject_kind: String,
     /// Canonical source-owned subject identity.

@@ -222,12 +222,12 @@ fn json_compile_requests_keep_their_admission_and_refusals() {
         (
             "a08",
             ",\"arguments\":[]",
-            "refused\ta compiler worker accepts only --unit, --check, --fmt, --source-files and --rust-imports requests",
+            "refused\tunsupported compiler worker command",
         ),
         (
             "a09",
             ",\"arguments\":[\"--run\"]",
-            "refused\ta compiler worker accepts only --unit, --check, --fmt, --source-files and --rust-imports requests",
+            "refused\tunsupported compiler worker command",
         ),
         (
             "a10",

@@ -8,13 +8,13 @@ from rust::std::path import Path as RustPath
 from std.primitives.fs import Path, open_read, read_chunk
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from crate.durability import sync_ordered
-from crate.path_components import names_no_entry
-from crate.store import claim, sync_durable
-from crate.store.bytes import append_bytes
-from crate.store.disk import root as disk_root
-from crate.store.files import decode_text, file_digest, place_synced
-from crate.error_text import store_io_result, store_result
+from loaf.durability import sync_ordered
+from loaf.path_components import names_no_entry
+from loaf.store import claim, sync_durable
+from loaf.store.bytes import append_bytes
+from loaf.store.disk import root as disk_root
+from loaf.store.files import decode_text, file_digest, place_synced
+from loaf.error_text import store_io_result, store_result
 
 const RUNTIME_RECEIPT: str = "retained-runtime.json"
 const RUNTIME_SCHEMA: str = "incan.retained-rust-runtime/1"
@@ -228,8 +228,8 @@ pub def retain_directory[Layout](
     cache: str,
     identity: str,
     layout: Borrowed[Layout],
-    prepare: (str, Borrowed[Layout]) -> Result[None, str],
-    verify: (str, Borrowed[Layout]) -> Result[None, str],
+    prepare: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
+    verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
 ) -> Result[str, str]:
     """
     Return a verified physical directory named for an admitted content identity.
@@ -261,8 +261,8 @@ def retain_claimed[Layout](
     cache: Path,
     identity: str,
     layout: Borrowed[Layout],
-    prepare: (str, Borrowed[Layout]) -> Result[None, str],
-    verify: (str, Borrowed[Layout]) -> Result[None, str],
+    prepare: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
+    verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
 ) -> Result[str, str]:
     """Reuse an intact generation or publish a newly completed sibling stage under its claim."""
     stage = cache.join(f".{identity}.incomplete")
@@ -283,7 +283,7 @@ def retain_claimed[Layout](
 
 
 def verify_existing[Layout](
-    destination: Path, layout: Borrowed[Layout], verify: (str, Borrowed[Layout]) -> Result[None, str],
+    destination: Path, layout: Borrowed[Layout], verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
 ) -> Result[None, str]:
     """Read a complete retained generation without changing metadata an existing reader may have observed."""
     if destination.is_symlink() or not destination.is_directory():
@@ -302,8 +302,8 @@ def publish_stage[Layout](
     stage: Path,
     destination: Path,
     layout: Borrowed[Layout],
-    prepare: (str, Borrowed[Layout]) -> Result[None, str],
-    verify: (str, Borrowed[Layout]) -> Result[None, str],
+    prepare: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
+    verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
 ) -> Result[None, str]:
     """Finish and order the complete immutable tree before publishing its content name."""
     prepare(stage.value, layout)?

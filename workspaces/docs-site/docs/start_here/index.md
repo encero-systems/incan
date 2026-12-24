@@ -6,7 +6,7 @@ Choose the shortest route to your goal. You do not need to read the documentatio
   <a class="inc-route-card" data-learning-route="evaluate" href="what_incan_is_for/"><span class="inc-eyebrow">Evaluate</span><strong>Decide whether Incan fits</strong><span>Review the use cases, maturity boundaries, and cases where another language is still the better choice.</span></a>
   <a class="inc-route-card" data-learning-route="try" href="../tooling/tutorials/getting_started/"><span class="inc-eyebrow">Try</span><strong>Run a first project</strong><span>Install the toolchain, create a starter, run it, test it, and produce a native release build.</span></a>
   <a class="inc-route-card" data-learning-route="learn" href="../language/tutorials/book/"><span class="inc-eyebrow">Learn</span><strong>Study the fundamentals</strong><span>Follow the runnable Book through values, functions, control flow, errors, models, traits, and tests.</span></a>
-  <a class="inc-route-card" data-learning-route="build" href="#build-with-the-05-release-envelope"><span class="inc-eyebrow">Build</span><strong>Make a representative project</strong><span>Choose an executable application, library, service, data, async, or automation route.</span></a>
+  <a class="inc-route-card" data-learning-route="build" href="#build-with-the-development-toolchain"><span class="inc-eyebrow">Build</span><strong>Make a representative project</strong><span>Choose an executable application, library, service, data, async, or automation route.</span></a>
   <a class="inc-route-card" data-learning-route="bridge" href="#translate-your-mental-model"><span class="inc-eyebrow">Bridge</span><strong>Translate what you know</strong><span>Start from Python, Rust, TypeScript/JavaScript, or pipeline and automation experience.</span></a>
   <a class="inc-route-card" data-learning-route="reference" href="../language/reference/language/"><span class="inc-eyebrow">Reference</span><strong>Look something up</strong><span>Use the generated language reference, standard-library index, and CLI reference as lookup surfaces.</span></a>
 </div>
@@ -22,9 +22,9 @@ If the first-contact loop fails, go directly to [Troubleshooting](../tooling/how
 
 Not every data-shaped problem belongs in Incan. Use the [Incan or IncQL? chooser](incan_or_incql.md) before translating SQL, dataframe, query-planning, or lineage work into application code.
 
-## Build with the 0.5 release envelope
+## Build with the development toolchain
 
-The executable projects below use the 0.5 release envelope. Complete [Getting Started](../tooling/tutorials/getting_started.md), then choose the outcome that matches your work.
+The projects below run with the installed Incan 0.6 development toolchain. Complete [Getting Started](../tooling/tutorials/getting_started.md), then choose the outcome that matches your work.
 
 <div class="inc-route-grid" aria-label="Executable project tutorials">
   <a class="inc-route-card" data-learning-project="first-project" data-project-status="executable" href="../tooling/tutorials/your_first_project/"><span class="inc-eyebrow">Application</span><strong>Build a real first project</strong><span>Split a command-line project into modules, replace the placeholder test, run it, and verify the result.</span></a>
@@ -35,15 +35,15 @@ The executable projects below use the 0.5 release envelope. Complete [Getting St
   <a class="inc-route-card" data-learning-project="typed-data-processor" data-project-status="executable" href="../language/tutorials/typed_data_processor/"><span class="inc-eyebrow">Typed data</span><strong>Build a JSON processor</strong><span>Test a typed transformation and produce a native report artifact.</span></a>
   <a class="inc-route-card" data-learning-project="first-api" data-project-status="executable" href="../language/tutorials/build_your_first_api/"><span class="inc-eyebrow">Web</span><strong>Build a typed API</strong><span>Run a native server with checked routes and response models.</span></a>
   <a class="inc-route-card" data-learning-project="async-worker" data-project-status="executable" href="../language/tutorials/async_worker_pipeline/"><span class="inc-eyebrow">Async</span><strong>Run a worker pipeline</strong><span>Spawn independent jobs and preserve typed join and timeout outcomes.</span></a>
-  <a class="inc-route-card" data-learning-project="rust-crate" data-project-status="executable" href="../language/tutorials/add_a_rust_crate/"><span class="inc-eyebrow">Rust crate</span><strong>Bake a native dependency boundary</strong><span>Lock an external crate, prepare its project extension, and run without hidden Cargo work.</span></a>
+  <a class="inc-route-card" data-learning-project="rust-crate" data-project-status="executable" href="../language/tutorials/add_a_rust_crate/"><span class="inc-eyebrow">Rust crate</span><strong>Add a native dependency</strong><span>Lock a Rust crate and build with the installed registry closure.</span></a>
 </div>
 
 ## Delivery preview
 
-The remaining preview is about hosted packaging, not a missing language or runtime closure. Its local commands are verified; the published GitHub action does not yet install the complete release Loaf envelope on a clean hosted runner.
+The delivery tutorial starts with a runner that already has the matching toolchain installed.
 
 <div class="inc-route-grid" aria-label="Preview project tutorials">
-  <a class="inc-route-card" data-learning-project="ci-artifact" data-project-status="preview" href="../tooling/tutorials/project_to_ci_artifact/"><span class="inc-eyebrow">Preview · Delivery</span><strong>Prepare a CI artifact lane</strong><span>Use the verified local commands while hosted 0.5 toolchain installation is still a packaging preview.</span></a>
+  <a class="inc-route-card" data-learning-project="ci-artifact" data-project-status="preview" href="../tooling/tutorials/project_to_ci_artifact/"><span class="inc-eyebrow">Preview · Delivery</span><strong>Prepare a CI artifact lane</strong><span>Check a project and retain a native executable on a prepared runner.</span></a>
 </div>
 
 ## Translate your mental model

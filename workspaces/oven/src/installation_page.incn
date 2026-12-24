@@ -10,7 +10,6 @@ from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from std.primitives.locking import LockGuard
 from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.trace import Clock
@@ -24,8 +23,10 @@ from apple_sdk import selected_sdk
 from files import json_text
 from unit_publication import published_identity
 from rust_target import compiler_version, deployment_target
-from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, selected_value
-from pub::incan_platform.store import Snapshot, begin, commit, delete, get, lease, put
+from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, record_key, selected_value
+from graph_read_demands import note_graph_demand
+from pub::incan_platform.store import ReaderLease, Snapshot, begin, commit, delete, get, lease, put
+from pub::incan_platform.store.reader_leases import DiskReader
 from store_path_conversion import claim, snapshot
 from toolchain_types import InstalledCompiler, NativeCrate, Toolchain
 from installation_capability import (
@@ -55,16 +56,21 @@ model ReadScope:
     """One pinned bakery revision and, for a short CLI command, its selected installation page."""
 
     revision: str = ""
-    held: Option[Arc[LockGuard]] = None
+    held: Option[Arc[DiskReader]] = None
     command: bool = false
     validated: str = ""
     directory: str = ""
 
-    def pin(mut self, view: Snapshot) -> Result[Arc[LockGuard], str]:
-        """Share one lease across readers of the same immutable view; a different view replaces its guard."""
+    def pin(mut self, view: Snapshot) -> Result[Arc[DiskReader], str]:
+        """Share the installation's disk lease across readers of its immutable view."""
         revision = f"{view.root.value}\n{view.generation}\n{view.digest}\n{view.view}"
         if self.revision != revision:
-            self.held = Some(Arc.new(store_result(lease(view))?))
+            pin = match view.pin.clone():
+                Some(held) => held
+                None => store_result(lease(view))?
+            match pin:
+                ReaderLease.Disk(held) => self.held = Some(held)
+                ReaderLease.Memory(_) => return Err("the installation catalog requires a disk lease")
             self.revision = revision
         match self.held:
             None => return Err("installation read scope has no lease")
@@ -85,13 +91,19 @@ model ReadScope:
         self.command = false
         self.forget()
 
+    def close(mut self) -> None:
+        """End the process's installation interest before exit bypasses static destruction."""
+        self.end_command()
+
     def remember(mut self, key: str, directory: Path) -> None:
         """Record the admitted page generation selected for this command."""
         self.validated = key
         self.directory = directory.0
 
     def forget(mut self) -> None:
-        """End a command's selection before an absent page clears its decoded input projection."""
+        """Release the selected snapshot and forget the command's validation."""
+        self.held = None
+        self.revision = ""
         self.validated = ""
         self.directory = ""
 
@@ -107,6 +119,25 @@ pub def begin_command() -> None:
 pub def end_command() -> None:
     """End a resident request's frozen-input capture, including after a failed preparation."""
     SCOPE.end_command()
+
+
+pub def close_scope() -> None:
+    """Drop the process-owned installation lease at the CLI exit boundary."""
+    SCOPE.close()
+
+
+pub def release_scope() -> None:
+    """
+    End this command's lease on the catalog revision it read. Collection and its status preview count every live
+    lease as a reader, and the catalog is the home's own Bakery, so a held lease would keep that revision's expired
+    units for one more pass. A later read leases the revision current then.
+    """
+    SCOPE.forget()
+
+
+pub def holds_lease() -> bool:
+    """Whether this process still holds the lease of a catalog revision one of its reads selected."""
+    return SCOPE.held.is_some()
 
 
 pub def admitted_identity(directory: Path) -> Result[Option[str], str]:
@@ -139,6 +170,8 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
     view = store_result(snapshot(installation_catalog()?))?
     held = SCOPE.pin(view)?
     key = question(directory)
+    # A measured request names the catalog's selection and its sealed record among the frames it demands.
+    note_graph_demand("installation-page", view, binding(key))
     match store_result(get(view, binding(key)))?:
         None =>
             SCOPE.forget()
@@ -148,6 +181,7 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
             digest = read_binding(binding(key), value)?
             # 2. A selected corrupt page must never become a miss and silently reproduce itself.
             spec = specification(key, digest)
+            note_graph_demand("installation-record", view, store_result(record_key(spec, spec.records[0]))?)
             payload = store_result(selected_value(view, spec, spec.records[0], digest))?
             generation = observe(payload)?.stamp
             cache_key = f"{view.root.value}\n{digest}"
@@ -195,7 +229,7 @@ def recalled_page(
 
 pub def retain(
     directory: Path,
-    producer: (Path) -> Result[Toolchain, str],
+    producer: Callable[(Path) -> Result[Toolchain, str]],
     prepared: Option[Tuple[Toolchain, str]] = None,
 ) -> Result[Installation, str]:
     """
@@ -209,7 +243,7 @@ pub def retain(
 
 pub def readmit(
     directory: Path,
-    producer: (Path) -> Result[Toolchain, str],
+    producer: Callable[(Path) -> Result[Toolchain, str]],
     prepared: Option[Tuple[Toolchain, str]],
     intake: DriverCapabilityIntake,
     runtime: Option[RetainedRuntimeReceipt] = None,
@@ -237,7 +271,7 @@ pub def restore_selection(directory: Path, previous: Option[str]) -> Result[None
 
 def retain_generation(
     directory: Path,
-    producer: (Path) -> Result[Toolchain, str],
+    producer: Callable[(Path) -> Result[Toolchain, str]],
     prepared: Option[Tuple[Toolchain, str]],
     replace: bool,
     intake: DriverCapabilityIntake,
@@ -395,8 +429,10 @@ def capture(
         document = driver_document(installed.driver, driver)
         profiles = driver_profiles(installed, [document])?
         installed.supports_plan_module_selection_digest = profiles.plan_selection
+        installed.supports_paged_plan_module_selection = profiles.paged_plan_selection
         installed.supports_library_checked_local = profiles.library_local
         installed.supports_provider_body_count = profiles.provider_body_count
+        installed.supports_native_library_reuse = profiles.native_library_reuse
         documents.append(document)
     if let Some(verified) = runtime:
         documents.append(runtime_document(directory, alias, verified)?)
@@ -513,7 +549,7 @@ def standard_packages(standard: Path) -> Result[StandardPackages, str]:
                 continue
             paths.append(manifest.0)
             stamps.append(observe(manifest)?.stamp)
-            project = intake_result(load_project(entry, reader))?
+            project = intake_result(load_project(entry, reader, standard=true))?
             manifests.append(
                 StandardManifest(
                     root=project.root,

@@ -5,13 +5,12 @@ use incan_mir_plan_native::{
     assign as plan_assign, place as plan_place, sized_plan_type,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp,
-    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue,
+    AggregateKind, ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, HelperOp, LocalId,
+    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, PlaceRoot, Rvalue,
 };
 
 use crate::async_::is_future;
 use crate::builtin_calls::{lower_boolean_operator, lower_numeric_helper, lower_runtime_helper, validate_exact_float};
-use crate::builtins::list_call;
 use crate::callable_values::register_callable_item;
 use crate::carrier_operands::{bind_payload_in_place, boundary_plan_operand, element_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
@@ -32,12 +31,10 @@ use crate::frozen_plan::frozen_bytes_literal;
 use crate::function_items::{FunctionItem, function_item_callee, source_function_item};
 use crate::generators::generator_reference;
 use crate::hashed_collections::{collection_assignment, dictionary_entry_assignment, dictionary_index_assignment};
-use crate::list_iteration::{
-    inherit_borrowed_item, initialize_text_iterator, iterator_assignment, list_root_place, operand_list_place,
-};
-use crate::list_methods::{indexed_assignment, indexed_assignment_at};
+use crate::list_iteration::{inherit_borrowed_item, iterator_assignment, list_root_place, operand_list_place};
+use crate::list_methods::{indexed_assignment, indexed_assignment_at, set_list_element};
 use crate::list_values::{frozen_list_assignment, list_assignment, list_base_place, list_borrow};
-use crate::lists::{is_exclusive_borrow, is_list, is_owned_list, list_element, require_list_shape};
+use crate::lists::{is_exclusive_borrow, is_list, is_owned_list};
 use crate::matches::lower_enum_match;
 use crate::model_lists::{prefix_place, structural_prefix};
 use crate::model_values::compare_models;
@@ -63,8 +60,52 @@ pub fn lower_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if let Some(global) = destination.global() {
-        return write_static(module, builder, destination, global, value, span);
+    if let Some(local) = destination.local_id()
+        && matches!(value, Rvalue::Use(_))
+    {
+        use crate::helper_sites::HelperSite;
+        let site = match destination.projection.as_slice() {
+            [PlaceElem::Index(_)] => Some(HelperSite::CollectionWrite(local.index())),
+            [fields @ .., PlaceElem::Index(_)] | fields
+                if !fields.is_empty()
+                    && fields.iter().all(|step| {
+                        matches!(
+                            step,
+                            PlaceElem::Field {
+                                canonical: Some(_),
+                                structural: false,
+                                ..
+                            }
+                        )
+                    }) =>
+            {
+                Some(HelperSite::mutation(span, 0))
+            }
+            _ => None,
+        };
+        if let Some(site) = site {
+            return builder.at_helper_site(site, |builder| {
+                lower_selected_assignment(module, builder, destination, value, span)
+            });
+        }
+    }
+    lower_selected_assignment(module, builder, destination, value, span)
+}
+
+/// Dispatch an assignment under the checked site's identity, including through any materialization temporaries.
+fn lower_selected_assignment(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    destination: &SourcePlace,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let binding = match &destination.root {
+        PlaceRoot::Local(local) => *local,
+        PlaceRoot::Global(global) => return write_static(module, builder, destination, global, value, span),
+    };
+    if crate::static_loop_loans::initialize(builder, destination, span)? {
+        return Ok(());
     }
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
     // index or field write.
@@ -115,7 +156,7 @@ pub fn lower_assignment(
         let arguments = [ArgumentElement::One(left.clone()), ArgumentElement::One(right.clone())];
         return lower_runtime_helper(builder, helper, &arguments, &Some(destination.clone()), span);
     }
-    lower_local_assignment(module, builder, target.clone(), value, span)?;
+    lower_local_assignment(module, builder, target.clone(), Some(binding), value, span)?;
     inherit_borrowed_item(builder, &target, value);
     Ok(())
 }
@@ -131,6 +172,9 @@ fn concatenation_helper(ty: &PlanType) -> Option<HelperOp> {
 
 /// Replace a checked reference value's own slot; source receiver and projected writes still address their referents.
 pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
+    if let Some(field) = crate::open_trait_fields::project(builder, destination, true, span)? {
+        return Ok(field);
+    }
     if destination.projection.is_empty()
         && let Some(local) = destination.local_id()
     {
@@ -143,10 +187,32 @@ pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: 
 }
 
 /// Handle callable and iteration bindings before assigning an ordinary stored value with checked ownership.
+/// A projected callable keeps the field's erased signature and transfers its replacement as an ordinary owner.
 pub fn lower_local_assignment(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: Place,
+    binding: Option<LocalId>,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if let Some(local) = binding
+        && target.projection == Projection::Whole
+        && matches!(value, Rvalue::Use(_) | Rvalue::Aggregate(AggregateKind::Tuple, _))
+    {
+        return builder.at_helper_site(crate::helper_sites::HelperSite::Store(local.index()), |builder| {
+            lower_local_assignment_at(module, builder, target, binding, value, span)
+        });
+    }
+    lower_local_assignment_at(module, builder, target, binding, value, span)
+}
+
+/// Keep callable moves and nominal or tuple materialization under the same checked store site.
+fn lower_local_assignment_at(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: Place,
+    binding: Option<LocalId>,
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
@@ -162,12 +228,25 @@ pub fn lower_local_assignment(
     if builder.borrowed_items.contains(&target.local) {
         return Err("unsupported Body IR mutation of borrowed list iteration item".into());
     }
+    if target.projection != Projection::Whole
+        && matches!(
+            place_type(&builder.locals, &target),
+            PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+        )
+        && let Rvalue::Use(operand) = value
+    {
+        let expected = place_type(&builder.locals, &target);
+        let replacement = crate::carrier_operands::boundary_operand(builder, operand, &expected, span)?;
+        replace_owned_destination(builder, target, RvalueKind::Use(replacement), span);
+        return Ok(());
+    }
     if in_place_iteration_binding(builder, &target, value, span)? {
         return Ok(());
     }
     if let Rvalue::Closure { params, .. } = value
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
+        binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
         let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
@@ -177,6 +256,7 @@ pub fn lower_local_assignment(
             captured_operands,
             body,
         } => {
+            binding.ok_or("invalid Body IR closure without a checked expression binding")?;
             let closure = ClosureExpression {
                 parameters: params,
                 captures: captured_operands,
@@ -195,11 +275,19 @@ pub fn lower_local_assignment(
         } => return lower_generator_expression(module, builder, target, source, captured_operands, body, span),
         Rvalue::Use(operand) => {
             let ty = place_type(&builder.locals, &target);
+            if matches!(ty, PlanType::FunctionPointer(_))
+                && let Some(carrier) = retained_callable_adopter(builder, operand)
+            {
+                return bind_retained_callable_adopter(builder, target, operand, carrier, span);
+            }
             if callable_copy_type(&ty) || is_owned_callable(&ty) {
                 if crate::callable_adapters::adapt_held(builder, &target, operand, span)? {
                     return Ok(());
                 }
                 let callable = stored_callable(builder, operand, span)?;
+                if matches!(ty, PlanType::ExclusiveClosure(_)) {
+                    return assign_callable(builder, target, callable, false, span);
+                }
                 return match value_type(builder, &callable)? {
                     PlanType::NativeClosure(signature, send, sync) => {
                         let local = target.local;
@@ -223,6 +311,49 @@ pub fn lower_local_assignment(
         _ => {}
     }
     assign_stored_value(module, builder, target, value, span)
+}
+
+/// An abstract callable result can keep an owned adopter through a whole-local binding.
+fn retained_callable_adopter(builder: &Builder, operand: &SourceOperand) -> Option<PlanType> {
+    let SourceOperand::Place(read) = operand else {
+        return None;
+    };
+    if !read.place.projection.is_empty() {
+        return None;
+    }
+    let local = read.place.local_id()?;
+    let checked = builder.checked_local_types.get(local.index())?;
+    let ty = &builder.locals[table_position(builder.plan_local(local))].ty;
+    matches!(
+        (checked, ty),
+        (incan_semantics_core::IncanType::Function { .. }, PlanType::Model(..))
+    )
+    .then(|| ty.clone())
+}
+
+/// Transfer the concrete result at its last use or copy a binding that keeps its current owner.
+fn bind_retained_callable_adopter(
+    builder: &mut Builder,
+    target: Place,
+    operand: &SourceOperand,
+    carrier: PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let SourceOperand::Place(read) = operand else {
+        return Err("invalid retained callable adopter without a source place".into());
+    };
+    if target.projection != Projection::Whole {
+        return Err("invalid retained callable adopter in a projected binding".into());
+    }
+    let source = scalar_place(builder, &read.place, span)?;
+    let value = if read.last_use {
+        read_place(source, true, span)
+    } else {
+        crate::checked_values::clone_nominal_operand(builder, source, span)?
+    };
+    builder.locals[table_position(target.local)].ty = carrier;
+    replace_owned_destination(builder, target, RvalueKind::Use(value), span);
+    Ok(())
 }
 
 /// Assign an ordinary stored value after callable construction and iteration-binding admission.
@@ -267,6 +398,9 @@ fn assign_stored_value(
             return iterator_assignment(builder, target, value, span);
         }
         PlanType::FrozenCollection(name, _) => {
+            if builder.iteration_locals.contains(&target.local) {
+                return iterator_assignment(builder, target, value, span);
+            }
             if name == "FrozenList"
                 && let Rvalue::Aggregate(AggregateKind::List, _) = value
             {
@@ -283,7 +417,7 @@ fn assign_stored_value(
         return list_assignment(builder, target, value, span);
     }
     if matches!(ty, PlanType::String | PlanType::StringRef) && builder.iteration_locals.contains(&target.local) {
-        return initialize_text_iterator(builder, target, value, span);
+        return crate::text_cursor::initialize_text_iterator(builder, target, value, span);
     }
     if ty == PlanType::String {
         return lower_string_assignment(builder, target, value, span);
@@ -319,13 +453,19 @@ fn assign_stored_value(
         Rvalue::Use(SourceOperand::Constant(SourceConstant::None)) => {
             return lower_none_assignment(builder, target, span);
         }
-        Rvalue::Format(parts) => return lower_format(builder, target, parts, span),
+        Rvalue::Format(parts) => {
+            return lower_format(builder, target, parts, span);
+        }
         Rvalue::BinaryOp(operator, left, right) => match operator {
             BinOp::Pow => return lower_power_operator(builder, target, left, right, span),
-            BinOp::And => return lower_boolean_operator(builder, target, left, right, "boolean_and", span),
-            BinOp::Or => return lower_boolean_operator(builder, target, left, right, "boolean_or", span),
-            BinOp::FloorDiv => return lower_numeric_helper(builder, target, left, right, "py_floor_div", span),
-            BinOp::Mod => return lower_numeric_helper(builder, target, left, right, "py_mod", span),
+            BinOp::And | BinOp::Or | BinOp::FloorDiv | BinOp::Mod => {
+                let operation = crate::arithmetic_abi::ArithmeticCall::for_operator(*operator)
+                    .ok_or("checked operator has no native arithmetic declaration")?;
+                if matches!(operator, BinOp::And | BinOp::Or) {
+                    return lower_boolean_operator(builder, target, left, right, operation, span);
+                }
+                return lower_numeric_helper(builder, target, left, right, operation, span);
+            }
             _ => {
                 if compare_models(builder, target.clone(), *operator, left, right, span)? {
                     return Ok(());
@@ -370,12 +510,12 @@ fn store_operation(
             return lower_checked_int_assignment(builder, target, operation, span);
         }
     }
-    if is_nominal_type(&ty) || is_future(&ty) {
+    if matches!(ty, PlanType::Parameter(..) | PlanType::Applied(..)) || is_nominal_type(&ty) || is_future(&ty) {
         replace_owned_destination(builder, target, operation, span);
         return Ok(());
     }
     builder.emit(plan_assign(target.clone(), operation, span));
-    validate_exact_float(builder, &target, span);
+    validate_exact_float(builder, &target, span)?;
     Ok(())
 }
 
@@ -524,7 +664,7 @@ fn element_assignment(
         return exclusive_view_element_assignment(module, builder, destination, value, &ty, span);
     }
     let replacement = temporary(builder, ty.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &ty, span)?;
     let last = destination.projection.len() - 1;
@@ -533,20 +673,7 @@ fn element_assignment(
         if is_list(&container_type) {
             let subscript = scalar_operand(builder, index, span)?;
             let container = mutable_element_prefix(builder, destination, last, span)?;
-            let (leaf, depth) = require_list_shape(&container_type, "invalid Body IR list write container")?;
-            let reference = list_borrow(builder, container, true, span)?;
-            let output = temporary(builder, PlanType::Unit, span);
-            list_call(
-                builder,
-                "set_list",
-                list_element(&leaf, depth),
-                vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, ty],
-                PlanType::Unit,
-                vec![reference, subscript, argument],
-                output,
-                span,
-            );
-            return Ok(());
+            return set_list_element(builder, container, subscript, argument, span);
         }
         if is_collection(&container_type) {
             let types = collection_arguments(&container_type);
@@ -566,7 +693,11 @@ fn element_assignment(
 /// Replace an owned destination's old value, or overwrite a plain one.
 fn write_replacement(builder: &mut Builder, target: Place, ty: &PlanType, argument: Operand, span: &SourceSpan) {
     let operation = RvalueKind::Use(argument);
-    if *ty == PlanType::String || is_owned_list(ty) || is_owned_collection(ty) || is_nominal_type(ty) {
+    if matches!(ty, PlanType::String | PlanType::Parameter(..) | PlanType::Applied(..))
+        || is_owned_list(ty)
+        || is_owned_collection(ty)
+        || is_nominal_type(ty)
+    {
         replace_owned_destination(builder, target, operation, span);
     } else {
         builder.emit(plan_assign(target, operation, span));
@@ -587,7 +718,7 @@ fn exclusive_view_element_assignment(
         return Err("unsupported Body IR write through a shared stored view".into());
     }
     let replacement = temporary(builder, referent.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), value, span)?;
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &referent, span)?;
     let slot_reference = mutable_element_place(builder, destination, span)?;

@@ -8,7 +8,7 @@ use super::{CoverageReason, ExecutableRepresentationError, malformed};
 use crate::{CanonicalSymbolId, HirSourceSpan};
 
 /// Authenticated diagnostic facts from the dependency declarations selected for one compilation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExecutableDiagnosticFacts {
     /// Producer positions for the executable bodies that were loaded.
     pub sources: BTreeMap<CanonicalSymbolId, PublishedSource>,

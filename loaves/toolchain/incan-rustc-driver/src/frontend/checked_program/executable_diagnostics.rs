@@ -1,5 +1,6 @@
 //! Present a refused Loaf use at the source that selected it and at the producer's refusing form when known.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use incan_driver::body_ir::BodyIrError;
@@ -37,7 +38,7 @@ pub(super) fn checked_requirement(
         let call = if let Some(record) = analysis.namespace_planning(&module.file_path) {
             match record.read_preparation() {
                 Ok(facts) => call_site(&facts.calls, root),
-                Err(failure) => return failure,
+                Err(failure) => return failure.to_string(),
             }
         } else {
             authored.get(index).and_then(|body| call_in_module(body, root))
@@ -99,7 +100,7 @@ fn retained_executable_requirement(error: &ExecutableResolutionError, program: &
             let call = if let Some(record) = program.namespace_planning.get(Path::new(file)) {
                 match record.read_preparation() {
                     Ok(facts) => call_site(&facts.calls, root),
-                    Err(failure) => return failure,
+                    Err(failure) => return failure.to_string(),
                 }
             } else {
                 call_in_module(&program.modules[index], root)
@@ -170,46 +171,66 @@ fn render_requirement_at(
     )
 }
 
-/// Resolve checked use locations and read producer source only when lowering returned a refusal.
-pub(in crate::frontend) fn lowering_refusal(
-    error: LoweringError,
-    program: &super::CheckedProgram,
-    loaves: &[UnitLoaf],
-) -> String {
-    let LoweringError::Loaf(error) = error else {
-        return error.to_string();
-    };
-    let consumer = error.consumer.as_ref().and_then(|site| {
-        let (file, source) = authored_source(program, &site.file)?;
-        Some((file, source, span_at(source, site.line, site.column)?, site.label))
-    });
-    let (file, source, span, label) = consumer.unwrap_or((
-        &program.files[program.entry],
-        &program.sources[program.entry],
-        Span::default(),
-        "this source needs the declaration",
-    ));
-    let text = error.producer.as_ref().and_then(|producer| {
-        let SymbolOrigin::Package { library, module_path } = &producer.origin else {
-            return None;
+/// Source and selected Loaf identities needed to render a native lowering refusal.
+pub(in crate::frontend) struct LoweringDiagnostics<'a> {
+    pub(in crate::frontend) entry_file: &'a str,
+    pub(in crate::frontend) entry_source: &'a str,
+    pub(in crate::frontend) authored_files: &'a [String],
+    pub(in crate::frontend) authored_sources: &'a [String],
+    pub(in crate::frontend) package_versions: &'a BTreeMap<String, String>,
+    pub(in crate::frontend) loaves: &'a [UnitLoaf],
+}
+
+impl<'a> LoweringDiagnostics<'a> {
+    /// Lend the position and dependency inputs while releasing all dependence on checked bodies.
+    pub(in crate::frontend) fn from_program(program: &'a super::CheckedProgram, loaves: &'a [UnitLoaf]) -> Self {
+        Self {
+            entry_file: &program.files[program.entry],
+            entry_source: &program.sources[program.entry],
+            authored_files: &program.files[program.own..],
+            authored_sources: &program.sources[program.own..],
+            package_versions: &program.dependencies.package_versions,
+            loaves,
+        }
+    }
+
+    /// Resolve checked use locations and read producer source only when lowering returned a refusal.
+    pub(in crate::frontend) fn render(&self, error: LoweringError) -> String {
+        let LoweringError::Loaf(error) = error else {
+            return error.to_string();
         };
-        let loaf = loaves.iter().find(|loaf| &loaf.name == library)?;
-        let version = program.dependencies.package_versions.get(library)?;
-        published_loaf_source(loaf, version, module_path, Path::new(&producer.site.file))
-    });
-    let excerpt = error
-        .producer
-        .as_ref()
-        .map(|producer| producer_excerpt(producer, text.as_deref()));
-    render(
-        file,
-        source,
-        &CompileError::new(error.message, span)
-            .with_stable_code(error.code)
-            .with_primary_label(label)
-            .with_hint(error.hint),
-        excerpt,
-    )
+        let consumer = error.consumer.as_ref().and_then(|site| {
+            let (file, source) = source_at(self.authored_files, self.authored_sources, &site.file)?;
+            Some((file, source, span_at(source, site.line, site.column)?, site.label))
+        });
+        let (file, source, span, label) = consumer.unwrap_or((
+            self.entry_file,
+            self.entry_source,
+            Span::default(),
+            "this source needs the declaration",
+        ));
+        let text = error.producer.as_ref().and_then(|producer| {
+            let SymbolOrigin::Package { library, module_path } = &producer.origin else {
+                return None;
+            };
+            let loaf = self.loaves.iter().find(|loaf| &loaf.name == library)?;
+            let version = self.package_versions.get(library)?;
+            published_loaf_source(loaf, version, module_path, Path::new(&producer.site.file))
+        });
+        let excerpt = error
+            .producer
+            .as_ref()
+            .map(|producer| producer_excerpt(producer, text.as_deref()));
+        render(
+            file,
+            source,
+            &CompileError::new(error.message, span)
+                .with_stable_code(error.code)
+                .with_primary_label(label)
+                .with_hint(error.hint),
+            excerpt,
+        )
+    }
 }
 
 /// Use a producer's byte range only when it agrees with the available file's recorded position.
@@ -242,9 +263,14 @@ fn producer_excerpt<'a>(producer: &'a LoafProducerSite, source: Option<&'a str>)
 
 /// Borrow the exact checked text named by a lowering coordinate.
 fn authored_source<'a>(program: &'a super::CheckedProgram, file: &str) -> Option<(&'a str, &'a str)> {
-    program.files[program.own..]
+    source_at(&program.files[program.own..], &program.sources[program.own..], file)
+}
+
+/// Join a checked coordinate to its exact captured authored source.
+fn source_at<'a>(files: &'a [String], sources: &'a [String], file: &str) -> Option<(&'a str, &'a str)> {
+    files
         .iter()
-        .zip(&program.sources[program.own..])
+        .zip(sources)
         .find(|(path, _)| path.as_str() == file)
         .map(|(path, source)| (path.as_str(), source.as_str()))
 }
@@ -280,6 +306,7 @@ fn call_in_module(module: &BodyIrModule, target: &CanonicalSymbolId) -> Option<S
             let identity = match callee {
                 Callee::Function(CallableTarget::Named(call)) => call.canonical.as_ref(),
                 Callee::Method(call) => call.canonical.as_ref(),
+                Callee::ProviderOperation(call) => Some(&call.operation),
                 _ => None,
             };
             (identity == Some(target)).then_some(span)
@@ -289,13 +316,14 @@ fn call_in_module(module: &BodyIrModule, target: &CanonicalSymbolId) -> Option<S
 
 #[cfg(test)]
 mod tests {
+    use incan_lowering::{LoafLoweringRefusal, LoweringError};
     use incan_semantics_core::executable_representation::EXECUTABLE_REPRESENTATION_VERSION;
     use incan_semantics_core::executable_representation::ExecutableRepresentationError;
     use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
     use super::{
-        CompileError, ExecutableResolutionError, LoafDiagnosticSite, LoafProducerSite, Span, producer_excerpt, render,
-        render_requirement,
+        CompileError, ExecutableResolutionError, LoafDiagnosticSite, LoafProducerSite, LoweringDiagnostics, Span,
+        producer_excerpt, render, render_requirement,
     };
 
     /// An absent, incompatible, or malformed representation names the same checked use and declaration.
@@ -412,6 +440,29 @@ mod tests {
         assert!(unavailable.contains("src/lib.incn:2:5: form refused in the Loaf"));
         assert!(unavailable.contains("first_or()"));
         assert!(!unavailable.contains("bad_form()"));
+        let captured = LoweringDiagnostics {
+            entry_file: "entry.incn",
+            entry_source: "def main(): pass\n",
+            authored_files: &["src/main.incn".into()],
+            authored_sources: &[consumer.into()],
+            package_versions: &Default::default(),
+            loaves: &[],
+        };
+        let detached = captured.render(LoweringError::Loaf(Box::new(LoafLoweringRefusal {
+            code: "INCAN-N0103",
+            message: "instance refused".into(),
+            consumer: Some(LoafDiagnosticSite {
+                file: "src/main.incn".into(),
+                line: 2,
+                column: 5,
+                label: "this call needs the declaration",
+            }),
+            producer: Some(producer_site),
+            hint: "Use a supported declaration.",
+        })));
+        assert!(detached.contains("src/main.incn:2:5"));
+        assert!(detached.contains("src/lib.incn:2:5: form refused in the Loaf"));
+        assert!(detached.contains("Use a supported declaration."));
         Ok(())
     }
 }

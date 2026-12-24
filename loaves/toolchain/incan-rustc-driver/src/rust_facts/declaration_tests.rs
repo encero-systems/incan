@@ -21,14 +21,14 @@ use sha2::{Digest, Sha256};
 
 use super::{RustFactsRequest, RustFactsScope, extract};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const PATH: &str = "provider_native::native_len";
 const OWN: &str = "#[inline(never)] pub fn native_len(input: &str) -> i64 { input.len() as i64 }";
 const REEXPORT: &str = "pub use other_native::native_len;";
 
-/// Compile the actual metadata artifact used by the extractor, with the fixture's exact extern bindings.
-fn compile(
-    rustc: &Path,
+/// Compile the fixture against the same pinned compiler and sysroot that will read its metadata.
+pub(super) fn compile(
+    sysroot: &Path,
     directory: &Path,
     name: &str,
     source: &str,
@@ -38,8 +38,10 @@ fn compile(
     let input = directory.join("lib.rs");
     let output = directory.join(format!("lib{name}.rlib"));
     fs::write(&input, source)?;
-    let mut command = Command::new(rustc);
+    let mut command = Command::new(sysroot.join("bin/rustc"));
     command
+        .arg("--sysroot")
+        .arg(sysroot)
         .args(["--edition=2024", "--crate-type=rlib", "--crate-name", name, "-o"])
         .arg(&output)
         .arg(input);
@@ -76,26 +78,14 @@ fn provider_facts(sysroot: &Path, provider: PathBuf, other: Option<PathBuf>) -> 
     })?)
 }
 
-/// Resolve the pinned rustc, which also owns the sysroot in a driver test invocation.
-fn rustc_paths() -> TestResult<(PathBuf, PathBuf)> {
-    let rustc = std::env::var_os("RUSTC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("rustc"));
-    let output = Command::new(&rustc).args(["--print", "sysroot"]).output()?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-    }
-    Ok((rustc, PathBuf::from(String::from_utf8(output.stdout)?.trim())))
-}
-
 /// Complete an admitted public Rust signature's missing storage from the selected archive, then check the same source.
 #[test]
 fn sparse_public_rust_facts_demand_only_missing_storage() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
     let path = "storage_provider::Carrier";
     let artifact = compile(
-        &rustc,
+        &sysroot,
         root.path(),
         "storage_provider",
         "mod private { pub struct Carrier(i64); } pub use private::Carrier;",
@@ -182,6 +172,7 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
         .map_err(|error| error.message)?;
     let rust = RustFactsSetup {
         caches: vec![sparse.to_path_buf()],
+        local_headers: None,
     };
     let (report, _) = check_unit(&unit, &rust, GraphBodyRecords::default()).map_err(|error| error.message)?;
     Ok(report)
@@ -192,11 +183,11 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
 fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let root = tempfile::tempdir()?;
     let directory = root.path();
-    let (rustc, sysroot) = rustc_paths()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
     let owner = directory.join("owner");
-    let value = compile(&rustc, &owner, "value_owner", "pub struct Value;", &[])?;
+    let value = compile(&sysroot, &owner, "value_owner", "pub struct Value;", &[])?;
     let bridge = compile(
-        &rustc,
+        &sysroot,
         &directory.join("bridge"),
         "producer_bridge",
         "pub use value_owner::Value;",
@@ -205,7 +196,7 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let input = directory.join("lib.rs");
     let output = directory.join("provider_native.incngraph");
     let source = format!(
-        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
+        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub trait LocalEvidence {{ type Output; }}\nimpl<T: Copy> LocalEvidence for T {{ type Output = Carrier; }}\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
     );
     fs::write(&input, source)?;
     crate::rust_codegraph::export(&[
@@ -221,31 +212,7 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         input.display().to_string(),
     ])?;
     let cache = RustAbiCache::open(&output.with_extension("incngraph.rustabi"))?;
-    assert!(cache.get_with_origin("provider_native::Constants::COUNT")?.is_some());
-    assert!(cache.get_with_origin("provider_native::count")?.is_some());
-    let carrier = cache
-        .get_with_origin("provider_native::Carrier")?
-        .ok_or("missing published Rust carrier")?;
-    assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
-    assert!(carrier.item.definition_path.is_none());
-    let function = cache
-        .get("provider_native::carrier")?
-        .ok_or("missing carrier function")?;
-    let incan_lang::interop::RustItemKind::Function(function) = function.kind else {
-        return Err("carrier is not a Rust function".into());
-    };
-    assert_eq!(function.return_type, "provider_native::Carrier");
-    let foreign = cache
-        .get("provider_native::foreign")?
-        .ok_or("missing foreign carrier function")?;
-    let incan_lang::interop::RustItemKind::Function(foreign) = foreign.kind else {
-        return Err("foreign carrier is not a Rust function".into());
-    };
-    assert_eq!(foreign.return_type, "value_owner::Value");
-    assert_eq!(foreign.params[0].type_display, "value_owner::Value");
-    let path = "provider_native::foreign";
-    let raw = cache.get_with_origin(path)?.ok_or("missing foreign declaration")?;
-    check_bound_signatures(directory, &sysroot, &owner, &output, &raw)?;
+    verify_graph_declaration_lookup(&cache, directory, &sysroot, &owner, &output)?;
     let selected = cache.get_with_origin(PATH)?.ok_or("missing published Rust item")?;
     let declaration = selected.declaration.ok_or("missing published declaration origin")?;
     let row = rust_signature_row(&declaration, &selected.item)?;
@@ -270,8 +237,86 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         record["stable_identity"]["origin"]["path"],
         serde_json::json!(["provider_native", "native_len"])
     );
+    let canonical = incan_semantics_core::body_ir::rust_item_identity(path).ok_or("missing checked Rust identity")?;
+    let canonical = incan_driver::inspect::codegraph::codegraph_canonical_identity(&canonical);
+    assert_eq!(record["canonical_identity"], serde_json::to_value(canonical)?);
     assert_eq!(record["semantic_digest"], digest);
+    let mut index = LoafIndex::default();
+    index.add_rust_abi_cache(Arc::new(cache));
+    index.capture_rust_lookup_witnesses(&Default::default());
+    let (_, witness) = index
+        .validate_rust_lookups([PATH])
+        .next()
+        .ok_or("missing Rust witness")?;
+    let witness = witness?;
+    assert_eq!(witness.definition_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(
+        witness.identity.as_deref(),
+        Some(format!("{}::[rust-value:{digest}]", declaration.definition.identity).as_str()),
+    );
+    let carrier = records
+        .iter()
+        .find(|record| record["name"] == "Carrier")
+        .ok_or("missing re-exported carrier declaration in the graph")?;
+    assert_eq!(
+        carrier["canonical_identity"]["origin"]["path"],
+        serde_json::json!(["provider_native", "Carrier"])
+    );
     check_published_derive_macro(directory, &sysroot)
+}
+
+/// Confirm that the published lookup carries constants, local evidence and the foreign declaring owner.
+fn verify_graph_declaration_lookup(
+    cache: &RustAbiCache,
+    directory: &Path,
+    sysroot: &Path,
+    owner: &Path,
+    output: &Path,
+) -> TestResult {
+    assert!(cache.get_with_origin("provider_native::Constants::COUNT")?.is_some());
+    assert!(cache.get_with_origin("provider_native::count")?.is_some());
+    let carrier = cache
+        .get_with_origin("provider_native::Carrier")?
+        .ok_or("missing published Rust carrier")?;
+    assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
+    assert!(carrier.item.definition_path.is_none());
+    let RustItemKind::Type(info) = carrier.item.kind else {
+        return Err("published carrier has no type metadata".into());
+    };
+    let template = info
+        .implemented_traits
+        .iter()
+        .find(|item| item.path == "provider_native::LocalEvidence")
+        .ok_or("carrier did not retain the blanket implementation")?;
+    let evidence = cache
+        .get("provider_native::LocalEvidence")?
+        .ok_or("missing published trait")?;
+    let RustItemKind::Trait(evidence) = evidence.kind else {
+        return Err("published evidence is not a trait".into());
+    };
+    assert!(evidence.implementations.contains(template));
+    assert_eq!(
+        template.associated_type_bindings[0].value_path,
+        "provider_native::Carrier"
+    );
+    let function = cache
+        .get("provider_native::carrier")?
+        .ok_or("missing carrier function")?;
+    let incan_lang::interop::RustItemKind::Function(function) = function.kind else {
+        return Err("carrier is not a Rust function".into());
+    };
+    assert_eq!(function.return_type, "provider_native::Carrier");
+    let foreign = cache
+        .get("provider_native::foreign")?
+        .ok_or("missing foreign carrier function")?;
+    let incan_lang::interop::RustItemKind::Function(foreign) = foreign.kind else {
+        return Err("foreign carrier is not a Rust function".into());
+    };
+    assert_eq!(foreign.return_type, "value_owner::Value");
+    assert_eq!(foreign.params[0].type_display, "value_owner::Value");
+    let path = "provider_native::foreign";
+    let raw = cache.get_with_origin(path)?.ok_or("missing foreign declaration")?;
+    check_bound_signatures(directory, sysroot, owner, output, &raw)
 }
 
 /// A separately bound crate may witness the type even though the provider never loaded it.
@@ -282,12 +327,11 @@ fn check_bound_signatures(
     provider: &Path,
     raw: &incan_frontend::rust_abi_cache::NativeLookup,
 ) -> TestResult {
-    let rustc = sysroot.join("bin/rustc");
     let value = owner.join("libvalue_owner.rlib");
     let mut externs = vec![("value_owner".into(), value.clone())];
     for name in ["z_bridge", "a_bridge"] {
         let artifact = compile(
-            &rustc,
+            sysroot,
             &directory.join(name),
             name,
             "pub use value_owner::Value as Reached; pub use value_owner::Value as Other;",
@@ -328,17 +372,24 @@ fn check_bound_signatures(
         )?;
         let encoded = encode_native_facts(&facts)?;
         index.add_rust_fact_cache(&BTreeSet::new(), Arc::new(RustAbiCache::decode_owned(encoded)?));
-        let selected = index.rust_abi_record(path).ok_or("missing selected Rust record")?;
-        assert_eq!(selected.declaration, raw.declaration);
-        assert_eq!(
-            selected.signature_row()?.ok_or("missing selected signature")?.signature,
-            raw.signature_row()?.ok_or("missing defining signature")?.signature,
-        );
-        let incan_lang::interop::RustItemKind::Function(function) = selected.item.kind else {
-            return Err("bound carrier is not a Rust function".into());
+        let absent = "provider_native::Missing";
+        let selected = index.rust_abi_records([path, absent, path]).collect::<Vec<_>>();
+        let [(first_path, Some(first)), (absent_path, None), (last_path, Some(last))] = selected.as_slice() else {
+            return Err("selected Rust records lost a row or admitted the absent path".into());
         };
-        assert_eq!(function.return_type, expected);
-        assert_eq!(function.params[0].type_display, expected);
+        assert_eq!((*first_path, *absent_path, *last_path), (path, absent, path));
+        for selected in [first, last] {
+            assert_eq!(selected.declaration, raw.declaration);
+            assert_eq!(
+                selected.signature_row()?.ok_or("missing selected signature")?.signature,
+                raw.signature_row()?.ok_or("missing defining signature")?.signature,
+            );
+            let RustItemKind::Function(function) = &selected.item.kind else {
+                return Err("bound carrier is not a Rust function".into());
+            };
+            assert_eq!(function.return_type, expected);
+            assert_eq!(function.params[0].type_display, expected);
+        }
     }
     Ok(())
 }
@@ -387,11 +438,11 @@ fn check_published_derive_macro(directory: &Path, sysroot: &Path) -> TestResult 
 #[test]
 fn extracted_declarations_preserve_the_winning_rust_crate() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
-    let own = compile(&rustc, &root.path().join("own"), "provider_native", OWN, &[])?;
-    let other = compile(&rustc, &root.path().join("other"), "other_native", OWN, &[])?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let own = compile(&sysroot, &root.path().join("own"), "provider_native", OWN, &[])?;
+    let other = compile(&sysroot, &root.path().join("other"), "other_native", OWN, &[])?;
     let facade = compile(
-        &rustc,
+        &sysroot,
         &root.path().join("facade"),
         "provider_native",
         REEXPORT,
@@ -470,11 +521,11 @@ fn indexed_loaf(
 #[test]
 fn rust_extraction_ignores_a_non_inlined_body_edit() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
-    let first = compile(&rustc, root.path(), "provider_native", OWN, &[])?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let first = compile(&sysroot, root.path(), "provider_native", OWN, &[])?;
     let first = extract_provider(&sysroot, first, None)?;
     let second = compile(
-        &rustc,
+        &sysroot,
         root.path(),
         "provider_native",
         &OWN.replace("as i64", "as i64 + 1"),
@@ -500,8 +551,8 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
         pub const fn compile_time() -> i64 { compile_time_helper() }
     ";
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
-    let artifact = compile(&rustc, root.path(), "provider_native", source, &[])?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let artifact = compile(&sysroot, root.path(), "provider_native", source, &[])?;
     let facts = provider_facts(&sysroot, artifact, None)?;
 
     let definition = |name| {
@@ -521,6 +572,30 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
     let generic = definition("generic").ok_or("generic definition missing")?;
     let symbol = definition("symbol").ok_or("symbol dependency missing")?;
     assert!(generic.references.contains(&symbol.definition));
+
+    // The change gives a consumer new MIR without changing the selected signature.
+    let updated = source.replace(
+        "symbol() + runtime_const_helper()",
+        "symbol() + runtime_const_helper() + 1",
+    );
+    let artifact = compile(&sysroot, root.path(), "provider_native", &updated, &[])?;
+    let edited = provider_facts(&sysroot, artifact, None)?;
+    let path = "provider_native::generic";
+    let updated = edited
+        .declarations
+        .get(path)
+        .ok_or("edited generic definition missing")?;
+    assert_eq!(generic.definition, updated.definition);
+    assert_eq!(generic.references, updated.references);
+    assert_ne!(generic.body_digest, updated.body_digest);
+    let original_item = facts.items.get(path).ok_or("original generic signature missing")?;
+    let updated_item = edited.items.get(path).ok_or("edited generic signature missing")?;
+    let original_signature = rust_signature_row(generic, original_item)?;
+    let updated_signature = rust_signature_row(updated, updated_item)?;
+    assert_eq!(
+        library_declaration_semantic_digest(&generic.definition, original_signature)?,
+        library_declaration_semantic_digest(&updated.definition, updated_signature)?,
+    );
 
     // The bakery receives the same audited body digests the extractor selected from rustc.
     let records = root.path().join("records");

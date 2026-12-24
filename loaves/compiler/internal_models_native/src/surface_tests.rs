@@ -2,11 +2,11 @@
 
 use crate::overload_members::{MethodLookup, MethodReads};
 use crate::{
-    CheckedBodyCounts, CheckerRecordCounts, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutput,
-    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, CompilerContributors, CompilerExportMember,
-    GraphBodyFields, GraphBodyValue, GraphNamespaceValue, ManifestCacheValue, ManifestInventory, NamespaceAtom,
-    NamespaceEntry, NamespaceField, NamespaceIdentity, NamespaceOrder, NamespacePublication, NamespaceReference,
-    PayloadAdmission, RecordKey, SettledCallContract, SettledCallRead,
+    CheckedBodyCounts, CheckedRecord, CheckerRecordCounts, CompiledBodyDependencyRead, CompiledBodyFallback,
+    CompiledBodyOutput, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, CompilerContributors,
+    CompilerExportMember, GraphBodyFields, GraphBodyValue, GraphNamespaceValue, ManifestCacheValue, ManifestInventory,
+    NamespaceAtom, NamespaceEntry, NamespaceField, NamespaceIdentity, NamespaceOrder, NamespacePublication,
+    NamespaceReference, RecordKey, SettledCallContract, SettledCallRead,
 };
 
 /// A complete key whose context keeps its reference default.
@@ -117,6 +117,7 @@ fn compiled_outputs_carry_every_reference_field() {
         call_reads: vec![read],
         call_reads_known: true,
         identity_proof: vec![],
+        stored_callable_evidence: Vec::new(),
     };
     assert!(graph.call_reads_known);
     let body = GraphBodyValue {
@@ -127,11 +128,11 @@ fn compiled_outputs_carry_every_reference_field() {
     };
     let fields = GraphBodyFields {
         identity: body.identity,
-        local: vec![],
-        final_fields: vec![],
+        local: Default::default(),
+        final_fields: Default::default(),
         body_ir: vec![],
     };
-    assert!(fields.local.is_empty());
+    assert!(fields.local.rows.is_empty() && fields.local.reflections.is_empty());
 }
 
 /// Method lookup and namespace records carry every reference field. The lowering events and plan module records are
@@ -166,23 +167,16 @@ fn lookup_and_namespace_records_carry_every_reference_field() {
         offset: 0,
         length: 0,
         frame_digest: vec![],
+        inline_value: false,
         value_digest: "v".into(),
     };
     assert!(lookup.candidates.is_empty() && identity.path.is_empty() && publication.interface.is_empty());
     assert!(matches!(atom, NamespaceAtom::Fields(_)) && reference.offset == 0);
 }
 
-/// Unit, manifest and contributor records carry every reference field.
+/// Manifest and contributor records carry every reference field.
 #[test]
-fn unit_manifest_and_contributor_records_carry_every_reference_field() {
-    let admission = PayloadAdmission {
-        identity: "i".into(),
-        payload: "p".into(),
-        observation: "o".into(),
-        provenance: vec![],
-        facts: String::new(),
-        refusal: String::new(),
-    };
+fn manifest_and_contributor_records_carry_every_reference_field() {
     let cache = ManifestCacheValue {
         digest: vec![],
         payload: vec![],
@@ -210,7 +204,7 @@ fn unit_manifest_and_contributor_records_carry_every_reference_field() {
         key: "k".into(),
         revision: "r".into(),
     };
-    assert!(admission.facts.is_empty() && cache.digest.is_empty() && inventory.abi_digest.is_none());
+    assert!(cache.digest.is_empty() && inventory.abi_digest.is_none());
     assert!(contributors.vocabulary.is_empty() && member.key == "k");
 }
 
@@ -240,6 +234,7 @@ fn every_reference_field_default_is_published() {
     assert!(CheckerRecordCounts::__incan_default_artifact_refusals().is_empty());
     assert!(CheckerRecordCounts::__incan_default_restored().is_empty());
     assert!(CheckerRecordCounts::__incan_default_restored_body_ir().is_empty());
+    assert!(CheckedRecord::__incan_default_reflections().is_empty());
     assert!(GraphNamespaceValue::__incan_default_lowering_inputs().is_empty());
     assert!(GraphNamespaceValue::__incan_default_package_roots().is_empty());
     assert!(GraphNamespaceValue::__incan_default_call_reads().is_empty());
@@ -260,12 +255,7 @@ fn every_reference_field_default_is_published() {
     assert!(CompilerContributors::__incan_default_operations().is_empty());
     assert_eq!(HirSourceSpan::__incan_default_expansion(), None);
     assert!(ModelField::__incan_default_canonical());
-    let texts = [
-        RecordKey::__incan_default_context(),
-        PayloadAdmission::__incan_default_facts(),
-        PayloadAdmission::__incan_default_refusal(),
-    ];
-    assert!(texts.iter().all(String::is_empty));
+    assert!(RecordKey::__incan_default_context().is_empty());
     assert_eq!(NamespaceOrder::__incan_default_evidence(), "compiled-check");
     assert!(NamespaceOrder::__incan_default_members().is_empty());
     assert!(NamespaceOrder::__incan_default_certificate().is_empty());

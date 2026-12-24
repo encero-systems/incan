@@ -1,6 +1,8 @@
 //! Call argument storage: the parameter representation each frame slot holds and each call materializes.
 
-use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    Constant, EnumDeclaration, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, CallableParamDefault,
     Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, PlaceElem,
@@ -8,7 +10,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess, IncanType};
 
 use crate::builtin_calls::coerce_numeric_operand;
-use crate::callable_values::callable_argument;
+use crate::callable_values::{CallableArgumentMode, callable_argument};
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_constant, scalar_place};
 use crate::closures::{function_assignment, packed_input, parameter_representation};
@@ -24,6 +26,7 @@ use crate::frame::{
 use crate::frozen_equality::{borrow_frozen, frozen_place, frozen_reference_type};
 use crate::generators::is_generator_type;
 use crate::generators::{generator_reference, is_generator_reference};
+use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::list_methods::materialized_receiver;
@@ -34,11 +37,37 @@ use crate::lists::{is_list, is_mutable_list_reference};
 use crate::mutable_parameters::{exclusive_referent, mutable_argument};
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
+use crate::plan_indices::table_position;
+use crate::program_context::ProgramContext;
 use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
 use crate::static_storage::computed_static_root;
 use crate::text_plan::owned_literal;
 use crate::validation_errors::validation_error_reference;
+
+/// Lend a callable's closed signature and the original declaration that owns its deferred-execution shape.
+#[derive(Clone, Copy)]
+pub(crate) struct CallFrame<'a> {
+    pub(crate) signature: &'a Body,
+    pub(crate) template: &'a Body,
+}
+
+impl<'a> From<&'a Body> for CallFrame<'a> {
+    /// Use the same body as the signature and its declaration when no generic substitution is needed.
+    fn from(body: &'a Body) -> Self {
+        Self {
+            signature: body,
+            template: body,
+        }
+    }
+}
+
+impl CallFrame<'_> {
+    /// Use the checked generator fact for the template without requiring its blocks at a call site.
+    pub(crate) fn is_generator(self, recorded: &crate::RecordedLayouts) -> Result<bool, String> {
+        recorded.is_generator(self.template)
+    }
+}
 
 /// A deferred producer owns its value parameters; ordinary frames retain the shared collection ABI.
 ///
@@ -48,52 +77,70 @@ use crate::validation_errors::validation_error_reference;
 /// arrives at a type with a shared executable form for a private callable, and at any read-only type for a published
 /// callable, as on the base; lowering lends both through the same carriers. An immutable list input of a synchronous
 /// frame is then lent as a slice of the caller's list (`read_only_list_slot`).
-pub fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
-    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
-}
-
-/// Determine storage from the checked declaration and its independently available deferred-execution fact.
 pub(crate) fn stored_parameter_type_for_frame(
     body: &Body,
     parameter: &CallableParam,
     ty: PlanType,
     generator: bool,
 ) -> Result<PlanType, String> {
+    stored_parameter_at_result(body, parameter, ty, &body.return_type, generator)
+}
+
+/// Read the storage decision for a frame that runs as its body says.
+#[cfg(test)]
+pub(crate) fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
+    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
+}
+
+/// Decide the storage once for either an ordinary frame or a selected generic signature's result type.
+fn stored_parameter_at_result(
+    body: &Body,
+    parameter: &CallableParam,
+    ty: PlanType,
+    result: &IncanType,
+    generator: bool,
+) -> Result<PlanType, String> {
     let stored = lent_parameter_type(parameter, ty, generator)?;
-    if lends_list_slice(body, parameter, generator) {
+    if lends_list_slice_at_result(body, parameter, result, generator) {
         return Ok(read_only_list_slot(stored));
     }
     Ok(stored)
 }
 
 /// Whether an immutable list in this slot is lent as a slice: a required, ordinary input of a synchronous frame
-/// whose source names no exclusive or owned access and that the result cannot borrow from. A future keeps the vector
-/// reference its captured frame holds, a default keeps the vector it materializes for the call, and an input the result
-/// may borrow keeps the caller's vector, since a construct without a slice route reads a copy the result cannot
-/// outlive.
+/// whose source names no exclusive or owned access, that the result cannot borrow from and that the body does not view
+/// as a native vector. A future keeps the vector reference its captured frame holds, a default keeps the vector it
+/// materializes for the call, an input the result may borrow keeps the caller's vector, since a construct without a
+/// slice route reads a copy the result cannot outlive, and a vector view keeps the caller's vector it views.
 pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool) -> bool {
+    lends_list_slice_at_result(body, parameter, &body.return_type, generator)
+}
+
+/// Test the same loan policy with the checked result selected for this signature.
+fn lends_list_slice_at_result(body: &Body, parameter: &CallableParam, result: &IncanType, generator: bool) -> bool {
     !body.is_async
         && !generator
         && !parameter.mutable
         && !parameter.native_owned
+        && !parameter.native_vector
         && parameter.kind == IncanCallableParamKind::Normal
         && matches!(parameter.default, CallableParamDefault::Required)
         && matches!(
             parameter.input_access,
             IncanInputAccess::Inferred | IncanInputAccess::InferredShared | IncanInputAccess::Shared
         )
-        && !result_may_borrow(body, parameter)
+        && !result_may_borrow(body, parameter, result)
 }
 
 /// Whether the body's result may borrow from `parameter`: a returned view names its source, and a result that holds a
 /// reference borrows from the frame's reference inputs, as Rust's lifetime elision ties it to them.
-fn result_may_borrow(body: &Body, parameter: &CallableParam) -> bool {
+fn result_may_borrow(body: &Body, parameter: &CallableParam, result: &IncanType) -> bool {
     let viewed = body
         .returned_view
         .as_ref()
         .and_then(|view| body.params.get(view.slot))
         .is_some_and(|source| source.local == parameter.local);
-    viewed || holds_reference(&body.return_type)
+    viewed || holds_reference(result)
 }
 
 /// Whether `ty` holds a shared or exclusive reference, directly or inside a type argument or tuple element.
@@ -151,21 +198,63 @@ pub fn owned_collection(ty: &PlanType) -> bool {
 /// `mut` text, models and enums take an exclusive reference to the caller's value; a `mut` scalar is the callee's own
 /// copy. Rest parameters consume their checked owned packs. A `mut` tuple borrows its complete layout; an iterator
 /// without retained exclusive storage stays refused.
-pub fn call_parameter_type(builder: &Builder, body: &Body, parameter: &CallableParam) -> Result<PlanType, String> {
-    let declared = native_source_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
+pub(crate) fn call_parameter_type(
+    builder: &Builder,
+    frame: CallFrame<'_>,
+    parameter: &CallableParam,
+) -> Result<PlanType, String> {
+    declare_call_parameter_type(
+        &builder.program,
+        frame,
+        parameter,
         &builder.unions,
-        &parameter.ty,
         &builder.intrinsics,
         &builder.file,
+    )
+}
+
+/// Determine an argument's exact native contract without opening the caller or callee's executable.
+pub(crate) fn declare_call_parameter_type(
+    program: &ProgramContext,
+    frame: CallFrame<'_>,
+    parameter: &CallableParam,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
+    let body = frame.signature;
+    let ty = declared_parameter_representation(program, body, parameter, true, unions, intrinsics, file)?;
+    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
+}
+
+/// Resolve the parameter's checked type and, when `retained`, the representation retained for its original local.
+fn declared_parameter_representation(
+    program: &ProgramContext,
+    body: &Body,
+    parameter: &CallableParam,
+    retained: bool,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
+    let declared = native_source_type(
+        &program.constructors,
+        &program.nominals,
+        &program.enums,
+        unions,
+        &parameter.ty,
+        intrinsics,
+        file,
     )?;
-    let ty = parameter_representation(body, parameter.local.index(), declared)?;
+    let ty = if retained {
+        parameter_representation(body, parameter.local.index(), declared)?
+    } else {
+        declared
+    };
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type_for_frame(body, parameter, ty, builder.program.recorded.is_generator(body)?)
+    Ok(ty)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.
@@ -217,7 +306,7 @@ pub fn ordered_slot_operands(
         ArgumentBinding::Resolved {
             arguments,
             defaulted_slots,
-        } => resolved_slot_operands(builder, arguments, defaulted_slots.len(), elements, types, span, policy),
+        } => resolved_slot_operands(builder, arguments, defaulted_slots, elements, types, span, policy),
         ArgumentBinding::ResolvedDeclarationOrder {
             arguments,
             defaulted_slots,
@@ -227,7 +316,7 @@ pub fn ordered_slot_operands(
                     return Err("unsupported Body IR binding outside declaration order".into());
                 }
             }
-            resolved_slot_operands(builder, arguments, defaulted_slots.len(), elements, types, span, policy)
+            resolved_slot_operands(builder, arguments, defaulted_slots, elements, types, span, policy)
         }
         ArgumentBinding::UnresolvedPositional => {
             if !policy.positional || elements.len() - policy.offset != count {
@@ -238,14 +327,11 @@ pub fn ordered_slot_operands(
                 match &elements[index + policy.offset] {
                     ArgumentElement::One(value) => {
                         let access = argument_access(&policy.accesses, count, index)?;
-                        operands.push(call_argument_operand(
-                            builder,
-                            value,
-                            &types[index],
-                            span,
-                            policy.owned,
-                            access,
-                        )?);
+                        operands.push(
+                            builder.at_helper_site(HelperSite::CallInput(index + policy.offset), |builder| {
+                                call_argument_operand(builder, value, &types[index], span, policy.owned, access)
+                            })?,
+                        );
                     }
                     _ => return Err("unsupported Body IR named or spread ArgumentElement".into()),
                 }
@@ -255,18 +341,18 @@ pub fn ordered_slot_operands(
     }
 }
 
-/// Pass already evaluated resolved values by slot, preserving the ownership order their binding variant records.
+/// Pass evaluated values by slot and pack omission only where an erased callable accepts an absent argument.
 fn resolved_slot_operands(
     builder: &mut Builder,
     bindings: &[BoundArgument],
-    default_count: usize,
+    defaulted_slots: &[usize],
     elements: &[ArgumentElement],
     types: &[PlanType],
     span: &SourceSpan,
     policy: &SlotPolicy,
 ) -> Result<Vec<Operand>, String> {
     let count = types.len();
-    if default_count != 0 || bindings.len() != elements.len() - policy.offset || bindings.len() != count {
+    if bindings.len() != elements.len() - policy.offset || bindings.len() + defaulted_slots.len() != count {
         return Err("unsupported Body IR defaulted or incomplete ArgumentBinding".into());
     }
     let mut operands: Vec<Operand> = (0..count).map(|_| literal(Constant::Unit, span)).collect();
@@ -280,15 +366,27 @@ fn resolved_slot_operands(
         match elements[index + policy.offset].as_one() {
             Some(value) => {
                 let access = argument_access(&policy.accesses, count, slot)?;
-                operands[slot] = call_argument_operand(builder, value, &types[slot], span, policy.owned, access)?;
+                operands[slot] = builder.at_helper_site(HelperSite::CallInput(slot + policy.offset), |builder| {
+                    call_argument_operand(builder, value, &types[slot], span, policy.owned, access)
+                })?;
             }
             None => return Err("unsupported Body IR named or spread ArgumentElement".into()),
         }
     }
+    for &slot in defaulted_slots {
+        if slot >= count || occupied.contains(&slot) {
+            return Err("invalid Body IR default argument slot map".into());
+        }
+        let Some((owner, _)) = crate::callable_optionals::optional_slot(builder, &types[slot]) else {
+            return Err("unsupported Body IR defaulted or incomplete ArgumentBinding".into());
+        };
+        occupied.push(slot);
+        operands[slot] = crate::callable_optionals::pack_optional_slot(builder, &types[slot], owner, None, span);
+    }
     Ok(operands)
 }
 
-/// Honor explicit input authority before ordinary collection borrowing, callable adaptation, or boundary coercion.
+/// Preserve checked input access and pack present inputs at an erased callable's omittable slots.
 pub fn call_argument_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -297,17 +395,63 @@ pub fn call_argument_operand(
     owned: bool,
     input_access: IncanInputAccess,
 ) -> Result<Operand, String> {
+    if let Some((owner, payload)) = crate::callable_optionals::optional_slot(builder, ty) {
+        if let SourceOperand::Place(read) = value
+            && read.place.projection.is_empty()
+            && let Some(local) = read.place.local_id()
+            && builder.locals[table_position(builder.plan_local(local))].ty == *ty
+        {
+            return boundary_operand(builder, value, ty, span);
+        }
+        let value = call_argument_operand(builder, value, &payload, span, owned, input_access)?;
+        return Ok(crate::callable_optionals::pack_optional_slot(
+            builder,
+            ty,
+            owner,
+            Some(value),
+            span,
+        ));
+    }
     let _ = owned;
     if input_access != IncanInputAccess::Inferred {
         return explicit_argument_operand(builder, value, ty, span, input_access);
     }
+    inferred_argument_operand(builder, value, ty, span)
+}
+
+/// Lower the checked inferred boundary after optional packing and explicit input access have been resolved.
+fn inferred_argument_operand(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     if matches!(value, SourceOperand::Constant(_)) && exclusive_referent(ty).is_some() {
         return mutable_argument(builder, value, ty, span);
     }
     match ty {
-        PlanType::ClosureRef(signature) => return callable_argument(builder, value, signature, span, false),
+        PlanType::FunctionPointer(_)
+            if let SourceOperand::Place(read) = value
+                && read.fact == OwnershipFact::MutBorrow =>
+        {
+            // A mutable binder can hold a Copy function pointer by value. Only a reference argument
+            // may let its callee replace the caller's slot.
+            let place = scalar_place(builder, &read.place, span)?;
+            if crate::closures::callable_copy_type(&place_type(&builder.locals, &place)) {
+                return function_argument(builder, ty, read_place(place, false, span), span);
+            }
+        }
+        PlanType::ClosureRef(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Shared);
+        }
+        PlanType::NativeClosure(..) => {
+            return crate::native_callables::boxed_callback_argument(builder, value, ty, span);
+        }
         PlanType::ExclusiveClosure(signature) => {
-            return callable_argument(builder, value, signature, span, true);
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Exclusive);
+        }
+        PlanType::LendingClosure(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Lending);
         }
         PlanType::StringRef => return borrow_text_operand(builder, value, span),
         PlanType::StrRef => return borrow_str_operand(builder, value, span),
@@ -326,6 +470,9 @@ pub fn call_argument_operand(
                 matches!(ty, PlanType::SliceMutRef(_)),
                 span,
             );
+        }
+        PlanType::ScalarMutRef(referent) if matches!(referent.as_slice(), [PlanType::Closure(_)]) => {
+            return mutable_argument(builder, value, ty, span);
         }
         PlanType::ScalarRef(_) | PlanType::ScalarMutRef(_) => {
             return borrow_scalar_operand(
@@ -412,7 +559,8 @@ pub fn function_argument(
     Ok(value)
 }
 
-/// Borrow a checked nominal or enum, preserving existing loans and lending the copy an ordinary static read takes.
+/// Borrow a checked nominal or enum, preserving existing loans and lending the copy an ordinary static read takes. A
+/// value without storage, such as `None`, gets its own.
 pub fn shared_nominal_argument(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -420,7 +568,8 @@ pub fn shared_nominal_argument(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let SourceOperand::Place(read) = value else {
-        return Err("unsupported Body IR shared receiver without a place".into());
+        let (referent, _) = reference_contract(ty)?;
+        return materialized_shared_argument(builder, value, ty, referent, span);
     };
     let receiver = if read.place.global().is_some() {
         computed_static_root(builder, &read.place, span)?
@@ -546,8 +695,9 @@ fn inferred_shared_argument(
             span,
         );
     }
-    // 2. These carriers already lend through the route an ordinary parameter of that carrier takes.
-    if has_ordinary_lending_route(expected) {
+    // 2. An erased callable is only borrowed directly when the owner already exists. A function item still
+    // needs its checked view constructed before it can lend that view.
+    if has_ordinary_lending_route(expected) && !matches!(referent, PlanType::Closure(_)) {
         return call_argument_operand(builder, value, expected, span, false, IncanInputAccess::Inferred);
     }
     // 3. A union member becoming its union, for example, has no storage of the selected type yet.
@@ -643,7 +793,7 @@ fn explicit_constant_argument(
         if *expected != PlanType::String {
             return Err("unsupported Body IR owned text literal carrier mismatch".into());
         }
-        return Ok(read_place(owned_literal(builder, text, span), true, span));
+        return Ok(read_place(owned_literal(builder, text, span)?, true, span));
     }
     if !numeric_carrier(expected) && !matches!(expected, PlanType::Bool | PlanType::Unit) {
         return Err("unsupported Body IR explicit owned constant carrier".into());

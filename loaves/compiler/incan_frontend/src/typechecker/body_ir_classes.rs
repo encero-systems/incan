@@ -6,8 +6,8 @@ use super::TypeChecker;
 use super::type_info::BodyIrClassInheritance;
 use crate::ast::{Declaration, Expr, Program, Span, Spanned, Statement};
 use crate::symbols::{ClassInfo, MethodInfo, ResolvedType, TypeInfo};
+use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{ClassInheritance, ClassMethodImplementation};
-use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 impl TypeChecker {
     /// Retain the checked parent edge, constructor order and nearest implementation of each inherited receiver slot.
@@ -132,6 +132,7 @@ impl TypeChecker {
         let TypeInfo::Class(info) = self.lookup_type_info(name)? else {
             return None;
         };
+        let module = &self.symbols.module_type_identity(name)?.origin;
         let parent = self.symbols.module_type_identity(parent_name)?.clone();
         let field_identities = info
             .field_order
@@ -171,9 +172,9 @@ impl TypeChecker {
                     info.properties.get(slot)?.identity.as_ref()?,
                 );
             }
-            if matches!(self.symbols.module_type_identity(ancestor_name).map(|id| &id.origin),
-                Some(SymbolOrigin::Package { library, .. }) if self.loaves.package_names().any(|(_, name)| name == library))
-            {
+            // A class of another module names its own parent there, where this module cannot look. Its tables already
+            // hold what it inherits, and Body IR adds the slots that it overrides from its own checked edge.
+            if self.symbols.module_type_identity(ancestor_name).map(|id| &id.origin) != Some(module) {
                 break;
             }
             current = ancestor.extends.as_deref();

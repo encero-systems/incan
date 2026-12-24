@@ -1,0 +1,167 @@
+"""Typed immutable payload groups enrolled and retired under the payload registration gate."""
+
+from std.primitives.crumb.values import Value
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
+from loaf.store.index import view_digest
+from loaf.store.collection_names import CollectionNames
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, io_failure, place_synced
+from loaf.store.path import StorePath as Path
+from loaf.store.reader_leases import ReaderLease, ReaderStatus, acquire_reader_with_record, lock_entry, probe_reader
+from loaf.store.record_rows import StoreRow
+from loaf.store.work_budget import WorkBudget
+
+const GROUP_PREFIX: str = "group-"
+const GROUP_SUFFIX: str = ".crumb"
+const GROUP_LIMIT: int = 64
+const GROUP_RECORD_BYTES: int = 16384
+static groups_read: int = 0
+
+
+pub def payload_group_reads() -> int:
+    """Count live typed groups admitted by collection in this process."""
+    return groups_read
+
+
+pub def canonical_digest(digest: str) -> bool:
+    """Require exactly one canonical content name, with no path or record delimiters."""
+    if len(digest) != 64:
+        return false
+    for character in digest:
+        if character not in "0123456789abcdef":
+            return false
+    return true
+
+
+pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result[ReaderLease, StoreError]:
+    """Enroll one content set under the caller's gate; every returned payload handle shares this owned lease."""
+    names = sorted([digest for digest in set(digests)])
+    if len(names) == 0 or len(names) > GROUP_LIMIT:
+        return Err(invalid(directory, "payload group exceeds its batch bound"))
+    for digest in names:
+        if not canonical_digest(digest):
+            return Err(invalid(directory, "payload group has an invalid digest"))
+    data = group_shape().encode("payload group", [Value.List([Value.Text(digest) for digest in names])])?
+    name = GROUP_PREFIX + hexlify(sha256.digest(data))
+    record = group_record(directory, name)
+    if record.is_file():
+        # A concurrent owner can share the content name, but never a damaged group record.
+        _ = decode_group(record, name, open_group(record)?)?
+    else:
+        place_synced(record, data)?
+    logical = directory.joinpath(name)
+    return acquire_reader_with_record(logical, gate, record).map_err((error) => io_failure(logical, error))
+
+
+pub def retain_payload_groups(
+    directory: Path, marked: CollectionNames, work: WorkBudget, retire: bool = true,
+) -> Result[None, StoreError]:
+    """
+    1. Visit each group lease once while the caller excludes enrollment and retirement.
+    2. Admit each live group's bounded typed record once per marking and mark all of its members; a group the same
+       marking already holds is not read again, so a caller can repeat this after releasing its gate.
+    3. With `retire`, remove ended groups and records abandoned before enrollment; an observation leaves them.
+    """
+    if not directory.is_dir():
+        return Ok(None)
+    mut entries = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+    while let Some(entry) = entries.next().map_err((error) => io_failure(directory, error))?:
+        name = entry.name()
+        if name.startswith("." + GROUP_PREFIX) and name.endswith(".incan.lock"):
+            logical = name[1:len(name) - 11]
+            if not group_name(logical):
+                return Err(invalid(entry, "invalid payload group lease name"))
+            retain_group(directory, logical, marked, work, retire)?
+        elif retire and name.startswith(GROUP_PREFIX) and name.endswith(GROUP_SUFFIX):
+            logical = name[:len(name) - len(GROUP_SUFFIX)]
+            if not group_name(logical):
+                return Err(invalid(entry, "invalid payload group record name"))
+            # An ended lease listed earlier in this pass already retired its record, which the listing can still name.
+            if not lock_entry(directory.joinpath(logical)).exists() and entry.exists():
+                entry.store_unlink().map_err((error) => io_failure(entry, error))?
+    return Ok(None)
+
+
+def retain_group(
+    directory: Path, name: str, marked: CollectionNames, work: WorkBudget, retire: bool,
+) -> Result[None, StoreError]:
+    """Probe one group without waiting on a producer, retaining only its member names within the work budget."""
+    logical = directory.joinpath(name)
+    record = group_record(directory, name)
+    match probe_reader(logical).map_err((error) => io_failure(logical, error))?:
+        ReaderStatus.Live =>
+            # The group's own content name records that this marking already holds all of its members.
+            if marked.contains(name):
+                return Ok(None)
+            image = open_group(record)?
+            charge = 512 + image.len() * 16
+            work.reserve(charge, "payload group decoding")?
+            names = decode_group(record, name, image)?
+            groups_read += 1
+            for digest in names:
+                marked.add(digest)?
+            marked.add(name)?
+            work.release(charge)?
+        ReaderStatus.Ended(held) =>
+            if retire:
+                if record.exists():
+                    record.store_unlink().map_err((error) => io_failure(record, error))?
+                entry = lock_entry(logical)
+                entry.store_unlink().map_err((error) => io_failure(entry, error))?
+        ReaderStatus.Absent =>
+            if retire and record.exists():
+                record.store_unlink().map_err((error) => io_failure(record, error))?
+    return Ok(None)
+
+
+def open_group(record: Path) -> Result[MappedView, StoreError]:
+    """Map one bounded group once, before reserving its decoding capacity."""
+    mapped = record.store_map_read().map_err((error) => io_failure(record, error))?
+    if mapped.len() > GROUP_RECORD_BYTES:
+        return Err(invalid(record, "payload group record exceeds its bound"))
+    if let Some(view) = mapped.view(0, mapped.len()):
+        return Ok(view)
+    return Err(invalid(record, "payload group has no complete image"))
+
+
+def decode_group(record: Path, name: str, image: MappedView) -> Result[list[str], StoreError]:
+    """Authenticate the exact content name and refuse malformed, duplicate or unbounded member sets."""
+    if GROUP_PREFIX + hexlify(view_digest(image)) != name:
+        return Err(invalid(record, "payload group does not match its content name"))
+    cells = group_shape().decode_view(record.value, image)?
+    if let Value.List(items) = cells[0]:
+        if len(items) == 0 or len(items) > GROUP_LIMIT:
+            return Err(invalid(record, "payload group exceeds its batch bound"))
+        mut names: list[str] = []
+        for item in items:
+            if let Value.Text(digest) = item:
+                if canonical_digest(digest):
+                    names.append(digest)
+                    continue
+            return Err(invalid(record, "payload group has an invalid digest"))
+        if names != sorted([digest for digest in set(names)]):
+            return Err(invalid(record, "payload group members are not unique and ordered"))
+        return Ok(names)
+    return Err(invalid(record, "payload group has no member list"))
+
+
+def group_shape() -> StoreRow:
+    """Version the immutable set retained by one preparation lease."""
+    return StoreRow.define(b"paygr1\x00", "incan.store.payload-group/1", [("digests", "list<string>")])
+
+
+def group_record(directory: Path, name: str) -> Path:
+    """Keep the typed group beside the exact lease whose last owner retires it."""
+    return directory.joinpath(name + GROUP_SUFFIX)
+
+
+def group_name(name: str) -> bool:
+    """Recognize precisely the group's content-addressed lease coordinate."""
+    return name.startswith(GROUP_PREFIX) and canonical_digest(name[len(GROUP_PREFIX):])
+
+
+def invalid(path: Path, detail: str) -> StoreError:
+    """Refuse invalid preparation evidence before any payload can be reclaimed."""
+    return failure(StoreFailure.Integrity, path.value, detail)

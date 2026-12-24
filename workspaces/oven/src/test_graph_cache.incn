@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from rust::incan_stdlib::testing import TestEnv
+from rust::std::os::unix::net import UnixListener
 from rust::std::time import Instant
 from std.json import JsonValue, parse
 from std.tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from graph_cache import (
     parse_origins,
     relationship_candidates,
     save_observations,
+    tree_inputs,
     write_relationships,
 )
 from graph_incan import prepared_unit
@@ -26,6 +28,7 @@ from graph_context_items import compact_line, node_item
 from graph_queries import portable_source_anchor, selection_keys
 from features import FeatureRequest
 from home import dependency_artifact_dir
+from home_paths import BAKERY_OVERRIDE
 from intake import ManifestReader
 from toolchain import Toolchain, load_toolchain
 from unit import describe
@@ -46,6 +49,28 @@ def reference(id: str, target: str, name: str) -> str:
 def declaration(id: str, name: str) -> JsonValue:
     """One declaration a term can name."""
     return parse(f"{{\"record\":\"declaration\",\"id\":\"{id}\",\"name\":\"{name}\"}}").unwrap()
+
+
+pub def test_source_tree_skips_the_bakery_and_other_socket_entries(mut env: TestEnv) -> Result[None, str]:
+    """Keep authored inputs and assets when the project also holds a Bakery and a socket entry."""
+    # Unix socket addresses have a small path limit, even when the suite's scratch uses a long path.
+    temporary = io_result(TemporaryDirectory.try_new_with("graph", "", Some(Path("/tmp"))))?
+    project = io_result(temporary.path().resolve())?
+    store = project.joinpath("store")
+    make_directory(store)?
+    env.set(BAKERY_OVERRIDE, store.0)
+    io_result(project.joinpath("store-alias").symlink_to(store))?
+    source = project.joinpath("main.incn")
+    asset = project.joinpath("message.txt")
+    write(source, "def main() -> None:\n    pass\n")?
+    write(asset, "authored asset")?
+    write(store.joinpath("generated.incn"), "not an authored input")?
+    socket = project.joinpath("listener.sock")
+    assert UnixListener.bind(socket.0).is_ok(), socket.0
+    assert socket.exists(), socket.0
+    observed = tree_inputs(project)?
+    assert len(observed) == 4 and observed[0] == source.0 and observed[2] == asset.0, str(observed)
+    return Ok(None)
 
 
 pub def test_a_term_reads_only_the_relationships_it_can_select() -> Result[None, str]:

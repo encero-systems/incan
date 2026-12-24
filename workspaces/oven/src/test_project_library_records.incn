@@ -1,14 +1,27 @@
 """The records engine keeps a linked program in step with its project's shared library."""
 
 from rust::std::process import Command
+from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from engine_protocol_fixtures import stop_engine
 from files import make_directory, read_bytes, write
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from home import dependency_artifact_dir
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
+
+const THREE_FUNCTIONS: str = """pub def answer() -> int:
+    return 7
+
+
+pub def steady() -> int:
+    return doubled(4)
+
+
+def doubled(value: int) -> int:
+    return value * 2
+"""
 
 
 pub def test_a_library_edit_replaces_the_selected_project_program() -> Result[None, str]:
@@ -24,11 +37,73 @@ pub def test_a_library_edit_replaces_the_selected_project_program() -> Result[No
     mut stopped: Result[None, str] = Ok(None)
     for store in [bakery, fresh_bakery]:
         if store.joinpath("CURRENT").is_file():
-            match stop_engine(store, binary):
+            match stop_example_engine(binary, store):
                 Ok(_) => pass
                 Err(reason) => stopped = Err(reason)
     exercised?
     return stopped
+
+
+pub def test_a_library_body_edit_checks_and_lowers_only_that_body() -> Result[None, str]:
+    """
+    A program compiles its project's shared library through its records.
+
+    1. The first run checks and lowers the library's four functions and the program's own.
+    2. An edit to one library body checks and lowers that body alone, and restores the others.
+    3. The project's other program then links the library as it is.
+
+    The other program's entry lives outside the source root, so the library holds only `values` and `tool.lib`.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    bakery = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_project(project, 7, second="tools/second.incn")?
+    write_three_functions(project, 7)?
+    outcome = count_library_edit(binary, project, bakery)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def count_library_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:
+    """Compare the work of a first run, a run after one library edit and a run of the second program."""
+    # 1. Three functions of the edited module, one of the nested module and one entry; the program's native entry is
+    #    one more lowered function.
+    assert run_counts(binary, project, bakery, "src/main.incn", "7\n")? == [5, 0, 6, 0]
+    # 2. The entry's own checked body is not read again, because the library's interface is the same. The edited
+    #    body is lowered; `steady`, `doubled` and the native entry are reused, and `main` and `nested_marker` come back
+    #    with their unchanged modules.
+    write_three_functions(project, 9)?
+    assert run_counts(binary, project, bakery, "src/main.incn", "9\n")? == [1, 3, 1, 3]
+    # 3. Only the second entry and its native entry are new.
+    assert run_counts(binary, project, bakery, "tools/second.incn", "9\n")? == [1, 0, 2, 0]
+    return Ok(None)
+
+
+def write_three_functions(project: Path, value: int) -> Result[None, str]:
+    """Write a library module whose first function holds the edited value."""
+    return write(project.joinpath("src/values.incn"), THREE_FUNCTIONS.replace("7", str(value)))
+
+
+def run_counts(binary: str, project: Path, bakery: Path, program: str, expected: str) -> Result[list[int], str]:
+    """Run one program and return the bodies it checked and restored, then the functions it lowered and restored."""
+    completed = Command
+        .new(binary)
+        .args(["run", project.joinpath(program).0, "--engine-report"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", bakery.0)
+        .env("OVEN_ENGINE_BINARY", binary)
+        .output()
+        .map_err((error) => str(error))?
+    output = from_utf8(completed.stdout).map_err((error) => str(error))?
+    if not completed.status.success() or not output.endswith(expected):
+        diagnostic = completed.stderr.decode().unwrap_or("<non-UTF-8 diagnostics>")
+        return Err(f"{program} failed or printed another value: {diagnostic}")
+    proof = command_proof(completed.stdout)?
+    assert proof_count(proof, "whole_unit_compiles")? == 0, "a unit was compiled without records"
+    names = ["body_evaluations", "body_reuses", "plan_function_evaluations", "plan_function_reuses"]
+    return Ok([proof_count(proof, name)? for name in names])
 
 
 def exercise_provider_edit(binary: str, project: Path, bakery: Path, fresh: Path, fresh_bakery: Path) -> Result[None, str]:
@@ -115,16 +190,17 @@ def check_nested_membership(binary: str, project: Path, bakery: Path, witness: P
     return Ok(None)
 
 
-def make_project(project: Path, value: int) -> Result[None, str]:
-    """Create a program whose only imported source belongs to the shared project library."""
+def make_project(project: Path, value: int, second: str = "src/second.incn") -> Result[None, str]:
+    """Create a program whose only imported source belongs to the shared project library, and a second program."""
     nested = project.joinpath("src/tool")
     make_directory(nested)?
+    make_directory(project.joinpath(second).parent())?
     write(
         project.joinpath("loaf.toml"),
-        "[project]\nname = \"route_edit\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\nsecond = \"src/second.incn\"\n",
+        f"[project]\nname = \"route_edit\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\nsecond = \"{second}\"\n",
     )?
     write(project.joinpath("src/main.incn"), "from values import answer\n\ndef main() -> None:\n    println(answer())\n")?
-    write(project.joinpath("src/second.incn"), "from values import answer\n\ndef main() -> None:\n    println(answer())\n")?
+    write(project.joinpath(second), "from values import answer\n\ndef main() -> None:\n    println(answer())\n")?
     write_provider(project, value)?
     return write(nested.joinpath("lib.incn"), "pub def nested_marker() -> int:\n    return 11\n")
 
@@ -155,6 +231,115 @@ def command(binary: str, project: Path, bakery: Path, action: str) -> Result[tup
         .output()
         .map_err((error) => str(error))?
     return Ok((completed.status.success(), completed.stdout, completed.stderr))
+
+
+const CALLABLE_PROJECT: str = """[project]
+name = "stored_slot_scope"
+version = "0.1.0"
+
+[project.scripts]
+one = "src/one.incn"
+main = "src/main.incn"
+"""
+
+
+const CALLABLE_PROVIDER: str = """pub model Button:
+    pub on_click: Callable[() -> int]
+
+    pub def click(mut self) -> int:
+        return self.on_click()
+"""
+
+
+const MUTABLE_CALLABLE_READER: str = """from button import Button
+
+
+model Counter with Callable[() -> int]:
+    count: int
+
+    def __call__(mut self) -> int:
+        self.count += 1
+        return self.count
+
+
+def main() -> None:
+    mut button = Button(on_click=Counter(count=0))
+    println(button.click())
+    println(button.click())
+"""
+
+
+const READ_ONLY_CALLABLE_READER: str = """from button import Button
+
+
+def answer() -> int:
+    return 42
+
+
+def preview(button: Button) -> int:
+    return button.on_click()
+
+
+def main() -> None:
+    button = Button(on_click=answer)
+    println(preview(button))
+"""
+
+
+const READ_ONLY_CALLABLE_TEST: str = """from button import Button
+
+
+def answer() -> int:
+    return 42
+
+
+def test_preview() -> None:
+    button = Button(on_click=answer)
+    assert button.on_click() == 42
+"""
+
+
+pub def test_project_scripts_consume_the_librarys_stored_callable_guarantee() -> Result[None, str]:
+    """Two linked entry scripts share the same library guarantee, including its diagnostic witness."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    source = project.joinpath("src")
+    make_directory(source)?
+    write(project.joinpath("loaf.toml"), CALLABLE_PROJECT)?
+    write(source.joinpath("button.incn"), CALLABLE_PROVIDER)?
+    write(source.joinpath("one.incn"), MUTABLE_CALLABLE_READER)?
+    write(source.joinpath("main.incn"), READ_ONLY_CALLABLE_READER)?
+    write(source.joinpath("test_preview.incn"), READ_ONLY_CALLABLE_TEST)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mutating = callable_project_command(binary, project, "run", "src/one.incn")?
+    refused = callable_project_command(binary, project, "run", "src/main.incn")?
+    refused_test = callable_project_command(binary, project, "test", "src/test_preview.incn")?
+    again = callable_project_command(binary, project, "run", "src/one.incn")?
+    assert mutating == (True, "1\n2\n"), mutating[1]
+    assert not refused[0], "the read-only script must honor the library's mutable guarantee"
+    assert "click" in refused[1] and "mut button" in refused[1], refused[1]
+    assert not refused_test[0], "the read-only test must honor the library's mutable guarantee"
+    assert "click" in refused_test[1] and "mut button" in refused_test[1], refused_test[1]
+    assert again == mutating, again[1]
+    return Ok(None)
+
+
+def callable_project_command(binary: str, project: Path, action: str, entry: str) -> Result[tuple[bool, str], str]:
+    """Run one entry against its project's shared library and retain the output or diagnostic."""
+    completed = Command
+        .new(binary)
+        .arg(action)
+        .arg(entry)
+        .arg("--profile")
+        .arg("release")
+        .current_dir(project.0)
+        .output()
+        .map_err((error) => str(error))?
+    stdout = completed.stdout.decode().unwrap_or("<non-UTF-8 stdout>")
+    if completed.status.success():
+        return Ok((True, stdout))
+    stderr = completed.stderr.decode().unwrap_or("<non-UTF-8 stderr>")
+    return Ok((False, stdout + stderr))
 
 
 @test_fixture(autouse=true)

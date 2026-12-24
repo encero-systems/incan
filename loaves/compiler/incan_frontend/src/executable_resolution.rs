@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitializer};
 use incan_semantics_core::executable_representation::{
     AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
-    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedDeclaration,
-    SurfaceIndex, read_surface_index,
+    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedBodyRange,
+    PublishedDeclaration, SurfaceIndex, read_surface_index,
 };
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, canonical_module_identity};
 
@@ -31,8 +31,12 @@ use crate::library_manifest::executable_surface::ExecutableSurface;
 use crate::loaf_index::{LoafIdentity, LoafIndex, LoafIndexError};
 
 mod inheritance;
+mod published_callable;
 
-use incan_semantics_core::executable_representation::PublishedBodyRange;
+pub use published_callable::{PublishedCallableLease, PublishedCallableRanges};
+
+mod native_symbols;
+pub use native_symbols::resolve_loaf_native_symbols;
 
 /// Bound temporary storage while verifying the selected executable artifact's content digest.
 const CONTENT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
@@ -142,6 +146,8 @@ pub struct ResolvedExecutableModules {
     pub entries: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
     /// New authenticated frame buffers this resolution read and can transfer to the checked request.
     pub layout_admissions: LinkedLayoutAdmissions,
+    /// Implementation ranges selected independently of the dependency's declaration surface.
+    pub checked_callables: PublishedCallableRanges,
 }
 
 /// The exact provider generation and canonical declarations already admitted in this compiler request.
@@ -186,7 +192,7 @@ impl LinkedLayoutAdmissions {
 struct PackageArtifact {
     key: String,
     generation: LoafIdentity,
-    range_head: Option<RangeHead>,
+    range_head: Option<Arc<RangeHead>>,
     surface: Arc<ExecutableSurface>,
     links_native: bool,
     /// The Loaf's `.incnbody`.
@@ -379,8 +385,12 @@ fn resolve_from_catalog(
             inheritance::retain_receivers(&mut modules, selected.modules, selected.auxiliary);
             continue;
         };
-        // A native identity, such as a Rust trait's method or provided default, has no Incan fragment to load.
-        if checked_local.contains(&identity) || matches!(identity.origin, SymbolOrigin::RustCrate(_)) {
+        // Native identities and checked capability declarations have no Incan executable fragments.
+        // Capability schemas are admitted through the provider manifest during semantic resolution.
+        if checked_local.contains(&identity)
+            || matches!(identity.origin, SymbolOrigin::RustCrate(_))
+            || identity.kind == incan_semantics_core::SemanticSourceTargetKind::Capability
+        {
             continue;
         }
         let SymbolOrigin::Package { library, .. } = &identity.origin else {
@@ -512,6 +522,54 @@ fn required_refusal(
     }
 }
 
+/// Identify a direct root whose restored namespace can refer to an older dependency binding or declaration
+/// position. The caller reopens only restored readers of that root. A refusal from current source still applies.
+pub fn stale_namespace_requirement<'a>(
+    error: &'a ExecutableResolutionError,
+    loaves: &LoafIndex,
+) -> Option<&'a CanonicalSymbolId> {
+    let ExecutableResolutionError::Required {
+        declaration,
+        root,
+        source,
+    } = error
+    else {
+        return None;
+    };
+    if declaration != root {
+        return None;
+    }
+    let SymbolOrigin::Package { library, .. } = &root.origin else {
+        return None;
+    };
+    if matches!(source.as_ref(), ExecutableResolutionError::UnknownPackage { .. }) {
+        return (!loaves.package_names().any(|(_, name)| name == library)).then_some(root.as_ref());
+    }
+    if !matches!(
+        source.as_ref(),
+        ExecutableResolutionError::UnusableRepresentation {
+            source: ExecutableRepresentationError::DeclarationNotCovered { .. },
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut artifacts = loaves
+        .package_names()
+        .filter(|(_, name)| *name == library)
+        .filter_map(|(key, _)| loaves.entry(key).map(|entry| &entry.artifact));
+    let artifact = artifacts.next()?;
+    if artifacts.any(|other| other.identity != artifact.identity) {
+        return None;
+    }
+    let current = artifact
+        .manifest
+        .contract_metadata
+        .identity_graph
+        .retained_type_declaration(root)?;
+    (!current.represents(root)).then_some(root.as_ref())
+}
+
 /// Name the checked package and authored declaration even if artifact admission failed before yielding a version.
 fn required_message(declaration: &CanonicalSymbolId, source: &ExecutableResolutionError) -> String {
     match (source, &declaration.origin) {
@@ -638,9 +696,16 @@ fn retain_declaration(module: &mut BodyIrModule, declaration: ExecutableDeclarat
         ExecutableDeclaration::Body(body) => {
             module.bodies.push(*body);
         }
-        ExecutableDeclaration::CompiledCallableFrame { mut frame, callables } => {
+        ExecutableDeclaration::CompiledCallableFrame {
+            mut frame,
+            callables,
+            native_symbol,
+        } => {
             crate::body_ir::retain_published_frame(&mut frame);
-            if let Some(callable) = incan_semantics_core::body_ir::LoafCallable::from_owned_frame(frame) {
+            if let Some(symbol) = native_symbol
+                && let Some(callable) =
+                    incan_semantics_core::body_ir::LoafCallable::from_published_frame(frame, &symbol)
+            {
                 module.loaf_callables.push(callable);
             }
             retain_native_callables(module, callables);
@@ -743,6 +808,7 @@ impl OpenSurface {
             fragment = read_callable(&mut self.checked, package, identity, range)?;
             resolved.payload_bytes_read += range.length;
             resolved.content_bytes_verified += range.length;
+            resolved.checked_callables.record(package, identity, range);
         }
         let PublishedDeclaration { declaration, source } = fragment;
         if matches!(
@@ -922,15 +988,15 @@ impl OpenSurface {
             })
         })?;
         validate_range(head, identity, &record).map_err(|error| package.unusable(error))?;
-        if let Some(digest) = record.fragment_digest {
-            self.fragment_digests.insert(identity.clone(), digest);
+        if let Some(digest) = &record.fragment_digest {
+            self.fragment_digests.insert(identity.clone(), digest.clone());
         }
         let members = if record.public {
             &mut self.index.declarations
         } else {
             &mut self.index.implementation
         };
-        members.insert(identity.clone(), record.coverage);
+        members.insert(identity.clone(), record.coverage.clone());
         Ok(())
     }
 
@@ -989,7 +1055,7 @@ impl OpenSurface {
         }
         tracing::trace!(
             target: "incan::invocation", phase = "body_fragment_read", path = %self.path.display(),
-            loaf = %package.surface.name, identity = %incan_semantics_core::encode_incan_symbol_identity(identity),
+            loaf = %package.surface.name, identity = %incan_semantics_core::encode_checked_declaration_identity(identity),
             offset, absolute_offset = absolute, bytes = length, range_authenticated = package.range_head.is_some(),
             fragment_digest = sealed_digest.unwrap_or(""),
         );
@@ -1058,23 +1124,42 @@ impl CheckedArchive {
         member: &CanonicalSymbolId,
         range: PublishedBodyRange,
     ) -> Result<PublishedDeclaration, ExecutableResolutionError> {
-        if range
-            .offset
-            .checked_add(range.length)
-            .is_none_or(|end| end > self.length)
-        {
-            return Err(artifact.unusable(malformed("checked body range exceeds its archive")));
-        }
-        let length = usize::try_from(range.length).map_err(|error| artifact.unusable(malformed(error.to_string())))?;
-        self.file
-            .seek(SeekFrom::Start(range.offset))
-            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
-        let mut bytes = vec![0; length];
-        self.file
-            .read_exact(&mut bytes)
-            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
-        range.decode(member, &bytes).map_err(|error| artifact.unusable(error))
+        read_checked_range(&mut self.file, self.length, member, range).map_err(|error| match error {
+            CheckedRangeError::Read(reason) => artifact.unreadable(self.path.clone(), reason),
+            CheckedRangeError::Decode(reason) => artifact.unusable(reason),
+        })
     }
+}
+
+/// Keep archive I/O failures distinct from refused checked contents.
+enum CheckedRangeError {
+    Read(std::io::Error),
+    Decode(ExecutableRepresentationError),
+}
+
+/// Read and authenticate one selected Loaf frame by the range authorized by its declaration.
+fn read_checked_range(
+    file: &mut File,
+    archive_len: u64,
+    member: &CanonicalSymbolId,
+    range: PublishedBodyRange,
+) -> Result<PublishedDeclaration, CheckedRangeError> {
+    if range
+        .offset
+        .checked_add(range.length)
+        .is_none_or(|end| end > archive_len)
+    {
+        return Err(CheckedRangeError::Decode(malformed(
+            "checked body range exceeds its archive",
+        )));
+    }
+    let length =
+        usize::try_from(range.length).map_err(|error| CheckedRangeError::Decode(malformed(error.to_string())))?;
+    file.seek(SeekFrom::Start(range.offset))
+        .map_err(CheckedRangeError::Read)?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes).map_err(CheckedRangeError::Read)?;
+    range.decode(member, &bytes).map_err(CheckedRangeError::Decode)
 }
 
 /// Open the archive only on the first authorized body request, then reuse the same handle for later requests.
@@ -1137,108 +1222,7 @@ fn verify_fragment(bytes: &[u8], expected: &str) -> Result<(), ExecutableReprese
 fn malformed(reason: impl Into<String>) -> ExecutableRepresentationError {
     ExecutableRepresentationError::Malformed { reason: reason.into() }
 }
+
 #[cfg(test)]
-mod tests {
-    use super::{ExecutableResolutionError, dependency_chain, package_entries, resolve_loaf_declarations};
-    use crate::loaf_index::LoafIndex;
-    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    /// Construct a governed identity without source files, so diagnostics must retain its actual package owner.
-    fn declaration(package: &str, name: &str) -> CanonicalSymbolId {
-        let mut identity = CanonicalSymbolId::module_declaration(
-            vec!["api".to_owned()],
-            name,
-            SemanticSourceTargetKind::Function,
-            HirSourceSpan::new(10, 20),
-        );
-        identity.origin = SymbolOrigin::Package {
-            library: package.to_owned(),
-            module_path: vec!["api".to_owned()],
-        };
-        identity
-    }
-
-    /// Missing providers must identify the selected declaration, not only the package that contains it.
-    #[test]
-    fn missing_provider_retains_canonical_requirement() -> Result<(), Box<dyn std::error::Error>> {
-        let wanted = declaration("absent_provider", "read_bytes");
-        let outcome = resolve_loaf_declarations(
-            &LoafIndex::default(),
-            &BTreeSet::from([wanted.clone()]),
-            &BTreeSet::new(),
-        );
-        let error = match outcome {
-            Err(error) => error,
-            Ok(_) => return Err("absent provider unexpectedly resolved".into()),
-        };
-        let rendered = error.to_string();
-        let ExecutableResolutionError::Required { source, root, .. } = error else {
-            return Err("missing provider lost its checked request".into());
-        };
-        assert_eq!(*root, wanted);
-        match *source {
-            ExecutableResolutionError::UnknownPackage {
-                library,
-                declaration,
-                chain,
-            } => {
-                assert_eq!(library, "absent_provider");
-                assert_eq!(*declaration, wanted);
-                assert_eq!(chain, vec![wanted]);
-            }
-            _ => return Err("missing provider lost its structured requirement".into()),
-        }
-        assert!(rendered.contains("pub::absent_provider::api::read_bytes"));
-        assert!(rendered.contains("dependency chain"));
-        Ok(())
-    }
-
-    /// A native identity reached as a requirement, such as a Rust trait's method that an adopter implements or a
-    /// Rust trait's provided default, has no Incan fragment: it resolves to nothing rather than to a missing package
-    /// declaration.
-    #[test]
-    fn a_native_requirement_needs_no_package_declaration() -> Result<(), Box<dyn std::error::Error>> {
-        let native = CanonicalSymbolId {
-            namespace: incan_semantics_core::SymbolNamespace::Member,
-            origin: SymbolOrigin::RustCrate(vec!["records".into(), "RecordSource".into(), "read".into()]),
-            declaration_name: "read".into(),
-            kind: SemanticSourceTargetKind::Method,
-            scope_discriminant: None,
-            declaration_span: HirSourceSpan::new(0, 0),
-        };
-        let resolved = resolve_loaf_declarations(&LoafIndex::default(), &BTreeSet::from([native]), &BTreeSet::new())
-            .map_err(|error| error.to_string())?;
-        assert!(resolved.modules.is_empty());
-        Ok(())
-    }
-
-    /// Cyclic declaration requirements remain finite diagnostics and retain each canonical owner once.
-    #[test]
-    fn cyclic_requester_chain_stops_without_losing_the_required_declaration() {
-        let first = declaration("first", "read");
-        let second = declaration("second", "read");
-        let parents = BTreeMap::from([(first.clone(), second.clone()), (second.clone(), first.clone())]);
-        assert_eq!(dependency_chain(&first, &parents), vec![second, first]);
-    }
-
-    /// A package's entries are its roots and the declarations another package requested; same-package edges stay
-    /// inside the entry that reached them, and a package selected only by an uncovered root keeps an empty entry.
-    #[test]
-    fn package_entries_list_only_declarations_that_cross_into_a_package() {
-        let root = declaration("codecs", "hexlify");
-        let helper = declaration("codecs", "nibble");
-        let runtime = declaration("runtime", "append_list");
-        let parents = BTreeMap::from([(helper.clone(), root.clone()), (runtime.clone(), helper.clone())]);
-        let visited = BTreeSet::from([root.clone(), helper.clone(), runtime.clone()]);
-        let packages = BTreeMap::from([
-            ("codecs".to_owned(), "1".to_owned()),
-            ("runtime".to_owned(), "1".to_owned()),
-            ("uncovered".to_owned(), "1".to_owned()),
-        ]);
-        let entries = package_entries(&packages, &visited, &parents);
-        assert_eq!(entries["codecs"], vec![vec![root.clone()]]);
-        assert_eq!(entries["runtime"], vec![vec![root, helper, runtime]]);
-        assert!(entries["uncovered"].is_empty());
-    }
-}
+#[path = "executable_resolution_tests.rs"]
+mod tests;

@@ -1,9 +1,88 @@
 //! Function overload selection and overload call validation.
 
+use crate::diagnostics::CONSTRAINED_SCALAR_VALUE_CODE;
+use crate::typechecker::overload_candidate::{CandidateFrame, CandidateOutput};
+
 use super::{
     CallArg, CompileError, FunctionInfo, FunctionOverloadInfo, HashMap, ParamKind, ResolvedType, Span, Spanned, Type,
     TypeChecker, errors,
 };
+
+/// Facts available if a function candidate is the unique success at its conversion rank.
+struct SelectedFunctionOverload {
+    identity: Option<incan_semantics_core::CanonicalSymbolId>,
+    result: ResolvedType,
+    output: CandidateOutput,
+}
+
+/// A recovery result with the diagnostics of the trial that checked its arguments.
+struct RejectedFunctionOverload {
+    result: ResolvedType,
+    errors: Vec<CompileError>,
+    warnings: Vec<CompileError>,
+}
+
+/// The diagnostic summary and the limited trial facts needed to explain a rejected call.
+#[derive(Default)]
+struct FunctionOverloadRefusals {
+    signatures: Vec<(String, String)>,
+    scalar: Option<RejectedFunctionOverload>,
+    scalar_count: usize,
+    nearest: Option<RejectedFunctionOverload>,
+    nearest_matches_shape: bool,
+}
+
+impl FunctionOverloadRefusals {
+    /// Retain the best non-scalar trial's own diagnostics and preserve the separate scalar-only recovery rule.
+    fn retain(
+        &mut self,
+        candidate: RejectedFunctionOverload,
+        signature: String,
+        first_error: String,
+        accepts_shape: impl FnOnce() -> bool,
+    ) {
+        self.signatures.push((signature, first_error));
+        if candidate
+            .errors
+            .iter()
+            .all(|error| error.stable_code() == Some(CONSTRAINED_SCALAR_VALUE_CODE))
+        {
+            self.scalar_count += 1;
+            if self.scalar_count == 1 {
+                self.scalar = Some(candidate);
+            } else {
+                self.scalar = None;
+            }
+        } else if !self.nearest_matches_shape {
+            self.nearest_matches_shape = accepts_shape();
+            if self.nearest_matches_shape || self.nearest.is_none() {
+                self.nearest = Some(candidate);
+            }
+        }
+    }
+
+    /// Keep summary and argument diagnostics in their original order, using the checked result to suppress
+    /// consequence errors after a terminal candidate refusal.
+    fn publish(self, checker: &mut TypeChecker, name: &str, span: Span) -> ResolvedType {
+        if let Some(scalar) = self.scalar {
+            checker.errors.extend(scalar.errors);
+            return scalar.result;
+        }
+        if self.signatures.len() > 1 {
+            checker
+                .errors
+                .push(errors::no_overload_accepts_call(name, &self.signatures, span));
+        }
+        if self.scalar_count == 0
+            && let Some(candidate) = self.nearest
+        {
+            checker.errors.extend(candidate.errors);
+            checker.warnings.extend(candidate.warnings);
+            return candidate.result;
+        }
+        ResolvedType::Unknown
+    }
+}
 
 impl TypeChecker {
     /// Resolve a direct source overload call and publish only the selected declaration at the callee token.
@@ -41,101 +120,72 @@ impl TypeChecker {
         callee_span: Option<Span>,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
-        let baseline_errors = self.errors.clone();
-        let baseline_warnings = self.warnings.clone();
-        let baseline_type_info = self.type_info.clone();
-        let baseline_consumed_iterator_bindings = self.consumed_iterator_bindings.clone();
+        let error_start = self.errors.len();
+        let warning_start = self.warnings.len();
 
-        let mut matches = Vec::new();
-        let mut rejections: Vec<(String, String)> = Vec::new();
+        let mut selected = None;
+        let mut match_count = 0;
+        let mut best_needs_scalar_conversion = true;
+        let mut refusals = FunctionOverloadRefusals::default();
         for overload in overloads {
-            self.errors = baseline_errors.clone();
-            self.warnings = baseline_warnings.clone();
-            self.type_info = baseline_type_info.clone();
-            self.consumed_iterator_bindings = baseline_consumed_iterator_bindings.clone();
-
-            let selected_identity = self.checked_overload_identity(overload);
-            let result = self.validate_function_call_with_identity(
+            let frame = CandidateFrame::enter(self);
+            let identity = self.checked_overload_identity(overload);
+            let (result, needs_scalar_conversion) = self.check_function_candidate(
                 func_name,
                 &overload.info,
                 type_args,
                 args,
                 span,
                 expected_return_ty,
-                selected_identity.clone(),
+                identity.clone(),
             );
-            if let Some(first_error) = self.errors.get(baseline_errors.len()) {
-                rejections.push((
-                    self.overload_candidate_signature(func_name, &overload.info),
-                    first_error.message.clone(),
-                ));
+            let warnings = self.warnings.split_off(warning_start);
+            let mut output = frame.finish(self, warnings);
+            if let Some(first_error) = self.errors.get(error_start).map(|error| error.message.clone()) {
+                let signature = self.overload_candidate_signature(func_name, &overload.info);
+                refusals.retain(
+                    RejectedFunctionOverload {
+                        result,
+                        errors: self.errors.split_off(error_start),
+                        warnings: std::mem::take(&mut output.warnings),
+                    },
+                    signature,
+                    first_error,
+                    || Self::function_call_shape_accepts(&overload.info, type_args, args),
+                );
+                continue;
             }
-            if self.errors.len() == baseline_errors.len() {
-                matches.push((
-                    selected_identity,
-                    result,
-                    self.errors.clone(),
-                    self.warnings.clone(),
-                    self.type_info.clone(),
-                    self.consumed_iterator_bindings.clone(),
-                ));
+
+            if !needs_scalar_conversion && best_needs_scalar_conversion {
+                match_count = 0;
+                best_needs_scalar_conversion = false;
             }
+            if needs_scalar_conversion && !best_needs_scalar_conversion {
+                continue;
+            }
+            match_count += 1;
+            selected = (match_count == 1).then(|| SelectedFunctionOverload {
+                identity,
+                result,
+                output,
+            });
         }
 
-        match matches.len() {
-            1 => {
-                let (selected_identity, result, errors, warnings, type_info, consumed_iterator_bindings) =
-                    matches.remove(0);
-                self.errors = errors;
-                self.warnings = warnings;
-                self.type_info = type_info;
-                self.consumed_iterator_bindings = consumed_iterator_bindings;
-                if let (Some(callee_span), Some(identity)) = (callee_span, selected_identity) {
-                    self.type_info.record_resolved_identity(callee_span, identity);
-                }
-                result
+        if let Some(candidate) = selected {
+            candidate.output.publish(self);
+            if let (Some(callee_span), Some(identity)) = (callee_span, candidate.identity) {
+                self.type_info.record_resolved_identity(callee_span, identity);
             }
-            0 => {
-                self.errors = baseline_errors;
-                self.warnings = baseline_warnings;
-                self.type_info = baseline_type_info;
-                self.consumed_iterator_bindings = baseline_consumed_iterator_bindings;
-                // A set with several candidates reports what every one of them wanted; the closest candidate is
-                // then re-validated so its own diagnostics keep their argument-level spans (#1373).
-                if rejections.len() > 1 {
-                    self.errors
-                        .push(errors::no_overload_accepts_call(func_name, &rejections, span));
-                }
-                let shape_match = overloads
-                    .iter()
-                    .find(|overload| Self::function_call_shape_accepts(&overload.info, type_args, args));
-                if let Some(candidate) = shape_match.or_else(|| overloads.first()) {
-                    let identity = self.checked_overload_identity(candidate);
-                    self.validate_function_call_with_identity(
-                        func_name,
-                        &candidate.info,
-                        type_args,
-                        args,
-                        span,
-                        expected_return_ty,
-                        identity,
-                    )
-                } else {
-                    ResolvedType::Unknown
-                }
-            }
-            _ => {
-                self.errors = baseline_errors;
-                self.warnings = baseline_warnings;
-                self.type_info = baseline_type_info;
-                self.consumed_iterator_bindings = baseline_consumed_iterator_bindings;
-                self.errors.push(CompileError::type_error(
-                    format!("Call to overloaded function '{func_name}' is ambiguous"),
-                    span,
-                ));
-                ResolvedType::Unknown
-            }
+            return candidate.result;
         }
+        if match_count == 0 {
+            return refusals.publish(self, func_name, span);
+        }
+        self.errors.push(CompileError::type_error(
+            format!("Call to overloaded function '{func_name}' is ambiguous"),
+            span,
+        ));
+        ResolvedType::Unknown
     }
 
     /// Retain an overload's own provider identity, or the exact checked source declaration when it is local.
@@ -190,7 +240,7 @@ impl TypeChecker {
             .iter()
             .map(|param| {
                 let prefix = match param.kind {
-                    ParamKind::Normal => "",
+                    ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => "",
                     ParamKind::RestPositional => "*",
                     ParamKind::RestKeyword => "**",
                 };
@@ -215,16 +265,20 @@ impl TypeChecker {
         if !explicit_type_args.is_empty() && explicit_type_args.len() != info.type_params.len() {
             return false;
         }
-        let normal_params = info
-            .params
-            .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
-            .collect::<Vec<_>>();
-        let required = normal_params.iter().filter(|param| !param.has_default).count();
-        let accepts_extra = info
-            .params
-            .iter()
-            .any(|param| matches!(param.kind, ParamKind::RestPositional | ParamKind::RestKeyword));
-        args.len() >= required && (accepts_extra || args.len() <= normal_params.len())
+        let (fixed, required, accepts_extra) =
+            info.params
+                .iter()
+                .fold((0, 0, false), |(fixed, required, accepts_extra), param| {
+                    if param.kind.is_fixed() {
+                        (fixed + 1, required + usize::from(!param.has_default), accepts_extra)
+                    } else {
+                        (
+                            fixed,
+                            required,
+                            accepts_extra || matches!(param.kind, ParamKind::RestPositional | ParamKind::RestKeyword),
+                        )
+                    }
+                });
+        args.len() >= required && (accepts_extra || args.len() <= fixed)
     }
 }

@@ -1,6 +1,7 @@
 //! Settle inferred input modes of function-valued storage from checked invocation liveness.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::types::collections::CollectionTypeId;
@@ -8,7 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
 use crate::symbols::canonical_builtin_constructor_identity;
 
-use super::{ContextModules, bir, call_argument_slot, walk_calls_mut};
+use super::{ContextModules, bir, call_argument_slot, walk_calls, walk_calls_mut};
 
 /// One physical frame in the authored unit.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,13 +30,23 @@ enum Storage {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Input(Storage, usize);
 
+/// A pending input reaches an upstream write or a pattern that reads the same physical payload.
+#[derive(PartialEq, Eq, Hash)]
+enum Flow {
+    Write(Storage),
+    Payload(Storage),
+}
+
 /// Callable flow from checked writes and the invocation liveness that requires a shared input.
 #[derive(Default)]
 struct Slots {
     inputs: HashMap<Storage, Vec<IncanInputAccess>>,
     optional: HashSet<Storage>,
-    sources: HashMap<Storage, HashSet<Storage>>,
+    flow: HashMap<Storage, HashSet<Flow>>,
     lending: HashSet<Input>,
+    /// Inputs that take a list, a set or a dictionary without a written mode. A function value always receives a
+    /// reference to such a value and copies it itself when it keeps it. An owned native collection is taken by value.
+    collections: HashSet<Input>,
     /// Pattern locals keep the callable ABI of the payload they read.
     pattern_locals: HashSet<Storage>,
     pending: Vec<Input>,
@@ -86,6 +97,18 @@ impl Slots {
             if *access == IncanInputAccess::InferredShared {
                 self.require_lending(Input(storage.clone(), index));
             }
+            if *access == IncanInputAccess::Inferred
+                && !params[index].native_owned
+                && matches!(
+                    params[index].ty.collection(),
+                    Some((
+                        CollectionTypeId::List | CollectionTypeId::Set | CollectionTypeId::Dict,
+                        _
+                    ))
+                )
+            {
+                self.collections.insert(Input(storage.clone(), index));
+            }
         }
         self.inputs.insert(storage, inputs);
     }
@@ -108,25 +131,36 @@ impl Slots {
             return;
         }
         if self.optional.contains(&source) || self.optional.contains(&destination) {
-            self.sources
+            self.flow
                 .entry(source.clone())
                 .or_default()
-                .insert(destination.clone());
+                .insert(Flow::Write(destination.clone()));
         }
-        self.sources.entry(destination).or_default().insert(source);
+        self.flow.entry(destination).or_default().insert(Flow::Write(source));
     }
 
-    /// Bind a checked Some pattern to the exact callable retained in its optional scrutinee.
-    fn bind_optional(&mut self, frame: Frame, scrutinee: &bir::Operand, arms: &[bir::MatchArm]) {
-        let bir::Operand::Place(read) = scrutinee else {
-            return;
-        };
-        let Some(source) = storage(frame, &read.place).filter(|source| self.optional.contains(source)) else {
-            return;
+    /// Pattern locals keep the carrier's checked input modes. An Option provides its physical callable signature
+    /// to the binding, so a later invocation can read that signature without driving inference on the carrier.
+    fn bind_match(&mut self, frame: Frame, scrutinee: &bir::Operand, arms: &[bir::MatchArm]) {
+        let carrier = match scrutinee {
+            bir::Operand::Place(read) => storage(frame, &read.place).filter(|source| self.optional.contains(source)),
+            _ => None,
         };
         for arm in arms {
-            if let Some(local) = optional_binding(&arm.pattern) {
-                self.link(Storage::Local(frame, local), source.clone());
+            super::super::match_::visit_pattern_bindings(&arm.pattern, &mut |binding| {
+                let local = Storage::Local(frame, binding.local);
+                if self.inputs.contains_key(&local) {
+                    self.pattern_locals.insert(local);
+                }
+            });
+            if let Some((source, local)) = carrier.as_ref().zip(optional_binding(&arm.pattern)) {
+                let binding = Storage::Local(frame, local);
+                if self.inputs.contains_key(&binding) {
+                    self.flow
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(Flow::Payload(binding));
+                }
             }
         }
     }
@@ -149,7 +183,7 @@ impl Slots {
         for (operand, bound) in values.iter().zip(slots) {
             if self.is_inferred(&storage, bound.slot)
                 && matches!(operand.as_one(), Some(bir::Operand::Place(read))
-                    if read.fact == bir::OwnershipFact::Clone && !read.last_use)
+                    if matches!(read.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow) && !read.last_use)
             {
                 self.require_lending(Input(storage.clone(), bound.slot));
             }
@@ -158,24 +192,31 @@ impl Slots {
 
     /// An authored input contract or a stored pattern payload is a callable conversion boundary.
     fn is_inferred(&self, storage: &Storage, slot: usize) -> bool {
+        !self.pattern_locals.contains(storage) && self.has_inferred_mode(storage, slot)
+    }
+
+    /// Only freshly inferred slots can adopt the access resolved for a related storage slot.
+    fn has_inferred_mode(&self, storage: &Storage, slot: usize) -> bool {
         !matches!(storage, Storage::PublishedInput(..))
-            && !self.pattern_locals.contains(storage)
             && self.inputs.get(storage).and_then(|inputs| inputs.get(slot)) == Some(&IncanInputAccess::Inferred)
     }
 
-    /// Propagate each shared demand to its supplying plain slots once, including through recursive forwarding.
+    /// Propagate lending to each eligible supplier or physical payload binding once, including recursive flow.
     fn settle(&mut self) {
         while let Some(Input(destination, slot)) = self.pending.pop() {
-            let producers = self
-                .sources
+            let inputs = self
+                .flow
                 .get(&destination)
                 .into_iter()
                 .flatten()
-                .filter(|source| self.is_inferred(source, slot))
-                .cloned()
+                .filter_map(|flow| match flow {
+                    Flow::Write(source) if self.is_inferred(source, slot) => Some(source.clone()),
+                    Flow::Payload(binding) if self.has_inferred_mode(binding, slot) => Some(binding.clone()),
+                    _ => None,
+                })
                 .collect::<Vec<_>>();
-            for producer in producers {
-                self.require_lending(Input(producer, slot));
+            for input in inputs {
+                self.require_lending(Input(input, slot));
             }
         }
     }
@@ -201,12 +242,16 @@ fn callable_payload(mut ty: &IncanType) -> &IncanType {
     while let Some([payload]) = ty.collection_arguments(CollectionTypeId::Option) {
         ty = payload;
     }
-    ty
+    ty.callable_view_signature()
 }
 
 /// Update the callable type through the same intrinsic Option boundary used when indexing it.
 fn callable_payload_mut(ty: &mut IncanType) -> &mut IncanType {
-    if !matches!(ty.collection_arguments(CollectionTypeId::Option), Some([_])) {
+    let nested = matches!(ty.collection_arguments(CollectionTypeId::Option), Some([_]))
+        || matches!(ty, IncanType::Generic { base, args }
+            if matches!(base.as_str(), incan_semantics_core::OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE)
+                && args.len() == 1);
+    if !nested {
         return ty;
     }
     match ty {
@@ -311,35 +356,45 @@ pub(super) fn retain(
             }
         }
     }
-    for (module_index, module) in modules.iter_mut().enumerate() {
+    for (module_index, module) in modules.iter().enumerate() {
         if restored.get(module_index) == Some(&true) {
             continue;
         }
-        for (declaration_index, declaration) in module.nominal_declarations.iter_mut().enumerate() {
+        for (declaration_index, declaration) in module.nominal_declarations.iter().enumerate() {
             if constructors.contains_key(&declaration.canonical)
-                && let Some(body) = &mut declaration.field_default_body
+                && let Some(body) = &declaration.field_default_body
             {
                 let frame = Frame::FieldDefaults(module_index, declaration_index);
-                for parameter in &mut body.params {
-                    if let bir::CallableParamDefault::Source(computation) = &mut parameter.default {
-                        walk_calls_mut(&mut computation.stmts, &mut |statement| {
+                for parameter in &body.params {
+                    if let bir::CallableParamDefault::Source(computation) = &parameter.default {
+                        walk_calls(&computation.stmts, &mut |statement| {
                             collect(&mut slots, frame, statement, &constructors, &signatures);
                         });
                     }
                 }
             }
         }
-        for (body_index, body) in module.bodies.iter_mut().enumerate() {
-            if super::super::body_is_selected(body, selected) {
-                continue;
-            }
+        for (body_index, body) in module.bodies.iter().enumerate() {
             let frame = Frame::Body(module_index, body_index);
-            walk_calls_mut(&mut body.block.stmts, &mut |statement| {
+            // A selected frame's final signature still constrains freshly assembled field storage. Read its
+            // existing flow without rewriting its body or deriving a new parameter contract from rewritten liveness.
+            walk_calls(&body.block.stmts, &mut |statement| {
                 collect(&mut slots, frame, statement, &constructors, &signatures);
             });
         }
     }
     slots.settle();
+    publish_settled_slots(modules, &slots, &constructors, selected, restored);
+}
+
+/// Apply the settled representation to fresh bodies and their bound defaults. Restored frames keep their ABI.
+fn publish_settled_slots(
+    modules: &mut [bir::BodyIrModule],
+    slots: &Slots,
+    constructors: &HashMap<CanonicalSymbolId, Vec<CanonicalSymbolId>>,
+    selected: &HashSet<CanonicalSymbolId>,
+    restored: &[bool],
+) {
     for (module_index, module) in modules.iter_mut().enumerate() {
         if restored.get(module_index) == Some(&true) {
             continue;
@@ -352,18 +407,25 @@ pub(super) fn retain(
                 && let Some(body) = &mut nominal.field_default_body
             {
                 let frame = Frame::FieldDefaults(module_index, declaration_index);
-                publish_body(&slots, frame, body);
+                publish_body(slots, frame, body, false);
                 for parameter in &mut body.params {
                     if let bir::CallableParamDefault::Source(computation) = &mut parameter.default {
-                        publish_invocations(&slots, frame, &mut computation.stmts);
+                        publish_invocations(slots, frame, &body.locals, &mut computation.stmts, false);
                     }
                 }
             }
         }
+        let decorated = module
+            .decorated_bindings
+            .iter()
+            .filter_map(|binding| binding.original_body.canonical.as_ref())
+            .collect::<HashSet<_>>();
         for (body_index, body) in module.bodies.iter_mut().enumerate() {
-            if !super::super::body_is_selected(body, selected) {
-                publish_body(&slots, Frame::Body(module_index, body_index), body);
+            if super::super::body_is_selected(body, selected) {
+                continue;
             }
+            let wrapper = body.canonical.as_ref().is_some_and(|owner| decorated.contains(owner));
+            publish_body(slots, Frame::Body(module_index, body_index), body, wrapper);
         }
     }
 }
@@ -392,19 +454,9 @@ fn collect(
 ) {
     match &statement.kind {
         bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Match { arms, .. },
+            rvalue: bir::Rvalue::Match { scrutinee, arms },
             ..
-        } => {
-            // A pattern local gets its callable signature from the matched carrier's payload.
-            for arm in arms {
-                super::super::match_::visit_pattern_bindings(&arm.pattern, &mut |binding| {
-                    let local = Storage::Local(frame, binding.local);
-                    if slots.inputs.contains_key(&local) {
-                        slots.pattern_locals.insert(local);
-                    }
-                });
-            }
-        }
+        } => slots.bind_match(frame, scrutinee, arms),
         bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(source),
@@ -424,10 +476,6 @@ fn collect(
                 slots.store(frame, destination, value);
             }
         }
-        bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Match { scrutinee, arms },
-            ..
-        } => slots.bind_optional(frame, scrutinee, arms),
         bir::StatementKind::Assign {
             rvalue: bir::Rvalue::Aggregate(bir::AggregateKind::Constructor(target), values),
             ..
@@ -462,19 +510,33 @@ fn collect(
     }
 }
 
-/// Update declaration parameters and physical locals together, then consume their checked slots at each call.
-fn publish_body(slots: &Slots, frame: Frame, body: &mut bir::Body) {
+/// Update declaration parameters and physical locals together, then consume their checked slots at each call. A
+/// `wrapper` calls the function value that replaces its decorated declaration.
+fn publish_body(slots: &Slots, frame: Frame, body: &mut bir::Body, wrapper: bool) {
     for local in &mut body.locals {
         slots.publish(&Storage::Local(frame, local.id), &mut local.ty);
     }
     for parameter in &mut body.params {
         slots.publish(&Storage::Local(frame, parameter.local), &mut parameter.ty);
     }
-    publish_invocations(slots, frame, &mut body.block.stmts);
+    let statements = &mut Arc::make_mut(&mut body.block).stmts;
+    publish_invocations(slots, frame, &body.locals, statements, wrapper);
 }
 
-/// Apply the settled input modes at calls inside an ordinary frame or a deferred default computation.
-fn publish_invocations(slots: &Slots, frame: Frame, statements: &mut [bir::Statement]) {
+/// Apply the settled input modes at calls inside an ordinary frame or a deferred default computation. A temporary
+/// that holds the whole argument stays a move: it can hold a range that the call turns into the list. A `wrapper` lends
+/// only what its function value's signature lends, because its own inputs must keep that signature.
+fn publish_invocations(
+    slots: &Slots,
+    frame: Frame,
+    locals: &[bir::LocalDecl],
+    statements: &mut [bir::Statement],
+    wrapper: bool,
+) {
+    let stored = |place: &bir::Place| {
+        let local = place.local_id().and_then(|local| locals.get(local.index()));
+        !place.projection.is_empty() || local.is_some_and(|local| !matches!(local.origin, bir::LocalOrigin::Temporary))
+    };
     walk_calls_mut(statements, &mut |statement| {
         if let bir::StatementKind::Call {
             callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
@@ -485,9 +547,11 @@ fn publish_invocations(slots: &Slots, frame: Frame, statements: &mut [bir::State
             && let Some(binding) = target.binding.slot_arguments()
         {
             for (argument, bound) in args.iter_mut().zip(binding) {
-                if slots.lending.contains(&Input(storage.clone(), bound.slot))
-                    && let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument
+                let input = Input(storage.clone(), bound.slot);
+                if let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument
                     && matches!(read.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Move)
+                    && (slots.lending.contains(&input)
+                        || (!wrapper && slots.collections.contains(&input) && stored(&read.place)))
                 {
                     read.fact = bir::OwnershipFact::Borrow;
                     read.last_use = false;

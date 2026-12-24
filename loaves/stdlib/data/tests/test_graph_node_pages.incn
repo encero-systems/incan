@@ -1,0 +1,75 @@
+"""A memory graph pages through its live entries and keeps nothing of the ones that were removed."""
+
+from loaf.graph import GraphError
+from rust::std::rc import Rc
+from loaf.graph import DiGraph, GraphPageBudget, GraphReadError, MemoryGraphFailure, RelationGraph
+
+
+def test_node_pages_skip_deleted_slots() -> Result[None, GraphReadError[MemoryGraphFailure]]:
+    """Keep live node order across page boundaries and charge just the slots returned."""
+    mut graph = RelationGraph[Rc[str], str]()
+    retired_payload = Rc.new("retired")
+    for _ in range(40):
+        retired = graph.add_node(retired_payload.clone())
+        assert graph.remove_node(retired).is_ok()
+    assert Rc.strong_count(retired_payload) == 1usize
+    first = graph.add_node(Rc.new("first"))
+    middle = graph.add_node(Rc.new("middle"))
+    last = graph.add_node(Rc.new("last"))
+    assert graph.remove_node(middle).is_ok()
+
+    budget = GraphPageBudget.records(1)
+    page = graph.nodes(budget, None)?
+    assert page.values == [first]
+    assert page.counters.node_slots_examined == 1
+    assert page.counters.tombstones_examined == 0
+    assert page.next.is_some()
+    rest = graph.nodes(budget, page.next)?
+    assert rest.values == [last]
+    assert rest.counters.node_slots_examined == 1
+    assert rest.next.is_none()
+    return Ok(None)
+
+
+def test_removed_edges_release_their_payloads_and_leave_the_others_in_place() -> Result[None, str]:
+    """
+    An edge's payload ends with the edge, whether it is removed itself or with either endpoint. The remaining edges
+    keep their own payloads and their order, and a pair whose edge was removed can be connected again.
+    """
+    mut graph = RelationGraph[str, Rc[str]]()
+    hub = graph.add_node("hub")
+    kept = graph.add_node("kept")
+    payload = Rc.new("retired")
+    first = graph_result(graph.add_edge(hub, kept, Rc.new("first")))?
+    for _ in range(40):
+        spoke = graph.add_node("spoke")
+        parallel = graph_result(graph.add_edge(hub, kept, payload.clone()))?
+        for ends in [(hub, spoke), (spoke, hub), (spoke, spoke)]:
+            _ = graph_result(graph.add_edge(ends.0, ends.1, payload.clone()))?
+        graph_result(graph.remove_edge(parallel))?
+        assert graph.remove_edge(parallel).is_err()
+        graph_result(graph.remove_node(spoke))?
+    last = graph_result(graph.add_edge(kept, hub, Rc.new("last")))?
+    assert Rc.strong_count(payload) == 1usize
+    assert graph_result(graph.edge_value(first))? == Rc.new("first")
+    assert graph_result(graph.edge_value(last))? == Rc.new("last")
+
+    mut simple = DiGraph[str]()
+    source = simple.add_node("source")
+    target = simple.add_node("target")
+    other = simple.add_node("other")
+    graph_result(simple.add_edge(source, target))?
+    graph_result(simple.add_edge(source, other))?
+    graph_result(simple.remove_edge(source, target))?
+    assert not simple.contains_edge(source, target)
+    graph_result(simple.add_edge(source, target))?
+    assert [edge.to_int() for edge in simple.active_edge_ids()] == [1, 2], "a removed edge's identity was reused"
+    assert simple.add_edge(source, target).is_err()
+    return Ok(None)
+
+
+def graph_result[T](result: Result[T, GraphError]) -> Result[T, str]:
+    """Preserve the GraphError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

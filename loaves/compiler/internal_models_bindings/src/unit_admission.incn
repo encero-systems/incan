@@ -1,0 +1,205 @@
+"""Store the path-bound proof of an imported artifact's producer and verified bytes."""
+
+from error_text import crumb_result
+from rust::incan_std_primitives::crumb import RowRequest
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import RowSet
+from std.primitives.crumb.row_values import refusal
+from std.primitives.crumb.row_writer import write_encoded_rows
+from std.primitives.crumb.types import AbsentPolicy
+from std.primitives.crumb.values import Metadata, MetadataEntry, Value, ValueField
+from std.primitives.views import MappedFile
+
+const SELECTOR: bytes = b"unitad\x00"
+const MODEL: str = "incan.oven.unit-admission/2"
+const MAX_RECORD_BYTES: int = 67108864
+const FACTS: bytes = b"facts_"
+const LOCATION: bytes = b"locati"
+const OBSERVATION: bytes = b"observ"
+const PROVENANCE: bytes = b"origin"
+const PAYLOAD: bytes = b"payloa"
+const REFUSAL: bytes = b"refuse"
+const IDENTITY: bytes = b"unit__"
+
+static encoded_description: Option[bytes] = None
+
+
+pub model PayloadAdmission:
+    """Proof transferable across a rename while the filesystem observation still matches."""
+
+    pub identity: str
+    pub payload: str
+    pub observation: str
+    pub provenance: list[str]
+    pub facts: str = ""
+    pub refusal: str = ""
+
+
+pub def encode_unit_admission(location: str, proof: Borrowed[PayloadAdmission]) -> Result[bytes, str]:
+    """
+    Bind the proof to the path at which its generation was observed.
+
+    1. Project the proof into its required row fields.
+    2. Write the row within the admission record's byte boundary.
+    """
+    # 1. Write required fields in the declared order.
+    row = RowRecord(key=SELECTOR, value=Value.Record([
+        required(FACTS, Value.Text(proof.facts)),
+        required(LOCATION, Value.Text(location)),
+        required(OBSERVATION, Value.Text(proof.observation)),
+        required(PROVENANCE, Value.List([Value.Text(source) for source in proof.provenance])),
+        required(PAYLOAD, Value.Text(proof.payload)),
+        required(REFUSAL, Value.Text(proof.refusal)),
+        required(IDENTITY, Value.Text(proof.identity)),
+    ]))
+
+    # 2. Reuse the wire description and bound the output size.
+    mut budget = admission_budget()?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(write_encoded_rows(
+        [(description_bytes()?, false)], [row], registry, false, budget,
+    ))?
+    if len(encoded) > MAX_RECORD_BYTES:
+        return Err(f"encoded Crumb rows need {len(encoded)} bytes, limit {MAX_RECORD_BYTES}")
+    return Ok(encoded)
+
+
+pub def decode_unit_admission(data: bytes, location: str) -> Result[PayloadAdmission, str]:
+    """
+    Return the proof only after authenticating the expected description and exact artifact path.
+
+    1. Admit one bounded row under the referenced unit-admission description.
+    2. Compare the stored path and project the proof.
+    """
+    # 1. Admit the exact reference row in the shared native Crumb codec.
+    value = admission_value(data).map_err((error) => f"{location}: {error}")?
+
+    # 2. Read the bound path before returning the producer's evidence.
+    match value:
+        Value.Record(fields) => return proof_at(fields, location).map_err((error) => f"{location}: {error}")
+        _ => return Err(f"{location}: expected a unit admission record")
+
+
+def admission_value(data: bytes) -> Result[Value, str]:
+    """
+    Recover the single unit-admission row using the writer's encoded description.
+
+    1. Admit the bounded envelope with that one supplied model.
+    2. Require the exact reference slot and restore the row once.
+    """
+    # 1. Lend the prepared description and settle the native reader's allowance.
+    if len(data) > MAX_RECORD_BYTES:
+        return Err("open envelope: encoded Crumb rows exceed their byte boundary")
+    owner = MappedFile.owned(data).map_err((error) => f"anchor bytes: {error}")?
+    view = match owner.view(0, owner.len()):
+        Some(complete) => complete
+        None => return Err("open envelope: missing complete view")
+    mut budget = admission_budget().map_err((error) => f"prepare budget: {error}")?
+    mut request = RowRequest.from_view(view.0, false, true)
+    request.supply(description_bytes()?)
+    bytes_left, elements_left = budget.codec_allowance()
+    request.allow(bytes_left, elements_left, budget.depth_allowance())
+    admitted = request.admit()
+    budget.charge_bytes(admitted.bytes_charged).map_err((error) => f"admit bytes: {error.message()}")?
+    budget.charge_elements(admitted.elements_charged).map_err((error) => f"admit elements: {error.message()}")?
+    if not admitted.admitted():
+        error = refusal(admitted.category, admitted.offset, admitted.field, admitted.variant, admitted.cause)
+        return Err(f"admit envelope: {error.message()}")
+
+    # 2. Validate the admitted model by mode and slot, without copying its description tree.
+    if admitted.records != 1 or admitted.description_count() != 1 or admitted.reference_index(0) != 0:
+        return Err("invalid unit admission row description")
+    selector: bytes = SELECTOR
+    if admitted.key(0) != selector or admitted.record_field_count(0) != 7:
+        return Err("invalid unit admission row")
+    rows = RowSet.create(admitted, [], view)
+    row = rows.read_record(0, budget).map_err((error) => f"read admission record: {error.message()}")?
+    return Ok(row.value)
+
+
+def required(identity: bytes, value: Value) -> ValueField:
+    """Store the field in the canonical projection and require it on read."""
+    return ValueField(identity=identity, canonical=true, absent=AbsentPolicy.Required, value=value)
+
+
+def admission_budget() -> Result[Budget, str]:
+    """Bound the combined work of the row and its dictionary."""
+    return crumb_result(Budget.create(MAX_RECORD_BYTES * 4, 4194304, 128))
+
+
+def description_bytes() -> Result[bytes, str]:
+    """Encode the fixed reference description once per process."""
+    if let Some(known) = encoded_description:
+        return Ok(known)
+    mut budget = admission_budget()?
+    encoded = crumb_result(encode(description().metadata, budget))?
+    encoded_description = Some(encoded)
+    return Ok(encoded)
+
+
+def description() -> Description:
+    """Describe the exact reference schema used by existing installed homes."""
+    fields = [
+        field_description(FACTS, "facts", "string"),
+        field_description(LOCATION, "location", "string"),
+        field_description(OBSERVATION, "observation", "string"),
+        field_description(PROVENANCE, "source_provenance", "list<string>"),
+        field_description(PAYLOAD, "payload", "string"),
+        field_description(REFUSAL, "refusal", "string"),
+        field_description(IDENTITY, "unit", "string"),
+    ]
+    return Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Record")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(SELECTOR)),
+        MetadataEntry(key="path", value=Metadata.Text(MODEL)),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="fields", value=Metadata.List(fields)),
+    ]))
+
+
+def field_description(identity: bytes, name: str, storage: str) -> Metadata:
+    """Describe one required, canonical field in the existing wire schema."""
+    return Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(identity)),
+        MetadataEntry(key="name", value=Metadata.Text(name)),
+        MetadataEntry(key="type", value=Metadata.Text(storage)),
+        MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+        MetadataEntry(key="absent", value=Metadata.Text("required")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])
+
+
+def proof_at(fields: list[ValueField], location: str) -> Result[PayloadAdmission, str]:
+    """Project the admitted fields in selector order after checking the exact path."""
+    let bound_location = field_value(fields[1], LOCATION)?
+    if text(bound_location)? != location:
+        return Err("unit admission belongs to a different artifact path")
+    match field_value(fields[3], PROVENANCE)?:
+        Value.List(sources) =>
+            return Ok(PayloadAdmission(
+                identity=text(field_value(fields[6], IDENTITY)?)?,
+                payload=text(field_value(fields[4], PAYLOAD)?)?,
+                observation=text(field_value(fields[2], OBSERVATION)?)?,
+                provenance=[text(source)? for source in sources],
+                facts=text(field_value(fields[0], FACTS)?)?,
+                refusal=text(field_value(fields[5], REFUSAL)?)?,
+            ))
+        _ => return Err("expected unit admission provenance")
+
+
+def field_value(field: ValueField, expected: bytes) -> Result[Value, str]:
+    """Bind the physical row slot to the stable field identity before reading its value."""
+    if field.identity != expected:
+        return Err("unit admission field differs from its declared identity")
+    return Ok(field.value)
+
+
+def text(value: Value) -> Result[str, str]:
+    """Read unit admission text without coercion."""
+    match value:
+        Value.Text(value) => return Ok(value)
+        _ => return Err("expected unit admission text")

@@ -3,40 +3,30 @@
 //! the vocabulary and DSL surfaces that document names, for the syntax its outline, hover and completion walk.
 
 use super::{
-    Arc, BTreeMap, CheckedIdentitySnapshot, DocumentState, EditorDocument, EditorLoaves, HashMap, IncanLanguageServer,
-    ParseContext, Path, PathBuf, Program, Url, ValueTypeFact, ValueTypeKind, engine_overlay, lexer,
-    lsp_root_error_diagnostic, parser,
+    Arc, BTreeMap, CheckedIdentitySnapshot, DocumentState, EditorDocument, HashMap, IncanLanguageServer, ParseContext,
+    Path, PathBuf, Program, Url, ValueTypeFact, ValueTypeKind, lexer, lsp_root_error_diagnostic, parser,
 };
 
 use incan_syntax::editor_document::ValueKind;
 
 impl IncanLanguageServer {
-    /// Analyze a document off the async workers and publish only while this request is still the latest one.
-    pub(super) async fn analyze_document(&self, uri: &Url, source: &str, version: i32, debounce: bool) {
-        let ticket = Arc::new(());
-        self.analysis_tickets
-            .write()
-            .await
-            .insert(uri.clone(), Arc::clone(&ticket));
-        self.pending_sources
-            .write()
-            .await
-            .insert(uri.clone(), source.to_owned());
-        if debounce {
+    /// Publish this buffer as pending, then analyze and publish diagnostics only for its live revision.
+    pub(super) async fn analyze_document(&self, uri: &Url, source: String, version: i32, opening: bool) {
+        let Some(buffer) = self.live_documents.write().await.update(uri, source, version, opening) else {
+            return;
+        };
+        if !opening {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if !self
-                .analysis_tickets
-                .read()
-                .await
-                .get(uri)
-                .is_some_and(|current| Arc::ptr_eq(current, &ticket))
-            {
-                return;
-            }
         }
-        let open_sources = self.open_sources(uri, source).await;
+        // Capture every live buffer under the same revision check, including siblings still being analyzed.
+        let live = self.live_documents.read().await;
+        if !live.get(uri).is_some_and(|latest| latest.revision == buffer.revision) {
+            return;
+        }
+        let snapshot = live.snapshot();
+        drop(live);
+        let analysis_ticket = buffer.revision;
         let analysis_uri = uri.clone();
-        // A check that never reaches the document's checker answers no document; the last one's parse context stands.
         let previous_context = self
             .documents
             .read()
@@ -44,49 +34,42 @@ impl IncanLanguageServer {
             .get(uri)
             .map(|document| document.parse_context.clone())
             .unwrap_or_default();
-        let loaf_indexes = Arc::clone(&self.loaf_indexes);
-        let profile = Arc::clone(&self.profile);
-        let source = source.to_owned();
-        let analysis_ticket = Arc::clone(&ticket);
-        let result = tokio::task::spawn_blocking(move || match analysis_uri.to_file_path() {
-            Ok(path) => {
-                let path = path.canonicalize().unwrap_or(path);
-                let (diagnostics, document) = match engine_overlay::diagnostics(
-                    &path,
-                    &analysis_uri,
-                    &source,
-                    version,
-                    &profile,
-                    &open_sources,
-                ) {
+        let loaf_indexes = self.loaf_indexes.clone();
+        let overlay = Arc::clone(&self.overlay);
+
+        // ---- Check and parse the immutable buffer off the async lane ----
+        let result = tokio::task::spawn_blocking(move || {
+            let Some(path) = buffer.path() else {
+                return (
+                    vec![lsp_root_error_diagnostic(
+                        "Incan analyzes documents that are files".to_string(),
+                    )],
+                    None,
+                );
+            };
+            let (diagnostics, document) =
+                match overlay.diagnostics(path, &analysis_uri, &buffer.source, version, &snapshot.sources()) {
                     Ok(answer) => (answer.diagnostics, answer.document),
                     Err(reason) => (vec![lsp_root_error_diagnostic(reason)], None),
                 };
-                let loaves = document
-                    .as_ref()
-                    .and_then(|document| loaf_index(&loaf_indexes, &path, &profile, &document.loaves_digest));
-                let parse_context = document
-                    .as_ref()
-                    .map(|document| document.parse_context.clone())
-                    .unwrap_or(previous_context);
-                let state = authored_program(&path, &source, &parse_context).map(|ast| {
-                    let facts = DocumentFacts {
-                        source,
-                        ast,
-                        version,
-                        analysis_ticket,
-                        parse_context,
-                    };
-                    facts.state(document, loaves)
-                });
-                (diagnostics, state)
-            }
-            Err(()) => (
-                vec![lsp_root_error_diagnostic(
-                    "Incan analyzes documents that are files".to_string(),
-                )],
-                None,
-            ),
+            let loaves = document
+                .as_ref()
+                .and_then(|document| loaf_indexes.acquire(&document.loaves_digest, || overlay.loaf_index(path).ok()));
+            let parse_context = document
+                .as_ref()
+                .map(|document| document.parse_context.clone())
+                .unwrap_or(previous_context);
+            let state = authored_program(path, &buffer.source, &parse_context).map(|ast| {
+                let facts = DocumentFacts {
+                    source: buffer.source,
+                    ast,
+                    version,
+                    analysis_ticket,
+                    parse_context,
+                };
+                facts.state(document, loaves)
+            });
+            (diagnostics, state)
         })
         .await;
         let (diagnostics, state) = match result {
@@ -96,9 +79,10 @@ impl IncanLanguageServer {
                 None,
             ),
         };
-        // Keep publication ordered with later edits and close notifications while the client queues diagnostics.
-        let tickets = self.analysis_tickets.read().await;
-        if !tickets.get(uri).is_some_and(|latest| Arc::ptr_eq(latest, &ticket)) {
+
+        // ---- Order publication with newer edits and closes ----
+        let live = self.live_documents.read().await;
+        if !live.get(uri).is_some_and(|latest| latest.revision == analysis_ticket) {
             return;
         }
         let mut documents = self.documents.write().await;
@@ -115,48 +99,32 @@ impl IncanLanguageServer {
             .publish_diagnostics(uri.clone(), diagnostics, Some(version))
             .await;
     }
-
-    /// Every open document's buffer by canonical path, with `source` as `uri`'s.
-    async fn open_sources(&self, uri: &Url, source: &str) -> HashMap<PathBuf, String> {
-        let documents = self.documents.read().await;
-        let mut sources = documents
-            .iter()
-            .filter_map(|(open, document)| {
-                let path = open.to_file_path().ok()?;
-                Some((path.canonicalize().unwrap_or(path), document.source.clone()))
-            })
-            .collect::<HashMap<_, _>>();
-        for (open, text) in self.pending_sources.read().await.iter() {
-            if let Ok(path) = open.to_file_path() {
-                sources.insert(path.canonicalize().unwrap_or(path), text.clone());
-            }
-        }
-        if let Ok(path) = uri.to_file_path() {
-            sources.insert(path.canonicalize().unwrap_or(path), source.to_string());
-        }
-        sources
-    }
 }
 
 /// What one analysis produced besides the engine's answer: the buffer, its authored program and the parse context it
 /// was parsed with.
 struct DocumentFacts {
-    source: String,
+    source: Arc<str>,
     ast: Program,
     version: i32,
-    analysis_ticket: Arc<()>,
+    analysis_ticket: u64,
     parse_context: ParseContext,
 }
 
 impl DocumentFacts {
     /// The document's state: its checked facts from the engine's document, or none when the check never reached the
     /// document's checker (a preparation stop, or a toolchain that answers no document).
-    fn state(self, document: Option<EditorDocument>, loaves: Option<Arc<EditorLoaves>>) -> DocumentState {
+    fn state(
+        self,
+        document: Option<EditorDocument>,
+        loaves: Option<Arc<super::loaf_indexes::LoafIndex>>,
+    ) -> DocumentState {
         let library_imported_dsl_surfaces = self.parse_context.dsl_surfaces.clone().into_iter().collect();
         let mut state = DocumentState {
             source: self.source,
-            ast: Some(self.ast),
+            ast: Some(Arc::new(self.ast)),
             version: self.version,
+            semantic_tokens: Default::default(),
             analysis_ticket: self.analysis_ticket,
             checked_identities: CheckedIdentitySnapshot::default(),
             const_types: HashMap::new(),
@@ -175,6 +143,7 @@ impl DocumentFacts {
         state.checked_identities = CheckedIdentitySnapshot {
             occurrences: document.occurrences,
             rust_calls: document.rust_calls,
+            callable_surfaces: document.callable_surfaces,
             declaration_sources: document
                 .sources
                 .into_iter()
@@ -203,21 +172,6 @@ impl DocumentFacts {
     }
 }
 
-/// The Loaf index a document's digest names, asked of Oven once per digest.
-fn loaf_index(
-    cache: &std::sync::Mutex<HashMap<String, Arc<EditorLoaves>>>,
-    path: &Path,
-    profile: &str,
-    digest: &str,
-) -> Option<Arc<EditorLoaves>> {
-    if let Some(known) = cache.lock().ok()?.get(digest) {
-        return Some(Arc::clone(known));
-    }
-    let loaves = Arc::new(engine_overlay::loaf_index(path, profile).ok()?);
-    cache.lock().ok()?.insert(loaves.digest.clone(), Arc::clone(&loaves));
-    (loaves.digest == digest).then_some(loaves)
-}
-
 /// The authored program, inactive feature declarations and vocabulary blocks as written, parsed with the vocabulary
 /// and DSL surfaces the program's Loaves register; None when the buffer does not parse. The engine's answer carries
 /// the diagnostics.
@@ -225,23 +179,14 @@ fn authored_program(path: &Path, source: &str, context: &ParseContext) -> Option
     let vocab: parser::ImportedLibraryVocab = context.vocab.clone().into_iter().collect();
     let surfaces: parser::ImportedLibraryDslSurfaces = context.dsl_surfaces.clone().into_iter().collect();
     let module_path = path.to_string_lossy();
-    match lexer::lex(source) {
-        Ok(tokens) => {
-            parser::parse_with_source(&tokens, Some(&module_path), Some(&vocab), Some(&surfaces), source).ok()
-        }
-        // Tolerant lexing collects the same errors again and keeps the tokens around them, so the buffer still
-        // outlines; the engine's answer reports them.
-        Err(_) => {
-            let (tokens, lex_errors) = lexer::lex_tolerant(source);
-            parser::parse_with_source_and_lex_errors(
-                &tokens,
-                Some(&module_path),
-                Some(&vocab),
-                Some(&surfaces),
-                source,
-                lex_errors,
-            )
-            .ok()
-        }
-    }
+    let (tokens, lex_errors) = lexer::lex_tolerant(source);
+    parser::parse_with_source_and_lex_errors(
+        &tokens,
+        Some(&module_path),
+        Some(&vocab),
+        Some(&surfaces),
+        source,
+        lex_errors,
+    )
+    .ok()
 }

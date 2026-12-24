@@ -128,6 +128,7 @@ impl TypeChecker {
         let result_elem_ty = self.check_expr_with_expected(&comp.expr, expected_elem_ty.as_ref());
         // A side an `Ok(...)` or `Err(...)` element leaves open is built with a type all the same (#1561).
         let result_elem_ty = self.settle_open_constructor_side(&comp.expr, result_elem_ty);
+        let result_elem_ty = self.owned_collection_item(result_elem_ty, comp.expr.span);
         self.exit_pattern_views(previous_views);
         self.symbols.exit_scope();
 
@@ -154,7 +155,9 @@ impl TypeChecker {
         }
 
         let key_ty = self.check_expr(&comp.key);
+        let key_ty = self.owned_collection_item(key_ty, comp.key.span);
         let val_ty = self.check_expr(&comp.value);
+        let val_ty = self.owned_collection_item(val_ty, comp.value.span);
         self.exit_pattern_views(previous_views);
         self.symbols.exit_scope();
         self.refuse_unhashable_collection_member(HashedCollectionRole::DictKey, &key_ty, comp.key.span);
@@ -212,7 +215,7 @@ impl TypeChecker {
         if let Some(identity) = deferred {
             self.check_closure_body(&identity, previous_callable, params, body, &return_ty);
         }
-        self.retain_checked_bracket_captures(params, body, span);
+        self.finish_closure_captures(params, body, span);
         // A side the body's `Ok(...)` or `Err(...)` leaves open is built with a type all the same (#1561).
         let return_ty = self.settle_open_closure_result_side(body, return_ty, None);
         self.current_return_error_type = prev_return_error_type;
@@ -234,10 +237,13 @@ impl TypeChecker {
         members: &[ResolvedType],
         span: Span,
     ) -> ResolvedType {
-        let mut candidates = members.iter().filter_map(|member| match member {
-            ResolvedType::Function(inputs, result) if inputs.len() == params.len() => Some((inputs, result)),
-            _ => None,
-        });
+        let mut candidates =
+            members
+                .iter()
+                .filter_map(|member| match member.stored_callable_signature().unwrap_or(member) {
+                    ResolvedType::Function(inputs, result) if inputs.len() == params.len() => Some((inputs, result)),
+                    _ => None,
+                });
         if let Some((inputs, result)) = candidates.next()
             && candidates.next().is_none()
         {
@@ -319,7 +325,7 @@ impl TypeChecker {
         if let Some(identity) = deferred {
             self.check_closure_body(&identity, previous_callable, params, body, &executable_return);
         }
-        self.retain_checked_bracket_captures(params, body, span);
+        self.finish_closure_captures(params, body, span);
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected_ret),

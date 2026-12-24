@@ -3,23 +3,19 @@
 from pub::incan_platform.trace import Operation, enter_producer, finish_producer
 from rust::std::mem import take
 from std.fs import Path
-from std.primitives.hash import sha256
 from std.encoding.hex import hexlify, unhexlify
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, LoweringEvent, decode_lowering_event, encode_lowering_event, placed_admission, read_module_admission
 from pub::incan_platform.store import Snapshot, Transaction
+from pub::incan_platform.store.segment_data import StagedValue
 from pub::internal_models import ProducerRank, ProducerStage
-from pub::internal_models_bindings import single_row_reference_prefix
 from pub::incan_mir_plan import (
     ADMITTED_MODULE_NOTE,
-    MAX_PLAN_MODULE_SELECTION_BYTES,
     PARTIAL_MODULE_NOTE,
     PLAN_MODULE_FAMILY,
     PLAN_MODULE_REUSE_REPORT,
-    WHOLE_ADMISSION_SELECTOR,
     PlanModuleFunction,
     PlanModuleValue,
     WholeModuleAdmission,
-    decode_whole_module_admission,
     encode_plan_module,
     encode_plan_module_with_reuse,
 )
@@ -28,10 +24,11 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_evaluation,
+    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_staged_evaluation,
     retire_output,
 )
-from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan, canonical_digest
+from compiler_plan_frames import canonical_digest, positioned_admission_at
+from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan
 from compiler_plan_reads import PlanReads
 from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
@@ -53,7 +50,12 @@ pub model StagedPlan:
 
 pub def plan_module_key(origin: str, file: str, value: bytes) -> RecordKey:
     """Name one module's plan record under its module file; its context is the content it holds."""
-    return body_key(PLAN_MODULE_FAMILY, origin, file, "checked", hexlify(sha256.digest(value)))
+    return staged_module_key(origin, file, StagedValue.create(value))
+
+
+def staged_module_key(origin: str, file: str, value: StagedValue) -> RecordKey:
+    """Name the exact value whose digest its evaluation and store frame will also use."""
+    return body_key(PLAN_MODULE_FAMILY, origin, file, "checked", hexlify(value.payload_digest()))
 
 
 pub def folded_modules(staged: list[StagedPlan]) -> Dict[str, list[StagedPlan]]:
@@ -219,28 +221,6 @@ def read_admission_notes(
     return Ok(modules)
 
 
-def positioned_admission_at(entry: Path) -> Result[Option[WholeModuleAdmission], str]:
-    """Read only the prefix for an ordinary note and bound the actual compact bytes before decoding."""
-    if entry.is_symlink():
-        return Err("module admission is not an ordinary staged file")
-    file = io_result(entry.open("rb"))?
-    length = io_result(file.seek(0, 2))?
-    _ = io_result(file.seek(0, 0))?
-    prefix = io_result(file.read_exact(min([length, 32])))?
-    if not single_row_reference_prefix(prefix, WHOLE_ADMISSION_SELECTOR.to_vec()):
-        return Ok(None)
-    if length > int(MAX_PLAN_MODULE_SELECTION_BYTES):
-        return Err("whole-module admission exceeds the Plan record byte limit")
-    companion = entry.parent().joinpath(entry.name() + ".placement")
-    if companion.exists() or companion.is_symlink():
-        return Err("whole-module admission has a stale placement companion")
-    _ = io_result(file.seek(0, 0))?
-    encoded = io_result(file.read_exact(length))?
-    if encoded[:len(prefix)] != prefix or io_result(file.seek(0, 2))? != length:
-        return Err("whole-module admission changed while reading its selected bytes")
-    return Ok(Some(decode_whole_module_admission(encoded)?))
-
-
 def current_positioned_admission(
     snapshot: str,
     row: Borrowed[AdmittedPlanModule],
@@ -260,7 +240,7 @@ def current_positioned_admission(
 
 pub def staged_plan(
     file: str,
-    event: LoweringEvent,
+    mut event: LoweringEvent,
     identity: str,
     symbol: str,
     function: str,
@@ -273,9 +253,8 @@ pub def staged_plan(
     generic instance names none and joins no module. The recorded event always says `reused`, so a module's record is
     the same bytes whether its functions were evaluated or reused by the request that folds it.
     """
-    mut retained = event.clone()
-    retained.reused = true
-    return describe_staged_plan(file, retained, identity, symbol, function, key, plan, order)
+    event.reused = true
+    return describe_staged_plan(file, event, identity, symbol, function, key, plan, order)
 
 
 def describe_staged_plan(
@@ -435,11 +414,12 @@ def rebind_complete_module(
     attempt = enter_producer("oven", "plan-module", module.key.identity, "reposition")
     value = encode_plan_module(page).map_err((error) => f"positioned plan module refused: {error:?}")?
     finish_producer(attempt, "produced")
-    output = plan_module_key(module.key.origin, module.key.identity, value)
+    staged_value = StagedValue.create(value)
+    output = staged_module_key(module.key.origin, module.key.identity, staged_value)
     bind_source_position(source, module.key.origin, module.key.identity, requests)?
     receipt = source.receipt(scope, output, requests, order.evidence, proofs)?
-    _ = prepare_evaluation(prepared, "plan-module-" + module.key.identity,
-        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), value, receipt)?
+    _ = prepare_staged_evaluation(prepared, "plan-module-" + module.key.identity,
+        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), staged_value, receipt)?
     source.add(encode_record_key(output)?, value)
     return Ok(Some(output))
 
@@ -544,7 +524,8 @@ pub def stage_plan_modules(
         attempt = enter_producer("oven", "plan-module", file, "fold")
         value = module_value(plans, report)?
         finish_producer(attempt, "produced")
-        key = plan_module_key(origin, file, value)
+        staged_value = StagedValue.create(value)
+        key = staged_module_key(origin, file, staged_value)
         # A folded module can publish independent order only when every function supplies the same proof.
         namespace = max([orders.fresh(file).rank] + [plan.order.rank for plan in plans])
         mut certificate = plans[0].order.evidence.clone()
@@ -555,11 +536,11 @@ pub def stage_plan_modules(
         mut requests = [prepared_product_request(plan.plan) for plan in plans]
         bind_source_position(source, origin, file, requests)?
         receipt = source.receipt(scope, key, requests, certificate)?
-        _ = prepare_evaluation(
+        _ = prepare_staged_evaluation(
             prepared,
             "plan-module-" + file,
             ProducerRank(namespace=namespace, stage=ProducerStage.PlanFunction, dependency=1),
-            value,
+            staged_value,
             receipt,
         )?
         folded.append(file)

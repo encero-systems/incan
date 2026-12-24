@@ -222,6 +222,11 @@ impl TypeChecker {
         }
     }
 
+    /// Carry a const-evaluated destination into literal checking without admitting frozen construction elsewhere.
+    fn const_literal_destination<'ty>(&self, expected: Option<&'ty ResolvedType>) -> Option<&'ty ResolvedType> {
+        expected.filter(|_| self.checking_const_initializer)
+    }
+
     /// Extract the element type from a statically known list spread operand.
     fn list_spread_element_type(ty: &ResolvedType) -> Option<ResolvedType> {
         Self::list_element_type(ty).cloned()
@@ -323,15 +328,20 @@ impl TypeChecker {
 
     /// Type-check a list literal with an optional destination-type hint.
     ///
-    /// When a surrounding context already expects `List[T]`, empty lists adopt `T` directly and non-empty lists
-    /// validate each element against that hinted type. Without a hint, the first element still seeds the candidate
-    /// element type, but later elements must remain compatible instead of being ignored.
+    /// The destination gives empty and nonempty lists their element type, including a frozen list in a const
+    /// initializer. Without a hint the first element seeds the candidate and later elements must be compatible.
     pub(in crate::typechecker::check_expr) fn check_list_with_expected(
         &mut self,
         elems: &[ListEntry],
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
-        let hinted_elem_ty = self.list_expected_element_type(expected);
+        let frozen_element = match self.const_literal_destination(expected) {
+            Some(ResolvedType::FrozenList(element)) => Some(element.as_ref()),
+            _ => None,
+        };
+        let hinted_elem_ty = frozen_element
+            .cloned()
+            .or_else(|| self.list_expected_element_type(expected));
         let mut elem_ty = hinted_elem_ty.clone().unwrap_or(ResolvedType::Unknown);
         let first_member = match elems.first() {
             Some(ListEntry::Element(value)) => Some(&value.node),
@@ -344,6 +354,11 @@ impl TypeChecker {
                 ListEntry::Element(value) => {
                     let value_ty = self.check_expr_with_expected(value, hinted_elem_ty.as_ref());
                     member_types.push(value_ty.clone());
+                    if let Some(expected) = &hinted_elem_ty
+                        && self.check_stored_collection_callable(value, &value_ty, expected, "list element")
+                    {
+                        continue;
+                    }
                     if hinted_elem_ty.is_none()
                         && let Some(seed) = first_member
                         && self.types_compatible(&value_ty, &elem_ty)
@@ -399,7 +414,13 @@ impl TypeChecker {
                 self.retain_literal_carrier_types(value, &elem_ty);
             }
         }
-        Self::never_after_operands(&member_types).unwrap_or_else(|| list_ty(elem_ty))
+        Self::never_after_operands(&member_types).unwrap_or_else(|| {
+            if frozen_element.is_some() {
+                ResolvedType::FrozenList(Box::new(elem_ty))
+            } else {
+                list_ty(elem_ty)
+            }
+        })
     }
 
     /// Type-check a tuple literal.
@@ -464,14 +485,21 @@ impl TypeChecker {
         self.check_dict_with_expected(entries, None)
     }
 
-    /// Type-check a dict literal with an optional destination-type hint, refusing a key type that does not derive `Eq`
-    /// and `Hash` when no destination annotation already did (#1758).
+    /// Type-check dictionary entries against their destination. Mutable dictionaries require `Eq` and `Hash` for
+    /// keys (#1758). Frozen dictionaries in const initializers retain the evaluator's key and value types (#4325).
     pub(in crate::typechecker::check_expr) fn check_dict_with_expected(
         &mut self,
         entries: &[DictEntry],
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
-        let (hinted_key_ty, hinted_value_ty) = self.dict_expected_entry_types(expected);
+        let frozen_entries = match self.const_literal_destination(expected) {
+            Some(ResolvedType::FrozenDict(key, value)) => Some((key.as_ref(), value.as_ref())),
+            _ => None,
+        };
+        let (hinted_key_ty, hinted_value_ty) = frozen_entries.map_or_else(
+            || self.dict_expected_entry_types(expected),
+            |(key, value)| (Some(key.clone()), Some(value.clone())),
+        );
         let mut key_ty = hinted_key_ty.clone().unwrap_or(ResolvedType::Unknown);
         let mut val_ty = hinted_value_ty.clone().unwrap_or(ResolvedType::Unknown);
         let mut first_key_span = None;
@@ -487,12 +515,16 @@ impl TypeChecker {
                     let observed_value_ty = self.check_expr_with_expected(value, hinted_value_ty.as_ref());
                     member_types.extend([observed_key_ty.clone(), observed_value_ty.clone()]);
                     self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, key.span);
-                    self.check_collection_member_type(
-                        hinted_value_ty.as_ref(),
-                        &mut val_ty,
-                        observed_value_ty,
-                        value.span,
-                    );
+                    if !hinted_value_ty.as_ref().is_some_and(|expected| {
+                        self.check_stored_collection_callable(value, &observed_value_ty, expected, "dict value")
+                    }) {
+                        self.check_collection_member_type(
+                            hinted_value_ty.as_ref(),
+                            &mut val_ty,
+                            observed_value_ty,
+                            value.span,
+                        );
+                    }
                 }
                 DictEntry::Spread(value) => {
                     let expected_spread = match (hinted_key_ty.clone(), hinted_value_ty.clone()) {
@@ -524,7 +556,8 @@ impl TypeChecker {
         }
 
         // A destination annotation whose key type lacks `Eq` or `Hash` was refused where it is written (#1758).
-        if !self.annotation_reports_unhashable_member(hinted_key_ty.as_ref())
+        if frozen_entries.is_none()
+            && !self.annotation_reports_unhashable_member(hinted_key_ty.as_ref())
             && let Some(span) = first_key_span
         {
             self.refuse_unhashable_collection_member(HashedCollectionRole::DictKey, &key_ty, span);
@@ -536,7 +569,13 @@ impl TypeChecker {
                 self.retain_literal_carrier_types(value, &val_ty);
             }
         }
-        Self::never_after_operands(&member_types).unwrap_or_else(|| dict_ty(key_ty, val_ty))
+        Self::never_after_operands(&member_types).unwrap_or_else(|| {
+            if frozen_entries.is_some() {
+                ResolvedType::FrozenDict(Box::new(key_ty), Box::new(val_ty))
+            } else {
+                dict_ty(key_ty, val_ty)
+            }
+        })
     }
 
     /// Type-check a set literal.
@@ -544,7 +583,8 @@ impl TypeChecker {
         self.check_set_with_expected(elems, None)
     }
 
-    /// Type-check a set literal, refusing an element type that does not implement `Eq` and `Hash` (#1758).
+    /// Type-check a set literal. Mutable sets require `Eq` and `Hash` (#1758). A frozen set in a const
+    /// initializer uses the element type selected by const evaluation (#4325).
     ///
     /// A destination `set[T]` annotation gives every literal member its expected type. When `T` lacks `Eq` or `Hash`,
     /// the annotation was refused where it is written, so the literal is not refused a second time for it.
@@ -553,31 +593,41 @@ impl TypeChecker {
         elems: &[Spanned<Expr>],
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
+        let frozen_element = match self.const_literal_destination(expected) {
+            Some(ResolvedType::FrozenSet(element)) => Some(element.as_ref()),
+            _ => None,
+        };
         let expected_elem = match expected {
             Some(ResolvedType::Generic(name, args))
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::Set) && args.len() == 1 =>
             {
                 args.first()
             }
-            _ => None,
+            _ => frozen_element,
         };
-        let annotation_reported = self.annotation_reports_unhashable_member(expected_elem);
-        let elem_ty = if let Some(first) = elems.first() {
-            let elem_ty = self.check_expr_with_expected(first, expected_elem);
-            if !annotation_reported {
-                self.refuse_unhashable_collection_member(HashedCollectionRole::SetElement, &elem_ty, first.span);
+        let annotation_reported = frozen_element.is_none() && self.annotation_reports_unhashable_member(expected_elem);
+        let mut elem_ty = expected_elem.cloned().unwrap_or(ResolvedType::Unknown);
+        let mut member_types = Vec::with_capacity(elems.len());
+        for (index, elem) in elems.iter().enumerate() {
+            let observed = self.check_expr_with_expected(elem, expected_elem);
+            if let Some(element) = frozen_element {
+                self.check_collection_member_type(Some(element), &mut elem_ty, observed.clone(), elem.span);
+            } else if index == 0 {
+                if !annotation_reported {
+                    self.refuse_unhashable_collection_member(HashedCollectionRole::SetElement, &observed, elem.span);
+                }
+                elem_ty = observed.clone();
             }
-            elem_ty
-        } else {
-            ResolvedType::Unknown
-        };
-
-        let mut member_types = vec![elem_ty.clone()];
-        for elem in elems.iter().skip(1) {
-            member_types.push(self.check_expr_with_expected(elem, expected_elem));
+            member_types.push(observed);
         }
 
-        Self::never_after_operands(&member_types).unwrap_or_else(|| set_ty(elem_ty))
+        Self::never_after_operands(&member_types).unwrap_or_else(|| {
+            if frozen_element.is_some() {
+                ResolvedType::FrozenSet(Box::new(elem_ty))
+            } else {
+                set_ty(elem_ty)
+            }
+        })
     }
 }
 
@@ -668,6 +718,39 @@ mod tests {
         match checker.body_ir_checked_value_type(Span::new(start, start + 2)) {
             Some(ResolvedType::Generic(_, elements)) => assert_eq!(elements, &[ResolvedType::Str]),
             other => return Err(format!("the empty list argument has type {other:?}")),
+        }
+        // A binder remains determined inside a reference-valued collection element.
+        let source = "def empty[T with PartialEq](values: list[Borrowed[T]]) -> bool:\n    return values == []\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let empty = source.rfind("[]").ok_or("the generic empty operand")?;
+        let partner = source.rfind("values").ok_or("the generic partner")?;
+        let empty_type = checker
+            .body_ir_checked_value_type(Span::new(empty, empty + 2))
+            .ok_or("missing generic empty operand type")?;
+        let partner_type = checker
+            .body_ir_checked_value_type(Span::new(partner, partner + 6))
+            .ok_or("missing generic partner type")?;
+        assert_eq!(empty_type, partner_type);
+
+        for empty in ["[]", "{}", "set()"] {
+            let source = format!("def test() -> bool:\n    return {empty} == {empty}\n");
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let errors = TypeChecker::new()
+                .check_test_program(&program)
+                .err()
+                .ok_or("untyped comparison was accepted")?;
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("concrete element or entry type")),
+                "{errors:?}"
+            );
         }
         Ok(())
     }

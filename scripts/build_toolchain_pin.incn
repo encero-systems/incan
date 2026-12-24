@@ -12,6 +12,7 @@ from std.primitives.crumb import read_comic_text
 from std.primitives.crumb.identity import member_identity
 from std.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, ScalarKind, TypeNode
 from std.primitives.crumb.values import Metadata, Value, ValueField
+from check_support import crumb_result
 
 pub const PIN_FILE: str = "build-toolchain.comic"
 pub const PIN_TYPE: str = "incan.BuildToolchain"
@@ -24,11 +25,23 @@ const BUDGET_ELEMENTS: int = 65536
 const BUDGET_DEPTH: int = 16
 
 
+const STAGE_SOURCE_FIELD: str = "stage_source"
+const STAGE_FIELD_PREFIX: str = "stage_"
+
+
+pub model StagePin:
+    """One local stage commit and its archive digests, keyed by the targets that qualified it."""
+
+    pub source: str
+    pub bundles: dict[str, str]
+
+
 pub model BuildToolchainPin:
     """The pinned toolchain version and one bundle reference per host, keyed by target triple."""
 
     pub version: str
     pub references: dict[str, str]
+    pub stage: Option[StagePin] = None
 
     pub def reference(self, target: str) -> Result[str, str]:
         """This host's pinned reference; a host the pin does not name is refused by name."""
@@ -44,24 +57,32 @@ pub def target_field(target: str) -> str:
 
 def budget() -> Result[Budget, str]:
     """A fresh budget for one read or print of the pin."""
-    return Budget
-        .create(bytes=BUDGET_BYTES, elements=BUDGET_ELEMENTS, depth=BUDGET_DEPTH)
-        .map_err((error) => error.message())
+    return crumb_result(Budget.create(bytes=BUDGET_BYTES, elements=BUDGET_ELEMENTS, depth=BUDGET_DEPTH))
 
 
-def field_names() -> list[str]:
-    """The record's fields in declaration order: the version, then one per host."""
-    mut names: list[str] = [str(VERSION_FIELD)]
+def pin_fields(pin: BuildToolchainPin) -> Result[list[tuple[str, str]], str]:
+    """Collect published and optional stage fields in canonical order."""
+    mut fields: list[tuple[str, str]] = [(str(VERSION_FIELD), pin.version)]
     for target in PIN_TARGETS:
-        names.append(target_field(target))
-    return names
+        fields.append((target_field(target), pin.reference(target)?))
+    if let Some(stage) = pin.stage:
+        fields.append((str(STAGE_SOURCE_FIELD), stage.source))
+        for target in PIN_TARGETS:
+            if target in stage.bundles:
+                fields.append((stage_field(target), stage.bundles[target]))
+    return Ok(fields)
 
 
-def pin_description(mut work: Budget) -> Result[TextDescription, str]:
-    """The core record that describes a pin: every field a required string."""
+def stage_field(target: str) -> str:
+    """Keep stage digests distinct from the host fields matched by the install action."""
+    return str(STAGE_FIELD_PREFIX) + target_field(target)
+
+
+def pin_description(names: list[str], mut work: Budget) -> Result[TextDescription, str]:
+    """Describe the exact typed fields present in this pin."""
     mut fields: list[FieldShape] = []
-    for name in field_names():
-        identity = member_identity(name, work).map_err((error) => error.message())?
+    for name in names:
+        identity = crumb_result(member_identity(name, work))?
         fields.append(
             FieldShape(
                 identity=identity,
@@ -88,22 +109,21 @@ def pin_description(mut work: Budget) -> Result[TextDescription, str]:
 pub def pin_text(pin: BuildToolchainPin) -> Result[str, str]:
     """Print a pin as its one canonical COMIC document."""
     mut work = budget()?
-    description = pin_description(work)?
+    entries = pin_fields(pin)?
+    description = pin_description([entry.0 for entry in entries], work)?
     mut values: list[ValueField] = []
-    for field in description.fields:
-        mut text = pin.version.clone()
-        for target in PIN_TARGETS:
-            if field.name == target_field(target):
-                text = pin.reference(target)?
+    for index in range(len(entries)):
+        _, value = entries[index]
+        field = description.fields[index]
         values.append(
-            ValueField(identity=field.identity, canonical=true, absent=AbsentPolicy.Required, value=Value.Text(text)),
+            ValueField(identity=field.identity, canonical=true, absent=AbsentPolicy.Required, value=Value.Text(value)),
         )
     root = TextRootValue(
         storage_type=TypeNode.Nominal(NominalKind.Record, str(PIN_TYPE), None, []),
         value=Value.Record(values),
     )
     document = TextDocument(descriptions=[description], values=[root])
-    context = TextContext.core(work).map_err((error) => error.message())?
+    context = crumb_result(TextContext.core(work))?
     printed = print_comic(document, context, work).map_err((error) => f"cannot print {PIN_FILE}: {error.message()}")?
     return printed.decode("utf-8").map_err((error) => str(error))
 
@@ -118,7 +138,7 @@ pub def read_pin(text: str) -> Result[BuildToolchainPin, str]:
     """
     # 1. One description, one value.
     mut work = budget()?
-    context = TextContext.core(work).map_err((error) => error.message())?
+    context = crumb_result(TextContext.core(work))?
     document = read_comic_text(text, context, work).map_err((error) => f"cannot read {PIN_FILE}: {error.message()}")?
     if len(document.descriptions) != 1 or document.descriptions[0].path != PIN_TYPE or len(document.values) != 1:
         return Err(f"{PIN_FILE} must hold exactly one {PIN_TYPE} description and one value")
@@ -127,6 +147,8 @@ pub def read_pin(text: str) -> Result[BuildToolchainPin, str]:
     # 2. Fields by identity, named through the document's own description.
     mut version = ""
     mut references: dict[str, str] = {}
+    mut stage_source: Option[str] = None
+    mut stage_bundles: dict[str, str] = {}
     match document.values[0].value:
         Value.Record(fields) =>
             for field in fields:
@@ -135,12 +157,20 @@ pub def read_pin(text: str) -> Result[BuildToolchainPin, str]:
                     Value.Text(value) =>
                         if name == VERSION_FIELD:
                             version = value
-                        for target in PIN_TARGETS:
-                            if name == target_field(target):
-                                references[target] = value
+                        elif name == STAGE_SOURCE_FIELD:
+                            stage_source = Some(value)
+                        else:
+                            for target in PIN_TARGETS:
+                                if name == target_field(target):
+                                    references[target] = value
+                                elif name == stage_field(target):
+                                    stage_bundles[target] = value
                     _ => return Err(f"{PIN_FILE}: field {name} must be a string")
         _ => return Err(f"{PIN_FILE} must hold a {PIN_TYPE} record")
-    pin = BuildToolchainPin(version=version, references=references)
+    stage = match stage_source:
+        Some(source) => Some(StagePin(source=source, bundles=stage_bundles))
+        None => None
+    pin = BuildToolchainPin(version=version, references=references, stage=stage)
 
     # 3. Canonical text only.
     if pin_text(pin)? != text:

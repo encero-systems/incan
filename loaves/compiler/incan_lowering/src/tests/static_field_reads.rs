@@ -59,6 +59,8 @@ fn model(name: &str, start: usize, fields: &[(&str, IncanType)]) -> NominalDecla
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -79,6 +81,7 @@ fn model(name: &str, start: usize, fields: &[(&str, IncanType)]) -> NominalDecla
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: Default::default(),
+        newtype_predicates: None,
         newtype_string_conversion: Default::default(),
         reflection_metadata: None,
         comparison_equality: None,
@@ -282,7 +285,7 @@ fn display_lends_a_tuple_in_guarded_dictionary_storage() -> Result<(), String> {
     assert!(matches!(
         callees(&accessor.blocks).as_slice(),
         [CalleeKind::Instantiated(path, _), CalleeKind::External(text), CalleeKind::External(number), ..]
-            if path == "incan_std_primitives::collections::dict_get"
+            if path == "incan_std_primitives::collections::dict_get_with_key_text"
                 && text == "incan_native_runtime::debug_text"
                 && number == "incan_native_runtime::debug_int"
     ));
@@ -438,7 +441,7 @@ const STATIC_FIELD_MODULE_CASES: &[MutRow<BodyIrModule, String>] = &[
             );
             assert!(
         callees(&accessor.blocks).iter().any(
-            |kind| matches!(kind, CalleeKind::Instantiated(path, _) if path == "incan_native_runtime::default_dict")
+            |kind| matches!(kind, CalleeKind::Instantiated(path, _) if path == "incan_std_primitives::collections::dict_find_or")
         ),
         "the accessor does not look the key up"
     );

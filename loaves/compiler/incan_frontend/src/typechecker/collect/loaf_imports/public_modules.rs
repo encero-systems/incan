@@ -1,12 +1,14 @@
 //! Public module paths, members and namespace matches, and public module import symbols.
 
 use super::{
-    ApiDeclaration, Arc, CanonicalSymbolId, FunctionOverloadInfo, HashMap, LibraryManifest, PartialProjectionInfo,
+    ApiDeclaration, Arc, CanonicalSymbolId, FunctionOverloadInfo, LibraryManifest, PartialProjectionInfo,
     PublicModuleMember, ResolvedType, SemanticSourceTargetKind, Span, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
     TypeInfo, TypeParamExport, checked_api_declaration_is_public_namespace_member,
     checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
     partial_export_from_api, resolved_type_from_manifest_type_ref,
 };
+use crate::symbols::CapabilityInfo;
+use incan_semantics_core::authority::ScopeValueKind;
 
 impl TypeChecker {
     /// Return the public source spelling for one checked API declaration.
@@ -66,6 +68,7 @@ impl TypeChecker {
             .map(|member| member.name)
             .chain(namespace.child_modules)
             .collect::<Vec<_>>();
+        names.extend(Self::module_capability_names(manifest, module_path));
         names.sort();
         names.dedup();
         names
@@ -97,7 +100,7 @@ impl TypeChecker {
             })
             .collect::<Vec<_>>();
         if matches.is_empty() {
-            return Ok(None);
+            return Ok(Self::public_capability_member(manifest, module_path, member));
         }
 
         let source_modules = matches
@@ -194,6 +197,55 @@ impl TypeChecker {
             type_alias,
             partial_projection,
         }))
+    }
+
+    /// List public capability names for the same module that a qualified capability reference uses.
+    pub(super) fn module_capability_names<'a>(
+        manifest: &'a LibraryManifest,
+        module: &'a [String],
+    ) -> impl Iterator<Item = String> + 'a {
+        manifest
+            .contract_metadata
+            .provider
+            .module_capabilities(&manifest.name, module)
+            .map(|declaration| declaration.identity.declaration_name.clone())
+    }
+
+    /// Reconstruct the compiler-only binding from the Loaf's checked capability declaration.
+    pub(super) fn public_capability_member(
+        manifest: &LibraryManifest,
+        module: &[String],
+        name: &str,
+    ) -> Option<PublicModuleMember> {
+        let declaration = manifest
+            .contract_metadata
+            .provider
+            .module_capability(&manifest.name, module, name)?;
+        let scope = declaration
+            .scope
+            .iter()
+            .map(|(name, kind)| {
+                let ty = match kind {
+                    ScopeValueKind::Text | ScopeValueKind::PhysicalPath => ResolvedType::Str,
+                    ScopeValueKind::Integer => ResolvedType::Int,
+                    ScopeValueKind::Boolean => ResolvedType::Bool,
+                };
+                (name.clone(), ty)
+            })
+            .collect();
+        Some(PublicModuleMember {
+            kind: SymbolKind::Capability(CapabilityInfo {
+                description: None,
+                scope,
+                requires: Vec::new(),
+                is_public: true,
+            }),
+            canonical: Some(declaration.identity.clone()),
+            source_module_path: module.to_vec(),
+            source_name: name.to_owned(),
+            type_alias: None,
+            partial_projection: None,
+        })
     }
 
     /// One declaration's symbol kind, or the overload set of several function declarations paired with their
@@ -358,7 +410,7 @@ impl TypeChecker {
         source_module_path: &[String],
         member: &str,
         declaration: &ApiDeclaration,
-        remapping: &HashMap<String, String>,
+        remapping: &dyn super::import_aliases::ImportAliases,
     ) -> Option<PartialProjectionInfo> {
         let declaration = match declaration {
             ApiDeclaration::Alias(alias) => Self::api_declaration_for_target_path(
@@ -393,7 +445,7 @@ impl TypeChecker {
     }
 
     /// A directory namespace exposes its entrypoint's declarations and its source-file children's, so a facade that
-    /// re-exports a child's declaration (`pkg/mod.incn` holding `pub from crate.pkg.inner import Greeting`) puts the
+    /// re-exports a child's declaration (`pkg/mod.incn` holding `pub from loaf.pkg.inner import Greeting`) puts the
     /// name there twice. Each source module publishes the member at its own namespace path, and the identity graph
     /// records the canonical declarations there; when every module's set is the same, the spellings name one
     /// declaration and nothing is ambiguous. The declaring module's match is preferred, so the member keeps its
@@ -438,11 +490,10 @@ impl TypeChecker {
         library: &str,
         manifest: &Arc<LibraryManifest>,
         owner_module_path: &[String],
-    ) -> HashMap<String, String> {
-        let mut remapping = self.public_library_canonical_type_remapping(library);
+    ) -> super::import_aliases::ImportRemapping {
+        let remapping = self.public_library_canonical_type_remapping(library);
         self.register_pub_library_declarations(library, &remapping);
-        remapping.extend(self.pub_library_declaration_scope(library, manifest, owner_module_path));
-        remapping
+        remapping.with_spelling(self.pub_library_declaration_scope(library, manifest, owner_module_path))
     }
 
     /// Define one declaration imported through a derived public module namespace, retaining provider identity for
@@ -489,8 +540,7 @@ impl TypeChecker {
         }
 
         if let Some(target) = type_alias_target {
-            self.record_dependency_import_type_alias_before_change(&local_name);
-            self.type_aliases.insert(local_name.clone(), target);
+            self.set_type_alias_target(local_name.clone(), target);
         }
         self.record_imported_function_binding(&local_name, &kind);
         if let Some(projection) = &mut partial_projection {

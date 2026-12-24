@@ -1,7 +1,9 @@
 """Normalize and sign release Mach-O executables after the Darwin linker writes their load commands."""
 
 from rust::std::env::consts import OS
+from rust::std::mem import drop
 from target_selection import targets_apple
+from loaf.mach64_layout import little_u32
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -11,6 +13,8 @@ from pub::incan_platform.error_text import io_result
 
 const MACH_HEADER_64_SIZE: int = 32
 const MACH_HEADER_64_MAGIC: int = 4277009103
+const LC_SEGMENT_64: int = 25
+const LC_SYMTAB: int = 2
 const LC_UUID: int = 27
 const LC_UUID_SIZE: int = 24
 const LC_CODE_SIGNATURE: int = 29
@@ -65,6 +69,89 @@ pub def normalized_macho(contents: bytes) -> Result[bytes, str]:
     return replace_uuid(contents, uuid_offset, signature_offset, signature_size)
 
 
+pub def append_image_positions(path: Path, footer: bytes) -> Result[None, str]:
+    """
+    Extend the final Mach-O string table with the position payload and re-sign the staged image.
+
+    1. Remove the signature so the string table is the last live byte range in the image.
+    2. Extend the table and its enclosing segment, preserving code offsets and the debug UUID.
+    3. Sign after the final position bytes are in place.
+    """
+    # 1. The input is a private copy of an authenticated linker output.
+    remove_signature(path)?
+    file = io_result(path.open("r+b"))?
+    end = io_result(file.seek(0, 2))?
+    _ = io_result(file.seek(0, 0))?
+    header = io_result(file.read_exact(MACH_HEADER_64_SIZE))?
+    size = little_u32(header, 20)?
+    if size > 1024 * 1024 or MACH_HEADER_64_SIZE + size > end:
+        return Err("Mach-O load commands exceed their bounded header")
+    commands = io_result(file.read_exact(size))?
+    # 2. No native section or its relocations move.
+    padding = 16 - ((end + len(footer)) % 16)
+    changed = positioned_commands(header, commands, end, len(footer) + padding)?
+    _ = io_result(file.seek(MACH_HEADER_64_SIZE, 0))?
+    _ = io_result(file.write_bytes(changed))?
+    _ = io_result(file.seek(end, 0))?
+    _ = io_result(file.write_bytes(footer))?
+    for _byte in range(padding):
+        _ = io_result(file.write_bytes(b"\x00"))?
+    _ = io_result(file.flush())?
+    drop(file)
+    # 3. The extended string table is part of the signed Mach-O image.
+    return sign(path)
+
+
+def positioned_commands(header: bytes, commands: bytes, end: int, growth: int) -> Result[bytes, str]:
+    """Update the terminal string-table size and its containing link-edit segment."""
+    if little_u32(header, 0)? != MACH_HEADER_64_MAGIC:
+        return Err("position image is not a little-endian 64-bit Mach-O")
+    mut at = 0
+    mut segment = -1
+    mut symbols = -1
+    for _index in range(little_u32(header, 16)?):
+        kind = little_u32(commands, at)?
+        size = little_u32(commands, at + 4)?
+        if size < 8 or at + size > len(commands):
+            return Err("position image has an invalid Mach-O load command")
+        if kind == LC_SEGMENT_64 and size >= 72:
+            if commands[at + 8:at + 24] == b"__LINKEDIT\x00\x00\x00\x00\x00\x00":
+                segment = at
+        if kind == LC_SYMTAB and size == 24:
+            symbols = at
+        at += size
+    if at != len(commands) or segment < 0 or symbols < 0:
+        return Err("position image lacks its link-edit segment or string table")
+    strings = little_u32(commands, symbols + 16)?
+    table_size = little_u32(commands, symbols + 20)?
+    if strings + table_size != end:
+        return Err("Mach-O string table must end at the last unsigned byte")
+    segment_start = little_u64(commands, segment + 40)?
+    segment_size = little_u64(commands, segment + 48)?
+    if segment_start + segment_size != end or strings < segment_start:
+        return Err("Mach-O string table is outside the terminal segment")
+    table_with_positions: Option[u32] = (table_size + growth).try_resize()
+    match table_with_positions:
+        None => return Err("Mach-O position table exceeds the string-table limit")
+        Some(updated_size) =>
+            buffer = BytesIO(commands)
+            _ = io_result(buffer.seek(symbols + 20, 0))?
+            _ = io_result(buffer.write(updated_size, Endian.Little))?
+            _ = io_result(buffer.seek(segment + 48, 0))?
+            file_size: u64 = (segment_size + growth).wrapping_resize()
+            _ = io_result(buffer.write(file_size, Endian.Little))?
+            return Ok(buffer.getvalue())
+
+
+def little_u64(contents: bytes, offset: int) -> Result[int, str]:
+    """Read a bounded 64-bit Mach-O file position into the host's signed size range."""
+    low = little_u32(contents, offset)?
+    high = little_u32(contents, offset + 4)?
+    if high >= 2147483648:
+        return Err("Mach-O file range exceeds the supported size")
+    return Ok(low + high * 4294967296)
+
+
 def replace_uuid(contents: bytes, offset: int, signature_offset: int, signature_size: int) -> Result[bytes, str]:
     """Hash signature- and UUID-neutral bytes and write the resulting RFC-shaped identifier into the load command."""
     digest_buffer = BytesIO(contents)
@@ -86,16 +173,6 @@ def replace_uuid(contents: bytes, offset: int, signature_offset: int, signature_
     io_result(result.write_bytes(uuid_bytes.getvalue()))?
     return Ok(result.getvalue())
 
-
-def little_u32(contents: bytes, offset: int) -> Result[int, str]:
-    """Read one bounded little-endian 32-bit Mach-O field."""
-    if offset < 0 or offset + 4 > len(contents):
-        return Err("Mach-O integer extends beyond the executable")
-    return Ok(
-        int(contents[offset]) + int(contents[offset + 1]) * 256 + int(contents[offset + 2]) * 65536 + int(
-            contents[offset + 3],
-        ) * 16777216,
-    )
 
 
 def sign(path: Path) -> Result[None, str]:

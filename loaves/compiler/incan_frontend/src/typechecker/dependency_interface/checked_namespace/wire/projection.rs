@@ -15,7 +15,7 @@ model! { ApiAlias {
     projected_type: 0xf7ea57604f28,
 } }
 
-model! { ApiCallableMetadata {
+model_with_empty! { ApiCallableMetadata {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
@@ -24,6 +24,7 @@ model! { ApiCallableMetadata {
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
+    ; result_dependency: 0x9045aed7e19c,
 } }
 
 model! { ApiClass {
@@ -37,6 +38,9 @@ model! { ApiClass {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -96,6 +100,9 @@ model! { ApiEnum {
     variant_aliases: 0x39ce615db680,
     methods: 0x3f3867313a9d,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
 } }
 
 model! { ApiEnumVariant {
@@ -110,7 +117,7 @@ model! { ApiEnumVariantAlias {
     target: 0x34a04005bcaf,
 } }
 
-model! { ApiFunction {
+model_with_empty! { ApiFunction {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
@@ -121,9 +128,11 @@ model! { ApiFunction {
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
+    return_surface_type_name: 0x3dc821695571,
+    ; result_dependency: 0x9045aed7e19c,
 } }
 
-model! { ApiMethod {
+model_with_empty! { ApiMethod {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     canonical: 0x0deeb8fa1dbb,
@@ -134,12 +143,15 @@ model! { ApiMethod {
     docstring_sections: 0xf7ea2f6addd6,
     decorators: 0x4cc3599f825d,
     type_params: 0x75e7e9dead7e,
+    owner_type_param_bounds: 0xd73ae8bfc39e,
     receiver: 0x81bae876b705,
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
     has_body: 0x44aa6cc35675,
     made_private: 0x745f562ac40d,
+    return_surface_type_name: 0x3dc821695571,
+    ; read_decorators: 0xdd455b3cb6fd,
 } }
 
 model! { ApiModel {
@@ -152,6 +164,9 @@ model! { ApiModel {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
@@ -167,8 +182,10 @@ model! { ApiNewtype {
     traits: 0x9e27940861d7,
     trait_adoptions: 0x812fff9c3cf4,
     derives: 0xa88fe6ec6115,
-    rust_builtin_derives: 0x20a5deab29a0,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
     derive_list_complete: 0xe26e78f29eae,
+    automatic_derives_listed: 0x2909d5c51427,
     is_rusttype: 0x46c9039d0e71,
     underlying: 0x342c8c61e679,
     checked_constructor: 0x9843d55167fc,
@@ -223,6 +240,7 @@ model! { ApiTypeAlias {
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
     type_alias: 0x28fcea907b58,
+    target_surface_type_name: 0xb920e37e0ffb,
 } }
 
 model! { CanonicalIdentityExport {
@@ -246,9 +264,9 @@ sum! { CanonicalIdentityOriginExport {
 } }
 
 model! { CanonicalIdentitySpanExport {
-    expansion: 0x167f448f11f3,
-    start: 0xa2f1bb14faae,
-    end: 0xe6b7aeff05e2,
+    expansion: SPAN_EXPANSION,
+    start: SPAN_START,
+    end: SPAN_END,
 } }
 
 model! { CanonicalSymbolId {
@@ -267,7 +285,7 @@ model! { CheckedApiMetadata {
     declarations: 0x35e2c3de6980,
 } }
 
-model! { CheckedNamespaceInterface {
+model_with_empty! { CheckedNamespaceInterface {
     schema: 0xdf0ad6e43880,
     module_name: 0x2c9684b961b6,
     module_path: 0x815194995bb8,
@@ -275,11 +293,13 @@ model! { CheckedNamespaceInterface {
     identities: 0x13c7351360f0,
     members: 0x17373ca1c763,
     constructor_defaults: 0x6d7c7890aef6,
+    private_borrows: 0xada36c1bf664,
     nominal_scope: 0x043a98799675,
     provider_carriers: 0x81b53d1ac877,
     compiled_libraries: 0x91722588bb63,
     compiled_providers: 0xf60c79ee3714,
     compiled_types: 0x16796a348aef,
+    ; registry_subjects: 0x258fb42405b7,
 } }
 
 sum! { DecoratorArgMetadata {
@@ -352,10 +372,19 @@ model! { FieldExport {
     made_private: 0x745f562ac40d,
 } }
 
+const SPAN_START: u64 = 0xa2f1bb14faae;
+const SPAN_END: u64 = 0xe6b7aeff05e2;
+const SPAN_EXPANSION: u64 = 0x167f448f11f3;
+
+/// Identify the source geometry shared by checked spans and their exported canonical identities.
+pub(crate) const fn source_span_field_ids() -> [u64; 3] {
+    [SPAN_START, SPAN_END, SPAN_EXPANSION]
+}
+
 model! { HirSourceSpan {
-    start: 0xa2f1bb14faae,
-    end: 0xe6b7aeff05e2,
-    expansion: 0x167f448f11f3,
+    start: SPAN_START,
+    end: SPAN_END,
+    expansion: SPAN_EXPANSION,
 } }
 
 model! { ImplementationAssociatedTypeExport {
@@ -522,6 +551,10 @@ sum! { NewtypeConstraintKeyExport {
     Gt = 0x12b5d558bcfd,
     Le = 0xa2fbc754b9ee,
     Lt = 0xc28e01d09adf,
+    CheckGe = 0xf3e666378dbc,
+    CheckGt = 0xb6ab66b3bfdc,
+    CheckLe = 0x37f04a14ff77,
+    CheckLt = 0xcd6c30306837,
 } }
 
 model! { NominalTypeOriginExport {
@@ -609,6 +642,8 @@ sum! { ParamKindExport {
     Normal = 0xa7248eeb45eb,
     RestPositional = 0xede421e168fb,
     RestKeyword = 0xffad05374421,
+    PositionalOnly = 0x2a3cdf89a827,
+    KeywordOnly = 0xb1e22079bb0c,
 } }
 
 model! { PartialPresetExport {
@@ -705,6 +740,145 @@ sum! { SemanticSourceTargetKind {
     Other = 0xf97e9da0e3b8 (arg0: 0xcc1d0de5a773),
 } }
 
+model! { PartialExport {
+    name: 0x82a3537ff0db,
+    target_path: 0xab801be656e0,
+    target_kind: 0xc663f7f60c47,
+    presets: 0x4700153d9be6,
+    type_params: 0x75e7e9dead7e,
+    params: 0xa20b52fae57c,
+    return_type: 0x407ddf95ec74,
+    is_async: 0x4e13cb86ec33,
+} }
+
+model! { ModelExport {
+    name: 0x82a3537ff0db,
+    type_params: 0x75e7e9dead7e,
+    traits: 0x9e27940861d7,
+    trait_adoptions: 0x812fff9c3cf4,
+    derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
+    fields: 0xbfe5d697162d,
+    properties: 0x96adb9245286,
+    methods: 0x3f3867313a9d,
+} }
+
+model! { ClassExport {
+    name: 0x82a3537ff0db,
+    type_params: 0x75e7e9dead7e,
+    extends: 0x8e7ce76b88cc,
+    traits: 0x9e27940861d7,
+    trait_adoptions: 0x812fff9c3cf4,
+    derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
+    fields: 0xbfe5d697162d,
+    properties: 0x96adb9245286,
+    methods: 0x3f3867313a9d,
+} }
+
+model! { TraitExport {
+    name: 0x82a3537ff0db,
+    source_name: 0x2a12f50168c9,
+    type_params: 0x75e7e9dead7e,
+    supertraits: 0x4b4a86416d45,
+    requires: 0xb9014eaab626,
+    methods: 0x3f3867313a9d,
+} }
+
+model! { FieldRequirementExport {
+    name: 0x82a3537ff0db,
+    ty: 0x4f9db7f8e506,
+} }
+
+model! { EnumExport {
+    name: 0x82a3537ff0db,
+    type_params: 0x75e7e9dead7e,
+    traits: 0x9e27940861d7,
+    trait_adoptions: 0x812fff9c3cf4,
+    value_type: 0x21f50267a8ad,
+    ordinal_type_identity: 0x6f72646b6579,
+    variants: 0xdad569e101ad,
+    variant_aliases: 0x39ce615db680,
+    methods: 0x3f3867313a9d,
+    derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
+} }
+
+model! { EnumVariantExport {
+    name: 0x82a3537ff0db,
+    canonical: 0x0deeb8fa1dbb,
+    fields: 0xbfe5d697162d,
+    value: 0xcd42404d52ad,
+} }
+
+model! { EnumVariantAliasExport {
+    name: 0x82a3537ff0db,
+    target: 0x34a04005bcaf,
+} }
+
+model! { NewtypeExport {
+    name: 0x82a3537ff0db,
+    type_params: 0x75e7e9dead7e,
+    traits: 0x9e27940861d7,
+    trait_adoptions: 0x812fff9c3cf4,
+    derives: 0xa88fe6ec6115,
+    stored_borrows: 0x2b5965bf7273,
+    builtin_derives: 0x262727722ddd,
+    derive_list_complete: 0xe26e78f29eae,
+    automatic_derives_listed: 0x2909d5c51427,
+    is_rusttype: 0x46c9039d0e71,
+    underlying: 0x342c8c61e679,
+    checked_constructor: 0x9843d55167fc,
+    constraints: 0xe225063b944e,
+    implicit_coercion_enabled: 0x49b173280631,
+    methods: 0x3f3867313a9d,
+} }
+
+model! { ConstExport {
+    name: 0x82a3537ff0db,
+    ty: 0x4f9db7f8e506,
+} }
+
+model! { StaticExport {
+    name: 0x82a3537ff0db,
+    ty: 0x4f9db7f8e506,
+} }
+
+model! { MadePrivateTypeExport {
+    module_path: 0x815194995bb8,
+    name: 0x82a3537ff0db,
+    facts: 0x66616374735f,
+} }
+
+model! { PropertyExport {
+    name: 0x82a3537ff0db,
+    canonical: 0x0deeb8fa1dbb,
+    return_type: 0x407ddf95ec74,
+} }
+
+model! { MethodExport {
+    read_decorators: 0xdd455b3cb6fd,
+    ownership: 0x01b8016fdce4,
+    name: 0x82a3537ff0db,
+    canonical: 0x0deeb8fa1dbb,
+    visibility: 0x7d2fb3da93a0,
+    alias_of: 0x2a7e64035b19,
+    type_params: 0x75e7e9dead7e,
+    owner_type_param_bounds: 0xd73ae8bfc39e,
+    receiver: 0x81bae876b705,
+    params: 0xa20b52fae57c,
+    return_type: 0x407ddf95ec74,
+    is_async: 0x4e13cb86ec33,
+    has_body: 0x44aa6cc35675,
+    made_private: 0x745f562ac40d,
+} }
+
 model! { SourceAnchor {
     id: 0xa56145270ce6,
     span: 0x37a0025aa1f2,
@@ -713,6 +887,11 @@ model! { SourceAnchor {
 sum! { SourceSlot {
     Parameter = 0xdd066ec1bf1d (arg0: 0xcc1d0de5a773),
     Receiver = 0x86cec081a528,
+} }
+
+model! { StoredBorrows {
+    holds: 0x3b97260d76d3,
+    arguments: 0xb192017da47f,
 } }
 
 sum! { SymbolNamespace {
@@ -768,4 +947,5 @@ sum! { TypeRef {
     MutParam = 0x4319f9302d74 { inner: 0x33bf6fbd7cd8 },
     Ownership = 0xc7d3acc826a8 { mode: 0xe642b12901a6, inner: 0x33bf6fbd7cd8 },
     Trait = 0x28e3e479e087 { identity: 0x689f6a627384 },
+    SignatureParam = 0xd6efb2b632b2 { name: 0x82a3537ff0db, kind: 0x0b27c158feb3, has_default: 0x682a777c2328, is_mut: 0xc57d21c0f95b, inner: 0x33bf6fbd7cd8 },
 } }

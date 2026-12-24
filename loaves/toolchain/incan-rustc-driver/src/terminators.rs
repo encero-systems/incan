@@ -5,8 +5,9 @@ use crate::error::PlanError;
 use crate::plan::{Terminator, TerminatorKind, Unwind};
 use crate::spans::Sources;
 use crate::values::{binary, index, operand, place};
+use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Spanned;
 use thin_vec::ThinVec;
 
@@ -30,6 +31,7 @@ pub fn terminator<'tcx>(
     sources: &Sources<'_>,
     function: &crate::plan::Function,
     value: &Terminator,
+    open_owner: Option<LocalDefId>,
 ) -> Result<mir::Terminator<'tcx>, PlanError> {
     let span = sources.span(&value.span)?;
     let kind = match &value.kind {
@@ -41,7 +43,7 @@ pub fn terminator<'tcx>(
             targets: mir::SwitchTargets::new([(0, block(*false_target)?)].into_iter(), block(*true_target)?),
         },
         TerminatorKind::Call(callee, arguments, destination, target, action) => mir::TerminatorKind::Call {
-            func: call_operand(tcx, sources, callee)?,
+            func: call_operand(tcx, sources, callee, open_owner)?,
             args: arguments
                 .iter()
                 .enumerate()
@@ -112,11 +114,26 @@ fn call_operand<'tcx>(
     tcx: TyCtxt<'tcx>,
     sources: &Sources<'_>,
     callee: &crate::plan::Callee,
+    open_owner: Option<LocalDefId>,
 ) -> Result<mir::Operand<'tcx>, PlanError> {
     if let crate::plan::CalleeKind::Value(value) = &callee.kind {
         return operand(tcx, sources, value);
     }
     let (definition, arguments) = call_instance(tcx, callee)?;
+    if let Some(owner) = open_owner
+        && arguments.has_param()
+    {
+        let environment = TypingEnv::non_body_analysis(tcx, owner);
+        if let crate::plan::CalleeKind::Instantiated(path, types) = &callee.kind
+            && !definition.is_local()
+        {
+            let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.clone()))?;
+            let external = plan.external(tcx, path, types, crate::adapter::ExternalSite::Signature)?;
+            crate::adapter::verify_signature(tcx, definition, arguments, external, None, environment)?;
+        } else {
+            callees::verify_bounds_in(tcx, definition, arguments, environment)?;
+        }
+    }
     Ok(mir::Operand::function_handle(
         tcx,
         definition,
@@ -158,14 +175,20 @@ pub(crate) fn call_instance<'tcx>(
         arguments.push(crate::types::callable_arguments_type(tcx, parameters)?.into());
     }
     if let crate::plan::CalleeKind::CallBorrowingClosure(signature)
-    | crate::plan::CalleeKind::CallExclusiveClosure(signature) = &callee.kind
+    | crate::plan::CalleeKind::CallExclusiveClosure(signature)
+    | crate::plan::CalleeKind::CallLendingClosure(signature) = &callee.kind
     {
-        let exclusive = matches!(&callee.kind, crate::plan::CalleeKind::CallExclusiveClosure(_));
+        use crate::plan::CalleeKind;
         let (_, parameters) = signature.split_last().ok_or_else(|| PlanError::Invalid {
             function: "borrowing callable object".into(),
             reason: "callable signature has no return type".into(),
         })?;
-        arguments.push(crate::types::borrowing_callable_object_type(tcx, signature, exclusive)?.into());
+        let object = match &callee.kind {
+            CalleeKind::CallLendingClosure(_) => crate::types::lending_callable_object_type(tcx, signature)?,
+            CalleeKind::CallExclusiveClosure(_) => crate::types::borrowing_callable_object_type(tcx, signature, true)?,
+            _ => crate::types::borrowing_callable_object_type(tcx, signature, false)?,
+        };
+        arguments.push(object.into());
         arguments.push(crate::types::callable_arguments_type(tcx, parameters)?.into());
     }
     if let crate::plan::CalleeKind::CallClosureOnce(signature) = &callee.kind {
@@ -190,15 +213,12 @@ pub(crate) fn call_instance<'tcx>(
         let definition = callees::resolve(tcx, callee)?;
         if callees::has_const_parameters(tcx, definition) {
             let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee("external".into()))?;
-            let external = plan
-                .externals
-                .iter()
-                .find(|external| {
-                    external.type_arguments.as_slice() == types.as_slice()
-                        && external.path == callee_path(callee)
-                        && external.span == callee.span
-                })
-                .ok_or_else(|| PlanError::UnknownCallee(callee_path(callee).into()))?;
+            let external = plan.external(
+                tcx,
+                callee_path(callee),
+                types,
+                crate::adapter::ExternalSite::Call(&callee.span),
+            )?;
             arguments.extend(callees::external_arguments(tcx, definition, external)?.iter());
         } else {
             arguments.extend(callees::arguments(tcx, definition, types)?.iter());
@@ -207,20 +227,16 @@ pub(crate) fn call_instance<'tcx>(
     if let crate::plan::CalleeKind::FormatValue(ty, _) = &callee.kind {
         let definition = callees::resolve(tcx, callee)?;
         let closed = callees::arguments(tcx, definition, std::slice::from_ref(ty))?;
-        callees::verify_bounds(tcx, definition, closed)?;
+        if !closed.has_param() {
+            callees::verify_bounds(tcx, definition, closed)?;
+        }
         arguments.extend(closed.iter());
     }
     if let crate::plan::CalleeKind::External(path) = &callee.kind {
         let definition = callees::resolve(tcx, callee)?;
-        if callees::has_const_parameters(tcx, definition) {
+        if callees::has_const_parameters(tcx, definition) || !callees::arity_admits(tcx, definition, 0) {
             let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.clone()))?;
-            let external = plan
-                .externals
-                .iter()
-                .find(|external| {
-                    external.path == *path && external.type_arguments.is_empty() && external.span == callee.span
-                })
-                .ok_or_else(|| PlanError::UnknownCallee(path.clone()))?;
+            let external = plan.external(tcx, path, &[], crate::adapter::ExternalSite::Call(&callee.span))?;
             arguments.extend(callees::external_arguments(tcx, definition, external)?.iter());
         } else {
             arguments.extend(callees::arguments(tcx, definition, &[])?.iter());

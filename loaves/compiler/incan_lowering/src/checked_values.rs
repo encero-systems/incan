@@ -1,5 +1,8 @@
 //! Checked source locations, places and operands read into the native frame.
 
+use std::cell::OnceCell;
+use std::sync::Arc;
+
 use incan_lang::numeric_strings::parse_float_string;
 use incan_mir_plan_native::{
     Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
@@ -53,6 +56,37 @@ pub fn location(span: &HirSourceSpan, source: &str, file: &str) -> SourceSpan {
     source_span(file, number, 1)
 }
 
+/// Lazily share one position index among frames of an exact captured source.
+pub(crate) struct SourcePositions<'a> {
+    source: &'a str,
+    starts: OnceCell<Arc<[i64]>>,
+}
+
+impl<'a> SourcePositions<'a> {
+    /// Hold the source until a frame or positioned product actually needs its offsets.
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            starts: OnceCell::new(),
+        }
+    }
+
+    /// Borrow the offset table for native diagnostics and checked Plan placement.
+    pub(crate) fn lines(&self) -> &[i64] {
+        self.index()
+    }
+
+    /// Share the same table with a frame that can outlive this source loan.
+    pub(crate) fn shared(&self) -> Arc<[i64]> {
+        Arc::clone(self.index())
+    }
+
+    /// Initialize once while the original captured text remains available.
+    fn index(&self) -> &Arc<[i64]> {
+        self.starts.get_or_init(|| line_starts(self.source).into())
+    }
+}
+
 /// Each line's starting byte offset, then the offset just past the last line, as `location` counts them.
 pub fn line_starts(source: &str) -> Vec<i64> {
     let mut starts = vec![0];
@@ -84,17 +118,17 @@ pub fn indexed_location(starts: &[i64], span: &HirSourceSpan, file: &str) -> Sou
     source_span(file, plan_index(low) + 1, offset - starts[low] + 1)
 }
 
-/// Map a span in the frame's source through its line starts; a frame without them scans its source.
+/// Translate a checked source offset through the frame's shared index or the synthetic empty source.
 pub fn builder_location(builder: &Builder, span: &HirSourceSpan) -> SourceSpan {
-    if builder.line_starts.is_empty() {
-        return location(span, &builder.source, &builder.file);
-    }
-    indexed_location(&builder.line_starts, span, &builder.file)
+    indexed_location(builder.line_starts.as_deref().unwrap_or(&[0, 1]), span, &builder.file)
 }
 
 /// Map a local or proven model field into the native frame, which reserves local zero for return.
 pub fn scalar_place(builder: &mut Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
     validate_callback_place(builder, value)?;
+    if let Some(field) = crate::open_trait_fields::project(builder, value, false, span)? {
+        return Ok(field);
+    }
     if let Some(projected) = union_projection(builder, value, span)? {
         return Ok(projected);
     }
@@ -133,7 +167,7 @@ pub fn scalar_operand(builder: &mut Builder, value: &SourceOperand, span: &Sourc
             frozen_collection_literal(builder, constant, span)
         }
         SourceConstant::NumericNewtype(_) => numeric_newtype_literal(builder, constant, span),
-        SourceConstant::Str(text) => Ok(read_place(owned_literal(builder, text, span), true, span)),
+        SourceConstant::Str(text) => Ok(read_place(owned_literal(builder, text, span)?, true, span)),
         SourceConstant::FrozenStr(_) => frozen_literal(builder, constant, span),
         SourceConstant::TypedNumeric(value) if is_decimal_literal(value) => decimal_literal(builder, value, span),
         _ => scalar_constant(constant, span),
@@ -390,8 +424,14 @@ fn owned_target_read(
         OwnershipFact::Move => {
             let transferred_tuple_field = is_tuple_type(&holder) && is_direct_tuple_field(&target);
             let partial = target.projection != Projection::Whole && !transferred_tuple_field;
-            if partial && (selected == PlanType::String || tuple_has_owners(&selected)) {
-                return Err("unsupported Body IR partial model move".into());
+            // An owning tuple stays in its model, since lowering tracks a tuple whose fields move separately
+            // (DD-0018), as does a non-nominal field read through a reference. A type parameter's field that its
+            // instance closes as one of these is copied instead of moved. Text leaves its owner like any field whose
+            // drop only releases storage: rustc drops the owner's other fields.
+            if partial
+                && (tuple_has_owners(&selected) || (reads_through_reference(&target) && !is_nominal_type(&selected)))
+            {
+                return owned_target_read(builder, target, OwnershipFact::Clone, span);
             }
             // The whole tuple stays an owner, so moving an owned element out of it would drop that element twice.
             if partial && is_tuple_type(&holder) && owned_carrier(&selected) {
@@ -412,11 +452,12 @@ fn owned_target_read(
                 return Ok(read_place(target, false, span));
             }
             // A checked clone of an open parameter becomes Rust's copy-valued Clone on concrete scalar instances.
-            // A range value's four scalar fields own nothing, so its clone is a copy, as legacy's is.
+            // A range value's four scalar fields own nothing, so its clone is a copy, as legacy's is. An uninhabited
+            // instance has no value to clone, and its read is the same unreachable copy.
             if numeric_carrier(&selected)
                 || matches!(
                     selected,
-                    PlanType::Bool | PlanType::Unit | PlanType::Decimal | PlanType::RangeValue
+                    PlanType::Bool | PlanType::Unit | PlanType::Never | PlanType::Decimal | PlanType::RangeValue
                 )
             {
                 return Ok(Operand {
@@ -487,6 +528,9 @@ fn borrowed_target_read(
     // clones `self` to return it.
     match &selected {
         PlanType::StringRef => return Ok(read_place(target, false, span)),
+        PlanType::Parameter(..) | PlanType::Applied(..) => {
+            return shared_nominal_read(builder, target, span);
+        }
         PlanType::Enum(..) => match target.projection {
             Projection::Field(..) | Projection::VariantField(..) | Projection::Fields(_) => {
                 return clone_nominal_operand(builder, target, span);
@@ -514,7 +558,12 @@ fn borrowed_target_read(
     }
     // A checked borrow of a value of an open type parameter, a field of a generic model say, reads a copy once the
     // instance makes it a concrete scalar, which owns nothing the borrow would protect.
-    if numeric_carrier(&selected) || matches!(selected, PlanType::Bool | PlanType::Unit | PlanType::Decimal) {
+    if numeric_carrier(&selected)
+        || matches!(
+            selected,
+            PlanType::Bool | PlanType::Unit | PlanType::Never | PlanType::Decimal
+        )
+    {
         return Ok(Operand {
             kind: OperandKind::Copy(target),
             span: span.clone(),
@@ -584,7 +633,7 @@ pub fn validate_callback_place(builder: &Builder, value: &SourcePlace) -> Result
     if let Some(local) = value.local_id() {
         let index = builder.plan_local(local);
         if builder.forbidden_reads.contains(&index) {
-            return Err("unsupported Body IR Race callback capture".into());
+            return Err("unsupported Body IR reference to enclosing callback storage without a capture".into());
         }
     }
     Ok(())
@@ -599,6 +648,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
     match place_type(&builder.locals, &value) {
         PlanType::FunctionPointer(_)
         | PlanType::ScalarRef(_)
+        | PlanType::Applied(..)
         | PlanType::FrozenStr
         | PlanType::FrozenBytes
         | PlanType::StringRef
@@ -612,6 +662,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
             carrier_payload_value(builder, owned, span)
         }
         PlanType::TupleRef(_) | PlanType::FrozenCollectionRef(..) => Ok(read_place(value, false, span)),
+        PlanType::Closure(signature) => cloned_closure(builder, value, &signature, span),
         PlanType::ModelRef(index, name) => Ok(clone_model_reference(
             builder,
             read_place(value, false, span),
@@ -625,7 +676,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
             index,
             &name,
             span,
-        )),
+        )?),
         PlanType::Model(index, name) => {
             let reference = temporary(builder, PlanType::ModelRef(index, name.clone()), span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
@@ -654,7 +705,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
                 index,
                 &name,
                 span,
-            ))
+            )?)
         }
         ty => {
             let site = format!("{}:{}:{} in {}", builder.file, span.line, span.column, builder.name);

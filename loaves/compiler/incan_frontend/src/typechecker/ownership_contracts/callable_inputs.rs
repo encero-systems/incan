@@ -181,43 +181,40 @@ impl TypeChecker {
             trait_name,
             module_path,
             type_args,
-            receiver_is_mutable: false,
             ..
         }) = self.type_info.resolved_method_call(span).map(|call| &call.dispatch)
         else {
             return;
         };
-        let Some(values) = self.type_info.body_ir_call_site_callable_params(span) else {
-            return;
-        };
         let callable = module_path
             .as_deref()
-            .and_then(|module| self.callable_trait_for_identity(module, trait_name))
-            .or_else(|| {
-                let selected = self.type_info.resolved_identity(span)?;
-                let path = self.standard_declaring_module(selected)?;
-                (selected.kind == SemanticSourceTargetKind::Method
-                    && callables::METHOD_NAMES.contains(&selected.declaration_name.as_str())
-                    && callables::module_path_matches(&path))
-                .then(|| callables::for_arity(values.len()))
-                .flatten()
+            .is_some_and(|module| self.is_callable_trait(module, trait_name))
+            || self.type_info.resolved_identity(span).is_some_and(|selected| {
+                selected.kind == SemanticSourceTargetKind::Method
+                    && selected.declaration_name == callables::METHOD_NAME
+                    && self
+                        .standard_declaring_module(selected)
+                        .is_some_and(|path| callables::module_path_matches(&path))
             });
-        let Some(callable) = callable else {
+        if !callable {
+            return;
+        }
+        let [ResolvedType::Function(parameters, _)] = type_args.as_slice() else {
             return;
         };
-        let arity = callables::info_for(callable).arity;
-        if values.len() != arity || type_args.len() != arity + 1 {
-            return;
-        }
-        let mut parameters = values.to_vec();
-        for (parameter, written) in parameters.iter_mut().zip(type_args) {
-            parameter.ty = written.clone();
-        }
         let explicit = parameters
             .iter()
             .any(|parameter| self.function_input_mode(&parameter.ty).is_some());
+        let parameters = parameters.clone();
         self.record_indirect_input_call(Some(callee), callee.span, &parameters, span);
-        if !explicit && let Some(call) = self.type_info.protocols.explicit_input_calls.get_mut(&span) {
+        let consumes = self
+            .type_info
+            .resolved_operator_call(span)
+            .is_some_and(|operation| operation.kind == crate::typechecker::ResolvedOperatorKind::ConsumingCall);
+        if !explicit
+            && !consumes
+            && let Some(call) = self.type_info.protocols.explicit_input_calls.get_mut(&span)
+        {
             call.prospective_only = true;
         }
     }
@@ -260,6 +257,7 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> bool {
+        let expected = expected.stored_callable_signature().unwrap_or(expected);
         let (ResolvedType::Function(actual_params, actual_result), ResolvedType::Function(params, result)) =
             (actual, expected)
         else {
@@ -322,16 +320,18 @@ impl TypeChecker {
         }
     }
 
-    /// Check a held function using only its public input and result types. Keep both types for Body IR so the
-    /// original environment and the destination's argument contract can be lowered independently.
+    /// Check a held callable using its caller-facing input and result types. Keep the original value type and the
+    /// destination's argument contract so Body IR can lower the input adapter without erasing its source storage.
     pub(in crate::typechecker) fn contextual_held_function(
         &mut self,
         expression: &Spanned<Expr>,
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> bool {
+        let actual_signature = actual.stored_callable_signature().unwrap_or(actual);
+        let expected_signature = expected.stored_callable_signature().unwrap_or(expected);
         let (ResolvedType::Function(source, source_result), ResolvedType::Function(destination, result)) =
-            (actual, expected)
+            (actual_signature, expected_signature)
         else {
             return false;
         };
@@ -443,6 +443,7 @@ impl TypeChecker {
                     .body_ir_expr_types
                     .get(&site)
                     .unwrap_or(actual);
+                let destination = destination.stored_callable_signature().unwrap_or(destination);
                 let selected = match (self.type_info.resolved_identity(site), actual, destination) {
                     (Some(target), ResolvedType::Function(source, _), ResolvedType::Function(slots, _))
                         if target.kind == SemanticSourceTargetKind::Function && source.len() == slots.len() =>
@@ -595,7 +596,10 @@ impl TypeCheckInfo {
         }
         let actual = self.expr_type(span)?;
         let expected = self.expressions.body_ir_expr_types.get(&span)?;
-        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (actual, expected) else {
+        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (
+            actual.stored_callable_signature().unwrap_or(actual),
+            expected.stored_callable_signature().unwrap_or(expected),
+        ) else {
             return None;
         };
         let access = |ty: &ResolvedType| match ty {
@@ -614,9 +618,13 @@ impl TypeCheckInfo {
     /// Determine whether the checked conversion changes a by-value slot to a reference slot or vice versa.
     /// The ordinary calling convention already lends builtin mutable collections.
     pub(crate) fn held_callable_forwarding(&self, expression: &Spanned<Expr>) -> bool {
-        let Some((ResolvedType::Function(from, _), ResolvedType::Function(to, _))) =
-            self.held_callable_conversion(expression)
-        else {
+        let Some((actual, expected)) = self.held_callable_conversion(expression) else {
+            return false;
+        };
+        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (
+            actual.stored_callable_signature().unwrap_or(actual),
+            expected.stored_callable_signature().unwrap_or(expected),
+        ) else {
             return false;
         };
         let lends = |ty: &ResolvedType| match self.checked_function_input(ty) {

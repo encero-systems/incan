@@ -10,7 +10,7 @@ pub(super) fn assert_generic_newtype_provider_methods() -> Result<(), Box<dyn st
         "pub type Mutex[T] = newtype T:\n    pub def get(self) -> T:\n        return self.0\n",
         "@derive(Clone)\npub type Mutex[T with Clone] = newtype list[T]:\n    pub def get(self) -> list[T]:\n        return self.0\n",
     ] {
-        for package in ["application", "incan_stdlib_primitives"] {
+        for package in ["application", "std/primitives"] {
             let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let module_path = vec!["primitives".to_owned(), "async".to_owned(), "sync".to_owned()];
@@ -45,6 +45,7 @@ pub(super) fn assert_generic_newtype_provider_methods() -> Result<(), Box<dyn st
                 registry_package: None,
                 library_package: Some(package),
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             };
             let module = super::build_body_ir_module(&program, &module_path, &facts, &context);
             let method = module
@@ -99,28 +100,28 @@ pub(super) fn assert_independently_retained_newtype_return() -> Result<(), Box<d
         .nominal_declarations
         .retain(|declaration| declaration.canonical == owner.canonical);
     assert!(layouts.is_well_formed_nominal_declaration(&owner));
-    for context in [
-        vec![methods.clone(), layouts.clone()],
-        vec![layouts.clone(), methods.clone()],
-    ] {
-        let returns = super::collect::collect_published_newtype_returns((&context).into());
-        let returned = returns
-            .get(&method)
-            .and_then(Option::as_ref)
-            .ok_or("separately retained newtype owner was refused")?;
-        assert_eq!(returned.declaration, owner);
-    }
-    let missing = super::collect::collect_published_newtype_returns((&[methods.clone()]).into());
-    assert!(missing.get(&method).is_some_and(Option::is_none));
+    let facts = super::TypeCheckInfo::default();
+    let method_layout = |loaded: &[bir::BodyIrModule], authored: &[&bir::BodyIrModule]| {
+        let context = crate::body_ir::ContextModules::new(loaded, authored);
+        let index = context.unshared_index();
+        let context = context.declarations(index.as_ref());
+        super::super::visible_declarations::VisibleDeclarations::new(context, Default::default(), &facts)
+            .newtype_return(&method)
+            .map(|result| result.is_some_and(|returned| returned.declaration == &owner))
+    };
+    assert_eq!(method_layout(std::slice::from_ref(&methods), &[&layouts]), Some(true));
+    assert_eq!(method_layout(std::slice::from_ref(&layouts), &[&methods]), Some(true));
+    assert_eq!(method_layout(std::slice::from_ref(&methods), &[]), Some(false));
     let mut conflict = layouts.clone();
     conflict.nominal_declarations[0].field_types = vec![super::IncanType::Primitive(super::IncanPrimitiveType::Int)];
-    for context in [
-        vec![methods.clone(), layouts.clone(), conflict.clone()],
-        vec![conflict, layouts, methods],
-    ] {
-        let returns = super::collect::collect_published_newtype_returns((&context).into());
-        assert!(returns.get(&method).is_some_and(Option::is_none));
-    }
+    assert_eq!(
+        method_layout(std::slice::from_ref(&conflict), &[&layouts, &methods]),
+        Some(false)
+    );
+    assert_eq!(
+        method_layout(std::slice::from_ref(&layouts), &[&methods, &conflict]),
+        Some(false)
+    );
     Ok(())
 }
 
@@ -130,32 +131,15 @@ pub(super) fn assert_nominal_carrier_maps_stay_shared() -> Result<(), Box<dyn st
     let (program, facts, mut module) = checked_seed(source)?;
     let opaque_carriers = super::opaque_returns::collect(&module, &facts);
     let selected = std::collections::HashSet::new();
-    super::trait_values::retain_inputs(
-        &mut module,
-        &program,
-        &facts,
-        crate::body_ir::ContextModules::default(),
-        &selected,
-    );
-    super::trait_returns::retain_returns(
-        &mut module,
-        &program,
-        &facts,
-        crate::body_ir::ContextModules::default(),
-        &selected,
-    );
+    super::trait_values::retain_inputs(&mut module, &program, &facts, Default::default(), &selected);
+    super::trait_returns::retain_returns(&mut module, &program, &facts, Default::default(), &selected);
     super::opaque_returns::retain(&mut module, &opaque_carriers, &selected);
     assert!(
         super::nominal_carriers::return_index_keeps_identity_maps_borrowed(&module),
         "the return index retained a whole canonical map per callable"
     );
-    super::nominal_carriers::retain_return_owners(&mut module, crate::body_ir::ContextModules::default(), &selected);
-    super::nominal_carriers::retain(
-        &mut module,
-        &facts,
-        crate::body_ir::ContextModules::default(),
-        &selected,
-    );
+    super::nominal_carriers::retain_return_owners(&mut module, Default::default(), &selected);
+    super::nominal_carriers::retain(&mut module, &facts, Default::default(), &selected);
     // Keep the original maps shared throughout a second pass that has no new identities to add.
     let identities = module
         .bodies
@@ -168,12 +152,7 @@ pub(super) fn assert_nominal_carrier_maps_stay_shared() -> Result<(), Box<dyn st
         })
         .collect::<Result<std::collections::BTreeMap<_, _>, &'static str>>()?;
 
-    super::nominal_carriers::retain(
-        &mut module,
-        &facts,
-        crate::body_ir::ContextModules::default(),
-        &selected,
-    );
+    super::nominal_carriers::retain(&mut module, &facts, Default::default(), &selected);
 
     for body in &module.bodies {
         let canonical = body.canonical.as_ref().ok_or("missing retained callable identity")?;
@@ -209,6 +188,7 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         registry_package: None,
         library_package: Some(package),
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let provider = super::build_body_ir_module(&provider_program, &provider_path, &provider_facts, &provider_context);
     let owners = provider
@@ -250,8 +230,18 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         registry_package: None,
         library_package: Some(package),
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let consumer = super::build_body_ir_module(&consumer_program, &consumer_path, &consumer_facts, &consumer_context);
+    assert_provider_declaration_indexes(
+        &provider,
+        owner,
+        &consumer_program,
+        &consumer_path,
+        &consumer_facts,
+        &consumer_context,
+        &consumer,
+    )?;
     let field = consumer
         .nominal_declarations
         .iter()
@@ -280,6 +270,70 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         &provider_context,
         &key,
     )?;
+    Ok(())
+}
+
+/// Compare loaded and source-module indexes while refusing declarations a consumer did not import.
+fn assert_provider_declaration_indexes(
+    provider: &bir::BodyIrModule,
+    owner: &bir::NominalDeclaration,
+    consumer_program: &crate::ast::Program,
+    consumer_path: &[String],
+    consumer_facts: &TypeCheckInfo,
+    consumer_context: &BodyIrContext<'_>,
+    consumer: &bir::BodyIrModule,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A unit's shared indexes supply the same declarations from a loaded Loaf, an imported source module, and a
+    // completed or following member of an import cycle.
+    let source_modules = || {
+        let mut modules = crate::body_ir::SourceModules::default();
+        modules.add(4, provider);
+        modules.index_declarations();
+        modules
+    };
+    let members = source_modules();
+    let loaded = crate::body_ir::UnitDeclarations::new(std::slice::from_ref(provider));
+    let mut sources = crate::body_ir::UnitDeclarations::new(&[]);
+    *sources.sources_mut() = source_modules();
+    let none = crate::body_ir::SourceContext::default();
+    let imports = crate::body_ir::SourceContext { imports: &[4], ..none };
+    let completed = crate::body_ir::SourceContext {
+        completed: Some(&members),
+        ..none
+    };
+    let following = crate::body_ir::SourceContext {
+        following: Some((&members, 3)),
+        ..none
+    };
+    let contexts = [
+        loaded.context(none),
+        sources.context(imports),
+        sources.context(completed),
+        sources.context(following),
+    ];
+    for modules in contexts {
+        assert_eq!(modules.declarations(None).nominal(&owner.canonical), Some(owner));
+        let context = BodyIrContext {
+            modules,
+            ..*consumer_context
+        };
+        let indexed = super::build_body_ir_module(consumer_program, consumer_path, consumer_facts, &context);
+        super::assert_same_module(consumer, &indexed)?;
+    }
+    let unread = [
+        sources.context(none),
+        sources.context(crate::body_ir::SourceContext {
+            imports: &[3, 5],
+            following: Some((&members, 4)),
+            ..none
+        }),
+    ];
+    assert!(
+        unread
+            .iter()
+            .all(|modules| modules.declarations(None).nominal(&owner.canonical).is_none()),
+        "a module read a source module that it does not import"
+    );
     Ok(())
 }
 
@@ -337,11 +391,13 @@ fn assert_conflicting_carrier_owner_is_kept(
         .ok_or("missing conflict provider")?;
     let mut foreign = declaration.canonical.clone();
     foreign.declaration_name = "ForeignValue".to_owned();
-    std::sync::Arc::make_mut(&mut declaration.named_type_identities).insert(key.to_owned(), foreign.clone());
+    std::sync::Arc::make_mut(&mut declaration.named_type_identities)
+        .make_mut()
+        .insert(key.to_owned(), foreign.clone());
     super::nominal_carriers::retain(
         &mut conflict,
         provider_facts,
-        crate::body_ir::ContextModules::default(),
+        Default::default(),
         &std::collections::HashSet::new(),
     );
     let refused = conflict
@@ -357,6 +413,8 @@ fn assert_conflicting_carrier_owner_is_kept(
 /// Prove a module's bodies start from one identity map built once for the module rather than a copy each: the
 /// module-wide checked bindings can outweigh the bodies themselves.
 pub(super) fn assert_module_bodies_share_one_identity_map() -> Result<(), Box<dyn std::error::Error>> {
+    use super::IncanType;
+
     let source = "model Value:\n    number: int\ndef forward(value: Value) -> Value:\n    return value\ndef total(value: Value) -> int:\n    return value.number\n";
     let (_, _, module) = checked_seed(source)?;
     let map = |name: &str| {
@@ -370,6 +428,55 @@ pub(super) fn assert_module_bodies_share_one_identity_map() -> Result<(), Box<dy
     assert!(
         std::sync::Arc::ptr_eq(map("forward")?, map("total")?),
         "each body built its own copy of the module identity map"
+    );
+
+    let owner = module
+        .nominal_declarations
+        .first()
+        .ok_or("missing value model")?
+        .canonical
+        .clone();
+    let method = module
+        .bodies
+        .iter()
+        .find_map(|body| body.canonical.clone())
+        .ok_or("missing callable identity")?;
+    let mut scope = TypeCheckInfo::default();
+    scope
+        .declarations
+        .named_type_identities
+        .insert("Value".to_owned(), owner.clone());
+    let mut arguments = bir::BodyIrModule::declarations_only("arguments".to_owned());
+    arguments.trait_implementations.push(bir::TraitImplementation {
+        owner: owner.clone(),
+        method: method.clone(),
+        implementation: method,
+        slot_arguments: vec![IncanType::Named("Value".to_owned())],
+        type_arguments: vec![bir::TraitTypeArgument {
+            parameter: "T".to_owned(),
+            argument: IncanType::Named("Value".to_owned()),
+        }],
+    });
+    super::nominal_carriers::retain(
+        &mut arguments,
+        &scope,
+        Default::default(),
+        &std::collections::HashSet::new(),
+    );
+    let mut extra_maps = 0;
+    scope.body_ir_identity_bases.retained(|| {
+        extra_maps += 1;
+        std::collections::BTreeMap::new()
+    });
+    assert_eq!(extra_maps, 0, "trait arguments bypassed the checked scope memo");
+    let expected = IncanType::Named(bir::nominal_carrier_key(&owner).ok_or("missing model carrier")?);
+    let [implementation] = arguments.trait_implementations.as_slice() else {
+        return Err("missing checked trait arguments".into());
+    };
+    assert_eq!(implementation.slot_arguments, [expected.clone()]);
+    assert_eq!(
+        implementation.type_arguments.first().map(|binding| &binding.argument),
+        Some(&expected)
     );
     Ok(())
 }
@@ -447,9 +554,9 @@ pub model MetadataFacts:
         for (package, module_parts) in [
             (None, vec!["reflection"]),
             (Some("application"), vec!["reflection"]),
-            (Some("incan_stdlib_primitives"), vec!["ordinary"]),
-            (Some("incan_stdlib_primitives"), vec!["reflection"]),
-            (Some("incan_stdlib_primitives"), vec!["primitives", "reflection"]),
+            (Some("std/primitives"), vec!["ordinary"]),
+            (Some("std/primitives"), vec!["reflection"]),
+            (Some("std/primitives"), vec!["primitives", "reflection"]),
         ] {
             let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
@@ -468,27 +575,33 @@ pub model MetadataFacts:
                 registry_package: None,
                 library_package: package,
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             };
             let seed = super::build_module_seed(&program, &module_path, &facts, &context);
-            let metadata = seed
+            let layout = seed
                 .nominal_declarations
                 .iter()
                 .find(|value| value.canonical.declaration_name == "MetadataFacts")
-                .and_then(|value| value.reflection_metadata.as_ref())
+                .ok_or("missing model layout")?;
+            let metadata = layout
+                .reflection_metadata
+                .as_ref()
                 .ok_or("missing checked reflection facts")?;
-            assert_eq!(metadata.len(), 2);
-            assert_eq!(metadata[0].position, 1);
-            assert!(metadata[0].default_is_empty);
-            assert_eq!(metadata[0].renamed_from, ["items"]);
-            let labels = metadata[0]
+            assert_eq!(metadata.len(), 3);
+            assert_eq!(layout.reflection_fields.as_deref(), Some(&[1, 2][..]));
+            assert_eq!(metadata[0].name, "hidden");
+            assert_eq!(metadata[1].position, 1);
+            assert!(metadata[1].default_is_empty);
+            assert_eq!(metadata[1].renamed_from, ["items"]);
+            let labels = metadata[1]
                 .renamed_from_lifecycle
                 .as_ref()
                 .ok_or("missing lifecycle labels")?;
             assert_eq!(labels.since.as_deref(), Some("0.6"));
             assert_eq!(labels.message.as_deref(), Some(""));
             assert_eq!(labels.issue, None);
-            assert_eq!(metadata[1].position, 2);
-            assert!(!metadata[1].default_is_empty);
+            assert_eq!(metadata[2].position, 2);
+            assert!(!metadata[2].default_is_empty);
             let declaration = seed
                 .nominal_declarations
                 .iter()
@@ -511,7 +624,9 @@ pub model MetadataFacts:
             let key = bir::nominal_carrier_key(&declaration.canonical).ok_or("missing source carrier key")?;
             let mut published = seed.clone();
             for value in &mut published.nominal_declarations {
-                std::sync::Arc::make_mut(&mut value.named_type_identities).remove(&key);
+                std::sync::Arc::make_mut(&mut value.named_type_identities)
+                    .make_mut()
+                    .remove(&key);
             }
             super::nominal_carriers::retain_published_module(&mut published);
             let retained = published

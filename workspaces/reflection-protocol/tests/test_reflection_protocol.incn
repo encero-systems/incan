@@ -5,10 +5,14 @@ from std.primitives.reflection import (
     DecimalValueError,
     DecimalValueErrorKind,
     LifecycleInfo,
+    Reconstruct,
+    Source,
     SequenceKind,
     ShapeInfo,
     Walk,
     Walker,
+    byte_view,
+    text_view,
 )
 from std.reflection import DecimalValue as PublicDecimalValue, ShapeInfo as PublicShapeInfo
 from protocol_test_support import (
@@ -54,8 +58,7 @@ def test_all_scalar_defaults() -> Result[None, str]:
     """An otherwise empty adopter accepts every declared scalar protocol member."""
     mut walker = QuietWalker()
     walker.bool(true)?
-    walker.str("text")?
-    walker.bytes(b"bytes")?
+    walk_scalar_views(walker)?
     walker.integer(-170141183460469231731687303715884105728)?
     walker.unsigned(340282366920938463463374607431768211455)?
     walker.float(1.5)?
@@ -65,6 +68,16 @@ def test_all_scalar_defaults() -> Result[None, str]:
     walker.member("string")?
     walker.reference("record", b"identity")?
     return Ok(None)
+
+
+def walk_scalar_views(mut walker: QuietWalker) -> Result[None, str]:
+    """Keep the owners of the scalar views alive through each callback."""
+    text = "text"
+    octets = b"bytes"
+    text_input = text_view(text)
+    bytes_input = byte_view(octets)
+    walker.str(text_input)?
+    return walker.bytes(bytes_input)
 
 
 def test_manual_reconstruction_and_errors() -> Result[None, str]:
@@ -85,8 +98,10 @@ def test_manual_reconstruction_and_errors() -> Result[None, str]:
 def test_shape_aliases_and_no_value_construction() -> Result[None, str]:
     """Both imports select one carrier and the shape comes from the adopter's static member."""
     shape: PublicShapeInfo = ShapeInfo.of[TextValue]()
-    assert shape.spelling == "string"
-    assert len(shape.identity) == 0
+    assert shape.spelling == Some("string")
+    assert shape.identity is None
+    assert shape.selector is None
+    assert len(shape.declarations) == 0
     history = LifecycleInfo(since=Some("1.0"), by=Some("review"))
     assert history.since == Some("1.0")
     value: PublicDecimalValue = DecimalValue.new(coefficient=1990, precision=10, scale=2).map_err((_) => "decimal")?
@@ -222,4 +237,298 @@ def test_source_refusals_and_collection() -> Result[None, str]:
             assert str(error) == original_text
         None => return Err("original validation error lost")
     assert len(source.failures) == 15
+    return Ok(None)
+
+
+model StoredNames:
+    """Include both private and public stored names, with declaration order distinct from storage order."""
+
+    pub z: str
+    x: str = "hidden"
+
+
+enum StoredChoice:
+    """Keep the selected variant's name and its text payload in the generated shape."""
+
+    Selected(str)
+
+
+type StoredLabel = newtype str:
+    """Restore a distinct label through its underlying stored text."""
+
+type StoredCount = newtype int[gt=0, le=12]:
+    """Validate the restored integer against the newtype's exclusive lower and inclusive upper bounds."""
+
+
+model WrittenValue with Reconstruct:
+    """Override the generated record policy with an authored scalar representation."""
+
+    value: str
+
+    def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
+        """Use the written scalar representation through the inherited Walk slot."""
+        text = "written " + self.value
+        value = text_view(text)
+        return walker.str(value)
+
+    @staticmethod
+    def __shape__() -> ShapeInfo:
+        """Describe the author's scalar representation."""
+        return text_shape()
+
+    @staticmethod
+    def __reconstruct__[E, S with Source[E]](mut source: S) -> Result[WrittenValue, E]:
+        """Build from the author's scalar read."""
+        return Ok(WrittenValue(value=source.str()?))
+
+
+model WrappedWrittenValue:
+    """Use a nested value's authored representation through a generated parent hook."""
+
+    pub stored: WrittenValue
+
+
+def restore_stored[T with Reconstruct, E, S with Source[E]](mut source: S) -> Result[T, E]:
+    """Resolve the associated hook through its ordinary generic bound."""
+    return T.__reconstruct__(source)
+
+
+def visit_stored[T with Walk, E, W with Walker[E]](value: T, mut walker: W) -> Result[None, E]:
+    """Resolve the walk through its ordinary generic bound."""
+    return value.__walk__(walker)
+
+
+def test_generated_decimal_uses_exact_declared_scale() -> Result[None, str]:
+    """Lend the declared precision and scale, and allow only exact reconstruction conversions."""
+    amount: decimal[10, 2] = 19.9d
+    mut walker = RecordingWalker(values=[])
+    visit_stored[decimal[10, 2], str, RecordingWalker](amount, walker)?
+    assert walker.decimal_values == [(1990i128, 10u8, 2u8)]
+
+    exact = DecimalValue.new(coefficient=19900, precision=10, scale=3).map_err((_) => "exact decimal")?
+    mut source = TextSource(text="", decimal_value=Some(exact))
+    restored = restore_stored[decimal[10, 2], str, TextSource](source)?
+    assert restored == amount
+
+    fractional = DecimalValue.new(coefficient=1995, precision=10, scale=2).map_err((_) => "fractional decimal")?
+    mut narrow = TextSource(text="", decimal_value=Some(fractional))
+    match restore_stored[decimal[10, 1], str, TextSource](narrow):
+        Ok(_) => return Err("decimal rounded silently")
+        Err(_) => assert len(narrow.failures) == 1
+    return Ok(None)
+
+
+const STORED_FROZEN_TEXT: FrozenStr = "baked"
+const STORED_FROZEN_BYTES: FrozenBytes = b"frozen"
+const STORED_FROZEN_LIST: FrozenList[int] = [1, 2]
+const STORED_FROZEN_SET: FrozenSet[int] = {3, 4}
+const STORED_FROZEN_DICT: FrozenDict[int, int] = {5: 6}
+
+
+def test_generated_frozen_collections_lend_their_storage() -> Result[None, str]:
+    """Walk the baked sequences and entries through the same structural slots as runtime collections."""
+    mut walker = RecordingWalker(values=[])
+    visit_stored[FrozenList[int], str, RecordingWalker](STORED_FROZEN_LIST, walker)?
+    assert walker.integers == [1i128, 2i128]
+    visit_stored[FrozenSet[int], str, RecordingWalker](STORED_FROZEN_SET, walker)?
+    assert len(walker.integers) == 4
+    assert 3i128 in walker.integers and 4i128 in walker.integers
+    visit_stored[FrozenDict[int, int], str, RecordingWalker](STORED_FROZEN_DICT, walker)?
+    assert len(walker.integers) == 6
+    assert walker.integers[4] == 5i128 and walker.integers[5] == 6i128
+    visit_stored[bytes, str, RecordingWalker](b"payload", walker)?
+    visit_stored[FrozenStr, str, RecordingWalker](STORED_FROZEN_TEXT, walker)?
+    visit_stored[FrozenBytes, str, RecordingWalker](STORED_FROZEN_BYTES, walker)?
+    assert walker.values == ["baked"]
+    assert walker.byte_lengths == [7, 6]
+    return Ok(None)
+
+
+def test_generated_stored_members() -> Result[None, str]:
+    """Models, positional enums and transparent newtypes use the same source and walker."""
+    mut walker = RecordingWalker(values=[])
+    stored = StoredNames(z="public")
+    stored.__walk__(walker)?
+    assert walker.values == ["hidden", "public"]
+    shape = StoredNames.__shape__()
+    assert shape.identity is None
+    assert shape.selector is None
+    assert shape.spelling is not None
+    assert [str(field.name) for field in shape.fields] == ["x", "z"]
+
+    mut source = TextSource(text="stored", restore_fields=true)
+    rebuilt = restore_stored[StoredNames, str, TextSource](source)?
+    assert rebuilt.z == "stored"
+    rebuilt.__walk__(walker)?
+    choice = restore_stored[StoredChoice, str, TextSource](source)?
+    choice.__walk__(walker)?
+    label = restore_stored[StoredLabel, str, TextSource](source)?
+    label.__walk__(walker)?
+    assert source.reads == 4
+    source.number = Some(1i128)
+    minimum = restore_stored[StoredCount, str, TextSource](source)?
+    assert minimum.0 == 1
+    source.number = Some(12i128)
+    count = restore_stored[StoredCount, str, TextSource](source)?
+    assert count.0 == 12
+    source.number = Some(13i128)
+    match restore_stored[StoredCount, str, TextSource](source):
+        Ok(_) => return Err("invalid constrained value accepted")
+        Err(error) => assert error == "input:1: validation"
+    match source.validation_failure:
+        Some(error) => assert "gt=0, le=12" in str(error)
+        None => return Err("constraint error lost")
+    source.number = Some(0i128)
+    match restore_stored[StoredCount, str, TextSource](source):
+        Ok(_) => return Err("exclusive newtype bound accepted")
+        Err(error) => assert error == "input:1: validation"
+
+    assert walker.values == ["hidden", "public", "stored", "stored", "stored", "stored"]
+
+    wrapped = restore_stored[WrappedWrittenValue, str, TextSource](source)?
+    assert wrapped.stored.value == "stored"
+    wrapped.__walk__(walker)?
+    assert walker.values[len(walker.values) - 1] == "written stored"
+    return Ok(None)
+
+
+model LayeredField:
+    """Preserve outer and inner optional states independently for one stored field."""
+
+    pub value: Option[Option[int]]
+
+
+model IndependentFields:
+    """Restore a required integer even when its separate optional neighbor is absent."""
+
+    pub x: Option[int]
+    pub z: int
+
+
+model NarrowInteger:
+    """Require the stored integer to fit the field's signed eight-bit range."""
+
+    pub value: i8
+
+
+@derive(Validate)
+model ValidatedText:
+    """Validate the completed stored record and retain the original validation failure."""
+
+    pub text: str
+
+    def validate(self) -> Result[ValidatedText, ValidationError]:
+        """Check the final stored text and preserve the original error."""
+        if self.text == "invalid":
+            return Err(ValidationError("invalid stored text"))
+        return Ok(self)
+
+
+def test_generated_optional_layers_and_absence() -> Result[None, str]:
+    """Distinguish all three stored values, absence, and an unavailable decode."""
+    mut absent = TextSource(text="")
+    missing = restore_stored[LayeredField, str, TextSource](absent)?
+    assert missing.value.is_none()
+
+    mut present = TextSource(text="", restore_fields=true, optional_layers=0, number=Some(7i128))
+    outer_none = restore_stored[LayeredField, str, TextSource](present)?
+    assert outer_none.value.is_none()
+    present.optional_layers = 1
+    inner_none = restore_stored[LayeredField, str, TextSource](present)?
+    match inner_none.value:
+        Some(inner) => assert inner.is_none()
+        None => return Err("missing outer optional layer")
+    present.optional_layers = 2
+    both_present = restore_stored[LayeredField, str, TextSource](present)?
+    assert both_present.value == Some(Some(7))
+
+    present.optional_layers = -1
+    match restore_stored[LayeredField, str, TextSource](present):
+        Ok(_) => return Err("unavailable optional field returned a model")
+        Err(error) => assert error == "input:1: optional read"
+
+    mut integer = TextSource(text="", restore_fields=true, number=Some(127i128))
+    admitted = restore_stored[NarrowInteger, str, TextSource](integer)?
+    assert admitted.value == 127i8
+    integer.number = Some(128i128)
+    match restore_stored[NarrowInteger, str, TextSource](integer):
+        Ok(_) => return Err("out-of-range integer returned a model")
+        Err(error) => assert error == "input:1: range i8"
+    return Ok(None)
+
+
+def test_generated_collection_policy() -> Result[None, str]:
+    """Each independent failure is retained once, and fail-fast stops at the first."""
+    mut all = TextSource(text="", restore_fields=true)
+    match restore_stored[IndependentFields, str, TextSource](all):
+        Ok(_) => return Err("partial model")
+        Err(error) => assert error == "input:1: optional read; input:1: unsupported kind"
+    assert all.field_reads == ["x", "z"]
+    assert len(all.failures) == 2
+
+    mut first = TextSource(text="", restore_fields=true, collect_failures=false)
+    match restore_stored[IndependentFields, str, TextSource](first):
+        Ok(_) => return Err("partial model")
+        Err(error) => assert error == "input:1: optional read"
+    assert first.field_reads == ["x"]
+    assert len(first.failures) == 1
+    return Ok(None)
+
+
+def test_generated_final_validation() -> Result[None, str]:
+    """The source sees the original final-state ValidationError from generated restoration."""
+    mut source = TextSource(text="invalid", restore_fields=true)
+    match restore_stored[ValidatedText, str, TextSource](source):
+        Ok(_) => return Err("invalid stored state returned")
+        Err(error) => assert error == "input:1: validation"
+    match source.validation_failure:
+        Some(error) => assert str(error) == str(ValidationError("invalid stored text"))
+        None => return Err("missing original ValidationError")
+    return Ok(None)
+
+
+model EmptyDefault:
+    """Use the declared empty list when the source permits the absent field to default."""
+
+    pub labels: list[str] = []
+
+
+model CurrentDefault:
+    """Keep an authored text default distinct from a source-supplied value or absence."""
+
+    pub label: str = "current"
+
+
+def test_generated_default_policy() -> Result[None, str]:
+    """The source controls absent defaults and a present value always wins."""
+    mut allowed = TextSource(text="", allow_empty_default=true)
+    empty = restore_stored[EmptyDefault, str, TextSource](allowed)?
+    assert len(empty.labels) == 0
+
+    mut required = TextSource(text="", allow_empty_default=true)
+    match restore_stored[CurrentDefault, str, TextSource](required):
+        Ok(_) => return Err("required field accepted without source permission")
+        Err(error) => assert error == "input:1: missing label"
+
+    mut present = TextSource(text="stored", restore_fields=true)
+    existing = restore_stored[CurrentDefault, str, TextSource](present)?
+    assert existing.label == "stored"
+    return Ok(None)
+
+
+model GeneratedReferences:
+    """Lend a collection of stored references through the generated walker."""
+
+    values: list[ReferenceValue] = []
+
+
+def test_generated_walk_borrows_a_large_list() -> Result[None, str]:
+    """Visit every reference and count the walker-owned output independently."""
+    mut values: list[ReferenceValue] = []
+    for _ in range(4096):
+        values.append(ReferenceValue(identity=b"nested"))
+    stored = GeneratedReferences(values=values)
+    mut walker = ReferenceCollector(identities=[])
+    stored.__walk__(walker)?
+    assert len(walker.identities) == 4096
     return Ok(None)

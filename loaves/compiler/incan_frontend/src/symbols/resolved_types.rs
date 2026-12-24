@@ -1,10 +1,10 @@
 //! The checked `ResolvedType` vocabulary, its queries, and its source and descriptor display.
 
-use std::collections::BTreeMap;
+use incan_semantics_core::body_ir::NominalLookup;
 
 use super::{
-    BuiltinTypeName, CallableParam, CanonicalSymbolId, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId,
-    SurfaceTypeId, TraitId, UNION_TYPE_NAME, builtin_type_name, collections, constructors, conventions, numerics,
+    BuiltinTypeName, CallableParam, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId, SurfaceTypeId,
+    TraitId, UNION_TYPE_NAME, builtin_type_name, collections, constructors, conventions, numerics,
     split_module_qualified_nominal_name, stringlike, surface_types, traits,
 };
 use crate::typechecker::split_canonical_public_library_type_name;
@@ -43,12 +43,9 @@ pub(super) fn write_type_name(
 
 /// Spell a checked carrier by its declaration's name. Standard packages also encode their export name in provider
 /// keys. The standard-package registry identifies those keys even when there is no local declaration entry.
-pub(crate) fn diagnostic_nominal_name<'a>(
-    name: &'a str,
-    identities: &'a BTreeMap<String, CanonicalSymbolId>,
-) -> &'a str {
+pub(crate) fn diagnostic_nominal_name<'a>(name: &'a str, identities: &'a dyn NominalLookup) -> &'a str {
     identities
-        .get(name)
+        .binding(name)
         .map(|identity| identity.declaration_name.as_str())
         .or_else(|| {
             let (provider, export) = split_canonical_public_library_type_name(name)?;
@@ -62,7 +59,7 @@ pub(crate) fn diagnostic_nominal_name<'a>(
 /// Both diagnostic styles use this rule and differ only in how they spell built-in types.
 #[derive(Clone, Copy)]
 pub(super) struct DiagnosticNames<'a> {
-    identities: &'a BTreeMap<String, CanonicalSymbolId>,
+    identities: &'a dyn NominalLookup,
     provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
 }
 
@@ -193,7 +190,7 @@ pub enum ResolvedType {
     ///
     /// A trait has no standalone value or storage representation. Keeping its declaration identity here prevents
     /// aliases, facades and compiled-package imports from being re-resolved by their local spelling after checking.
-    Trait(incan_semantics_core::CanonicalSymbolId),
+    Trait(incan_semantics_core::TraitTokenIdentity),
     /// Generic type with arguments
     Generic(String, Vec<ResolvedType>),
     /// Function type, including rest-parameter shape when known.
@@ -230,10 +227,45 @@ pub enum ResolvedType {
 }
 
 impl ResolvedType {
+    /// Whether a checked value still contains an inference placeholder. Authored type parameters remain valid leaves.
+    pub(crate) fn has_inference_hole(&self) -> bool {
+        match self {
+            Self::Unknown | Self::CallSiteInfer => true,
+            Self::TypeVar(name) => name == "_",
+            Self::Generic(_, items) | Self::Tuple(items) => items.iter().any(Self::has_inference_hole),
+            Self::FrozenList(inner)
+            | Self::FrozenSet(inner)
+            | Self::TypeToken(inner)
+            | Self::Ref(inner)
+            | Self::RefMut(inner) => inner.has_inference_hole(),
+            Self::FrozenDict(key, value) => key.has_inference_hole() || value.has_inference_hole(),
+            Self::Function(params, result) => {
+                params.iter().any(|param| param.ty.has_inference_hole()) || result.has_inference_hole()
+            }
+            _ => false,
+        }
+    }
+
+    /// Return the signature retained for an explicitly annotated callable storage slot.
+    pub fn stored_callable_signature(&self) -> Option<&Self> {
+        if let Self::Generic(base, arguments) = self
+            && incan_semantics_core::is_callable_storage(base)
+            && let [signature] = arguments.as_slice()
+        {
+            return Some(signature);
+        }
+        None
+    }
+
+    /// Whether this stored callable can be invoked only with mutable access.
+    pub(crate) fn stored_callable_requires_mut(&self) -> bool {
+        matches!(self, Self::Generic(base, _) if base == incan_semantics_core::MUTABLE_CALLABLE_STORAGE)
+    }
+
     /// Borrow a checked type and resolve each private provider key through the caller's checked naming scope.
     pub(crate) fn for_diagnostic<'a>(
         &'a self,
-        identities: &'a BTreeMap<String, CanonicalSymbolId>,
+        identities: &'a dyn NominalLookup,
         provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
@@ -249,7 +281,7 @@ impl ResolvedType {
     /// checked carriers named by their declarations.
     pub(crate) fn for_source_diagnostic<'a>(
         &'a self,
-        identities: &'a BTreeMap<String, CanonicalSymbolId>,
+        identities: &'a dyn NominalLookup,
         provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
@@ -508,6 +540,9 @@ impl std::fmt::Display for DisplayType<'_> {
                 f.write_str(constructors::as_str(constructors::ConstructorId::None))
             }
             ResolvedType::Generic(name, args) => {
+                if let Some(signature) = self.ty.stored_callable_signature() {
+                    return write!(f, "{}[{}]", incan_lang::lang::callables::NAME, self.nested(signature));
+                }
                 write_type_name(f, name, self.style)?;
                 write!(f, "[")?;
                 for (i, arg) in args.iter().enumerate() {
@@ -525,8 +560,12 @@ impl std::fmt::Display for DisplayType<'_> {
                         write!(f, ", ")?;
                     }
                     match p.kind {
-                        ParamKind::Normal if p.is_mut => write!(f, "mut {}", self.nested(&p.ty))?,
-                        ParamKind::Normal => write!(f, "{}", self.nested(&p.ty))?,
+                        ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly if p.is_mut => {
+                            write!(f, "mut {}", self.nested(&p.ty))?
+                        }
+                        ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => {
+                            write!(f, "{}", self.nested(&p.ty))?
+                        }
                         ParamKind::RestPositional => write!(f, "*{}", self.nested(&p.ty))?,
                         ParamKind::RestKeyword => write!(f, "**{}", self.nested(&p.ty))?,
                     }

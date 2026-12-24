@@ -6,7 +6,7 @@ from rust::std::rc import Rc
 from std.fs import Path
 from std.json import JsonValue
 from files import read_json
-from observation import Observation, ObservationClock, observe
+from observation import Observation, ObservationClock, file_metadata
 from frozen_inputs import observation as frozen_observation
 from json_fields import array_value, string_value
 
@@ -31,8 +31,14 @@ pub model NativeClosureInput:
     pub state: Rc[RefCell[Readings]] = Rc.new(RefCell.new(Readings()))
 
     pub def read(self, path: Path) -> Result[JsonValue, str]:
+        """Read a required native closure using this preparation's shared linking projection."""
+        match self.read_if_present(path)?:
+            Some(document) => return Ok(document)
+            None => return Err(f"{path.0}: file or directory not found")
+
+    pub def read_if_present(self, path: Path) -> Result[Option[JsonValue], str]:
         """
-        Read each unchanged closure once and retain only fields consumed during linking.
+        Read each unchanged closure once and tell callers when its input no longer exists.
 
         1. Reconcile the file's filesystem generation before recalling its fields.
         2. Read a new generation and project search directories, native externs and macro externs.
@@ -44,31 +50,35 @@ pub model NativeClosureInput:
 
 pub def native_bindings(path: Path, readings: NativeClosureInput) -> Result[list[Tuple[str, str]], str]:
     """Read a published Loaf's exact native aliases and paths, refusing malformed pairs before linking."""
-    document = readings.read(path)?
-    match document.get("externs"):
+    return native_binding_pairs(readings.read(path)?, "externs", path.0)
+
+
+pub def native_binding_pairs(document: JsonValue, key: str, origin: str) -> Result[list[Tuple[str, str]], str]:
+    """Decode the compiler's native alias and artifact pairs for a closure or a caller projection."""
+    match document.get(key):
         None => return Ok([])
         Some(value) =>
             mut result: list[Tuple[str, str]] = []
             for item in array_value(value)?:
                 binding = array_value(item)?
                 if len(binding) != 2:
-                    return Err(f"{path.0}: native extern must contain a name and artifact")
+                    return Err(f"{origin}: native extern must contain a name and artifact")
                 name = string_value(binding[0])?
                 artifact = string_value(binding[1])?
                 result.append((name, artifact))
             return Ok(result)
 
 
-def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[JsonValue, str]:
+def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[Option[JsonValue], str]:
     """Keep validation at each existing consumer while sharing the exact published input it validates."""
     # 1. Replacement and in-place edits both change the observed generation.
-    observed = match frozen_observation(path):
-        Some(identity) => Observation.frozen(identity)
-        None => observe(path)?
+    observed = match closure_observation(path)?:
+        Some(found) => found
+        None => return Ok(None)
     if path.0 in store.files:
         previous = store.files[path.0]
         if previous.stamp == observed.stamp:
-            return Ok(previous.fields)
+            return Ok(Some(previous.fields))
     # 2. Retain the linking fields and leave the rest of the publication out of the shared reading.
     stamp = observed.retained(store.clock)
     document = read_json(path)?
@@ -81,4 +91,13 @@ def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[JsonValue, s
     # 3. No partial or concurrently replaced generation enters the shared readings.
     if stamp != "" and observed.current(path)?:
         store.files[path.0] = Reading(stamp=stamp, fields=selected)
-    return Ok(selected)
+    return Ok(Some(selected))
+
+
+def closure_observation(path: Path) -> Result[Option[Observation], str]:
+    """Use the installed input's admitted stamp or observe an editable input, including a missing one."""
+    if let Some(identity) = frozen_observation(path):
+        return Ok(Some(Observation.frozen(identity)))
+    if let Some(info) = file_metadata(path)?:
+        return Ok(Some(Observation.editable(path, info)))
+    return Ok(None)

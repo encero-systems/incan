@@ -37,6 +37,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(attributes) = self.lower_restriction_arguments(args, span, scope, out) {
+            return self.push_call_temp(
+                bir::Callee::Helper(bir::HelperOp::BuildRestriction),
+                attributes,
+                self.resolve_ty(span),
+                scope,
+                hir_span(span),
+                false,
+                out,
+            );
+        }
         let (callee, type_args) = match self.type_info.checked_call_target(callee) {
             CheckedCallTarget::Direct(callee) => (callee, type_args),
             CheckedCallTarget::Indexed(callee) => (callee, &[][..]),
@@ -58,12 +69,43 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let ast::Expr::Ident(name) = &callee.node {
             return self.lower_named_call(callee, name.clone(), &call, out);
         }
+        if let Some(dispatch) = self.type_info.resolved_operator_call(span)
+            && dispatch.kind.is_callable()
+        {
+            return self.lower_call_operator_value(
+                callee,
+                "callable expression",
+                dispatch.method.clone(),
+                Vec::new(),
+                &call,
+                out,
+            );
+        }
         if let ast::Expr::Field(base, name) = &callee.node
             && let Some(value) = self.lower_module_qualified_call(base, name, callee.span, &call, out)
         {
             return value;
         }
         self.lower_evaluated_callable_call(callee, &call, out)
+    }
+
+    /// Project the same checked declaration and evaluated scope operands for both forms of restriction.
+    pub(in crate::body_ir) fn lower_restriction_arguments(
+        &mut self,
+        arguments: &[ast::CallArg],
+        checked_at: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<Vec<bir::ArgumentElement>> {
+        let declaration = self.type_info.expressions.restriction_declarations.get(&checked_at)?;
+        let mut attributes = vec![bir::Operand::Constant(bir::Constant::Str(declaration.clone()))];
+        for argument in arguments.iter().skip(1) {
+            if let ast::CallArg::Named(name, value) = argument {
+                attributes.push(bir::Operand::Constant(bir::Constant::Str(name.node.clone())));
+                attributes.push(self.lower_expr_to_operand(value, scope, out));
+            }
+        }
+        Some(attributes.into_iter().map(bir::ArgumentElement::One).collect())
     }
 
     /// Evaluate the held function and arguments in source order up to the argument that cannot return. The checked
@@ -268,7 +310,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .expressions
                 .expression_type_identities
                 .get(&span)
-                .cloned()
+                .map(|identities| identities.to_map())
                 .unwrap_or_default();
             // A side its destination settled can name leaves the checker's own constructor type does not.
             let canonical_types = if self.settled_types.contains_key(&span) {
@@ -327,10 +369,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         };
 
-        // Calling a value whose type adopts `__call__` (a `Callable1` adopter, or a type parameter bounded by one) is a
-        // call of that method, as the checker resolved it; the value is the receiver, borrowed like any receiver.
+        // A selected `__call__` uses the ordinary method receiver and its checked argument slots.
         if let Some(dispatch) = self.type_info.resolved_operator_call(span)
-            && dispatch.kind == ResolvedOperatorKind::Call
+            && dispatch.kind.is_callable()
         {
             return self.lower_call_operator_value(
                 callee,
@@ -367,9 +408,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         call: &CallLoweringSite<'_>,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        let receiver = self.lower_expr_to_place(callee, call.scope, out);
+        self.lower_call_operator_place(receiver, name, method, resolved_type_args, call, out)
+    }
+
+    /// Invoke an already selected call hook on the receiver place, including a projected callable field.
+    fn lower_call_operator_place(
+        &mut self,
+        receiver_place: bir::Place,
+        name: &str,
+        method: String,
+        resolved_type_args: Vec<IncanType>,
+        call: &CallLoweringSite<'_>,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
         let (args, span, scope, hir_span_value) = (call.args, call.span, call.scope, call.hir_span);
-        let receiver_place = self.lower_expr_to_place(callee, scope, out);
-        let receiver = bir::Operand::place(receiver_place, bir::OwnershipFact::Borrow, false);
+        let (fact, last_use) = match self.type_info.resolved_operator_call(span).map(|call| call.kind) {
+            Some(ResolvedOperatorKind::ConsumingCall) => (bir::OwnershipFact::Move, true),
+            Some(ResolvedOperatorKind::MutableCall) => (bir::OwnershipFact::MutBorrow, false),
+            _ => (bir::OwnershipFact::Borrow, false),
+        };
+        let receiver = bir::Operand::place(receiver_place, fact, last_use);
         let declared: Option<Vec<DeclaredSlot>> = self
             .type_info
             .body_ir_call_site_callable_params(span)
@@ -431,7 +490,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else {
             storage.clone()
         };
-        let IncanType::Function { params, return_type: _ } = local_ty else {
+        let IncanType::Function { params, .. } = local_ty.callable_view_signature() else {
             return self.unsupported_operand(
                 format!("call to non-callable local `{name}`"),
                 scope,
@@ -439,13 +498,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         };
-        let slots: Vec<DeclaredSlot> = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+        let slots: Vec<DeclaredSlot> =
+            super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
 
         // Source evaluation observes the callable before its arguments. Preserve the checked target place and its
         // read candidate so liveness can settle its ownership together with the argument reads.
         let mut place = bir::Place::from_local(local);
         super::carrier_projection::retain_checked_narrowing(&mut place, &self.locals[local.index()].ty, &checked);
-        let (fact, last_use) = self.ownership_fact_for_place(&place, &self.locals[local.index()].ty.clone());
+        let (mut fact, last_use) = self.ownership_fact_for_place(&place, &self.locals[local.index()].ty.clone());
+        if local_ty.stored_callable_requires_mut() {
+            fact = bir::OwnershipFact::MutBorrow;
+        }
         let target = self.type_info.resolved_identity(callee.span).cloned();
         let explicit = self.bind_explicit_input_args(target.as_ref(), args, span, scope, out);
         let (mut operands, binding) = match explicit.unwrap_or_else(|| {
@@ -523,6 +586,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(operation) = declaration.canonical.clone()
             && let Some(record) = self.provider_operation_record(&operation)
         {
+            if !resolved_type_args.is_empty() || declaration.is_async {
+                return self.unsupported_operand(
+                    format!("provider operation `{name}` requires a concrete synchronous function"),
+                    scope,
+                    hir_span_value,
+                    out,
+                );
+            }
             return self.lower_provider_operation(&name, &operation, record, declaration, args, span, scope, out);
         }
 
@@ -809,9 +880,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 }
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
-    /// Call the callable a receiver's field holds, `self.callback(value)`, when the checker marked the call with that
-    /// field's identity because the receiver's type declares no method of the name (#2948). The field is read in place
-    /// and the value it holds is called; its arguments bind to the callable's checked parameters.
+    /// Invoke the callable a receiver's field holds in place. The checker selected a held function signature
+    /// or the field value's call hook when no declared method had the written name.
     pub(super) fn lower_stored_callable_method_call(
         &mut self,
         recv: &ast::Spanned<ast::Expr>,
@@ -820,20 +890,31 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
         let (args, span, scope) = (call.args, call.span, call.scope);
-        self.type_info
+        if let Some(field) = self.type_info.calls.body_ir_stored_callable_fields.get(&span)
+            && let Some(dispatch) = self.type_info.resolved_operator_call(span)
+            && dispatch.kind.is_callable()
+        {
+            let mut place = self.lower_checked_field_base(recv, span, scope, out);
+            place
+                .projection
+                .push(bir::PlaceElem::field(&field.declaration_name, Some(field.clone())));
+            return Some(self.lower_call_operator_place(place, name, dispatch.method.clone(), Vec::new(), call, out));
+        }
+        let field = self
+            .type_info
             .resolved_identity(span)
             .filter(|identity| identity.kind == SemanticSourceTargetKind::Field)?;
-        let slots = self
-            .type_info
-            .body_ir_call_site_callable_params(span)?
-            .iter()
-            .map(|parameter| DeclaredSlot::from_held_checked_param(parameter, self.type_info))
-            .collect::<Vec<_>>();
+        let mutable = self.stored_place_is_mutable(field);
+        let slots = self.type_info.body_ir_call_site_callable_params(span)?;
         let mut place = self.lower_checked_field_base(recv, span, scope, out);
         place
             .projection
             .extend(self.lower_checked_field_projections(recv, name, span));
-        Some(self.call_stored_callable(place, slots, args, span, scope, out))
+        let slots = slots
+            .iter()
+            .map(|parameter| DeclaredSlot::from_held_checked_param(parameter, self.type_info))
+            .collect();
+        Some(self.call_stored_callable(place, slots, args, span, scope, mutable, out))
     }
 
     /// Identify a physical callable loan through the checked binding identity, even when it shadows another local.
@@ -852,10 +933,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let ty = self.resolve_ty(expression.span);
         if call.type_args.is_empty()
-            && let IncanType::Function { params, .. } = ty
+            && let IncanType::Function { params, .. } = ty.callable_view_signature()
         {
-            let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect();
-            return self.call_stored_callable(place, slots, call.args, call.span, call.scope, out);
+            let slots =
+                super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(call.span));
+            return self.call_stored_callable(
+                place,
+                slots,
+                call.args,
+                call.span,
+                call.scope,
+                ty.stored_callable_requires_mut(),
+                out,
+            );
         }
         self.unsupported_operand(
             "callable alias needs a checked function signature without type application".into(),
@@ -875,13 +965,43 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
+        if let ast::Expr::Paren(inner) = &expression.node {
+            return self.lower_stored_callable_expression_call(inner, args, span, scope, out);
+        }
+        if matches!(expression.node, ast::Expr::Index(..))
+            && self
+                .type_info
+                .calls
+                .stored_callable_places
+                .contains_key(&expression.span)
+        {
+            let ty = self.resolve_ty(expression.span);
+            if !ty.stored_callable_requires_mut() {
+                return None;
+            }
+            let IncanType::Function { params, .. } = ty.callable_view_signature() else {
+                return None;
+            };
+            let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
+            let place = self.lower_expr_to_place(expression, scope, out);
+            return Some(self.call_stored_callable(
+                place,
+                slots,
+                args,
+                span,
+                scope,
+                ty.stored_callable_requires_mut(),
+                out,
+            ));
+        }
         let ast::Expr::Field(base, name) = &expression.node else {
             return None;
         };
         if self.is_property_read(expression.span) || self.is_module_namespace_span(base.span) {
             return None;
         }
-        let IncanType::Function { params, .. } = self.resolve_ty(expression.span) else {
+        let ty = self.resolve_ty(expression.span);
+        let IncanType::Function { params, .. } = ty.callable_view_signature() else {
             return None;
         };
         if params
@@ -890,12 +1010,30 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return None;
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
         let mut place = self.lower_checked_field_base(base, expression.span, scope, out);
         place
             .projection
             .extend(self.lower_checked_field_projections(base, name, expression.span));
-        Some(self.call_stored_callable(place, slots, args, span, scope, out))
+        Some(self.call_stored_callable(place, slots, args, span, scope, ty.stored_callable_requires_mut(), out))
+    }
+
+    /// Select callable access from the local settlement or the exact admitted provider layout.
+    fn stored_place_is_mutable(&self, field: &incan_semantics_core::CanonicalSymbolId) -> bool {
+        if self
+            .lowering_facts
+            .stored_callable_contracts
+            .is_some_and(|contracts| contracts.permits_mutation(field))
+        {
+            return true;
+        }
+        self.declarations.field_owners(field).any(|owner| {
+            owner
+                .field_identities
+                .iter()
+                .zip(&owner.field_types)
+                .any(|(identity, ty)| identity == field && ty.stored_callable_requires_mut())
+        })
     }
 
     /// Bind a stored callable's arguments and call the value its place holds, borrowing that place for the call.
@@ -906,6 +1044,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         args: &[ast::CallArg],
         span: ast::Span,
         scope: bir::ScopeId,
+        mutable: bool,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
@@ -925,7 +1064,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let callee = bir::Callee::Function(bir::CallableTarget::Local(bir::LocalCallableTarget {
             operand: bir::PlaceOperand {
                 place,
-                fact: bir::OwnershipFact::Borrow,
+                fact: if mutable {
+                    bir::OwnershipFact::MutBorrow
+                } else {
+                    bir::OwnershipFact::Borrow
+                },
                 last_use: false,
             },
             binding,

@@ -46,7 +46,8 @@ use incan_semantics_core::{
 };
 
 mod deferred_layouts;
-mod import_aliases;
+mod foreign_parents;
+pub(in crate::typechecker) mod import_aliases;
 mod install_record;
 mod manifest_callables;
 mod manifest_exports;
@@ -99,7 +100,7 @@ pub(in crate::typechecker::collect) struct PublicModuleMember {
 pub(in crate::typechecker::collect) struct PartialProjectionAliasContext<'a> {
     manifest: &'a LibraryManifest,
     local_name: &'a str,
-    imported_type_aliases: &'a HashMap<String, String>,
+    imported_type_aliases: &'a dyn import_aliases::ImportAliases,
     span: Span,
 }
 
@@ -109,12 +110,16 @@ pub(in crate::typechecker) struct ResolvedPublicModuleSymbol {
     pub canonical: Option<CanonicalSymbolId>,
     pub source_module_path: Vec<String>,
     pub source_name: String,
+    /// Partial callable checked by the selected namespace member, if it projects an existing declaration.
+    pub partial_projection: Option<PartialProjectionInfo>,
 }
 
 /// Convert a manifest parameter kind into a checked parameter kind.
 fn param_kind_from_manifest(kind: ParamKindExport) -> ParamKind {
     match kind {
         ParamKindExport::Normal => ParamKind::Normal,
+        ParamKindExport::PositionalOnly => ParamKind::PositionalOnly,
+        ParamKindExport::KeywordOnly => ParamKind::KeywordOnly,
         ParamKindExport::RestPositional => ParamKind::RestPositional,
         ParamKindExport::RestKeyword => ParamKind::RestKeyword,
     }
@@ -156,8 +161,12 @@ fn export_public_name(export: &crate::library_manifest::ExportIdentity) -> Strin
 #[cfg(test)]
 mod canonical_remapping_tests;
 #[cfg(test)]
-mod lazy_layout_tests;
+mod foreign_parent_tests;
+#[cfg(test)]
+pub(in crate::typechecker) mod lazy_layout_tests;
 #[cfg(test)]
 mod nominal_origin_tests;
 #[cfg(test)]
 mod rust_reexport_chain_tests;
+#[cfg(test)]
+mod type_token_tests;

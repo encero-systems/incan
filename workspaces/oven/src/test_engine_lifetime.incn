@@ -1,0 +1,139 @@
+"""An engine outlives the command that started it only as long as that command's kind of work can use it again."""
+
+from rust::std::mem import drop
+from rust::std::process import Command
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+from engine_client import idle_seconds, service_generation, service_identity
+from engine_endpoint import connect_with, endpoint
+from engine_protocol_fixtures import detail
+from engine_state import Identity
+from engine_client_fixtures import traced, running
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+# How often, and for how many readings, a test looks whether an engine has ended.
+const READING_MILLIS: u64 = 50
+const READINGS: int = 100
+
+
+pub def test_an_engine_that_a_test_starts_ends_with_its_last_client() -> Result[None, str]:
+    """
+    1. Start an engine as `oven test` does, and connect a second client to it.
+    2. The client that started it leaves. The engine stays for the other one.
+    3. The other one leaves, and the engine ends.
+    4. Collect two project contexts through one engine, then require its settlement to end too.
+    """
+    # 1. The second client asks for a longer time, which an engine that already runs does not take.
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    io_result(store.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    identity = engine_identity(store, binary)?
+    starter = connect_with(store, identity, binary, idle_seconds("test")).map_err(detail)?
+    other = connect_with(store, identity, binary, idle_seconds("run")).map_err(detail)?
+    # 2. A served engine turns at once when a client leaves, so an engine still running after several turns stays.
+    drop(starter)
+    sleep(Duration.from_millis(READING_MILLIS * 10u64))
+    held = engine_runs(store, identity)?
+    # 3. The lifetime lock is free as soon as the process has ended.
+    drop(other)
+    ended = engine_ended(store, identity)?
+    if not ended:
+        stop_example_engine(binary, store)?
+    assert held, "the engine ended under a connected client"
+    assert ended, "the engine stayed after its last client"
+    return collected_contexts(binary, scratch.path())
+
+
+pub def test_an_engine_that_a_run_starts_stays_after_a_test_uses_it() -> Result[None, str]:
+    """An engine that `run` or `build` started keeps its idle time when a test connects to it and leaves."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    io_result(store.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    identity = engine_identity(store, binary)?
+    for command in ["run", "test"]:
+        drop(connect_with(store, identity, binary, idle_seconds(command)).map_err(detail)?)
+    sleep(Duration.from_millis(READING_MILLIS * 10u64))
+    held = engine_runs(store, identity)?
+    stop_example_engine(binary, store)?
+    assert held, "the engine of an earlier run ended with a test"
+    return Ok(None)
+
+
+def collected_contexts(binary: str, root: Path) -> Result[None, str]:
+    """
+    1. Place two project contexts behind source-directory links, each with a shared library.
+    2. Run their tests through the public CLI and count its engines.
+    3. Require the engine and its settlement to end when collection releases its interest.
+
+    """
+    # 1. Each context needs a real provided module: lib.incn alone is an entry, not a shared-library member.
+    modules = root.joinpath("modules")
+    trace = root.joinpath("trace")
+    store = root.joinpath("context-bakery")
+    make_directory(modules)?
+    make_directory(trace)?
+    for name in ["first", "second"]:
+        project = root.joinpath(name)
+        source = project.joinpath("src")
+        make_directory(source)?
+        write(project.joinpath("loaf.toml"), f"[project]\nname='{name}'\nversion='0.1.0'\n")?
+        write(source.joinpath("lib.incn"), "\"\"\"The fixture library.\"\"\"\n")?
+        write(source.joinpath("helper.incn"), "pub def value() -> int:\n    return 17\n")?
+        test = "from helper import value\n\ndef test_value() -> None:\n    assert value() == 17\n"
+        write(source.joinpath("test_value.incn"), test)?
+        io_result(modules.joinpath(name).symlink_to(source))?
+    # 2. Jobs keep the two contexts in distinct singleton partitions.
+    outcome = Command.new(binary)
+        .args(["test", modules.0, "-j", "2"])
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    mut report = outcome.stdout.decode().map_err((error) => str(error))?
+    report += outcome.stderr.decode().map_err((error) => str(error))?
+    starts = traced(trace, "engine accepting connections: ")?
+    # 3. The lifetime lock proves exit; on failure, stop only this fixture's engine before asserting.
+    identity = engine_identity(store, binary)?
+    ended = engine_ended(store, identity)?
+    if not ended:
+        stop_example_engine(binary, store)?
+    assert outcome.status.success(), report
+    println(f"test contexts: 2; engines started: {len(starts)}; engines after collection: {int(not ended)}")
+    passed = [line for line in report.split("\n") if line == "test_value.incn::test_value PASSED"]
+    assert len(passed) == 2, report
+    assert len(starts) == 1, f"two contexts started {len(starts)} engines"
+    assert ended, "the test collection left its engine running"
+    for line in traced(trace, "engine settlement started: ")?:
+        for word in line.split(" "):
+            if word.startswith("settlement="):
+                assert not running(word[len("settlement="):])?, "the collection left its settlement running"
+    return Ok(None)
+
+
+def engine_identity(store: Path, binary: str) -> Result[Identity, str]:
+    """The identity of `binary`'s own engine for `store`."""
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    return Ok(identity)
+
+
+def engine_runs(store: Path, identity: Identity) -> Result[bool, str]:
+    """Whether a process holds the engine's lifetime lock."""
+    lock = Path(endpoint(store, identity).map_err(detail)?.lock)
+    return Ok(io_result(lock.try_lock_exclusive())? is None)
+
+
+def engine_ended(store: Path, identity: Identity) -> Result[bool, str]:
+    """Wait for the engine's process to end, for a bounded number of readings."""
+    for _ in range(READINGS):
+        if not engine_runs(store, identity)?:
+            return Ok(true)
+        sleep(Duration.from_millis(READING_MILLIS))
+    return Ok(false)

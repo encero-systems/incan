@@ -1,17 +1,19 @@
 //! Canonical field records for the initial free-function checker profile; native objects never enter the codec.
 
 pub use crate::checker_field_grammar::{CanonicalField, CodecFault};
-use crate::checker_field_grammar::{allocated_scope_index, decimal, full_digest, validate_field};
+use crate::checker_field_grammar::{allocated_scope_index, full_digest, validate_field};
 pub use crate::checker_record_models::{
-    CheckedFamily, CheckedRecord, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
-    CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue,
-    GraphNamespaceView, SettledCallRead,
+    CheckedFamily, CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
+    CheckerFields, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue,
+    CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind,
+    SettledCallRead,
 };
 use crate::crumb_rows::{
     ModelField, admit_rows_view, decode_rows, encode_rows, model_description, operation_budget, required_value,
 };
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::hex_text::hexlify;
+use crate::library_declaration_cells::{read_frame, read_length};
 use crate::record_lengths::record_length;
 use crate::record_scope::MAX_CHECKER_ROW_BYTES;
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
@@ -22,19 +24,36 @@ use internal_models_bindings::{
 };
 use sha2::{Digest, Sha256};
 
-pub const CHECKER_SCHEMA: &str = "incan.checker-fields/12";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/25";
+/// Checker fields with record-local text atoms and typed field tuples.
+pub const CHECKER_SCHEMA: &str = "incan.checker-fields/21";
+/// A checked row containing independently selected typed reflection facts.
+pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/22";
+/// Current ownership-record profile; earlier graphs cannot represent typed holder stores or caller-visible roots.
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/32";
 pub(crate) const MAX_FIELDS: usize = 4096;
-const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
+#[path = "checker_record_atoms.rs"]
+mod atoms;
+#[path = "checker_held_stores.rs"]
+mod held_stores;
+#[path = "checker_native_callbacks.rs"]
+mod native_callbacks;
+#[path = "checker_native_layouts.rs"]
+mod native_layouts;
+
+const CHECKER_SELECTOR: &[u8] = b"chkat2\x00";
+const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkar2\x00";
+const SIGNATURE_REFLECTION_FIELD: &[u8] = b"sigref";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
 const PRIOR_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam2\x00";
 const CALLS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam3\x00";
 const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
 const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
+const STORED_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam6\x00";
+const MAX_STORED_EVIDENCE_BYTES: usize = 1_048_576;
 const MAX_PROOF_BYTES: usize = 65_536;
 
-const FAMILIES: [&str; 33] = [
+const FAMILIES: &[&str] = &[
     "type",
     "type-identity",
     "identity-context",
@@ -72,12 +91,12 @@ const FAMILIES: [&str; 33] = [
 
 /// Encode one checked owner as one bounded Crumb row of the checker-record model.
 pub fn encode_record(record: &CheckedRecord) -> Result<Vec<u8>, CodecFault> {
-    let logical = record_value(record)?;
+    let (selector, logical) = record_value(record)?;
     let row = RowRecord {
-        key: CHECKER_SELECTOR.to_vec(),
+        key: selector.to_vec(),
         value: logical,
     };
-    encode_rows(&checker_description(), vec![row], MAX_CHECKER_ROW_BYTES).map_err(CodecFault::Encoding)
+    encode_rows(&checker_description(selector), vec![row], MAX_CHECKER_ROW_BYTES).map_err(CodecFault::Encoding)
 }
 
 /// Decode one complete Crumb row, then bind its profile, stable owner and semantic root.
@@ -109,36 +128,52 @@ pub fn content_digest(record: &CheckedRecord) -> Result<String, CodecFault> {
 /// Hash the model description and canonical fields, excluding documentation and publication-only fields.
 pub fn semantic_digest(record: &CheckedRecord) -> Result<String, CodecFault> {
     let mut budget = operation_budget(0).map_err(|_| Limit)?;
-    let value = value_hash(record_value(record)?, &Projection::Canonical, &mut budget, false).map_err(|_| Malformed)?;
-    let description = description_hash(&checker_description().metadata, &mut budget, false).map_err(|_| Malformed)?;
+    let (selector, value) = record_value(record)?;
+    let value = value_hash(value, &Projection::Canonical, &mut budget, false).map_err(|_| Malformed)?;
+    let description =
+        description_hash(&checker_description(selector).metadata, &mut budget, false).map_err(|_| Malformed)?;
     let preimage = format!("{}\n{}", hexlify(&description.digest), hexlify(&value.digest));
     Ok(format!("sha256:{}", hexlify(&Sha256::digest(preimage.as_bytes()))))
 }
 
 /// Project one validated checker record into its exact Crumb logical model.
-fn record_value(record: &CheckedRecord) -> Result<Value, CodecFault> {
+fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecFault> {
     validate(record)?;
-    let mut flattened = Vec::with_capacity(record.fields.iter().map(|field| 4 + field.values.len()).sum());
-    for field in &record.fields {
-        flattened.extend([
-            Value::Text(field.family.clone()),
-            Value::Text(field.node.clone()),
-            Value::Text(field.selector.clone()),
-            Value::Text(field.values.len().to_string()),
-        ]);
-        flattened.extend(field.values.iter().cloned().map(Value::Text));
-    }
-    Ok(Value::Record(vec![
+    let (atoms, fields) = atoms::encode(&record.fields)?;
+    let mut fields = vec![
+        required_value(b"atoms_", atoms),
         required_value(b"family", Value::Text(family_name(record.family).to_owned())),
-        required_value(b"fields", Value::List(flattened)),
+        required_value(b"fields", fields),
+        required_value(b"held__", Value::Binary(held_stores::encode(&record.held)?)),
+        required_value(
+            native_callbacks::FIELD,
+            native_callbacks::encode(&record.native_callbacks),
+        ),
+        required_value(native_layouts::FIELD, native_layouts::encode(&record.native_layouts)),
         required_value(b"owner_", Value::Text(record.owner.clone())),
         required_value(b"profil", Value::Text(record.profile.clone())),
         required_value(b"root__", Value::Text(record.root.clone())),
-    ]))
+    ];
+    let selector = if record.reflections.is_empty() {
+        CHECKER_SELECTOR
+    } else {
+        let reflections = record.reflections.iter().map(|reflection| {
+            Value::Tuple(vec![
+                Value::Text(reflection.node.clone()),
+                Value::Binary(reflection.record.clone()),
+            ])
+        });
+        fields.push(required_value(
+            SIGNATURE_REFLECTION_FIELD,
+            Value::List(reflections.collect()),
+        ));
+        CHECKER_REFLECTION_SELECTOR
+    };
+    Ok((selector, Value::Record(fields)))
 }
 
 /// Admit exactly one checker-model row and reconstruct all schema-owned fields.
-fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
+pub(super) fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
     if record_length(encoded.len()) > MAX_CHECKER_ROW_BYTES {
         return Err(LimitExceeded(
             "checker-record-bytes".into(),
@@ -146,56 +181,84 @@ fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
             MAX_CHECKER_ROW_BYTES,
         ));
     }
-    let rows = decode_rows(encoded, &vec![checker_description()], MAX_CHECKER_ROW_BYTES).map_err(|_| Malformed)?;
+    let selector = checker_reference_selector(encoded)?;
+    let descriptions = vec![checker_description(selector)];
+    let rows = decode_rows(encoded, &descriptions, MAX_CHECKER_ROW_BYTES).map_err(|_| Malformed)?;
     let [row] = rows.as_slice() else {
         return Err(Malformed);
     };
-    if row.key != CHECKER_SELECTOR {
+    if row.key != selector {
         return Err(Malformed);
     }
     let Value::Record(values) = &row.value else {
         return Err(Malformed);
     };
-    if values.len() != 5 {
+    let reflections = row.key == CHECKER_REFLECTION_SELECTOR;
+    if values.len() != 9 + usize::from(reflections) {
         return Err(Malformed);
     }
-    let family = text_value(&values[0].value)?;
-    let flattened = text_values(&values[1].value)?;
+    let family = text_value(&values[1].value)?;
+    let fields = atoms::decode(&values[0].value, &values[2].value)?;
+    let reflections = if reflections {
+        decoded_reflections(&values[9].value)?
+    } else {
+        Vec::new()
+    };
     let record = CheckedRecord {
-        profile: text_value(&values[3].value)?,
-        owner: text_value(&values[2].value)?,
-        root: text_value(&values[4].value)?,
+        profile: text_value(&values[7].value)?,
+        owner: text_value(&values[6].value)?,
+        root: text_value(&values[8].value)?,
         family: read_family(&family)?,
-        fields: decoded_fields(flattened)?,
+        held: match &values[3].value {
+            Value::Binary(data) => held_stores::decode(data)?,
+            _ => return Err(Malformed),
+        },
+        fields,
+        reflections,
+        native_layouts: native_layouts::decode(&values[5].value)?,
+        native_callbacks: native_callbacks::decode(&values[4].value)?,
     };
     validate(&record)?;
     Ok(record)
 }
 
-/// Restore the ordered checker-field list from the Crumb list payload.
-fn decoded_fields(values: Vec<String>) -> Result<Vec<CanonicalField>, CodecFault> {
-    let mut fields = Vec::new();
-    let mut offset = 0;
-    while offset < values.len() {
-        if offset + 4 > values.len() {
-            return Err(Malformed);
-        }
-        let count = usize::try_from(decimal(&values[offset + 3])?).map_err(|_| Malformed)?;
-        if count > MAX_FIELDS || offset + 4 + count > values.len() {
-            return Err(Malformed);
-        }
-        fields.push(CanonicalField {
-            family: values[offset].clone(),
-            node: values[offset + 1].clone(),
-            selector: values[offset + 2].clone(),
-            values: values[offset + 4..offset + 4 + count].to_vec(),
-        });
-        offset += 4 + count;
+/// Select the supplied model from the reference prelude before opening any fields.
+fn checker_reference_selector(encoded: &[u8]) -> Result<&[u8], CodecFault> {
+    let mut encoded = encoded.strip_prefix(b"CRMB\x01\x01\x00").ok_or(Malformed)?;
+    let mut frame = read_frame(&mut encoded).map_err(|_| Malformed)?;
+    if !encoded.is_empty() || read_length(&mut frame).map_err(|_| Malformed)? != 1 {
+        return Err(Malformed);
     }
-    if fields.len() > MAX_FIELDS {
-        return Err(Limit);
+    let mut shape = frame.strip_prefix(&[1]).ok_or(Malformed)?;
+    let selector = read_frame(&mut shape).map_err(|_| Malformed)?;
+    if selector == CHECKER_SELECTOR || selector == CHECKER_REFLECTION_SELECTOR {
+        Ok(selector)
+    } else {
+        Err(Malformed)
     }
-    Ok(fields)
+}
+
+/// Read the typed reflection list of a reflection-bearing row; the row selector requires at least one.
+fn decoded_reflections(value: &Value) -> Result<Vec<CheckedReflection>, CodecFault> {
+    let Value::List(reflections) = value else {
+        return Err(Malformed);
+    };
+    if reflections.is_empty() {
+        return Err(Malformed);
+    }
+    reflections
+        .iter()
+        .map(|reflection| match reflection {
+            Value::Tuple(items) => match items.as_slice() {
+                [Value::Text(node), Value::Binary(record)] => Ok(CheckedReflection {
+                    node: node.clone(),
+                    record: record.clone(),
+                }),
+                _ => Err(Malformed),
+            },
+            _ => Err(Malformed),
+        })
+        .collect()
 }
 
 /// Require one logical Crumb string value.
@@ -215,18 +278,33 @@ fn text_values(value: &Value) -> Result<Vec<String>, CodecFault> {
 }
 
 /// Declare the complete checker-record model while keeping its repeated wire header referenced.
-fn checker_description() -> Description {
-    model_description(
-        CHECKER_SELECTOR,
-        CHECKER_SCHEMA,
-        &[
-            ModelField::new(b"family", "family", "string"),
-            ModelField::new(b"fields", "fields", "list<string>"),
-            ModelField::new(b"owner_", "owner", "string"),
-            ModelField::new(b"profil", "profile", "string"),
-            ModelField::new(b"root__", "root", "string"),
-        ],
-    )
+fn checker_description(selector: &[u8]) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"atoms_", "atoms", "list<string>"),
+        ModelField::new(b"family", "family", "string"),
+        ModelField::new(b"fields", "fields", "list<tuple<u8,u32,u32,list<u32>>>"),
+        ModelField::new(b"held__", "held_stores", "binary"),
+        ModelField::new(
+            native_callbacks::FIELD,
+            "native_callbacks",
+            "list<tuple<string,list<tuple<u32,u32>>>>",
+        ),
+        ModelField::new(native_layouts::FIELD, "native_layouts", "list<tuple<string,u8>>"),
+        ModelField::new(b"owner_", "owner", "string"),
+        ModelField::new(b"profil", "profile", "string"),
+        ModelField::new(b"root__", "root", "string"),
+    ];
+    let path = if selector == CHECKER_REFLECTION_SELECTOR {
+        fields.push(ModelField::new(
+            SIGNATURE_REFLECTION_FIELD,
+            "signature_reflections",
+            "list<tuple<string,binary>>",
+        ));
+        CHECKER_REFLECTION_SCHEMA
+    } else {
+        CHECKER_SCHEMA
+    };
+    model_description(selector, path, &fields)
 }
 
 /// Require one logical Crumb byte-string value.
@@ -300,9 +378,20 @@ fn graph_namespace_description(version: i64) -> Description {
             )
         }
         _ => {
+            if version == 6 {
+                fields.push(ModelField::new(b"stores", "stored_callable_evidence", "binary"));
+            }
             fields.push(ModelField::new(b"warn__", "warnings", "binary"));
             fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
-            model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/5", &fields)
+            if version == 6 {
+                model_description(
+                    STORED_GRAPH_NAMESPACE_SELECTOR,
+                    "incan.checker-graph-namespace/6",
+                    &fields,
+                )
+            } else {
+                model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/5", &fields)
+            }
         }
     }
 }
@@ -348,6 +437,25 @@ pub(crate) fn validate(record: &CheckedRecord) -> Result<(), CodecFault> {
     if largest_binding_scope > allocation_count {
         return Err(Malformed);
     }
+    if record.reflections.len() > MAX_FIELDS - record.fields.len() {
+        return Err(Limit);
+    }
+    held_stores::validate(&record.held)?;
+    let mut previous = "";
+    for reflection in &record.reflections {
+        if reflection.node.as_str() <= previous || reflection.record.is_empty() {
+            return Err(Malformed);
+        }
+        previous = &reflection.node;
+    }
+    native_layouts::validate(
+        &record.native_layouts,
+        MAX_FIELDS - record.fields.len() - record.reflections.len(),
+    )?;
+    native_callbacks::validate(
+        &record.native_callbacks,
+        MAX_FIELDS - record.fields.len() - record.reflections.len() - record.native_layouts.len(),
+    )?;
     Ok(())
 }
 
@@ -389,6 +497,17 @@ fn native_rows(rows: &[Vec<String>]) -> Result<Vec<CanonicalField>, CodecFault> 
 
 /// Convert native field primitives into the schema; this boundary never accepts native dump bytes.
 pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
+    from_headed_fields(rows, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+}
+
+/// Read rows whose header names their family, with the reflections that travel beside them, and validate them once.
+fn from_headed_fields(
+    rows: &[Vec<String>],
+    reflections: Vec<CheckedReflection>,
+    native_layouts: Vec<CheckedNativeLayout>,
+    native_callbacks: Vec<CheckedNativeCallback>,
+    held: Vec<CheckedHeldStore>,
+) -> Result<CheckedRecord, CodecFault> {
     let Some(header) = rows.first() else {
         return Err(Malformed);
     };
@@ -402,6 +521,10 @@ pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFa
         root: header[2].clone(),
         family: read_family(&header[3])?,
         fields,
+        reflections,
+        native_layouts,
+        native_callbacks,
+        held,
     };
     validate(&record)?;
     Ok(record)
@@ -409,16 +532,37 @@ pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFa
 
 /// Assign the schema-owned pending family to native owner/root/profile metadata and canonical field primitives.
 pub fn from_native_local_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_family_fields(rows, CheckedFamily::Local)
+    from_family_fields(
+        rows,
+        CheckedFamily::Local,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 /// Assign the schema-owned settled family to native owner/root/profile metadata and canonical field primitives.
 pub fn from_native_final_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_family_fields(rows, CheckedFamily::Final)
+    from_family_fields(
+        rows,
+        CheckedFamily::Final,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 /// Attach or verify one family on fresh producer rows or a decoded graph value retained for re-publication.
-fn from_family_fields(rows: &[Vec<String>], family: CheckedFamily) -> Result<CheckedRecord, CodecFault> {
+fn from_family_fields(
+    rows: &[Vec<String>],
+    family: CheckedFamily,
+    reflections: Vec<CheckedReflection>,
+    native_layouts: Vec<CheckedNativeLayout>,
+    native_callbacks: Vec<CheckedNativeCallback>,
+    held: Vec<CheckedHeldStore>,
+) -> Result<CheckedRecord, CodecFault> {
     let Some(header) = rows.first() else {
         return Err(Malformed);
     };
@@ -437,14 +581,18 @@ fn from_family_fields(rows: &[Vec<String>], family: CheckedFamily) -> Result<Che
         root: header[2].clone(),
         family,
         fields,
+        reflections,
+        native_layouts,
+        native_callbacks,
+        held,
     };
     validate(&record)?;
     Ok(record)
 }
 
-/// Project decoded canonical fields for the narrow rebinding adapter, retaining every field and ordered value.
-pub fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault> {
-    validate(record)?;
+/// Project a record's positional fields as rows, retaining every field and ordered value. Its typed reflections
+/// travel beside the rows in [`checker_fields`].
+fn native_fields(record: &CheckedRecord) -> Vec<Vec<String>> {
     let mut rows = vec![vec![
         "header".to_owned(),
         record.owner.clone(),
@@ -457,21 +605,67 @@ pub fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFa
         row.extend(field.values.iter().cloned());
         rows.push(row);
     }
-    Ok(rows)
+    rows
+}
+
+/// Convert one checker record's transient native form into the schema for its family. The rows say every positional
+/// field; typed reflections and value-held dependencies travel beside them unchanged.
+pub fn from_checker_fields(fields: &CheckerFields, family: CheckedFamily) -> Result<CheckedRecord, CodecFault> {
+    let reflections = fields.reflections.clone();
+    let native_layouts = fields.native_layouts.clone();
+    let native_callbacks = fields.native_callbacks.clone();
+    let record = match family {
+        CheckedFamily::Declaration => from_headed_fields(
+            &fields.rows,
+            reflections,
+            native_layouts,
+            native_callbacks,
+            fields.held.clone(),
+        )?,
+        CheckedFamily::Local | CheckedFamily::Final => from_family_fields(
+            &fields.rows,
+            family,
+            reflections,
+            native_layouts,
+            native_callbacks,
+            fields.held.clone(),
+        )?,
+    };
+    if record.family != family {
+        return Err(Malformed);
+    }
+    Ok(record)
+}
+
+/// Validate one record, then project its positional rows, typed reflections and holder dependencies.
+pub fn checker_fields(record: &CheckedRecord) -> Result<CheckerFields, CodecFault> {
+    validate(record)?;
+    Ok(decoded_checker_fields(record))
+}
+
+/// Project a record that one of this codec's decoders returned, which validated it already.
+pub fn decoded_checker_fields(record: &CheckedRecord) -> CheckerFields {
+    CheckerFields {
+        rows: native_fields(record),
+        reflections: record.reflections.clone(),
+        native_layouts: record.native_layouts.clone(),
+        native_callbacks: record.native_callbacks.clone(),
+        held: record.held.clone(),
+    }
 }
 
 /// Restore the scalar capture producer's original implicit local/final header after validating its typed family.
-pub fn callable_checker_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault> {
-    let mut rows = native_fields(record)?;
+pub fn callable_checker_fields(record: &CheckedRecord) -> Result<CheckerFields, CodecFault> {
+    let mut fields = checker_fields(record)?;
     if record.family != CheckedFamily::Declaration {
-        rows[0] = vec![
+        fields.rows[0] = vec![
             "header".to_owned(),
             record.owner.clone(),
             record.root.clone(),
             record.profile.clone(),
         ];
     }
-    Ok(rows)
+    Ok(fields)
 }
 
 /// Encode graph-selected body pairs independently of the unit description and callable-body product cache.
@@ -533,8 +727,8 @@ pub fn decode_graph_checking_inputs(encoded: &[u8]) -> Result<Vec<GraphBodyField
     )?;
     Ok(vec![GraphBodyFields {
         identity,
-        local: native_fields(&local)?,
-        final_fields: native_fields(&settled)?,
+        local: decoded_checker_fields(&local),
+        final_fields: decoded_checker_fields(&settled),
         body_ir: Vec::new(),
     }])
 }
@@ -590,8 +784,8 @@ pub fn decode_graph_body_page(
     let [pending, settled] = checked_pair(identity, local, r#final)?;
     Ok(GraphBodyFields {
         identity: identity.to_owned(),
-        local: native_fields(&pending)?,
-        final_fields: native_fields(&settled)?,
+        local: decoded_checker_fields(&pending),
+        final_fields: decoded_checker_fields(&settled),
         body_ir: body_ir.to_vec(),
     })
 }
@@ -659,12 +853,22 @@ pub fn encode_graph_namespace_with_warnings(
     }
     if !value.identity_proof.is_empty() {
         (version, key) = (4, PROOF_GRAPH_NAMESPACE_SELECTOR);
-        if !warnings.is_empty() {
+        if !value.stored_callable_evidence.is_empty() {
+            if value.stored_callable_evidence.len() > MAX_STORED_EVIDENCE_BYTES {
+                return Err(Limit);
+            }
+            (version, key) = (6, STORED_GRAPH_NAMESPACE_SELECTOR);
+            fields.push(required_value(
+                b"stores",
+                Value::Binary(value.stored_callable_evidence.clone()),
+            ));
+            fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        } else if !warnings.is_empty() {
             (version, key) = (5, GRAPH_NAMESPACE_SELECTOR);
             fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
         }
         fields.push(required_value(b"zproof", Value::Binary(value.identity_proof.clone())));
-    } else if !warnings.is_empty() {
+    } else if !warnings.is_empty() || !value.stored_callable_evidence.is_empty() {
         return Err(Malformed);
     }
     let record = RowRecord {
@@ -686,6 +890,7 @@ pub fn decode_graph_namespace_value(encoded: &[u8]) -> Result<GraphNamespaceValu
         module: value.module,
         interface: view_bytes(&value.interface),
         identity_proof: value.identity_proof,
+        stored_callable_evidence: value.stored_callable_evidence,
         body_ir: view_bytes(&value.body_ir),
         lowering_inputs: value.lowering_inputs,
         package_roots: value.package_roots,
@@ -705,12 +910,14 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
 pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
         graph_namespace_description(3),
     ];
-    let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
+    let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     let width = match row_key(&rows, 0).as_slice() {
+        STORED_GRAPH_NAMESPACE_SELECTOR => 9,
         GRAPH_NAMESPACE_SELECTOR => 8,
         PROOF_GRAPH_NAMESPACE_SELECTOR => 7,
         CALLS_GRAPH_NAMESPACE_SELECTOR => 6,
@@ -726,23 +933,25 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
         graph_namespace_description(3),
         graph_namespace_description(2),
     ];
-    let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
+    let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     if row_count(&rows) != 1 {
         return Err(Malformed);
     }
     let key = row_key(&rows, 0);
-    let has_warnings = key == GRAPH_NAMESPACE_SELECTOR;
+    let has_storage = key == STORED_GRAPH_NAMESPACE_SELECTOR;
+    let has_warnings = has_storage || key == GRAPH_NAMESPACE_SELECTOR;
     let has_proof = has_warnings || key == PROOF_GRAPH_NAMESPACE_SELECTOR;
     let current = has_proof || key == CALLS_GRAPH_NAMESPACE_SELECTOR;
     if !current && key != PRIOR_GRAPH_NAMESPACE_SELECTOR {
         return Err(Malformed);
     }
-    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings);
+    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings) + i64::from(has_storage);
     if row_field_count(&rows, 0) != width {
         return Err(Malformed);
     }
@@ -750,7 +959,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let field = |budget: &mut _, identity: &[u8]| read_field_at(&rows, 0, &identity.to_vec(), budget);
     let warnings = if has_warnings {
         let warnings = binary(&mut budget, b"warn__").map_err(|_| Malformed)?;
-        if view_len(&warnings) == 0 {
+        if !has_storage && view_len(&warnings) == 0 {
             return Err(Malformed);
         }
         Some(warnings)
@@ -765,6 +974,15 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         }
         proof = view_bytes(&proof_view);
     }
+    let stored_callable_evidence = if has_storage {
+        let evidence = binary(&mut budget, b"stores").map_err(|_| Malformed)?;
+        if view_len(&evidence) == 0 || view_len(&evidence) > record_length(MAX_STORED_EVIDENCE_BYTES) {
+            return Err(Malformed);
+        }
+        view_bytes(&evidence)
+    } else {
+        Vec::new()
+    };
     let body_ir = binary(&mut budget, b"bodyir").map_err(|_| Malformed)?;
     let interface = binary(&mut budget, b"iface_").map_err(|_| Malformed)?;
     let mut call_reads = Vec::new();
@@ -793,6 +1011,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         module,
         interface,
         identity_proof: proof,
+        stored_callable_evidence,
         body_ir,
         lowering_inputs,
         package_roots: roots,

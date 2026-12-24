@@ -33,13 +33,15 @@ from models import *                          # refused: wildcard (INCAN-P0001)
 | `models`, `db.models`, `db::models` | The importing file's directory, then the source root |
 | `..common`, `super::common` | The parent of the importing file's directory |
 | `...common`, `super::super::common` | Two directories above the importing file's directory |
-| `crate.config`, `crate::config` | The source root |
+| `loaf.config`, `loaf::config` | The source root |
 | `pub::pkg`, `pub::pkg.sub` | The dependency package `pkg` (see [Package namespaces](#package-namespaces)) |
 | `std.name` | The Incan standard library (see [The `std` root](#the-std-root)) |
 | `rust::crate::item` | The Rust crate `crate`; `rust::std::...` is the Rust standard library |
 
 - A run of `n` leading dots climbs `n - 1` directories. Each `super` climbs one. A single leading `.` is refused (`INCAN-P0001`).
 - The source root is the `[build] source-root` of `loaf.toml`; else the project's `src/` directory, when present; else the project root, the directory that holds `loaf.toml`.
+- `loaf` selects the source root when it is the first segment of an import path and is followed by `.` or `::`. A bare `import loaf` or `from loaf import item` names a module called `loaf`. The formatter writes explicit source-root imports with `loaf.`.
+- Incan refuses `crate.` and `crate::` import roots with `INCAN-P0001`. The diagnostic shows the corresponding `loaf.` path.
 - Modules may import each other in a cycle. A module that imports itself is refused (`INCAN-T0001`).
 - A relative path that climbs above the source root is refused at the import (`INCAN-I0001`), even when a file exists there: a file above the source root has no module path.
 

@@ -1,5 +1,7 @@
 //! The check's last word on a module: every value expression and binding it accepts has a type (#3918).
 
+use std::collections::HashSet;
+
 use crate::ast::Span;
 use crate::diagnostics::{ErrorKind, errors};
 use crate::symbols::ResolvedType;
@@ -19,39 +21,44 @@ impl TypeChecker {
             return;
         }
         let expressions = &self.type_info.expressions;
-        let unknown: Vec<Span> = expressions
-            .expr_types
-            .iter()
-            .filter(|(span, ty)| {
-                matches!(ty, ResolvedType::Unknown)
-                    && !expressions.namespace_name_spans.contains(*span)
-                    && !expressions.unchecked_vocabulary_spans.contains(*span)
-            })
-            .map(|(span, _)| *span)
-            .collect();
-        let bindings = untyped_value_bindings(&self.type_info, &unknown);
-        let binding_writes = if bindings.is_empty() || unknown.is_empty() {
-            Vec::new()
-        } else {
-            self.type_info
-                .references
-                .resolved_write_identities
+        let unknown = SourceRanges::new(
+            expressions
+                .expr_types
                 .iter()
-                .filter_map(|((span, _), identity)| {
-                    bindings
-                        .iter()
-                        .any(|(binding, _)| *binding == identity)
-                        .then_some(*span)
+                .filter(|(span, ty)| {
+                    matches!(ty, ResolvedType::Unknown)
+                        && !expressions.namespace_name_spans.contains(*span)
+                        && !expressions.unchecked_vocabulary_spans.contains(*span)
                 })
-                .collect()
+                .map(|(span, _)| *span)
+                .chain(self.open_match_values.iter().copied().filter(|span| {
+                    self.body_ir_checked_value_type(*span)
+                        .is_some_and(|ty| !matches!(ty, ResolvedType::Unknown) && ty.has_inference_hole())
+                }))
+                .collect(),
+        );
+        let bindings = untyped_value_bindings(&self.type_info, &unknown);
+        let binding_writes = if bindings.is_empty() || unknown.spans.is_empty() {
+            SourceRanges::default()
+        } else {
+            let refused_identities: HashSet<_> = bindings.iter().map(|(identity, _)| *identity).collect();
+            SourceRanges::new(
+                self.type_info
+                    .references
+                    .resolved_write_identities
+                    .iter()
+                    .filter_map(|((span, _), identity)| refused_identities.contains(identity).then_some(*span))
+                    .collect(),
+            )
         };
         // A read inherits its binding's type. A containing expression inherits its untyped child's refusal.
         let mut refusals: Vec<_> = unknown
+            .spans
             .iter()
             .filter(|span| {
                 self.type_info.ident_kind(**span) != Some(IdentKind::Value)
-                    && !binding_writes.iter().any(|binding| contains(**span, *binding))
-                    && !unknown.iter().any(|inner| inner != *span && contains(**span, *inner))
+                    && !binding_writes.has_child(**span, None)
+                    && !unknown.has_child(**span, Some(**span))
             })
             .map(|&span| (span, None))
             .collect();
@@ -75,11 +82,11 @@ impl TypeChecker {
 /// untyped initializer inherits that initializer's refusal.
 fn untyped_value_bindings<'facts>(
     info: &'facts TypeCheckInfo,
-    unknown: &[Span],
+    unknown: &SourceRanges,
 ) -> Vec<(&'facts CanonicalSymbolId, &'facts str)> {
     let expressions = &info.expressions;
     let references = &info.references;
-    references
+    let mut bindings: Vec<_> = references
         .resolved_write_types
         .iter()
         .filter(|(_, ty)| missing_binding_type(ty))
@@ -93,28 +100,146 @@ fn untyped_value_bindings<'facts>(
             {
                 return None;
             }
-            let initializer_refused = !unknown.is_empty()
-                && expressions.assignment_binding_types.iter().any(|(statement, ty)| {
-                    missing_binding_type(ty)
-                        && contains(*statement, *span)
-                        && unknown
-                            .iter()
-                            .any(|inner| inner != span && contains(*statement, *inner))
-                });
-            (!initializer_refused).then_some((identity, name.as_str()))
+            Some((identity, name.as_str()))
         })
-        .collect()
+        .collect();
+    if !unknown.spans.is_empty() && !bindings.is_empty() {
+        retain_independent_bindings(&mut bindings, info, unknown);
+    }
+    bindings
+}
+
+/// One missing assignment with a causal unknown. When it contains exactly one unknown span, that span cannot
+/// justify suppressing its own binding diagnostic.
+#[derive(Clone, Copy)]
+struct AssignmentCause {
+    span: Span,
+    only_unknown: Option<Span>,
+}
+
+/// Sweep relevant assignments and binding declarations by expansion and start. Keep the two furthest-ending
+/// assignments with distinct exclusions: one can be disqualified by an unknown at the binding's own span.
+fn retain_independent_bindings(
+    bindings: &mut Vec<(&CanonicalSymbolId, &str)>,
+    info: &TypeCheckInfo,
+    unknown: &SourceRanges,
+) {
+    let mut assignments: Vec<_> = info
+        .expressions
+        .assignment_binding_types
+        .iter()
+        .filter(|(_, ty)| missing_binding_type(ty))
+        .filter_map(|(&span, _)| match unknown.smallest_children(span) {
+            [Some(first), second] => Some(AssignmentCause {
+                span,
+                only_unknown: second.is_none().then_some(first),
+            }),
+            _ => None,
+        })
+        .collect();
+    if assignments.is_empty() {
+        return;
+    }
+    assignments.sort_unstable_by_key(|assignment| (assignment.span.expansion, assignment.span.start));
+    bindings
+        .sort_unstable_by_key(|(identity, _)| (identity.declaration_span.expansion, identity.declaration_span.start));
+    let mut assignments = assignments.into_iter().peekable();
+    let mut expansion = None;
+    let mut best = [None; 2];
+    bindings.retain(|(identity, _)| {
+        let span = identity.declaration_span;
+        if expansion != Some(span.expansion) {
+            expansion = Some(span.expansion);
+            best = [None; 2];
+        }
+        while assignments.peek().is_some_and(|assignment| {
+            (assignment.span.expansion, assignment.span.start) <= (span.expansion, span.start)
+        }) {
+            if let Some(assignment) = assignments.next()
+                && assignment.span.expansion == span.expansion
+            {
+                retain_longest_causes(&mut best, assignment);
+            }
+        }
+        !best
+            .iter()
+            .flatten()
+            .any(|cause| cause.span.end >= span.end && cause.only_unknown != Some(span))
+    });
+}
+
+/// Retain the longest two candidates with different exclusions. Ties may use either end-equivalent candidate.
+fn retain_longest_causes(best: &mut [Option<AssignmentCause>; 2], candidate: AssignmentCause) {
+    if best[0].is_none_or(|first| candidate.span.end >= first.span.end) {
+        if best[0].is_some_and(|first| first.only_unknown != candidate.only_unknown) {
+            best[1] = best[0];
+        }
+        best[0] = Some(candidate);
+    } else if best[0].is_some_and(|first| first.only_unknown != candidate.only_unknown)
+        && best[1].is_none_or(|second| candidate.span.end >= second.span.end)
+    {
+        best[1] = Some(candidate);
+    }
+}
+
+/// An expansion-aware containment index over the spans selected by the final publication guard.
+#[derive(Default)]
+struct SourceRanges {
+    spans: Vec<Span>,
+    /// Two distinct minimum-end span indices per expansion suffix. The second permits one excluded span.
+    by_end: Vec<[usize; 2]>,
+}
+
+impl SourceRanges {
+    /// Index the selected ranges once. A suffix ends at the next expansion boundary.
+    fn new(mut spans: Vec<Span>) -> Self {
+        spans.sort_unstable_by_key(|span| (span.expansion, span.start, span.end));
+        spans.dedup();
+        let absent = spans.len();
+        let mut by_end = vec![[absent; 2]; spans.len()];
+        let mut smallest = [absent; 2];
+        for (index, span) in spans.iter().enumerate().rev() {
+            if spans.get(index + 1).is_none_or(|next| span.expansion != next.expansion) {
+                smallest = [absent; 2];
+            }
+            if spans.get(smallest[0]).is_none_or(|first| span.end <= first.end) {
+                smallest = [index, smallest[0]];
+            } else if spans.get(smallest[1]).is_none_or(|second| span.end <= second.end) {
+                smallest[1] = index;
+            }
+            by_end[index] = smallest;
+        }
+        Self { spans, by_end }
+    }
+
+    /// Return the two contained ranges with smallest ends. A missing second range means the first is unique.
+    fn smallest_children(&self, outer: Span) -> [Option<Span>; 2] {
+        let start = self
+            .spans
+            .partition_point(|span| (span.expansion, span.start) < (outer.expansion, outer.start));
+        self.by_end.get(start).map_or([None; 2], |indices| {
+            indices.map(|index| {
+                self.spans
+                    .get(index)
+                    .copied()
+                    .filter(|span| span.expansion == outer.expansion && span.end <= outer.end)
+            })
+        })
+    }
+
+    /// Check for an inner range, optionally excluding the range of the expression being diagnosed.
+    fn has_child(&self, outer: Span, excluded: Option<Span>) -> bool {
+        self.smallest_children(outer)
+            .into_iter()
+            .flatten()
+            .any(|span| Some(span) != excluded)
+    }
 }
 
 /// A naked inference hole supplies no binding type. An authored type parameter is a type in its own body.
 fn missing_binding_type(ty: &ResolvedType) -> bool {
     matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer)
         || matches!(ty, ResolvedType::TypeVar(name) if name == "_")
-}
-
-/// Whether one fact occupies the same written expression or encloses it.
-fn contains(outer: Span, inner: Span) -> bool {
-    outer.expansion == inner.expansion && outer.start <= inner.start && inner.end <= outer.end
 }
 
 #[cfg(test)]

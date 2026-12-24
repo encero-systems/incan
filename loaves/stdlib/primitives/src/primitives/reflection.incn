@@ -1,5 +1,21 @@
 """Typed value traversal, stored-state reconstruction and declaration metadata."""
 
+from rust::std::primitive import str as NativeText
+from rust::std::str import Chars
+pub from loaf.primitives.io import ReadCursor as ByteView, read_cursor as byte_view
+from std.derives.collection import Iterator, Len
+from std.derives.copying import Clone
+from std.traits.indexing import Index
+
+
+pub type TextView = rusttype Chars:
+    """Borrowed text whose remaining string slice stays valid for the duration of a walk callback."""
+
+pub def text_view(value: Borrowed[str]) -> Owned[TextView] from value:
+    """Lend the UTF-8 data of an owned string without allocating or copying it."""
+    return NativeText.chars(value)
+
+
 
 @derive(Eq)
 pub model FieldInfo:
@@ -53,23 +69,133 @@ pub model ShapeInfo:
     """
     A complete stored shape, independently of a value or its public-field inspection view.
 
-    Identity is the closed nominal selector K; spelling is structural S. Neither grants authority
-    to a foreign type. Fields and variants use their checked six-byte identities in ascending order.
-    Recursive shapes keep finite checked selectors rather than recursively allocating metadata.
+    Identity is the six-byte declaration identity. Selector names a closed instantiation, and
+    spelling describes its structure. Fields and variants use ascending identity order.
     """
 
     pub name: FrozenStr
-    pub identity: FrozenBytes
+    pub identity: Option[FrozenBytes]
     pub renamed_from: FrozenList[FrozenStr]
     pub renamed_from_lifecycle: Option[LifecycleInfo]
-    pub spelling: FrozenStr
+    pub selector: Option[FrozenStr]
+    pub spelling: Option[FrozenStr]
     pub fields: FrozenList[FieldInfo]
     pub variants: FrozenList[VariantInfo]
+    pub declarations: FrozenList[ShapeInfo] = EMPTY_DECLARATIONS
+    pub identity_absence: Option[FrozenStr] = None
 
     @staticmethod
     pub def of[T with Walk]() -> ShapeInfo:
         """Return the adopter's own stored shape without constructing or inspecting a value."""
         return T.__shape__()
+
+
+const EMPTY_DECLARATIONS: FrozenList[ShapeInfo] = []
+
+
+@derive(Clone)
+pub model TypeInfo:
+    """The display name of a checked type."""
+
+    pub name: FrozenStr
+
+
+@derive(Clone)
+pub model ParameterInfo:
+    """One caller-facing parameter of a checked callable."""
+
+    pub name: Option[str]
+    pub kind: str
+    pub value_type: TypeInfo
+    pub type_name: FrozenStr
+    pub required: bool
+    pub is_mut: bool
+    pub parent: Option[str]
+
+
+pub model SignatureIterator[T with Clone] with Iterator[T]:
+    """An iterator over a signature's entries in their original order."""
+
+    pub items: list[T]
+
+    def __next__(mut self) -> Option[T]:
+        """Take the next entry from this iterator's own storage."""
+        if len(self.items) == 0:
+            return None
+        return Some(self.items.pop())
+
+
+@derive(Clone)
+pub model SignatureList[T with Clone] with Len, Index[int, T]:
+    """A read-only sequence of entries from a reflected signature."""
+
+    items: list[T]
+
+    def __len__(self) -> int:
+        """Return the number of entries."""
+        return len(self.items)
+
+    def __getitem__(self, index: int) -> T:
+        """Read the entry at a signed index."""
+        return self.items[index].clone()
+
+    def __iter__(self) -> SignatureIterator[T]:
+        """Iterate through the entries in order."""
+        return SignatureIterator[T](items=self.items[::-1])
+
+
+pub type ParameterListInfo = SignatureList[ParameterInfo]
+
+
+pub model ReceiverInfo:
+    """The source and invocation access of a bound receiver."""
+
+    pub source: str
+    pub access: str
+
+
+pub model ContractInfo:
+    """A callable's declared contract."""
+
+    pub requires: FrozenList[str]
+    pub ensures: FrozenList[str]
+
+
+@derive(Clone)
+pub model DocParameterInfo:
+    """A docstring's description of one named parameter."""
+
+    pub name: str
+    pub description: str
+
+
+pub model DocReturnInfo:
+    """A docstring's return description and optional written type."""
+
+    pub type_name: Option[str]
+    pub description: str
+
+
+pub model DocInfo:
+    """The parsed docstring of a checked declaration."""
+
+    pub summary: Option[str]
+    pub description: Option[str]
+    pub parameters: SignatureList[DocParameterInfo]
+    pub returns: Option[DocReturnInfo]
+
+
+pub model SignatureInfo:
+    """The checked invocation contract visible through a callable value."""
+
+    pub parameters: ParameterListInfo
+    pub returns: TypeInfo
+    pub receiver: Option[ReceiverInfo]
+    pub type_parameters: SignatureList[TypeInfo]
+    pub name: Option[str]
+    pub identity: Option[str]
+    pub contract: Option[ContractInfo]
+    pub doc: Option[DocInfo]
 
 
 @derive(Eq)
@@ -183,12 +309,12 @@ pub trait Walker[E]:
         """Observe a bool value; the default retains no data."""
         return Ok(None)
 
-    def str(mut self, value: str) -> Result[None, E]:
-        """Observe a str value; the default retains no data."""
+    def str(mut self, value: TextView) -> Result[None, E]:
+        """Observe the complete borrowed text; the default retains no data."""
         return Ok(None)
 
-    def bytes(mut self, value: bytes) -> Result[None, E]:
-        """Observe a bytes value; the default retains no data."""
+    def bytes(mut self, value: ByteView) -> Result[None, E]:
+        """Observe the complete borrowed byte slice; the default retains no data."""
         return Ok(None)
 
     def integer(mut self, value: i128) -> Result[None, E]:
@@ -266,6 +392,10 @@ pub trait Walker[E]:
 
     def reference(mut self, kind: FrozenStr, identity: FrozenBytes) -> Result[None, E]:
         """Observe an explicitly typed reference without fetching or following its target."""
+        return Ok(None)
+
+    def retained_reference(mut self, kind: FrozenStr, identity: ByteView) -> Result[None, E]:
+        """Visit an inert reference whose identity is owned by the walked value."""
         return Ok(None)
 
 
@@ -365,6 +495,10 @@ pub trait Source[E]:
     def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, E]:
         """Read the identity of a reference of the requested kind, without dereferencing it."""
         pass
+
+    def retained_reference(mut self, kind: FrozenStr) -> Result[bytes, E]:
+        """Read an inert runtime reference identity without minting permission to follow it."""
+        return Err(self.malformed("source has no retained reference decoder"))
 
     def missing(mut self, info: FieldInfo) -> E:
         """Create and retain one located missing-field failure under this source's policy."""

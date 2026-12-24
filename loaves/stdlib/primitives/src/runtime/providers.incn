@@ -1,0 +1,75 @@
+"""Invoke registered model and tool providers under their checked names."""
+
+from std.traits.callable import Callable
+from std.traits.error import Error
+from loaf.runtime.host.model import invoke as model_invoke
+from loaf.runtime.host.tool import invoke as tool_invoke
+from loaf.runtime.prelude import CapabilityDenied
+
+
+pub model ProviderError with Error:
+    """A missing registration or a failure returned by the registered provider."""
+
+    pub detail: str
+
+    def message(self) -> str:
+        """Return the detail supplied by the registry or provider."""
+        return self.detail
+
+
+pub class ModelProviders:
+    """Model callbacks registered by name in this application."""
+
+    _callbacks: dict[str, Callable[(str) -> Result[str, ProviderError]]] = {}
+
+    pub def register(mut self, name: str, callback: Callable[(str) -> Result[str, ProviderError]]) -> None:
+        """Install or replace the callback bound to a model name."""
+        self._callbacks[name] = callback
+
+    pub def invoke(self, name: str, input: str) -> Result[str, Union[ProviderError, CapabilityDenied]]:
+        """Invoke the registered model with the supplied input when its name is allowed."""
+        return _invoke_model(name, input, self._callbacks)
+
+
+pub class ToolProviders:
+    """Tool callbacks registered by name in this application."""
+
+    _callbacks: dict[str, Callable[(str) -> Result[str, ProviderError]]] = {}
+
+    pub def register(mut self, name: str, callback: Callable[(str) -> Result[str, ProviderError]]) -> None:
+        """Install or replace the callback bound to a tool name."""
+        self._callbacks[name] = callback
+
+    pub def invoke(self, name: str, input: str) -> Result[str, Union[ProviderError, CapabilityDenied]]:
+        """Invoke the registered tool with the supplied input when its name is allowed."""
+        return _invoke_tool(name, input, self._callbacks)
+
+
+@provider_operation(model_invoke)
+def _invoke_model(
+    name: str, input: str, callbacks: dict[str, Callable[(str) -> Result[str, ProviderError]]],
+) -> Result[str, Union[ProviderError, CapabilityDenied]]:
+    """Dispatch a model only after authorization of its registered name."""
+    return _invoke(name, input, callbacks)
+
+
+@provider_operation(tool_invoke)
+def _invoke_tool(
+    name: str, input: str, callbacks: dict[str, Callable[(str) -> Result[str, ProviderError]]],
+) -> Result[str, Union[ProviderError, CapabilityDenied]]:
+    """Dispatch a tool only after authorization of its registered name."""
+    return _invoke(name, input, callbacks)
+
+
+def _invoke(
+    name: str, input: str, callbacks: dict[str, Callable[(str) -> Result[str, ProviderError]]],
+) -> Result[str, Union[ProviderError, CapabilityDenied]]:
+    """Select and call the registration for the authorized name."""
+    if name not in callbacks:
+        return Err(ProviderError(detail=f"no provider registered for {name}"))
+    return callbacks[name](input).map_err(_provider_failure)
+
+
+def _provider_failure(error: ProviderError) -> Union[ProviderError, CapabilityDenied]:
+    """Keep the original callback error alongside capability denials in the public result."""
+    return error

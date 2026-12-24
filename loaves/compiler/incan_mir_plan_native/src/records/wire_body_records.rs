@@ -13,7 +13,8 @@ use crate::records::prelude::{
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StoredConstant {
     Int(i64),
-    Float(f64),
+    /// IEEE-754 bits keep signed zeros and NaN payloads distinct in stored comparisons.
+    Float(u64),
     Bool(bool),
     Unit,
     Text(String),
@@ -26,7 +27,7 @@ pub(crate) enum StoredConstant {
 pub(crate) fn wire_stored_constant(value: &StoredConstant) -> Result<Wire, String> {
     Ok(match value {
         StoredConstant::Int(field0) => alternative(b"\x0b_`\x80p\xc6", vec![Wire::integer(*field0)]),
-        StoredConstant::Float(field0) => alternative(b"\x1ai<\x00\xc4\x0c", vec![Wire::float(*field0)]),
+        StoredConstant::Float(field0) => alternative(b"\x1ai<\x00\xc4\x0c", vec![Wire::float(f64::from_bits(*field0))]),
         StoredConstant::Bool(field0) => alternative(b"I\xf4\x11\xf0\xa1\xa7", vec![Wire::Boolean(*field0)]),
         StoredConstant::Unit => unit(b"NTY`\xf1\xbf"),
         StoredConstant::Text(field0) => alternative(b"q\x98\x8cM\x8e\x08", vec![Wire::Text(field0.clone())]),
@@ -56,7 +57,7 @@ fn read_stored_constant_alternative(
 ) -> Result<StoredConstant, String> {
     Ok(match identity {
         b"\x0b_`\x80p\xc6" if fields.len() == 1 => StoredConstant::Int(number(&fields[0].value)?),
-        b"\x1ai<\x00\xc4\x0c" if fields.len() == 1 => StoredConstant::Float(read_float(&fields[0].value)?),
+        b"\x1ai<\x00\xc4\x0c" if fields.len() == 1 => StoredConstant::Float(read_float(&fields[0].value)?.to_bits()),
         b"I\xf4\x11\xf0\xa1\xa7" if fields.len() == 1 => StoredConstant::Bool(boolean_value(&fields[0].value)?),
         b"NTY`\xf1\xbf" if fields.is_empty() => StoredConstant::Unit,
         b"q\x98\x8cM\x8e\x08" if fields.len() == 1 => StoredConstant::Text(text(&fields[0].value)?),
@@ -319,6 +320,7 @@ pub(crate) enum StoredRvalue {
     ClosureObject(StoredPlace),
     PlannedFunctionItem(String, StoredSpan),
     FrozenCollection(StoredType, Vec<StoredFrozenValue>),
+    OpenModel(String, Vec<StoredOperand>),
 }
 
 /// Project one `StoredRvalue` alternative onto its identity and positional payload.
@@ -396,6 +398,10 @@ pub(crate) fn wire_stored_rvalue(value: &StoredRvalue) -> Result<Wire, String> {
         StoredRvalue::FrozenCollection(field0, field1) => alternative(
             b"`ar\x85\xa4\xcb",
             vec![wire_stored_type(field0)?, list(field1, wire_stored_frozen_value)?],
+        ),
+        StoredRvalue::OpenModel(path, operands) => alternative(
+            b"j\xb5\xcb\xd4O)",
+            vec![Wire::Text(path.clone()), list(operands, wire_stored_operand)?],
         ),
     })
 }
@@ -500,6 +506,10 @@ fn read_stored_rvalue_alternative(
         b"`ar\x85\xa4\xcb" if fields.len() == 2 => StoredRvalue::FrozenCollection(
             read_stored_type(&fields[0].value, positions)?,
             read_list(&fields[1].value, |item0| read_stored_frozen_value(item0, positions))?,
+        ),
+        b"j\xb5\xcb\xd4O)" if fields.len() == 2 => StoredRvalue::OpenModel(
+            text(&fields[0].value)?,
+            read_list(&fields[1].value, |value| read_stored_operand(value, positions))?,
         ),
         _ => return Err("unknown or incomplete StoredRvalue alternative".to_owned()),
     })

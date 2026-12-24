@@ -11,6 +11,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.store import keys_with_prefix
+from benchmark_graph_frames import require_graph_read_budget
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
 from compiler_source_projection import SourceFamily
@@ -55,21 +56,42 @@ model FixtureRun:
 
 pub def test_a_moved_dependency_declaration_reaches_an_unchanged_program() -> Result[None, str]:
     """
-    A longer body in the path dependency moves the declaration the unchanged program calls; the program then prints
-    the edited text.
+    A longer body moves a declaration read by a checked owner and a callable whose body lives only in its
+    namespace. A separate comment moves one enum variant. The unchanged callers select the current declarations.
     """
     scratch = scratch_directory()?
-    app = path_dependency_fixture(scratch.path(), "greeting, other", "f\"{greeting()}; {other()}\"")?
+    root = scratch.path()
+    main = """from pub::pathlib import greeting, other
+from reader import read_moved
+
+def unchanged(text: str) -> str:
+    return text
+
+def main() -> None:
+    println(f"{greeting()}; {other()}; {read_moved(unchanged)}")
+"""
+    app = write_path_dependency(root, LIBRARY, main)?
+    reader = """from pub::pathlib import other
+
+pub def read_moved(convert: Callable[(str) -> str]) -> str:
+    return convert(other())
+"""
+    write(app.joinpath("src/reader.incn"), reader)?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    store = scratch.path().joinpath("store")
+    store = root.joinpath("store")
     cold = records_run(binary, app, store)?
-    assert cold.output == "from the library; unchanged\n", cold.output
-    edit_library(scratch.path(), "\"from the library\"", "\"from the edited library\"")?
+    assert cold.output == "from the library; unchanged; unchanged\n", cold.output
+    edit_library(root, "\"from the library\"", "\"from the edited library\"")?
     edited = records_run(binary, app, store)?
-    assert edited.output == "from the edited library; unchanged\n", edited.output
+    fresh_store = root.joinpath("fresh-store")
+    fresh = records_run(binary, app, fresh_store)?
+    assert edited.output == "from the edited library; unchanged; unchanged\n", edited.output
+    assert fresh.output == edited.output, fresh.output
     text = json_text(edited.report)?
     assert proof_count(edited.report, "body_evaluations")? >= 1, text
-    return stop_example_engine(binary, store)
+    stop_example_engine(binary, fresh_store)?
+    stop_example_engine(binary, store)?
+    return check_moved_path_enum_member(binary, root.joinpath("moved-variant"))
 
 
 pub def test_a_provider_move_withdraws_the_old_call_shape_and_rechecks_its_reader() -> Result[None, str]:
@@ -109,7 +131,7 @@ def verify_moved_provider_call_shape(binary: str, root: Path, warm: Path, fresh:
     lib = provider.joinpath("src/lib.incn")
     owner = read(lib)?
     store_module = provider.joinpath("src/store.incn")
-    write(lib, "pub from crate.store import value\n")?
+    write(lib, "pub from loaf.store import value\n")?
     write(store_module, FALLBACK_IMPORT + owner + INCOMPLETE_CENSUS)?
 
     trace = attempt_trace(root, "provider-move")?
@@ -118,7 +140,7 @@ def verify_moved_provider_call_shape(binary: str, root: Path, warm: Path, fresh:
     assert value_call_shape_modules(warm)? == ["store"], "the earlier provider did not publish the witness"
 
     write(provider.joinpath("src/store/pending.incn"), owner.replace(" + 3", " + 4"))?
-    write(store_module, FALLBACK_IMPORT + "pub from crate.store.pending import value\n" + INCOMPLETE_CENSUS)?
+    write(store_module, FALLBACK_IMPORT + "pub from loaf.store.pending import value\n" + INCOMPLETE_CENSUS)?
     edited = records_run(binary, app, warm, Some(trace))?
     assert value_call_shape_modules(warm)? == ["store/pending"], "the moved owner's old witness stayed selected"
     rechecked = rechecked_application_owners(
@@ -145,8 +167,9 @@ def value_call_shape_modules(store: Path) -> Result[list[str], str]:
 pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() -> Result[None, str]:
     """
     A longer body after the declaration a program calls leaves that declaration in place, so the program's checked
-    body is reused and the program prints what it printed before. An unchanged helper calling a dependency enum's
-    generated member also remains reusable when a different consumer module changes.
+    body is reused and the program prints what it printed before, reading only the frames its graph demands select.
+    An unchanged helper calling a dependency enum's generated member also remains reusable when a different consumer
+    module changes.
     """
     scratch = scratch_directory()?
     app = path_dependency_fixture(scratch.path(), "greeting", "greeting()")?
@@ -163,6 +186,12 @@ pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() 
         edited.report, trace, edited.pid, "run", physical, scratch.path().joinpath("lib"),
         {"greeting": "main", "other": "main"},
     )?
+    # The edit checks only the two provider bodies, lowers one demand into two Plan functions and bakes once.
+    counters = ["body_evaluations", "lowering_demand_evaluations", "plan_function_evaluations", "native_bakes"]
+    counts = [proof_count(edited.report, counter)? for counter in counters]
+    assert counts == [2, 1, 2, 1], f"dependency edit evaluations {counts:?}, expected [2, 1, 2, 1]"
+    # Every frame the edit reads, in the Bakery and the installation catalog, is one its graph demands select.
+    require_graph_read_budget(edited.report, store, "debug")?
     stop_example_engine(binary, store)?
     return check_generated_enum_member_after_edit(binary, scratch.path().joinpath("generated-enum"))
 
@@ -491,6 +520,24 @@ def write_path_dependency(root: Path, library_source: str, main_source: str) -> 
     return Ok(app)
 
 
+def check_moved_path_enum_member(binary: str, root: Path) -> Result[None, str]:
+    """Keep the same enum extent while moving one of the exported variants to a new package-record address."""
+    header = "pub enum Kind(int):\n    One = 1\n"
+    before = header + "    # a\n    Three = 3\n    # longer note\n"
+    after = header + "    # longer note\n    Three = 3\n    # a\n"
+    main = "from pub::pathlib import Kind\n\ndef main() -> None:\n    println(Kind.Three.value())\n"
+    app = write_path_dependency(root, before + LIBRARY, main)?
+    store = root.joinpath("store")
+    assert records_run(binary, app, store, profile="release")?.output == "3\n"
+    write(root.joinpath("lib/src/lib.incn"), after + LIBRARY)?
+    assert records_run(binary, app, store, profile="release")?.output == "3\n"
+    assert records_run(binary, app, store)?.output == "3\n"
+    repeat = records_run(binary, app, store)?
+    assert repeat.output == "3\n"
+    assert proof_count(repeat.report, "unit_evaluations")? == 0
+    return stop_example_engine(binary, store)
+
+
 def check_generated_enum_member_after_edit(binary: str, root: Path) -> Result[None, str]:
     """Keep the same provider layout witnesses across a consumer edit and replace the changed model's witness."""
     library = ("@derive(Clone, Eq)\npub enum Level(str):\n    Quiet = \"quiet\"\n    Loud = \"loud\"\n" + "\n\npub model Reading:\n    pub radix: int = 10\n")
@@ -583,7 +630,9 @@ def provider_layouts(trace: Path, before: Dict[str, int] = {}) -> Result[tuple[l
     return Ok((sorted(layouts), reads, reused))
 
 
-def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None) -> Result[FixtureRun, str]:
+def records_run(
+    binary: str, app: Path, store: Path, trace: Option[Path] = None, profile: str = "debug",
+) -> Result[FixtureRun, str]:
     """Run the program through the records engine with its report on the first line."""
     mut command = Command.new(binary)
     if let Some(directory) = trace:
@@ -591,7 +640,7 @@ def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None)
         command.env("INCAN_NATIVE_PLAN_REPORT", app.joinpath("native.plan").0)
     child = command
         .current_dir(app.0)
-        .args(["run", "src/main.incn", "--engine-report"])
+        .args(["run", "src/main.incn", "--engine-report", "--profile", profile])
         .env("INCAN_BAKERY", store.0)
         .stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
         .spawn()

@@ -1,0 +1,312 @@
+"""Engine records checks take the build route, generate no code and reuse the source projections they keep."""
+
+from rust::std::process import Command, Output, Stdio
+from rust::std::string import String as RustString
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from std.testing import fixture as test_fixture
+from files import parse_json, write
+from json_fields import required_int, required_text
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
+
+
+pub def test_records_engine_check_uses_the_build_route_without_codegen() -> Result[None, str]:
+    """
+    Records checks produce no native binary and resolve standard imports against the caller's selected sources. A
+    successful check keeps the source projections it prepared, so an unchanged check projects and reads no module and
+    an edit projects only the edited module, once (#4572), from the one read its capture made (#4575). A cold check
+    reads each module once: its capture admits the bytes its reach collection read (#4577). The compiler checks the
+    bytes the capture read from their staged copies, so an edit after the capture reaches neither the report nor its
+    record (#4578).
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("project")
+    io_result(project.mkdir(true, true))?
+    source = project.joinpath("main.incn")
+    write(project.joinpath("helper.incn"), "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
+    write(source, checked_census("Hello"))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("store")
+    trace = root.joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    checked = exercise_records_check(binary, source, store, project, trace)
+    if store.joinpath("CURRENT").is_file():
+        match stop_example_engine(binary, store):
+            Err(cleanup) =>
+                match checked:
+                    Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
+                    Ok(_) => return Err(cleanup)
+            Ok(_) => pass
+    checked?
+    return check_explicit_standard_sources(binary, root)
+
+
+def checked_census(greeting: str) -> str:
+    """An accepted census source that calls into its sibling module, greeting with `greeting`."""
+    return (
+        "# behavior: a model with typed fields, one with a default, checks beside a function\n# expect-accepted:\n\n"
+        + "from helper import shout\n\nmodel User:\n    name: str\n    age: int = 0\n    email: str\n\n"
+        + f"def greet(name: str) -> str:\n    return shout(\"{greeting}\")\n"
+    )
+
+
+def refused_census() -> str:
+    """A refused census source: a function declared to return int returns a str."""
+    return (
+        "# behavior: returning a str from a function declared to return int is refused\n"
+        + "# expect-diagnostic: INCAN-T0001\n\ndef foo() -> int:\n    return \"not an int\"\n"
+    )
+
+
+def exercise_records_check(binary: str, source: Path, store: Path, project: Path, trace: Path) -> Result[None, str]:
+    """
+    Run accepted checks of unchanged and edited sources, then one refused census check, while the caller owns engine
+    cleanup.
+
+    1. A cold check reads and projects each module once.
+    2. Two unchanged checks project and read no module.
+    3. Only the edited module is read and projected, once, then an unchanged check does nothing again.
+    4. An edit after a check's capture reaches neither its compiler nor its record.
+    5. A refused check still reports its diagnostic and generates no code.
+    """
+    # 1. The cold check reads and projects both modules once; capture admits the reach collection's read (#4577).
+    helper = project.joinpath("helper.incn")
+    wait_past_ticks([source, helper])?
+    accepted_check(binary, source, store, project, trace)?
+    cold = observed_module_sources(trace)?
+    for name in ["main.incn", "helper.incn"]:
+        assert cold.projections.get(name, 0) == 1, f"the cold check projected {name} {cold.projections.get(name, 0)} times"
+        assert cold.reads.get(name, 0) == 1, f"the cold check read {name} {cold.reads.get(name, 0)} times"
+
+    # 2. Unchanged checks carry the projections the cold check published.
+    for repeat in range(2):
+        accepted_check(binary, source, store, project, trace)?
+        unchanged = observed_module_sources(trace)?
+        assert unchanged.projections == cold.projections, f"unchanged check {repeat + 1} projected {unchanged.projections}"
+        assert unchanged.reads == cold.reads, f"unchanged check {repeat + 1} read modules {unchanged.reads}"
+
+    # 3. Only the edited module is read and projected, and only by the check that first sees the edit.
+    write(source, checked_census("Hi"))?
+    wait_past_ticks([source])?
+    accepted_check(binary, source, store, project, trace)?
+    edited = observed_module_sources(trace)?
+    assert edited.projections.get("main.incn", 0) == 2 and edited.projections.get("helper.incn", 0) == 1, (
+        f"the edit check projected {edited.projections}"
+    )
+    # The capture's one read of the edited module serves the check's source ledger and projection too (#4575).
+    edited_reads = edited.reads.get("main.incn", 0)
+    assert edited_reads == cold.reads.get("main.incn", 0) + 1, f"the edit check read {edited.reads}"
+    assert edited.reads.get("helper.incn", 0) == cold.reads.get("helper.incn", 0), f"the edit check read {edited.reads}"
+    accepted_check(binary, source, store, project, trace)?
+    settled = observed_module_sources(trace)?
+    assert settled.projections == edited.projections and settled.reads == edited.reads, "a check after the edit reprojected"
+
+    # 4. The compiler checks the captured bytes from their staged copies (#4578).
+    check_across_an_edit(binary, source, store, project, trace)?
+
+    # 5. A refused census check reports its diagnostic and generates no code.
+    write(source, refused_census())?
+    refused = records_check(binary, source, store, trace)?
+    report = RustString.from_utf8(refused.stdout).map_err((error) => str(error))?
+    assert refused.status.code() == Some(1i32) and "INCAN-T0001" in str(report) and refused.stderr == b""
+    assert not project.joinpath("target/incan/debug/bin").exists(), "refused records check generated code"
+    return Ok(None)
+
+
+def accepted_report() -> bytes:
+    """The JSON report of an accepted check."""
+    return b"{\x0a  \"schema_version\": 2,\x0a  \"ok\": true,\x0a  \"diagnostics\": []\x0a}\x0a"
+
+
+def accepted_check(binary: str, source: Path, store: Path, project: Path, trace: Path) -> Result[None, str]:
+    """Check `source` through the engine and require an accepted report and no native binary directory."""
+    accepted = records_check(binary, source, store, trace)?
+    assert accepted.status.success() and accepted.stdout == accepted_report() and accepted.stderr == b"", (
+        "a check was not accepted"
+    )
+    assert not project.joinpath("target/incan/debug/bin").exists(), "records check generated a native binary directory"
+    return Ok(None)
+
+
+def check_across_an_edit(binary: str, source: Path, store: Path, project: Path, trace: Path) -> Result[None, str]:
+    """
+    Hold a check of new accepted bytes once it has captured them, refuse the module meanwhile, then resume it.
+
+    1. The settlement holds after announcing its capture; the module is edited before its compiler starts.
+    2. Restore the captured bytes and check them again, which replays the held check's record.
+    3. The held check reported on the captured bytes, its compiler read the module's staged copy and never the file,
+       and its record accepts the captured bytes.
+    """
+    # 1. The arming file holds the first settlement that reaches the capture announcement.
+    write(source, checked_census("Hey"))?
+    wait_past_ticks([source])?
+    before = observed_module_sources(trace)?
+    held = held_check(binary, source, store, trace, refused_census())?
+    after = observed_module_sources(trace)?
+
+    # 2. The captured bytes again: the held check's record answers for them.
+    write(source, checked_census("Hey"))?
+    wait_past_ticks([source])?
+    replayed = records_check(binary, source, store, trace)?
+
+    # 3. One message carries every measurement, so a failure shows the whole consequence of a misread.
+    opened = after.authored.get("main.incn", 0) - before.authored.get("main.incn", 0)
+    staged = after.captured.get("main.incn", 0) - before.captured.get("main.incn", 0)
+    facts = (
+        f"held report {lossy(held.stdout)}; compiler opened main.incn {opened} times and read {staged} staged "
+        + f"copies; replayed report {lossy(replayed.stdout)}"
+    )
+    assert held.stdout == accepted_report(), f"the held check reported on bytes written after its capture: {facts}"
+    assert opened == 0 and staged > 0, f"the held check's compiler read the module instead of its capture: {facts}"
+    assert replayed.status.success() and replayed.stdout == accepted_report(), (
+        f"the held check's record does not describe its captured bytes: {facts}"
+    )
+    assert not project.joinpath("target/incan/debug/bin").exists(), "records check generated a native binary directory"
+    return Ok(None)
+
+
+def held_check(binary: str, source: Path, store: Path, trace: Path, edited: str) -> Result[Output, str]:
+    """
+    Check `source` with the fault switch armed to hold the settlement once it has announced its capture, write
+    `edited` to `source` while it holds, then resume it and return the check's output.
+    """
+    armed = fault_switch(trace)
+    write(armed, "pause captured")?
+    marker = Path(f"{armed.0}.paused")
+    mut command = records_check_command(binary, source, store, trace)
+    command.stdout(Stdio.piped()).stderr(Stdio.piped())
+    mut held = command.spawn().map_err((error) => str(error))?
+    mut paused = false
+    for _poll in range(15000):
+        if marker.is_file():
+            paused = true
+            break
+        if held.try_wait().map_err((error) => str(error))? is not None:
+            break
+        sleep(Duration.from_millis(2))
+    if paused:
+        write(source, edited)?
+        io_result(marker.unlink())?
+    else:
+        _ = held.kill()
+    outcome = held.wait_with_output().map_err((error) => str(error))?
+    assert paused, "the check never held after its capture"
+    return Ok(outcome)
+
+
+def lossy(output: bytes) -> str:
+    """Process output as text for a failure message, with invalid UTF-8 replaced."""
+    return str(RustString.from_utf8_lossy(output).into_owned())
+
+
+def fault_switch(trace: Path) -> Path:
+    """The engine fault switch's arming file for this fixture, beside its trace directory and absent until armed."""
+    return Path(f"{trace.0}.fault")
+
+
+def records_check(binary: str, source: Path, store: Path, trace: Path) -> Result[Output, str]:
+    """Run one JSON-format engine check of `source` against `store`, tracing the engine's work into `trace`."""
+    return records_check_command(binary, source, store, trace).output().map_err((error) => str(error))
+
+
+def records_check_command(binary: str, source: Path, store: Path, trace: Path) -> Command:
+    """
+    A JSON-format engine check of `source` against `store` that traces into `trace`. Every check names the fixture's
+    fault switch, so the engine the first check starts reads it; nothing happens until a step arms it.
+    """
+    mut command = Command.new(binary)
+    command.arg("check").arg(source.0).arg("--format").arg("json")
+    command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    command.env("INCAN_ENGINE_INTERNAL_FAULT", fault_switch(trace).0)
+    return command
+
+
+model ModuleSources:
+    """
+    Each fixture module's physical source projections and file reads in the engine trace so far, and how often the
+    compiler opened each module file or read its captured copy.
+    """
+
+    projections: Dict[str, int] = {}
+    reads: Dict[str, int] = {}
+    authored: Dict[str, int] = {}
+    captured: Dict[str, int] = {}
+
+
+def observed_module_sources(trace: Path) -> Result[ModuleSources, str]:
+    """Count the `project` fixture's module projections, file reads and compiler source reads traced so far."""
+    mut observed = ModuleSources()
+    for entry in io_result(trace.iterdir())?:
+        if not entry.name().endswith(".jsonl"):
+            continue
+        engine = entry.name().startswith("engine-oven-")
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
+            if "incan_driver::read_" in line:
+                count_compiler_read(observed, parse_json(line)?)?
+                continue
+            if not engine or line == "" or ("source-projection" not in line and "file_read" not in line):
+                continue
+            event = parse_json(line)?
+            key = required_text(event, "key")?
+            if key.startswith("source-projection\t"):
+                module = key.split("\t")[-1]
+                observed.projections[module] = observed.projections.get(module, 0) + 1
+            elif required_text(event, "operation")? == "file_read" and "/project/" in key and key.endswith(".incn"):
+                module = key.split("/")[-1]
+                observed.reads[module] = observed.reads.get(module, 0) + required_int(event, "calls")?
+    return Ok(observed)
+
+
+def count_compiler_read(mut observed: BorrowedMut[ModuleSources], event: JsonValue) -> Result[None, str]:
+    """Count one compiler span that opened a fixture module file or read the module's captured copy."""
+    if required_text(event, "kind")? != "begin":
+        return Ok(None)
+    if let Some(fields) = event.get("fields"):
+        input = required_text(fields, "input")?
+        if "/project/" not in input or not input.endswith(".incn"):
+            return Ok(None)
+        module = input.split("/")[-1]
+        reader = required_text(event, "function")?
+        if reader == "incan_driver::read_authored_source":
+            observed.authored[module] = observed.authored.get(module, 0) + 1
+        elif reader == "incan_driver::read_captured_source":
+            observed.captured[module] = observed.captured.get(module, 0) + 1
+    return Ok(None)
+
+
+def check_explicit_standard_sources(binary: str, root: Path) -> Result[None, str]:
+    """An explicit empty standard source root supplies no standard packages to a records check."""
+    standard = root.joinpath("empty-standard")
+    io_result(standard.mkdir(true, true))?
+    source = root.joinpath("use_fs.incn")
+    write(source, "from std.fs import Path\n\ndef main() -> None:\n    println(Path(\".\").0)\n")?
+    store = root.joinpath("override-store")
+    result = Command
+        .new(binary)
+        .arg("check")
+        .arg(source.0)
+        .arg("--format")
+        .arg("json")
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_STDLIB", standard.0)
+        .output()
+        .map_err((error) => str(error))?
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    report = RustString.from_utf8(result.stdout).map_err((error) => str(error))?
+    assert result.status.code() == Some(1i32) and "Unknown stdlib module `std.fs`" in str(report), str(report)
+    return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

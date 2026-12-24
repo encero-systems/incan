@@ -38,6 +38,17 @@ pub struct AccessMode<T> {
     pub underlying: T,
 }
 
+/// What the values of one nominal declaration store, as the declaration's own module answers it. A reader takes this
+/// answer instead of the stored types, which can be private to that module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredBorrows {
+    /// Whether every value holds a borrow, whatever its type arguments are.
+    pub holds: bool,
+    /// Positions of the type arguments whose values it stores: with a view type there, the value holds a borrow too.
+    pub arguments: Vec<u32>,
+}
+
 /// One retained source relationship, resolved to a slot and canonical stored-field identities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,7 +324,6 @@ pub(crate) fn result_expression_type(
     contract: Option<&CheckedOwnershipContract>,
     result: &crate::symbols::ResolvedType,
 ) -> Result<crate::symbols::ResolvedType, &'static str> {
-    use crate::symbols::ResolvedType;
     if let Some(mode) = owned_result(contract)? {
         return Ok(mode.underlying.clone());
     }

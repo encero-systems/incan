@@ -1,0 +1,140 @@
+"""The compiler inputs, link tools and receipts shared by both governed compiler routes."""
+
+from rust::std::env::consts import OS
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from std.tempfile import NamedTemporaryFile
+from apple_sdk import sdk_root
+from apple_sdk_receipt import SdkReceipt
+from compiler_facts import SIGNATURE_CELLS
+from core_process import CompilerOutput
+from files import json_text
+from macro_grant_receipt import MacroGrantPaths
+from publication import place, publish_binary
+from pub::incan_platform.error_text import io_result
+from rust_macro_files import macro_sdk_receipt
+from rust_macro_inputs import MacroArtifacts, macro_source_reach
+from rust_target import decoded, run_text
+from target_selection import build_host
+from toolchain import Toolchain
+from unit_freshness import fingerprint
+
+
+pub def write_macro_receipt(
+    destination: Option[Path], artifacts: MacroArtifacts, unit: str, compiler: str, arguments: list[str],
+    result: CompilerOutput, paths: Option[MacroGrantPaths] = None, sdk_receipt: Option[SdkReceipt] = None,
+) -> Result[None, str]:
+    """Record the parent's mode selection and successful governed process with the outputs it produced."""
+    if let Some(path) = destination:
+        if result.terminal.succeeded():
+            mut fields = {
+                "schema": JsonValue.string("incan.oven.macro-compiler/1"),
+                "unit": JsonValue.string(unit),
+                "compiler": JsonValue.string(compiler),
+                "invocation": JsonValue.string(fingerprint([compiler] + arguments)?),
+                "diagnostics": JsonValue.string(fingerprint([decoded(result.stderr)])?),
+                "mode": JsonValue.string(artifacts.authority.mode.value()),
+                "macros": JsonValue.array([JsonValue.string(item) for item in artifacts.digests]),
+                "policy": JsonValue.array([JsonValue.string(item) for item in artifacts.authority.sources]),
+                "terminal": JsonValue.string(result.terminal.describe()),
+            }
+            if let Some(receipt) = result.containment:
+                anchors = match paths:
+                    Some(selected) => selected
+                    None => return Err("governed receipt has no selected path anchors")
+                fields["compiler"] = JsonValue.string(anchors.reference(compiler))
+                fields["policy"] = anchors.references(artifacts.authority.sources)
+                fields["pid"] = JsonValue.int(receipt.pid)
+                fields["mechanism"] = JsonValue.string(receipt.mechanism)
+                fields["channels"] = JsonValue.array([JsonValue.string(name) for name in ["stdin", "stdout", "stderr"]])
+                fields["read"] = anchors.references(receipt.grant.read)
+                fields["directories"] = anchors.references(receipt.grant.directories)
+                fields["write"] = anchors.references(receipt.grant.write)
+                fields["execute"] = anchors.references(receipt.grant.execute)
+            if let Some(selected) = sdk_receipt:
+                evidence = macro_sdk_receipt(path)
+                bytes = selected.encode()?
+                digest = hexlify(sha256.digest(bytes))
+                publish_binary(evidence, bytes)?
+                fields["sdk"] = JsonValue.string(evidence.name())
+                fields["sdk_digest"] = JsonValue.string(digest)
+            staged = io_result(NamedTemporaryFile.try_new_with(".macro-receipt-", "", Some(path.parent())))?
+            io_result(staged.path().write_text(json_text(JsonValue.object(fields))?, "utf-8", "strict", None))?
+            place(staged.path(), path)?
+    return Ok(None)
+
+
+pub def selected_reads(
+    project: Path, arguments: list[str], externs: list[str], environment: Dict[str, str], toolchain: Toolchain,
+) -> Result[list[str], str]:
+    """Collect exact source and native input paths plus the selected compiler's host runtime."""
+    mut reads = [toolchain.sysroot] + externs + macro_source_reach(project, arguments)?
+    cells = Path(toolchain.driver).parent().parent().joinpath("loaves").joinpath(SIGNATURE_CELLS)
+    if cells.is_file():
+        reads.append(cells.0)
+    out = environment.get("OUT_DIR", "")
+    if out != "" and Path(out).is_dir():
+        reads.append(out)
+    mut system = ["/usr/lib", "/dev/null", "/dev/urandom"]
+    if OS == "macos":
+        system.extend(["/System/Library"])
+    elif OS == "linux":
+        system.extend(["/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"])
+    reads.extend([path for path in system if Path(path).exists()])
+    return Ok(sorted(reads))
+
+
+pub def link_tool_libraries(programs: list[str]) -> list[str]:
+    """Resolve the selected link tools' bundled runtime files before fixing the child's grant."""
+    if OS == "macos":
+        paths = [Path(program).parent().parent().joinpath("lib") for program in programs]
+        return sorted(list(set([path.0 for path in paths if path.is_dir()])))
+    if OS == "linux":
+        # GCC's collect2 passes its own plugin to ld even for a link of regular native objects.
+        plugins = [
+            Path(program).parent().joinpath("liblto_plugin.so") for program in programs
+            if Path(program).name() == "collect2"
+        ]
+        return sorted(list(set([path.0 for path in plugins if path.is_file()])))
+    return []
+
+
+pub def macro_host_linker(sysroot: str) -> Result[tuple[list[str], list[str]], str]:
+    """Select the host linker programs and the exact code generation options that name them."""
+    if OS == "macos":
+        sdk = sdk_root(sysroot)?
+        settings = [("SDKROOT", sdk)]
+        cc = run_text("/usr/bin/xcrun", ["--sdk", "macosx", "--find", "cc"], settings)?.strip()
+        ld = run_text(cc, ["-print-prog-name=ld"], settings)?.strip()
+        if not cc.startswith("/") or not ld.startswith("/") or not Path(cc).is_file() or not Path(ld).is_file():
+            return Err("cannot select the macOS link executables for the governed compiler")
+        return Ok(([cc, ld], [f"-Clinker={cc}", f"-Clink-arg=--ld-path={ld}"]))
+    if OS == "linux":
+        cc = "/usr/bin/cc"
+        if not Path(cc).is_file():
+            return Err("cannot select the Linux C linker driver for the governed compiler")
+        mut executables = [cc]
+        for tool in ["collect2", "ld"]:
+            reported = run_text(cc, [f"-print-prog-name={tool}"], [("PATH", "/usr/bin:/bin")])?.strip()
+            path = match reported.startswith("/"):
+                true => reported
+                false => "/usr/bin/" + reported
+            if Path(path).is_file():
+                executables.append(path)
+        executables.extend(self_contained_linker(sysroot))
+        return Ok((executables, [f"-Clinker={cc}"]))
+    return Ok(([], []))
+
+
+def self_contained_linker(sysroot: str) -> list[str]:
+    """
+    Name the selected sysroot's lld files that rustc's default Linux link runs, when the sysroot ships them.
+
+    rustc passes `-B <sysroot>/lib/rustlib/<host>/bin/gcc-ld -fuse-ld=lld`, so collect2 starts the `gcc-ld/ld.lld`
+    wrapper and the wrapper starts `rust-lld`. Each is granted as its exact file, never as its directory.
+    """
+    tools = Path(sysroot).joinpath(f"lib/rustlib/{build_host()}/bin")
+    linkers = [tools.joinpath("gcc-ld").joinpath("ld.lld"), tools.joinpath("rust-lld")]
+    return [linker.0 for linker in linkers if linker.is_file()]

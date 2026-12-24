@@ -1,16 +1,80 @@
 """Check store write preconditions and discard frames the selected view already holds."""
 
 from rust::std::rc import Rc
-from crate.store import Lookup, Snapshot, lookup, read_frame
-from crate.store.codec import EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_VALUE, Write, matches_value_frame
-from crate.store.files import StoreError, failure
-from crate.store.failure_kind import StoreFailure
-from crate.store.index import Location
-from crate.store.segment_reads import begin_segment_reads, end_segment_reads
-from crate.store.view_layers import visible_entries_for_keys
+from loaf.store import Lookup, Snapshot, Transaction, read_frame
+from loaf.store.codec import (
+    EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write,
+    binding_revision, matches_value_frame,
+)
+from std.primitives.views import MappedView
+from loaf.store.files import StoreError, failure
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.history import current_revision
+from loaf.store.index import Location
+from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+from loaf.store.view_layers import layer_name, visible_entries_for_keys, visible_location
 
 
-pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
+pub model ViewComparison:
+    """The effective logical and physical bases of a grouped publication to one view."""
+
+    physical: Option[str] = None
+    logical: Option[int] = None
+    incompatible: bool = false
+
+    pub def include(mut self, physical: Option[str], logical: Option[int]) -> None:
+        """A logical comparison supersedes the physical comparison of the same transaction."""
+        if let Some(revision) = logical:
+            if self.logical is not None and self.logical != Some(revision):
+                self.incompatible = true
+            self.logical = Some(revision)
+        elif let Some(index) = physical:
+            if self.physical is not None and self.physical != Some(index):
+                self.incompatible = true
+            self.physical = Some(index)
+
+    pub def moved(self, selected: Snapshot) -> bool:
+        """Check every kind of requested base against the same current selection."""
+        if self.incompatible:
+            return true
+        if let Some(index) = self.physical:
+            if index != selected.index:
+                return true
+        if let Some(revision) = self.logical:
+            return revision != current_revision(selected)
+        return false
+
+
+pub model PendingWrites:
+    """Changed writes and the previous live frame revision of each observed key."""
+
+    pub writes: list[Rc[Write]] = []
+    pub before: Dict[str, str] = {}
+    pub removes_bindings: bool = false
+
+    pub def include(mut self, write: Rc[Write]) -> None:
+        """Track frame-free removals once so ordinary segment writes keep their existing staging path."""
+        self.removes_bindings = self.removes_bindings or write.as_ref().kind == KIND_REMOVE
+        self.writes.append(write)
+
+    pub def remember(mut self, key: str, previous: Option[Location]) -> None:
+        """Reuse the lookup's authenticated location for the journal's preceding revision."""
+        if let Some(location) = previous:
+            if not location.tombstone:
+                self.before[key] = binding_revision(key, location)
+
+
+pub def stage_remove_binding(mut transaction: Transaction, key: str) -> Result[None, StoreError]:
+    """Withdraw a standalone binding without writing a tombstone or exposing an inherited value."""
+    if layer_name(transaction.view) != transaction.view:
+        return Err(failure(StoreFailure.Format, key, "a layered view must mask a removed binding"))
+    transaction.writes.append(Rc.new[Write](Write.create(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY)))
+    return Ok(None)
+
+
+pub def pending_writes(
+    latest: Snapshot, writes: list[Rc[Write]], observed: Borrowed[set[str]],
+) -> Result[PendingWrites, StoreError]:
     """
     The writes not already committed in `latest`, after checking each one's precondition.
 
@@ -18,68 +82,132 @@ pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list
     meets its own key's damage as its precondition says.
     """
     begin_segment_reads()
-    result = select_writes(latest, writes)
+    result = select_writes(latest, writes, observed)
     end_segment_reads()
     return result
 
 
-def select_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
-    """Compare every staged write while the batch shares the segment mappings it opens."""
-    mut located: Dict[str, Location] = {}
-    match visible_entries_for_keys(latest, [write.as_ref().key for write in writes]):
-        Err(_) => return pending_each(latest, writes)
+def select_writes(
+    latest: Snapshot, writes: list[Rc[Write]], observed: Borrowed[set[str]],
+) -> Result[PendingWrites, StoreError]:
+    """Resolve staged order before comparing the one binding shared by each key's operations."""
+    mut groups, positions = group_writes(writes)
+    match visible_entries_for_keys(latest, [group.last.as_ref().key for group in groups]):
+        Err(_) => return pending_each(latest, groups, observed)
         Ok(found) =>
             for entry in found:
-                match entry.location:
-                    Some(location) => located[entry.key] = location
-                    None => pass
-    mut remaining: list[Rc[Write]] = []
-    for staged in writes:
-        let write: Borrowed[Write] = staged.as_ref()
-        mut found: Result[Lookup, StoreError] = Ok(Lookup.Absent)
-        if write.key in located:
-            location = located[write.key]
-            # An unconditional identical put leaves the authenticated index untouched. Repair expectations still
-            # inspect the actual frame so a write of the same value can replace damaged storage.
-            if write.expect == EXPECT_ANY and matches_value_frame(write, location)?:
-                continue
-            found = read_frame(latest.root, write.key, location)
-        if kept(write, found)?:
-            remaining.append(staged.clone())
+                groups[positions[entry.key]].previous = entry.location
+    mut remaining = PendingWrites()
+    for group in groups:
+        select_group(latest, group, Ok(group.previous), observed, remaining)?
     return Ok(remaining)
 
 
-def pending_each(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
-    """The writes not already committed in `latest`, each key looked up on its own."""
-    mut remaining: list[Rc[Write]] = []
-    for staged in writes:
-        let write: Borrowed[Write] = staged.as_ref()
-        if kept(write, lookup(latest, write.key))?:
-            remaining.append(staged.clone())
+def pending_each(
+    latest: Snapshot, groups: list[WriteGroup], observed: Borrowed[set[str]],
+) -> Result[PendingWrites, StoreError]:
+    """Identify the exact damaged keys when the batch index walk cannot complete."""
+    mut remaining = PendingWrites()
+    for group in groups:
+        previous = visible_location(latest, group.last.as_ref().key)
+        select_group(latest, group, previous, observed, remaining)?
     return Ok(remaining)
 
 
-def kept(write: Borrowed[Write], found: Result[Lookup, StoreError]) -> Result[bool, StoreError]:
-    """Whether `write` stays pending given its key's lookup, refusing it when its precondition no longer holds."""
+model WriteGroup:
+    """The last operation and the earlier conditional operations on one staged key."""
+
+    last: Rc[Write]
+    guards: list[Rc[Write]] = []
+    previous: Option[Location] = None
+
+
+def group_writes(writes: Borrowed[list[Rc[Write]]]) -> tuple[list[WriteGroup], dict[str, int]]:
+    """Keep one candidate per key and pass the same key index to the binding lookup."""
+    mut positions: dict[str, int] = {}
+    mut groups: list[WriteGroup] = []
+    for staged in writes:
+        key = staged.as_ref().key
+        if let Some(position) = positions.get(key):
+            if groups[position].last.as_ref().expect != EXPECT_ANY:
+                groups[position].guards.append(groups[position].last.clone())
+            groups[position].last = staged.clone()
+        else:
+            positions[key] = len(groups)
+            groups.append(WriteGroup(last=staged.clone()))
+    return (groups, positions)
+
+
+def select_group(
+    latest: Snapshot, group: Borrowed[WriteGroup], prior: Result[Option[Location], StoreError],
+    observed: Borrowed[set[str]], mut remaining: PendingWrites,
+) -> Result[None, StoreError]:
+    """Check all attempted guards and stage the effective write only if it changes the binding."""
+    write = group.last.as_ref()
+    previous = match prior:
+        Ok(location) => location
+        Err(error) =>
+            if write.key in observed or not repairs_group(group, error.kind):
+                return Err(error)
+            remaining.include(group.last)
+            return Ok(None)
+    mut found: Result[Lookup, StoreError] = Ok(Lookup.Absent)
+    if let Some(location) = previous:
+        if write.kind == KIND_REMOVE and len(group.guards) == 0 and write.expect == EXPECT_ANY:
+            if write.key in observed:
+                remaining.remember(write.key, previous)
+            remaining.include(group.last)
+            return Ok(None)
+        if len(group.guards) == 0 and write.expect == EXPECT_ANY and matches_value_frame(write, location)?:
+            return Ok(None)
+        found = read_frame(latest.root, write.key, location)
+    if kept(group, found)?:
+        if write.key in observed:
+            remaining.remember(write.key, previous)
+        remaining.include(group.last)
+    return Ok(None)
+
+
+def repairs_group(group: Borrowed[WriteGroup], kind: StoreFailure) -> bool:
+    """Every remaining precondition must authorize replacing an unreadable binding."""
+    allowed = [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR]
+    if kind != StoreFailure.Integrity or group.last.as_ref().expect not in allowed:
+        return false
+    for guard in group.guards:
+        if guard.as_ref().expect not in allowed:
+            return false
+    return true
+
+
+def kept(group: Borrowed[WriteGroup], found: Result[Lookup, StoreError]) -> Result[bool, StoreError]:
+    """Apply the group's preconditions and report whether the final write changes the selected binding."""
     match found:
         Err(error) =>
-            if write.expect not in [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR] or error.kind != StoreFailure.Integrity:
+            if not repairs_group(group, error.kind):
                 return Err(error)
             return Ok(true)
-        Ok(outcome) => return needed(write, outcome)
+        Ok(outcome) =>
+            for guard in group.guards:
+                _ = needed(guard.as_ref(), outcome)?
+            return needed(group.last.as_ref(), outcome)
 
 
-def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
+def needed(write: Borrowed[Write], found: Borrowed[Lookup]) -> Result[bool, StoreError]:
     """Whether `write` changes what is committed, refusing it when its precondition no longer holds."""
     match found:
         Lookup.Found(value) =>
             if (
-                write.kind == KIND_VALUE and value.len() == len(write.value)
-                and value.view.0.as_bytes().starts_with(write.value.as_slice())
+                write.kind == KIND_VALUE and value.len() == write.payload_length()
+                and matches_payload(write, value.view)
             ):
                 return Ok(false)
             if write.expect not in [EXPECT_ANY, EXPECT_REPAIR]:
                 return Err(failure(StoreFailure.Conflict, write.key, "another value was committed under this key"))
             return Ok(true)
-        Lookup.Deleted => return Ok(write.kind == KIND_VALUE)
+        Lookup.Deleted => return Ok(write.kind == KIND_VALUE or write.kind == KIND_REMOVE)
         Lookup.Absent => return Ok(write.kind == KIND_VALUE)
+
+
+pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> bool:
+    """Compare equally sized staged and selected payloads in place."""
+    return write.matches_payload(selected)

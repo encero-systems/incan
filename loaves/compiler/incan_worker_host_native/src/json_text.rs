@@ -82,6 +82,17 @@ pub(crate) fn require_text(document: &Value, name: &str) -> Result<String, Strin
     }
 }
 
+/// Read a string from a legacy worker document with its wire-format error spelling.
+pub(crate) fn required_text(document: &Value, name: &str) -> Result<String, String> {
+    match document.get(name) {
+        Some(value) => value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("`{name}` must be text")),
+        None => Err(format!("missing `{name}`")),
+    }
+}
+
 /// The string field `name`, when the document has one.
 pub(crate) fn text(document: &Value, name: &str) -> Option<String> {
     document.get(name).and_then(Value::as_str).map(str::to_owned)

@@ -14,14 +14,18 @@ from compiler_body_fallbacks import (
 from compiler_body_keys import body_key
 from compiler_body_values import NamespacePlanDemand
 from compiler_executable_scopes import ExecutableScopeInputs
-from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_key, root
+from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys, root
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_plan_reads import PlanReads
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs, prepared_product_request
 from compiler_source_projection import SourceProjection, scope_key, signature_scope_key
-from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
+from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_provider_keys
 from unit import UnitDescription, dependency_source_roots
+from rust::incan_semantics_core import decode_checked_declaration_identity
+
+# The most checker-record fallbacks a refused lowering event names; the rest are counted.
+const NAMED_FALLBACKS: int = 5
 
 
 pub model LoweringBody:
@@ -57,6 +61,7 @@ pub def add_fresh_lowering_witnesses(
     orders: Borrowed[LoweringOrders],
     scopes: Borrowed[ExecutableScopeInputs],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
+    documentation: Borrowed[Dict[str, list[RecordKey]]],
 ) -> Result[None, str]:
     """Read the current checker outputs and collect the exact inputs each fresh lowering owner consumed."""
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
@@ -72,16 +77,14 @@ pub def add_fresh_lowering_witnesses(
             signatures.append(feature.key)
         for dependency in value.dependency_reads:
             signatures.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
-            if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
-                signatures.append(key)
-            match dependency_span_key(projections, dependency, editable_packages)?:
-                Some(key) => signatures.append(key)
-                None => pass
+            signatures.extend(dependency_provider_keys(provider_shapes, origin, dependency)?)
+            signatures.extend(dependency_span_keys(projections, dependency, editable_packages)?)
             match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>
                     signatures.append(key)
                     signatures.append(signature_scope_key(key))
                 None => pass
+        signatures.extend(documentation.get(value.identity, []))
         if value.identity not in scopes.owners:
             return Err("graph-eligible Body IR has no authenticated owner header")
         header = scopes.owners[value.identity]
@@ -127,7 +130,7 @@ pub def lowering_event_source(
         if identity in namespace_demands:
             demand = namespace_demands[identity]
             reads, order = source.retained_namespace_plan(
-                orders, selected, cutoff, demand.module, demand.key, plan_reads,
+                orders, selected, cutoff, demand.module, demand.key, demand.namespace_digest, plan_reads,
             )?
             return Ok(Some(LoweringEventSource(identity=identity, module=demand.module, order=order, body_reads=reads)))
         match source.retained_member_product(orders, selected, cutoff, unit, origin, event)?:
@@ -167,11 +170,45 @@ pub def body_value(
     fallbacks: list[CompiledBodyFallback],
     identity: str,
 ) -> Result[LoweringBody, str]:
-    """Authenticate one lowering event against graph-eligible Body IR, retaining an exact checker fallback reason."""
+    """
+    Authenticate one lowering event against graph-eligible Body IR, retaining an exact checker fallback reason. The
+    refusal counts the eligible owners instead of naming them, and names the fallbacks of the owner's declaration
+    first, so that it stays short enough for a trace line.
+    """
     if identity in values:
         return Ok(values[identity])
-    available = sorted([symbol for symbol in values.keys()])
-    reasons = "; ".join(fallback_reasons(fallbacks))
-    return Err(
-        f"lowering output owner {identity} is absent from graph-eligible Body IR: {available}; checker-record fallbacks: {reasons}",
-    )
+    absent = f"lowering output owner {identity} is absent from the {len(values)} owners with graph-eligible Body IR"
+    return Err(f"{absent}; {len(fallbacks)} checker-record fallbacks: {named_fallbacks(fallbacks, identity)}")
+
+
+def named_fallbacks(fallbacks: list[CompiledBodyFallback], identity: str) -> str:
+    """
+    Name the fallbacks of the declaration an event identity names, then the others in order, at most NAMED_FALLBACKS
+    of them, and count the rest.
+    """
+    name = match decode_checked_declaration_identity(identity):
+        Ok(Some(selected)) => selected.declaration_name
+        _ => ""
+
+    reasons = fallback_reasons(fallbacks)
+    mut own: list[str] = []
+    mut others: list[str] = []
+    for index, fallback in enumerate(fallbacks):
+        if names_declaration(fallback, identity, name):
+            own.append(reasons[index])
+        else:
+            others.append(reasons[index])
+    ordered = own + others
+    mut named = "; ".join(ordered[:NAMED_FALLBACKS])
+    if len(ordered) > NAMED_FALLBACKS:
+        named += f"; and {len(ordered) - NAMED_FALLBACKS} more"
+    return named
+
+
+def names_declaration(fallback: CompiledBodyFallback, identity: str, name: str) -> bool:
+    """Whether a fallback belongs to the declaration an event names, by its identity or by the declaration's name."""
+    if name != "" and fallback.name == name:
+        return true
+    match fallback.identity:
+        Some(held) => return held == identity
+        None => return false

@@ -1,17 +1,19 @@
 //! Resolve complete checked carrier and collection types against one retained native layout context.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::types::collections::{CollectionTypeId, as_str as collection_name, from_str as collection_type};
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
+use incan_lang::lang::{callables, derives::DeriveId};
 use incan_mir_plan_native::{
     Carrier, EnumDeclaration, ListLeaf, PlanType, TupleElement, carrier_index, carrier_position, is_carrier_index,
     tuple_element_type,
 };
 use incan_semantics_core::body_ir::{EnumDeclaration as SourceEnumDeclaration, NominalDeclaration};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanType, RuntimeBuiltinType, SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType, MUTABLE_CALLABLE_STORAGE,
+    OPTIONAL_CALLABLE_INPUT, RuntimeBuiltinType, SemanticSourceTargetKind,
 };
 
+use crate::callable_optionals::optional_input;
 use crate::closures::semantic_input;
 use crate::compiler_record_adapters::{authored_plan_symbol_id, semantic_key_matches_native};
 use crate::decls::{has_derive, library_enum_item, library_item};
@@ -96,8 +98,21 @@ pub fn native_source_type(
     };
     // Only Option, Result and Union carriers are intrinsic; each borrowed carrier compares its key in place.
     if intrinsic_carrier(ty) {
+        if constructors.open_templates.is_some()
+            && let IncanType::Generic { base, args } = ty
+            && let Some(carrier) = standard_carrier_kind(base)
+        {
+            let fields = args
+                .iter()
+                .map(|arg| resolve(arg, source_file))
+                .collect::<Result<Vec<_>, _>>()?;
+            if fields.iter().any(PlanType::uses_open_parameter) {
+                return open_carrier_layout(intrinsics, &carrier, &fields)
+                    .ok_or_else(|| format!("unsupported unretained open carrier {ty}"));
+            }
+        }
         for (index, declaration) in intrinsics.iter().enumerate() {
-            if semantic_key_matches_native(&declaration.semantic_key, ty)? {
+            if !is_open_carrier(declaration) && semantic_key_matches_native(&declaration.semantic_key, ty)? {
                 return Ok(PlanType::Enum(
                     carrier_index(plan_index(index)),
                     declaration.name.clone(),
@@ -105,8 +120,13 @@ pub fn native_source_type(
             }
         }
     }
-    if let Some(result) = enum_type(enums, ty) {
+    if let Some(result) = enum_type(constructors, enums, ty) {
         return Ok(result);
+    }
+    if *ty == IncanType::SelfType
+        && let Some(carrier) = &constructors.open_self
+    {
+        return Ok(carrier.clone());
     }
     match ty {
         IncanType::NativeCChar => return Ok(PlanType::CChar),
@@ -126,6 +146,9 @@ pub fn native_source_type(
             if path == "str" {
                 return Ok(PlanType::NativeStr);
             }
+            if path == incan_lang::lang::stdlib::RESTRICTION_GUARD_TYPE {
+                return Ok(PlanType::NativeClosure(vec![PlanType::Unit], true, true));
+            }
         }
         IncanType::Ref(inner) => {
             if is_native_str(inner) {
@@ -138,12 +161,15 @@ pub fn native_source_type(
             return Ok(PlanType::TypeToken(vec![resolve(represented, source_file)?]));
         }
         IncanType::Trait(identity) => {
-            return Ok(PlanType::Trait(authored_plan_symbol_id(
-                identity,
-                source_file,
-                &constructors.source_files,
-                &constructors.package_versions,
-            )?));
+            return Ok(PlanType::Trait(
+                authored_plan_symbol_id(
+                    identity,
+                    source_file,
+                    &constructors.source_files,
+                    &constructors.package_versions,
+                )?
+                .into(),
+            ));
         }
         IncanType::Unsupported(description) => return Err(format!("unsupported Body IR type {description}")),
         IncanType::NativeBuiltin(RuntimeBuiltinType::ValidationError) => return Ok(PlanType::ValidationError),
@@ -151,6 +177,13 @@ pub fn native_source_type(
             return source_function_type(constructors, nominals, enums, unions, params, return_type, intrinsics);
         }
         IncanType::Generic { base, args } => {
+            if let Some(item) = constructors.open_layouts.get(base) {
+                let arguments = args
+                    .iter()
+                    .map(|argument| resolve(argument, source_file))
+                    .collect::<Result<_, _>>()?;
+                return Ok(PlanType::Applied(item.clone(), arguments));
+            }
             if let Some(result) = generic_source_type(constructors, nominals, enums, unions, base, args, intrinsics)? {
                 return Ok(result);
             }
@@ -163,7 +196,41 @@ pub fn native_source_type(
     model_type(constructors, nominals, ty, "")
 }
 
-/// The generic constructors with a native layout of their own; anything else is a nominal or a refusal.
+/// Open carriers are named by their typed payloads, whose parameters use the current frame's binder slots.
+pub(crate) fn is_open_carrier(declaration: &EnumDeclaration) -> bool {
+    declaration.name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX)
+}
+
+/// Recover a standard carrier's kind without using an authored nominal's display name.
+pub(crate) fn standard_carrier_kind(base: &str) -> Option<Carrier> {
+    match collection_type(base) {
+        Some(CollectionTypeId::Result) => Some(Carrier::Result),
+        Some(CollectionTypeId::Option) => Some(Carrier::Option),
+        _ if base == OPTIONAL_CALLABLE_INPUT => Some(Carrier::Option),
+        _ => None,
+    }
+}
+
+/// Share one open layout when the carrier and every native payload, including binder coordinates, agree.
+pub(crate) fn open_carrier_layout(
+    intrinsics: &[EnumDeclaration],
+    carrier: &Carrier,
+    fields: &[PlanType],
+) -> Option<PlanType> {
+    intrinsics.iter().enumerate().find_map(|(index, declaration)| {
+        (is_open_carrier(declaration)
+            && declaration.carrier == *carrier
+            && declaration
+                .variants
+                .iter()
+                .flat_map(|variant| &variant.fields)
+                .eq(fields))
+        .then(|| PlanType::Enum(carrier_index(plan_index(index)), declaration.name.clone()))
+    })
+}
+
+/// The generic constructors with a native layout of their own. An erased callable packs each omittable input with
+/// its own presence bit, while the implementation's direct function signature uses its ordinary parameter types.
 fn generic_source_type(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -177,11 +244,32 @@ fn generic_source_type(
     if let Some(value) = explicit_ownership_type(constructors, nominals, enums, unions, base, arguments, intrinsics)? {
         return Ok(Some(value));
     }
-    if base == OWNED_CALLABLE_STORAGE && arguments.len() == 1 {
-        return match resolve(&arguments[0])? {
-            PlanType::FunctionPointer(signature) => Ok(Some(PlanType::Closure(signature))),
-            _ => Err("invalid owned callable storage signature".into()),
+    if incan_semantics_core::is_callable_storage(base)
+        && let [contract] = arguments
+    {
+        let IncanType::Function { params, .. } = contract else {
+            return Err("invalid owned callable storage signature".into());
         };
+        let PlanType::FunctionPointer(mut signature) = resolve(contract)? else {
+            return Err("invalid native owned callable storage signature".into());
+        };
+        for (physical, parameter) in signature.iter_mut().zip(params) {
+            if parameter.has_default {
+                *physical = resolve(&optional_input(parameter.ty.clone()))?;
+            }
+        }
+        let callable = match (base, incan_semantics_core::native_callable_auto_traits(base)) {
+            (_, Some((send, sync))) => PlanType::NativeClosure(signature, send, sync),
+            (MUTABLE_CALLABLE_STORAGE, _) => PlanType::ExclusiveClosure(signature),
+            (incan_semantics_core::BORROWING_CALLABLE_STORAGE, _) => PlanType::BorrowingClosure(signature),
+            _ => PlanType::Closure(signature),
+        };
+        return Ok(Some(callable));
+    }
+    if base == callables::RESULT_PROJECTION
+        && let [receiver] = arguments
+    {
+        return resolve(&callable_result(constructors, nominals, receiver)?).map(Some);
     }
     if base == "[]" && arguments.len() == 1 {
         return Ok(Some(PlanType::NativeSlice(vec![resolve(&arguments[0])?])));
@@ -238,6 +326,38 @@ fn generic_source_type(
         return layout_tuple_type(constructors, nominals, enums, unions, arguments, intrinsics).map(Some);
     }
     Ok(None)
+}
+
+/// Read a closed marker's result from the actual callable signature or its one authenticated nominal adoption.
+fn callable_result(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    receiver: &IncanType,
+) -> Result<IncanType, String> {
+    let (name, arguments) = match receiver.callable_view_signature() {
+        IncanType::Function { return_type, .. } => return Ok(return_type.as_ref().clone()),
+        IncanType::Ref(inner) | IncanType::RefMut(inner) => return callable_result(constructors, declarations, inner),
+        IncanType::Named(name) => (name, &[][..]),
+        IncanType::Generic { base, args } => (base, args.as_slice()),
+        _ => return Err(format!("invalid Body IR callable result receiver {receiver}")),
+    };
+    let declaration = constructors
+        .owners
+        .get(name)
+        .and_then(|position| declarations.get(*position))
+        .ok_or_else(|| format!("unsupported Body IR unretained callable result receiver {receiver}"))?;
+    let result = declaration
+        .trait_adoptions
+        .iter()
+        .find_map(|adoption| {
+            let [IncanType::Function { return_type, .. }] = adoption.arguments.as_slice() else {
+                return None;
+            };
+            incan_semantics_core::body_ir::is_callable_trait_identity(&adoption.trait_identity)
+                .then_some(return_type.as_ref())
+        })
+        .ok_or_else(|| format!("unsupported Body IR callable result without checked adoption on {receiver}"))?;
+    crate::type_parameters::substitute(result, &declaration.type_parameters, arguments)
 }
 
 /// Lower one complete callable signature through the same retained nominal and input-access context.
@@ -449,7 +569,12 @@ pub fn shared_receiver_type(ty: PlanType) -> Result<PlanType, String> {
         PlanType::SliceRef(_) => return Ok(PlanType::ScalarRef(vec![ty])),
         PlanType::StrArray(count) => return Ok(PlanType::StrArrayRef(*count)),
         PlanType::NativeSlice(elements) => return Ok(PlanType::SliceRef(elements.clone())),
-        PlanType::FunctionPointer(_) | PlanType::NativeTraitObject(..) | PlanType::TypeToken(_) => {
+        PlanType::Parameter(..)
+        | PlanType::Applied(..)
+        | PlanType::FunctionPointer(_)
+        | PlanType::Closure(_)
+        | PlanType::NativeTraitObject(..)
+        | PlanType::TypeToken(_) => {
             return Ok(PlanType::ScalarRef(vec![ty]));
         }
         PlanType::Model(index, name) => return Ok(PlanType::ModelRef(*index, name.clone())),
@@ -557,7 +682,7 @@ fn numeric_newtype_iterator(
     None
 }
 
-/// Admit an enum set element or dictionary key only when its retained layout hashes.
+/// Reuse the checked key's native layout and retain the derive evidence required by nominal keys.
 fn hashed_leaf(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -565,7 +690,30 @@ fn hashed_leaf(
     ty: &IncanType,
     intrinsics: &[EnumDeclaration],
 ) -> Result<ListLeaf, String> {
-    if let Some(found) = enum_type(enums, ty) {
+    if let IncanType::TypeVar(name) = ty
+        && let Some(slot) = constructors.binders.iter().position(|binder| binder == name)
+    {
+        return Ok(ListLeaf::Parameter(
+            u32::try_from(slot).map_err(|error| error.to_string())?,
+            name.clone(),
+        ));
+    }
+    let structural = match ty {
+        IncanType::Tuple(_)
+        | IncanType::Primitive(IncanPrimitiveType::Numeric(_) | IncanPrimitiveType::FrozenBytes) => true,
+        IncanType::Generic { base, .. } => {
+            matches!(
+                collection_type(base),
+                Some(CollectionTypeId::Tuple | CollectionTypeId::List)
+            )
+        }
+        _ => false,
+    };
+    if structural {
+        let native = native_source_type(constructors, nominals, enums, &[], ty, intrinsics, "")?;
+        return collection_leaf(&native);
+    }
+    if let Some(found) = enum_type(constructors, enums, ty) {
         return match found {
             PlanType::Enum(index, name) => {
                 let declaration = &enums[table_position(index)];
@@ -596,13 +744,13 @@ fn hashed_leaf(
         }
         return Err(format!("unsupported Body IR unretained carrier hashed key {ty}"));
     }
-    hashed_element(nominals, ty)
+    hashed_element(constructors, nominals, ty)
 }
 
-/// Only Option, Result and Union can name a retained intrinsic carrier.
+/// Only Option, Result, Union and callable input presence can name a retained intrinsic carrier.
 fn intrinsic_carrier(ty: &IncanType) -> bool {
     match ty {
-        IncanType::Generic { base, .. } => standard_carrier(base) || ty.is_union(),
+        IncanType::Generic { base, .. } => standard_carrier(base) || ty.is_union() || base == OPTIONAL_CALLABLE_INPUT,
         _ => false,
     }
 }
@@ -673,7 +821,7 @@ fn pair_layout(
         return None;
     }
     match layout_tuple_type(constructors, nominals, enums, unions, elements, intrinsics) {
-        Ok(PlanType::Tuple(pair)) => Some(PlanType::ZipIterator(pair[0].clone(), pair[1].clone())),
+        Ok(PlanType::Tuple(pair)) => Some(PlanType::ZipIterator(pair[0].clone().into(), pair[1].clone().into())),
         _ => None,
     }
 }
@@ -689,6 +837,8 @@ pub fn collection_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
         return Ok(ListLeaf::Numeric(kind));
     }
     Ok(match ty {
+        PlanType::Parameter(index, name) => ListLeaf::Parameter(*index, name.clone()),
+        PlanType::Applied(path, args) => ListLeaf::Applied(path.clone(), args.clone()),
         PlanType::Int => ListLeaf::Int,
         PlanType::Float => ListLeaf::Float,
         PlanType::Bool => ListLeaf::Bool,
@@ -715,6 +865,8 @@ pub fn collection_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
         | PlanType::ModelRef(..)
         | PlanType::ModelMutRef(..) => ListLeaf::Reference(vec![ty.clone()]),
         PlanType::FunctionPointer(signature) => ListLeaf::FunctionPointer(signature.clone()),
+        PlanType::Closure(signature) => ListLeaf::Closure(signature.clone()),
+        PlanType::ExclusiveClosure(signature) => ListLeaf::ExclusiveClosure(signature.clone()),
         PlanType::TypeToken(represented) => ListLeaf::TypeToken(represented.clone()),
         PlanType::List(leaf, depth) => ListLeaf::List(vec![leaf.clone()], *depth),
         PlanType::Dict(key, value) => ListLeaf::Dict(vec![key.clone(), value.clone()]),

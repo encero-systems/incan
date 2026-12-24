@@ -257,7 +257,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.loop_continue_actions.pop();
         // A builtin loop whose body changes its item in place iterates the list exclusively, as legacy's `iter_mut`.
         if !custom && !taking && self.body_changes_item_in_place(&body_stmts, pattern_local) {
-            borrow_iterable_exclusively(&mut out[iterator_init]);
+            self.borrow_iteration_item(pattern_local, &mut out[iterator_init]);
         }
 
         out.push(bir::Statement {
@@ -269,6 +269,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             },
             span,
         });
+    }
+
+    /// Select write-through iteration and keep the element out of the liveness pass's owned locals.
+    /// The binding has its source value type in Body IR, but native lowering supplies a reference to the element.
+    pub(super) fn borrow_iteration_item(&mut self, item: bir::LocalId, initializer: &mut bir::Statement) {
+        borrow_iterable_exclusively(initializer);
+        self.borrowed_iteration_items.insert(item);
     }
 
     /// A materialized list expression owns its items, as legacy iterates a call result, literal, or comprehension
@@ -346,7 +353,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         body_fn(self, loop_scope, &mut stmts);
         self.retain_in_place_iteration_bindings(&mut stmts, item);
         if self.body_changes_item_in_place(&stmts, item) {
-            borrow_iterable_exclusively(&mut out[initializer]);
+            self.borrow_iteration_item(item, &mut out[initializer]);
             borrow_iterable_exclusively(&mut stmts[1]);
         }
         self.loop_break_targets.pop();
@@ -366,7 +373,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Retain exclusive reads for changed non-Copy pattern bindings only. Ordinary aliases declared in the body
     /// keep their existing value-copy semantics; the pattern's own source spans identify its generated bindings.
     /// Projected writes retain their own operand facts: changing a field does not reinitialize its owner binding.
-    pub(super) fn retain_in_place_iteration_bindings(&self, stmts: &mut [bir::Statement], item: bir::LocalId) {
+    pub(super) fn retain_in_place_iteration_bindings(&mut self, stmts: &mut [bir::Statement], item: bir::LocalId) {
         let pattern_span = self.locals[item.index()].span;
         let changed: Vec<_> = stmts
             .iter()
@@ -397,10 +404,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
             } = &mut statement.kind
                 && place.projection.is_empty()
-                && place.local_id().is_some_and(|local| changed.contains(&local))
+                && let Some(local) = place.local_id()
+                && changed.contains(&local)
             {
                 read.fact = bir::OwnershipFact::MutBorrow;
                 read.last_use = false;
+                self.borrowed_iteration_items.insert(local);
             }
         }
     }
@@ -427,6 +436,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .first()
                 .and_then(bir::ArgumentElement::as_one)
                 .is_some_and(|receiver| self.method_changes_item(receiver, statement.span, item)),
+            bir::StatementKind::Call {
+                callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
+                ..
+            } => target.operand.place.local_id() == Some(item) && target.operand.fact == bir::OwnershipFact::MutBorrow,
             bir::StatementKind::Assign { place, rvalue } => {
                 (!place.projection.is_empty() && place.local_id() == Some(item))
                     || self.rvalue_changes_item_in_place(rvalue, item)

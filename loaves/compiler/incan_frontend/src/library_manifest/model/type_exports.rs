@@ -217,6 +217,15 @@ pub enum TypeRef {
     Trait {
         identity: incan_semantics_core::CanonicalSymbolId,
     },
+    /// A caller-facing slot with a name, passing role or omission permission. This appears inside a function's
+    /// parameter list. The legacy unnamed slot still uses its type directly.
+    SignatureParam {
+        name: Option<String>,
+        kind: super::ParamKindExport,
+        has_default: bool,
+        is_mut: bool,
+        inner: Box<TypeRef>,
+    },
 }
 
 /// Exported field metadata for models and classes.

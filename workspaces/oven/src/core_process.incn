@@ -1,17 +1,81 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
 from rust::std::env import VarError, current_exe, var as launch_variable
+from rust::std::env::consts import OS
 from rust::std::fs import File
-from rust::std::io import Read
+from rust::std::io import Error, Read
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, ExitStatus, Stdio
+from std.io import BytesIO
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import open_stream
 from home_paths import home, release_directory
 from request_environment import issuing_executable, temporary_root
-from pub::incan_platform.children import ChildTerminal, OwnedChild, spawn_unmasked
+from pub::incan_platform.children import (
+    ChildTerminal, OwnedChild, capture_contained, spawn_unmasked, terminal_from_status,
+)
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
+from pub::incan_platform.error_text import io_result
+
+
+pub model CompilerGrant:
+    """The coordinator's selected filesystem reach for this compiler process."""
+
+    pub read: list[str]
+    pub write: list[str]
+    pub execute: list[str]
+    pub directories: list[str] = []
+
+
+pub model CompilerContainment:
+    """Evidence from the foreground start, bound to its retained child and coordinator grant."""
+
+    pub pid: int
+    pub mechanism: str
+    pub grant: CompilerGrant
+    pub denied_reads: list[str]
+
+
+pub model CompilerOutput:
+    """The terminal and captured byte streams of one foreground compiler process."""
+
+    pub terminal: ChildTerminal
+    pub stdout: bytes
+    pub stderr: bytes
+    pub containment: Option[CompilerContainment] = None
+
+    pub def exited(self) -> bool:
+        """Whether the compiler reported an exit code, including an ordinary failure."""
+        match self.terminal:
+            ChildTerminal.Exited(_) => return true
+            _ => return false
+
+
+pub def capture_compiler(
+    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None,
+) -> Result[CompilerOutput, Error]:
+    """
+    Start and capture a foreground compiler. Its typed terminal distinguishes an exit code from a signal.
+
+    A governed request installs its complete grant before the compiler can run, and carries the enforcing
+    mechanism and the retained child's PID with its result.
+    """
+    if let Some(selected) = grant:
+        pid, output, denied = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
+        mut mechanism = "Landlock/seccomp"
+        if OS == "macos":
+            mechanism = "sandbox-exec"
+        return Ok(CompilerOutput(
+            terminal=terminal_from_status(output.status),
+            stdout=output.stdout,
+            stderr=output.stderr,
+            containment=Some(CompilerContainment(pid=int(pid), mechanism=mechanism, grant=selected, denied_reads=denied)),
+        ))
+    output = command.output()?
+    return Ok(
+        CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),
+    )
 
 
 pub class Process:
@@ -37,7 +101,7 @@ pub class Process:
         """Reap a finished child and report its success; None means it is still running."""
         match self.child.poll()?:
             None => return Ok(None)
-            Some(terminal) => return Ok(Some(succeeded(terminal)))
+            Some(terminal) => return Ok(Some(terminal.succeeded()))
 
     pub def settle(mut self) -> Result[Option[ChildTerminal], str]:
         """Reap a finished child and return its terminal; None means it is still running."""
@@ -109,21 +173,25 @@ pub def wait_for_command(mut command: BorrowedMut[Command], program: str) -> Res
 
 pub def capture_command(
     mut command: BorrowedMut[Command], program: str,
-) -> Result[tuple[ExitStatus, bytes, bytes], str]:
+) -> Result[CompilerOutput, str]:
     """
     Capture a child's stdout and stderr until that child exits. Regular files let the caller finish even when a
     descendant still owns either stream. Each read is limited to the length observed after the child's exit.
     """
     parent = Path(temporary_root()?)
-    scratch = TemporaryDirectory.try_new_with("incan-console-", "", Some(parent)).map_err(
-        (error) => error.message(),
-    )?
+    scratch = io_result(TemporaryDirectory.try_new_with("incan-console-", "", Some(parent)))?
     stdout = scratch.path().joinpath("stdout")
     stderr = scratch.path().joinpath("stderr")
     command.stdout(Stdio.from(open_stream(stdout.0)?))
     command.stderr(Stdio.from(open_stream(stderr.0)?))
     status = wait_for_command(command, program)?
-    return Ok((status, finished_stream(stdout)?, finished_stream(stderr)?))
+    return Ok(
+        CompilerOutput(
+            terminal=terminal_from_status(status),
+            stdout=finished_stream(stdout)?,
+            stderr=finished_stream(stderr)?,
+        ),
+    )
 
 
 def finished_stream(path: Path) -> Result[bytes, str]:
@@ -167,7 +235,7 @@ def launch_value(name: str, value: str) -> Result[str, str]:
         "INCAN_ENGINE_TRACE", "INCAN_TRACE_DIR", "INCAN_JEC_TRACE", "OVEN_TRACE", "INCAN_ENGINE_INTERNAL_FAULT",
         "INCAN_BODY_IR_FREE_BASELINE",
     ]:
-        return Path(value).absolute().map((path) => path.0).map_err((error) => error.message())
+        return io_result(Path(value).absolute().map((path) => path.0))
     return Ok(value)
 
 
@@ -195,11 +263,13 @@ def succeeded(terminal: ChildTerminal) -> bool:
         _ => return false
 
 
-pub def status_code(code: int) -> i32:
-    """An exit status as the process type. Incan has no conversion from `int` to `i32`; statuses are 0 to 255."""
-    if code < 0 or code > 255:
-        return 1
-    mut status: i32 = 0
-    for step in range(code):
-        status += 1
-    return status
+pub def joined_streams(first: bytes, second: bytes) -> Result[bytes, str]:
+    """Preserve the order and exact bytes from lowering and native compilation."""
+    if len(first) == 0:
+        return Ok(second)
+    if len(second) == 0:
+        return Ok(first)
+    stream = BytesIO(first)
+    io_result(stream.seek(0, 2))?
+    io_result(stream.write_bytes(second))?
+    return Ok(stream.getvalue())

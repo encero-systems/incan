@@ -11,6 +11,118 @@ use crate::loaf_index::{LoafIdentity, LoafIndex};
 use crate::typechecker::TypeChecker;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
+/// Public declarations that see the same accepted import bindings keep one checked origin table.
+#[test]
+fn public_exports_share_their_checked_nominal_origins() -> TestResult {
+    // ---- Accepted module bindings ----
+    let directory = tempfile::tempdir()?;
+    let tokens = installed(
+        directory.path(),
+        &published_root("tokens", "pub type Token = newtype str\n", LoafIndex::default())?,
+    )?;
+    let program = parse(
+        "from pub::tokens import Token\n\npub def first(value: Token) -> Token:\n    return value\n\npub def second(value: Token) -> Token:\n    return value\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_package_identity(Some("consumer".to_owned()));
+    checker.set_loaves(Arc::new(LoafIndex::new([tokens])?));
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    // ---- Shared exported view ----
+    let mut pool = crate::library_exports::CheckedTypeOriginPool::default();
+    assert!(
+        crate::library_exports::collect_checked_public_exports_with_origin_pool(
+            &crate::ast::Program::default(),
+            &checker,
+            &mut pool,
+        )
+        .is_empty()
+    );
+    assert!(pool.is_empty(), "a module without exports must retain no origins");
+    let exports =
+        crate::library_exports::collect_checked_public_exports_with_origin_pool(&program, &checker, &mut pool);
+    let [first, second] = exports.as_slice() else {
+        return Err("expected two checked public exports".into());
+    };
+    assert!(
+        first
+            .identity
+            .type_origins
+            .values()
+            .any(|origin| { origin.provider.name == "tokens" && origin.canonical.declaration_name == "Token" })
+    );
+    let first_origins = first.identity.type_origins.as_ref();
+    let second_origins = second.identity.type_origins.as_ref();
+    assert!(std::ptr::eq(first_origins, second_origins));
+
+    // ---- Eager value and binary replay equivalence ----
+    let eager = checker.checked_nominal_type_origins();
+    assert_eq!(
+        first_origins
+            .iter()
+            .map(|(name, origin)| (name.clone(), origin.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        eager
+    );
+    for export in &exports {
+        let mut reference = export.clone();
+        reference.identity.type_origins = Arc::new(eager.clone().into());
+        assert_eq!(export.identity, reference.identity);
+        let checked = crate::library_manifest::CheckedExportReplay::from_checked("consumer", "0.1.0", export)?;
+        let original = crate::library_manifest::CheckedExportReplay::from_checked("consumer", "0.1.0", &reference)?;
+        assert_eq!(postcard::to_stdvec(&checked)?, postcard::to_stdvec(&original)?);
+        assert_eq!(checked.to_checked()?.identity, original.to_checked()?.identity);
+    }
+
+    // ---- Shared payloads across module snapshots ----
+    let name = eager.keys().next().ok_or("missing accepted origin")?.clone();
+    let repeated = checker.checked_export_type_origins(&mut pool);
+    assert!(
+        std::ptr::eq(
+            first_origins.get(&name).ok_or("first origin")?,
+            repeated.get(&name).ok_or("repeated origin")?,
+        ),
+        "equal module bindings share the same origin payload"
+    );
+    let original = checker
+        .public_library_type_identities
+        .get(&name)
+        .ok_or("missing binding")?
+        .clone();
+    checker
+        .public_library_type_identities
+        .get_mut(&name)
+        .ok_or("missing binding")?
+        .selected_provider
+        .as_mut()
+        .ok_or("missing provider")?
+        .digest = "sha256:changed".into();
+    let changed = checker.checked_export_type_origins(&mut pool);
+    assert_ne!(changed.get(&name), first_origins.get(&name));
+    checker.public_library_type_identities.insert(name.clone(), original);
+    let restored = checker.checked_export_type_origins(&mut pool);
+    assert!(std::ptr::eq(
+        first_origins.get(&name).ok_or("first origin")?,
+        restored.get(&name).ok_or("restored origin")?,
+    ));
+
+    // ---- Retained origins across current binding edits ----
+    let identity = checker
+        .public_library_type_identities
+        .get_mut(&name)
+        .ok_or("missing binding")?;
+    identity.selected_provider.as_mut().ok_or("missing provider")?.name = "other".into();
+    let changed = checker.checked_export_type_origins(&mut pool);
+    assert!(changed.get(&name).is_none(), "a mismatched provider is not admitted");
+    assert_eq!(first_origins.get(&name), eager.get(&name));
+    checker.public_library_type_identities.remove(&name);
+    assert!(checker.checked_export_type_origins(&mut pool).get(&name).is_none());
+    assert_eq!(first_origins.get(&name), eager.get(&name));
+    Ok(())
+}
+
 /// Trait projections retain checked owners but do not require nominal layout reconstruction.
 #[test]
 fn trait_alias_origins_are_not_nominal_layout_requests() -> Result<(), Box<dyn std::error::Error>> {

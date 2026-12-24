@@ -6,8 +6,13 @@ use super::{
     collection_type_id, derives, is_relation_derive, magic_methods, needs_total_comparison, numerics,
     payload_defaults_equality, surface_types,
 };
+use crate::ast::Declaration;
+use crate::symbols::{SymbolKind, UNION_TYPE_NAME};
 use crate::typechecker::derive_contract::standard_comparison_signature;
 use incan_lang::lang::magic_methods::ComparisonDunderId;
+
+/// Rust's native tuples provide Eq and Hash through twelve elements.
+pub(super) const NATIVE_TUPLE_HASH_ARITY: usize = 12;
 
 impl TypeChecker {
     // ========================================================================
@@ -50,6 +55,18 @@ impl TypeChecker {
         assumed: &[String],
         visiting: &mut Vec<String>,
     ) -> DeriveSupport {
+        if matches!(derive, DeriveId::PartialEq | DeriveId::PartialOrd)
+            && let Some(parameter) = self.generic_placeholder_name(ty)
+            && !assumed.iter().any(|name| name == parameter)
+        {
+            return self.generic_comparison_support(ty, parameter, derive);
+        }
+        // A callable signature grants invocation only; Hash requires an independently declared implementation.
+        if derive == DeriveId::Hash
+            && (matches!(ty, ResolvedType::Function(_, _)) || ty.stored_callable_signature().is_some())
+        {
+            return DeriveSupport::Missing(ty.clone());
+        }
         match ty {
             ResolvedType::Int | ResolvedType::Bool | ResolvedType::Unit => DeriveSupport::Supported,
             // `String` and `Vec<u8>` own their contents, so they are not `Copy`.
@@ -83,7 +100,9 @@ impl TypeChecker {
                     DeriveSupport::Supported
                 }
             }
-            ResolvedType::Tuple(items) => self.all_derive_support(items, derive, assumed, visiting),
+            ResolvedType::Tuple(items) => {
+                self.collection_derive_support(ty, CollectionTypeId::Tuple, items, derive, assumed, visiting)
+            }
             // The frozen collections are baked slices: `Clone`, `Debug`, `PartialEq` and `Eq` follow their contents;
             // none hashes or orders, and the remaining derive support is not recorded.
             ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => match derive {
@@ -131,6 +150,14 @@ impl TypeChecker {
                 if let Some(collection) = collection_type_id(name) {
                     return self.collection_derive_support(ty, collection, args, derive, assumed, visiting);
                 }
+                // Two values of a union compare as the member that both hold, so a member without equality takes it
+                // from the union.
+                if name == UNION_TYPE_NAME
+                    && derive == DeriveId::PartialEq
+                    && let DeriveSupport::Missing(member) = self.all_derive_support(args, derive, assumed, visiting)
+                {
+                    return DeriveSupport::Missing(member);
+                }
                 if let Some(surface_type) = self
                     .surface_type_named(name)
                     .or_else(|| surface_types::from_runtime_rust_path(name))
@@ -155,6 +182,33 @@ impl TypeChecker {
         }
     }
 
+    /// An active binder supplies a comparison only through its declared or inferred body contract. An opaque native
+    /// bound can still supply an unknown implementation, but an empty or fully visible bound set cannot.
+    fn generic_comparison_support(&self, ty: &ResolvedType, parameter: &str, derive: DeriveId) -> DeriveSupport {
+        use incan_lang::lang::traits::TraitId;
+        let required = if derive == DeriveId::PartialEq {
+            TraitId::PartialEq
+        } else {
+            TraitId::PartialOrd
+        };
+        if self.active_type_param_satisfies_builtin_bound(parameter, required)
+            || self.innermost_type_param_bounds(parameter).is_some_and(|bounds| {
+                bounds
+                    .iter()
+                    .filter_map(crate::typechecker::hash_key_inference::inferred_operator)
+                    .any(|operator| {
+                        crate::typechecker::hash_key_inference::comparison_requirement(operator) == Some(derive)
+                    })
+            })
+        {
+            DeriveSupport::Supported
+        } else if self.active_type_param_bounds_are_visible(parameter) {
+            DeriveSupport::Missing(ty.clone())
+        } else {
+            DeriveSupport::Unknown
+        }
+    }
+
     /// Ask the native Clone relation used by explicit expressions. Copy also accepts its recorded unconditional
     /// implementation or a solved fixed-array template. A similarly named method supplies neither trait.
     pub(super) fn native_derive_support(&self, ty: &ResolvedType, derive: DeriveId) -> DeriveSupport {
@@ -163,7 +217,17 @@ impl TypeChecker {
             return DeriveSupport::Unknown;
         }
         if derive == DeriveId::Clone {
-            return match paths.iter().find_map(|path| self.native_trait_evidence(ty, path)) {
+            // The paths are spellings of one trait. A spelling without a trait record knows only the type's own
+            // implementations, and a recorded spelling considers those too, so it answers for both.
+            let recorded = |path: &&&str| {
+                let record = self.rust_item_metadata_for_path(path);
+                record.is_some_and(|record| matches!(record.kind, RustItemKind::Trait(_)))
+            };
+            let mut spellings = paths.iter().filter(recorded).copied().collect::<Vec<_>>();
+            if spellings.is_empty() {
+                spellings.extend(paths);
+            }
+            return match spellings.iter().find_map(|path| self.native_trait_evidence(ty, path)) {
                 Some(true) => DeriveSupport::Supported,
                 Some(false) => DeriveSupport::Missing(ty.clone()),
                 None => DeriveSupport::Unknown,
@@ -283,7 +347,13 @@ impl TypeChecker {
                 DeriveId::Default => DeriveSupport::Missing(ty.clone()),
                 _ => follows(self, visiting),
             },
-            CollectionTypeId::Tuple => follows(self, visiting),
+            CollectionTypeId::Tuple => {
+                if args.len() > NATIVE_TUPLE_HASH_ARITY && matches!(derive, DeriveId::Eq | DeriveId::Hash) {
+                    DeriveSupport::Missing(ty.clone())
+                } else {
+                    follows(self, visiting)
+                }
+            }
             CollectionTypeId::FrozenList | CollectionTypeId::FrozenSet | CollectionTypeId::FrozenDict => match derive {
                 DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd => DeriveSupport::Missing(ty.clone()),
                 DeriveId::Clone | DeriveId::Debug | DeriveId::PartialEq | DeriveId::Eq => follows(self, visiting),
@@ -327,19 +397,20 @@ impl TypeChecker {
             return DeriveSupport::Unknown;
         };
         let own = match info {
-            TypeInfo::Model(model) => self
-                .automatic_nominal_derive(name, &model.derives, &model.traits, derive, false)
-                .map(|derived| derived || Self::dunder_provides(name, &model.type_params, &model.methods, derive)),
+            TypeInfo::Model(model) => {
+                Self::automatic_nominal_derive(&model.builtin_derives, model.derive_list_complete, derive, false)
+                    .map(|derived| derived || Self::dunder_provides(name, &model.type_params, &model.methods, derive))
+            }
             TypeInfo::Class(class) => {
                 let opaque_debug = self.class_omits_automatic_debug(name, class);
-                self.automatic_nominal_derive(name, &class.derives, &class.traits, derive, opaque_debug)
+                Self::automatic_nominal_derive(&class.builtin_derives, class.derive_list_complete, derive, opaque_debug)
                     .map(|derived| derived || Self::dunder_provides(name, &class.type_params, &class.methods, derive))
             }
             TypeInfo::Enum(en) => {
                 if Self::enum_supports_equality(name, en, derive) {
                     Some(true)
                 } else {
-                    self.automatic_nominal_derive(name, &en.derives, &en.traits, derive, false)
+                    Self::automatic_nominal_derive(&en.builtin_derives, en.derive_list_complete, derive, false)
                 }
             }
             TypeInfo::Newtype(newtype) if newtype.is_rusttype => {
@@ -386,7 +457,7 @@ impl TypeChecker {
     /// selected and rustc verifies the native fields' implementations; a private source-only class keeps its derive.
     pub(in crate::typechecker) fn class_omits_automatic_debug(&self, name: &str, class: &ClassInfo) -> bool {
         name.starts_with('_')
-            && self.declared_derive(name, &class.derives, &class.traits, DeriveId::Debug) != Some(true)
+            && Self::provided_derive(&class.builtin_derives, class.derive_list_complete, DeriveId::Debug) != Some(true)
             && class
                 .fields
                 .values()
@@ -398,17 +469,15 @@ impl TypeChecker {
     ///
     /// Enum equality is checked from its payload shapes and its own method before this fallback is queried.
     pub(super) fn automatic_nominal_derive(
-        &self,
-        name: &str,
-        derive_names: &[String],
-        trait_names: &[String],
+        builtin_derives: &[String],
+        complete: bool,
         derive: DeriveId,
         opaque_debug: bool,
     ) -> Option<bool> {
         match derive {
             DeriveId::Debug if opaque_debug => None,
             DeriveId::Clone | DeriveId::Debug => Some(true),
-            _ => self.declared_derive(name, derive_names, trait_names, derive),
+            _ => Self::provided_derive(builtin_derives, complete, derive),
         }
     }
 
@@ -483,76 +552,26 @@ impl TypeChecker {
         let Some(info) = self.lookup_semantic_type_info(name) else {
             return false;
         };
-        let declared =
-            |derives: &[String], traits: &[String]| self.declared_derive(name, derives, traits, derive) == Some(true);
+        let declared = |builtin_derives: &[String]| Self::provided_derive(builtin_derives, false, derive).is_some();
         match info {
-            TypeInfo::Model(model) => declared(&model.derives, &model.traits),
-            TypeInfo::Class(class) => declared(&class.derives, &class.traits),
-            TypeInfo::Enum(en) => {
-                declared(&en.derives, &en.traits) || Self::enum_automatic_derives(en).contains(&derive)
-            }
-            TypeInfo::Newtype(newtype) => {
-                !newtype.is_rusttype && self.newtype_declared_derive(newtype, derive) == Some(true)
-            }
+            TypeInfo::Model(model) => declared(&model.builtin_derives),
+            TypeInfo::Class(class) => declared(&class.builtin_derives),
+            TypeInfo::Enum(en) => declared(&en.builtin_derives) || Self::enum_automatic_derives(en).contains(&derive),
+            TypeInfo::Newtype(newtype) => !newtype.is_rusttype && declared(&newtype.builtin_derives),
             TypeInfo::Builtin | TypeInfo::TypeAlias => false,
         }
     }
 
-    /// Whether a declared type provides `derive` through its own derive list, trait adoptions and `@rust.derive`.
+    /// Whether a declaration provides `derive`, from the builtin derives that its own module resolved.
     ///
-    /// A derive counts together with what it implies (`Ord` implies `Eq`), under its own name or an import alias, and a
-    /// trait adoption counts when it names the builtin trait, except `Hash`: a set or dict hashes a type only through
-    /// the derive, and the `__hash__` an adopter of `std.derives.comparison.Hash` defines is an ordinary method
-    /// (#1822). A type declared in another module, or with a `@rust.derive(...)` the compiler cannot classify,
-    /// answers `None` when the derive is absent from what is known.
-    pub(super) fn declared_derive(
-        &self,
-        name: &str,
-        derive_names: &[String],
-        trait_names: &[String],
-        derive: DeriveId,
-    ) -> Option<bool> {
-        let local = self.local_derive_facts.get(name);
-        let native = local
-            .into_iter()
-            .flat_map(|facts| facts.rust_builtin_derives.iter().copied());
-        let complete = local.is_some_and(|facts| !facts.has_unclassified_rust_derive);
-        self.derive_from_declaration(derive_names, trait_names, native, complete, derive)
-    }
-
-    /// Resolve a newtype's derives using the evidence carried by its declaration across module and Loaf boundaries.
-    fn newtype_declared_derive(&self, info: &NewtypeInfo, derive: DeriveId) -> Option<bool> {
-        let native = info
-            .rust_builtin_derives
+    /// A derive counts together with what it implies (`Ord` implies `Eq`). `None` when the derive is absent from an
+    /// incomplete list: `@rust.derive(...)` names a derive that the compiler cannot classify.
+    fn provided_derive(builtin_derives: &[String], complete: bool, derive: DeriveId) -> Option<bool> {
+        let provided = builtin_derives
             .iter()
-            .filter_map(|name| derives::from_str(name));
-        self.derive_from_declaration(&info.derives, &info.traits, native, info.derive_list_complete, derive)
-    }
-
-    /// Combine the source and native derive lists with trait adoptions and the builtin implication table.
-    fn derive_from_declaration(
-        &self,
-        derive_names: &[String],
-        trait_names: &[String],
-        native: impl Iterator<Item = DeriveId>,
-        complete: bool,
-        derive: DeriveId,
-    ) -> Option<bool> {
-        let provided = derive_names
-            .iter()
-            .filter_map(|spelling| self.builtin_derive_named(spelling))
-            .chain(
-                trait_names
-                    .iter()
-                    .filter_map(|spelling| self.builtin_derive_bound(spelling))
-                    .filter(|adopted| *adopted != DeriveId::Hash),
-            )
-            .chain(native)
+            .filter_map(|name| derives::from_str(name))
             .any(|id| id == derive || derives::implied_derives(id).contains(&derive));
-        if provided {
-            return Some(true);
-        }
-        complete.then_some(false)
+        (provided || complete).then_some(provided)
     }
 
     /// Resolve an `@derive(...)` spelling, including an import alias, to the builtin derive it names.
@@ -569,7 +588,8 @@ impl TypeChecker {
 
     /// Whether a non-`rusttype` newtype implements `derive`: its explicit derives first, then what lowering adds.
     ///
-    /// An omitted derive is known to be absent only when the producer classified the entire selection.
+    /// The underlying type decides what lowering adds only until the declaring module has listed it. An omitted derive
+    /// is known to be absent only when the producer classified the entire selection.
     pub(super) fn newtype_derive(
         &self,
         name: &str,
@@ -577,13 +597,13 @@ impl TypeChecker {
         derive: DeriveId,
         visiting: &mut Vec<String>,
     ) -> Option<bool> {
-        let declared = self.newtype_declared_derive(info, derive);
+        let declared = Self::provided_derive(&info.builtin_derives, info.derive_list_complete, derive);
         if declared == Some(true) {
             return Some(true);
         }
         match derive {
             DeriveId::Copy if Self::newtype_underlying_is_copy(&info.underlying) => Some(true),
-            DeriveId::Clone | DeriveId::Debug => {
+            DeriveId::Clone | DeriveId::Debug if !info.automatic_derives_listed => {
                 if self.newtype_automatic_derive(name, info, derive, visiting) {
                     return Some(true);
                 }
@@ -741,16 +761,48 @@ impl TypeChecker {
         !facts.has_unclassified_rust_derive
     }
 
-    /// Return the derive names lowering adds to a newtype automatically, in emission order (`Debug`, then `Clone`).
+    /// Prove which derives lowering adds to each newtype among `declarations`, and list them with the type. Call once
+    /// its declarations are collected and before any body is checked.
     ///
-    /// Recorded for lowering with the newtype's construction facts, so lowering and this relation agree on what a
-    /// newtype implements.
-    pub(in crate::typechecker) fn newtype_automatic_derive_names(&self, name: &str, info: &NewtypeInfo) -> Vec<String> {
-        [DeriveId::Debug, DeriveId::Clone]
-            .into_iter()
-            .filter(|derive| self.newtype_automatic_derive(name, info, *derive, &mut Vec::new()))
-            .map(|derive| derives::as_str(derive).to_string())
-            .collect()
+    /// Lowering takes them in emission order (`Debug`, then `Clone`). Every other reader of the type, here or in
+    /// another module, takes this answer instead of proving the underlying type again.
+    pub(in crate::typechecker) fn settle_newtype_derives(&mut self, declarations: &[Spanned<Declaration>]) {
+        for declaration in declarations {
+            let Declaration::Newtype(newtype) = &declaration.node else {
+                continue;
+            };
+            let Some(id) = self.symbols.lookup(&newtype.name) else {
+                continue;
+            };
+            let info = match self.symbols.get(id) {
+                Some(symbol) if symbol.span == declaration.span => match &symbol.kind {
+                    SymbolKind::Type(TypeInfo::Newtype(info)) if !info.is_rusttype => info,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let derives = [DeriveId::Debug, DeriveId::Clone]
+                .into_iter()
+                .filter(|derive| self.newtype_automatic_derive(&newtype.name, info, *derive, &mut Vec::new()))
+                .map(|derive| derives::as_str(derive).to_string())
+                .collect::<Vec<_>>();
+            if let Some(symbol) = self.symbols.get_mut(id)
+                && let SymbolKind::Type(TypeInfo::Newtype(info)) = &mut symbol.kind
+            {
+                for derive in &derives {
+                    if !info.builtin_derives.contains(derive) {
+                        info.builtin_derives.push(derive.clone());
+                    }
+                }
+                info.automatic_derives_listed = true;
+            }
+            if let Some(identity) = self.symbols.identity_of(id).cloned() {
+                self.type_info
+                    .declarations
+                    .newtype_automatic_derives
+                    .insert(identity, derives);
+            }
+        }
     }
 
     /// Return the stdlib surface type a type name refers to, unless a source declaration owns the spelling.
@@ -763,5 +815,205 @@ impl TypeChecker {
             surface_types::from_str(name)
                 .filter(|_| matches!(self.lookup_type_info(name), None | Some(TypeInfo::Builtin)))
         })
+    }
+}
+
+#[cfg(test)]
+pub(in crate::typechecker) mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use incan_lang::interop::metadata::RustImplPredicateEvidence;
+    use incan_lang::interop::{
+        RustImplTemplate, RustItemMetadata, RustTraitBound, RustTraitInfo, RustTypeInfo, RustVisibility,
+    };
+
+    use super::{DeriveId, DeriveSupport, ResolvedType, RustItemKind, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+
+    /// How many types the deepest nested type holds one inside the other.
+    const DEPTH: usize = 40;
+
+    /// The trait that the recorded implementations supply.
+    const CLONE: &str = "std::clone::Clone";
+
+    /// An implementation of `path` for `self_type`, whose parameters `params` and `consts` declare, on the condition
+    /// that each of `bounds` implements the trait named beside it.
+    fn implementation(
+        path: &str,
+        self_type: &str,
+        params: &[&str],
+        consts: &[&str],
+        bounds: &[(&str, &str)],
+    ) -> RustImplTemplate {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        RustImplTemplate {
+            definition: None,
+            predicate_evidence: Some(RustImplPredicateEvidence {
+                static_types: Vec::new(),
+                native_predicates: Vec::new(),
+                native_reference: None,
+                self_regions: None,
+                complete: true,
+            }),
+            path: path.into(),
+            mutable_reference: false,
+            self_type: self_type.into(),
+            type_params: owned(params),
+            const_params: owned(consts),
+            type_arguments: Vec::new(),
+            bounds: bounds
+                .iter()
+                .map(|(self_type, path)| RustTraitBound {
+                    self_type: (*self_type).into(),
+                    path: (*path).into(),
+                    type_arguments: Vec::new(),
+                    associated_type_bindings: Vec::new(),
+                })
+                .collect(),
+            associated_type_bindings: Vec::new(),
+        }
+    }
+
+    /// The record of a trait with these implementations, which may not be all of them.
+    fn relation(implementations: Vec<RustImplTemplate>) -> RustItemKind {
+        RustItemKind::Trait(RustTraitInfo {
+            implementation_templates_complete: false,
+            is_auto_trait: None,
+            compiler_provided: false,
+            is_in_prelude: true,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            items: Vec::new(),
+            implementations: implementations.into_iter().map(Into::into).collect(),
+            derive_macro: None,
+        })
+    }
+
+    /// Checked Rust facts where `demo::Handle` and `others` more types implement Clone, and `demo::Open` doesn't.
+    /// `demo::NestedN` implements it when `demo::NestedN-1` does, a condition stated twice as for a generic field used
+    /// twice. The implementations without a name of their own cover `demo::Marked` through the trait it implements,
+    /// references, pairs and arrays, and `demo::Renamed` publishes `demo::inner::Original`. Of the primitives, only
+    /// `str` implements it.
+    pub(in crate::typechecker) fn clone_facts(others: usize) -> Result<Arc<LoafIndex>, Box<dyn std::error::Error>> {
+        let nested = |level: usize| format!("demo::Nested{level}");
+        let mut clones = (0..others)
+            .map(|index| implementation(CLONE, &format!("demo::Other{index}"), &[], &[], &[]))
+            .collect::<Vec<_>>();
+        clones.push(implementation(CLONE, "demo::Handle", &[], &[], &[]));
+        clones.push(implementation(CLONE, "demo::inner::Original", &[], &[], &[]));
+        clones.push(implementation(CLONE, &nested(0), &[], &[], &[]));
+        clones.extend((1..=DEPTH).map(|level| {
+            let held = nested(level - 1);
+            implementation(CLONE, &nested(level), &[], &[], &[(&held, CLONE), (&held, CLONE)])
+        }));
+        clones.push(implementation(CLONE, "T", &["T"], &[], &[("T", "demo::Mark")]));
+        clones.push(implementation(CLONE, "&T", &["T"], &[], &[]));
+        clones.push(implementation(
+            CLONE,
+            "(A, B)",
+            &["A", "B"],
+            &[],
+            &[("A", CLONE), ("B", CLONE)],
+        ));
+        clones.push(implementation(CLONE, "[T; N]", &["T"], &["N"], &[("T", CLONE)]));
+        clones.push(implementation(CLONE, "str", &[], &[], &[]));
+        let marks = vec![implementation("demo::Mark", "demo::Marked", &[], &[], &[])];
+        let nominals = [
+            "demo::Handle",
+            "demo::Open",
+            "demo::Marked",
+            "demo::Renamed",
+            "demo::inner::Original",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..=DEPTH).map(nested))
+        .map(|path| (path, RustItemKind::Type(RustTypeInfo::default())));
+        let items = nominals
+            .chain([
+                (CLONE.to_owned(), relation(clones)),
+                ("demo::Mark".to_owned(), relation(marks)),
+            ])
+            .map(|(path, kind)| {
+                let item = RustItemMetadata {
+                    canonical_path: path.clone(),
+                    definition_path: (path == "demo::Renamed").then(|| "demo::inner::Original".to_owned()),
+                    visibility: RustVisibility::Public,
+                    kind,
+                };
+                (path, item)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        Ok(Arc::new(loaves))
+    }
+
+    /// The Clone support of a Rust type, and the names of the records that the answer read.
+    fn ask(loaves: &Arc<LoafIndex>, ty: &ResolvedType) -> (DeriveSupport, Vec<Vec<String>>) {
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::clone(loaves));
+        let support = checker.native_derive_support(ty, DeriveId::Clone);
+        let mut reads = Vec::new();
+        checker.native_queries.rust_record_reads.borrow().project(&mut reads);
+        (support, reads)
+    }
+
+    /// A proof reads a handful of implementations, however many other types implement Clone, and so does the answer
+    /// for a type without a proof: an implementation for another named type can't be the one it needs. A nested type's
+    /// proof settles each type it holds once, or its 40 levels would take 2^40 steps.
+    #[test]
+    fn a_native_clone_proof_reads_only_the_types_own_implementation() -> Result<(), Box<dyn std::error::Error>> {
+        let mut read = Vec::new();
+        for others in [10, 20] {
+            let loaves = clone_facts(others)?;
+            let ask = |name: &str| ask(&loaves, &ResolvedType::RustPath(name.into()));
+            let (support, handle) = ask("demo::Handle");
+            assert_eq!(support, DeriveSupport::Supported);
+            assert!(handle.len() <= 2, "{handle:?}");
+            let (support, nested) = ask(&format!("demo::Nested{DEPTH}"));
+            assert_eq!(support, DeriveSupport::Supported);
+            let (support, open) = ask("demo::Open");
+            assert_eq!(support, DeriveSupport::Unknown);
+            assert!(open.len() <= 3, "{open:?}");
+            read.push([handle, nested, open]);
+        }
+        assert_eq!(read[0], read[1]);
+        Ok(())
+    }
+
+    /// An implementation that doesn't spell the type's own name still proves it: a blanket one, one on a reference, a
+    /// tuple or an array, and one of a type that is reached through a re-export under another name. The same shapes
+    /// over a type without a Clone implementation stay unproved.
+    #[test]
+    fn an_implementation_under_another_name_proves_clone() -> Result<(), Box<dyn std::error::Error>> {
+        let loaves = clone_facts(3)?;
+        let native = |path: &str| ResolvedType::RustPath(path.into());
+        let pair = |second: &str| ResolvedType::Tuple(vec![native("demo::Handle"), native(second)]);
+        for (closed, open) in [
+            (native("demo::Marked"), native("demo::Open")),
+            (native("demo::Renamed"), native("demo::Open")),
+            (native("[demo::Handle; 2]"), native("[demo::Open; 2]")),
+            (pair("demo::Renamed"), pair("demo::Open")),
+        ] {
+            assert_eq!(ask(&loaves, &closed).0, DeriveSupport::Supported, "{closed:?}");
+            assert_eq!(ask(&loaves, &open).0, DeriveSupport::Unknown, "{open:?}");
+        }
+        // A reference needs nothing of the type that it names.
+        let reference = ResolvedType::Ref(Box::new(native("demo::Open")));
+        assert_eq!(ask(&loaves, &reference).0, DeriveSupport::Supported);
+        Ok(())
+    }
+
+    /// A primitive is proved by an implementation that names it, beside those that name a declared type.
+    #[test]
+    fn a_primitive_is_proved_by_the_implementation_that_names_it() -> Result<(), Box<dyn std::error::Error>> {
+        let loaves = clone_facts(3)?;
+        let primitive = |name: &str| ask(&loaves, &ResolvedType::RustPath(name.into())).0;
+        assert_eq!(primitive("str"), DeriveSupport::Supported);
+        assert_eq!(primitive("char"), DeriveSupport::Unknown);
+        Ok(())
     }
 }

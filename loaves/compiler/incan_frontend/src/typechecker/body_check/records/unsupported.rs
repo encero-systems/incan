@@ -57,15 +57,19 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         computed_property_accesses,
         ident_kinds: _,
         value_destination_types: _,
-        numeric_conversion_destinations,
+        nominal_callable_projections: _,
+        numeric_conversion_destinations: _,
         read_only_dict_lookups,
         chained_values_written_per_target,
         validated_newtype_coercions,
         source_targets: _,
         local_partial_method_targets,
+        restriction_declarations,
+        bound_method_values,
+        signature_reflections: _,
     } = value;
-    collect_nonempty!(refusals, "ExpressionArtifacts"; vocabulary_helper_tokens);
-    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; vocabulary_helper_tokens, restriction_declarations);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets, bound_method_values);
 }
 
 /// Refuse every unrepresented nonempty ReferenceArtifacts field; additions must choose a canonical capability.
@@ -86,6 +90,11 @@ pub(super) fn call_artifacts(value: &CallArtifacts) -> Result<(), NodeBindingErr
         body_ir_constructor_field_requirements: _,
         body_ir_reexport_calls: _,
         body_ir_string_slice_members: _,
+        stored_callable_places: _,
+        stored_callable_producers: _,
+        stored_callable_result_bindings: _,
+        stored_callable_evidence: _,
+        body_ir_stored_callable_fields: _,
         body_ir_self_result_methods: _,
         body_ir_async_call_targets: _,
         body_ir_native_constructor_bindings: _,
@@ -153,6 +162,7 @@ fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'st
         // The mutation record transports this graph's source projection; restore rebuilds it at settlement.
         mutation_flows: _,
         explicit_input_copy: _,
+        explicit_input_type_answers: _,
         body_ir_truthiness_receivers: _,
         body_ir_iterations,
         iterations,
@@ -178,6 +188,7 @@ pub(super) fn rust_interop_artifacts(value: &RustInteropArtifacts) -> Result<(),
 /// are represented.
 fn collect_rust_interop_artifacts(value: &RustInteropArtifacts, refusals: &mut Vec<&'static str>) {
     let RustInteropArtifacts {
+        layout_demands: _,
         storage_types,
         owner_parameters,
         copy_receivers,
@@ -185,35 +196,35 @@ fn collect_rust_interop_artifacts(value: &RustInteropArtifacts, refusals: &mut V
         checked_enums,
         checked_constants: _,
         checked_calls: _,
-        argument_adjustments,
+        argument_adjustments: _,
         declared_conversions,
         validated_rusttype_edges,
-        element_adjustments,
-        field_adjustments,
+        element_adjustments: _,
+        field_adjustments: _,
         field_projection_paths,
         field_values: _,
         checked_function_values,
         iteration_hooks: _,
         value_item_paths: _,
         value_native_types: _,
-        body_ir_diverging_import_calls,
+        body_ir_diverging_import_calls: _,
         receiver_contracts,
         rusttype_canonical_paths,
         item_public_paths,
         arg_coercions: _,
         trait_imports,
         rusttype_forwarded_trait_adoptions,
-        return_coercions,
-        native_return_consumers,
+        return_coercions: _,
+        native_return_consumers: _,
         closure_param_type_displays,
-        closure_storage,
-        native_callable_parameters,
+        closure_storage: _,
+        native_callable_parameters: _,
         function_param_type_displays,
         async_call_realizations,
         await_conversions,
         type_aliases,
     } = value;
-    collect_nonempty!(refusals, "RustInteropArtifacts"; storage_types, owner_parameters, copy_receivers, checked_layouts, checked_enums, argument_adjustments, declared_conversions, validated_rusttype_edges, element_adjustments, field_adjustments, field_projection_paths, checked_function_values, body_ir_diverging_import_calls, receiver_contracts, rusttype_canonical_paths, item_public_paths, trait_imports, rusttype_forwarded_trait_adoptions, return_coercions, native_return_consumers, closure_param_type_displays, closure_storage, native_callable_parameters, function_param_type_displays, async_call_realizations, await_conversions, type_aliases);
+    collect_nonempty!(refusals, "RustInteropArtifacts"; storage_types, owner_parameters, copy_receivers, checked_layouts, checked_enums, declared_conversions, validated_rusttype_edges, field_projection_paths, checked_function_values, receiver_contracts, rusttype_canonical_paths, item_public_paths, trait_imports, rusttype_forwarded_trait_adoptions, closure_param_type_displays, function_param_type_displays, async_call_realizations, await_conversions, type_aliases);
 }
 
 /// Refuse every unrepresented nonempty TraitArtifacts field; additions must choose a canonical capability.

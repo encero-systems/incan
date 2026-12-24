@@ -65,7 +65,10 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
             ("run", "oven run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]"),
             ("check", "oven check [PATH] [--format text|json] [UNIT OPTIONS]"),
             ("lint", "oven lint [PATH] [UNIT OPTIONS]"),
-            ("lock", "oven lock [--versions lowest|lowest-direct|newest] [PATH]"),
+            (
+                "lock",
+                "oven lock [--check] [--versions lowest|lowest-direct|newest] [--target TRIPLE] [PATH]",
+            ),
             ("add", "oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]"),
             ("dependency add", "oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]"),
             ("dependency list", "oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]"),
@@ -73,10 +76,13 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
             ("update", "oven update [NAME] [--project PATH]"),
             ("trust", "oven trust list | add publisher|loaf|project VALUE | remove publisher|loaf|project VALUE"),
             ("test", "oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]"),
-            ("describe-unit", "oven describe-unit PATH [--unattended] [UNIT OPTIONS]"),
+            ("describe-unit", "oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]"),
             ("build", "oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]"),
             ("owner stop", "oven owner stop"),
-            ("bakery status", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE"),
+            ("bakery status", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
+                + "repair-payload SHA256 FILE | rebind"),
+            ("bakery rebind", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
+                + "repair-payload SHA256 FILE | rebind"),
             ("inspect dependencies", "oven inspect dependencies PATH [UNIT OPTIONS]"),
             ("inspect features", "oven inspect features [PATH] [--format text|json] [--features A,B] [--no-default-features] [--all-features]"),
             ("new", "oven new [NAME] [--dir PATH] [--description TEXT] [--author AUTHOR] [--license LICENSE] [--force] [--yes]"),

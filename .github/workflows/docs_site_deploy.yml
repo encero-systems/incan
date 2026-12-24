@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   release:
     types: [ published ]
+  workflow_run:
+    workflows: [Release qualification]
+    types: [completed]
   workflow_dispatch:
     inputs:
       docs_version:
@@ -23,7 +26,11 @@ permissions:
 jobs:
   # Docs gates install the checked-in build-toolchain pin with Oven and Rust 1.98.0.
   deploy:
+    if: github.event_name != 'workflow_run'
     name: Deploy (GitHub Pages via mike)
+    concurrency:
+      group: docs-site-pages
+      queue: max
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -119,3 +126,66 @@ jobs:
           export INCAN_DOCS_BASE_PREFIX="${MINOR}"
           make docs-build
           mike deploy --push --update-aliases --alias-type redirect "${MINOR}" latest
+
+  installer:
+    name: Deploy the qualified release installer
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      pages: write
+    concurrency:
+      group: docs-site-pages
+      queue: max
+    steps:
+      - name: Fetch the installer from the qualifying run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: release-bootstrap
+          path: ${{ runner.temp }}/release-bootstrap
+
+      - uses: actions/checkout@v5
+        with:
+          ref: gh-pages
+
+      - name: Publish the release installer to incan.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          bootstrap="$RUNNER_TEMP/release-bootstrap"
+          [[ "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
+          [[ "$(cat "$bootstrap/toolchain-version.txt")" == "${RELEASE_TAG#v}" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" == "$RELEASE_SHA" ]]
+          release="repos/$GITHUB_REPOSITORY/releases"
+          [[ "$(gh api "$release/tags/$RELEASE_TAG" --jq .draft)" == false ]]
+
+          destination="install/$RELEASE_TAG"
+          mkdir -p "$destination"
+          cp "$bootstrap/install.sh" "$destination/install.sh"
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            latest="$(gh api "$release/latest" --jq .tag_name)"
+            if [[ "$latest" == "$RELEASE_TAG" ]]; then
+              cp "$bootstrap/install.sh" install.sh
+              git add -- install.sh
+            fi
+          fi
+          git add -- "$destination/install.sh"
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Publish installer for $RELEASE_TAG"
+            git push origin HEAD:gh-pages
+          fi
+
+          # A push made with GITHUB_TOKEN does not trigger a branch-source Pages build.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent

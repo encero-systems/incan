@@ -1,0 +1,10 @@
+[project]
+name = "incan_relink_start"
+version = "0.1.0"
+
+[project.scripts]
+main = "main.incn"
+
+# The projection tests stage scratch checkouts and run Git in them.
+[tool.incan.authority.environments.test]
+mode = "permissive"

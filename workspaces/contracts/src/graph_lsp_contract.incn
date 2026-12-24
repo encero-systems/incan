@@ -1,17 +1,18 @@
 """Optional live-editor parity checks within the existing Incan graph relationship case."""
 
 from rust::std::env import var
-from rust::std::process import Command
+from std.environ import get_or
 from std.fs import Path
+from graph_native_commands import lsp_binary, lsp_build_arguments
 from std.json import JsonValue, parse
-from protocol_peer import Peer, decode, start
+from protocol_peer import Peer, start
 from files import io_result, items, json_result, json_text, optional_text, parse_json, read, required, required_text, write
 from run import invoke
 from graph_mcp_contract import mcp_graph_answers
 from graph_mixed_contract import selected_record
 
 
-pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
+pub def check_lsp(incan: str, project: Path, check_patterns: bool) -> Result[None, str]:
     """
     When INCAN_LSP is supplied, require real stdio navigation over the Incan graph case.
 
@@ -34,7 +35,7 @@ pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
     root = selected_editor_root(incan, project)?
     previous = editor_views(root)?
     mut peer = start(binary, project, arguments=["--profile", "release"])?
-    observed = observe_editor(incan, peer, project, source, root, previous)
+    observed = observe_editor(incan, peer, project, source, root, previous, check_patterns)
     shutdown = peer.request(9, "shutdown", JsonValue.null())
     exited = peer.notify("exit", JsonValue.null())
     peer.finish()?
@@ -179,14 +180,6 @@ pub def check_untrusted_vocabulary(incan: str, project: Path) -> Result[None, st
     return observed
 
 
-def lsp_binary() -> Option[str]:
-    """Read the optional LSP path supplied to the graph Contracts runner."""
-    environment_key: str = "INCAN_LSP"
-    return match var(environment_key):
-        Ok(value) => Some(str(value))
-        Err(_) => None
-
-
 def prepared_vocabulary(project: Path) -> bool:
     """Detect registration metadata or either executable, even when preparation created a directory."""
     root = project.joinpath("deps/words/target/incan/vocabulary")
@@ -237,6 +230,7 @@ def observe_editor(
     source: str,
     root: Path,
     previous: list[str],
+    check_patterns: bool,
 ) -> Result[list[str], str]:
     """Drive existing navigation and sample each versioned overlay before changing the buffer again."""
     uri = file_uri(project.joinpath("src").joinpath("main.incn"))
@@ -268,6 +262,8 @@ def observe_editor(
     observed.append(matching_mirrors(root, previous, relative, source)?)
     # 2. Checked imports and navigation share public metadata and declaration relationships.
     check_standard_completions(peer, uri, source)?
+    if check_patterns:
+        check_pattern_completions_and_hover(peer, uri, source)?
     at_helper = cursor(uri, source, "println(helper())", "helper")?
     definition = peer.request(2, "textDocument/definition", at_helper)?
     if "/src/provider.incn" not in json_text(definition)?:
@@ -613,7 +609,7 @@ def check_profile(incan: str, project: Path, source: Path, observed_view: str) -
     """Check that the LSP selected the same view as the ordinary release-profile overlay command."""
     result = invoke(incan, ["check", source.0, "--overlay", source.0, "--profile", "release"], project)?
     if result.code != Some(0):
-        return Err(f"cannot check the release editor view: {result.stderr}")
+        return Err("cannot check the release editor view")
     answer = parse_json(result.stdout)?
     if required(answer, "ok")?.as_bool() != Some(true):
         return Err("the release editor view refused the unchanged source")
@@ -627,7 +623,7 @@ def selected_editor_root(incan: str, project: Path) -> Result[Path, str]:
     """Use the effective Bakery selected by the ordinary home and environment."""
     status = invoke(incan, ["bakery", "status", "--format", "json"], project, arg0=Some("oven"))?
     if status.code != Some(0):
-        return Err(f"cannot read the selected Bakery: {status.stderr}")
+        return Err("cannot read the selected Bakery")
     report = parse_json(status.stdout)?
     schema = required_text(report, "schema")?
     if schema != "incan.oven.store-status/1":
@@ -701,11 +697,12 @@ def check_vocabulary(incan: str, binary: str, project: Path) -> Result[None, str
 
 def prepare(incan: str, project: Path, profile: str = "debug") -> Result[None, str]:
     """Prepare the consumer's declared Loaves through Oven before a live session reads their compiled interfaces."""
-    mut command = Command.new(incan)
-    command.arg("build").arg("src/main.incn").arg("--profile").arg(profile).current_dir(project.0)
-    output = command.output().map_err((error) => str(error))?
-    if not output.status.success():
-        return Err(f"cannot prepare the LSP consumer: {decode(output.stderr)?}")
+    channel = get_or("INCAN_ENGINE_TRACE", "")
+    output = invoke(
+        incan, lsp_build_arguments(profile), project, [f"INCAN_ENGINE_TRACE={channel}"],
+    )?
+    if output.code != Some(0):
+        return Err("cannot prepare the LSP consumer")
     return Ok(None)
 
 
@@ -730,6 +727,31 @@ def cursor(uri: str, source: str, line_fragment: str, name: str) -> Result[JsonV
                     ),
                 )
     return Err(f"fixture has no {line_fragment}")
+
+
+def check_pattern_completions_and_hover(mut peer: Peer, uri: str, source: str) -> Result[None, str]:
+    """The editor exposes checked pattern bindings only in the body of the branch that binds them."""
+    positions: list[tuple[int, str, str, list[str]]] = [
+        (31, "println(primary_code)", "primary_code", ["primary_code"]),
+        (32, "elif let Some(backup_code)", "= backup", []),
+        (33, "println(backup_code)", "backup_code", ["backup_code"]),
+        (34, "branch fallback", "branch fallback", []),
+    ]
+    for request, line, token, expected in positions:
+        position = cursor(uri, source, line, token)?
+        completions = peer.request(request, "textDocument/completion", position)?
+        mut bindings: list[str] = []
+        for item in json_result(completions.expect_array())?:
+            label = required_text(item, "label")?
+            if label == "primary_code" or label == "backup_code":
+                bindings.append(label)
+        if bindings != expected:
+            return Err(f"LSP pattern completions at {line} were {bindings}, expected {expected}")
+    binding = cursor(uri, source, "println(backup_code)", "backup_code")?
+    hover = peer.request(35, "textDocument/hover", binding)?
+    if "Canonical declaration:" not in json_text(hover)? or "backup_code" not in json_text(hover)?:
+        return Err("LSP hover lost the checked elif let binding")
+    return Ok(None)
 
 
 def check_standard_completions(mut peer: Peer, uri: str, source: str) -> Result[None, str]:

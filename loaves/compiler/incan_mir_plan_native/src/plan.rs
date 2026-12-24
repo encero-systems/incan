@@ -2,11 +2,13 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use incan_semantics_core::wire_digest::WireDigest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::body::{BasicBlock, Callee, FieldMetadata, Local, Parameter};
+use crate::body_uses::{NativeBodyUse, NativeBodyUseIndex};
 use crate::record_types::CheckedType;
 use crate::types::{PlanType, SourceSpan, TupleElement};
 
@@ -43,8 +45,67 @@ pub struct GenericLoan {
     pub ty: PlanType,
 }
 
+/// One native binder and its checked trait predicates in Rust parameter order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenParameter {
+    /// Name used in the Rust declaration and its diagnostics.
+    pub name: String,
+    /// Trait paths from the checked bound's native identity.
+    pub bounds: Vec<OpenBound>,
+}
+
+/// One checked native trait predicate on a type binder or a source trait's Self.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenBound {
+    /// The actual native trait destination, independent of the source name used in the bound.
+    pub path: String,
+    /// The trait's checked type arguments in declaration order.
+    pub arguments: Vec<GenericLayoutType>,
+}
+
+impl OpenBound {
+    /// Name a trait without explicit type arguments.
+    pub fn plain(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+/// One inherent method on a producer-owned generic layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenOwner {
+    /// Exact native declaration name in this library.
+    pub item: String,
+    /// Inherent method name exposed to the Rust host.
+    pub method: String,
+    /// Number of leading native binders owned by the enclosing impl.
+    pub binders: usize,
+    /// Receiver presence. Associated functions have no receiver slot.
+    pub receiver: bool,
+    /// Checked public visibility. Private methods are emitted only when another open item reaches them.
+    pub public: bool,
+    /// Authored defaults shown on the projected native method, empty when all slots are required.
+    #[serde(default)]
+    pub default_docs: Vec<String>,
+    /// The method that Rust callers call instead of this body, when the body borrows an input that they give away.
+    #[serde(default)]
+    pub forwarder: Option<OpenForwarder>,
+}
+
+/// The public method of a private open body: it takes some inputs by value and lends them to the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenForwarder {
+    /// Inherent method name exposed to the Rust host.
+    pub method: String,
+    /// Position of each input that the method takes by value and the body borrows.
+    pub owned: Vec<usize>,
+}
+
 /// A declaration and its body, with locals zero through parameter count reserved.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Function {
     pub name: String,
     pub parameters: Vec<Parameter>,
@@ -65,6 +126,24 @@ pub struct Function {
     pub generic_loans: Vec<GenericLoan>,
     /// Parameter slot whose loan is retained inside an owned native result; -1 means no retained result source.
     pub retained_result_source: i64,
+    /// Present only on the defining Loaf's open native items.
+    pub open_parameters: Vec<OpenParameter>,
+    /// The enclosing generic nominal, when this frame is an inherent method.
+    pub open_owner: Option<OpenOwner>,
+}
+
+impl Serialize for Function {
+    /// Write the existing ordered function wire record.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Function::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Function {
+    /// Share this function's paths within its decode, reusing an enclosing Plan scope when present.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::span_file::with_decoded_span_files(|| Function::deserialize(deserializer))
+    }
 }
 
 impl Function {
@@ -90,6 +169,8 @@ impl Function {
             signature_lifetimes: Vec::new(),
             generic_loans: Vec::new(),
             retained_result_source: -1,
+            open_parameters: Vec::new(),
+            open_owner: None,
         }
     }
 }
@@ -98,11 +179,66 @@ impl Function {
 // E2-finalized-plan-slot-interop: the authored PlacedRecord result cannot lend a finalized native Function.
 #[derive(Clone)]
 pub struct FunctionSlot {
-    function: Arc<Function>,
+    function: Arc<PositionedFunction>,
     placement_independent: bool,
 }
 
+/// One shared native function allocation with a fingerprint of its exact positioned wire bytes.
+#[derive(Clone)]
+pub struct PositionedFunction {
+    body: Function,
+    digest: OnceLock<Result<[u8; 32], String>>,
+    uses: OnceLock<NativeBodyUseIndex>,
+}
+
+impl Deref for PositionedFunction {
+    type Target = Function;
+
+    /// Lend the immutable positioned function to its native body consumer.
+    fn deref(&self) -> &Function {
+        &self.body
+    }
+}
+
+impl PositionedFunction {
+    /// Lend the effects indexed during placement. A wire product builds its process-local index on first use.
+    pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
+        self.uses
+            .get_or_init(|| NativeBodyUseIndex::for_body(&self.body))
+            .uses(&self.body)
+    }
+}
+
 impl FunctionSlot {
+    /// Share the immutable function with a downstream reader that has no use for its mutable placement slot.
+    pub fn share_body(&self) -> Arc<PositionedFunction> {
+        Arc::clone(&self.function)
+    }
+
+    /// Authenticate this placement once while all requests share this immutable function allocation.
+    pub fn positioned_digest(&self) -> Result<&[u8; 32], &str> {
+        self.function
+            .digest
+            .get_or_init(|| {
+                postcard::to_io(&self.function.body, WireDigest::new(std::io::sink()))
+                    .map(|writer| writer.finish().1)
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    /// Lend only the declaration effects indexed under this exact placement. An independently restored wire
+    /// product establishes the same process-local index once, because it carries no in-memory placement facts.
+    pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
+        self.function.native_uses()
+    }
+
+    /// Attach the declaration index computed while folding this immutable native product.
+    pub(crate) fn attach_native_uses(&self, uses: NativeBodyUseIndex) {
+        let _ = self.function.uses.set(uses);
+    }
+
     /// Mark a checked function whose product has no enum positions to change during the carrier fold.
     pub(crate) fn keep_placement(&mut self) {
         self.placement_independent = true;
@@ -113,17 +249,52 @@ impl FunctionSlot {
         self.placement_independent
     }
 
+    /// Give back executable storage while keeping the signature and source span available to later queries.
+    pub fn release_executable(&mut self) {
+        if let Some(positioned) = Arc::get_mut(&mut self.function) {
+            positioned.body.locals = Vec::new();
+            positioned.body.blocks = Vec::new();
+            positioned.digest = OnceLock::new();
+            positioned.uses = OnceLock::new();
+            return;
+        }
+        let source = &self.function.body;
+        *self = Self::from(Function {
+            name: source.name.clone(),
+            parameters: source.parameters.clone(),
+            return_type: source.return_type.clone(),
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            span: source.span.clone(),
+            is_async: source.is_async,
+            future_callee: source.future_callee.clone(),
+            attributes: source.attributes.clone(),
+            signature_lifetimes: source.signature_lifetimes.clone(),
+            generic_loans: source.generic_loans.clone(),
+            retained_result_source: source.retained_result_source,
+            open_parameters: source.open_parameters.clone(),
+            open_owner: source.open_owner.clone(),
+        });
+    }
+
     /// Change this request's function without changing a previously retained value.
     pub fn make_mut(&mut self) -> &mut Function {
         self.placement_independent = false;
-        Arc::make_mut(&mut self.function)
+        let function = Arc::make_mut(&mut self.function);
+        drop(function.digest.take());
+        drop(function.uses.take());
+        &mut function.body
     }
 }
 
 impl From<Function> for FunctionSlot {
     fn from(function: Function) -> Self {
         Self {
-            function: Arc::new(function),
+            function: Arc::new(PositionedFunction {
+                body: function,
+                digest: OnceLock::new(),
+                uses: OnceLock::new(),
+            }),
             placement_independent: false,
         }
     }
@@ -133,25 +304,25 @@ impl Deref for FunctionSlot {
     type Target = Function;
 
     fn deref(&self) -> &Function {
-        &self.function
+        &self.function.body
     }
 }
 
 impl PartialEq for FunctionSlot {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.function, &other.function) || self.function == other.function
+        Arc::ptr_eq(&self.function, &other.function) || self.function.body == other.function.body
     }
 }
 
 impl fmt::Debug for FunctionSlot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.function.as_ref().fmt(formatter)
+        self.function.body.fmt(formatter)
     }
 }
 
 impl Serialize for FunctionSlot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.function.as_ref().serialize(serializer)
+        self.function.body.serialize(serializer)
     }
 }
 
@@ -167,7 +338,8 @@ impl<'de> Deserialize<'de> for FunctionSlot {
 ///
 /// External declarations give validation a signature and explicit type arguments before rustc runs. The adapter
 /// verifies those signatures against the loaded dependency metadata.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Plan {
     pub enums: Vec<EnumDeclaration>,
     pub models: Vec<ModelDeclaration>,
@@ -187,9 +359,63 @@ pub struct Plan {
     /// A library publishes each generic ADT once; concrete layouts alias its instantiations.
     pub generic_models: Vec<GenericModelDeclaration>,
     pub generic_enums: Vec<GenericEnumDeclaration>,
+    /// Source-owned Rust trait declarations needed by this Loaf's open native items.
+    pub open_traits: Vec<OpenTrait>,
+}
+
+impl<'de> Deserialize<'de> for Plan {
+    /// Give the transported Plan one path allocation per source file for all of its native spans.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::span_file::with_decoded_span_files(|| Plan::deserialize(deserializer))
+    }
+}
+
+/// The native wire order is shared by the owned Plan and a report that lends separately held body products.
+#[derive(Serialize)]
+#[serde(rename = "Plan")]
+struct PlanSerialization<'a, Bodies: ?Sized> {
+    enums: &'a [EnumDeclaration],
+    models: &'a [ModelDeclaration],
+    functions: &'a Bodies,
+    externals: &'a [ExternalFunction],
+    span: &'a SourceSpan,
+    statics: &'a [StaticCell],
+    exports: &'a [PlanExport],
+    tests: &'a [String],
+    zip_carriers: &'a [ZipCarrier],
+    programs: &'a [String],
+    generic_models: &'a [GenericModelDeclaration],
+    generic_enums: &'a [GenericEnumDeclaration],
+    open_traits: &'a [OpenTrait],
+}
+
+impl Serialize for Plan {
+    /// Write the canonical wire order from one owned plan.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serializable_with_functions(&self.functions).serialize(serializer)
+    }
 }
 
 impl Plan {
+    /// Lend the plan tables and an independently owned body sequence in the existing wire order.
+    pub fn serializable_with_functions<'a>(&'a self, functions: &'a (impl Serialize + ?Sized)) -> impl Serialize + 'a {
+        PlanSerialization {
+            enums: &self.enums,
+            models: &self.models,
+            functions,
+            externals: &self.externals,
+            span: &self.span,
+            statics: &self.statics,
+            exports: &self.exports,
+            tests: &self.tests,
+            zip_carriers: &self.zip_carriers,
+            programs: &self.programs,
+            generic_models: &self.generic_models,
+            generic_enums: &self.generic_enums,
+            open_traits: &self.open_traits,
+        }
+    }
+
     /// A plan with no statics, exports, tests, zip carriers, programs or generic templates.
     pub fn new(
         enums: Vec<EnumDeclaration>,
@@ -211,6 +437,7 @@ impl Plan {
             programs: Vec::new(),
             generic_models: Vec::new(),
             generic_enums: Vec::new(),
+            open_traits: Vec::new(),
         }
     }
 }
@@ -226,6 +453,84 @@ pub enum GenericLayoutType {
     FunctionPointer(Vec<GenericLayoutType>),
     /// One shared callable input whose referent still contains the provider's layout binders.
     SharedReference(Box<GenericLayoutType>),
+    /// The standard owning callable view with open layout binders and its checked receiver access.
+    CallableView(Vec<GenericLayoutType>, bool),
+}
+
+impl GenericLayoutType {
+    /// Detect when stored payloads impose a derive predicate. References and callable signatures lend or describe
+    /// the named type without requiring its implementation of the storage derive.
+    pub fn stores_parameter(&self, parameter: &str) -> bool {
+        match self {
+            Self::Parameter(name) => name == parameter,
+            Self::Applied(_, arguments) | Self::Tuple(arguments) => {
+                arguments.iter().any(|argument| argument.stores_parameter(parameter))
+            }
+            Self::Concrete(_) | Self::FunctionPointer(_) | Self::CallableView(..) | Self::SharedReference(_) => false,
+        }
+    }
+}
+
+/// One checked source trait in the Loaf that declares it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTrait {
+    /// The canonical native definition name.
+    pub name: String,
+    /// Ordered trait binders after Rust's implicit Self.
+    pub parameters: Vec<String>,
+    /// Native identities of the checked direct supertraits.
+    pub supertraits: Vec<OpenBound>,
+    /// Checked associated functions and methods in declaration order.
+    pub methods: Vec<OpenTraitMethod>,
+    /// Checked storage requirements represented as Rust reference accessors.
+    pub fields: Vec<OpenTraitField>,
+    /// Concrete implementations authorized by the checker's adoption or primitive adapter.
+    pub implementations: Vec<OpenTraitImplementation>,
+}
+
+/// One checked field requirement of a source trait.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTraitField {
+    /// The authored name of the required field.
+    pub name: String,
+    /// The checked stored type after binding the declaring trait's parameters.
+    pub ty: GenericLayoutType,
+}
+
+impl OpenTraitField {
+    /// Name the trait slot that lends the authenticated adopter storage with the requested access.
+    pub fn accessor(name: &str, mutable: bool) -> String {
+        let mode = if mutable { "write" } else { "read" };
+        format!("__incan_field_{mode}_{name}")
+    }
+}
+
+/// A checked associated callable. A default invokes the same native body as an open Incan frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTraitMethod {
+    /// The Rust-visible member spelling of the checked slot.
+    pub name: String,
+    /// Whether the implicit Rust receiver borrows the owner mutably. None is an associated function.
+    pub receiver: Option<bool>,
+    /// Checked ordinary input ABI, in order after the optional receiver.
+    pub inputs: Vec<GenericLayoutType>,
+    /// The checked result type, possibly using the trait's Self or declared arguments.
+    pub output: GenericLayoutType,
+    /// Defining native function for a checked default body.
+    pub default_body: Option<String>,
+}
+
+/// The native ABI of one checked concrete adopter and the bodies that fill its explicitly implemented slots.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenTraitImplementation {
+    /// Defining native layout of the adopter, or its checked primitive type.
+    pub owner: GenericLayoutType,
+    /// Explicit arguments of this trait adoption, apart from Self.
+    pub arguments: Vec<GenericLayoutType>,
+    /// Slot spelling and checked defining executable body, in trait declaration order.
+    pub methods: Vec<(String, String)>,
+    /// Native stored field names selected by conformance, in requirement declaration order.
+    pub fields: Vec<String>,
 }
 
 /// One source field in a generic ADT, in declaration order and with its checked visibility.
@@ -279,6 +584,10 @@ pub struct ZipCarrier {
 pub struct PlanExport {
     pub name: String,
     pub path: String,
+    /// The checked publication binding, used before the adapter consumes the resolved crate-relative path.
+    /// Authored placement is never part of the serialized native export.
+    #[serde(skip)]
+    pub declaration: Option<incan_semantics_core::CanonicalSymbolId>,
 }
 
 /// One computed module static's native storage: a lazily initialized cell holding a value of `ty`.
@@ -298,6 +607,11 @@ pub struct StaticCell {
 /// Spell a native operation attached to the unit's storage slot. Only producer-local plans use slot names.
 pub fn static_accessor_name(slot: i64, operation: &str) -> String {
     format!("__incan_static_{operation}_{slot}")
+}
+
+/// Name a whole-loop guard accessor from an existing stable initializer or published shared-access identity.
+pub fn static_loan_accessor(owner: &str) -> String {
+    format!("{owner}__read_guard")
 }
 
 /// Checked source poll and item carrier authorizing an ordinary native SDK iterator implementation.
@@ -331,7 +645,8 @@ pub struct NativeTraitAdoption {
 
 /// Checked field layout and implicit derives for one concrete source nominal layout.
 ///
-/// A newtype has exactly one public field named `0`, emitted as a tuple slot; named model fields retain their names.
+/// A newtype has exactly one field named `0`, emitted as a tuple slot. Validated newtypes keep this slot private.
+/// Named model fields retain their declared names and visibility.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDeclaration {
     pub name: String,
@@ -366,7 +681,7 @@ pub struct ModelDeclaration {
     pub fallible_iterator: Option<FallibleIteratorMethods>,
     /// Ordinary native Iterator needs only the selected poll; its sum default remains SDK-owned.
     pub iterator: Option<IteratorMethods>,
-    /// A checked standard Callable1 member and its ordered owned input/output carriers; empty grants no bridge.
+    /// A checked standard callable member and its ordered input and output carriers. Empty grants no bridge.
     pub callable_method: String,
     pub callable_signature: Vec<PlanType>,
     /// The selected source SDK TryFrom[str] identity authenticates this planned Incan conversion root. Empty paired
@@ -523,6 +838,8 @@ crate::structural_debug!(
     signature_lifetimes,
     generic_loans,
     retained_result_source,
+    open_parameters,
+    open_owner,
 );
 crate::structural_debug!(
     Plan,
@@ -539,6 +856,7 @@ crate::structural_debug!(
     programs,
     generic_models,
     generic_enums,
+    open_traits,
 );
 crate::structural_debug!(GenericLayoutField, "GenericLayoutField", name, ty, public);
 crate::structural_debug!(

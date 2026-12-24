@@ -1,0 +1,15 @@
+def numbers() -> Generator[int]:
+    """Supply a generator whose state cannot be copied out of a dictionary."""
+    yield 1
+
+
+def pick(streams: dict[str, Generator[int]], key: str) -> Option[Generator[int]]:
+    """Exercise refusal when a lookup tries to return a stored generator."""
+    return streams.get(key)
+
+
+def main() -> None:
+    """Provide a live dictionary value for the refused lookup."""
+    streams: dict[str, Generator[int]] = {"a": numbers()}
+    found = pick(streams, "a")
+    println(found is None)

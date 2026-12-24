@@ -1,5 +1,7 @@
 //! Published alias, constant, trait, enum, nominal and type-context round trips.
 
+use std::sync::Arc;
+
 use super::{
     BTreeMap, BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
     DeclarationCoverage, ExecutableDeclaration, HirSourceSpan, IncanPrimitiveType, IncanType, ScopeId,
@@ -18,7 +20,7 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
     let mut source_type = published_type.clone();
     source_type.origin = SymbolOrigin::Module(vec!["lib".into()]);
     let mut exported = body("exported", 1);
-    exported.block.stmts.push(Statement {
+    Arc::make_mut(&mut exported.block).stmts.push(Statement {
         span: exported.span,
         kind: StatementKind::Assign {
             place: Place::from_local(LocalId(0)),
@@ -35,6 +37,8 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
     input.nominal_declarations.push(crate::body_ir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -58,6 +62,7 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: crate::body_ir::NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: crate::body_ir::NewtypeStringConversion::Unselected,
         derives: vec![],
         named_type_identities: Default::default(),
@@ -84,7 +89,10 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
             ..
         },
         ..
-    }) = input.bodies.first_mut().and_then(|body| body.block.stmts.first_mut())
+    }) = input
+        .bodies
+        .first_mut()
+        .and_then(|body| Arc::make_mut(&mut body.block).stmts.first_mut())
     else {
         return Err("source Result disappeared".into());
     };
@@ -247,6 +255,8 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             let value = crate::body_ir::EnumDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: None,
+                record_identity_absence: None,
+                renamed_from: None,
                 native_item: String::new(),
                 native_type_arguments: Vec::new(),
                 direct_declaration_id: CompilerNodeId::declaration_span("lib", 200, 299),
@@ -258,6 +268,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                     direct_declaration_id: CompilerNodeId::declaration_span("lib", 300, 399),
                     canonical: variant.clone(),
                     name: "Ready".into(),
+                    renamed_from: None,
                     fields: vec![IncanType::Primitive(IncanPrimitiveType::Int)],
                 }],
                 derives: Vec::new(),
@@ -327,7 +338,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             let mut unavailable = body("unavailable_default", 7);
             unavailable.canonical = Some(slot.clone());
             unavailable.span = slot.declaration_span;
-            unavailable.block.stmts.push(Statement {
+            Arc::make_mut(&mut unavailable.block).stmts.push(Statement {
                 kind: StatementKind::Unsupported {
                     description: "unavailable default".into(),
                 },
@@ -364,7 +375,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 DeclarationCoverage::Uncovered(CoverageReason::UnsupportedConstruct)
             ));
             let mut caller = body("requests_default", 8);
-            caller.block.stmts.push(call(slot.clone()));
+            Arc::make_mut(&mut caller.block).stmts.push(call(slot.clone()));
             module.bodies.push(caller);
             public.insert(identity("requests_default", 8));
             let bytes = publish(&module, &public)?;
@@ -500,6 +511,8 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             module.nominal_declarations.push(crate::body_ir::NominalDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: None,
+                record_identity_absence: None,
+                renamed_from: None,
                 trait_adoptions: Vec::new(),
                 native_item: String::new(),
                 class_inheritance: None,
@@ -523,6 +536,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 method_partial_defaults: Vec::new(),
                 display_method: None,
                 newtype_deserialize: crate::body_ir::NewtypeDeserialize::Unselected,
+                newtype_predicates: None,
                 newtype_string_conversion: crate::body_ir::NewtypeStringConversion::Unselected,
                 derives: vec![],
                 named_type_identities: Default::default(),
@@ -550,6 +564,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             let mut private_type = identity("private_layout_secret", 4);
             private_type.kind = SemanticSourceTargetKind::Model;
             std::sync::Arc::make_mut(&mut nominal.named_type_identities)
+                .make_mut()
                 .insert("private_layout_secret".into(), private_type);
             let bytes = publish(&module, &complete_public)?;
             assert!(!SurfaceReader::open(&bytes)?.covers(&type_id));
@@ -585,6 +600,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 mutable: false,
                 input_access: crate::IncanInputAccess::Inferred,
                 native_owned: false,
+                native_vector: false,
                 kind: crate::IncanCallableParamKind::Normal,
                 local: crate::body_ir::LocalId(0),
                 name: "product".into(),
@@ -592,19 +608,20 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                 span: exported.span,
                 default: CallableParamDefault::Required,
             });
-            exported.named_type_identities = std::collections::BTreeMap::from([
+            exported.named_type_identities = crate::body_ir::IdentityScope::share(std::collections::BTreeMap::from([
                 ("First".into(), first.clone()),
                 ("Second".into(), second.clone()),
                 ("unused_private_secret".into(), identity("unused_private_secret", 3)),
-            ])
-            .into();
+            ]));
             let bytes = publish(&module(vec![exported]), &BTreeSet::from([identity("exported", 1)]))?;
             let reader = SurfaceReader::open(&bytes)?;
             let decoded = reader.declaration(&identity("exported", 1))?;
             assert_eq!(
                 decoded.named_type_identities,
-                std::collections::BTreeMap::from([("First".into(), first.clone()), ("Second".into(), second.clone())])
-                    .into()
+                crate::body_ir::IdentityScope::share(std::collections::BTreeMap::from([
+                    ("First".into(), first.clone()),
+                    ("Second".into(), second.clone()),
+                ]))
             );
             let DeclarationCoverage::Covered { requirements, .. } =
                 reader.index().coverage(&identity("exported", 1))?
@@ -665,6 +682,7 @@ const PUBLIC_CONTEXTS_BODY_CASES: &[SourceMutRow<Body>] = &[
                 name: Some("local".into()),
                 identity: Some(Box::new(local_identity)),
                 ty: IncanType::Primitive(IncanPrimitiveType::Int),
+                inferred_loan: false,
                 origin: crate::body_ir::LocalOrigin::UserBinding,
                 scope: ScopeId(0),
                 span: exported.span,

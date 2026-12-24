@@ -9,7 +9,7 @@ use super::{
 };
 
 /// Why a checked owner's records cannot be projected: a record its eligibility selection found has disappeared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CheckedRecordError {
     /// The owner's declaration record disappeared after eligibility selection.
     #[error("declaration record disappeared after eligibility selection")]
@@ -20,6 +20,9 @@ pub enum CheckedRecordError {
     /// The owner's final record disappeared after eligibility selection.
     #[error("final record disappeared after eligibility selection")]
     FinalDisappeared,
+    /// The current activation could not authenticate a Rust lookup witness.
+    #[error("Rust lookup witness refused: {0}")]
+    RustWitness(String),
 }
 
 impl From<CheckedRecordError> for String {
@@ -70,7 +73,8 @@ struct OwnerRecordContext<'f> {
 }
 
 impl OwnerRecordContext<'_> {
-    /// One owner's checked records, or the fallback that names why they are unavailable.
+    /// Project the owner's checked records or explain their absence. Keep the resolved dependency reads for the
+    /// namespace when the owner has no stable identity of its own.
     fn owner_record_output(
         &self,
         name: &str,
@@ -90,9 +94,7 @@ impl OwnerRecordContext<'_> {
             ));
         };
         let stable = if method {
-            crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, self.program, span)
-                .ok()
-                .map(|nodes| nodes.owner().clone())
+            crate::typechecker::canonical_nodes::SemanticNodeBindings::identity(checker, self.program, span).ok()
         } else {
             checker
                 .type_info()
@@ -101,14 +103,7 @@ impl OwnerRecordContext<'_> {
                 .get(canonical)
                 .cloned()
         };
-        let Some(identity) = stable.map(|identity| identity.render_compact()) else {
-            return Ok(self.fallback(
-                name,
-                span,
-                None,
-                "checked owner has no stable declaration identity".into(),
-            ));
-        };
+        let identity = stable.map(|identity| identity.render_compact());
         let semantic_owner = self
             .identities_by_name
             .get(canonical.declaration_name.as_str())
@@ -126,11 +121,16 @@ impl OwnerRecordContext<'_> {
             });
         if method && semantic_owner.is_none() {
             let reason = "method has no exact checked dependency owner".into();
-            return Ok(self.fallback(name, span, Some(identity), reason));
+            return Ok(self.fallback(name, span, identity, reason));
         }
         let dependency_reads = match self.dependency_reads(canonical, semantic_owner, method) {
             Ok(reads) => reads,
-            Err(reason) => return Ok(self.fallback(name, span, Some(identity), reason)),
+            Err(reason) => return Ok(self.fallback(name, span, identity, reason)),
+        };
+        // The namespace still publishes this body and needs the reads of every declaration it names.
+        let Some(identity) = identity else {
+            let refusal = ("checked owner has no stable declaration identity".into(), Vec::new());
+            return Ok(self.fallback_with_refusals(name, span, None, refusal, dependency_reads));
         };
         if let Some(reason) = missing_record_reason(checker, span) {
             let refusals = checker
@@ -155,6 +155,9 @@ impl OwnerRecordContext<'_> {
         } else {
             checker.record_body_check_outcome(span, "fresh");
         }
+        let rust_witnesses = checker
+            .rust_lookup_witnesses(declaration_record.rows.iter().chain(&final_record.rows))
+            .map_err(CheckedRecordError::RustWitness)?;
         Ok(CheckedOwnerRecordOutput::Value(CheckedOwnerRecordFields {
             name: name.to_owned(),
             span,
@@ -162,6 +165,7 @@ impl OwnerRecordContext<'_> {
             declaration: declaration_record,
             local: local_record,
             final_value: final_record,
+            rust_witnesses,
             dependency_reads,
             method_lookups: checker.checked_method_lookups(span),
         }))

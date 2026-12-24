@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use incan_semantics_core::body_ir::loaf_item_path;
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_incan_symbol_identity};
+use incan_semantics_core::body_ir::loaf_symbol_path;
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_emitted_symbol};
 use internal_models_bindings::MappedView;
 use internal_models_native::record_lengths::record_length;
 
@@ -34,6 +34,7 @@ use crate::records::wire_function_records::{
 };
 use crate::records::wire_schema::{STORED_EXTERNAL_SCHEMA, STORED_FUNCTION_SCHEMA, STORED_PRODUCT_SCHEMA};
 use crate::types::{PlanType, SourceSpan};
+use crate::unit_cells::{is_unit_keyed_runtime_call, rebind_cell_argument};
 use crate::wire::{Wire, admit_root_view, read_wire, write_wire};
 
 /// The root selector of a keyed function product.
@@ -56,14 +57,20 @@ const UNBOUND_EXTERNAL: &str = "scalar function products refuse an external with
 pub type NamedProduct = (Function, Vec<ExternalFunction>, Vec<NominalReference>, Vec<Function>);
 /// A completely restored product: its function, runtime demand, helper frames and named declarations.
 pub type ProductParts = (Function, Vec<ExternalFunction>, Vec<Function>, Vec<ProductNominal>);
-/// A product placed at this request's positions: its bytes, runtime demand and named declarations.
-pub type PlacedProduct = (Vec<u8>, Vec<ExternalFunction>, Vec<ProductNominal>);
-
 /// Name the unit positions a product of this function would retain, in the product's first-seen ordinal order.
 pub fn product_nominals(
     function: &Function,
     runtime: &[ExternalFunction],
     frames: &[Function],
+) -> Result<Vec<NominalReference>, String> {
+    borrowed_product_nominals(function, runtime, frames.iter())
+}
+
+/// Name one owner's nominal references in product order while its helper functions are borrowed.
+pub fn borrowed_product_nominals<'a>(
+    function: &Function,
+    runtime: &[ExternalFunction],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
 ) -> Result<Vec<NominalReference>, String> {
     let mut remap = capture_remap();
     stored_product(function, runtime, frames, &mut remap)?;
@@ -72,19 +79,29 @@ pub fn product_nominals(
 
 /// Retain a complete function, its synthesized helper frames and its dependency requirements, naming every model and
 /// enum by declaration identity.
-///
-/// 1. Loss-check the function, its frames and every external signature field with product-local nominal ordinals.
-/// 2. Require one declaration identity for each ordinal, in first-seen order.
-/// 3. Restore the product at the captured positions and require exact equality before publication.
 pub fn encode_product(
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     frames: &[Function],
 ) -> Result<Vec<u8>, String> {
+    encode_borrowed_product(function, runtime, nominals, frames.iter())
+}
+
+/// Encode a function and its borrowed helpers under the same loss-checked product format.
+///
+/// 1. Loss-check the function, its frames and every external signature field with product-local nominal ordinals.
+/// 2. Require one declaration identity for each ordinal, in first-seen order.
+/// 3. Restore the product at the captured positions and require exact equality before publication.
+pub fn encode_borrowed_product<'a>(
+    function: &Function,
+    runtime: &[ExternalFunction],
+    nominals: &[ProductNominal],
+    frames: impl ExactSizeIterator<Item = &'a Function> + Clone,
+) -> Result<Vec<u8>, String> {
     // 1. Unsupported carriers still refuse capture rather than omit dependency facts.
     let mut remap = capture_remap();
-    let mut stored = stored_product(function, runtime, frames, &mut remap)?;
+    let mut stored = stored_product(function, runtime, frames.clone(), &mut remap)?;
     // 2. An ordinal without an identity would only be meaningful in the producing unit.
     if nominals.len() != remap.references.len() {
         return Err("plan product names a model or enum without a declaration identity".to_owned());
@@ -106,7 +123,7 @@ pub fn encode_product(
     if restored != runtime {
         return Err("native product round trip changed its dependency requirements".to_owned());
     }
-    if restored_frames != frames {
+    if !restored_frames.iter().eq(frames) {
         return Err("native product round trip changed its helper frames".to_owned());
     }
     Ok(text)
@@ -119,7 +136,7 @@ pub(crate) fn encode_interface_function(
     declaration_names: impl FnOnce(&[NominalReference]) -> Result<Vec<ProductNominal>, String>,
 ) -> Result<(Vec<u8>, Vec<NominalReference>), String> {
     let mut remap = capture_remap();
-    let mut stored = stored_product(function, &[], &[], &mut remap)?;
+    let mut stored = stored_product(function, &[], std::iter::empty(), &mut remap)?;
     stored.nominals = declaration_names(&remap.references)?;
     let encoded = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
     Ok((encoded, remap.references))
@@ -127,6 +144,9 @@ pub(crate) fn encode_interface_function(
 
 /// Project a final function under its module's shared nominal ordinals.
 pub(super) fn project_positioned_function(function: &Function, remap: &mut NominalRemap) -> Result<Wire, String> {
+    if !function.open_parameters.is_empty() {
+        return Err("open callable headers belong to the owning native interface".into());
+    }
     wire_stored_function(&store_function(function, remap)?)
 }
 
@@ -137,34 +157,6 @@ pub(super) fn restore_positioned_function(
     remap: &mut NominalRemap,
 ) -> Result<Function, String> {
     restore_function(&read_stored_function(wire, positions)?, remap)
-}
-
-/// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
-///
-/// The current declaration table can supply a native name even when an operation uses only the declaration's slot.
-pub fn matches_product(
-    encoded: &[u8],
-    function: &Function,
-    runtime: &[ExternalFunction],
-    nominals: &[ProductNominal],
-    frames: &[Function],
-    references: &[NominalReference],
-) -> Result<bool, String> {
-    let mut remap = capture_remap();
-    let mut stored = stored_product(function, runtime, frames, &mut remap)?;
-    if nominals.len() != references.len()
-        || remap.references.len() != references.len()
-        || !remap
-            .references
-            .iter()
-            .zip(references)
-            .all(|(found, selected)| found.is_bound_by(selected))
-    {
-        return Ok(false);
-    }
-    stored.nominals = nominals.to_vec();
-    let candidate = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
-    Ok(candidate == encoded)
 }
 
 /// Read the declarations a product names, so its consumer can resolve each one in the current unit.
@@ -437,19 +429,6 @@ pub fn transform_product_positions(
     write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)
 }
 
-/// Bind the complete native value and its dependencies in the same decode that places its stored spans.
-pub fn positioned_product_requirements(
-    encoded: &[u8],
-    positions: &WirePositions,
-    references: &[NominalReference],
-) -> Result<PlacedProduct, String> {
-    let stored = positioned_record(encoded, positions)?;
-    let (_, runtime) = restore_product(&stored, references)?;
-    restore_frames(&stored, references)?;
-    let positioned = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
-    Ok((positioned, runtime, stored.nominals))
-}
-
 /// A product read once and placed at this request's positions, kept typed until its consumer has resolved the
 /// declarations it names.
 ///
@@ -469,6 +448,35 @@ pub struct RestoredSlot {
 }
 
 impl PlacedRecord {
+    /// Lend the helper names from the same positioned product used for finalization.
+    pub fn frame_names(&self) -> impl Iterator<Item = &str> {
+        self.stored.frames.iter().map(|frame| frame.name.as_str())
+    }
+
+    /// Check the final function and frames in their stored form, preserving float bits and nominal order.
+    /// The runtime demand is still needed if runtime resolution changed the product and it must be written again.
+    pub fn matches_final_function<'a>(
+        &self,
+        function: &Function,
+        frames: impl ExactSizeIterator<Item = &'a Function>,
+        references: &[NominalReference],
+    ) -> Result<(bool, Vec<ExternalFunction>), String> {
+        let (_, runtime) = restore_product(&self.stored, references)?;
+        restore_frames(&self.stored, references)?;
+        let mut remap = capture_remap();
+        let candidate = stored_product(function, &runtime, frames, &mut remap)?;
+        let matches = remap.references.len() == references.len()
+            && remap
+                .references
+                .iter()
+                .zip(references)
+                .all(|(found, selected)| found.is_bound_by(selected))
+            && candidate.function == self.stored.function
+            && candidate.runtime == self.stored.runtime
+            && candidate.frames == self.stored.frames;
+        Ok((matches, runtime))
+    }
+
     /// Keep a final slot in place of its stored body when no unit-specific binding can affect it.
     pub fn independent_slot(&self) -> Option<FunctionSlot> {
         if !self.stored.nominals.is_empty()
@@ -515,6 +523,13 @@ impl PlacedRecord {
         linked: &BTreeSet<String>,
     ) -> Result<(Function, Vec<ExternalFunction>, Vec<Function>), String> {
         restore_for_unit(&self.stored, references, linked, None).map(|(restored, _)| restored)
+    }
+
+    /// Restore a product whose linked crates and runtime calls the unit admitted when it selected the record.
+    pub fn restore_admitted(&self, references: &[NominalReference]) -> Result<RestoredProduct, String> {
+        let (function, runtime, _) = restore_noted_product(&self.stored, references, None)?;
+        let (frames, _) = restore_noted_frames(&self.stored, references, None)?;
+        Ok((function, runtime, frames))
     }
 
     /// Restore ordinary frames while preserving exact recorded external demands the caller will resolve before
@@ -651,10 +666,10 @@ fn decode_external_record(encoded: &[u8]) -> Result<StoredExternal, String> {
 }
 
 /// Encode the function, its requirements and then its frames, assigning nominal ordinals in that first-seen order.
-fn stored_product(
+fn stored_product<'a>(
     function: &Function,
     runtime: &[ExternalFunction],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
     remap: &mut NominalRemap,
 ) -> Result<StoredProduct, String> {
     let encoded = store_function(function, remap)?;
@@ -886,17 +901,17 @@ fn linked_crate(identity: &str) -> Option<&str> {
     (path != JSON_HOST_FUNCTION && !own).then_some(name)
 }
 
-/// Recover the package's native item from the compiler's complete canonical symbol projection.
+/// Recover the package's native item from the compiler's stable symbol projection.
 fn package_item(symbol: &str) -> Result<String, String> {
-    let canonical = decode_incan_symbol_identity(symbol)
+    let identity = decode_emitted_symbol(symbol)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "package binding has no emitted Incan symbol".to_owned())?;
-    match (&canonical.namespace, &canonical.kind) {
+    match (&identity.namespace, &identity.kind) {
         (SymbolNamespace::OrdinaryLexical, SemanticSourceTargetKind::Function)
         | (SymbolNamespace::Member, SemanticSourceTargetKind::Method) => {}
         _ => return Err("emitted Incan binding is not a supported callable".to_owned()),
     }
-    let path = loaf_item_path(&canonical).ok_or_else(|| "emitted Incan binding has no package provider".to_owned())?;
+    let path = loaf_symbol_path(&identity).ok_or_else(|| "emitted Incan binding has no package provider".to_owned())?;
     if !path.ends_with(&format!("::{symbol}")) {
         return Err("noncanonical emitted Incan package binding".to_owned());
     }
@@ -1027,10 +1042,19 @@ fn store_call(
     unwind: &Unwind,
     remap: &mut NominalRemap,
 ) -> Result<StoredExit, String> {
+    let stored_target = store_target(&callee.kind, remap)?;
+    let stored_arguments = match &callee.kind {
+        CalleeKind::External(path) if is_unit_keyed_runtime_call(path) => {
+            let mut bound = arguments.to_vec();
+            rebind_cell_argument(path, &mut bound, remap)?;
+            store_operands(&bound, remap)?
+        }
+        _ => store_operands(arguments, remap)?,
+    };
     Ok(StoredExit::Call(
-        store_target(&callee.kind, remap)?,
+        stored_target,
         store_span(&callee.span),
-        store_operands(arguments, remap)?,
+        stored_arguments,
         store_place(destination, remap)?,
         target,
         store_unwind(unwind),
@@ -1047,12 +1071,17 @@ fn restore_call(
     unwind: &StoredUnwind,
     remap: &mut NominalRemap,
 ) -> Result<TerminatorKind, String> {
+    let kind = restore_target(callee, remap)?;
+    let mut arguments = restore_operands(arguments, remap)?;
+    if let CalleeKind::External(path) = &kind {
+        rebind_cell_argument(path, &mut arguments, remap)?;
+    }
     Ok(TerminatorKind::Call(
         Callee {
-            kind: restore_target(callee, remap)?,
+            kind,
             span: restore_span(span),
         },
-        restore_operands(arguments, remap)?,
+        arguments,
         restore_place(destination, remap)?,
         target,
         restore_unwind(unwind),
@@ -1060,7 +1089,7 @@ fn restore_call(
 }
 
 /// Retain direct references, checked instantiations and nominal clones by their owner's product-local ordinal.
-fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredTarget, String> {
+pub(super) fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredTarget, String> {
     Ok(match target {
         CalleeKind::Planned(name) => StoredTarget::Planned(name.clone()),
         CalleeKind::External(path) => StoredTarget::External(store_binding(path)?),
@@ -1078,6 +1107,12 @@ fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredT
         CalleeKind::FieldMetadata(owner, carrier) => StoredTarget::FieldMetadata(
             remap.slot(NominalKind::Model, *owner, "")?.index,
             remap.slot(NominalKind::Model, *carrier, "")?.index,
+        ),
+
+        CalleeKind::ShapeMetadata(name, carrier, shape) => StoredTarget::ShapeMetadata(
+            name.clone(),
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+            shape.clone(),
         ),
         // A static cell is named by its declaration, through a product-local ordinal like a model or enum.
         CalleeKind::StaticLoad(slot) => StoredTarget::StaticLoad(remap.slot(NominalKind::Static, *slot, "")?.index),
@@ -1118,6 +1153,7 @@ fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result
         CalleeKind::CallExclusiveClosure(signature) => {
             StoredTarget::CallExclusiveClosure(store_types(signature, remap)?)
         }
+        CalleeKind::CallLendingClosure(signature) => StoredTarget::CallLendingClosure(store_types(signature, remap)?),
         CalleeKind::SharedCallableBody(signature) => StoredTarget::SharedCallableBody(store_types(signature, remap)?),
         CalleeKind::CloneClosure(signature) => StoredTarget::CloneClosure(store_types(signature, remap)?),
         CalleeKind::Value(operand) => StoredTarget::Value(store_operand(operand, remap)?),
@@ -1126,7 +1162,7 @@ fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result
 }
 
 /// Restore the exact reference kind, selecting its native implementation in this adapter.
-fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<CalleeKind, String> {
+pub(super) fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<CalleeKind, String> {
     Ok(match target {
         StoredTarget::Planned(name) => CalleeKind::Planned(name.clone()),
         StoredTarget::External(identity) => CalleeKind::External(restore_runtime_binding(identity, remap)?),
@@ -1137,6 +1173,12 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::FieldMetadata(owner, carrier) => CalleeKind::FieldMetadata(
             remap.slot(NominalKind::Model, *owner, "")?.index,
             remap.slot(NominalKind::Model, *carrier, "")?.index,
+        ),
+
+        StoredTarget::ShapeMetadata(name, carrier, shape) => CalleeKind::ShapeMetadata(
+            name.clone(),
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+            shape.clone(),
         ),
         StoredTarget::CloneModel(ordinal) => {
             let slot = remap.slot(NominalKind::Model, *ordinal, "")?;
@@ -1156,6 +1198,7 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::CallExclusiveClosure(signature) => {
             CalleeKind::CallExclusiveClosure(restore_types(signature, remap)?)
         }
+        StoredTarget::CallLendingClosure(signature) => CalleeKind::CallLendingClosure(restore_types(signature, remap)?),
         StoredTarget::SharedCallableBody(signature) => CalleeKind::SharedCallableBody(restore_types(signature, remap)?),
         StoredTarget::CloneClosure(signature) => CalleeKind::CloneClosure(restore_types(signature, remap)?),
         StoredTarget::Value(operand) => CalleeKind::Value(restore_operand(operand, remap)?),

@@ -7,6 +7,7 @@ use super::{
     Span, Spanned, Symbol, SymbolKind, SymbolTable, TypeChecker, TypeInfo, VariableInfo, errors,
     function_info_callable_type, method_info_callable_type, substitute_resolved_type,
 };
+use crate::typechecker::type_info::MethodReadDecorator;
 
 impl TypeChecker {
     /// Apply RFC 036 user-defined decorators to a top-level function binding after its body has been checked.
@@ -68,6 +69,7 @@ impl TypeChecker {
                     if let Some(overload) = overloads.iter_mut().find(|overload| overload.span == span)
                         && let ResolvedType::Function(params, ret) = binding_ty
                     {
+                        overload.info.result_dependency = Default::default();
                         overload.info.params = params;
                         overload.info.return_type = *ret;
                     }
@@ -140,7 +142,7 @@ impl TypeChecker {
             return;
         }
 
-        let Some(mut method_info) = self.lookup_method_info_for_update(owner, &method.name) else {
+        let Some(method_info) = self.lookup_method_info_for_update(owner, &method.name) else {
             return;
         };
         let receiver = method
@@ -151,17 +153,104 @@ impl TypeChecker {
             receiver.as_ref().map(DecoratedMethodReceiver::surface_param),
         );
         let mut binding_ty = original_binding_ty.clone();
+        let mut applied = Vec::<MethodReadDecorator>::new();
+        let mut legacy = false;
         for decorator in method.decorators.iter().rev() {
-            if self.is_user_defined_decorator_candidate(&decorator.node) {
-                binding_ty = match &receiver {
-                    Some(receiver) => {
-                        self.apply_user_defined_method_decorator(decorator, binding_ty, &method.name, receiver)
-                    }
-                    None => self.apply_user_defined_decorator(decorator, binding_ty, &method.name),
+            if !self.is_user_defined_decorator_candidate(&decorator.node) {
+                continue;
+            }
+            let display = Self::decorator_display(&decorator.node);
+            let callable = self.decorator_callable_type(decorator, &display);
+            if method.receiver == Some(crate::ast::Receiver::Immutable)
+                && !decorator.node.is_call
+                && Self::whole_callable_wrapper(&callable)
+                && !legacy
+            {
+                let input = applied.last().map_or_else(
+                    || ResolvedType::Function(method_info.params.clone(), Box::new(method_info.return_type.clone())),
+                    |last| last.result.clone(),
+                );
+                let result = self.apply_decorator_callable(&display, callable, input, &method.name, decorator.span);
+                let Some(application) = self
+                    .type_info
+                    .declarations
+                    .body_ir_decorator_applications
+                    .remove(&decorator.span)
+                else {
+                    return;
                 };
+                let Some(target) = self
+                    .type_info
+                    .resolved_identity(decorator.span)
+                    .filter(|target| target.kind == SemanticSourceTargetKind::Function)
+                    .cloned()
+                else {
+                    self.errors.push(crate::diagnostics::CompileError::type_error(
+                        format!("Method decorator '@{display}' must resolve to a declared generic function"),
+                        decorator.span,
+                    ));
+                    return;
+                };
+                applied.push(MethodReadDecorator {
+                    target,
+                    result_dependency: self.decorator_callable_result_dependency,
+                    type_arguments: application
+                        .factory_type_args
+                        .iter()
+                        .map(|argument| substitute_resolved_type(argument, &application.type_bindings))
+                        .collect(),
+                    result,
+                });
+            } else if applied.is_empty() {
+                binding_ty = match &receiver {
+                    Some(receiver) => self.apply_user_defined_method_decorator(
+                        decorator,
+                        callable,
+                        binding_ty,
+                        &method.name,
+                        receiver,
+                    ),
+                    None => self.apply_decorator_callable(&display, callable, binding_ty, &method.name, decorator.span),
+                };
+                legacy = true;
+            } else {
+                self.errors.push(crate::diagnostics::CompileError::type_error(
+                    "A method read decorator needs another whole-callable decorator at this position".into(),
+                    decorator.span,
+                ));
+                return;
             }
         }
+        if !applied.is_empty()
+            && let Some(identity) = method_info.identity
+        {
+            self.type_info
+                .declarations
+                .method_read_decorators
+                .insert(identity, applied);
+            return;
+        }
 
+        self.publish_decorated_method_binding(
+            owner,
+            &method.name,
+            receiver,
+            original_binding_ty,
+            binding_ty,
+            method_info,
+        );
+    }
+
+    /// Publish the final decorator's representable method signature using the already checked receiver contract.
+    fn publish_decorated_method_binding(
+        &mut self,
+        owner: &str,
+        method_name: &str,
+        receiver: Option<DecoratedMethodReceiver>,
+        original_binding_ty: ResolvedType,
+        binding_ty: ResolvedType,
+        mut method_info: MethodInfo,
+    ) {
         let ResolvedType::Function(params, ret) = &binding_ty else {
             return;
         };
@@ -178,13 +267,23 @@ impl TypeChecker {
             None => (original_binding_ty, binding_ty),
         };
         self.type_info.declarations.decorated_method_bindings.insert(
-            (owner.to_string(), method.name.clone()),
+            (owner.to_string(), method_name.to_owned()),
             DecoratedMethodBindingInfo {
                 unbound_ty,
                 original_unbound_ty,
             },
         );
-        self.replace_method_info(owner, &method.name, method_info);
+        self.replace_method_info(owner, method_name, method_info);
+    }
+
+    /// Select a generic decorator of the whole callable whose result has a distinct declared type.
+    /// The generic identity spelling remains part of the declaration decorator path.
+    fn whole_callable_wrapper(ty: &ResolvedType) -> bool {
+        let ResolvedType::Function(parameters, result) = ty else {
+            return false;
+        };
+        matches!(parameters.as_slice(), [parameter] if matches!(parameter.ty, ResolvedType::TypeVar(_))
+            && parameter.ty != **result)
     }
 
     /// Return the method metadata currently visible for an owner and method name.
@@ -258,6 +357,7 @@ impl TypeChecker {
         display: &str,
     ) -> ResolvedType {
         self.decorator_callable_type_params.clear();
+        self.decorator_callable_result_dependency = Default::default();
         self.type_info
             .declarations
             .body_ir_decorator_static_receivers
@@ -328,7 +428,8 @@ impl TypeChecker {
             .type_info
             .resolved_identity(decorator.span)
             .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Method);
-        if !matches!(result, ResolvedType::Function(_, _)) || (!receiver_is_module && !receiver_is_selected_static) {
+        let signature = result.stored_callable_signature().unwrap_or(&result);
+        if !matches!(signature, ResolvedType::Function(_, _)) || (!receiver_is_module && !receiver_is_selected_static) {
             self.type_info
                 .declarations
                 .body_ir_decorator_static_receivers
@@ -409,7 +510,8 @@ impl TypeChecker {
                 .type_info
                 .source_target(key)
                 .is_some_and(|target| target.kind == "function");
-        if !matches!(result, ResolvedType::Function(_, _)) || !selected_callable {
+        let signature = result.stored_callable_signature().unwrap_or(result);
+        if !matches!(signature, ResolvedType::Function(_, _)) || !selected_callable {
             return;
         }
         let arguments = partial_arguments
@@ -448,7 +550,8 @@ impl TypeChecker {
             .declarations
             .generic_identity_decorator_applications
             .remove(&span);
-        let ResolvedType::Function(params, ret) = callable_ty else {
+        let signature = callable_ty.stored_callable_signature().unwrap_or(&callable_ty);
+        let ResolvedType::Function(params, ret) = signature else {
             if !matches!(callable_ty, ResolvedType::Unknown) {
                 self.errors.push(if display.contains('(') {
                     errors::decorator_factory_not_callable(display, span)
@@ -464,7 +567,7 @@ impl TypeChecker {
         let arg_types = vec![binding_ty];
         let mut type_bindings = HashMap::new();
         let error_count = self.errors.len();
-        self.validate_callable_arg_bindings(display, &params, &args, &arg_types, &mut type_bindings, span);
+        self.validate_callable_arg_bindings(display, params, &args, &arg_types, &mut type_bindings, span);
         if self.errors.len() != error_count {
             return ResolvedType::Unknown;
         }
@@ -478,27 +581,28 @@ impl TypeChecker {
         }
         if let [param] = params.as_slice()
             && matches!(param.ty, ResolvedType::TypeVar(_))
-            && param.ty == *ret
+            && param.ty == **ret
         {
             self.type_info
                 .declarations
                 .generic_identity_decorator_applications
                 .insert(span);
         }
-        let result_ty = substitute_resolved_type(&ret, &type_bindings);
-        if !matches!(result_ty, ResolvedType::Function(_, _) | ResolvedType::Unknown) {
+        let result_ty = substitute_resolved_type(ret, &type_bindings);
+        let result_signature = result_ty.stored_callable_signature().unwrap_or(&result_ty);
+        if !matches!(result_signature, ResolvedType::Function(_, _) | ResolvedType::Unknown) {
             self.errors.push(errors::decorator_result_not_callable(display, span));
             return ResolvedType::Unknown;
         }
         self.type_info.declarations.body_ir_decorator_applications.insert(
             key,
             BodyIrDecoratorApplication {
-                callable_type: ResolvedType::Function(params, ret),
+                callable_type: callable_ty,
                 type_bindings,
                 factory_type_args,
             },
         );
-        result_ty
+        result_signature.clone()
     }
 
     /// Convert decorator arguments into ordinary call arguments for user-defined decorator factory checking.

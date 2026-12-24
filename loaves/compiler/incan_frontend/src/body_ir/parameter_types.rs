@@ -1,20 +1,23 @@
 //! Preserve declaration-bound placeholders while projecting checked types into Body IR.
 
+use super::visible_declarations::VisibleDeclarations;
 use super::{
     BodyBuilder, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir, decorated_bindings,
     semantic_type_from_resolved,
 };
-use crate::body_ir::ContextModules;
 use crate::resolved_type_subst::{map_resolved_type_leaves, substitute_resolved_type, type_param_subst_map};
 use crate::symbols::ResolvedType;
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_lang::lang::stdlib::STDLIB_ROOT;
 use incan_lang::lang::types::ownership::{self, OwnershipMode};
 use incan_semantics_core::IncanCallableParamKind;
 
 /// Preserve the already checked source role independently from its element or packed carrier type.
 pub(super) fn source_parameter_kind(kind: ast::ParamKind) -> IncanCallableParamKind {
     match kind {
-        ast::ParamKind::Normal => IncanCallableParamKind::Normal,
+        ast::ParamKind::Normal | ast::ParamKind::PositionalOnly | ast::ParamKind::KeywordOnly => {
+            IncanCallableParamKind::Normal
+        }
         ast::ParamKind::RestPositional => IncanCallableParamKind::RestPositional,
         ast::ParamKind::RestKeyword => IncanCallableParamKind::RestKeyword,
     }
@@ -82,7 +85,7 @@ pub(super) fn checked_context_type(
     ty: &crate::symbols::ResolvedType,
     facts: &TypeCheckInfo,
     parameters: &[String],
-    conflicts: &std::collections::BTreeSet<String>,
+    conflicts: &VisibleDeclarations<'_>,
 ) -> IncanType {
     refuse_runtime_conflicts(checked_parameter_type(ty, facts, parameters), conflicts)
 }
@@ -129,70 +132,64 @@ pub(super) fn physical_type_argument(ty: IncanType) -> IncanType {
 }
 
 /// Collect same-spelled source types from checked provider declarations, including compiled function-only imports.
-pub(super) fn runtime_name_conflicts(context: ContextModules<'_>) -> std::collections::BTreeSet<String> {
-    context
+pub(super) fn runtime_name_conflicts_for_module(module: &bir::BodyIrModule) -> bool {
+    module
+        .nominal_declarations
         .iter()
-        .flat_map(|module| {
+        .map(|declaration| &declaration.canonical)
+        .chain(
+            module
+                .enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(
+            module
+                .fieldless_enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(
+            module
+                .value_enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(
+            module
+                .type_alias_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(module.trait_declarations.iter())
+        .chain(
+            module
+                .callable_declaration_frames()
+                .flat_map(|body| body.named_type_identities.values()),
+        )
+        .chain(
             module
                 .nominal_declarations
                 .iter()
-                .map(|declaration| &declaration.canonical)
-                .chain(
-                    module
-                        .enum_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(
-                    module
-                        .fieldless_enum_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(
-                    module
-                        .value_enum_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(
-                    module
-                        .type_alias_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(module.trait_declarations.iter())
-                .chain(
-                    module
-                        .callable_declaration_frames()
-                        .flat_map(|body| body.named_type_identities.values()),
-                )
-                .chain(
-                    module
-                        .nominal_declarations
-                        .iter()
-                        .flat_map(|declaration| declaration.named_type_identities.values()),
-                )
-                .chain(
-                    module
-                        .type_alias_declarations
-                        .iter()
-                        .flat_map(|declaration| declaration.named_type_identities.values()),
-                )
-        })
-        .filter(|identity| {
+                .flat_map(|declaration| declaration.named_type_identities.values()),
+        )
+        .chain(
+            module
+                .type_alias_declarations
+                .iter()
+                .flat_map(|declaration| declaration.named_type_identities.values()),
+        )
+        .any(|identity| {
             identity.declaration_name == incan_semantics_core::RuntimeBuiltinType::ValidationError.binding_name()
                 && incan_semantics_core::RuntimeBuiltinType::from_identity(identity).is_none()
         })
-        .map(|identity| identity.declaration_name.clone())
-        .collect()
 }
 
 /// Refuse an unresolved runtime-name collision in every nested storage position; source nominal aliases stay source
 /// types.
-fn refuse_runtime_conflicts(ty: IncanType, conflicts: &std::collections::BTreeSet<String>) -> IncanType {
+fn refuse_runtime_conflicts(ty: IncanType, conflicts: &VisibleDeclarations<'_>) -> IncanType {
     match ty {
-        IncanType::NativeBuiltin(ref builtin) if conflicts.contains(builtin.binding_name()) => {
+        IncanType::NativeBuiltin(ref builtin) if conflicts.runtime_name_conflicts(builtin.binding_name()) => {
             IncanType::Unsupported(format!("ambiguous builtin {} type provenance", builtin.binding_name()))
         }
         IncanType::Generic { base, args } => IncanType::Generic {
@@ -331,13 +328,11 @@ pub(super) fn shared_declared_type_identities(facts: &TypeCheckInfo) -> &bir::Sh
         .declared(|| facts.declarations.named_type_identities.clone())
 }
 
-/// Copy checked carrier bindings and preserve unambiguous short names selected by standard storage projection.
+/// Share checked carrier bindings and preserve unambiguous short names selected by standard storage projection.
 /// A projected name carries its original canonical owner; conflicting owners never grant a short binding.
 /// Qualified source references and native paths from structural storage add their declaration identities without
 /// replacing a source binding.
-pub(super) fn retained_type_identities(
-    facts: &TypeCheckInfo,
-) -> std::collections::BTreeMap<String, super::CanonicalSymbolId> {
+fn retained_type_identities(facts: &TypeCheckInfo) -> bir::IdentityScope {
     let mut identities = facts.declarations.named_type_identities.clone();
     // A re-exporting module can resolve a qualified source spelling to a public route different from the provider's
     // own retained aliases. Keep that exact checked route so Body IR projects parameters, locals and match subjects
@@ -348,9 +343,7 @@ pub(super) fn retained_type_identities(
             _ => continue,
         };
         if crate::typechecker::split_canonical_public_library_type_name(route).is_some() {
-            identities
-                .entry(route.clone())
-                .or_insert_with(|| reference.identity.clone());
+            retain_missing_binding(&mut identities, route, &reference.identity);
         }
     }
     // Generated SDK results need no source import. Retain their checked provider binding for publication without
@@ -362,9 +355,9 @@ pub(super) fn retained_type_identities(
         ) {
             continue;
         }
-        identities.entry(name.clone()).or_insert_with(|| identity.clone());
+        retain_missing_binding(&mut identities, name, identity);
         if let Some(key) = bir::nominal_carrier_key(identity) {
-            identities.entry(key).or_insert_with(|| identity.clone());
+            retain_missing_binding(&mut identities, &key, identity);
         }
     }
     // Standard carrier projection uses the declaration's short native name. Preserve the checked binding of that
@@ -379,9 +372,10 @@ pub(super) fn retained_type_identities(
     }
     for (name, identity) in projected {
         if let Some(identity) = identity
-            && matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. } if library.starts_with("incan_stdlib_"))
+            && matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. }
+                if library.split_once('/').is_some_and(|(scope, _)| scope == STDLIB_ROOT))
         {
-            identities.entry(name).or_insert(identity);
+            retain_missing_binding(&mut identities, &name, &identity);
         }
     }
     // Structural Rust storage includes the actual arguments selected for a native owner, including omitted
@@ -393,7 +387,7 @@ pub(super) fn retained_type_identities(
     }
     for name in native_types.into_keys() {
         if let Some(identity) = bir::rust_item_identity(&name) {
-            identities.entry(name).or_insert(identity);
+            retain_missing_binding(&mut identities, &name, &identity);
         }
     }
     for call in facts.rust.checked_calls.values().chain(
@@ -405,11 +399,20 @@ pub(super) fn retained_type_identities(
     ) {
         for call in call.receiver_adjustments.iter().chain(std::iter::once(call)) {
             if let Some(storage) = &call.storage {
-                identities.extend(storage.identities.clone());
+                for (name, identity) in &storage.identities {
+                    identities.insert(name.clone(), identity.clone());
+                }
             }
         }
     }
     identities
+}
+
+/// Add one projected binding only when the checked source scope does not already select that spelling.
+fn retain_missing_binding(scope: &mut bir::IdentityScope, name: &str, identity: &super::CanonicalSymbolId) {
+    if !scope.contains_key(name) {
+        scope.insert(name.to_owned(), identity.clone());
+    }
 }
 
 /// Read the checker-retained owner of a source binding or carrier key without decoding or rebuilding a name.
@@ -496,7 +499,7 @@ impl BodyBuilder<'_, '_> {
     /// Retain active declaration binders and the exact checked project carrier before normalized aliases lose their
     /// owner.
     pub(super) fn checked_type(&self, ty: &crate::symbols::ResolvedType) -> IncanType {
-        let projected = checked_context_type(ty, self.type_info, &self.type_parameters, self.runtime_type_conflicts);
+        let projected = checked_context_type(ty, self.type_info, &self.type_parameters, self.declarations);
         let mut projected = if self.shared_method_chain {
             decorated_bindings::planned_type(projected, self.type_info)
         } else {
@@ -557,17 +560,15 @@ impl BodyBuilder<'_, '_> {
         let Some(identity) = retained_nominal_identity(name, self.type_info) else {
             return false;
         };
-        self.local_nominal_declarations.values().any(|declaration| {
-            declaration.canonical == *identity
-                && matches!(
-                    declaration.canonical.kind,
-                    SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
-                )
-                && declaration
-                    .derives
-                    .iter()
-                    .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
-        }) || self.local_enum_declarations.get(identity).is_some_and(|declaration| {
+        self.declarations.nominal(identity).is_some_and(|declaration| {
+            matches!(
+                declaration.canonical.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
+            ) && declaration
+                .derives
+                .iter()
+                .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
+        }) || self.declarations.enumeration(identity).is_some_and(|declaration| {
             declaration
                 .derives
                 .iter()

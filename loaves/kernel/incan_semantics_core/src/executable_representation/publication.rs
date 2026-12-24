@@ -1,6 +1,7 @@
 //! Producer-side execution-closure audit over checked Body IR. No source is checked or resolved here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::body_ir::{
     AggregateKind, ArgumentElement, AssertionKind, Body, BodyIrModule, CallableParam, CallableParamDefault,
@@ -226,7 +227,7 @@ pub(super) fn project_compiled_frame(
         checked_input_profile,
         explicit_input_bindings,
         returned_view: source.returned_view.clone(),
-        named_type_identities: std::sync::Arc::new(audit.used_nominal_types),
+        named_type_identities: crate::body_ir::IdentityScope::share(audit.used_nominal_types),
         locals,
         params,
         param_locals: source.param_locals.clone(),
@@ -234,7 +235,8 @@ pub(super) fn project_compiled_frame(
         block: crate::body_ir::Block {
             scope: source.block.scope,
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: source.is_async,
@@ -248,6 +250,7 @@ pub(super) fn project_compiled_frame(
         ExecutableDeclaration::CompiledCallableFrame {
             frame: Box::new(frame),
             callables,
+            native_symbol: None,
         },
         audit.requirements,
     ))
@@ -369,6 +372,20 @@ fn project_body_at(
             audit.identity(&mut owner, true)?;
         }
     }
+    if let Some(member) = &source.canonical
+        && member.namespace == crate::SymbolNamespace::Member
+        && let Some(owner) = module
+            .nominal_declarations
+            .iter()
+            .map(|owner| &owner.canonical)
+            .chain(module.enum_declarations.iter().map(|owner| &owner.canonical))
+            .chain(module.trait_declarations.iter())
+            .find(|owner| encloses(owner, member))
+    {
+        let mut owner = owner.clone();
+        audit.identity(&mut owner, true)?;
+        audit.used_nominal_types.insert(owner.declaration_name.clone(), owner);
+    }
     let canonical = body.canonical.as_mut().ok_or(CoverageReason::UnresolvedReference)?;
     audit.identity(canonical, false)?;
     if let Some(profile) = &mut body.checked_input_profile {
@@ -392,9 +409,9 @@ fn project_body_at(
     }
     audit
         .parameters(&mut body.params)
-        .and_then(|()| audit.statements(&mut body.block.stmts))
+        .and_then(|()| audit.statements(&mut Arc::make_mut(&mut body.block).stmts))
         .inspect_err(|_| *refusal_site = audit.refusal_site)?;
-    body.named_type_identities = std::sync::Arc::new(audit.used_nominal_types);
+    body.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     require_module_initialization(module, &mut audit.requirements);
     Ok(ProjectedBody {
         body,
@@ -511,7 +528,7 @@ pub(super) fn project_nominal(
         }
         audit.used_nominal_types.insert(carrier, nominal.canonical.clone());
     }
-    nominal.named_type_identities = audit.used_nominal_types.into();
+    nominal.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     // A selection the inventory cannot supply leaves the layout as it was: a consumer that omits such a field still
     // refuses at its own lowering, naming the callee, while every consumer that supplies it keeps the layout.
     let callables = selected_native_calls(&native_calls, native_callables).unwrap_or_default();
@@ -541,7 +558,7 @@ pub(super) fn project_enum(
             audit.ty(ty)?;
         }
     }
-    value.named_type_identities = audit.used_nominal_types.into();
+    value.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     Ok((value, audit.requirements))
 }
 
@@ -563,11 +580,12 @@ pub(super) fn project_static(
         return Err(CoverageReason::UnresolvedReference);
     }
     let mut value = source.clone();
-    let checked_types = match &source.initial {
-        crate::body_ir::StaticInitializer::Computed(body) => (*body.named_type_identities).clone(),
-        _ => BTreeMap::new(),
+    let empty = BTreeMap::new();
+    let checked_types: &dyn crate::body_ir::NominalLookup = match &source.initial {
+        crate::body_ir::StaticInitializer::Computed(body) => body.named_type_identities.as_ref(),
+        _ => &empty,
     };
-    let mut audit = PublicationAudit::new(module, library, eligible, &checked_types);
+    let mut audit = PublicationAudit::new(module, library, eligible, checked_types);
     audit.identity(&mut value.canonical, false)?;
     audit.ty(&value.ty)?;
     if let crate::body_ir::StaticInitializer::Computed(body) = &source.initial {
@@ -589,30 +607,24 @@ pub(super) fn project_type_alias(
     let mut audit = PublicationAudit::new(module, library, eligible, &source.named_type_identities);
     audit.identity(&mut value.canonical, false)?;
     audit.ty(&value.ty)?;
-    value.named_type_identities = audit.used_nominal_types.into();
+    value.named_type_identities = crate::body_ir::IdentityScope::share(audit.used_nominal_types);
     Ok((value, audit.requirements))
 }
 
-/// Authenticate an already checked generated member through one exact retained value-enum owner. The member is
-/// addressed through its owner's layout; this does not invent a callable body or admit private source methods.
-pub(super) fn generated_value_enum_member_owner(
-    identity: &CanonicalSymbolId,
-    declarations: &[crate::body_ir::ValueEnumDeclaration],
-    library: &str,
-) -> Option<CanonicalSymbolId> {
-    let mut owners = declarations.iter().filter_map(|declaration| {
-        let mut owner = declaration.canonical.clone();
-        if let SymbolOrigin::Module(path) = &owner.origin {
-            owner.origin = SymbolOrigin::Package {
-                library: library.to_owned(),
-                module_path: path.clone(),
-            };
-        }
-        (owner.declaration_name == declaration.name && is_generated_value_enum_member(identity, &owner))
-            .then_some(owner)
-    });
-    let owner = owners.next()?;
-    owners.next().is_none().then_some(owner)
+/// The generated scalar-enum methods a checked value-enum declaration owns.
+const VALUE_ENUM_MEMBERS: [&str; 2] = ["value", "from_value"];
+
+/// Address the generated methods through the checked enum's own canonical identity.
+pub(super) fn generated_value_enum_members(
+    declaration: &crate::body_ir::ValueEnumDeclaration,
+) -> impl Iterator<Item = CanonicalSymbolId> + '_ {
+    let owner = &declaration.canonical;
+    VALUE_ENUM_MEMBERS
+        .into_iter()
+        .map(|name| owner.generated_member(name, crate::SemanticSourceTargetKind::Method))
+        .filter(move |member| {
+            owner.declaration_name == declaration.name && is_generated_value_enum_member(member, owner)
+        })
 }
 
 /// Authenticate generated scalar-enum members by their exact declaring identity at publication and index validation.
@@ -620,7 +632,7 @@ pub(super) fn generated_value_enum_member_owner(
 pub(super) fn is_generated_value_enum_member(identity: &CanonicalSymbolId, owner: &CanonicalSymbolId) -> bool {
     identity.namespace == crate::SymbolNamespace::Member
         && identity.kind == crate::SemanticSourceTargetKind::Method
-        && matches!(identity.declaration_name.as_str(), "value" | "from_value")
+        && VALUE_ENUM_MEMBERS.contains(&identity.declaration_name.as_str())
         && owner.namespace == crate::SymbolNamespace::OrdinaryLexical
         && owner.kind == crate::SemanticSourceTargetKind::Enum
         && owner.declaration_span.end > owner.declaration_span.start
@@ -700,10 +712,9 @@ struct PublicationAudit<'a> {
     library: &'a str,
     eligible: &'a BTreeSet<CanonicalSymbolId>,
     nominal_types: BTreeMap<String, CanonicalSymbolId>,
-    checked_nominal_types: &'a BTreeMap<String, CanonicalSymbolId>,
-    /// Checked raw-value enum layouts authenticate compiler-generated getters without widening private publication.
-    value_enum_declarations: &'a [crate::body_ir::ValueEnumDeclaration],
+    checked_nominal_types: &'a dyn crate::body_ir::NominalLookup,
     nominal_declarations: &'a [crate::body_ir::NominalDeclaration],
+    trait_declarations: &'a [CanonicalSymbolId],
     /// Metadata-selected native storage uses the same item inventory as executable layout planning.
     native_types: BTreeMap<String, CanonicalSymbolId>,
     used_nominal_types: BTreeMap<String, CanonicalSymbolId>,

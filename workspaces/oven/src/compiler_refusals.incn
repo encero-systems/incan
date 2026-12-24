@@ -12,6 +12,7 @@ those locations in the requesting project's paths.
 """
 
 from rust::std::io import Write, stderr, stdout
+from rust::std::rc import Rc
 from rust::std::process import Stdio, id
 from rust::std::string import String as RustString
 from request_environment import get_or
@@ -20,16 +21,29 @@ from std.io import BytesIO
 from std.json import JsonValue
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import Transaction
+from apple_sdk import take_sdk_link_diagnostic
 from bakery import claim, fact_file, find, lookup, prepare_seal, seal, staging, unit_name
 from driver_command import driver_command
-from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
+from compiler_worker import (
+    Completion, TestWorker, captured_resident, observe_plan_module_dispatch, show_compiler_warnings,
+)
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import capture_command, status_code
+from core_process import CompilerOutput, capture_command, joined_streams
+from exit_status import status_code
+from mixed_macro_compiler import capture_mixed_compiler, mixed_macro_process
+from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
+from native_macro_handoff import capture_native_macro_handoff, submitted_handoff
+from rust_caller_demand import CallerActivation, retain_caller_items
+from pub::incan_platform.children import ChildTerminal
 from publication import publish_binary
+from preparation_evidence import CompilerRejection
+from rust_target import decoded
+from scratch import scratch_directory
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, artifact_available, artifact_files, fingerprint, unit_key
+from unit_transport import captured_source_arguments
 from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 
@@ -51,7 +65,28 @@ const ENTRY_SOURCE: str = "{incan.oven:entry-source}"
 const MAX_STATUS: int = 255
 
 
+pub model CompilationStatus:
+    """The status relayed to the caller and its normal rejection when requested by a comparison."""
+
+    pub code: i32
+    pub rejection: Option[CompilerRejection] = None
+
+
 pub def compile_or_replay(
+    unit: UnitDescription,
+    toolchain: Toolchain,
+    invocation: list[str],
+    options: list[str],
+    store: Path,
+    key: Key,
+    reason: str,
+) -> Result[i32, str]:
+    """Compile or replay a unit for a caller that needs only the reported exit status."""
+    outcome = compile_or_replay_status(unit, toolchain, invocation, options, store, key, reason)?
+    return Ok(outcome.code)
+
+
+pub def compile_or_replay_status(
     unit: UnitDescription,
     toolchain: Toolchain,
     invocation: list[str],
@@ -61,7 +96,10 @@ pub def compile_or_replay(
     reason: str,
     checked_warnings: Option[Path] = None,
     selected_rust: str = "",
-) -> Result[i32, str]:
+    caller_activation: Option[CallerActivation] = None,
+    previous_native_inputs: list[str] = [],
+    test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[CompilationStatus, str]:
     """
     Preserve compiler outcomes and retain only certified, normally exited refusals of unchanged inputs.
 
@@ -72,30 +110,80 @@ pub def compile_or_replay(
     2. Compile through the resident worker, or one compiler process, with a fresh, private certification path.
     3. Publish a certified refusal only if the complete input identity is still unchanged.
     """
+    # Mixed macro expansion has a process-wide grant. A resident or refusal replay does not carry that grant.
+    scoped = mixed_macro_process(unit, toolchain)?
     # 1. Replay a complete matching refusal unless a caller requested compiler side effects.
     refused = refusal_identity(key, selected_rust)?
-    cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
+    cacheable = not scoped and key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
+    requested = unit.preparation is not None
     if cacheable:
         if let Some(refusal) = load_outcome(store, refused, unit.project_root, unit.source)?:
             trace(f"unit {unit.package} {unit.kind}: replayed refusal")
-            return show(refusal, toolchain.console)
+            return compilation_status(refusal, toolchain.console, requested, true)
     # 2. The worker and a single process capture the same streams; only the compiler's receipt certifies a refusal.
     trace(f"unit {unit.package} {unit.kind}: compiled ({reason})")
-    certificate = fresh_certificate(store, refused, checked_warnings is not None)?
+    output = Path(invocation[3])
+    receipts = match scoped:
+        true => output.parent()
+        false => store.joinpath("receipts")
+    certificate = fresh_certificate(receipts, refused, checked_warnings is not None)?
     companion = warning_companion(certificate)
     withdraw(companion)
-    refusal = completed(toolchain, invocation + ["--certify", certificate.0] + options)?
+    arguments = invocation + ["--certify", certificate.0] + options
+    compiled = match scoped:
+        true => mixed_completion(
+            unit, toolchain, arguments, Path(invocation[1]), output, previous_native_inputs=previous_native_inputs,
+        )
+        false => completed(toolchain, arguments, test_worker)
+    if unit.kind in ["program", "test"]:
+        show_compiler_warnings(take_sdk_link_diagnostic().encode(), toolchain.console)?
+    refusal = compiled?
     # 3. Publish a certified refusal only if the complete input identity is still unchanged.
-    if cacheable and refusal.exited and refusal.code == 1 and certified(certificate, REFUSAL_RECEIPT):
-        if still_keyed(unit, toolchain, key):
-            _ = retain_outcome(store, refused, "refusal", outcome_name(unit, ""), refusal, unit)
+    is_refusal = (cacheable or requested) and refusal.exited and refusal.code == 1
+    verified = is_refusal and certified(certificate, REFUSAL_RECEIPT)
+    if cacheable and verified:
+        _ = retain_unit_refusal(store, unit, toolchain, key, refused, selected_rust, refusal, caller_activation)?
     withdraw(certificate)
     if let Some(destination) = checked_warnings:
         if refusal.exited and refusal.code == 0 and companion.is_file():
             warning_bytes = read_bytes(companion)?
             publish_binary(destination, warning_bytes)?
     withdraw(companion)
-    return show(refusal, toolchain.console)
+    return compilation_status(refusal, toolchain.console, requested, verified)
+
+
+def compilation_status(
+    outcome: Completion, console: str, requested: bool, certified: bool,
+) -> Result[CompilationStatus, str]:
+    """Relay the original streams and keep normal rejection text only when comparison evidence needs it."""
+    code = show(outcome, console)?
+    if requested and outcome.exited and code == 1:
+        return Ok(CompilationStatus(
+            code=code, rejection=Some(CompilerRejection(diagnostic=decoded(outcome.error), certified=certified)),
+        ))
+    return Ok(CompilationStatus(code=code))
+
+
+def retain_unit_refusal(
+    store: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
+    identity: str, selected_rust: str, refusal: Completion, caller_activation: Option[CallerActivation],
+) -> Result[None, str]:
+    """Keep a certified refusal under the native mode reached by that checking attempt."""
+    if let Some(activation) = caller_activation:
+        if activation.receipt.is_file():
+            selected, inventory = activation.selected(key)?
+            mut completed = unit.clone()
+            completed.open_native_callables = selected.digest != key.digest
+            if still_keyed(completed, toolchain, selected):
+                retain_caller_items(unit, key, inventory)
+                _ = retain_outcome(
+                    store, refusal_identity(selected, selected_rust)?, "refusal",
+                    outcome_name(completed, ""), refusal, completed,
+                )
+            return Ok(None)
+    if still_keyed(unit, toolchain, key):
+        _ = retain_outcome(store, identity, "refusal", outcome_name(unit, ""), refusal, unit)
+    return Ok(None)
 
 
 pub def warning_identity(key: Key) -> Result[str, str]:
@@ -157,11 +245,9 @@ pub def check_for_warnings(
         )?:
             return Ok(None)
     # 2. The certificate covers the check's actual stderr. Its success message stays private to the check.
-    certificate = fresh_certificate(store, identity)?
-    arguments = ["--check", description.0, toolchain.sysroot, "--certify", certificate.0]
-    found = completed(toolchain, arguments + product_options)?
-    verified = found.exited and found.code == 0 and certified(certificate, CHECK_RECEIPT)
-    withdraw(certificate)
+    found, verified = match unit.mixed_rust:
+        Some(native) => mixed_warnings(unit, toolchain, description, identity, native.crate_name)?
+        None => checked_warnings(unit, toolchain, description, identity, store, product_options)?
     warnings = Completion(code=found.code, exited=found.exited, output=b"", error=found.error)
     if not verified or not still_keyed(unit, toolchain, key):
         _ = show(warnings, toolchain.console)?
@@ -172,6 +258,39 @@ pub def check_for_warnings(
             prepared = retain_warning_outcome(store, identity, unit, relative, warning_claim, defer_publication)?
     _ = show(warnings, toolchain.console)?
     return Ok(prepared)
+
+
+def checked_warnings(
+    unit: UnitDescription, toolchain: Toolchain, description: Path, identity: str, store: Path, options: list[str],
+) -> Result[tuple[Completion, bool], str]:
+    """Request the ordinary source check and read its receipt before releasing the temporary certificate."""
+    certificate = fresh_certificate(store.joinpath("receipts"), identity)?
+    arguments = ["--check", description.0, toolchain.sysroot, "--certify", certificate.0]
+    found = completed(toolchain, arguments + options)?
+    verified = found.exited and found.code == 0 and certified(certificate, CHECK_RECEIPT)
+    withdraw(certificate)
+    return Ok((found, verified))
+
+
+def mixed_warnings(
+    unit: UnitDescription, toolchain: Toolchain, description: Path, identity: str, native_name: str,
+) -> Result[tuple[Completion, bool], str]:
+    """Certify edited source through the mixed compiler's analysis phase while keeping the selected executable."""
+    attempt = scratch_directory()?
+    directory = attempt.path()
+    output = directory.joinpath("analysis")
+    certificate = fresh_certificate(directory, identity, true)?
+    companion = warning_companion(certificate)
+    arguments = ["--unit", description.0, native_name, output.0, toolchain.sysroot, "--certify", certificate.0]
+    # The driver reads the captured source directory before parsing native options.
+    mut options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, analysis_only=true)?
+    options.append("--no-codegraph")
+    found = mixed_completion(unit, toolchain, arguments + options, description, output, analysis_only=true)?
+    if not found.exited or found.code != 0 or not companion.is_file():
+        return Ok((found, false))
+    verify_mixed_rust(unit, toolchain, output)?
+    warnings = Completion(code=0, exited=true, output=b"", error=read_bytes(companion)?)
+    return Ok((warnings, true))
 
 
 def retain_warning_outcome(
@@ -228,7 +347,7 @@ pub def check_or_replay(
             return show(report, toolchain.console)
     # 2. The compiler certifies only a pass or a refusal by source diagnostics.
     trace(f"{label}: checked ({check_reason(store, outcome_name(unit, format))})")
-    certificate = fresh_certificate(store, identity)?
+    certificate = fresh_certificate(store.joinpath("receipts"), identity)?
     report = completed(toolchain, arguments + ["--certify", certificate.0] + options)?
     # 3. A crash, a signal, an uncertified failure or an edit made meanwhile is checked again next time.
     if cacheable and reported(report) and certified(certificate, CHECK_RECEIPT):
@@ -238,12 +357,14 @@ pub def check_or_replay(
     return show(report, toolchain.console)
 
 
-def completed(toolchain: Toolchain, arguments: list[str]) -> Result[Completion, str]:
+pub def completed(
+    toolchain: Toolchain, arguments: list[str], test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[Completion, str]:
     """
     Run a unit compilation or a check in the resident worker, or in one compiler process when no worker can start.
     A request submitted to the worker is never run again in another process, whatever its outcome.
     """
-    match captured_resident(toolchain, arguments)?:
+    match captured_resident(toolchain, arguments, test_worker)?:
         Some(found) => return Ok(found)
         None => return cold_completion(toolchain, arguments)
 
@@ -298,20 +419,43 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     for argument in arguments:
         command.arg(argument)
     clock = begin()
-    status, output, error = capture_command(command, toolchain.driver)?
+    captured = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
-    mut code: i32 = 1
-    mut exited = false
-    if let Some(exited_code) = status.code():
-        code = exited_code
-        exited = true
-    return Ok(Completion(code=code, exited=exited, output=output, error=error))
+    if captured.terminal.succeeded():
+        if let Some(packet) = submitted_handoff(arguments):
+            if let Some(native) = capture_native_macro_handoff(toolchain, packet)?:
+                mut result = completion(native)
+                result.output = joined_streams(captured.stdout, result.output)?
+                result.error = joined_streams(captured.stderr, result.error)?
+                return Ok(result)
+    return Ok(completion(captured))
 
 
-def fresh_certificate(store: Path, identity: str, warnings: bool = false) -> Result[Path, str]:
+def mixed_completion(
+    unit: UnitDescription, toolchain: Toolchain, arguments: list[str], descriptor: Path, output: Path,
+    analysis_only: bool = false, previous_native_inputs: list[str] = [],
+) -> Result[Completion, str]:
+    """Run the mixed driver once under the selected macro authority."""
+    mut command = driver_command(toolchain)?
+    command.args(arguments)
+    captured = capture_mixed_compiler(
+        command, unit, toolchain, descriptor, output, analysis_only=analysis_only,
+        previous_native_inputs=previous_native_inputs,
+    )?
+    return Ok(completion(captured))
+
+
+def completion(captured: CompilerOutput) -> Completion:
+    """Project the typed process terminal and captured streams into the compiler outcome."""
+    match captured.terminal:
+        ChildTerminal.Exited(code) =>
+            return Completion(code=status_code(code), exited=true, output=captured.stdout, error=captured.stderr)
+        _ => return Completion(code=1, exited=false, output=captured.stdout, error=captured.stderr)
+
+
+def fresh_certificate(receipts: Path, identity: str, warnings: bool = false) -> Result[Path, str]:
     """Name an empty private receipt path and request the compiler's warning companion only when needed."""
-    receipts = store.joinpath("receipts")
     receipts.mkdir(true, true).map_err((error) => f"{receipts.0}: {error.message()}")?
     mut extension = "certificate"
     if warnings:

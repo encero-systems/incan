@@ -9,6 +9,7 @@ use super::{
 /// Convert a checked API function into manifest-style callable metadata.
 pub fn function_export_from_api(function: &ApiFunction) -> FunctionExport {
     FunctionExport {
+        result_dependency: function.result_dependency,
         ownership: function.ownership.clone(),
         name: function.name.clone(),
         emitted_name: None,
@@ -22,6 +23,7 @@ pub fn function_export_from_api(function: &ApiFunction) -> FunctionExport {
 /// Convert a projected alias callable into manifest-style callable metadata while preserving source callable identity.
 pub fn function_export_from_api_projected(function: &ApiProjectedFunction) -> FunctionExport {
     FunctionExport {
+        result_dependency: function.callable.result_dependency,
         ownership: function.callable.ownership.clone(),
         name: function.callable.name.clone(),
         emitted_name: None,
@@ -49,12 +51,14 @@ pub fn partial_export_from_api(partial: &ApiPartial) -> PartialExport {
 /// Convert a checked API method into manifest-style method metadata.
 pub fn method_export_from_api(method: &ApiMethod) -> MethodExport {
     MethodExport {
+        read_decorators: method.read_decorators.clone(),
         ownership: method.ownership.clone(),
         name: method.name.clone(),
         canonical: method.canonical.clone(),
         visibility: method.visibility,
         alias_of: method.alias_of.clone(),
         type_params: method.type_params.clone(),
+        owner_type_param_bounds: method.owner_type_param_bounds.clone(),
         receiver: method.receiver.clone(),
         params: method.params.clone(),
         return_type: method.return_type.clone(),
@@ -81,6 +85,9 @@ pub fn model_export_from_api(model: &ApiModel) -> ModelExport {
         traits: model.traits.clone(),
         trait_adoptions: model.trait_adoptions.clone(),
         derives: model.derives.clone(),
+        stored_borrows: model.stored_borrows.clone(),
+        builtin_derives: model.builtin_derives.clone(),
+        derive_list_complete: model.derive_list_complete,
         fields: model.fields.clone(),
         properties: model.properties.iter().map(property_export_from_api).collect(),
         methods: model.methods.iter().map(method_export_from_api).collect(),
@@ -96,6 +103,9 @@ pub fn class_export_from_api(class: &ApiClass) -> ClassExport {
         traits: class.traits.clone(),
         trait_adoptions: class.trait_adoptions.clone(),
         derives: class.derives.clone(),
+        stored_borrows: class.stored_borrows.clone(),
+        builtin_derives: class.builtin_derives.clone(),
+        derive_list_complete: class.derive_list_complete,
         fields: class.fields.clone(),
         properties: class.properties.iter().map(property_export_from_api).collect(),
         methods: class.methods.iter().map(method_export_from_api).collect(),
@@ -150,6 +160,9 @@ pub fn enum_export_from_api(enum_decl: &ApiEnum) -> EnumExport {
             .collect(),
         methods: enum_decl.methods.iter().map(method_export_from_api).collect(),
         derives: enum_decl.derives.clone(),
+        stored_borrows: enum_decl.stored_borrows.clone(),
+        builtin_derives: enum_decl.builtin_derives.clone(),
+        derive_list_complete: enum_decl.derive_list_complete,
     }
 }
 
@@ -161,8 +174,10 @@ pub fn newtype_export_from_api(newtype: &ApiNewtype) -> NewtypeExport {
         traits: newtype.traits.clone(),
         trait_adoptions: newtype.trait_adoptions.clone(),
         derives: newtype.derives.clone(),
-        rust_builtin_derives: newtype.rust_builtin_derives.clone(),
+        stored_borrows: newtype.stored_borrows.clone(),
+        builtin_derives: newtype.builtin_derives.clone(),
         derive_list_complete: newtype.derive_list_complete,
+        automatic_derives_listed: newtype.automatic_derives_listed,
         is_rusttype: newtype.is_rusttype,
         underlying: newtype.underlying.clone(),
         checked_constructor: newtype.checked_constructor.clone(),

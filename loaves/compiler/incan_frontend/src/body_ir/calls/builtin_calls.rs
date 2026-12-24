@@ -82,9 +82,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Preserve the checker's selected length hook as an ordinary method call, evaluating its receiver once.
     ///
-    /// Builtin lists and strings have no user operator selection and retain their builtin calls. An imported model's
-    /// hook keeps the checked canonical method identity so the SDK call collector can retain its signature. Native
-    /// methods retain their exact return carrier before the ordinary explicit `int` conversion supplies len's result.
+    /// Builtin lists and strings have no user operator selection and lend their sole input to an immediate builtin
+    /// call. Its loan ends before any later expression; a slice can therefore be observed without owning its elements.
+    /// An imported model's hook keeps the checked canonical method identity so the SDK call collector can retain its
+    /// signature. Native methods retain their exact return carrier before the ordinary explicit `int` conversion
+    /// supplies len's result.
     pub(super) fn lower_checked_length_call(
         &mut self,
         args: &[ast::CallArg],
@@ -119,7 +121,37 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             ));
         }
-        let dispatch = self.type_info.resolved_operator_call(span)?;
+        let Some(dispatch) = self.type_info.resolved_operator_call(span) else {
+            let [ast::CallArg::Positional(receiver) | ast::CallArg::Named(_, receiver)] = args else {
+                return None;
+            };
+            let canonical = crate::symbols::canonical_builtin_function_identity(BuiltinFnId::Len)?;
+            let mut operand = self.lower_expr_to_operand(receiver, scope, out);
+            if let bir::Operand::Place(read) = &mut operand
+                && read.fact == bir::OwnershipFact::Clone
+            {
+                // This sole input is consumed by the immediate observer: no later argument can invalidate its loan.
+                read.fact = bir::OwnershipFact::Borrow;
+            }
+            return Some(self.push_call_temp(
+                bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                    name: canonical.declaration_name.clone(),
+                    direct_call_id: None,
+                    builtin: Some(BuiltinFnId::Len),
+                    type_args: Vec::new(),
+                    binding: bir::ArgumentBinding::resolved_positional(1),
+                    canonical: Some(canonical),
+                    receiver_type: None,
+                    trait_arguments: None,
+                })),
+                vec![bir::ArgumentElement::One(operand)],
+                self.resolve_ty(span),
+                scope,
+                hir_span(span),
+                true,
+                out,
+            ));
+        };
         if dispatch.kind != ResolvedOperatorKind::Len {
             return None;
         }
@@ -174,9 +206,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             name: Some(slot.to_string()),
             has_default: false,
             is_partial_preset: false,
+            accepts_position: true,
             kind: IncanCallableParamKind::Normal,
             ty: IncanType::Unknown,
             is_mut: false,
+            rest_element: None,
         }));
         let (operands, binding) = match self.bind_declared_args("builtin `list.repeat`", Some(slots), args, scope, out)
         {

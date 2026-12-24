@@ -56,9 +56,11 @@ impl BodyBuilder<'_, '_> {
                 name: Some((*name).to_owned()),
                 has_default: true,
                 is_partial_preset: false,
+                accepts_position: true,
                 kind: IncanCallableParamKind::Normal,
                 ty: IncanType::Primitive(IncanPrimitiveType::Str),
                 is_mut: false,
+                rest_element: None,
             })
             .collect::<Vec<_>>();
         let planned = match plan_declared_args(&identity.declaration_name, &slots, args) {

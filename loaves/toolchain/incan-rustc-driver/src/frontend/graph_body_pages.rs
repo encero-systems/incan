@@ -38,6 +38,47 @@ enum PeerReopenError {
     },
 }
 
+/// Decode exactly the selected owner's authenticated checker records before attaching its snapshot scope.
+pub(super) fn decode_body_page(
+    encoded: &[u8],
+    identity: &str,
+) -> Result<decoded_pages::DecodedBodyPage, incan_frontend::checker_records::RecordAdapterFault> {
+    // Oven writes each page as one owner's Crumb row (`encode_graph_body_values`); the shared codec decodes and
+    // authenticates it, both checker records included.
+    let mut records = internal_models::decode_graph_checking_inputs(encoded).map_err(|error| {
+        incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!("graph body page refused: {error:?}"))
+    })?;
+    let record = match (records.pop(), records.is_empty()) {
+        (Some(record), true) if record.identity == identity => record,
+        _ => {
+            return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
+                "graph body page disagrees with its requested identity".into(),
+            ));
+        }
+    };
+    let (frame, scope_digest) = if record.body_ir.is_empty() {
+        (None, None)
+    } else {
+        let opened = incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
+            .map_err(|error| incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string()))?;
+        let frame = opened.frame;
+        let scope_digest = opened.scope_digest;
+        if frame.source.is_empty() || frame.identity != record.identity {
+            return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
+                "graph Body IR owner frame disagrees with its selected identity".into(),
+            ));
+        }
+        (Some(frame), scope_digest)
+    };
+    let record = incan_frontend::checker_records::GraphBodyRecord {
+        identity: record.identity,
+        local: record.local.into(),
+        final_value: record.final_fields.into(),
+        body_ir: frame,
+    };
+    Ok(decoded_pages::DecodedBodyPage { record, scope_digest })
+}
+
 impl GraphBodyRecordPages {
     /// Address one selected owner, preferring a newly reopened sibling page.
     fn owner_page(&self, identity: &str) -> PathBuf {
@@ -68,7 +109,7 @@ impl GraphBodyRecordPages {
                 .namespaces
                 .scope_access
                 .resolve(&frame.source, &digest, "reused checked owner")
-                .map_err(RecordAdapterFault::InvalidField)?;
+                .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
         }
         Ok(record)
     }
@@ -118,44 +159,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         if let Some(record) = decoded_pages::decoded(digest, identity, generation) {
             return self.bind_executable_scope(record).map(Some);
         }
-        // Oven writes each page as one owner's Crumb row (`encode_graph_body_values`); the shared codec decodes and
-        // authenticates it, both checker records included.
-        let mut records = internal_models::decode_graph_checking_inputs(&encoded).map_err(|error| {
-            incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!(
-                "graph body page refused: {error:?}"
-            ))
-        })?;
-        let record = match (records.pop(), records.is_empty()) {
-            (Some(record), true) if record.identity == identity => record,
-            _ => {
-                return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                    "graph body page disagrees with its requested identity".into(),
-                ));
-            }
-        };
-        let (frame, scope_digest) = if record.body_ir.is_empty() {
-            (None, None)
-        } else {
-            let opened = incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
-                .map_err(|error| {
-                incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string())
-            })?;
-            let frame = opened.frame;
-            let scope_digest = opened.scope_digest;
-            if frame.source.is_empty() || frame.identity != record.identity {
-                return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                    "graph Body IR owner frame disagrees with its selected identity".into(),
-                ));
-            }
-            (Some(frame), scope_digest)
-        };
-        let record = incan_frontend::checker_records::GraphBodyRecord {
-            identity: record.identity,
-            local: record.local.into(),
-            final_value: record.final_fields.into(),
-            body_ir: frame,
-        };
-        let page = decoded_pages::DecodedBodyPage { record, scope_digest };
+        let page = decode_body_page(&encoded, identity)?;
         decoded_pages::remember(digest, generation, &page, encoded.len());
         self.bind_executable_scope(page).map(Some)
     }
@@ -324,6 +328,7 @@ pub(super) fn read_graph_body_records(
             bakery,
             reopened: std::sync::OnceLock::new(),
         }));
+    let records = records.with_signature_documentation(super::signature_documentation::selected(path)?);
     if path.join("ranked-source-edit.crumb").try_exists().map_err(|error| {
         format!(
             "cannot inspect {}: {error}",

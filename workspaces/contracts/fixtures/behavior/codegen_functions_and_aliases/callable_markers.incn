@@ -1,0 +1,49 @@
+# behavior: functions and methods accept three-parameter read-only, mutable and consuming call markers
+# expect-stdout:
+#   6
+#   6
+#   6
+#   12
+#   12
+#   6
+#   6
+
+from std.rust import Fn, FnMut, FnOnce
+from std.traits.callable import Callable
+
+
+model Counter with Callable[(int, int, int) -> int]:
+    value: int
+
+    def __call__(mut self, a: int, b: int, c: int) -> int:
+        self.value += a + b + c
+        println(self.value)
+        return self.value
+
+
+def print_total(a: int, b: int, c: int) -> None:
+    println(a + b + c)
+
+
+def read[F with Fn[int, int, int]](callback: F) -> None:
+    callback(1, 2, 3)
+    callback(3, 2, 1)
+
+
+def update[F with FnMut[int, int, int]](mut callback: F) -> None:
+    callback(1, 2, 3)
+    callback(3, 2, 1)
+
+
+model Runner:
+    def consume[F with FnOnce[int, int, int]](self, callback: F) -> None:
+        callback(1, 2, 3)
+
+
+def main() -> None:
+    read(print_total)
+    mut counter = Counter(value=0)
+    update(counter)
+    println(counter.value)
+    Runner().consume(print_total)
+    Runner().consume(Counter(value=0))

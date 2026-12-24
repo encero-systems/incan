@@ -45,9 +45,9 @@ pub struct MemberPartialExport {
     pub presets: Vec<u32>,
 }
 
-/// One parameter whose default is no value the public family can carry, such as an expression reading its module's
-/// static. A unit of the same package may omit it: the call's omitted slot runs the callee's own default frame, as a
-/// linked Loaf call's defaults always run.
+/// A default outside the compact expression vocabulary, such as an expression reading its module's static.
+/// Current public omission flags retain these declaration-owned defaults too. This inventory also restores source
+/// defaults when opening an older same-package contract that published them as required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDefaultExport {
     pub callable: CanonicalIdentityExport,
@@ -64,8 +64,8 @@ impl PackageInternalExports {
         }
     }
 
-    /// Add each parameter of `exports`' functions that has a default in source while the public family, which keeps
-    /// only defaults it can carry as values, publishes it as required (`params_from_checked`).
+    /// Inventory source defaults outside the compact expression vocabulary for same-package contract compatibility.
+    /// Current public omission flags do not depend on this inventory.
     pub fn with_source_defaults(mut self, package: &str, exports: &[CheckedNamedExport]) -> Self {
         for export in exports {
             let CheckedExportKind::Function(function) = &export.kind else {
@@ -239,8 +239,9 @@ mod tests {
         crate::library_exports::collect_checked_public_exports(&program, &checker)
     }
 
+    /// Round-trip the source-only defaults through the typed shared-library contract.
     #[test]
-    fn a_project_library_lists_each_default_its_public_family_leaves_required_and_no_other() {
+    fn a_project_library_lists_each_default_its_public_family_leaves_required_and_no_other() -> Result<(), String> {
         let exports = checked_exports(
             "pub static ITEMS: list[int] = [1, 2]\n\n\npub def has(flag: bool = ITEMS.contains(2)) -> bool:\n    return flag\n\n\npub def size(n: int = len(ITEMS)) -> int:\n    return n\n\n\npub def take(n: int = 3, m: int = 4) -> int:\n    return n + m\n",
         );
@@ -257,6 +258,11 @@ mod tests {
             .find(|export| export.name == "has")
             .and_then(|export| export.identity.canonical.clone());
         assert!(has.is_some_and(|identity| section.omittable_parameters(&identity).count() == 1));
+        let metadata = crate::library_manifest::LibraryContractMetadata::default();
+        let contract = crate::typechecker::contract_projection::encode(&metadata, Some(&section))?;
+        let decoded = crate::typechecker::contract_projection::decode(&contract)?.ok_or("missing typed contract")?;
+        assert_eq!(decoded.package_internal, Some(section));
+        Ok(())
     }
 
     #[test]
@@ -282,6 +288,22 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(listed, [("Box", "capped", "add", vec![0])]);
+        let manifest =
+            crate::library_manifest::LibraryManifest::from_checked_exports("demo_project_library", "0.1.0", &exports);
+        let flags = manifest
+            .exports
+            .classes
+            .iter()
+            .find(|class| class.name == "Box")
+            .and_then(|class| class.methods.iter().find(|method| method.name == "capped"))
+            .map(|method| {
+                method
+                    .params
+                    .iter()
+                    .map(|parameter| parameter.has_default)
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(flags, Some(vec![false, true]));
     }
 
     /// An empty package-only section omits its default inventory in the typed projection.

@@ -1,5 +1,7 @@
 //! Match expression checking, union arm coverage, and match exhaustiveness.
 
+use super::super::match_coverage::CoverageProof;
+
 use super::{
     ConstructorId, Expr, HashSet, Literal, MatchArm, MatchBody, Pattern, PatternArg, ResolvedType, ScopeKind, Span,
     Spanned, Symbol, SymbolKind, Type, TypeChecker, VariableInfo, block_cannot_complete, constructors,
@@ -123,13 +125,15 @@ impl TypeChecker {
     /// a type mismatch. Each arm is written to the expected type directly when that type is numeric or an `Option`
     /// that holds no union, the adaptations lowering makes in an arm; otherwise the arms unify among themselves and
     /// the whole match is written to the place, since an arm is not made a union member or any other type in place.
+    /// The joined type settles the open carrier of each contributing arm, including the expressions that construct
+    /// it. If the result still has holes, final checking gives the surrounding destination a chance to fill them.
     /// Pattern checking retains native layouts before coverage reads them, so exhaustiveness never depends on an
     /// earlier match having selected the same native enum.
     pub(in crate::typechecker::check_expr) fn check_match(
         &mut self,
         subject: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
-        _span: Span,
+        span: Span,
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
         let subject_ty = self.check_expr(subject);
@@ -156,6 +160,7 @@ impl TypeChecker {
         let view_param = self.pattern_view_param(subject);
 
         let mut arm_values = Vec::new();
+        let mut open_arm_values = Vec::new();
 
         for arm in arms {
             let narrowed_subject_ty = remaining_union_members
@@ -178,6 +183,7 @@ impl TypeChecker {
                     scope: 0,
                 });
                 if info.is_mutable {
+                    self.candidate_set_write(|checker| &mut checker.mutable_bindings, name);
                     self.mutable_bindings.insert(name.clone());
                 }
             }
@@ -193,6 +199,9 @@ impl TypeChecker {
                         Some(expected) => self.check_expr_with_expected(e, Some(expected)),
                         None => self.check_expr(e),
                     };
+                    if arm_ty.has_inference_hole() {
+                        open_arm_values.push(e);
+                    }
                     arm_values.push((arm_ty, e.span));
                 }
                 MatchBody::Block(stmts) => {
@@ -209,10 +218,15 @@ impl TypeChecker {
             if arm.node.guard.is_none()
                 && let Some(remaining) = remaining_union_members.as_mut()
             {
-                self.remove_covered_union_members(remaining, &arm.node.pattern, &subject_ty);
+                self.remove_covered_union_members(
+                    remaining,
+                    &arm.node.pattern,
+                    &subject_ty,
+                    CoverageProof::proves_exhaustive,
+                );
             }
         }
-        self.check_match_exhaustiveness(&subject_ty, arms, _span);
+        self.check_match_exhaustiveness(&subject_ty, arms, span);
         self.note_dictionary_pattern_lookup(subject);
         if let Some(never) = Self::never_after_operands([&subject_ty]) {
             return never;
@@ -224,19 +238,17 @@ impl TypeChecker {
                     && !Self::type_holds_union(expected)
             });
         self.refine_match_list_seed(arms, &mut arm_values);
-        let unified = self.unify_branch_value_types(&arm_values, arm_destination.as_ref());
-        if let Some(result) = &unified
-            && Self::list_element_type(result).is_some()
-        {
-            for arm in arms {
-                if let MatchBody::Expr(value) = &arm.node.body
-                    && self.type_info.expr_type(value.span) != Some(result)
-                {
-                    self.retain_literal_carrier_types(value, result);
-                }
+        let result = self.unify_branch_value_types(&arm_values, arm_destination.as_ref());
+        if let Some(result) = &result {
+            for value in open_arm_values {
+                self.record_settled_branch_values(value, result);
+            }
+            if !matches!(result, ResolvedType::Unknown) && result.has_inference_hole() {
+                self.candidate_set_write(|checker| &mut checker.open_match_values, &span);
+                self.open_match_values.insert(span);
             }
         }
-        unified
+        result
             .or_else(|| arm_values.first().map(|(ty, _)| ty.clone()))
             .unwrap_or(ResolvedType::Unit)
     }
@@ -340,11 +352,12 @@ impl TypeChecker {
     }
 
     /// Remove the union members covered by a pattern from the remaining-arm accumulator.
-    pub(super) fn remove_covered_union_members(
+    fn remove_covered_union_members(
         &self,
         remaining: &mut Vec<ResolvedType>,
         pattern: &Spanned<Pattern>,
         subject_ty: &ResolvedType,
+        accepts: fn(CoverageProof) -> bool,
     ) {
         match &pattern.node {
             Pattern::Constructor(name, sub_patterns) => {
@@ -356,23 +369,23 @@ impl TypeChecker {
                         remaining.retain(|member| {
                             !target_members.iter().any(|target| {
                                 self.match_union_member_matches(member, target)
-                                    && self.union_type_pattern_payload_is_exhaustive(sub_patterns, target)
+                                    && accepts(self.union_type_pattern_payload_coverage(sub_patterns, target))
                             })
                         });
                     } else {
                         remaining.retain(|member| {
                             !self.match_union_member_matches(member, &member_ty)
-                                || !self.union_type_pattern_payload_is_exhaustive(sub_patterns, &member_ty)
+                                || !accepts(self.union_type_pattern_payload_coverage(sub_patterns, &member_ty))
                         });
                     }
                 }
             }
             Pattern::Or(alternatives) => {
                 for alternative in alternatives {
-                    self.remove_covered_union_members(remaining, alternative, subject_ty);
+                    self.remove_covered_union_members(remaining, alternative, subject_ty, accepts);
                 }
             }
-            Pattern::Group(inner) => self.remove_covered_union_members(remaining, inner, subject_ty),
+            Pattern::Group(inner) => self.remove_covered_union_members(remaining, inner, subject_ty, accepts),
             Pattern::Wildcard | Pattern::Binding(_) | Pattern::MutBinding(_) => remaining.clear(),
             _ => {}
         }
@@ -383,11 +396,11 @@ impl TypeChecker {
     /// `int(n)` covers the `int` member, while `int(0)` leaves every other integer uncovered. The nested pattern is
     /// the payload stored by the generated union wrapper, so it is judged by the same pattern-matrix walk used for an
     /// enum variant payload rather than treating the outer type name as proof of complete coverage (#1876).
-    pub(super) fn union_type_pattern_payload_is_exhaustive(
+    fn union_type_pattern_payload_coverage(
         &self,
         sub_patterns: &[PatternArg],
         member_ty: &ResolvedType,
-    ) -> bool {
+    ) -> CoverageProof {
         let rows = sub_patterns
             .iter()
             .find_map(|arg| match arg {
@@ -395,7 +408,7 @@ impl TypeChecker {
                 PatternArg::Named(_, _) => None,
             })
             .unwrap_or_default();
-        self.coverage_rows_exhaustive(rows, std::slice::from_ref(member_ty), 0)
+        self.match_payload_coverage(rows, std::slice::from_ref(member_ty))
     }
 
     /// Check the one positional payload accepted by `Some`, `Ok`, and `Err` patterns.
@@ -448,7 +461,12 @@ impl TypeChecker {
             let mut option_variants = HashSet::new();
             let mut has_wildcard = false;
             for arm in arms.iter().filter(|arm| arm.node.guard.is_none()) {
-                self.remove_covered_union_members(&mut remaining, &arm.node.pattern, subject_ty);
+                self.remove_covered_union_members(
+                    &mut remaining,
+                    &arm.node.pattern,
+                    subject_ty,
+                    CoverageProof::accepts_match,
+                );
                 if subject_ty.is_option() {
                     self.collect_pattern_coverage(
                         &arm.node.pattern.node,
@@ -480,7 +498,10 @@ impl TypeChecker {
         let Some(variant_constructors) = self.match_subject_variant_constructors(subject_ty) else {
             // Any other subject (a scalar, a tuple, a model): the arms must cover every value, so arms that are only
             // literals over an open type need a wildcard (#1741).
-            if !self.coverage_rows_exhaustive(rows, std::slice::from_ref(subject_ty), 0) {
+            if !self
+                .match_payload_coverage(rows, std::slice::from_ref(subject_ty))
+                .accepts_match()
+            {
                 self.errors.push(errors::non_exhaustive_match(&["_".to_string()], span));
             }
             return;
@@ -492,13 +513,41 @@ impl TypeChecker {
             .filter_map(|constructor| {
                 let payload_rows = self.specialize_coverage_rows(&rows, constructor);
                 let named = !payload_rows.is_empty();
-                (!self.coverage_rows_exhaustive(payload_rows, constructor.payload_types(), 0))
-                    .then(|| constructor.missing_label(named))
+                (!self
+                    .match_payload_coverage(payload_rows, constructor.payload_types())
+                    .accepts_match())
+                .then(|| constructor.missing_label(named))
             })
             .collect();
         if !missing.is_empty() {
             self.errors.push(errors::non_exhaustive_match(&missing, span));
         }
+    }
+
+    /// Prove that this one checked pattern covers its subject. Unlike accepting a match, warning that
+    /// later code is unreachable requires a positive coverage result rather than an unknown constructor set.
+    pub(in crate::typechecker) fn pattern_covers_subject(
+        &self,
+        pattern: &Spanned<Pattern>,
+        subject_ty: &ResolvedType,
+    ) -> bool {
+        let (subject_ty, _) = super::borrowed_pattern_subject(subject_ty);
+        if let Some(members) = Self::expected_union_members(subject_ty) {
+            let mut remaining = members.to_vec();
+            self.remove_covered_union_members(&mut remaining, pattern, subject_ty, CoverageProof::proves_exhaustive);
+            if !remaining.is_empty() {
+                return false;
+            }
+            if subject_ty.is_option() {
+                let mut covered = HashSet::new();
+                let mut has_wildcard = false;
+                self.collect_pattern_coverage(&pattern.node, subject_ty, &mut covered, &mut has_wildcard);
+                return has_wildcard || covered.contains(constructors::as_str(ConstructorId::None));
+            }
+            return true;
+        }
+        self.match_payload_coverage(vec![vec![Some(&pattern.node)]], std::slice::from_ref(subject_ty))
+            .proves_exhaustive()
     }
 
     /// Add the variants covered by a pattern to the match-exhaustiveness accumulator.
@@ -534,5 +583,57 @@ impl TypeChecker {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::{Expr, Literal, MatchArm, MatchBody, Pattern, ResolvedType, Span, Spanned, TypeChecker};
+
+    /// A deeply nested known gap requires a fallback. Only a proven unconditional pattern can make it unreachable.
+    #[test]
+    fn coverage_budget_does_not_authorize_an_incomplete_match() {
+        let span = Span::new(0, 1);
+        let mut checker = TypeChecker::new();
+        let wildcard = Spanned::new(Pattern::Wildcard, span);
+        let literal = Spanned::new(Pattern::Literal(Literal::Bool(true)), span);
+        let arm = |pattern| {
+            Spanned::new(
+                MatchArm {
+                    pattern,
+                    guard: None,
+                    body: MatchBody::Block(Vec::new()),
+                },
+                span,
+            )
+        };
+        let mut pattern = literal.clone();
+        let mut subject = ResolvedType::Bool;
+        for _ in 0..40 {
+            subject = ResolvedType::Tuple(vec![subject, ResolvedType::Bool]);
+            pattern = Spanned::new(Pattern::Tuple(vec![pattern, wildcard.clone()]), span);
+        }
+        checker.check_match_exhaustiveness(&subject, &[arm(pattern.clone())], span);
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|error| error.message.contains("Non-exhaustive"))
+        );
+        assert!(!checker.pattern_covers_subject(&pattern, &subject));
+        assert!(checker.pattern_covers_subject(&wildcard, &subject));
+
+        let mut guarded = arm(wildcard.clone());
+        guarded.node.guard = Some(Spanned::new(Expr::Literal(Literal::Bool(true)), span));
+        checker.errors.clear();
+        checker.check_match_exhaustiveness(&subject, &[arm(pattern.clone()), guarded], span);
+        assert!(!checker.errors.is_empty());
+        checker.errors.clear();
+        checker.check_match_exhaustiveness(&subject, &[arm(pattern), arm(wildcard)], span);
+        assert!(checker.errors.is_empty());
+
+        checker.check_match_exhaustiveness(&ResolvedType::Unknown, &[arm(literal.clone())], span);
+        assert!(checker.errors.is_empty());
+        assert!(!checker.pattern_covers_subject(&literal, &ResolvedType::Unknown));
     }
 }

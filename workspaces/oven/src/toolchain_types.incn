@@ -47,6 +47,8 @@ pub model Toolchain:
     # When set, a path prefix: the compiler writes its standard output to `<prefix>.out` and its standard error to
     # `<prefix>.err` instead of the caller's streams, so a caller can relay them without owning a terminal.
     pub console: str = ""
+    # One-time preparation notices go directly to the requester, outside retained compiler diagnostics.
+    pub request_console: Option[str] = None
     # Published linking fields are read once within this selection.
     pub native_closures: NativeClosureInput = NativeClosureInput()
     pub registry_lock: str = ""
@@ -81,12 +83,17 @@ pub model Toolchain:
     pub retain_checked_modules: bool = false
     pub editor_document: bool = false
     pub captured_source_inputs: bool = false
+    # This compiler checks a unit from the sources a capture staged, as it builds one. A driver from before it refuses
+    # `--captured-sources` on a plain check, so Oven stages a check's sources only when the installation advertises it.
+    pub captured_source_checks: bool = false
     # The current request owns the files here. Installed compiler records never retain this path.
     pub captured_source_directory: str = ""
     # Derived from the selected installation's bound driver document, never from the manifest.
     pub supports_plan_module_selection_digest: bool = false
+    pub supports_paged_plan_module_selection: bool = false
     pub supports_library_checked_local: bool = false
     pub supports_provider_body_count: bool = false
+    pub supports_native_library_reuse: bool = false
 
     pub def typed_unit_descriptions(self) -> bool:
         """
@@ -118,6 +125,7 @@ pub model Toolchain:
             retain_checked_modules=self.retain_checked_modules,
             editor_document=self.editor_document,
             captured_source_inputs=self.captured_source_inputs,
+            captured_source_checks=self.captured_source_checks,
             registry_lock=self.registry_lock,
             c_compiler=self.c_compiler,
             target=self.target,
@@ -130,6 +138,7 @@ pub model Toolchain:
             compiler_facts=self.compiler_facts,
             driver_observation=self.driver_observation,
             installed_runtime=self.installed_runtime,
+            supports_native_library_reuse=self.supports_native_library_reuse,
         )
 
 
@@ -156,6 +165,7 @@ pub model InstalledCompiler:
     pub retain_checked_modules: bool = false
     pub editor_document: bool = false
     pub captured_source_inputs: bool = false
+    pub captured_source_checks: bool = false
     pub registry_lock: str
     pub c_compiler: str
     pub target: str
@@ -172,8 +182,10 @@ pub model InstalledCompiler:
     pub installed_runtime: Option[InstalledRuntime] = None
     # Reconstructed from the bound driver document; this field has no separate wire representation.
     pub supports_plan_module_selection_digest: bool = false
+    pub supports_paged_plan_module_selection: bool = false
     pub supports_library_checked_local: bool = false
     pub supports_provider_body_count: bool = false
+    pub supports_native_library_reuse: bool = false
 
     pub def select(self) -> Toolchain:
         """Create fresh request-local state around this admitted compiler description."""
@@ -197,6 +209,7 @@ pub model InstalledCompiler:
             retain_checked_modules=self.retain_checked_modules,
             editor_document=self.editor_document,
             captured_source_inputs=self.captured_source_inputs,
+            captured_source_checks=self.captured_source_checks,
             console="",
             native_closures=NativeClosureInput(),
             registry_lock=self.registry_lock,
@@ -211,7 +224,9 @@ pub model InstalledCompiler:
             compiler_facts=self.compiler_facts,
             driver_observation=self.driver_observation,
             installed_runtime=self.installed_runtime,
+            supports_native_library_reuse=self.supports_native_library_reuse,
             supports_plan_module_selection_digest=self.supports_plan_module_selection_digest,
+            supports_paged_plan_module_selection=self.supports_paged_plan_module_selection,
             supports_library_checked_local=self.supports_library_checked_local,
             supports_provider_body_count=self.supports_provider_body_count,
         )

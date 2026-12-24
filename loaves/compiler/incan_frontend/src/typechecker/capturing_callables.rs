@@ -10,8 +10,9 @@
 //! - as the callee of a call;
 //! - as an argument for a function-typed parameter of a function or method of this module whose body only calls the
 //!   parameter, which is spelled `impl Fn(A) -> R` ([`TypeCheckInfo::closure_holding_params`]);
-//! - as the value of the one `return` of a function or method of this module whose returned closure captures, whose
-//!   return type is spelled `impl Fn(A) -> R` ([`TypeCheckInfo::closure_returning_callables`]).
+//! - as the value of the one `return` of a function or method of this module whose returned closure captures, or as a
+//!   local that this `return` reads, whose return type is spelled `impl Fn(A) -> R`
+//!   ([`TypeCheckInfo::closure_returning_callables`]).
 //!
 //! A function of this module qualifies only when it is called by name and never read as a value, since such a
 //! function has no function-pointer type of its own; a free function qualifies only when it is not `pub`, since
@@ -19,10 +20,8 @@
 //! arguments, which Rust does not allow beside an `impl` parameter), a generator, or a method that implements a trait
 //! method or belongs to a class hierarchy does not qualify either.
 //!
-//! Anywhere else a function type holds the callable (a parameter the body stores, returns or passes on, a function
-//! of another project module or library, a field, an element, a branch of an `if` or a `match`, a reassignment, a
-//! preset) it is refused with `INCAN-T0001`. A named function and a closure that captures nothing are accepted in
-//! every function-typed slot, as before.
+//! A checked `Callable` view can own a read-only closure in an annotated field, collection element, or mixed
+//! return. A function-pointer slot still refuses a capturing callable with `INCAN-T0001`.
 //!
 //! [`TypeCheckInfo::closure_holding_params`]: crate::typechecker::TypeCheckInfo
 //! [`TypeCheckInfo::closure_returning_callables`]: crate::typechecker::TypeCheckInfo
@@ -49,16 +48,23 @@ pub(super) struct CapturingCallables {
     admitting_params: HashMap<CanonicalSymbolId, HashSet<usize>>,
     /// Functions and methods of this module whose one returned value is a capturing closure.
     closure_returning: HashSet<CanonicalSymbolId>,
+    /// Functions and methods whose result is written with the canonical Callable annotation.
+    callable_annotation_returns: HashSet<CanonicalSymbolId>,
     /// Closure expressions that capture a local of an enclosing callable, by span.
     capturing_closures: HashSet<crate::ast::Span>,
     /// Declaration spans of the locals bound to a capturing callable.
     capturing_bindings: HashSet<crate::ast::Span>,
+    /// Checked storage inputs that retain their callable environment or have reported a receiver refusal.
+    pub(super) checked_storage_inputs: HashSet<Span>,
     /// Captured names, checked value types and declarations, frozen before a closure shadows its enclosing scope.
     pub(super) captures: HashMap<crate::ast::Span, Vec<Capture>>,
     /// Closures whose checked bodies are currently being visited, innermost last.
     frames: Vec<Span>,
     /// Originating closure spans for locally retained callable values.
     pub(super) origins: HashMap<crate::ast::Span, crate::ast::Span>,
+    /// The Send and Sync a Rust callee requires of each closure's captures, by closure span, whether the closure is
+    /// Rust's box from its creation or boxed where it is passed. A recorded body keeps the answers they asked for.
+    pub(super) thread_obligations: HashMap<crate::ast::Span, (bool, bool)>,
 }
 
 /// One local of an enclosing callable that a closure reads, resolved in the scope the closure is built in.
@@ -115,10 +121,11 @@ impl TypeChecker {
         for decl in &program.declarations {
             match &decl.node {
                 Declaration::Function(function) => {
+                    let generic = !function.type_params.is_empty();
                     if function.visibility != Visibility::Private
                         || !function.decorators.is_empty()
                         || function.is_async()
-                        || !function.type_params.is_empty()
+                        || (generic && !self.is_callable_view_annotation(&function.return_type.node))
                         || reads.names.contains(&function.name)
                     {
                         continue;
@@ -134,14 +141,21 @@ impl TypeChecker {
                     else {
                         continue;
                     };
-                    self.plan_closure_holding_callable(&CallableCandidate {
+                    let candidate = CallableCandidate {
                         identity,
                         params: &function.params,
                         resolved_params: &info.params,
                         return_type: &function.return_type,
                         resolved_return: &info.return_type,
                         body: &function.body,
-                    });
+                    };
+                    if generic {
+                        // The written result already selects a callable view in every specialization. Inputs still
+                        // keep their open generic storage until a caller selects the concrete value type.
+                        self.plan_callable_return(&candidate);
+                    } else {
+                        self.plan_closure_holding_callable(&candidate);
+                    }
                 }
                 Declaration::Model(model) => {
                     self.plan_closure_holding_methods(&model.name, &model.traits, &model.methods, &reads);
@@ -248,9 +262,10 @@ impl TypeChecker {
             let Some(resolved) = candidate.resolved_params.get(index) else {
                 continue;
             };
+            let signature = resolved.ty.stored_callable_signature().unwrap_or(&resolved.ty);
             if param.node.is_mut
                 || param.node.kind != ParamKind::Normal
-                || !matches!(resolved.ty, ResolvedType::Function(..))
+                || !matches!(signature, ResolvedType::Function(..))
                 || !body_only_calls(candidate.body, &param.node.name)
             {
                 continue;
@@ -263,10 +278,26 @@ impl TypeChecker {
                 .admitting_params
                 .insert(candidate.identity.clone(), admitted);
         }
-        if matches!(candidate.resolved_return, ResolvedType::Function(..))
-            && let [value] = returned_values(candidate.body).as_slice()
-            && returns_capturing_closure(value, candidate)
-        {
+        if matches!(candidate.resolved_return, ResolvedType::Function(..)) {
+            self.plan_callable_return(candidate);
+        }
+    }
+
+    /// Retain the return representation before checking callers. Separate closure literals have separate carriers.
+    fn plan_callable_return(&mut self, candidate: &CallableCandidate<'_>) {
+        let values = returned_values(candidate.body);
+        let authored_view = self.is_callable_view_annotation(&candidate.return_type.node);
+        let mixed = authored_view
+            && values
+                .split_first()
+                .is_some_and(|(first, rest)| rest.iter().any(|value| !same_local(first, value)));
+        // Every path that returns one local returns the same closure.
+        let single = match values.as_slice() {
+            [value] => Some(*value),
+            [value, rest @ ..] if rest.iter().all(|other| same_local(value, other)) => Some(*value),
+            _ => None,
+        };
+        if mixed || single.is_some_and(|value| returns_capturing_closure(value, candidate)) {
             self.capturing_callables
                 .closure_returning
                 .insert(candidate.identity.clone());
@@ -274,6 +305,21 @@ impl TypeChecker {
                 .calls
                 .closure_returning_callables
                 .insert(candidate.return_type.span);
+        }
+    }
+
+    /// Only a checked Callable annotation can return a nominal adopter through its signature.
+    pub(super) fn returns_callable_annotation(&self) -> bool {
+        self.current_body_identity()
+            .is_some_and(|identity| self.capturing_callables.callable_annotation_returns.contains(identity))
+    }
+
+    /// Retain the checked result annotation independently of the private closure optimization.
+    pub(super) fn note_callable_return_annotation(&mut self, annotation: &Spanned<crate::ast::Type>) {
+        if self.is_callable_view_annotation(&annotation.node)
+            && let Some(identity) = self.current_body_identity().cloned()
+        {
+            self.capturing_callables.callable_annotation_returns.insert(identity);
         }
     }
 
@@ -309,18 +355,27 @@ impl TypeChecker {
             .collect();
         let reads_self = any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::SelfExpr));
         if reads_self || !captures.is_empty() {
+            self.candidate_set_write(|checker| &mut checker.capturing_callables.capturing_closures, &span);
             self.capturing_callables.capturing_closures.insert(span);
         }
+        self.candidate_map_write(|checker| &mut checker.capturing_callables.captures, &span);
         self.capturing_callables.captures.insert(span, captures);
         self.capturing_callables.frames.push(span);
     }
 
+    /// Record a checked callable storage boundary under the candidate that actually established it.
+    pub(super) fn note_checked_callable_storage(&mut self, span: Span) {
+        self.candidate_set_write(|checker| &mut checker.capturing_callables.checked_storage_inputs, &span);
+        self.capturing_callables.checked_storage_inputs.insert(span);
+    }
+
     /// Mark a write through the exact borrowed local captured by the active closure.
     pub(super) fn note_place_capture_write(&mut self, binding: &CanonicalSymbolId) -> bool {
-        let Some(span) = self.capturing_callables.frames.last() else {
+        let Some(span) = self.capturing_callables.frames.last().copied() else {
             return false;
         };
-        let Some(capture) = self.capturing_callables.captures.get_mut(span).and_then(|captures| {
+        self.candidate_map_write(|checker| &mut checker.capturing_callables.captures, &span);
+        let Some(capture) = self.capturing_callables.captures.get_mut(&span).and_then(|captures| {
             captures
                 .iter_mut()
                 .find(|capture| capture.identity.as_ref() == Some(binding))
@@ -331,16 +386,20 @@ impl TypeChecker {
         true
     }
 
-    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
-    /// A capture recorded in the body retains its read or write classification.
-    pub(super) fn retain_checked_bracket_captures(
-        &mut self,
-        params: &[Spanned<Param>],
-        body: &Spanned<Expr>,
-        span: Span,
-    ) {
+    /// Settle a closure's captures once its body has been checked, and what they let its environment promise.
+    pub(super) fn finish_closure_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
         let active = self.capturing_callables.frames.pop();
         debug_assert_eq!(active, Some(span));
+        self.retain_checked_bracket_captures(params, body, span);
+        if self.closure_stays_in_its_thread(span) {
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.closure_storage, &span);
+            self.type_info.rust.closure_storage.entry(span).or_default();
+        }
+    }
+
+    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
+    /// A capture recorded in the body retains its read or write classification.
+    fn retain_checked_bracket_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
         if !any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::BracketCallee(_))) {
             return;
         }
@@ -406,6 +465,9 @@ impl TypeChecker {
                 Some("A closure that captures local values".to_string())
             }
             Expr::Partial(_) => Some("A local partial, which holds its presets,".to_string()),
+            Expr::Field(..) if self.type_info.expressions.bound_method_values.contains_key(&expr.span) => {
+                Some("A method read, which borrows its receiver,".to_string())
+            }
             Expr::Ident(name) => {
                 let symbol = self.lookup_symbol(name)?;
                 (matches!(symbol.kind, SymbolKind::Variable(_))
@@ -431,6 +493,9 @@ impl TypeChecker {
     /// Refuse `expr` when it is a capturing callable held where a function type is a function pointer, described by
     /// `slot` ("stored in a collection").
     pub(super) fn refuse_capturing_callable(&mut self, expr: &Spanned<Expr>, slot: &str) {
+        if self.capturing_callables.checked_storage_inputs.contains(&expr.span) {
+            return;
+        }
         let Some(what) = self.capturing_callable_description(expr) else {
             return;
         };
@@ -506,7 +571,7 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse each capturing callable passed in `args` to a construction.
+    /// Refuse a capturing callable where construction would force it into function-pointer storage.
     fn refuse_capturing_arguments(&mut self, args: &[CallArg], slot: &str) {
         for arg in args {
             if let CallArg::Positional(value) | CallArg::Named(_, value) = arg {
@@ -533,17 +598,6 @@ impl TypeChecker {
                 .type_info
                 .ident_kind(base.span)
                 .is_some_and(|kind| kind == super::IdentKind::TypeName),
-            _ => false,
-        }
-    }
-
-    /// Return whether `base.variant` names a variant of an enum, which `Wrap.Held(...)` constructs.
-    fn names_enum_variant(&self, base: &Spanned<Expr>, variant: &str) -> bool {
-        match &base.node {
-            Expr::Ident(name) => self.lookup_symbol(name).is_some_and(|symbol| match &symbol.kind {
-                SymbolKind::Type(TypeInfo::Enum(info)) => info.variants.iter().any(|known| known == variant),
-                _ => false,
-            }),
             _ => false,
         }
     }
@@ -770,7 +824,7 @@ fn body_yields(body: &[Spanned<Statement>]) -> bool {
 }
 
 /// Collect the value of every `return` in `body`, in nested blocks too.
-fn returned_values(body: &[Spanned<Statement>]) -> Vec<&Spanned<Expr>> {
+pub(crate) fn returned_values(body: &[Spanned<Statement>]) -> Vec<&Spanned<Expr>> {
     let mut values = Vec::new();
     collect_returned_values(body, &mut values);
     values
@@ -820,12 +874,12 @@ fn collect_expression_returns<'a>(expr: &'a Spanned<Expr>, values: &mut Vec<&'a 
 }
 
 /// Return whether `value`, the one returned value of `candidate`, is a capturing closure it can return: a local
-/// partial, or a closure that reads a parameter or a local of the candidate.
+/// partial, a closure that reads a parameter or a local of the candidate, or a local that holds one of these.
 ///
 /// A closure that reads `self` borrows the receiver, which does not outlive the call, so it is not one: its `return` is
 /// refused.
-fn returns_capturing_closure(value: &Spanned<Expr>, candidate: &CallableCandidate<'_>) -> bool {
-    match &strip_parens(value).node {
+fn returns_capturing_closure<'a>(value: &'a Spanned<Expr>, candidate: &CallableCandidate<'a>) -> bool {
+    match &held_value(value, candidate).node {
         Expr::Partial(_) => true,
         Expr::Closure(params, body) => {
             if any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::SelfExpr)) {
@@ -843,6 +897,37 @@ fn returns_capturing_closure(value: &Spanned<Expr>, candidate: &CallableCandidat
         }
         _ => false,
     }
+}
+
+/// Follow a returned local to the value it was bound to, through other locals. Only a local that the body of
+/// `candidate` binds once, in a statement of its own, stands for its value; any other expression stands for itself.
+fn held_value<'a>(value: &'a Spanned<Expr>, candidate: &CallableCandidate<'a>) -> &'a Spanned<Expr> {
+    let mut held = strip_parens(value);
+    let mut followed = HashSet::new();
+    while let Expr::Ident(name) = &held.node
+        && followed.insert(name.as_str())
+        && candidate.params.iter().all(|param| param.node.name != *name)
+        && bindings_of(name, candidate.body) == 1
+        && let Some(bound) = candidate.body.iter().find_map(|statement| match &statement.node {
+            Statement::Assignment(assign) if assign.name == *name => Some(&assign.value),
+            _ => None,
+        })
+    {
+        held = strip_parens(bound);
+    }
+    held
+}
+
+/// Count the statements that bind `name`, in nested blocks too.
+fn bindings_of(name: &str, statements: &[Spanned<Statement>]) -> usize {
+    statements
+        .iter()
+        .filter(|statement| {
+            let mut names = HashSet::new();
+            collect_local_names(std::slice::from_ref(*statement), &mut names);
+            names.contains(name)
+        })
+        .count()
 }
 
 /// Collect the names the statements of a body bind, in nested blocks too: assigned and unpacked names and the names a
@@ -876,6 +961,11 @@ fn collect_local_names(statements: &[Spanned<Statement>], names: &mut HashSet<St
             _ => {}
         }
     }
+}
+
+/// Whether two returned values read the same local by name.
+fn same_local(first: &Spanned<Expr>, second: &Spanned<Expr>) -> bool {
+    matches!((&first.node, &second.node), (Expr::Ident(first), Expr::Ident(second)) if first == second)
 }
 
 /// Return the trailing expression statement of a block, the value a block-bodied branch produces.
@@ -914,7 +1004,7 @@ mod contribution_tests {
     /// one declaration must not remove another contributor's membership, and a direct call alone is not a value use.
     #[test]
     fn source_contributions_preserve_value_use_membership() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "def apply(callback: (int) -> int, value: int) -> int:\n    return callback(value)\ndef direct(value: int) -> int:\n    return value\ndef caller() -> int:\n    return apply(direct, 1)\ndef another() -> (int) -> int:\n    return direct\n";
+        let source = "def apply(callback: Callable[(int) -> int], value: int) -> int:\n    return callback(value)\ndef direct(value: int) -> int:\n    return value\ndef caller() -> int:\n    return apply(direct, 1)\ndef another() -> Callable[(int) -> int]:\n    return direct\n";
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut callees = HashMap::<String, usize>::new();

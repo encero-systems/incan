@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::de::{self, Visitor};
@@ -23,8 +23,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub struct SpanFile(Arc<str>);
 
 thread_local! {
-    /// The paths this thread decoded, so each decoded file keeps one allocation for the life of the thread.
-    static DECODED: RefCell<HashSet<Arc<str>>> = RefCell::new(HashSet::new());
+    /// Share paths only while the current Plan or standalone function is decoding.
+    static DECODED: RefCell<Option<HashSet<Arc<str>>>> = const { RefCell::new(None) };
+    /// Publication identities use the logical source path, independent of the selected physical tree.
+    static DIGEST_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 impl SpanFile {
@@ -43,10 +45,13 @@ impl SpanFile {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// The shared handle for a decoded path: the one this thread already decoded, or a new one it remembers.
+    /// Share the path in the active decode, or give a standalone span ownership of its own path.
     fn decoded(path: &str) -> Self {
         DECODED.with(|decoded| {
-            let mut decoded = decoded.borrow_mut();
+            let mut active = decoded.borrow_mut();
+            let Some(decoded) = active.as_mut() else {
+                return Self(Arc::from(path));
+            };
             if let Some(shared) = decoded.get(path) {
                 return Self(Arc::clone(shared));
             }
@@ -95,14 +100,67 @@ impl fmt::Debug for SpanFile {
     }
 }
 
+/// Keep one path handle per source for the current serde read. A nested function lends its owning Plan's scope.
+pub(crate) fn with_decoded_span_files<T>(work: impl FnOnce() -> T) -> T {
+    struct DecodeScope;
+
+    impl Drop for DecodeScope {
+        /// Release the temporary path index after the outer decode returns or unwinds.
+        fn drop(&mut self) {
+            DECODED.with(|active| {
+                active.borrow_mut().take();
+            });
+        }
+    }
+
+    let scope = DECODED.with(|active| {
+        let mut active = active.borrow_mut();
+        if active.is_some() {
+            return None;
+        }
+        *active = Some(HashSet::new());
+        Some(DecodeScope)
+    });
+    let _scope = scope;
+    work()
+}
+
+/// Serialize a native plan for its producer identity with filenames relative to its authored root.
+/// The ordinary transported plan still names the source used by the adapter.
+pub fn with_logical_span_paths<T>(root: &Path, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        /// Restore the caller's encoding, including on an error path.
+        fn drop(&mut self) {
+            DIGEST_ROOT.with(|active| active.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(DIGEST_ROOT.with(|active| active.replace(Some(root.to_owned()))));
+    work()
+}
+
+/// Lend the source's logical name under a producer digest scope.
+pub fn logical_span_path(path: &str) -> &str {
+    DIGEST_ROOT.with(|root| {
+        root.borrow()
+            .as_deref()
+            .and_then(|root| Path::new(path).strip_prefix(root).ok())
+            .and_then(Path::to_str)
+            .unwrap_or(path)
+    })
+}
+
 impl Serialize for SpanFile {
+    /// Write the physical path for a transported Plan and its logical name for a producer digest.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+        serializer.serialize_str(logical_span_path(&self.0))
     }
 }
 
 impl<'de> Deserialize<'de> for SpanFile {
-    /// Reads the path text and returns this thread's shared handle for it, so repeated paths share one allocation.
+    /// Read the path text, sharing it with other spans in the same Plan or function decode.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_str(PathVisitor)
     }
@@ -125,16 +183,33 @@ impl Visitor<'_> for PathVisitor {
 
 #[cfg(test)]
 mod tests {
-    use super::SpanFile;
+    use super::with_decoded_span_files;
+    use crate::{Function, Plan, PlanType, SpanFile, source_span};
 
+    /// Each decode shares its own path handles and releases the temporary interner at its boundary.
     #[test]
     fn decoded_spans_share_one_allocation_per_file() -> Result<(), serde_json::Error> {
-        let first = SpanFile::new("/source/main.incn".to_owned());
-        let encoded = serde_json::to_string(&[first.clone(), first.clone()])?;
-        let decoded: Vec<SpanFile> = serde_json::from_str(&encoded)?;
-        assert_eq!(decoded[0].as_str(), "/source/main.incn");
-        assert!(decoded[0].shares(&decoded[1]), "decoding gave one file two allocations");
-        assert!(!decoded[0].shares(&first), "decoding reused the encoder's allocation");
+        let file = "/source/main.incn";
+        let span = source_span(file, 1, 1);
+        let body = Function::new(
+            "probe".into(),
+            Vec::new(),
+            PlanType::Unit,
+            Vec::new(),
+            Vec::new(),
+            span.clone(),
+        );
+        let plan = Plan::new(Vec::new(), Vec::new(), vec![body], Vec::new(), span);
+        let encoded = serde_json::to_string(&plan)?;
+        let first: Plan = serde_json::from_str(&encoded)?;
+        let independent: Plan = serde_json::from_str(&encoded)?;
+        assert_eq!(first.span.file.as_str(), file);
+        assert!(first.span.file.shares(&first.functions[0].span.file));
+        assert!(!first.span.file.shares(&independent.span.file));
+        assert!(!first.span.file.shares(&plan.span.file));
+
+        let _ = with_decoded_span_files(|| serde_json::from_str::<Vec<SpanFile>>(r#"["/old.incn",false]"#));
+        assert!(super::DECODED.with(|active| active.borrow().is_none()));
         Ok(())
     }
 }

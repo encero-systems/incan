@@ -1,3 +1,4 @@
+use super::diagnostic_test_support::callable_prelude;
 use super::{PublicLibraryTypeIdentity, TypeChecker};
 use crate::ast::{Program, Span};
 use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, VariableInfo};
@@ -100,6 +101,7 @@ fn assert_alias_target_revision(checker: &mut TypeChecker) -> Result<(), Box<dyn
 /// facts.
 #[test]
 fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    forward_nominal_imports_keep_their_declaration()?;
     // ---- Both constructors initialize the same semantic context ----
     for checker in [TypeChecker::new(), TypeChecker::default()] {
         assert_eq!(checker.current_yield_context, super::YieldContext::Disallowed);
@@ -137,10 +139,40 @@ fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::err
     checker.prepare_program_body_facts();
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert_eq!(
-        checker.checked_body_nominal_scope().as_deref(),
+        checker
+            .checked_body_nominal_scope()
+            .map(|scope| scope.to_owned_bindings())
+            .as_ref(),
         Some(&fresh_scope(&checker))
     );
     assert_alias_target_revision(&mut checker)?;
+
+    // ---- Temporary provider aliases ----
+    let alias_provider = program("pub type Alias = str\ntype PrivateAlias = bool\npub type ExportedAlias = int\n")?;
+    let original_alias = checker
+        .type_aliases
+        .get("Alias")
+        .ok_or("missing consumer alias")?
+        .target
+        .clone();
+    for public in [true, false] {
+        if public {
+            checker.import_module(&alias_provider, "alias_provider");
+        } else {
+            checker.import_module_all(&alias_provider, "alias_provider");
+        }
+        let current = checker.type_aliases.get("Alias").ok_or("consumer alias was lost")?;
+        assert_eq!(current.target, original_alias);
+        assert!(checker.type_aliases.get("PrivateAlias").is_none());
+        assert!(checker.type_aliases.get("ExportedAlias").is_none());
+        let provider_alias = checker
+            .dependency_member_type_aliases
+            .get("alias_provider")
+            .and_then(|aliases| aliases.get("ExportedAlias"))
+            .ok_or("provider lost its checked alias")?;
+        assert_eq!(provider_alias.target, ResolvedType::Int);
+    }
+    checker.prepare_program_body_facts();
 
     // ---- Lexical alias shadowing and restoration ----
     checker.symbols.enter_scope(ScopeKind::Block);
@@ -159,7 +191,10 @@ fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::err
     checker.symbols.exit_scope();
     assert_current_inventory(&checker);
     assert_eq!(
-        checker.checked_body_nominal_scope().as_deref(),
+        checker
+            .checked_body_nominal_scope()
+            .map(|scope| scope.to_owned_bindings())
+            .as_ref(),
         Some(&fresh_scope(&checker))
     );
 
@@ -295,21 +330,28 @@ fn static_value_copy_checks_the_read_boundary() -> Result<(), Box<dyn std::error
 #[test]
 fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result<(), Box<dyn std::error::Error>> {
     let registry = program(
-        "@derive(Clone)\npub class ProbeRegistry:\n    @staticmethod\n    pub def new() -> Self:\n        return ProbeRegistry()\n\n    pub def add[F](mut self, name: str, value: int) -> (F) -> F:\n        return (func) => func\n\npub static PROBE_REGISTRY: ProbeRegistry = ProbeRegistry.new()\n",
+        "@derive(Clone)\npub class ProbeRegistry:\n    @staticmethod\n    pub def new() -> Self:\n        return ProbeRegistry()\n\n    pub def add[F](mut self, name: str, value: int) -> Callable[(F) -> F]:\n        return (func) => func\n\npub static PROBE_REGISTRY: ProbeRegistry = ProbeRegistry.new()\n",
     )?;
     let decorated = program(
         "from probe_registry import PROBE_REGISTRY\n\n@PROBE_REGISTRY.add(\"decorated\", 1)\npub def decorated(value: int) -> int:\n    return value\n",
     )?;
     let consumer =
         program("from probe_decorated import decorated\n\ndef main() -> None:\n    println(decorated(7))\n")?;
+    let directory = tempfile::tempdir()?;
+    let prelude = callable_prelude(directory.path())?;
+    let checker_with_prelude = || {
+        let mut checker = TypeChecker::default();
+        checker.set_loaves(Arc::clone(&prelude));
+        checker
+    };
 
     let registry_exports = Arc::from(crate::module::exported_symbols(&registry));
-    let mut registry_checker = TypeChecker::default();
+    let mut registry_checker = checker_with_prelude();
     registry_checker.set_current_module_path(Some(vec!["probe_registry".to_string()]));
     registry_checker
         .check_test_program(&registry)
         .map_err(|errors| format!("{errors:?}"))?;
-    let mut registry_builder = TypeChecker::default();
+    let mut registry_builder = checker_with_prelude();
     registry_builder.set_current_module_path(Some(vec!["probe_registry".to_string()]));
     registry_builder.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     let registry_interface = registry_builder
@@ -319,7 +361,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
 
     let decorated_exports = Arc::from(crate::module::exported_symbols(&decorated));
     let decorated_dependencies = [("probe_registry", &registry)];
-    let mut legacy_decorated_checker = TypeChecker::default();
+    let mut legacy_decorated_checker = checker_with_prelude();
     legacy_decorated_checker.set_current_module_path(Some(vec!["probe_decorated".to_string()]));
     legacy_decorated_checker
         .register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
@@ -327,7 +369,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
         .check_test_program_with_imports(&decorated, &decorated_dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     let legacy_decorated_snapshot = legacy_decorated_checker.dependency_interface_snapshot();
-    let mut decorated_checker = TypeChecker::default();
+    let mut decorated_checker = checker_with_prelude();
     decorated_checker.set_current_module_path(Some(vec!["probe_decorated".to_string()]));
     decorated_checker.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     decorated_checker.select_dependency_interfaces(vec![Arc::clone(&registry_interface)]);
@@ -338,7 +380,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
         &legacy_decorated_snapshot,
         &decorated_checker.dependency_interface_snapshot(),
     );
-    let mut decorated_builder = TypeChecker::default();
+    let mut decorated_builder = checker_with_prelude();
     decorated_builder.set_current_module_path(Some(vec!["probe_decorated".to_string()]));
     decorated_builder.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     decorated_builder.register_dependency_module_path_segments("probe_decorated", vec!["probe_decorated".to_string()]);
@@ -352,13 +394,13 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
         .pop()
         .ok_or("missing decorated interface")?;
 
-    let mut consumer_checker = TypeChecker::default();
+    let mut consumer_checker = checker_with_prelude();
     consumer_checker.set_current_module_path(Some(vec!["main".to_string()]));
     consumer_checker.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     consumer_checker.register_dependency_module_path_segments("probe_decorated", vec!["probe_decorated".to_string()]);
     consumer_checker.select_dependency_interfaces(vec![registry_interface, decorated_interface]);
     let consumer_dependencies = [("probe_registry", &registry), ("probe_decorated", &decorated)];
-    let mut legacy_consumer_checker = TypeChecker::default();
+    let mut legacy_consumer_checker = checker_with_prelude();
     legacy_consumer_checker.set_current_module_path(Some(vec!["main".to_string()]));
     legacy_consumer_checker
         .register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
@@ -383,18 +425,25 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
 #[test]
 fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dyn std::error::Error>> {
     let provider = program(
-        "def register[F]() -> (F) -> F:\n    return (func) => func\n\n@register()\npub def from_csv[T]() -> str:\n    return T.__class_name__()\n",
+        "def register[F]() -> Callable[(F) -> F]:\n    return (func) => func\n\n@register()\npub def from_csv[T]() -> str:\n    return T.__class_name__()\n",
     )?;
     let consumer = program(
         "from provider import from_csv\n\n@derive(Clone)\nmodel Row:\n    value: int\n\ndef main() -> None:\n    println(from_csv[Row]())\n",
     )?;
+    let directory = tempfile::tempdir()?;
+    let prelude = callable_prelude(directory.path())?;
+    let checker_with_prelude = || {
+        let mut checker = TypeChecker::default();
+        checker.set_loaves(Arc::clone(&prelude));
+        checker
+    };
     let exports = Arc::from(crate::module::exported_symbols(&provider));
-    let mut provider_checker = TypeChecker::default();
+    let mut provider_checker = checker_with_prelude();
     provider_checker.set_current_module_path(Some(vec!["provider".to_string()]));
     provider_checker
         .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
-    let mut provider_builder = TypeChecker::default();
+    let mut provider_builder = checker_with_prelude();
     provider_builder.set_current_module_path(Some(vec!["provider".to_string()]));
     provider_builder.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     let provider_interface = provider_builder
@@ -403,13 +452,13 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
         .ok_or("missing provider interface")?;
 
     let dependencies = [("provider", &provider)];
-    let mut legacy = TypeChecker::default();
+    let mut legacy = checker_with_prelude();
     legacy.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     legacy
         .check_test_program_with_imports(&consumer, &dependencies)
         .map_err(|errors| format!("legacy: {errors:?}"))?;
 
-    let mut shared = TypeChecker::default();
+    let mut shared = checker_with_prelude();
     shared.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     shared.select_dependency_interfaces(vec![provider_interface]);
     shared
@@ -419,5 +468,73 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
         &legacy.dependency_interface_snapshot(),
         &shared.dependency_interface_snapshot(),
     );
+    Ok(())
+}
+
+/// Import this many modules, each with its own model and one from a module they all use, and count the entries of the
+/// nominal scope that each import reads or writes.
+fn scope_entries_per_import(modules: usize) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let shared = program("pub model Shared:\n    pub value: int\n\npub type Handle = Shared\n")?;
+    let mut checker = TypeChecker::default();
+    checker.import_module(&shared, "shared");
+    let mut entries = Vec::new();
+    for module in 0..modules {
+        let source = format!(
+            "from shared import Handle, Shared\n\npub model Item{module}:\n    pub held: Shared\n    pub named: Handle\n"
+        );
+        let before = checker.nominal_scope_index.entries_built;
+        checker.import_module(&program(&source)?, &format!("module{module}"));
+        entries.push(checker.nominal_scope_index.entries_built - before);
+    }
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    assert_current_inventory(&checker);
+    Ok(entries)
+}
+
+/// An import reads the names that it and the import before it bind. The names of earlier imports cost it nothing.
+#[test]
+fn an_import_costs_the_same_after_any_number_of_imports() -> Result<(), Box<dyn std::error::Error>> {
+    let few = scope_entries_per_import(10)?;
+    let many = scope_entries_per_import(20)?;
+    assert_eq!(few, many[..10]);
+    let settled = many[1];
+    assert!(settled > 0);
+    assert_eq!(many[1..], [settled; 19], "every import after the first costs the same");
+    Ok(())
+}
+
+/// Signatures collected before their nominal dependency retain its declaration even when the caller never imports it.
+fn forward_nominal_imports_keep_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let failure = program("pub model Failure:\n    pub detail: str\n")?;
+    let store = program("from errors import Failure\n\npub def result() -> Result[int, Failure]:\n    return Ok(1)\n")?;
+    let convert = program(
+        "from errors import Failure\n\npub def convert[T](value: Result[T, Failure]) -> int:\n    return 1\n\npub def fixed(value: Result[int, Failure]) -> int:\n    return 2\n",
+    )?;
+    let facade = program("pub from store import result\n")?;
+    let consumer = program(
+        "from facade import result\nfrom convert import convert, fixed\n\ndef main() -> int:\n    return convert(result()) + fixed(result())\n",
+    )?;
+    for dependencies in [
+        [
+            ("store", &store),
+            ("errors", &failure),
+            ("convert", &convert),
+            ("facade", &facade),
+        ],
+        [
+            ("errors", &failure),
+            ("convert", &convert),
+            ("store", &store),
+            ("facade", &facade),
+        ],
+    ] {
+        let mut checker = TypeChecker::default();
+        for (name, _) in dependencies {
+            checker.register_dependency_module_path_segments(name, vec![name.to_string()]);
+        }
+        checker
+            .check_test_program_with_imports(&consumer, &dependencies)
+            .map_err(|errors| format!("{} first: {errors:?}", dependencies[0].0))?;
+    }
     Ok(())
 }

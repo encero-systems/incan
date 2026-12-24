@@ -3,8 +3,8 @@
 use super::{
     BuiltinCollectionHelperId, CallArg, CallableParam, CollectionTypeId, CompileError, EnumVariantInstantiation, Expr,
     HashMap, IdentKind, MemberBindingSurface, MethodArgumentContext, MethodCallSite, ResolvedType, ResultMethodId,
-    RustItemKind, RustPathMethodCall, SymbolKind, TypeChecker, TypeInfo, ValueEnumGeneratedCall, bytes_methods,
-    collection_helpers, collection_type_id, errors, list_methods, magic_methods, result_methods, string_methods,
+    RustItemKind, RustPathMethodCall, TypeChecker, TypeInfo, ValueEnumGeneratedCall, bytes_methods, collection_helpers,
+    collection_type_id, errors, list_methods, magic_methods, result_methods, string_methods,
 };
 
 impl TypeChecker {
@@ -14,6 +14,9 @@ impl TypeChecker {
     /// identities; a matched form completes checking here rather than being checked again by the general path.
     pub(super) fn check_compiler_known_method_call(&mut self, call: &MethodCallSite<'_>) -> Option<ResolvedType> {
         let (base, method, type_args, args, span) = (call.base, call.method, call.type_args, call.args, call.span);
+        if magic_methods::from_str(method) == Some(magic_methods::MagicMethodId::Signature) {
+            return Some(self.check_signature_reflection(call));
+        }
         if let Some(result) = self.check_c_abi_c_string_constructor(base, method, type_args, args, span) {
             return Some(result);
         }
@@ -184,7 +187,8 @@ impl TypeChecker {
         } else {
             self.rust_canonical_path_for_receiver_type(base_ty).or_else(|| {
                 let source_builtin_method = (*base_ty == ResolvedType::Str
-                    && string_methods::from_str(call.method).is_some())
+                    && (string_methods::from_str(call.method).is_some()
+                        || call.method == string_methods::as_str(string_methods::StringMethodId::Slice)))
                     || (*base_ty == ResolvedType::Bytes && bytes_methods::from_str(call.method).is_some())
                     || result_callback.is_some();
                 if source_list_method || source_builtin_method {
@@ -504,6 +508,38 @@ impl TypeChecker {
             );
         }
         self.validate_reflection_magic_call(call.method, call.type_args, call.args, call.span);
+        Some(result)
+    }
+
+    /// Check a direct, associated shape hook after source members have had priority.
+    pub(super) fn check_stored_shape_call(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver: &ResolvedType,
+        surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        use incan_lang::lang::stdlib;
+
+        let member = magic_methods::MagicMethodId::Shape;
+        if magic_methods::from_str(call.method) != Some(member) || surface != MemberBindingSurface::Type {
+            return None;
+        }
+        let owner = self.generated_stored_owner(receiver, stdlib::WALK_TRAIT)?;
+        let result = self.reflection_carrier_type(stdlib::SHAPE_INFO)?;
+        self.record_compiler_generated_member_identity(
+            owner,
+            magic_methods::as_str(member),
+            Some(call.base.span),
+            call.span,
+        );
+        if !call.type_args.is_empty() {
+            self.errors
+                .push(errors::explicit_call_site_type_args_not_supported(call.span));
+        }
+        if !call.args.is_empty() {
+            self.errors
+                .push(errors::builtin_arity(call.method, 0, call.args.len(), call.span));
+        }
         Some(result)
     }
 

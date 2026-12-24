@@ -1,0 +1,126 @@
+"""The rustc state of a governed unit stays between compiles, for a compile with the same macros and compiler only."""
+
+from rust::std::fs import hard_link, metadata
+from rust::std::mem import drop
+from rust::std::os::unix::fs import MetadataExt
+from rust::std::process import Command
+from std.fs import Path
+from compiler_runtime import compiler_executables
+from core_process import CompilerGrant, capture_compiler
+from files import make_directory, read, write
+from native_macro_session import MacroSession
+from native_products import publish_native_product, publish_native_report
+from scratch import scratch_directory
+
+
+pub def test_a_macro_reaches_only_the_session_of_its_own_unit_and_authority() -> Result[None, str]:
+    """
+    A compiler that runs a macro writes its unit's session and nothing beside it. After the macro changed, its session
+    is another folder: the compiler cannot read what the earlier macro wrote, and that is gone before it starts.
+    """
+    scratch = scratch_directory()?
+    units = scratch.path().joinpath("units")
+    make_directory(units)?
+    source = scratch.path().joinpath("source")
+    write(source, "written by the first macro")?
+    first = claimed(units, "first macro")?
+    trusted = units.joinpath("frame-headers")
+    write(trusted, "read outside containment")?
+    kept = first.directory.joinpath("state")
+    assert copies(source, kept, first)?, "the compiler could not write its own session"
+    owner = first.directory.parent()
+    for beside in [trusted, owner.joinpath("beside"), owner.joinpath("session.lock")]:
+        assert not copies(source, beside, first)?, f"the compiler wrote {beside.0}, outside its session"
+    assert read(trusted)? == "read outside containment"
+    drop(first)
+
+    again = claimed(units, "first macro")?
+    assert again.directory == kept.parent() and read(kept)? == "written by the first macro", "the session was lost"
+    again.retire_others()
+    assert kept.is_file(), "a session retired itself"
+    drop(again)
+
+    changed = claimed(units, "changed macro")?
+    assert changed.directory != kept.parent()
+    taken = changed.directory.joinpath("taken")
+    assert not copies(kept, taken, changed)?, "a changed macro read the earlier macro's session"
+    assert not taken.exists()
+    changed.retire_others()
+    assert not kept.parent().exists(), "the earlier macro's session stayed"
+    assert changed.directory.is_dir()
+    return Ok(None)
+
+
+pub def test_a_unit_that_is_being_compiled_gives_no_second_session() -> Result[None, str]:
+    """One request holds a unit's session. A second request gets none, whatever its macros, and another unit does."""
+    scratch = scratch_directory()?
+    units = scratch.path()
+    held = claimed(units, "macro")?
+    for authority in ["macro", "changed macro"]:
+        assert MacroSession.claim(units, "hello", ["hello", "False"], [authority])?.is_none()
+    other = claimed(units, "macro", program="second")?
+    assert other.directory.parent() != held.directory.parent()
+    drop(held)
+    assert MacroSession.claim(units, "hello", ["hello", "False"], ["macro"])?.is_some(), "the unit stayed held"
+    return Ok(None)
+
+
+pub def test_a_published_product_has_no_name_its_macro_can_still_reach() -> Result[None, str]:
+    """A file that kept a second name in the session is published as another file, at any depth of a product."""
+    scratch = scratch_directory()?
+    session = scratch.path().joinpath("session")
+    products = scratch.path().joinpath("products")
+    published = scratch.path().joinpath("published")
+    make_directory(products.joinpath("stage/rust"))?
+    for directory in [session, published]:
+        make_directory(directory)?
+    alone = products.joinpath("program")
+    nested = products.joinpath("stage/rust/library")
+    for product in [alone, nested]:
+        write(product, "admitted")?
+    before = metadata(alone.0).map_err((error) => str(error))?.ino()
+    hard_link(nested.0, session.joinpath("kept").0).map_err((error) => str(error))?
+    for name in ["program", "stage"]:
+        publish_native_product(products.joinpath(name), published.joinpath(name))?
+    write(session.joinpath("kept"), "changed after its digest was recorded")?
+    assert read(published.joinpath("stage/rust/library"))? == "admitted", "a macro changed a published product"
+    after = metadata(published.joinpath("program").0).map_err((error) => str(error))?.ino()
+    assert after == before, "a product with one name was copied"
+    report = products.joinpath("report")
+    destination = published.joinpath("report")
+    make_directory(report.joinpath("admissions"))?
+    make_directory(destination.joinpath("admissions"))?
+    write(destination.joinpath("admissions/retained"), "previous admission")?
+    # The native compiler withdraws a note it no longer admits, as when a module's complete note becomes partial.
+    write(destination.joinpath("admissions/withdrawn"), "withdrawn admission")?
+    write(report.joinpath("admissions/retained"), "completed admission")?
+    write(report.joinpath("admissions/added"), "new admission")?
+    write(report.joinpath("native-interface"), "completed interface")?
+    publish_native_report(report, destination)?
+    assert read(destination.joinpath("admissions/retained"))? == "completed admission"
+    assert read(destination.joinpath("admissions/added"))? == "new admission"
+    assert not destination.joinpath("admissions/withdrawn").exists(), "a withdrawn admission note stayed published"
+    assert read(destination.joinpath("native-interface"))? == "completed interface"
+    return Ok(None)
+
+
+def claimed(units: Path, authority: str, program: str = "hello") -> Result[MacroSession, str]:
+    """Hold the session of one program of the package `hello`."""
+    match MacroSession.claim(units, "hello", [program, "False"], [authority])?:
+        Some(session) => return Ok(session)
+        None => return Err("the unit's session is held")
+
+
+def copies(source: Path, destination: Path, session: MacroSession) -> Result[bool, str]:
+    """Whether a process under the session's grant, which may read `source` only by that grant, copied it."""
+    candidates = ["/usr/lib", "/System/Library", "/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"]
+    mut reads = [path for path in candidates if Path(path).exists()]
+    if source.name() == "source":
+        reads.append(source.0)
+    # A dynamically linked `cp` starts only when its ELF loader may be executed, as every governed compiler's does.
+    execute = compiler_executables(reads, ["/bin/cp"])?
+    grant = CompilerGrant(read=reads, directories=[], write=[session.directory.0], execute=execute)
+    mut command = Command.new("/bin/cp")
+    command.args([source.0, destination.0])
+    output = capture_compiler(command, Some(grant)).map_err((error) => str(error))?
+    return Ok(output.terminal.succeeded())

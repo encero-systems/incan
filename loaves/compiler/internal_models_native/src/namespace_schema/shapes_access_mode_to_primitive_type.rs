@@ -42,11 +42,11 @@ fn shape_api_alias() -> Description {
 
 /// The `checked_namespace.ApiCallableMetadata` record description: a callable's ownership, name, anchor, type
 /// parameters, receiver, parameters, return type and async flag.
-fn shape_api_callable_metadata() -> Description {
-    model_description(
+fn shape_api_callable_metadata(result_dependencies: bool) -> Description {
+    callable_result_description(
         b"\x51\xa0\x86\xd2\x00\x6d\x00",
         "checked_namespace.ApiCallableMetadata",
-        &[
+        vec![
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
@@ -56,6 +56,7 @@ fn shape_api_callable_metadata() -> Description {
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
             ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
         ],
+        result_dependencies,
     )
 }
 
@@ -84,6 +85,13 @@ fn shape_api_class() -> Description {
                 "list<record@520b906148ca>",
             ),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
+            ModelField::new(b"\x26\x27\x27\x72\x2d\xdd", "builtin_derives", "list<string>"),
+            ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
             ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>"),
             ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
             ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
@@ -289,6 +297,13 @@ fn shape_api_enum() -> Description {
             ),
             ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
+            ModelField::new(b"\x26\x27\x27\x72\x2d\xdd", "builtin_derives", "list<string>"),
+            ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
         ],
     )
 }
@@ -322,11 +337,11 @@ fn shape_api_enum_variant_alias() -> Description {
 
 /// The `checked_namespace.ApiFunction` record description: a function's ownership, name, anchor, noncanonical docstring
 /// and sections, decorators, type parameters, parameters, return type and async flag.
-fn shape_api_function() -> Description {
-    model_description(
+fn shape_api_function(result_dependencies: bool) -> Description {
+    callable_result_description(
         b"\xe1\xb4\x06\x3d\xa2\xe5\x00",
         "checked_namespace.ApiFunction",
-        &[
+        vec![
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
@@ -341,42 +356,74 @@ fn shape_api_function() -> Description {
             ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
             ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
+            ModelField::non_canonical(
+                b"\x3d\xc8\x21\x69\x55\x71",
+                "return_surface_type_name",
+                "option<string>",
+            ),
         ],
+        result_dependencies,
     )
 }
 
 /// The `checked_namespace.ApiMethod` record description: a method's ownership, name, canonical identity, visibility,
 /// alias target, anchor, docstring, decorators, signature, body flag and made-private lifecycle.
-fn shape_api_method() -> Description {
-    model_description(
+fn shape_api_method(reads: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
+        ModelField::new(b"\x7d\x2f\xb3\xda\x93\xa0", "visibility", "enum@5d5609e25e89"),
+        ModelField::new(b"\x2a\x7e\x64\x03\x5b\x19", "alias_of", "option<string>"),
+        ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
+        ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
+        ModelField::non_canonical(
+            b"\xf7\xea\x2f\x6a\xdd\xd6",
+            "docstring_sections",
+            "option<record@fefefb4a64ba>",
+        ),
+        ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
+        ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+        ModelField::new(
+            b"\xd7\x3a\xe8\xbf\xc3\x9e",
+            "owner_type_param_bounds",
+            "list<record@80549e0eb490>",
+        ),
+        ModelField::new(b"\x81\xba\xe8\x76\xb7\x05", "receiver", "option<enum@01e4c4811dd1>"),
+        ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
+        ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
+        ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
+        ModelField::new(b"\x44\xaa\x6c\xc3\x56\x75", "has_body", "boolean"),
+        ModelField::new(
+            b"\x74\x5f\x56\x2a\xc4\x0d",
+            "made_private",
+            "option<record@aeee71bb1d3f>",
+        ),
+        ModelField::non_canonical(
+            b"\x3d\xc8\x21\x69\x55\x71",
+            "return_surface_type_name",
+            "option<string>",
+        ),
+    ];
+    if reads {
+        fields.push(ModelField::new(
+            b"\xdd\x45\x5b\x3c\xb6\xfd",
+            "read_decorators",
+            "list<tuple<record@28cdd429f7ec,list<enum@20bf1c617420>,enum@20bf1c617420,list<option<u64>>>>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
         b"\x24\xce\xdf\xee\xa4\xa7\x00",
         "checked_namespace.ApiMethod",
-        &[
-            ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
-            ModelField::new(b"\x7d\x2f\xb3\xda\x93\xa0", "visibility", "enum@5d5609e25e89"),
-            ModelField::new(b"\x2a\x7e\x64\x03\x5b\x19", "alias_of", "option<string>"),
-            ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
-            ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
-            ModelField::non_canonical(
-                b"\xf7\xea\x2f\x6a\xdd\xd6",
-                "docstring_sections",
-                "option<record@fefefb4a64ba>",
-            ),
-            ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
-            ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
-            ModelField::new(b"\x81\xba\xe8\x76\xb7\x05", "receiver", "option<enum@01e4c4811dd1>"),
-            ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
-            ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
-            ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
-            ModelField::new(b"\x44\xaa\x6c\xc3\x56\x75", "has_body", "boolean"),
-            ModelField::new(
-                b"\x74\x5f\x56\x2a\xc4\x0d",
-                "made_private",
-                "option<record@aeee71bb1d3f>",
-            ),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == METHOD_READ_DECORATORS.to_be_bytes()[2..] {
+                "empty"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 
@@ -404,6 +451,13 @@ fn shape_api_model() -> Description {
                 "list<record@520b906148ca>",
             ),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
+            ModelField::new(b"\x26\x27\x27\x72\x2d\xdd", "builtin_derives", "list<string>"),
+            ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
             ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>"),
             ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
             ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
@@ -435,8 +489,14 @@ fn shape_api_newtype() -> Description {
                 "list<record@520b906148ca>",
             ),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
-            ModelField::new(b"\x20\xa5\xde\xab\x29\xa0", "rust_builtin_derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
+            ModelField::new(b"\x26\x27\x27\x72\x2d\xdd", "builtin_derives", "list<string>"),
             ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
+            ModelField::new(b"\x29\x09\xd5\xc5\x14\x27", "automatic_derives_listed", "boolean"),
             ModelField::new(b"\x46\xc9\x03\x9d\x0e\x71", "is_rusttype", "boolean"),
             ModelField::new(b"\x34\x2c\x8c\x61\xe6\x79", "underlying", "enum@20bf1c617420"),
             ModelField::new(b"\x98\x43\xd5\x51\x67\xfc", "checked_constructor", "option<string>"),
@@ -540,6 +600,11 @@ fn shape_api_type_alias() -> Description {
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
             ModelField::new(b"\x28\xfc\xea\x90\x7b\x58", "type_alias", "record@2fa968c701a3"),
+            ModelField::non_canonical(
+                b"\xb9\x20\xe3\x7e\x0f\xfb",
+                "target_surface_type_name",
+                "option<string>",
+            ),
         ],
     )
 }
@@ -621,15 +686,15 @@ fn shape_canonical_symbol_id() -> Description {
         "checked_namespace.CanonicalSymbolId",
         &[
             ModelField::new(b"\x93\x59\xf3\xbb\x2e\xfa", "namespace", "enum@b3ba1ed741db"),
-            ModelField::new(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "enum@ca6e161f17e2"),
-            ModelField::new(b"\xd6\x3b\xda\xbe\x07\xa6", "declaration_name", "string"),
+            ModelField::new(CANONICAL_ORIGIN, "origin", "enum@ca6e161f17e2"),
+            ModelField::new(CANONICAL_DECLARATION_NAME, "declaration_name", "string"),
             ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@a9554703fa2e"),
             ModelField::new(
                 b"\xe4\x71\xce\x42\x54\x5e",
                 "scope_discriminant",
                 "option<record@8e43e8a12056>",
             ),
-            ModelField::new(b"\xbb\xf0\x73\xbf\x62\xdc", "declaration_span", "record@74a6fa8e9339"),
+            ModelField::new(CANONICAL_DECLARATION_SPAN, "declaration_span", "record@74a6fa8e9339"),
         ],
     )
 }
@@ -649,51 +714,70 @@ fn shape_checked_api_metadata() -> Description {
     )
 }
 
-/// The `checked_namespace.CheckedNamespaceInterface` record description, the namespace row's root: API metadata,
-/// identity and member maps, constructor defaults, nominal scope, provider carriers, and compiled libraries, providers
-/// and types.
-fn shape_checked_namespace_interface() -> Description {
-    model_description(
-        b"\x78\xd2\xc9\xd3\x8a\xe9\x00",
+/// Describe the registry-subject extension only when public registries contribute it.
+pub(crate) fn checked_namespace_interface_description(registries: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(NAMESPACE_SCHEMA, "schema", "u32"),
+        ModelField::new(NAMESPACE_MODULE_NAME, "module_name", "string"),
+        ModelField::new(NAMESPACE_MODULE_PATH, "module_path", "list<string>"),
+        ModelField::new(b"\x14\xc2\x52\x9e\xb4\x49", "api", "record@3ba324839c88"),
+        ModelField::new(
+            b"\x13\xc7\x35\x13\x60\xf0",
+            "identities",
+            "map<string,record@28cdd429f7ec>",
+        ),
+        ModelField::new(
+            b"\x17\x37\x3c\xa1\xc7\x63",
+            "members",
+            "map<string,record@6a5290805847>",
+        ),
+        ModelField::new(
+            b"\x6d\x7c\x78\x90\xae\xf6",
+            "constructor_defaults",
+            "list<tuple<record@28cdd429f7ec,list<option<enum@154e90b7aa31>>>>",
+        ),
+        ModelField::new(
+            b"\xad\xa3\x6c\x1b\xf6\x64",
+            "private_borrows",
+            "map<string,record@468af221f671>",
+        ),
+        ModelField::new(
+            b"\x04\x3a\x98\x79\x96\x75",
+            "nominal_scope",
+            "map<string,record@28cdd429f7ec>",
+        ),
+        ModelField::new(b"\x81\xb5\x3d\x1a\xc8\x77", "provider_carriers", "option<list<string>>"),
+        ModelField::new(b"\x91\x72\x25\x88\xbb\x63", "compiled_libraries", "list<string>"),
+        ModelField::new(
+            b"\xf6\x0c\x79\xee\x37\x14",
+            "compiled_providers",
+            "list<record@9779a056d087>",
+        ),
+        ModelField::new(
+            b"\x16\x79\x6a\x34\x8a\xef",
+            "compiled_types",
+            "map<string,record@488634673770>",
+        ),
+    ];
+    if registries {
+        fields.push(ModelField::new(
+            b"\x25\x8f\xb4\x24\x05\xb7",
+            "registry_subjects",
+            "list<tuple<string,list<u32>>>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
+        &namespace_root(),
         "checked_namespace.CheckedNamespaceInterface",
-        &[
-            ModelField::new(NAMESPACE_SCHEMA, "schema", "u32"),
-            ModelField::new(NAMESPACE_MODULE_NAME, "module_name", "string"),
-            ModelField::new(NAMESPACE_MODULE_PATH, "module_path", "list<string>"),
-            ModelField::new(b"\x14\xc2\x52\x9e\xb4\x49", "api", "record@3ba324839c88"),
-            ModelField::new(
-                b"\x13\xc7\x35\x13\x60\xf0",
-                "identities",
-                "map<string,record@28cdd429f7ec>",
-            ),
-            ModelField::new(
-                b"\x17\x37\x3c\xa1\xc7\x63",
-                "members",
-                "map<string,record@6a5290805847>",
-            ),
-            ModelField::new(
-                b"\x6d\x7c\x78\x90\xae\xf6",
-                "constructor_defaults",
-                "list<tuple<record@28cdd429f7ec,list<option<enum@154e90b7aa31>>>>",
-            ),
-            ModelField::new(
-                b"\x04\x3a\x98\x79\x96\x75",
-                "nominal_scope",
-                "map<string,record@28cdd429f7ec>",
-            ),
-            ModelField::new(b"\x81\xb5\x3d\x1a\xc8\x77", "provider_carriers", "option<list<string>>"),
-            ModelField::new(b"\x91\x72\x25\x88\xbb\x63", "compiled_libraries", "list<string>"),
-            ModelField::new(
-                b"\xf6\x0c\x79\xee\x37\x14",
-                "compiled_providers",
-                "list<record@9779a056d087>",
-            ),
-            ModelField::new(
-                b"\x16\x79\x6a\x34\x8a\xef",
-                "compiled_types",
-                "map<string,record@488634673770>",
-            ),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == REGISTRY_SUBJECTS.to_be_bytes()[2..] {
+                "empty"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 
@@ -967,7 +1051,7 @@ fn shape_hir_source_span() -> Description {
         b"\x74\xa6\xfa\x8e\x93\x39\x00",
         "checked_namespace.HirSourceSpan",
         &[
-            ModelField::non_canonical(b"\xa2\xf1\xbb\x14\xfa\xae", "start", "u64"),
+            ModelField::non_canonical(CANONICAL_SPAN_START, "start", "u64"),
             ModelField::non_canonical(b"\xe6\xb7\xae\xff\x05\xe2", "end", "u64"),
             ModelField::new(b"\x16\x7f\x44\x8f\x11\xf3", "expansion", "option<binary>"),
         ],

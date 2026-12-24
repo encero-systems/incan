@@ -1,0 +1,364 @@
+"""Typed Crumb records at the managed release boundary."""
+
+from std.primitives.crumb.values import IntegerValue, Value
+from rust::std::rc import Rc
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
+from loaf.store.bytes import append_bytes
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, decode_text, failure, io_failure
+from loaf.store.index import view_digest
+from loaf.store.path import StorePath as Path
+from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
+
+pub const LEGACY_RELEASE_SCHEMA: str = "incan.store.releases/1"
+
+
+pub model Reference:
+    """Count incoming layout edges and retain a manifest's immutable reader inventory with its owner."""
+
+    pub count: int
+    pub edges: list[str] = []
+    # For n: manifests, None identifies base-format reader facts awaiting a transactional upgrade.
+    pub readers: Option[Rc[ReaderGroups]] = None
+
+
+pub model ReaderGroups:
+    """The exact reader-group coordinate of each view in one immutable manifest, shared across count changes."""
+
+    pub views: list[str]
+    pub groups: list[str]
+
+    pub def indexed(self) -> dict[str, str]:
+        """Index the admitted per-view facts once for the next publication's changed-backings pass."""
+        return {self.views[index]: self.groups[index] for index in range(len(self.views))}
+
+
+pub model QueueRange:
+    """The occupied positions of the store's durable FIFO."""
+
+    pub head: int = 0
+    pub tail: int = 0
+
+    pub def valid(self) -> bool:
+        """Require one ordered, nonnegative range."""
+        return self.head >= 0 and self.tail >= self.head
+
+
+pub model ReleaseCoordinate:
+    """The exact CURRENT selection that can authorize a redo record."""
+
+    pub generation: int
+    pub digest: str
+
+    pub def spelling(self) -> str:
+        """Spell the selection for the legacy journal and the existing CURRENT text."""
+        return f"{self.generation} {self.digest}".strip()
+
+    pub def matches(self, other: Borrowed[ReleaseCoordinate]) -> bool:
+        """Authorize only the exact manifest generation and digest."""
+        return self.generation == other.generation and self.digest == other.digest
+
+
+pub model ReleaseReference:
+    """A named reference row or its deletion in a redo."""
+
+    pub key: str
+    pub replacement: Option[Reference]
+
+
+pub model ReleaseQueueEntry:
+    """A stable FIFO position and the entry to install or delete there."""
+
+    pub position: int
+    pub key: Option[str]
+
+
+pub model ReleaseRedo:
+    """Apply one selection's exact reference and FIFO mutations before unlinking physical layouts."""
+
+    pub coordinate: ReleaseCoordinate
+    pub range: QueueRange
+    pub initialize: bool
+    pub references: list[ReleaseReference]
+    pub queue: list[ReleaseQueueEntry]
+    pub files: list[str]
+
+
+pub model ReleaseImage:
+    """A verified payload and the file whose checksum admitted it."""
+
+    pub path: Path
+    pub payload: MappedView
+
+    @staticmethod
+    pub def read(path: Path) -> Result[ReleaseImage, StoreError]:
+        """Map once and check the exact payload before interpreting its wire format."""
+        mapped = path.store_map_read().map_err((error) => io_failure(path, error))?
+        if mapped.len() < 65:
+            return Err(damaged_release(path))
+        header = release_extent(path, mapped.view(0, 65))?
+        body = release_extent(path, mapped.view(65, mapped.len() - 65))?
+        if header.read_u8(64) != Some(10u8):
+            return Err(damaged_release(path))
+        checksum = release_extent(path, header.slice(0, 64))?
+        if checksum.to_bytes() != hexlify(view_digest(body)).encode("utf-8"):
+            return Err(damaged_release(path))
+        return Ok(ReleaseImage(path=path, payload=body))
+
+    pub def is_crumb(self) -> bool:
+        """Distinguish a canonical Crumb envelope from the former positional payload."""
+        if let Some(prefix) = self.payload.slice(0, 4):
+            return prefix.to_bytes() == b"CRMB"
+        return false
+
+    pub def legacy_text(self) -> Result[str, StoreError]:
+        """Interpret an already verified positional payload during migration or recovery."""
+        match decode_text(self.payload.to_bytes()):
+            Some(text) => return Ok(text)
+            None => return Err(damaged_release(self.path))
+
+    pub def reference(self) -> Result[ReleaseReference, StoreError]:
+        """Decode the reader-aware record or the base toolchain's typed reference without rehashing its image."""
+        if let Ok(fields) = reference_shape().decode_view(self.path.value, self.payload):
+            return reference_from_cells(self.path, fields)
+        return reference_from_cells(self.path, legacy_reference_shape().decode_view(self.path.value, self.payload)?)
+
+    pub def queue_range(self) -> Result[QueueRange, StoreError]:
+        """Decode the checked head and tail of the typed FIFO range."""
+        cells = range_shape().decode_view(self.path.value, self.payload)?
+        return Ok(QueueRange(head=read_int(self.path, cells[0])?, tail=read_int(self.path, cells[1])?))
+
+    pub def queue_entry(self) -> Result[ReleaseQueueEntry, StoreError]:
+        """Decode the checked position and optional replacement of a typed FIFO entry."""
+        return queue_from_cells(self.path, queue_shape().decode_view(self.path.value, self.payload)?)
+
+    pub def redo(self) -> Result[ReleaseRedo, StoreError]:
+        """Decode one complete publication mutation by its admitted field identities."""
+        reference = reference_shape()
+        queue = queue_shape()
+        if let Ok(fields) = redo_shape(reference, queue).decode_view(
+            self.path.value, self.payload, [reference, queue],
+        ):
+            return redo_from_cells(self.path, fields, reference, queue)
+        prior = legacy_reference_shape()
+        fields = legacy_redo_shape(prior, queue).decode_view(self.path.value, self.payload, [prior, queue])?
+        return redo_from_cells(self.path, fields, prior, queue)
+
+
+pub def reference_bytes(path: Path, value: ReleaseReference) -> Result[bytes, StoreError]:
+    """Encode the named reference record written by a redo."""
+    return Ok(checked_release_bytes(reference_shape().encode(path.value, reference_cells(value))?))
+
+
+pub def range_bytes(path: Path, range: QueueRange) -> Result[bytes, StoreError]:
+    """Encode the live range independently of the queue entries it selects."""
+    return Ok(checked_release_bytes(range_shape().encode(path.value, [integer(range.head), integer(range.tail)])?))
+
+
+pub def queue_bytes(path: Path, entry: ReleaseQueueEntry) -> Result[bytes, StoreError]:
+    """Encode one queue entry with its stable position."""
+    return Ok(checked_release_bytes(queue_shape().encode(path.value, queue_cells(entry))?))
+
+
+pub def redo_bytes(path: Path, redo: ReleaseRedo) -> Result[bytes, StoreError]:
+    """Encode the selected reference replacements, queue operations and exact unlinks."""
+    key = path.value
+    reference = reference_shape()
+    queue = queue_shape()
+    fields = [
+        integer(redo.coordinate.generation),
+        Value.Text(redo.coordinate.digest),
+        integer(redo.range.head),
+        integer(redo.range.tail),
+        Value.Boolean(redo.initialize),
+        Value.List([reference.record(key, reference_cells(item))? for item in redo.references]),
+        Value.List([queue.record(key, queue_cells(item))? for item in redo.queue]),
+        text_list(redo.files),
+    ]
+    return Ok(checked_release_bytes(redo_shape(reference, queue).encode(key, fields, [reference, queue])?))
+
+
+def redo_from_cells(
+    path: Path, fields: list[Value], reference: Borrowed[StoreRow], queue: Borrowed[StoreRow],
+) -> Result[ReleaseRedo, StoreError]:
+    """Reconstruct a mutation whose root and nested schemas are already authenticated."""
+    coordinate = ReleaseCoordinate(generation=read_int(path, fields[0])?, digest=read_text(path, fields[1])?)
+    range = QueueRange(head=read_int(path, fields[2])?, tail=read_int(path, fields[3])?)
+    if let Value.Boolean(initialize) = fields[4]:
+        if let Value.List(references) = fields[5]:
+            if let Value.List(entries) = fields[6]:
+                key = path.value
+                return Ok(ReleaseRedo(
+                    coordinate=coordinate, range=range, initialize=initialize,
+                    references=[reference_from_cells(path, reference.cells(key, row)?)? for row in references],
+                    queue=[queue_from_cells(path, queue.cells(key, row)?)? for row in entries],
+                    files=read_text_list(path, fields[7])?,
+                ))
+    return Err(damaged_release(path))
+
+
+def reference_cells(row: Borrowed[ReleaseReference]) -> list[Value]:
+    """Bind the physical edges and optional incoming count of one named object."""
+    if let Some(item) = row.replacement:
+        views, groups = reader_cells(item.readers)
+        return [Value.Text(row.key), Value.Some([integer(item.count)]), text_list(item.edges), views, groups]
+    return [Value.Text(row.key), Value.NoneValue, Value.List([]), Value.NoneValue, Value.NoneValue]
+
+
+def reference_from_cells(path: Path, cells: list[Value]) -> Result[ReleaseReference, StoreError]:
+    """Reconstruct a reference replacement or an empty deletion."""
+    name = read_text(path, cells[0])?
+    edges = read_text_list(path, cells[2])?
+    mut readers: Option[Rc[ReaderGroups]] = None
+    if len(cells) == 5:
+        readers = reader_groups(path, cells[3], cells[4])?
+    match cells[1]:
+        Value.Some(items) =>
+            if len(items) == 1:
+                item = Reference(count=read_int(path, items[0])?, edges=edges, readers=readers)
+                return Ok(ReleaseReference(key=name, replacement=Some(item)))
+        Value.NoneValue =>
+            if len(edges) == 0 and readers is None:
+                return Ok(ReleaseReference(key=name, replacement=None))
+        _ => pass
+    return Err(damaged_release(path))
+
+
+def queue_cells(row: Borrowed[ReleaseQueueEntry]) -> list[Value]:
+    """Bind one queue position to its optional physical reference key."""
+    return [integer(row.position), optional_text_cell(row.key)]
+
+
+def queue_from_cells(path: Path, cells: list[Value]) -> Result[ReleaseQueueEntry, StoreError]:
+    """Reconstruct a FIFO entry or deletion from a checked wire record."""
+    return Ok(ReleaseQueueEntry(position=read_int(path, cells[0])?, key=optional_text(path.value, cells[1])?))
+
+
+def integer(value: int) -> Value:
+    """Encode an Incan int in a fixed signed 64-bit field."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def read_int(path: Path, value: Value) -> Result[int, StoreError]:
+    """Require one checked integer in the store's supported range."""
+    if let Value.Integer(IntegerValue.Signed(number)) = value:
+        if let Some(host) = number.try_resize[int]():
+            return Ok(host)
+    return Err(damaged_release(path))
+
+
+def read_text(path: Path, value: Value) -> Result[str, StoreError]:
+    """Open one required text field."""
+    if let Value.Text(found) = value:
+        return Ok(found)
+    return Err(damaged_release(path))
+
+
+def text_list(items: Borrowed[list[str]]) -> Value:
+    """Encode a collection of named physical references."""
+    return Value.List([Value.Text(item) for item in items])
+
+
+def read_text_list(path: Path, value: Value) -> Result[list[str], StoreError]:
+    """Read each member of a typed text list exactly once."""
+    if let Value.List(items) = value:
+        return Ok([read_text(path, item)? for item in items])
+    return Err(damaged_release(path))
+
+
+def reference_shape() -> StoreRow:
+    """Bind counted edges and exact manifest reader facts in one reference row."""
+    return StoreRow.define(b"relrf2\x00", "incan.store.release-reference/2", [
+        ("key", "string"), ("count", "option<i64>"), ("edges", "list<string>"),
+        ("reader_views", "option<list<string>>"), ("reader_groups", "option<list<string>>"),
+    ])
+
+
+def legacy_reference_shape() -> StoreRow:
+    """Read the base toolchain's typed count/edges record during transactional upgrade."""
+    return StoreRow.define(b"\x40\xe1\x3d\xf6\xbd\xd4\x00", "incan.store.release-reference/1", [
+        ("key", "string"), ("count", "option<i64>"), ("edges", "list<string>"),
+    ])
+
+
+def queue_shape() -> StoreRow:
+    """Describe a stable FIFO position and its optional key."""
+    return StoreRow.define(b"\x34\x21\xa3\x6b\xe1\x46\x00", "incan.store.release-queue-entry/1", [
+        ("position", "i64"), ("key", "option<string>"),
+    ])
+
+
+def range_shape() -> StoreRow:
+    """Describe the consecutive positions in the live queue."""
+    return StoreRow.define(b"\x15\x78\xad\x9c\x76\x10\x00", "incan.store.release-queue-range/1", [("head", "i64"), ("tail", "i64")])
+
+
+def redo_shape(reference: Borrowed[StoreRow], queue: Borrowed[StoreRow]) -> StoreRow:
+    """Describe one selected mutation with typed nested reference and queue entries."""
+    return StoreRow.define(b"relrd2\x00", "incan.store.release-redo/2", redo_fields(reference, queue))
+
+
+def legacy_redo_shape(reference: Borrowed[StoreRow], queue: Borrowed[StoreRow]) -> StoreRow:
+    """Read a selected base-toolchain redo before the next reader-aware transaction is prepared."""
+    return StoreRow.define(b"\xf3\xf2\x3a\xf6\x32\xf6\x00", "incan.store.release-redo/1", redo_fields(reference, queue))
+
+
+def redo_fields(reference: Borrowed[StoreRow], queue: Borrowed[StoreRow]) -> list[tuple[str, str]]:
+    """Keep the transaction's coordinate, reference, queue and physical retirement fields in one definition."""
+    return [
+        ("generation", "i64"), ("digest", "string"), ("head", "i64"), ("tail", "i64"), ("initialize", "boolean"),
+        ("references", f"list<{reference.selector()}>"), ("queue", f"list<{queue.selector()}>"),
+        ("files", "list<string>"),
+    ]
+
+
+pub def checked_release_bytes(payload: bytes) -> bytes:
+    """Wrap one exact payload with the checksum used by both release formats."""
+    digest = hexlify(sha256.digest(payload))
+    mut envelope: list[u8] = []
+    append_bytes(envelope, (digest + "\n").encode("utf-8"))
+    append_bytes(envelope, payload)
+    return envelope
+
+
+pub def damaged_release(path: Path) -> StoreError:
+    """Refuse deletion when the release evidence is damaged or inconsistent."""
+    return failure(StoreFailure.Integrity, path.value, "invalid managed release state")
+
+
+def release_extent(path: Path, extent: Option[MappedView]) -> Result[MappedView, StoreError]:
+    """Require the requested checked release range to fit within its file."""
+    match extent:
+        Some(view) => return Ok(view)
+        None => return Err(damaged_release(path))
+
+
+def reader_cells(readers: Option[Rc[ReaderGroups]]) -> tuple[Value, Value]:
+    """Preserve absent legacy knowledge separately from an admitted manifest with no nonempty readers."""
+    if let Some(groups) = readers:
+        return (Value.Some([text_list(groups.as_ref().views)]), Value.Some([text_list(groups.as_ref().groups)]))
+    return (Value.NoneValue, Value.NoneValue)
+
+
+def reader_groups(path: Path, views: Value, groups: Value) -> Result[Option[Rc[ReaderGroups]], StoreError]:
+    """Admit paired, uniquely named view facts before they can authorize manifest retirement."""
+    if let Value.NoneValue = views:
+        if let Value.NoneValue = groups:
+            return Ok(None)
+    if let Value.Some(names) = views:
+        if let Value.Some(values) = groups:
+            if len(names) == 1 and len(values) == 1:
+                view_names = read_text_list(path, names[0])?
+                group_names = read_text_list(path, values[0])?
+                if len(view_names) == len(group_names) and len(set(view_names)) == len(view_names):
+                    for group in group_names:
+                        if group != "":
+                            if len(group) != 64:
+                                return Err(damaged_release(path))
+                            for letter in group:
+                                if letter not in "0123456789abcdef":
+                                    return Err(damaged_release(path))
+                    return Ok(Some(Rc.new(ReaderGroups(views=view_names, groups=group_names))))
+    return Err(damaged_release(path))

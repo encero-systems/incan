@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt};
+use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt};
 use sha2::{Digest, Sha256};
 
 use super::{PlanError, callees, has_opaque_return_abi};
@@ -59,21 +59,26 @@ impl VerifiedExternals {
     pub(super) fn verify<'tcx>(&mut self, tcx: TyCtxt<'tcx>, external: &ExternalFunction) -> Result<bool, PlanError> {
         let def = callees::planned_external(tcx, external)?;
         let args = callees::external_arguments(tcx, def, external)?;
+        // An open signature belongs to the calling frame's parameter environment, not this crate-wide check.
+        if args.has_param() {
+            return Ok(false);
+        }
+        let environment = ty::TypingEnv::fully_monomorphized();
         if def.is_local() || !args.iter().all(metadata_argument) {
-            return verify_signature(tcx, def, args, external, None).map(|()| false);
+            return verify_signature(tcx, def, args, external, None, environment).map(|()| false);
         }
         let Ok(expected) = expected_types(tcx, external) else {
-            return verify_signature(tcx, def, args, external, None).map(|()| false);
+            return verify_signature(tcx, def, args, external, None, environment).map(|()| false);
         };
         if !expected.0.iter().chain([&expected.1]).all(|ty| metadata_type(*ty)) {
-            return verify_signature(tcx, def, args, external, Some(expected)).map(|()| false);
+            return verify_signature(tcx, def, args, external, Some(expected), environment).map(|()| false);
         }
         self.select(tcx);
         let key = signature_key(tcx, def, args, &expected.0, expected.1);
         if self.signatures.contains(&key) {
             return Ok(true);
         }
-        verify_signature(tcx, def, args, external, Some(expected))?;
+        verify_signature(tcx, def, args, external, Some(expected), environment)?;
         if self.signatures.len() < MAX_VERIFIED_EXTERNALS {
             self.signatures.insert(key);
         }
@@ -186,16 +191,26 @@ fn expected_types<'tcx>(
     Ok((parameters, output))
 }
 
-/// Check bounds, opaque returns and the exact callable signature before rustc consumes the foreign call.
-fn verify_signature<'tcx>(
+/// Prove a foreign call's bounds and exact native signature in the environment that owns its type arguments.
+pub(crate) fn verify_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: DefId,
     args: GenericArgsRef<'tcx>,
     external: &ExternalFunction,
     expected: Option<(Vec<Ty<'tcx>>, Ty<'tcx>)>,
+    environment: ty::TypingEnv<'tcx>,
 ) -> Result<(), PlanError> {
-    callees::verify_bounds(tcx, def, args)?;
-    callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
+    if external
+        .type_arguments
+        .iter()
+        .any(|ty| matches!(ty, crate::plan::PlanType::BorrowingClosure(_)))
+    {
+        verify_borrowed_callback(tcx, def, external)?;
+    }
+    callees::verify_bounds_in(tcx, def, args, environment)?;
+    if !args.has_param() {
+        callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
+    }
     let signature = tcx
         .fn_sig(def)
         .instantiate(tcx, args)
@@ -208,7 +223,12 @@ fn verify_signature<'tcx>(
             reason: "opaque SDK trait return ABI differs from its concrete carrier".into(),
         });
     }
-    let signature = tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), signature);
+    let signature = tcx
+        .try_normalize_erasing_regions(environment, signature)
+        .map_err(|error| PlanError::Unsupported {
+            function: external.path.clone(),
+            reason: format!("external signature has no native projection in the caller's environment: {error:?}"),
+        })?;
     let (parameters, output) = match expected {
         Some(types) => types,
         None => expected_types(tcx, external)?,
@@ -226,4 +246,53 @@ fn verify_signature<'tcx>(
         });
     }
     Ok(())
+}
+
+/// Bind a borrowed callback only where the Rust declaration proves it cannot leave the call. A single
+/// callable type parameter is passed as the only input and the result is independent owned storage.
+/// The generic predicate check below retains outlives restrictions that the native MIR storage erases.
+fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunction) -> Result<(), PlanError> {
+    use crate::plan::PlanType;
+    use rustc_hir::LangItem;
+
+    let signature = tcx
+        .fn_sig(def)
+        .instantiate_identity()
+        .skip_normalization()
+        .skip_binder();
+    let takes_callback = matches!(external.parameters.as_slice(), [PlanType::BorrowingClosure(_)])
+        && matches!(external.type_arguments.as_slice(), [PlanType::BorrowingClosure(_)])
+        && matches!(&signature.inputs()[..], [input] if matches!(input.kind(), ty::Param(_)));
+    let result_is_owned = matches!(
+        external.return_type,
+        PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
+    );
+    let allowed_traits = [
+        LangItem::Sized,
+        LangItem::MetaSized,
+        LangItem::PointeeSized,
+        LangItem::Fn,
+        LangItem::FnMut,
+        LangItem::FnOnce,
+    ];
+    let declarations = tcx.predicates_of(def);
+    let predicates_are_call_scoped = declarations.parent.is_none()
+        && declarations
+            .predicates
+            .iter()
+            .all(|(clause, _)| match clause.kind().skip_binder() {
+                ty::ClauseKind::Trait(predicate) => allowed_traits
+                    .iter()
+                    .any(|&item| tcx.is_lang_item(predicate.def_id(), item)),
+                ty::ClauseKind::Projection(projection) => tcx.is_lang_item(projection.def_id(), LangItem::FnOnceOutput),
+                _ => false,
+            });
+    if takes_callback && result_is_owned && !signature.safety().is_unsafe() && predicates_are_call_scoped {
+        return Ok(());
+    }
+    Err(PlanError::Unsupported {
+        function: external.path.clone(),
+        reason: "a borrowed callback requires a single call-scoped Rust callable input and an independent owned result"
+            .into(),
+    })
 }

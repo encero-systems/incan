@@ -1,0 +1,93 @@
+"""Exact reader registrations grouped by the immutable backing that they protect."""
+
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store import Snapshot, lease_token
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, io_failure
+from loaf.store.path import StorePath
+from loaf.store.reader_leases import ReaderStatus, probe_reader
+from loaf.store.view_layers import inherited_index
+
+pub const GROUPED_LAYOUT_PROTOCOL: int = 2
+
+
+pub model BackingRoots:
+    """The selected physical indexes whose lifetime is shared by exact generations."""
+
+    pub index: str
+    pub parent: str
+    pub history: str
+
+    pub def matches(self, other: Borrowed[BackingRoots]) -> bool:
+        """Check reuse without recomputing a physical key for an unchanged view."""
+        return self.index == other.index and self.parent == other.parent and self.history == other.history
+
+    pub def empty(self) -> bool:
+        """An empty selection protects its manifest but has no physical index group."""
+        return self.index == "" and self.parent == "" and self.history == ""
+
+    pub def identity(self) -> str:
+        """Name the exact backing components with unambiguous length boundaries."""
+        data = f"{len(self.index)}:{self.index}{len(self.parent)}:{self.parent}{len(self.history)}:{self.history}"
+        return hexlify(sha256.digest(data.encode("utf-8")))
+
+    pub def edges(self) -> list[str]:
+        """Retain each distinct physical index once for the backing group."""
+        roots = {self.index, self.parent, self.history}
+        return sorted([f"p:{root}" for root in roots if root != ""])
+
+
+pub def backing_roots(view: Snapshot) -> BackingRoots:
+    """Find the effective writable, inherited and policy index roots of one selected view."""
+    return backing_with_parent(view, inherited_index(view))
+
+
+pub def backing_with_parent(view: Snapshot, parent: str) -> BackingRoots:
+    """Build the physical group with a parent already resolved by the caller's manifest inventory."""
+    history = match view.histories.as_ref().get(view.view):
+        Some(state) => state.index_root
+        None => ""
+    return BackingRoots(index=view.index, parent=parent, history=history)
+
+
+pub def exact_reader_path(view: Snapshot) -> StorePath:
+    """Name one lease exactly, grouping readers by backing only when the manifest declares that protocol."""
+    if view.layout_protocol < GROUPED_LAYOUT_PROTOCOL or not view.root.managed_layouts:
+        return view.root.joinpath("leases").joinpath(lease_token(view))
+    backing = backing_roots(view)
+    if backing.empty():
+        return manifest_reader_directory(view.root, view.digest).joinpath(lease_token(view))
+    return backing_reader_directory(view.root, backing.identity()).joinpath(lease_token(view))
+
+
+pub def backing_reader_directory(root: StorePath, identity: str) -> StorePath:
+    """Name the registrations that protect one physical group across generations."""
+    return root.joinpath("root-readers").joinpath(identity)
+
+
+pub def manifest_reader_directory(root: StorePath, digest: str) -> StorePath:
+    """Name empty selections that retain a manifest without retaining any index."""
+    return root.joinpath("manifest-readers").joinpath(digest)
+
+
+pub def any_live_reader(directory: StorePath) -> Result[bool, StoreError]:
+    """Probe only this retiring group while the lifecycle gate excludes registrations."""
+    if not directory.is_dir():
+        return Ok(false)
+    mut children = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+    while let Some(path) = children.next().map_err((error) => io_failure(directory, error))?:
+        name = path.name()
+        if len(name) <= 12 or not name.startswith(".") or not name.endswith(".incan.lock") or path.is_symlink():
+            return Err(failure(StoreFailure.Integrity, path.value, "unexpected scoped reader registration"))
+        logical = directory.joinpath(name[1:len(name) - 11])
+        if let ReaderStatus.Live = probe_reader(logical).map_err((error) => io_failure(logical, error))?:
+            return Ok(true)
+    return Ok(false)
+
+
+pub def remove_ended_group(directory: StorePath) -> Result[None, StoreError]:
+    """Retire a verified idle registration group while its lifecycle gate is still held."""
+    if directory.is_dir():
+        return directory.store_remove_tree().map_err((error) => io_failure(directory, error))
+    return Ok(None)

@@ -39,14 +39,76 @@ impl TypeCheckInfo {
         module_path: &[String],
         package_identity: Option<&str>,
     ) -> SemanticFactStore {
+        self.project_semantic_facts(module_path, package_identity, true)
+    }
+
+    /// The checked declarations and reference edges dependency discovery consumes before lowering.
+    /// Reference identity and ownership use the same projection as the inspection snapshot.
+    pub fn semantic_dependency_fact_store(&self, module_path: &[String]) -> SemanticFactStore {
+        self.project_semantic_facts(module_path, None, false)
+    }
+
+    /// Lend the exact declaration and nominal requirements of this checked source to native preparation.
+    /// Constructor and generated-member requirements follow the same checked owner as semantic dependencies.
+    pub fn native_declaration_selections(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
+        let references = self
+            .references
+            .resolved_identities
+            .iter()
+            .flat_map(|(&span, identity)| {
+                std::iter::once(identity).chain(self.body_ir_reference_requirement(span, identity))
+            });
+        references
+            .chain(self.references.resolved_write_identities.values())
+            .chain(
+                self.references
+                    .stable_declaration_contexts
+                    .values()
+                    .map(|context| &context.owner),
+            )
+            .chain(
+                self.expressions
+                    .expression_type_identities
+                    .values()
+                    .flat_map(|parts| parts.values()),
+            )
+            .chain(self.expressions.body_ir_nominal_pattern_owners.values())
+            .chain(self.declarations.body_ir_native_type_identities.values())
+            .chain(
+                self.calls
+                    .body_ir_module_constructor_bindings
+                    .values()
+                    .map(|(owner, _)| owner),
+            )
+            .chain(self.calls.body_ir_reexport_calls.values().map(|call| &call.canonical))
+            .chain(self.calls.body_ir_async_call_targets.values())
+            .chain(self.calls.source_display_methods.values())
+            .chain(self.protocols.body_ir_iterations.values().flat_map(|hooks| {
+                hooks.iter.iter().chain(std::iter::once(&hooks.next)).flat_map(|hook| {
+                    hook.canonical
+                        .iter()
+                        .chain(hook.declaration_context.iter().map(|context| &context.owner))
+                })
+            }))
+    }
+
+    /// Project the checked relationships and optionally include their inspection and registry metadata.
+    fn project_semantic_facts(
+        &self,
+        module_path: &[String],
+        package_identity: Option<&str>,
+        full_snapshot: bool,
+    ) -> SemanticFactStore {
         let module_identity = semantic_module_identity(module_path);
         let mut facts = Vec::new();
         let declarations = self.semantic_reference_declarations();
-        self.record_semantic_type_facts(&module_identity, &mut facts);
+        if full_snapshot {
+            self.record_semantic_type_facts(&module_identity, &mut facts);
+            self.record_semantic_registry_facts(&module_identity, package_identity, &mut facts);
+        }
         Self::record_semantic_declaration_facts(&module_identity, &declarations, &mut facts);
-        self.record_semantic_reference_facts(&module_identity, &declarations, &mut facts);
-        self.record_semantic_iteration_facts(&module_identity, &declarations, &mut facts);
-        self.record_semantic_registry_facts(&module_identity, package_identity, &mut facts);
+        self.record_semantic_reference_facts(&module_identity, &declarations, &mut facts, full_snapshot);
+        self.record_semantic_iteration_facts(&module_identity, &declarations, &mut facts, full_snapshot);
         facts.sort();
         let mut store = SemanticFactStore::new();
         for fact in facts {
@@ -188,16 +250,26 @@ impl TypeCheckInfo {
         module_identity: &str,
         declarations: &BTreeSet<&CanonicalSymbolId>,
         facts: &mut Vec<SemanticFact>,
+        full_snapshot: bool,
     ) {
-        let stable_contexts = self.stable_declaration_contexts(declarations);
+        let stable_contexts = full_snapshot.then(|| self.stable_declaration_contexts(declarations));
         for (&span, identity) in &self.references.resolved_identities {
             let subject = CompilerNodeId::expression_at(module_identity, span);
-            let stable_context = self
-                .references
-                .stable_declaration_contexts
-                .get(&span)
-                .or_else(|| stable_contexts.get(identity));
-            Self::record_semantic_reference(facts, &subject, span, identity, stable_context, declarations);
+            let stable_context = stable_contexts.as_ref().and_then(|contexts| {
+                self.references
+                    .stable_declaration_contexts
+                    .get(&span)
+                    .or_else(|| contexts.get(identity))
+            });
+            Self::record_semantic_reference(
+                facts,
+                &subject,
+                span,
+                identity,
+                stable_context,
+                declarations,
+                full_snapshot,
+            );
             if let Some(owner) = self.body_ir_reference_requirement(span, identity) {
                 facts.push(SemanticFact::new(
                     subject.clone(),
@@ -209,9 +281,17 @@ impl TypeCheckInfo {
 
         for (&span, identities) in &self.expressions.expression_type_identities {
             let source_span = span;
-            for (indices, identity) in identities {
+            for (indices, identity) in identities.iter() {
                 let subject = CompilerNodeId::expression_type_component_at(module_identity, span, indices);
-                Self::record_semantic_reference(facts, &subject, source_span, identity, None, declarations);
+                Self::record_semantic_reference(
+                    facts,
+                    &subject,
+                    source_span,
+                    identity,
+                    None,
+                    declarations,
+                    full_snapshot,
+                );
             }
         }
     }
@@ -223,6 +303,7 @@ impl TypeCheckInfo {
         module_identity: &str,
         declarations: &BTreeSet<&CanonicalSymbolId>,
         facts: &mut Vec<SemanticFact>,
+        full_snapshot: bool,
     ) {
         for (&span, hooks) in &self.protocols.body_ir_iterations {
             for (role, hook) in [("iter", hooks.iter.as_ref()), ("next", Some(&hooks.next))] {
@@ -240,6 +321,7 @@ impl TypeCheckInfo {
                     identity,
                     hook.declaration_context.as_ref(),
                     declarations,
+                    full_snapshot,
                 );
             }
         }
@@ -253,18 +335,21 @@ impl TypeCheckInfo {
         identity: &CanonicalSymbolId,
         context: Option<&CanonicalStableDeclarationContext>,
         declarations: &BTreeSet<&CanonicalSymbolId>,
+        full_snapshot: bool,
     ) {
-        facts.push(SemanticFact::new(
-            subject.clone(),
-            SemanticFactKind::ReferenceSpan,
-            SemanticFactValue::SourceSpan(span),
-        ));
+        if full_snapshot {
+            facts.push(SemanticFact::new(
+                subject.clone(),
+                SemanticFactKind::ReferenceSpan,
+                SemanticFactValue::SourceSpan(span),
+            ));
+        }
         facts.push(SemanticFact::new(
             subject.clone(),
             SemanticFactKind::SymbolIdentity,
             SemanticFactValue::canonical_identity(identity.clone()),
         ));
-        if let Some(context) = context {
+        if full_snapshot && let Some(context) = context {
             facts.push(SemanticFact::new(
                 subject.clone(),
                 SemanticFactKind::StableDeclarationContext,
@@ -577,7 +662,7 @@ pub(in crate::typechecker) fn semantic_callable_param_from_resolved(param: &Call
         name: param.name.clone(),
         ty: semantic_type_from_resolved(&param.ty),
         kind: match param.kind {
-            ParamKind::Normal => IncanCallableParamKind::Normal,
+            ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => IncanCallableParamKind::Normal,
             ParamKind::RestPositional => IncanCallableParamKind::RestPositional,
             ParamKind::RestKeyword => IncanCallableParamKind::RestKeyword,
         },

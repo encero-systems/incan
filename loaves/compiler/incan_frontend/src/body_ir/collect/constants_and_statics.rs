@@ -6,32 +6,10 @@ use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 use super::baked_constants::evaluated_float;
 use super::{
-    BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, ContextModules, HashMap, IncanPrimitiveType, IncanType,
-    LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body,
-    lower_static_initializer_body, parameter_types, primitives, registry_descriptions, registry_effects,
-    semantic_type_from_resolved,
+    BodyIrLoweringFacts, CollectionTypeId, IncanPrimitiveType, IncanType, LocalReceiverMethod, ResolvedType,
+    TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body, lower_static_initializer_body,
+    parameter_types, primitives, registry_descriptions, registry_effects, semantic_type_from_resolved,
 };
-
-/// Retain imported storage types from their checked owning declarations without resolving a nominal by spelling.
-/// Conflicting copies of one canonical declaration cannot authorize either representation at a consumer global place.
-pub(in crate::body_ir) fn collect_published_storage_types(
-    context: ContextModules<'_>,
-) -> HashMap<CanonicalSymbolId, Option<IncanType>> {
-    let mut types = HashMap::new();
-    for declaration in context.iter().flat_map(|module| &module.static_declarations) {
-        match types.entry(declaration.canonical.clone()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Some(declaration.ty.clone()));
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if entry.get().as_ref() != Some(&declaration.ty) {
-                    entry.insert(None);
-                }
-            }
-        }
-    }
-    types
-}
 
 /// Retain physical immutable instance methods with their checked owning declaration, once per source module.
 ///
@@ -76,7 +54,7 @@ pub(in crate::body_ir) fn collect_constants(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
     nominals: &[bir::NominalDeclaration],
-    imports: &HashMap<CanonicalSymbolId, bir::Constant>,
+    context: super::super::declaration_index::ContextIndex<'_>,
 ) -> Vec<bir::ConstantDeclaration> {
     program
         .declarations
@@ -105,7 +83,7 @@ pub(in crate::body_ir) fn collect_constants(
                     let ty = type_info.expr_type(item.value.span)?;
                     let imported = type_info
                         .resolved_identity(expression.span)
-                        .and_then(|id| imports.get(id));
+                        .and_then(|id| context.constant(id));
                     let baked = type_info.consts.baked_values.get(&item.name);
                     if let Some(value) = imported.and_then(|value| imported_scalar(value, ty)) {
                         value
@@ -324,7 +302,7 @@ pub(in crate::body_ir) fn collect_statics(
                         declared,
                         type_info,
                         &[],
-                        lowering_facts.runtime_type_conflicts,
+                        lowering_facts.declarations,
                     ))
                 })?;
             let canonical = type_info

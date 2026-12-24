@@ -3,9 +3,9 @@
 use super::{
     ApiAlias, ApiCallableMetadata, ApiDeclaration, ApiProjectedFunction, ApiStatic,
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadata, CheckedExportKind, CheckedExportProjection,
-    CheckedFunctionExport, CheckedNamedExport, Declaration, HashMap, Program, Span, Spanned, SymbolOrigin, TypeChecker,
-    anchor, api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait,
-    api_type_alias, callable_from_function, checked_api_aliases_for_declaration, checked_kind,
+    CheckedFunctionExport, CheckedNamedExport, Declaration, HashMap, ParameterDefaults, Program, Span, Spanned,
+    SymbolOrigin, TypeChecker, anchor, api_class, api_const, api_enum, api_function, api_model, api_newtype,
+    api_partial, api_trait, api_type_alias, callable_from_function, checked_api_aliases_for_declaration, checked_kind,
     collect_checked_public_exports, public, type_ref_from_resolved,
 };
 use crate::typechecker::FunctionBindingInfo;
@@ -16,6 +16,25 @@ pub fn collect_checked_api_metadata(
     checker: &TypeChecker,
     module_path: Vec<String>,
 ) -> CheckedApiMetadata {
+    collect_api(program, checker, module_path, ParameterDefaults::Public)
+}
+
+/// Collect a source module's callable contracts for other modules of the same unit.
+pub(crate) fn collect_checked_namespace_api(
+    program: &Program,
+    checker: &TypeChecker,
+    module_path: Vec<String>,
+) -> CheckedApiMetadata {
+    collect_api(program, checker, module_path, ParameterDefaults::SourceNamespace)
+}
+
+/// Collect module declarations with the call contract appropriate to their consumer.
+fn collect_api(
+    program: &Program,
+    checker: &TypeChecker,
+    module_path: Vec<String>,
+    defaults: ParameterDefaults,
+) -> CheckedApiMetadata {
     let checked_exports = collect_checked_public_exports(program, checker);
     let checked_by_name: HashMap<String, CheckedNamedExport> = checked_exports
         .iter()
@@ -25,7 +44,8 @@ pub fn collect_checked_api_metadata(
 
     let mut declarations = Vec::new();
     for decl in &program.declarations {
-        if let Some(nominal) = checked_nominal_api_declaration(decl, &checked_by_name, checker, &module_path) {
+        if let Some(nominal) = checked_nominal_api_declaration(decl, &checked_by_name, checker, &module_path, defaults)
+        {
             declarations.push(nominal);
             continue;
         }
@@ -39,6 +59,7 @@ pub fn collect_checked_api_metadata(
                         signature,
                         checker,
                         &module_path,
+                        defaults,
                     )));
                 }
             }
@@ -48,6 +69,7 @@ pub fn collect_checked_api_metadata(
                         alias,
                         decl.span,
                         export,
+                        checker,
                         &module_path,
                     )));
                 }
@@ -89,7 +111,28 @@ pub fn collect_checked_api_metadata(
         }
     }
 
-    for declaration in &mut declarations {
+    attach_checked_alias_projections(&mut declarations, &checked_by_name, checker, &module_path, defaults);
+
+    crate::library_manifest::with_checked_type_origins(
+        CheckedApiMetadata {
+            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+            derivable_traits: TypeChecker::derivable_traits_from_program(program),
+            module_path,
+            declarations,
+        },
+        &checker.checked_nominal_type_origins(),
+    )
+}
+
+/// Attach checked alias targets after the source declaration list has been collected.
+fn attach_checked_alias_projections(
+    declarations: &mut [ApiDeclaration],
+    checked_by_name: &HashMap<String, CheckedNamedExport>,
+    checker: &TypeChecker,
+    module_path: &[String],
+    defaults: ParameterDefaults,
+) {
+    for declaration in declarations {
         if let ApiDeclaration::Alias(alias) = declaration
             && let Some(export) = checked_by_name.get(&alias.name)
             && let CheckedExportKind::Alias(checked) = &export.kind
@@ -102,10 +145,12 @@ pub fn collect_checked_api_metadata(
                     let projected = crate::library_manifest::function_export_from_checked(
                         module_path.first().map_or("", String::as_str),
                         function,
+                        defaults,
                     );
                     ApiProjectedFunction {
                         source_path: alias.target_path.clone(),
                         callable: ApiCallableMetadata {
+                            result_dependency: projected.result_dependency,
                             ownership: projected.ownership,
                             name: alias.name.clone(),
                             anchor: alias.anchor.clone(),
@@ -121,16 +166,6 @@ pub fn collect_checked_api_metadata(
                 .or_else(|| checked_provider_alias_projection(alias, export, checker));
         }
     }
-
-    crate::library_manifest::with_checked_type_origins(
-        CheckedApiMetadata {
-            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
-            derivable_traits: TypeChecker::derivable_traits_from_program(program),
-            module_path,
-            declarations,
-        },
-        &checker.checked_nominal_type_origins(),
-    )
 }
 
 /// Select a source overload by its checked declaration identity, including any expansion ancestry. Name lookup
@@ -158,11 +193,12 @@ pub(super) fn checked_source_function<'a>(
 
 /// Project a public nominal declaration only when the checked export inventory retains its matching kind. Source
 /// visibility and declaration order remain with the module collector; this boundary does not infer missing exports.
-pub(super) fn checked_nominal_api_declaration(
+fn checked_nominal_api_declaration(
     decl: &Spanned<Declaration>,
     checked: &HashMap<String, CheckedNamedExport>,
     checker: &TypeChecker,
     module_path: &[String],
+    defaults: ParameterDefaults,
 ) -> Option<ApiDeclaration> {
     match &decl.node {
         Declaration::Model(model) if public(model.visibility) => {
@@ -175,6 +211,7 @@ pub(super) fn checked_nominal_api_declaration(
                 export,
                 checker,
                 module_path,
+                defaults,
             )))
         }
         Declaration::Class(class) if public(class.visibility) => {
@@ -187,6 +224,7 @@ pub(super) fn checked_nominal_api_declaration(
                 export,
                 checker,
                 module_path,
+                defaults,
             )))
         }
         Declaration::Trait(trait_decl) if public(trait_decl.visibility) => {
@@ -199,6 +237,7 @@ pub(super) fn checked_nominal_api_declaration(
                 export,
                 checker,
                 module_path,
+                defaults,
             )))
         }
         Declaration::Enum(enum_decl) if public(enum_decl.visibility) => {
@@ -211,6 +250,7 @@ pub(super) fn checked_nominal_api_declaration(
                 export,
                 checker,
                 module_path,
+                defaults,
             )))
         }
         Declaration::Newtype(newtype) if public(newtype.visibility) => {
@@ -223,6 +263,7 @@ pub(super) fn checked_nominal_api_declaration(
                 export,
                 checker,
                 module_path,
+                defaults,
             )))
         }
         _ => None,

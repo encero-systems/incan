@@ -1,0 +1,17 @@
+# behavior: a callable adopter crosses a package boundary with its original fields and Clone capability
+# expect-stdout:
+#   1 | 2 | 3
+#   [ | ]
+
+from pub::formatters import RowFormatter
+from std.traits.callable import Callable
+
+
+def render[F with (Clone, Callable[(int, int, int) -> str])](mut format: F) -> tuple[str, F]:
+    return (format(1, 2, 3), format.clone())
+
+
+def main() -> None:
+    rendered = render(RowFormatter(separator=" | "))
+    println(rendered[0])
+    println(f"[{rendered[1].separator}]")

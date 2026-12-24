@@ -2,14 +2,14 @@
 
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{
-    FieldProjection, Place, PlanType, Projection, RvalueKind, SourceSpan, TupleElement, assign as plan_assign,
-    tuple_element_type,
+    ExternalFunction, FieldProjection, Place, PlanType, Projection, RvalueKind, SourceSpan, TupleElement,
+    assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::IncanPrimitiveType;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Constant, Operand, PlaceElem};
 
-use crate::frame::{Builder, appended_field, external_call, place_type, read_place, temporary};
+use crate::frame::{Builder, appended_field, place_type, read_place, temporary};
 use crate::numerics::{numeric_type, sized_numeric};
 use crate::plan_indices::plan_index;
 use crate::text_plan::format_parts;
@@ -91,6 +91,8 @@ pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, 
         return Ok(TupleElement::Numeric(kind));
     }
     Ok(match ty {
+        PlanType::Parameter(index, name) => TupleElement::Parameter(*index, name.clone()),
+        PlanType::Applied(path, args) => TupleElement::Applied(path.clone(), args.clone()),
         PlanType::Int => TupleElement::Int,
         PlanType::Float => TupleElement::Float,
         PlanType::Bool => TupleElement::Bool,
@@ -112,8 +114,22 @@ pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, 
         PlanType::Enum(owner, name) => TupleElement::Enum(*owner, name.clone()),
         PlanType::Tuple(elements) => TupleElement::Tuple(elements.clone()),
         PlanType::FunctionPointer(signature) => TupleElement::FunctionPointer(signature.clone()),
+        PlanType::Closure(signature) => TupleElement::Closure(signature.clone()),
+        PlanType::ExclusiveClosure(signature) => TupleElement::ExclusiveClosure(signature.clone()),
         PlanType::ScalarRef(elements) => TupleElement::Reference(false, elements.clone()),
         PlanType::ScalarMutRef(elements) => TupleElement::Reference(true, elements.clone()),
+        PlanType::ListRef(..)
+        | PlanType::ListMutRef(..)
+        | PlanType::SetRef(..)
+        | PlanType::SetMutRef(..)
+        | PlanType::DictRef(..)
+        | PlanType::DictMutRef(..)
+        | PlanType::TupleRef(..)
+        | PlanType::TupleMutRef(..)
+        | PlanType::FrozenCollectionRef(..) => {
+            let (referent, mutable) = crate::explicit_arguments::reference_contract(ty)?;
+            TupleElement::Reference(mutable, vec![referent])
+        }
         PlanType::ModelRef(index, name) => TupleElement::ModelRef(*index, name.clone()),
         PlanType::ModelMutRef(index, name) => TupleElement::ModelMutRef(*index, name.clone()),
         PlanType::EnumRef(index, name) => TupleElement::Reference(false, vec![PlanType::Enum(*index, name.clone())]),
@@ -166,14 +182,6 @@ pub fn tuple_has_owners(ty: &PlanType) -> bool {
     }
 }
 
-/// Whether a tuple holds a list, carrier or tuple element, which only a whole-tuple Debug can spell.
-pub fn tuple_debug_formatted(ty: &PlanType) -> bool {
-    match ty {
-        PlanType::Tuple(elements) => elements.iter().any(carrier_element),
-        _ => false,
-    }
-}
-
 /// Whether every element uses the existing scalar Debug formatter, without borrowing the entire tuple.
 pub fn flat_tuple_display(ty: &PlanType) -> bool {
     matches!(ty, PlanType::Tuple(elements) if elements.iter().all(|element| {
@@ -184,7 +192,7 @@ pub fn flat_tuple_display(ty: &PlanType) -> bool {
     }))
 }
 
-/// Whether a tuple element carries a list, nominal value or nested tuple requiring its retained layout.
+/// Whether a tuple element requires whole-tuple formatting with its retained layout.
 pub fn carrier_element(element: &TupleElement) -> bool {
     matches!(
         element,
@@ -194,23 +202,28 @@ pub fn carrier_element(element: &TupleElement) -> bool {
             | TupleElement::Model(..)
             | TupleElement::Enum(..)
             | TupleElement::Tuple(_)
+            | TupleElement::Closure(_)
+            | TupleElement::ExclusiveClosure(_)
     )
 }
 
-/// Whether a list, nominal or dependency-owned validation error keeps its enclosing tuple initialized.
+/// Whether an owned carrier can be copied out separately, leaving the enclosing tuple initialized.
 pub fn owned_carrier(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::ValidationError
+            | PlanType::Parameter(..)
+            | PlanType::Applied(..)
             | PlanType::List(..)
             | PlanType::Dict(..)
             | PlanType::Set(_)
             | PlanType::Model(..)
             | PlanType::Enum(..)
+            | PlanType::Closure(_)
     )
 }
 
-/// Whether a tuple element may own storage; function-pointer fields remain Copy values.
+/// Whether a tuple element owns storage and must be moved or dropped with the tuple.
 pub fn element_has_owner(element: &TupleElement) -> bool {
     match element {
         TupleElement::String
@@ -218,7 +231,11 @@ pub fn element_has_owner(element: &TupleElement) -> bool {
         | TupleElement::Dict(..)
         | TupleElement::Set(_)
         | TupleElement::Model(..)
-        | TupleElement::Enum(..) => true,
+        | TupleElement::Enum(..)
+        | TupleElement::Closure(_)
+        | TupleElement::Parameter(..)
+        | TupleElement::Applied(..)
+        | TupleElement::ExclusiveClosure(_) => true,
         TupleElement::Tuple(elements) => elements.iter().any(element_has_owner),
         _ => false,
     }
@@ -275,15 +292,23 @@ pub fn tuple_parts(count: usize) -> Vec<String> {
 }
 
 /// Select the existing debug formatter and its exact scalar or borrowed-text signature.
-fn tuple_formatter(ty: &PlanType) -> Result<(&'static str, PlanType), String> {
-    match ty {
-        PlanType::Int => Ok(("debug_int", ty.clone())),
-        PlanType::Float => Ok(("debug_float", ty.clone())),
-        PlanType::Bool => Ok(("debug_bool", ty.clone())),
-        PlanType::Unit => Ok(("debug_unit", ty.clone())),
-        PlanType::String => Ok(("debug_text", PlanType::StringRef)),
-        _ => Err("unsupported Body IR tuple display element".into()),
-    }
+/// The runtime formatter that spells one flat tuple element in its debug form.
+fn tuple_formatter(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let (name, parameter) = match ty {
+        PlanType::Int => ("debug_int", ty.clone()),
+        PlanType::Float => ("debug_float", ty.clone()),
+        PlanType::Bool => ("debug_bool", ty.clone()),
+        PlanType::Unit => ("debug_unit", ty.clone()),
+        PlanType::String => ("debug_text", PlanType::StringRef),
+        _ => return Err("unsupported Body IR tuple display element".into()),
+    };
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: Vec::new(),
+        parameters: vec![parameter],
+        return_type: PlanType::String,
+        span: span.clone(),
+    })
 }
 
 /// Format each scalar element with legacy debug spelling while borrowing owned string fields.
@@ -293,26 +318,20 @@ pub fn display_tuple(builder: &mut Builder, value: Place, span: &SourceSpan) -> 
     let mut values = Vec::with_capacity(fields.len());
     for field in &fields {
         let field_type = place_type(&builder.locals, field);
-        let (name, parameter) = tuple_formatter(&field_type)?;
+        let formatter = tuple_formatter(&field_type, span)?;
         let mut argument = read_place(field.clone(), false, span);
         if field_type == PlanType::String {
-            let reference = temporary(builder, parameter.clone(), span);
+            let reference = temporary(builder, formatter.parameters[0].clone(), span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(field.clone()), span));
             argument = read_place(reference, false, span);
         }
         let text = temporary(builder, PlanType::String, span);
-        external_call(
-            builder,
-            &format!("incan_native_runtime::{name}"),
-            vec![parameter],
-            PlanType::String,
-            vec![argument],
-            text.clone(),
-            span,
-        );
+        builder
+            .claim_declared(formatter, span)?
+            .emit(builder, vec![argument], text.clone(), span)?;
         values.push(text);
     }
     let result = temporary(builder, PlanType::String, span);
-    format_parts(builder, result.clone(), &tuple_parts(fields.len()), &values, span);
+    format_parts(builder, result.clone(), &tuple_parts(fields.len()), &values, span)?;
     Ok(result)
 }

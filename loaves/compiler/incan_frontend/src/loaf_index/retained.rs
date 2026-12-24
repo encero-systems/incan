@@ -1,10 +1,10 @@
 //! Process-local immutable artifact readings, guarded again for every request. Sessions, resolved source facts and
 //! checking outcomes never enter these stores. Replacements and restored-mtime edits invalidate through ctime;
 //! unsupported observations keep the ordinary reader. A path artifact pool also bounds the total inputs retained.
-//! Stores drop obsolete generations before admitting new values.
+//! A lookup validates the demanded generation. Admission retires excess entries without inspecting unrelated files.
 
 use incan_loaf_names::artifact_stem;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,6 +25,8 @@ const PATH_READING_COUNT_LIMIT: usize = 32;
 /// Charge the authorizing files against the surface pool. Each surface retains the executable descriptor and
 /// public identities without holding the manifest tables or ABI payload.
 const PATH_SURFACE_INPUT_BUDGET: u64 = MAX_READING_BYTES;
+/// Bound the file-backed ABI indexes by their encoded directory inputs and the number of open readings.
+const ABI_INDEX_INPUT_BUDGET: u64 = MAX_READING_BYTES;
 
 static ARTIFACTS: OnceLock<Mutex<Store<LoafArtifact>>> = OnceLock::new();
 type LoafViews<T> = OnceLock<Mutex<Store<(LoafIdentity, Arc<T>)>>>;
@@ -39,23 +41,19 @@ struct Inputs {
     bytes: u64,
 }
 
-impl Inputs {
-    /// Whether every file still has the generation this reading was authorized by.
-    fn current(&self) -> bool {
-        let paths: Vec<PathBuf> = self.files.iter().map(|(path, _)| path.clone()).collect();
-        observe(&paths).as_ref() == Some(self)
-    }
-}
-
 /// One immutable reading and the exact generations that authorized it.
 struct Reading<T> {
     inputs: Inputs,
+    retained_bytes: u64,
     value: T,
 }
 
-/// Current readings whose files still match their admitted generations.
+/// A bounded collection of immutable readings, with admission order independent of the path index.
 struct Store<T> {
-    readings: BTreeMap<PathBuf, Reading<T>>,
+    readings: BTreeMap<Arc<Path>, Reading<T>>,
+    order: VecDeque<Arc<Path>>,
+    input_bytes: u64,
+    retained_bytes: u64,
 }
 
 impl<T> Default for Store<T> {
@@ -63,14 +61,20 @@ impl<T> Default for Store<T> {
     fn default() -> Self {
         Self {
             readings: BTreeMap::new(),
+            order: VecDeque::new(),
+            input_bytes: 0,
+            retained_bytes: 0,
         }
     }
 }
 
 impl<T> Store<T> {
-    /// Count the source bytes supporting all retained values in this store.
-    fn input_bytes(&self) -> u64 {
-        self.readings.values().map(|reading| reading.inputs.bytes).sum()
+    /// Release the selected reading and remove its charges from future capacity decisions.
+    fn remove(&mut self, key: &Path) {
+        if let Some(reading) = self.readings.remove(key) {
+            self.input_bytes -= reading.inputs.bytes;
+            self.retained_bytes -= reading.retained_bytes;
+        }
     }
 }
 
@@ -85,19 +89,35 @@ impl<T: Clone> Store<T> {
 
     /// Keep one stable reading within the byte bound for its resident inputs. The generation guard still covers
     /// every authorizing file even when the value retains only its encoded directory.
-    fn insert(&mut self, key: PathBuf, inputs: Inputs, value: T, reading_bytes: u64, pool_budget: Option<u64>) {
-        self.readings.remove(&key);
-        self.readings.retain(|_, reading| reading.inputs.current());
-        if reading_bytes > MAX_READING_BYTES {
+    fn insert(&mut self, key: PathBuf, inputs: Inputs, value: T, reading_bytes: u64, pool_budget: u64) {
+        if self.readings.contains_key(key.as_path()) {
+            self.remove(&key);
+            self.order.retain(|entry| entry.as_ref() != key.as_path());
+        }
+        if reading_bytes > MAX_READING_BYTES || reading_bytes > pool_budget {
             return;
         }
-        if let Some(budget) = pool_budget
-            && (self.readings.len() >= PATH_READING_COUNT_LIMIT
-                || self.input_bytes().saturating_add(inputs.bytes) > budget)
+        while self.readings.len() >= PATH_READING_COUNT_LIMIT
+            || self.retained_bytes + reading_bytes > pool_budget
+            || self.input_bytes.checked_add(inputs.bytes).is_none()
         {
-            return;
+            let Some(oldest) = self.order.pop_front() else {
+                return;
+            };
+            self.remove(&oldest);
         }
-        self.readings.insert(key, Reading { inputs, value });
+        let key = Arc::<Path>::from(key);
+        self.order.push_back(Arc::clone(&key));
+        self.input_bytes += inputs.bytes;
+        self.retained_bytes += reading_bytes;
+        self.readings.insert(
+            key,
+            Reading {
+                inputs,
+                retained_bytes: reading_bytes,
+                value,
+            },
+        );
     }
 }
 
@@ -147,13 +167,7 @@ pub(super) fn artifact(dir: &Path, name: &str) -> Result<LoafArtifact, LoafIndex
         && let Ok(mut store) = store.lock()
     {
         let reading_bytes = inputs.bytes;
-        store.insert(
-            key,
-            inputs,
-            value.clone(),
-            reading_bytes,
-            Some(PATH_ARTIFACT_INPUT_BUDGET),
-        );
+        store.insert(key, inputs, value.clone(), reading_bytes, PATH_ARTIFACT_INPUT_BUDGET);
     }
     Ok(value)
 }
@@ -221,7 +235,7 @@ fn loaf_view<T>(
             inputs,
             (identity.clone(), Arc::clone(&surface)),
             reading_bytes,
-            Some(PATH_SURFACE_INPUT_BUDGET),
+            PATH_SURFACE_INPUT_BUDGET,
         );
     }
     Ok(surface)
@@ -255,7 +269,13 @@ pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
         && let Ok(mut store) = store.lock()
     {
         let reading_bytes = value.published_index_input_bytes().unwrap_or(inputs.bytes);
-        store.insert(canonical, inputs, Arc::clone(&value), reading_bytes, None);
+        store.insert(
+            canonical,
+            inputs,
+            Arc::clone(&value),
+            reading_bytes,
+            ABI_INDEX_INPUT_BUDGET,
+        );
     }
     Ok(value)
 }
@@ -279,7 +299,7 @@ fn stored<T>(store: &OnceLock<Mutex<Store<T>>>) -> (usize, u64) {
     store
         .get()
         .and_then(|store| store.lock().ok())
-        .map(|store| (store.readings.len(), store.input_bytes()))
+        .map(|store| (store.readings.len(), store.input_bytes))
         .unwrap_or((0, 0))
 }
 
@@ -288,17 +308,17 @@ pub(super) fn release_artifacts() {
     if let Some(store) = ARTIFACTS.get()
         && let Ok(mut store) = store.lock()
     {
-        store.readings.clear();
+        *store = Store::default();
     }
     if let Some(store) = SURFACES.get()
         && let Ok(mut store) = store.lock()
     {
-        store.readings.clear();
+        *store = Store::default();
     }
     if let Some(store) = INSTALL_FACTS.get()
         && let Ok(mut store) = store.lock()
     {
-        store.readings.clear();
+        *store = Store::default();
     }
 }
 
@@ -308,7 +328,7 @@ pub(super) fn release_all() {
     if let Some(store) = ABI.get()
         && let Ok(mut store) = store.lock()
     {
-        store.readings.clear();
+        *store = Store::default();
     }
 }
 
@@ -320,5 +340,5 @@ pub(super) fn retains_artifact(dir: &Path, name: &str) -> bool {
     ARTIFACTS
         .get()
         .and_then(|store| store.lock().ok())
-        .is_some_and(|store| store.readings.contains_key(&key))
+        .is_some_and(|store| store.readings.contains_key(key.as_path()))
 }

@@ -5,10 +5,9 @@ use crate::ast_build::{
     self_value,
 };
 use crate::error::PlanError;
-use crate::plan::{CalleeKind, Function, OperandKind, Plan, PlanType, Projection, TerminatorKind};
+use crate::plan::{CalleeKind, Function, OperandKind, PlanType, Projection, TerminatorKind};
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, kw, respan};
-use std::collections::BTreeSet;
 use thin_vec::{ThinVec, thin_vec};
 
 /// Name one closed callable signature independently of its constructor and source spellings.
@@ -40,7 +39,7 @@ pub fn validate(function: &Function) -> Result<(), PlanError> {
         function: function.name.clone(),
         reason: "shared callable constructor requires one boxed input and one owned result".into(),
     };
-    if signature.len() != 2
+    if signature.is_empty()
         || function.return_type != PlanType::SharedCallable(signature.to_vec())
         || function.parameters.len() != 1
         || function.parameters[0].ty != PlanType::Closure(signature.to_vec())
@@ -64,34 +63,27 @@ pub fn validate(function: &Function) -> Result<(), PlanError> {
 }
 
 /// Inject each signature's carrier and its exact SDK callable and native Clone implementations once.
-pub fn items(plan: &Plan, span: Span) -> Vec<Box<ast::Item>> {
-    let mut seen = BTreeSet::new();
-    let mut result = Vec::new();
-    for function in &plan.functions {
-        let Some(signature) = constructor(function) else {
-            continue;
-        };
-        if !seen.insert(name(signature)) {
-            continue;
-        }
+pub fn items(signatures: &[Vec<PlanType>], span: Span) -> Vec<Box<ast::Item>> {
+    let mut result = Vec::with_capacity(signatures.len() * 3);
+    for signature in signatures {
         result.push(carrier(signature, span));
         result.push(clone_impl(signature, span));
-        result.push(callable_impl(signature, span));
+        result.extend(callable_impls(signature, span));
     }
     result
 }
 
-/// Build a concrete `Rc<Box<dyn Fn(A) -> R>>` carrier; the environment remains owned and never executes during
-/// wrapping.
+/// Build a reference-counted owner of the standard callable view. Wrapping never invokes the environment.
 fn carrier(signature: &[PlanType], span: Span) -> Box<ast::Item> {
-    let mut boxed = global_path(&["std", "boxed", "Box"], span);
-    type_arguments(
-        &mut boxed,
-        thin_vec![crate::declarations::callable_object_ast(signature, span, false)],
+    let object = crate::declarations::callable_object_ast(signature, span, false);
+    let view = Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: crate::cloneable_closures::view_ast(object, span),
         span,
-    );
+        tokens: None,
+    });
     let mut shared = global_path(&["std", "rc", "Rc"], span);
-    type_arguments(&mut shared, thin_vec![path_ty(boxed, span)], span);
+    type_arguments(&mut shared, thin_vec![view], span);
     let field = ast::FieldDef {
         attrs: ThinVec::new(),
         id: ast::DUMMY_NODE_ID,
@@ -163,31 +155,26 @@ fn clone_impl(signature: &[PlanType], span: Span) -> Box<ast::Item> {
     )
 }
 
-/// Forward the SDK's nominal Callable1 slot to the existing boxed callback; rustc performs Rc and Box
-/// autodereferencing.
-fn callable_impl(signature: &[PlanType], span: Span) -> Box<ast::Item> {
-    let mut path = global_path(&["incan_stdlib_primitives", "traits", "callable", "Callable1"], span);
-    type_arguments(
-        &mut path,
-        signature.iter().map(|ty| crate::declarations::ty(ty, span)).collect(),
-        span,
-    );
-    let body = expression(
-        ast::ExprKind::Call(environment(span), thin_vec![local("argument", span)]),
-        span,
-    );
-    implementation(
-        signature,
-        path,
-        method(
-            "__call__",
-            Some(crate::declarations::ty(&signature[0], span)),
-            crate::declarations::ty(&signature[1], span),
-            body,
-            span,
-        ),
-        span,
-    )
+/// Forward every available Rust invocation mode to the same boxed callback.
+fn callable_impls(signature: &[PlanType], span: Span) -> Vec<Box<ast::Item>> {
+    use crate::native_callable_traits::{Access, implementation};
+
+    let Some((output, inputs)) = signature.split_last() else {
+        return Vec::new();
+    };
+    [Access::Consume, Access::Mutate, Access::Read]
+        .into_iter()
+        .map(|access| {
+            implementation(
+                path_ty(ast::Path::from_ident(ident(&name(signature), span)), span),
+                inputs,
+                output,
+                access,
+                |arguments| expression(ast::ExprKind::Call(environment(span), arguments), span),
+                span,
+            )
+        })
+        .collect()
 }
 
 /// Build an immutable trait method with an optional single checked input.
@@ -264,8 +251,7 @@ fn implementation(signature: &[PlanType], path: ast::Path, method: Box<ast::Asso
 }
 
 /// Wrap the one boxed input in Rc and the signature's carrier, preserving native allocation and cleanup MIR.
-pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
-    let signature = constructor(function)?;
+pub fn declaration_body(signature: &[PlanType], span: Span) -> Box<ast::Block> {
     let shared = expression(
         ast::ExprKind::Call(
             expression(
@@ -280,5 +266,5 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
         ast::ExprKind::Call(local(&name(signature), span), thin_vec![shared]),
         span,
     );
-    Some(block(thin_vec![expression_statement(wrapped, span)], span))
+    block(thin_vec![expression_statement(wrapped, span)], span)
 }

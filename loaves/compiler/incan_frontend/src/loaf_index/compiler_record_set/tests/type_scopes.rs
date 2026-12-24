@@ -28,8 +28,10 @@ fn catalog_with_a_model() -> Result<LibraryManifest, Box<dyn std::error::Error>>
 /// read from its own record.
 #[test]
 fn a_program_reads_the_type_scope_of_the_module_it_calls_into() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = catalog_with_a_model()?;
+    check_scope_record_projections(&catalog)?;
     let read = manifest_import_reads(
-        &catalog_with_a_model()?,
+        &catalog,
         "from pub::prices import money\n\ndef main() -> int:\n    return money.receipt(5).cents\n",
     )?;
     let scope = format!("/{}/", TYPE_SCOPE);
@@ -38,6 +40,57 @@ fn a_program_reads_the_type_scope_of_the_module_it_calls_into() -> Result<(), Bo
         read.iter().any(|key| key.contains(&scope) && key.ends_with(&named)),
         "checking reads the type scope of `money` by name; it read {read:?}"
     );
+    Ok(())
+}
+
+/// Keep the predecessor projection and absent-parent semantics for an independently addressed nominal scope.
+fn check_scope_record_projections(catalog: &LibraryManifest) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::library_manifest::{fact_value, type_scope::module_type_scopes};
+    use internal_models_native::library_fact_values::{encode_value, read_value};
+
+    const SOURCE_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    let contract = &catalog.contract_metadata;
+    let api = contract.api.as_ref().ok_or("missing checked API")?;
+    let unit = catalog.compiler_records(SOURCE_DIGEST)?;
+    let scope = module_type_scopes(api, &contract.identity_graph, &catalog.name)
+        .into_iter()
+        .find(|scope| scope.module == ["money"])
+        .ok_or("missing predecessor money scope")?;
+    let namespace = api
+        .public_namespaces
+        .iter()
+        .find(|namespace| namespace.path == ["money"])
+        .ok_or("missing predecessor money namespace")?;
+    let identities = contract
+        .identity_graph
+        .exports
+        .iter()
+        .filter(|identity| identity.public_path.len() == 3 && identity.public_path[1] == "money")
+        .collect::<Vec<_>>();
+    let namespace = serde_json::json!({
+        "path": namespace.path,
+        "members": namespace.members,
+        "child_modules": namespace.child_modules,
+        "identities": identities,
+    });
+    let cases = [
+        (RecordFamily::TypeScope, fact_value::encode(&scope)?),
+        (RecordFamily::PublicNamespace, fact_value::encode(&namespace)?),
+    ];
+    for (family, prior) in cases {
+        let current = unit
+            .records
+            .iter()
+            .find(|record| record.family == family && record.name == "money")
+            .ok_or_else(|| format!("missing current {} record", family.as_str()))?;
+        assert_eq!(encode_value(&read_value(&current.value)?)?, prior);
+        println!(
+            "{} logical bytes {} -> {}",
+            family.as_str(),
+            prior.len(),
+            current.value.len()
+        );
+    }
     Ok(())
 }
 
@@ -203,6 +256,48 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
                 records, 1,
                 "the consumer read {records} records, {bytes} bytes; it needs the type scope record alone"
             );
+            {
+                let _selected =
+                    thread_selection::select(super::RecordSet::new(root.path().to_owned(), set.entries.clone()));
+                let indexed = super::super::super::lazy_entry::IndexedLoaf::open(
+                    "prices".into(),
+                    crate::loaf_index::LoafNamespace::Dependency { key: "prices".into() },
+                    dir.clone(),
+                    "prices",
+                )?;
+                let path = ["money".into()];
+                let first = indexed.type_scope(&path)?.ok_or("missing selected type scope")?;
+                let second = indexed.type_scope(&path)?.ok_or("missing retained type scope")?;
+                assert!(std::sync::Arc::ptr_eq(&first, &second));
+                assert_eq!(
+                    first.names.get("Receipt").map(|entry| entry.name.as_str()),
+                    Some("Receipt")
+                );
+            }
+            let mut entries = set.entries;
+            let digest = content_name(b"money");
+            let mut duplicate = entries
+                .iter()
+                .find(|entry| entry.key.contains(&format!("/{TYPE_SCOPE}/")) && entry.key.ends_with(&digest))
+                .ok_or("missing selected type-scope directory entry")?
+                .clone();
+            duplicate.key = format!("loaf/debug/prices/{TYPE_SCOPE}/00009999/{digest}");
+            entries.push(duplicate);
+            let _selected = thread_selection::select(super::RecordSet::new(root.path().to_owned(), entries));
+            let indexed = super::super::super::lazy_entry::IndexedLoaf::open(
+                "prices".into(),
+                crate::loaf_index::LoafNamespace::Dependency { key: "prices".into() },
+                dir,
+                "prices",
+            )?;
+            assert!(indexed.type_scope(&["unknown".into()])?.is_none());
+            assert!(
+                matches!(
+                    indexed.type_scope(&["money".into()]),
+                    Err(crate::loaf_index::LoafIndexError::Unreadable { .. })
+                ),
+                "two selected records are an invalid type scope"
+            );
             Ok(())
         },
     },
@@ -261,7 +356,7 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
     MutRow {
         name: "ordinary_body_does_not_open_the_task_error_provider_contract",
         check: |root| {
-            let package = "incan_stdlib_primitives";
+            let package = "std/primitives";
             let manifest = LibraryManifest::new(package, "0.1.0");
             let _selection = thread_selection::select(installed_library(root.path(), &manifest)?);
             let index =

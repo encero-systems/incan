@@ -80,6 +80,7 @@ pub def run_protocols(
                 project=retained,
                 selector=None,
                 environment=runner.environment,
+                supervises_commands=true,
             ),
         )
     results = invoke_many(requests, protocols_at_once(jobs, len(cases)))
@@ -91,8 +92,8 @@ pub def run_protocols(
 
 pub def forwarded_lines(result: Result[Outcome, str]) -> Result[list[str], str]:
     """
-    The lines a protocol case's runner reported for its case: its verdict, reasons, notes and timings, without the
-    area and total summaries its parent prints. A runner that did not complete, or exited unlike its verdict, is refused.
+    Forward the verdict, reasons, notes, Plan rows and timings for a protocol case. The parent owns the summaries.
+    A runner that did not complete, or exited unlike its case verdict, is refused.
     """
     outcome = result?
     mut lines: list[str] = []
@@ -109,7 +110,7 @@ pub def forwarded_lines(result: Result[Outcome, str]) -> Result[list[str], str]:
     if failed:
         expected = Some(1)
     if completed != 1 or outcome.code != expected or outcome.stderr != "":
-        return Err(f"the case's runner did not complete its report (exit {outcome.exit_text()}): {outcome.stderr}")
+        return Err("\n".join(["the case's runner did not complete its report"] + outcome.report().lines()))
     return Ok(lines)
 
 
@@ -120,5 +121,7 @@ def summary_line(line: str) -> bool:
         or line.startswith("area ")
         or line.startswith("total:")
         or line.startswith("oven:")
+        or line.startswith("Plan comparisons:")
+        or line.endswith(" families could not be read")
         or line.startswith("TIME family ")
     )

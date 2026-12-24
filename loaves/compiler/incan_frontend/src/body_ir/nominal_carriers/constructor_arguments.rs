@@ -3,12 +3,13 @@
 use super::{
     CanonicalSymbolId, Identities, IncanType, bir, retain_declared_return_type, retain_return_type_identities,
 };
-use crate::body_ir::ContextModules;
+use crate::body_ir::declaration_index::ContextIndex;
 use incan_semantics_core::CompilerNodeId;
+use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::BTreeMap;
 
 /// Immutable declaration facts shared while individual frames retain their use-site argument carriers.
-pub(super) struct ConstructorCarrier {
+pub(in crate::body_ir) struct ConstructorCarrier {
     /// The physical declaration must agree with the checked canonical target before its fields grant storage.
     declaration: CompilerNodeId,
     /// Original field order authenticates each resolved slot independently of the caller's argument names.
@@ -21,32 +22,44 @@ pub(super) struct ConstructorCarrier {
     identities: Identities,
 }
 
-/// Constructor facts indexed only by their checked canonical declaration.
-pub(super) type ConstructorCarriers = BTreeMap<CanonicalSymbolId, ConstructorCarrier>;
+impl ConstructorCarrier {
+    /// Read the declared fields of one nominal type.
+    pub(in crate::body_ir) fn of(declaration: &bir::NominalDeclaration) -> Self {
+        let mut identities = Identities::new();
+        for ty in &declaration.field_types {
+            retain_return_type_identities(ty, &declaration.named_type_identities, &mut identities);
+        }
+        Self {
+            declaration: declaration.direct_declaration_id.clone(),
+            fields: declaration.fields.clone(),
+            field_identities: declaration.field_identities.clone(),
+            types: declaration.field_types.clone(),
+            identities,
+        }
+    }
+}
 
-/// Snapshot selected declaration facts before frame qualification mutates the current module's carrier names.
-pub(super) fn collect(module: &bir::BodyIrModule, context: ContextModules<'_>) -> ConstructorCarriers {
-    context
+/// The constructors of a module's own nominal types and of those its context declares, by checked identity.
+pub(super) struct ConstructorCarriers<'a> {
+    own: BTreeMap<CanonicalSymbolId, ConstructorCarrier>,
+    context: ContextIndex<'a>,
+}
+
+impl ConstructorCarriers<'_> {
+    /// The fields of a selected nominal type. The module's own declaration comes first.
+    fn get(&self, nominal: &CanonicalSymbolId) -> Option<&ConstructorCarrier> {
+        self.own.get(nominal).or_else(|| self.context.constructor(nominal))
+    }
+}
+
+/// Snapshot the module's declarations before frame qualification changes their carrier names.
+pub(super) fn collect<'a>(module: &bir::BodyIrModule, context: ContextIndex<'a>) -> ConstructorCarriers<'a> {
+    let own = module
+        .nominal_declarations
         .iter()
-        .flat_map(|module| &module.nominal_declarations)
-        .chain(&module.nominal_declarations)
-        .map(|declaration| {
-            let mut identities = Identities::new();
-            for ty in &declaration.field_types {
-                retain_return_type_identities(ty, &declaration.named_type_identities, &mut identities);
-            }
-            (
-                declaration.canonical.clone(),
-                ConstructorCarrier {
-                    declaration: declaration.direct_declaration_id.clone(),
-                    fields: declaration.fields.clone(),
-                    field_identities: declaration.field_identities.clone(),
-                    types: declaration.field_types.clone(),
-                    identities,
-                },
-            )
-        })
-        .collect()
+        .map(|declaration| (declaration.canonical.clone(), ConstructorCarrier::of(declaration)))
+        .collect();
+    ConstructorCarriers { own, context }
 }
 
 /// Retain an equality operand's nominal context from the other operand's exact checked field projection.
@@ -58,7 +71,7 @@ pub(super) fn retain_comparison(
     right: &bir::Operand,
     locals: &mut [bir::LocalDecl],
     identities: &mut bir::SharedIdentities,
-    declarations: &ConstructorCarriers,
+    declarations: &ConstructorCarriers<'_>,
 ) {
     for (field, argument) in [(left, right), (right, left)] {
         let Some((declared, source)) = field_context(field, locals, identities, declarations) else {
@@ -79,8 +92,8 @@ pub(super) fn retain_comparison(
 fn field_context<'declaration>(
     operand: &bir::Operand,
     locals: &[bir::LocalDecl],
-    identities: &Identities,
-    declarations: &'declaration ConstructorCarriers,
+    identities: &dyn NominalLookup,
+    declarations: &'declaration ConstructorCarriers<'_>,
 ) -> Option<(&'declaration IncanType, &'declaration Identities)> {
     let bir::Operand::Place(read) = operand else {
         return None;
@@ -99,7 +112,7 @@ fn field_context<'declaration>(
     let IncanType::Named(owner) = &local.ty else {
         return None;
     };
-    let declaration = declarations.get(identities.get(owner)?)?;
+    let declaration = declarations.get(identities.binding(owner)?)?;
     let slot = declaration
         .field_identities
         .iter()
@@ -120,7 +133,7 @@ pub(super) fn retain(
     operands: &[bir::ArgumentElement],
     locals: &mut [bir::LocalDecl],
     identities: &mut bir::SharedIdentities,
-    constructors: &ConstructorCarriers,
+    constructors: &ConstructorCarriers<'_>,
 ) {
     let Some(declaration) = target
         .canonical

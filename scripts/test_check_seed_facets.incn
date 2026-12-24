@@ -1,0 +1,76 @@
+"""Verify that the seed facet check reads the seed's facet imports and refuses a changed signature they call."""
+
+from check_seed_facets import facet_imports, item_interface, missing, reexporting_crate
+
+const MODULE: str = """from rust::incan_std_primitives::file import File as NativeFile
+from rust::incan_std_async::__private::tokio::time import timeout
+from rust::incan_std_primitives::time import (
+    clamp_seconds,
+    clamp_millis as millis,
+)
+from rust::std::io import Error
+"""
+
+const BEFORE: str = """pub struct File {
+    inner: RustFile,
+}
+
+impl File {
+    /// Open a handle.
+    pub fn open_read(path: &str) -> Result<Self, String> {
+        open(path)
+    }
+
+    fn private(&self) {}
+}
+
+impl Write for File {
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub fn clamp_seconds(
+    seconds: f64,
+) -> u64 {
+    0
+}
+"""
+
+
+def test_the_seed_s_facet_imports_are_read_with_parenthesized_lists() -> None:
+    """Standard facet items are read, aliases and private re-exports and other crates are not."""
+    names = [imported.name() for imported in facet_imports(MODULE)]
+    assert names == [
+        "incan_std_primitives::file::File",
+        "incan_std_primitives::time::clamp_seconds",
+        "incan_std_primitives::time::clamp_millis",
+    ], str(names)
+
+
+def test_a_type_s_interface_is_its_declaration_and_its_own_public_methods() -> None:
+    """Trait implementations and private methods are not the type's interface; a multi-line signature is one."""
+    assert item_interface(BEFORE, "File") == [
+        "pub struct File",
+        "pub fn open_read(path: &str) -> Result<Self, String>",
+    ]
+    assert item_interface(BEFORE, "clamp_seconds") == ["pub fn clamp_seconds(seconds: f64) -> u64"]
+
+
+def test_a_changed_signature_the_seed_calls_is_named_and_an_addition_is_not() -> None:
+    """Changing a called method's error type is refused; adding a method beside it is not."""
+    changed = BEFORE.replace("-> Result<Self, String> {", "-> io::Result<Self> {")
+    assert missing(item_interface(BEFORE, "File"), item_interface(changed, "File")) == [
+        "pub fn open_read(path: &str) -> Result<Self, String>",
+    ]
+    addition = "    pub fn open_read_native(path: &str) -> io::Result<Self> {\n    }\n\n    fn private"
+    added = BEFORE.replace("    fn private", addition)
+    assert missing(item_interface(BEFORE, "File"), item_interface(added, "File")) == []
+
+
+def test_a_module_moved_to_another_standard_crate_is_reached_through_its_re_export() -> None:
+    """A crate root's `pub use` of another standard crate's module names where the module now lives."""
+    root = "pub use incan_std_primitives::{channel, race, runtime, sync};\n"
+    assert reexporting_crate(Some(root), ["race"]) == Some("incan_std_primitives")
+    assert reexporting_crate(Some(root), ["json"]) is None
+    assert reexporting_crate(None, ["race"]) is None

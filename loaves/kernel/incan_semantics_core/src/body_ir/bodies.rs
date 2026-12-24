@@ -4,9 +4,14 @@ use super::{
     AbiV0RuntimeRequirement, Block, CallableParam, CallableParamDefault, CallableRepresentation, CanonicalSymbolId,
     CollectionTypeId, CompilerNodeId, Deserialize, HirSourceSpan, ImplementedTrait, IncanType, LocalDecl, LocalId,
     LocalOrigin, PanicFact, Rvalue, ScopeInfo, Serialize, SharedIdentities, Statement, StatementKind,
-    TraitTypeArgument, render_block, shared_identities,
+    TraitTypeArgument, render_block, shared_value,
 };
+use crate::stable_identity::source_signature::SourceSignatureContext;
+use crate::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use crate::{IncanCallableParam, SymbolNamespace};
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Body IR v0 for a single function or method.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,15 +61,15 @@ pub struct Body {
     /// of the parameter inventory, so a body whose profile is lost still exposes its explicit-input obligation.
     #[serde(default)]
     pub explicit_input_bindings: Vec<ExplicitInputBinding>,
-    /// The result depends on one source place. Shared or exclusive access returns a view whose callers alias the
-    /// substituted place; owned access retains the parameter loan inside an ordinary owned native result.
+    /// The explicit result depends on one source place. Shared and exclusive access return a view, and owned
+    /// access retains the declared parameter loan in an owned result.
     #[serde(default)]
     pub returned_view: Option<ReturnedView>,
     /// Checked nominal bindings used by this body's retained type positions. Publication prunes unused bindings,
     /// rebases source-local identities, and records their public requirements; consumers never resolve the keys.
     ///
     /// Shared, not copied: a cloned body shares the map, and a writer copies it once through `Arc::make_mut`.
-    #[serde(with = "shared_identities")]
+    #[serde(with = "shared_value")]
     pub named_type_identities: SharedIdentities,
     /// Every local (parameter, user binding, or compiler-introduced temporary) declared in this body, in
     /// declaration order. Referenced elsewhere by [`LocalId`] index.
@@ -83,8 +88,11 @@ pub struct Body {
     pub param_locals: Vec<LocalId>,
     /// Source scope tree for this body, used to map statements/locals back to lexical scopes for diagnostics.
     pub scopes: Vec<ScopeInfo>,
-    /// Normalized statement sequence for the body, rooted at the function's top-level block.
-    pub block: Block,
+    /// Share the checked statement tree when planning copies a body's headers or specializes its signature.
+    /// A pass that rewrites statements takes its own block using `Arc::make_mut`. Both placements encode the same
+    /// block.
+    #[serde(with = "shared_value")]
+    pub block: Arc<Block>,
     /// Runtime/helper requirements this body imposes, deduplicated and kept in first-seen (source-order) sequence
     /// for deterministic snapshots — [`crate::types::AbiV0RuntimeRequirement`] does not derive `Ord`, so lowering
     /// relies on deterministic traversal order rather than sorting. Lets a later target profile decide
@@ -121,6 +129,138 @@ pub struct Body {
 }
 
 impl Body {
+    /// Move the shared statement storage out without reading its statements, keeping the declaration scope.
+    pub fn take_statement_block(&mut self) -> Arc<Block> {
+        let empty = Block {
+            scope: self.block.scope,
+            stmts: Vec::new(),
+        };
+        std::mem::replace(&mut self.block, empty.into())
+    }
+
+    /// Copy the callable declaration and its default-argument inputs without reading its executable frame.
+    ///
+    /// The original still owns the statement block, lexical scope tree, and panic sites. Consumers of the
+    /// declaration take execution-shape facts such as generator ownership from that original or its checked record.
+    pub fn declaration_view(&self) -> Self {
+        Self {
+            nominal_instantiation: self.nominal_instantiation.clone(),
+            trait_default_instantiation: self.trait_default_instantiation.clone(),
+            type_parameters: self.type_parameters.clone(),
+            decl_id: self.decl_id.clone(),
+            direct_call_id: self.direct_call_id.clone(),
+            canonical: self.canonical.clone(),
+            implements: self.implements.clone(),
+            name: self.name.clone(),
+            span: self.span,
+            return_type: self.return_type.clone(),
+            callable_representation: self.callable_representation.clone(),
+            checked_input_profile: self.checked_input_profile.clone(),
+            explicit_input_bindings: self.explicit_input_bindings.clone(),
+            returned_view: self.returned_view.clone(),
+            named_type_identities: std::sync::Arc::clone(&self.named_type_identities),
+            locals: self.locals.clone(),
+            params: self.params.clone(),
+            param_locals: self.param_locals.clone(),
+            scopes: Vec::new(),
+            block: Block {
+                scope: self.block.scope,
+                stmts: Vec::new(),
+            }
+            .into(),
+            runtime_requirements: self.runtime_requirements.clone(),
+            panic_facts: Vec::new(),
+            is_async: self.is_async,
+            retired_rust_facade_wire: self.retired_rust_facade_wire.clone(),
+            native_attributes: self.native_attributes.clone(),
+        }
+    }
+
+    /// Compute the native declaration key from checked parameter types and retained owner identity.
+    /// The optional ABI owner is the adopting class when an inherited frame is published under that class.
+    pub fn stable_callable_identity(&self, abi_owner: Option<&CanonicalSymbolId>) -> Option<StableDeclarationId> {
+        let canonical = self.canonical.as_ref()?;
+        let owner = if canonical.namespace == SymbolNamespace::Member {
+            let owner = abi_owner.or_else(|| self.callable_owner())?;
+            let owner = StableDeclarationId::from_canonical(owner, None, None)?;
+            Some(StableDeclarationContext {
+                owner,
+                binding_ordinal: 0,
+            })
+        } else {
+            None
+        };
+        let signature = self.checked_callable_signature()?;
+        StableDeclarationId::from_canonical(canonical, Some(signature), owner)
+    }
+
+    /// The common checked source signature used by callable identities and instance requests.
+    pub fn checked_callable_signature(&self) -> Option<crate::stable_identity::DeclarationSignature> {
+        let parameters: Vec<IncanCallableParam> = self
+            .params
+            .iter()
+            .map(|param| IncanCallableParam {
+                name: None,
+                ty: if matches!(
+                    self.locals.get(param.local.index()).map(|local| &local.origin),
+                    Some(LocalOrigin::Receiver { .. })
+                ) {
+                    IncanType::SelfType
+                } else {
+                    param.ty.clone()
+                },
+                kind: param.kind.clone(),
+                has_default: !matches!(param.default, CallableParamDefault::Required),
+                is_partial_preset: false,
+                is_mut: param.mutable,
+                native_owned: param.native_owned,
+                input_access: param.input_access,
+            })
+            .collect();
+        let binders = self.signature_binders();
+        let signature = SourceSignatureContext {
+            nominals: self.named_type_identities.as_ref(),
+            binders: &binders,
+        };
+        signature.method(&parameters, &self.return_type, self.is_async, &self.implements)
+    }
+
+    /// The type parameters a checked signature binds, the declaring type's before the callable's own. A method of a
+    /// generic type lists only its own, and its open receiver names the type's.
+    fn signature_binders(&self) -> Cow<'_, [String]> {
+        let Some(IncanType::Generic { args, .. }) = self.declaring_receiver_type() else {
+            return Cow::Borrowed(&self.type_parameters);
+        };
+        let owner = args.iter().filter_map(|argument| match argument {
+            IncanType::TypeVar(name) => Some(name),
+            _ => None,
+        });
+        Cow::Owned(owner.chain(&self.type_parameters).cloned().collect())
+    }
+
+    /// Find a member's exact nominal declaration in the frame's retained checked type environment.
+    fn callable_owner(&self) -> Option<&CanonicalSymbolId> {
+        let canonical = self.canonical.as_ref()?;
+        let receiver_name = self.declaring_receiver_type().and_then(|ty| match ty {
+            IncanType::Named(name) | IncanType::Generic { base: name, .. } => Some(name),
+            _ => None,
+        });
+        let enclosing = self.named_type_identities.values().find(|identity| {
+            identity.origin == canonical.origin
+                && matches!(
+                    identity.kind,
+                    crate::SemanticSourceTargetKind::Class
+                        | crate::SemanticSourceTargetKind::Model
+                        | crate::SemanticSourceTargetKind::Enum
+                        | crate::SemanticSourceTargetKind::Newtype
+                        | crate::SemanticSourceTargetKind::Trait
+                )
+                && identity.declaration_span.start <= canonical.declaration_span.start
+                && identity.declaration_span.end >= canonical.declaration_span.end
+        });
+        enclosing.or_else(|| self.named_type_identities.get(receiver_name?))
+    }
+
     /// Borrow the declaring nominal receiver that closes an instance signature.
     pub fn declaring_receiver_type(&self) -> Option<&IncanType> {
         declaring_receiver_type(&self.locals)
@@ -148,7 +288,7 @@ fn declaring_receiver_type(locals: &[LocalDecl]) -> Option<&IncanType> {
 }
 
 /// The checked adoption used to specialize a default body; nominal and method instances subsequently close its types.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraitDefaultInstantiation {
     /// The adopter's retained receiver type, including its owner parameters before nominal instantiation.
     pub receiver_type: IncanType,
@@ -248,7 +388,7 @@ pub struct CheckedOwnedInitializer {
 pub struct ReturnedView {
     /// Zero-based index in the owning `Body::params` inventory.
     pub slot: usize,
-    /// `Shared` for a `Borrowed[T]` result, `Exclusive` for a `Reference[T]` result.
+    /// The result's declared access.
     pub access: crate::IncanInputAccess,
     /// Structural type-component path to the reference stored in the physical result. Empty means the whole result.
     #[serde(default)]
@@ -287,13 +427,23 @@ impl Body {
     /// ordinary. Consumers must check this relationship after canonical call resolution: a missing persisted caller
     /// profile cannot be detected from its ordinary parameter ABI alone.
     pub fn input_call_profile_gap(&self, callee: &Body) -> Option<&'static str> {
-        if callee.returned_view.is_some()
+        self.input_call_profile_gap_using(callee, None)
+    }
+
+    /// Validate an explicit call when the callee's closed declaration lends its independently known generator shape.
+    pub fn input_call_profile_gap_for_frame(&self, callee: &Body, generator: bool) -> Option<&'static str> {
+        self.input_call_profile_gap_using(callee, Some(generator))
+    }
+
+    /// Validate both sides of the call, using the callee's executable shape only when its profile requires it.
+    fn input_call_profile_gap_using(&self, callee: &Body, generator: Option<bool>) -> Option<&'static str> {
+        if callee.explicit_result_dependency().is_some()
             || callee
                 .params
                 .iter()
                 .any(|parameter| !parameter.input_access.is_inferred())
         {
-            if let Some(gap) = callee.input_profile_gap() {
+            if let Some(gap) = callee.input_profile_gap_using(generator) {
                 return Some(gap);
             }
         } else if self.explicit_input_bindings.is_empty() {
@@ -423,10 +573,16 @@ impl Body {
 
     /// Identify the rejected form without losing its position inside a deferred or nested computation.
     pub fn first_representation_gap_at(&self) -> Option<(&str, HirSourceSpan)> {
+        self.first_representation_gap_with(&self.block)
+    }
+
+    /// Check the effective declaration and its original statements in diagnostic order.
+    /// A closed declaration can borrow the executable checked under the same template without copying it.
+    pub fn first_representation_gap_with<'a>(&'a self, executable: &'a Block) -> Option<(&'a str, HirSourceSpan)> {
         self.input_profile_gap()
             .map(|description| (description, self.span))
             .or_else(|| params_default_representation_gap(&self.params))
-            .or_else(|| statements_representation_gap(&self.block.stmts, self.has_checked_nested_callables()))
+            .or_else(|| statements_representation_gap(&executable.stmts, self.has_checked_nested_callables()))
     }
 
     /// Whether this declaration's authenticated body admits independently checked nested callable frames.
@@ -441,15 +597,27 @@ impl Body {
     /// source defaults, with a method's receiver keeping its ordinary borrowed slot; deferred and native boundaries
     /// remain staged.
     pub fn input_profile_gap(&self) -> Option<&'static str> {
+        self.input_profile_gap_using(None)
+    }
+
+    /// Validate the profile against either an admitted declaration shape or this body's live definition.
+    fn input_profile_gap_using(&self, generator: Option<bool>) -> Option<&'static str> {
         let explicit = self
             .params
             .iter()
             .any(|parameter| !parameter.input_access.is_inferred());
+        if self
+            .callable_result_dependency()
+            .retained_slot()
+            .is_some_and(|slot| self.params.get(slot).is_none_or(|parameter| parameter.mutable))
+        {
+            return Some("callable result dependency must name one immutable input");
+        }
         let Some(profile) = &self.checked_input_profile else {
             if explicit {
                 return Some("explicit input access lacks a checked body profile");
             }
-            if self.returned_view.is_some() {
+            if self.explicit_result_dependency().is_some() {
                 return Some("result dependency lacks a checked body profile");
             }
             return (!self.explicit_input_bindings.is_empty())
@@ -465,7 +633,7 @@ impl Body {
         if matches!(version, 3 | 4) != !profile.result_requirements.is_empty() {
             return Some("generic result profile has missing or unexpected dependency requirements");
         }
-        if let Some(view) = &self.returned_view {
+        if let Some(view) = self.explicit_result_dependency() {
             let source = self.params.get(view.slot);
             if view.access == crate::IncanInputAccess::Owned {
                 if !view.component.is_empty()
@@ -508,7 +676,7 @@ impl Body {
             profile.owner.kind,
             crate::SemanticSourceTargetKind::Function | crate::SemanticSourceTargetKind::Method
         ) || self.is_async
-            || self.is_generator()
+            || generator.unwrap_or_else(|| self.is_generator())
             || !self.native_attributes.is_empty()
         {
             return Some("explicit input profile does not admit this callable boundary");

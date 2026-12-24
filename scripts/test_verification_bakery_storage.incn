@@ -1,0 +1,123 @@
+"""Verify terminal installed Bakery collection with a private Bakery and real Oven test units."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.store import begin, commit, get, put, snapshot
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.disk import root as disk_root
+from check_support import io_result, make_directory, read, write
+from release_residents import ReleaseResidents
+from release_support import Step, require_step, tree_bytes
+from verification_bakery_storage import (
+    builder_bakery_retires, collect_retained_verification_bakery, owned_verification_builder,
+    retire_used_builder_bakery,
+)
+
+
+def test_gate_reclaims_completed_worker_payloads_and_keeps_shared_units() -> Result[None, str]:
+    """Collect a finished worker's test payload and reuse the surviving test with the same compiler."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = io_result(scratch.path().resolve())?
+    home = root.joinpath("home")
+    installed = Path(get_or("INCAN_HOME", ""))
+    oven = home.joinpath("bin/oven")
+    make_directory(oven.parent())?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    io_result(oven.symlink_to(installed.joinpath("bin/incan")))?
+    bakery = home.joinpath("bakery")
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
+    residents.finish(check_collected_payloads(residents, root))?
+    return check_owned_retirement(home, oven, root)
+
+
+def test_a_census_that_follows_has_the_build_bakerys_room_after_a_failed_reader() -> None:
+    """A failed reader keeps the build Bakery only when no census follows that its bytes would starve."""
+    assert builder_bakery_retires(0, false)
+    assert builder_bakery_retires(0, true)
+    assert builder_bakery_retires(2, true)
+    assert not builder_bakery_retires(2, false)
+
+
+def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, str]:
+    """Retirement removes only the assigned build Bakery after its readers finish."""
+    builder = root.joinpath("build-home/bakery")
+    neighbor = builder.parent().joinpath("evidence")
+    for path in [builder, neighbor]:
+        make_directory(path)?
+        write(path.joinpath("artifact"), "work")?
+    assert owned_verification_builder(home, neighbor.0, true) is None
+    assert owned_verification_builder(home, builder.0, false) is None
+    match owned_verification_builder(home, builder.0, true):
+        None => return Err("release-owned build Bakery was not selected")
+        Some(owned) => retire_used_builder_bakery(owned, oven, None)?
+    assert not builder.exists()
+    assert neighbor.joinpath("artifact").is_file()
+    assert home.joinpath("bakery/CURRENT").is_file()
+    return Ok(None)
+
+
+def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[None, str]:
+    """Observe reclamation, source-level reuse, and both an old and a current store reader."""
+    finished = root.joinpath("finished")
+    shared = root.joinpath("shared")
+    for project in [finished, shared]:
+        make_directory(project.joinpath("src"))?
+        make_directory(project.joinpath("tests"))?
+        manifest = f"[project]\nname = \"{project.name()}\"\nversion = \"0.1.0\"\n"
+        write(project.joinpath("loaf.toml"), manifest + "[project.scripts]\nmain = \"src/main.incn\"\n")?
+        write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+        write(project.joinpath("tests/test_probe.incn"), f"def test_{project.name()}() -> None:\n    assert true\n")?
+
+    run_probe(residents, shared, root)?
+    store = disk_root(residents.bakery)
+    prior = store_result(snapshot(store))?
+    held = store_result(commit(put(begin(prior), "verification-test", b"before")))?
+    latest = store_result(snapshot(store))?
+    _ = store_result(commit(put(begin(latest), "verification-test", b"current")))?
+
+    run_probe(residents, finished, root)?
+    payloads = Path(residents.bakery).joinpath("payloads")
+    before = tree_bytes(payloads)?
+    io_result(finished.remove_tree())?
+    collect_retained_verification_bakery(residents.home, root, 120)?
+    assert root.joinpath("bakery-collection-retained.log").is_file()
+    assert not root.joinpath("bakery-collection-oven-roots.log").exists()
+    after = tree_bytes(payloads)?
+    assert after < before, f"finished Oven test payloads were retained: {before} -> {after}"
+    current = store_result(snapshot(store))?
+    assert store_result(get(held, "verification-test"))? == Some(b"before")
+    assert store_result(get(current, "verification-test"))? == Some(b"current")
+
+    write(root.joinpath("shared.trace"), "")?
+    run_probe(residents, shared, root)?
+    log = read(root.joinpath("shared.trace"))?
+    assert "unit shared test: reused" in log, log
+    assert "baked test" not in log, log
+    assert tree_bytes(payloads)? == after
+    return Ok(None)
+
+
+def run_probe(residents: ReleaseResidents, project: Path, evidence: Path) -> Result[None, str]:
+    """Compile and run the project's selected test with the verifier's Bakery."""
+    name = project.name()
+    log = evidence.joinpath(f"{name}.log")
+    tested = require_step(
+        Step(
+            name=name,
+            executable=residents.oven.0,
+            arguments=["test", "tests/test_probe.incn"],
+            environment={
+                "INCAN_HOME": residents.home.0,
+                "INCAN_BAKERY": residents.bakery,
+                "OVEN_TRACE": evidence.joinpath(f"{name}.trace").0,
+            },
+            remove_environment=["OVEN_ENGINE_BINARY", "INCAN_ENGINE_TRACE"],
+            directory=Some(project),
+            log=log,
+            timeout_seconds=120,
+        ),
+    )
+    if let Err(reason) = tested:
+        return Err(reason + "\n" + read(log)?)
+    return Ok(None)

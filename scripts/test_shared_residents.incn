@@ -11,7 +11,7 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read
 from check_test_support import write
 from pub::incan_platform.probes import process_table
-from oven_tests import Invocation, planned_outcome
+from oven_test_program import Invocation, planned_outcome
 from shared_residents import process_row, shared_places, shared_resident
 
 const GIB: int = 1073741824
@@ -85,7 +85,8 @@ def sharing(root: Path, store: Path, shared: bool) -> Result[list[Invocation], s
     """The starter runs this test's fixture copy, which starts the resident; the user checks it after the starter ends."""
     executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
     starter = f"sleep 30 & echo $! > private.pid; '{executable}' --exact {SCENARIO} --nocapture"
-    using = "kill -0 $(cat resident.pid) && echo alive > using.out; exit 0"
+    # A stopped resident stays a zombie until its new parent reaps it, and `kill -0` still reaches a zombie.
+    using = "state=$(/bin/ps -o stat= -p $(cat resident.pid)) && case $state in *Z*) ;; *) echo alive > using.out ;; esac; exit 0"
     user = f"while [ ! -e resident.pid ]; do sleep 0.05; done; sleep 4; {using}"
     mut places: list[str] = []
     if shared:

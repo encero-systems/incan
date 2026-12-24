@@ -1,7 +1,9 @@
 """Identify units by compiled sources, effective invocation facts and recorded linked identities; guard reuse locally."""
 
+from rust::incan_authority::authority import AUTHORITY_CATALOG_SUFFIX
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
+from rust::std::mem import take
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
@@ -18,7 +20,10 @@ from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
-from observation import Ledger, load_ledger, observe, trace
+from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
+from observation import Ledger, ReachRead, load_ledger, observe, trace
+from rust_macro_inputs import declared_macro_inputs
+from rust_freshness import recorded_sources
 from pub::incan_platform.trace import Operation
 pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
@@ -40,6 +45,8 @@ from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
+from rust_library_item_paths import declaration_set, mixed_rust_graph
+from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
@@ -79,11 +86,17 @@ pub def artifact_available(path: Path) -> bool:
 
 
 pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """Include the checked body archive in a completed producer's output inventory."""
+    """Include the checked body archive and authority catalog in a completed producer's output inventory."""
     mut files = artifact_files(directory, package)?
     published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
     if published.is_file():
         files.append(published)
+    authority = directory.joinpath(artifact_stem(package) + str(AUTHORITY_CATALOG_SUFFIX))
+    if artifact_available(authority):
+        files.append(authority)
+    graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
+    if graph.is_file():
+        files.extend([graph, declaration_set(graph)])
     return Ok(files)
 
 
@@ -179,6 +192,8 @@ pub model Key:
     pub replay: str = ""
     # Project-relative modules of an exact source-only program graph. This is request evidence outside its identity.
     pub source_modules: Option[list[str]] = None
+    # Source evidence is bound by the existing authored key dimension and carried separately to the checker.
+    pub authored_sources: Dict[str, str] = {}
     # In a capture-producing activation, the Rust key can attest the actual inputs used for this result.
     pub compiler_observations: Option[CompilerObservations] = None
 
@@ -195,6 +210,18 @@ pub def unit_key(unit: UnitDescription, toolchain: Toolchain, compiler: str = ""
     return Ok(key)
 
 
+pub def open_caller_key(base: Key) -> Result[Key, str]:
+    """Derive the on variant from the complete native key without observing its source or dependencies again."""
+    mode = "incan.open-native-callables/1"
+    mut key = base.clone()
+    key.digest = "sha256:" + fingerprint([key.digest, mode])?
+    key.descriptor = fingerprint([key.descriptor, mode])?
+    if key.replay != "":
+        key.replay = "sha256:" + fingerprint([key.replay, mode])?
+    key.parts.append("open-native-callables")
+    return Ok(key)
+
+
 pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
     """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
     return fingerprint([json_text(unit.to_json())?])
@@ -204,26 +231,47 @@ pub def unit_key_and_reach(
     unit: UnitDescription, toolchain: Toolchain, compiler: str = "",
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
     """Return the native key and the exact scoped graph used to derive it from the same source ledger."""
+    if unit.native_refusal != "":
+        return Ok((local_unit_key(unit, toolchain, unit.native_refusal)?, None))
     match identified_unit(unit, toolchain, compiler):
-        Ok(resolved) => return Ok(resolved)
+        Ok((key, graph)) =>
+            if unit.open_native_callables:
+                return Ok((open_caller_key(key)?, graph))
+            return Ok((key, graph))
         Err(reason) =>
             if "unit identity refused:" in reason:
-                return Ok(
-                    (Key(
-                        digest="",
-                        parts=[],
-                        provenance=[unit.project_root, unit.source],
-                        refusal=reason,
-                        descriptor=descriptor_digest(unit)?,
-                    ), None),
-                )
+                return Ok((local_unit_key(unit, toolchain, reason)?, None))
             return Err(reason)
 
 
-def source_ledger(unit: UnitDescription) -> Ledger:
-    """Open retained observations and prefer the inputs already read and hashed for this activation."""
-    mut project = load_ledger(unit_ledger(unit.project_root, ledger_name(unit)))
+def local_unit_key(unit: UnitDescription, toolchain: Toolchain, refusal: str) -> Result[Key, str]:
+    """An unbaked library still binds the exact authored sources of its local publication."""
+    mut authored: Dict[str, str] = {}
+    if unit.kind == "library":
+        mut project = source_ledger(unit)
+        project.retain_authored_sources = true
+        # The refused native identity is why the unit is unbaked, and it never changes what collection reads.
+        scope = fingerprint(compiler_identity_facts(toolchain)?)? + " " + description_digest(unit)?
+        graph = source_graph(unit, toolchain, scope, project)?
+        _ = source_contents(unit, project, graph, false)?
+        project.save()?
+        authored = project.authored_sources
+    return Ok(Key(
+        digest="", parts=[], provenance=[unit.project_root, unit.source], refusal=refusal,
+        descriptor=descriptor_digest(unit)?, authored_sources=authored,
+    ))
+
+
+def source_ledger(unit: UnitDescription, raw_only: bool = false) -> Ledger:
+    """
+    Open retained observations and prefer the inputs already read and hashed for this activation. Every ledger opened
+    for the unit shares its pass, so a source whose stamp cannot be proved is read once per command.
+    """
+    mut project = load_ledger(
+        unit_ledger(unit.project_root, ledger_name(unit)), raw_only=raw_only or unit.kind not in ["program", "test"],
+    )
     project.readings = unit.source_readings
+    project.pass_reads = unit.source_pass
     return project
 
 
@@ -240,7 +288,7 @@ def identified_unit(
     refuse_stale_standard(unit, toolchain)?
     selected_compiler = selected_unit_compiler(unit, toolchain, base_compiler)?
     described = description_digest(unit)?
-    # A program or test unit is keyed by what its collection read and probed, as the compiler reports it.
+    # The compiler reports exactly what source collection read and probed for graph-keyed units.
     collecting = begin()
     graph = source_graph(unit, toolchain, f"{selected_compiler} {described}", project)?
     record_work(Operation.EngineGraphStaging, "unit-source-graph", collecting)
@@ -250,7 +298,29 @@ def identified_unit(
     # Revalidation receives the reusable base and derives the unit-specific SDK dimension once again.
     key.compiler = base_compiler
     key.source_modules = collected_project_modules(unit, graph)
+    if unit.mixed_rust is None:
+        bind_native_macro_cache_key(unit, key)?
     return Ok((key, graph))
+
+
+def bind_native_macro_cache_key(unit: UnitDescription, mut key: Key) -> Result[None, str]:
+    """Keep a deterministic native result valid only for the declared input bytes and its external mode policy."""
+    root = Path(unit.project_root)
+    policies, relaxed = macro_cache_policy(root)?
+    inputs = declared_macro_inputs(root)?
+    if len(policies) > 0 or len(inputs) > 0:
+        mut ledger = source_ledger(unit)
+        sources = recorded_sources(inputs, root, ledger)?
+        ledger.save()?
+        facts = ["incan.oven.native-macro-cache/1"] + policies + sources
+        boundary = fingerprint(facts)?
+        replay = key.replayed()
+        key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+        key.replay = "sha256:" + fingerprint([replay, boundary])?
+        key.parts.append(f"native-macro-authority {boundary}")
+    if relaxed:
+        key.refusal = RELAXED_MACRO_REFUSAL
+    return Ok(None)
 
 
 def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph]) -> Option[list[str]]:
@@ -273,11 +343,23 @@ def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph])
 
 pub def collect_program_reach(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[SourceGraph], str]:
     """Collect the ordinary unit-key graph before a standalone program has a recorded capture."""
-    mut project = source_ledger(unit)
+    graph, _ = collected_program_reach(unit, toolchain, false)?
+    return Ok(graph)
+
+
+pub def collected_program_reach(
+    unit: UnitDescription, toolchain: Toolchain, retain_reads: bool,
+) -> Result[tuple[Option[SourceGraph], Dict[str, ReachRead]], str]:
+    """
+    Collect the unit-key graph through the unit's raw ledger. With `retain_reads`, also return the Incan sources the
+    ledger read, so the request capture that follows admits them instead of reading each file again (#4577).
+    """
+    mut project = source_ledger(unit, raw_only=true)
+    project.retain_reads = retain_reads
     compiler = selected_unit_compiler(unit, toolchain, compiler_fingerprint(toolchain)?)?
     graph = source_graph(unit, toolchain, f"{compiler} {description_digest(unit)?}", project)?
     project.save()?
-    return Ok(graph)
+    return Ok((graph, take(project.reads)))
 
 
 pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[JsonValue]], str]:
@@ -285,7 +367,7 @@ pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Opt
     The Rust crate requests recorded with the unit's current source graph under the scope `unit_key` reads, when the
     compiler reported them: the requests `--rust-imports` prints for the same files, compiler and description.
     """
-    mut project = source_ledger(unit)
+    mut project = source_ledger(unit, raw_only=true)
     selected_compiler = selected_unit_compiler(unit, toolchain, compiler_fingerprint(toolchain)?)?
     return recorded_imports(unit, f"{selected_compiler} {description_digest(unit)?}", project)
 
@@ -342,11 +424,22 @@ pub def compiler_fingerprint(toolchain: Toolchain) -> Result[str, str]:
     """
     Identify the selected compiler by content and its target, independently of its installation location.
 
+    1. Read the compiler's own identity, as `compiler_identity_facts` lists it.
+    2. Add the identities the linked native units were produced under.
+    """
+    facts = compiler_identity_facts(toolchain)?
+    # 2. Native dependencies carry identities recorded by their producers, never inferred from payloads.
+    return fingerprint(facts + native_identities(toolchain.externs)?)
+
+
+def compiler_identity_facts(toolchain: Toolchain) -> Result[list[str], str]:
+    """
+    The selected compiler's own identity facts, without the identities of the native units it links.
+
     1. Read admitted compiler and Rust fact-cache digests.
-    2. Read the identities the linked native units were produced under.
-    3. Bind the target and deployment selection without including installation paths. SDK contents belong only to
+    2. Bind the target and deployment selection without including installation paths. SDK contents belong only to
        units that read or link them, through `selected_unit_compiler`.
-    4. Bind the native-closure schemas the compiler and Oven publish, so records from an earlier closure form are
+    3. Bind the native-closure schemas the compiler and Oven publish, so records from an earlier closure form are
        misses rather than closures this generation cannot resolve.
 
     The compiler-record pin stays out: it selects how the compiler reads the standard Loaves, whose own identities key
@@ -360,9 +453,7 @@ pub def compiler_fingerprint(toolchain: Toolchain) -> Result[str, str]:
         facts = [toolchain.compiler_facts[0]] + toolchain_cache_identities(toolchain)?
     else:
         facts = [fact_identity(Path(toolchain.driver))?] + cache_identities(toolchain.rust_abi)?
-    # 2. Native dependencies carry identities recorded by their producers, never inferred from payloads.
-    natives = native_identities(toolchain.externs)?
-    # 3. Registry selection and search directories locate providers; the exact linked identities select them.
+    # 2. Registry selection and search directories locate providers; the exact linked identities select them.
     #    The compiler's own answers are probed once per rustc installation and deployment selection.
     target = compiler_target(toolchain)?
     selection = inherited_deployment_selection()?
@@ -370,9 +461,9 @@ pub def compiler_fingerprint(toolchain: Toolchain) -> Result[str, str]:
     if len(selection) > 0 or toolchain.rust_version == "":
         deployment = deployment_target(rust_compiler(toolchain), target, selection)?
     facts.extend([target, deployment])
-    # 4. The schemas name the reference form of every native closure a unit of this compiler publishes or reads.
+    # 3. The schemas name the reference form of every native closure a unit of this compiler publishes or reads.
     facts.extend([NATIVE_CLOSURE_SCHEMA, RUST_NATIVE_SCHEMA])
-    return fingerprint(facts + natives)
+    return Ok(facts)
 
 
 pub def unit_compiler_identity(unit: UnitDescription, compiler: str, sdk: str) -> Result[str, str]:
@@ -469,12 +560,20 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
     mut record_identity: list[str] = []
     if let Some(registry) = unit.registry_id:
         record_identity.append(f"registry-id={registry}")
+    if unit.standalone_script:
+        record_identity.append("standalone-script")
     # A project's shared library is checked as a program, and a test unit linking it reads its imports through it;
     # the modules it leaves out are source inputs. A unit with neither keeps the identity it had before them.
     if let Some(library) = unit.project_library:
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    # A program declared beside `main` writes its executable under its declaration's name. Two such programs can
+    # compile the same code, so the name belongs to what the unit produces; `main` keeps the identity it had.
+    if let Some(executable) = program_executable_name(unit)?:
+        record_identity.append(f"executable={executable}")
+    if unit.mixed_rust_digest != "":
+        record_identity.append(f"mixed-rust={unit.mixed_rust_digest}")
     if unit.vocabulary:
         scope = entry_scope(Path(unit.source_root).joinpath("lib.incn"), Path(unit.project_root))
         record_identity.append(f"vocabulary-source-root={scope}")
@@ -614,6 +713,7 @@ pub def unit_key_with(
     # 1. An edit to any authored file the compilation reads changes the key; an untouched file costs no read.
     # A program or test unit's native code reads only positioned code, so comments that move no code are not its inputs.
     native = unit.kind in ["program", "test"]
+    project.retain_authored_sources = unit.kind == "library"
     sources = source_contents(unit, project, graph, native)?
     mut vocabulary: list[str] = []
     if let Some(vocab) = unit.vocab:
@@ -646,9 +746,11 @@ pub def unit_key_with(
             parts=key.parts,
             codegen=key.codegen,
             provenance=[unit.project_root, unit.source],
+            refusal=unit.mixed_rust_refusal,
             descriptor=descriptor,
             compiler=key.compiler,
             replay=replay,
+            authored_sources=project.authored_sources,
         ),
     )
 
@@ -684,7 +786,7 @@ def source_contents(
             contents.extend(source_inputs(modules, physical, project, code, Some(physical_project))?)
             contents.extend(["absent"] + absent_inputs(collected.absent, physical, physical_project))
         None =>
-            # A project's shared library reads no test module, so editing a test never rebuilds it.
+            # Keep the inventory for units without a complete source graph.
             modules = [path for path in unit_files(unit, project)? if path != unit.source and path not in unit.excluded_sources]
             contents.extend(source_inputs(modules, root, project, code)?)
     for entry in unit.program_entries:

@@ -1,11 +1,22 @@
 //! Canonical identity minting, declaration identities, lookups, binding transactions and return types.
 
 use super::{
-    BindingTransaction, CanonicalSymbolId, HashMap, HirSourceSpan, InventoryRevision, ResolvedType,
+    BindingTransaction, CanonicalSymbolId, ChangedNames, HashMap, HirSourceSpan, InventoryRevision, ResolvedType,
     RustImportBindingKind, ScopeDiscriminant, ScopeKind, SemanticSourceTargetKind, Span, Symbol,
     SymbolBindingCollision, SymbolId, SymbolKind, SymbolNamespace, SymbolOrigin, SymbolTable,
     canonical_builtin_identity, default_identity_kind, identity_namespace_for_kind, rust_item_origin_and_name,
 };
+
+/// Whether an identity names a type with its own declaration, so that a name for it belongs to the nominal scope.
+pub(crate) fn names_nominal(identity: &CanonicalSymbolId) -> bool {
+    matches!(
+        identity.kind,
+        SemanticSourceTargetKind::Model
+            | SemanticSourceTargetKind::Class
+            | SemanticSourceTargetKind::Enum
+            | SemanticSourceTargetKind::Newtype
+    )
+}
 
 impl SymbolTable {
     // ---- RFC 120 canonical identity minting ----
@@ -16,7 +27,7 @@ impl SymbolTable {
     /// spellings share the canonical entry), for overload sets (each overload declaration owns a span-keyed identity
     /// of its own; a set-level identity would name an arbitrary member), and for definitions whose kind is a
     /// placeholder the site must classify via [`Self::define_with_target_kind`].
-    pub(super) fn mint_identity(&self, symbol: &Symbol) -> Option<CanonicalSymbolId> {
+    pub(crate) fn mint_identity(&self, symbol: &Symbol) -> Option<CanonicalSymbolId> {
         if self.minting_builtins {
             return None;
         }
@@ -202,7 +213,7 @@ impl SymbolTable {
     /// spelling as its declaration name and all spellings compare equal.
     pub(super) fn record_builtin_identity(&mut self, id: SymbolId, canonical_name: &str) {
         self.invalidate_nominal_symbol(id);
-        self.identities.insert(id, canonical_builtin_identity(canonical_name));
+        self.set_identity(id, Some(canonical_builtin_identity(canonical_name)));
     }
 
     /// Look up a symbol by name in the current scope chain
@@ -278,15 +289,33 @@ impl SymbolTable {
     /// Nominal declarations are module declarations, not statement-local declarations. A checked ResolvedType
     /// retains that binding's key; looking through the current value scope could instead select a parameter or local.
     pub fn module_type_identity(&self, name: &str) -> Option<&CanonicalSymbolId> {
-        let id = self
-            .dependency_interface_bindings
-            .as_ref()
-            .and_then(|bindings| bindings.get(name))
-            .or_else(|| self.scopes[0].symbols.get(name))?;
-        let symbol = self.get(*id)?;
+        let id = self.module_binding(name)?;
+        let symbol = self.get(id)?;
         matches!(symbol.kind, SymbolKind::Type(_) | SymbolKind::Trait(_))
-            .then(|| self.identities.get(id))
+            .then(|| self.identities.get(&id))
             .flatten()
+    }
+
+    /// The symbol that a module-level name selects, whatever the current scope binds.
+    fn module_binding(&self, name: &str) -> Option<SymbolId> {
+        let imported = self.dependency_interface_bindings.as_ref();
+        imported
+            .and_then(|bindings| bindings.get(name))
+            .or_else(|| self.scopes[0].symbols.get(name))
+            .copied()
+    }
+
+    /// Every name that is bound at module level. A name that the imported module binds again comes twice.
+    pub(crate) fn module_binding_names(&self) -> impl Iterator<Item = &String> {
+        let imported = self.dependency_interface_bindings.iter().flat_map(HashMap::keys);
+        self.scopes[0].symbols.keys().chain(imported)
+    }
+
+    /// The nominal declaration that a module-level name selects.
+    pub(crate) fn module_nominal(&self, name: &str) -> Option<&CanonicalSymbolId> {
+        let id = self.module_binding(name)?;
+        self.get(id).filter(|symbol| symbol.scope == 0)?;
+        self.identity_of(id).filter(|identity| names_nominal(identity))
     }
 
     /// Look up a symbol only in the current scope (no parent lookup)
@@ -318,7 +347,9 @@ impl SymbolTable {
     pub fn finish_dependency_interface_bindings(&mut self) {
         self.nominal_revision = InventoryRevision::default();
         debug_assert!(self.dependency_interface_bindings.is_some());
-        self.dependency_interface_bindings = None;
+        for name in self.dependency_interface_bindings.take().iter().flat_map(HashMap::keys) {
+            self.changed_nominal_bindings.record(name);
+        }
     }
 
     /// Start recording the previous value of each current-scope binding changed by subsequent definitions.
@@ -397,6 +428,7 @@ impl SymbolTable {
 
     /// Get a mutable symbol by ID, invalidating nominal facts before root metadata can change.
     pub fn get_mut(&mut self, id: SymbolId) -> Option<&mut Symbol> {
+        self.note_candidate_symbol_write(id);
         self.invalidate_nominal_symbol(id);
         self.symbols.get_mut(id)
     }
@@ -407,15 +439,24 @@ impl SymbolTable {
             && symbol.scope == 0
         {
             self.nominal_binding_names.insert(symbol.name.clone());
+            self.changed_nominal_bindings.record(&symbol.name);
             self.nominal_revision = InventoryRevision::default();
         }
     }
 
     /// Invalidate a changed root binding or a lexical shadow of a module type without recording another transaction.
     pub(super) fn invalidate_nominal_binding(&mut self, name: &str) {
+        if self.current_scope == 0 {
+            self.changed_nominal_bindings.record(name);
+        }
         if self.current_scope == 0 || self.nominal_binding_names.contains(name) {
             self.nominal_revision = InventoryRevision::default();
         }
+    }
+
+    /// The module-level names whose binding or symbol may have changed, for the nominal scope that follows them.
+    pub(crate) fn changed_nominal_bindings(&mut self) -> &mut ChangedNames {
+        &mut self.changed_nominal_bindings
     }
 
     /// Borrow the mutation owner's witness without rescanning historical symbols or active alias targets.
@@ -453,10 +494,14 @@ impl SymbolTable {
         &self,
     ) -> impl Iterator<Item = (SymbolId, &Symbol, Option<&CanonicalSymbolId>)> + '_ {
         self.symbols.iter().enumerate().filter_map(|(id, symbol)| {
-            self.dependency_interface_symbol_ids
-                .contains(&id)
+            (self.dependency_interface_symbol_ids.contains(&id) && !self.withheld_interface_symbol_ids.contains(&id))
                 .then_some((id, symbol, self.identities.get(&id)))
         })
+    }
+
+    /// Leave the symbols from `start` on out of the dependency declarations a sealed interface retains.
+    pub(crate) fn withhold_dependency_interface_symbols(&mut self, start: SymbolId) {
+        self.withheld_interface_symbol_ids.extend(start..self.symbols.len());
     }
 
     /// Return the index of the current scope; a scope entered later always has a larger index.
@@ -522,5 +567,22 @@ impl SymbolTable {
     /// Set the return type for the current function scope
     pub fn set_return_type(&mut self, ty: ResolvedType) {
         self.scopes[self.current_scope].return_type = Some(ty);
+    }
+
+    /// Keep the current function scope's authored alias spelling of its return type for diagnostics.
+    pub fn set_return_display(&mut self, display: Option<String>) {
+        self.scopes[self.current_scope].return_display = display;
+    }
+
+    /// The authored alias spelling of the return type that [`Self::current_return_type`] reads, if it has one.
+    pub fn current_return_display(&self) -> Option<&str> {
+        let mut scope_idx = self.current_scope;
+        loop {
+            let scope = &self.scopes[scope_idx];
+            if matches!(scope.kind, ScopeKind::Function | ScopeKind::Method { .. }) {
+                return scope.return_display.as_deref();
+            }
+            scope_idx = scope.parent?;
+        }
     }
 }

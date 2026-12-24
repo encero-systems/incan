@@ -1,10 +1,16 @@
 """Placement-neutral paths used by the shared segment-store engine."""
 
 from rust::std::cell import RefCell
+from rust::std::collections import BTreeSet
+from rust::std::fs import ReadDir, read_dir
+from rust::std::iter import Iterator
+from rust::std::ops import RangeFrom
+from rust::std::path import Path as RustPath
 from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from crate.store.segment_data import SegmentData
+from loaf.store.segment_data import SegmentData
+from loaf.store.backing import CapturedPayload, StoreBacking
 
 
 @derive(Clone)
@@ -15,21 +21,62 @@ pub model MemoryFile:
     pub generation: int
 
 
+pub model SpoolPolicy:
+    """Supply private temporary backing after an ephemeral store exhausts its owned-buffer allowance."""
+
+    pub threshold: int
+    pub write_bytes: Callable[(bytes) -> Result[MappedFile, str]]
+    pub write_segment: Callable[(SegmentData) -> Result[tuple[MappedFile, str], str]]
+
+
+pub model SpoolUsage:
+    """Cumulative owned and temporary-backed payload bytes admitted by one spool."""
+
+    pub memory_bytes: int = 0
+    pub temporary_bytes: int = 0
+    pub spilled: bool = false
+
+
 pub class StoreContext:
     """Shared placement state carried explicitly by every path instead of hidden in a captured callback."""
 
     pub files: dict[str, MemoryFile]
     pub directories: set[str]
     pub leases: dict[str, LockGuard]
+    pub child_names: BTreeSet[str] = BTreeSet.new()
     pub file_generation: int = 0
+    pub usage: SpoolUsage = SpoolUsage()
 
 
-pub type StoreContextRef = Rc[RefCell[StoreContext]]
+@derive(Clone)
+pub model StoreContextRef:
+    """Shared mutable storage with immutable placement settings."""
+
+    pub state: Rc[RefCell[StoreContext]]
+    pub spool: Option[SpoolPolicy]
+    pub write_limit: Option[int]
 
 
-pub def store_context() -> StoreContextRef:
+pub def store_context(
+    spool: Option[SpoolPolicy] = None, write_limit: Option[int] = None,
+) -> StoreContextRef:
     """Create an empty shared context; disk placements retain it only to keep one operation signature."""
-    return Rc.new(RefCell.new(StoreContext(files={}, directories=set([""]), leases={})))
+    return StoreContextRef(state=Rc.new(RefCell.new(empty_context())), spool=spool, write_limit=write_limit)
+
+
+def empty_context() -> StoreContext:
+    """Return a vacant cell value while the authoritative state is moved out."""
+    return StoreContext(files={}, directories=set([""]), leases={})
+
+
+pub def take_context(state: StoreContextRef) -> StoreContext:
+    """Move placement state out of its cell for field access."""
+    return state.state.replace(empty_context())
+
+
+pub def restore_context(state: StoreContextRef, current: StoreContext) -> None:
+    """Restore the authoritative state before returning or invoking a placement operation."""
+    _ = state.state.replace(current)
 
 
 pub model StoreIoError:
@@ -54,36 +101,44 @@ pub model StorePathStat:
         return Ok(self.length)
 
 
+pub def directory_entry_bytes(path: str) -> int:
+    """Charge the owned native name and its placement-neutral path and collection slots."""
+    return 1024 + len(path) * 8
+
+
 pub model StorePathOps:
     """The complete placement seam used by store paths and no higher-level store policy."""
 
-    pub join: (StoreContextRef, str, str) -> str
-    pub parent: (StoreContextRef, str) -> str
-    pub name: (StoreContextRef, str) -> str
-    pub exists: (StoreContextRef, str) -> bool
-    pub is_file: (StoreContextRef, str) -> bool
-    pub is_directory: (StoreContextRef, str) -> bool
-    pub is_symlink: (StoreContextRef, str) -> bool
-    pub create_directory: (StoreContextRef, str, bool, bool) -> Result[None, str]
-    pub read_all: (StoreContextRef, str) -> Result[bytes, str]
-    pub write_all: (StoreContextRef, str, bytes) -> Result[None, str]
-    pub write_segment: (StoreContextRef, str, SegmentData) -> Result[str, str]
-    pub children: (StoreContextRef, str) -> Result[list[str], str]
-    pub length: (StoreContextRef, str) -> Result[int, str]
-    pub copy: (StoreContextRef, str, str) -> Result[None, str]
-    pub set_readonly: (StoreContextRef, str, bool) -> Result[None, str]
-    pub remove: (StoreContextRef, str) -> Result[None, str]
-    pub remove_tree: (StoreContextRef, str) -> Result[None, str]
-    pub replace: (StoreContextRef, str, str) -> Result[None, str]
-    pub sync: (StoreContextRef, str) -> Result[None, str]
-    pub sync_ordered: (StoreContextRef, str) -> Result[None, str]
-    pub barrier: (StoreContextRef, str) -> Result[None, str]
-    pub map_read: (StoreContextRef, str) -> Result[MappedFile, str]
-    pub file_generation: (StoreContextRef, str) -> Result[Option[str], str]
-    pub lock_shared: (StoreContextRef, str) -> Result[LockGuard, str]
-    pub lock_exclusive: (StoreContextRef, str) -> Result[LockGuard, str]
-    pub try_lock_exclusive: (StoreContextRef, str) -> Result[Option[LockGuard], str]
-    pub digest: (StoreContextRef, str, str) -> Result[bytes, str]
+    pub join: Callable[(StoreContextRef, str, str) -> str]
+    pub parent: Callable[(StoreContextRef, str) -> str]
+    pub name: Callable[(StoreContextRef, str) -> str]
+    pub exists: Callable[(StoreContextRef, str) -> bool]
+    pub is_file: Callable[(StoreContextRef, str) -> bool]
+    pub is_directory: Callable[(StoreContextRef, str) -> bool]
+    pub is_symlink: Callable[(StoreContextRef, str) -> bool]
+    pub create_directory: Callable[(StoreContextRef, str, bool, bool) -> Result[None, str]]
+    pub read_all: Callable[(StoreContextRef, str) -> Result[bytes, str]]
+    pub write_all: Callable[(StoreContextRef, str, bytes) -> Result[None, str]]
+    pub write_segment: Callable[(StoreContextRef, str, SegmentData) -> Result[str, str]]
+    pub children: Callable[(StoreContextRef, str, int) -> Result[Option[list[str]], str]]
+    pub length: Callable[(StoreContextRef, str) -> Result[int, str]]
+    pub copy: Callable[(StoreContextRef, str, str) -> Result[None, str]]
+    pub capture_payload: Callable[(StoreContextRef, str, str, Option[int], bool) -> Result[CapturedPayload, str]]
+    pub set_readonly: Callable[(StoreContextRef, str, bool) -> Result[None, str]]
+    pub remove: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub remove_tree: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub replace: Callable[(StoreContextRef, str, str) -> Result[None, str]]
+    pub sync: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub sync_ordered: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub barrier: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub map_read: Callable[(StoreContextRef, str) -> Result[MappedFile, str]]
+    pub file_generation: Callable[(StoreContextRef, str) -> Result[Option[str], str]]
+    pub open_backing: Callable[(StoreContextRef, str) -> Result[StoreBacking, str]]
+    pub lock_shared: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
+    pub lock_exclusive: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
+    pub try_lock_exclusive: Callable[(StoreContextRef, str) -> Result[Option[LockGuard], str]]
+    pub digest: Callable[(StoreContextRef, str, str) -> Result[bytes, str]]
+    pub memory_children: bool = false
 
 
 @derive(Clone)
@@ -99,15 +154,45 @@ pub model StorePath:
     pub placement: str
     operations: StorePathOps
     context: StoreContextRef
+    pub managed_layouts: bool = false
 
     @staticmethod
     pub def create(value: str, placement: str, operations: StorePathOps, context: StoreContextRef) -> StorePath:
         """Create a path for one placement implementation."""
         return StorePath(value=value, placement=placement, operations=operations, context=context)
 
+    pub def spool_usage(self) -> Option[SpoolUsage]:
+        """Return the admission counters when this path belongs to a spool."""
+        if self.context.spool is None:
+            return None
+        current = take_context(self.context.clone())
+        usage = current.usage
+        restore_context(self.context.clone(), current)
+        return Some(usage)
+
+    pub def admits_write(self, bytes: int) -> bool:
+        """Check the encoded payload limit of one transaction, when configured."""
+        match self.context.write_limit:
+            Some(limit) => return bytes <= limit
+            None => return true
+
+    pub def stage_bytes(self, data: bytes) -> Result[MappedFile, StoreIoError]:
+        """Anchor an unpublished row using this placement's backing policy."""
+        return spool_bytes(self.context.clone(), data).map_err((detail) => self.io_error(detail))
+
     pub def at(self, value: str) -> StorePath:
         """Return another logical object in the same placement."""
-        return StorePath.create(value, self.placement, self.operations, self.context.clone())
+        return StorePath(
+            value=value, placement=self.placement, operations=self.operations,
+            context=self.context.clone(), managed_layouts=self.managed_layouts,
+        )
+
+    pub def managed(self) -> StorePath:
+        """Carry the admitted database layout policy through this placement's paths."""
+        return StorePath(
+            value=self.value, placement=self.placement, operations=self.operations,
+            context=self.context.clone(), managed_layouts=true,
+        )
 
     pub def joinpath(self, segment: str) -> StorePath:
         """Return a lexical child without querying the placement."""
@@ -168,9 +253,25 @@ pub model StorePath:
 
     pub def store_children(self) -> Result[list[StorePath], StoreIoError]:
         """Return direct child objects in placement iteration order."""
+        match self.store_children_bounded(-1)?:
+            Some(paths) => return Ok(paths)
+            None => return Err(self.io_error("unlimited directory inventory was refused"))
+
+    pub def store_children_bounded(self, maximum: int) -> Result[Option[list[StorePath]], StoreIoError]:
+        """Stop admission before a directory inventory exceeds the caller's working allowance."""
         children = self.operations.children
-        paths = children(self.context.clone(), self.value).map_err((detail) => self.io_error(detail))?
-        return Ok([self.at(path) for path in paths])
+        selected = children(self.context.clone(), self.value, maximum).map_err((detail) => self.io_error(detail))?
+        match selected:
+            Some(paths) => return Ok(Some([self.at(path) for path in paths]))
+            None => return Ok(None)
+
+    pub def store_open_children(self) -> Result[StoreDirectory, StoreIoError]:
+        """Open an inventory whose retained names do not grow with the number of entries."""
+        opened = match self.operations.memory_children:
+            true => open_memory_children(self.context.clone(), self.value)
+            false => open_disk_children(self.value)
+        children = opened.map_err((detail) => self.io_error(detail))?
+        return Ok(StoreDirectory(directory=self, children=children, context=self.context.clone()))
 
     pub def store_stat(self) -> Result[StorePathStat, StoreIoError]:
         """Read object metadata and retain only the length the substrate consumes."""
@@ -195,6 +296,16 @@ pub model StorePath:
         """Set the placement's read-only state when it has one."""
         set_readonly = self.operations.set_readonly
         return set_readonly(self.context.clone(), self.value, readonly).map_err((detail) => self.io_error(detail))
+
+    pub def store_capture_payload(
+        self, target: StorePath, length: Option[int], consumed: bool,
+    ) -> Result[CapturedPayload, StoreIoError]:
+        """Take a bounded source into a private name, moving a `consumed` one, and return its digest and generation."""
+        self.same_placement(target)?
+        capture = self.operations.capture_payload
+        return capture(self.context.clone(), self.value, target.value, length, consumed).map_err(
+            (detail) => self.io_error(detail),
+        )
 
     pub def store_unlink(self) -> Result[None, StoreIoError]:
         """Remove one placement object or symbolic link."""
@@ -233,6 +344,11 @@ pub model StorePath:
         map_read = self.operations.map_read
         return map_read(self.context.clone(), self.value).map_err((detail) => self.io_error(detail))
 
+    pub def store_open_backing(self) -> Result[StoreBacking, StoreIoError]:
+        """Observe an immutable backing and keep its identity tied to the source of any later mapping."""
+        open = self.operations.open_backing
+        return open(self.context.clone(), self.value).map_err((error) => self.io_error(error))
+
     pub def store_file_generation(self) -> Result[Option[str], StoreIoError]:
         """Observe an object's backing generation for a reuse check. An unavailable generation requires a read."""
         observe = self.operations.file_generation
@@ -267,3 +383,115 @@ pub model StorePath:
     def io_error(self, detail: str) -> StoreIoError:
         """Attach a placement failure to this logical object."""
         return StoreIoError(path=self.value, detail=detail)
+
+
+pub class StoreDirectory:
+    """A placement directory visited incrementally, allowing the caller to remove the entry it just visited."""
+
+    pub directory: StorePath
+    pub children: ChildNames
+    pub context: StoreContextRef
+
+    pub def next(mut self) -> Result[Option[StorePath], StoreIoError]:
+        """Read one direct child, preserving its placement and its directory's read errors."""
+        match self.children.next(self.context.clone()):
+            Ok(Some(path)) => return Ok(Some(self.directory.at(path)))
+            Ok(None) => return Ok(None)
+            Err(detail) => return Err(StoreIoError(path=self.directory.value, detail=detail))
+
+
+pub def spool_bytes(context: StoreContextRef, data: bytes) -> Result[MappedFile, str]:
+    """Own small payloads or write larger ones through the placement's temporary allocator."""
+    size = len(data)
+    if let Some(policy) = spill_policy(context.clone(), size):
+        write = policy.write_bytes
+        mapping = write(data)?
+        record_spool_bytes(context, size, true)
+        return Ok(mapping)
+    mapping = MappedFile.owned(data)?
+    record_spool_bytes(context, size, false)
+    return Ok(mapping)
+
+
+pub def spill_policy(context: StoreContextRef, size: int) -> Option[SpoolPolicy]:
+    """Protect already issued views by charging owned buffers until the spool changes placement."""
+    if let Some(policy) = context.spool:
+        current = take_context(context.clone())
+        spilled = current.usage.spilled or size > policy.threshold - current.usage.memory_bytes
+        restore_context(context, current)
+        if size > 0 and spilled:
+            return Some(policy)
+    return None
+
+
+pub def record_spool_bytes(context: StoreContextRef, size: int, temporary: bool) -> None:
+    """Account only backing successfully allocated, without freeing any older borrow."""
+    if context.spool is None:
+        return
+    mut current = take_context(context.clone())
+    if temporary:
+        current.usage = SpoolUsage(
+            memory_bytes=current.usage.memory_bytes, temporary_bytes=current.usage.temporary_bytes + size,
+            spilled=true,
+        )
+    else:
+        current.usage = SpoolUsage(
+            memory_bytes=current.usage.memory_bytes + size, temporary_bytes=current.usage.temporary_bytes,
+            spilled=current.usage.spilled,
+        )
+    restore_context(context, current)
+
+
+# NUL cannot be part of a path. It separates parent names and gives an inclusive range a strict successor.
+const CHILD_KEY_BOUNDARY: str = "\u{0}"
+
+
+pub class ChildNames:
+    """One host directory stream or a position in the memory placement's ordered names."""
+
+    pub disk: Option[Rc[RefCell[ReadDir]]] = None
+    pub prefix: str = ""
+    pub following: str = ""
+
+    pub def next(mut self, context: StoreContextRef) -> Result[Option[str], str]:
+        """Advance before giving the caller a name it can remove."""
+        if let Some(reader) = self.disk:
+            mut stream = reader.borrow_mut()
+            if let Some(entry) = stream.next():
+                child = entry.map_err((error) => str(error))?
+                return Ok(Some(child.path().to_string_lossy().into_owned()))
+            return Ok(None)
+        current = take_context(context.clone())
+        bounds: RangeFrom[str] = RangeFrom(start=self.following.clone())
+        mut remaining = current.child_names.range[str, RangeFrom[str]](bounds)
+        next_name = match remaining.next():
+            Some(key) => Some(str(key))
+            None => None
+        restore_context(context, current)
+        if let Some(key) = next_name:
+            if key.startswith(self.prefix):
+                self.following = key + CHILD_KEY_BOUNDARY
+                return Ok(Some(key[len(self.prefix):]))
+        return Ok(None)
+
+
+pub def open_disk_children(path: str) -> Result[ChildNames, str]:
+    """Visit direct children through the host's open directory, without retaining its past entries."""
+    reader = read_dir(RustPath.new(path)).map_err((error) => str(error))?
+    return Ok(ChildNames(disk=Some(Rc.new(RefCell.new(reader)))))
+
+
+pub def open_memory_children(context: StoreContextRef, path: str) -> Result[ChildNames, str]:
+    """Seek straight to this parent's first child in the ordered namespace."""
+    current = take_context(context.clone())
+    exists = path in current.directories
+    restore_context(context, current)
+    if not exists:
+        return Err("directory does not exist")
+    prefix = child_key(path, "")
+    return Ok(ChildNames(prefix=prefix, following=prefix))
+
+
+pub def child_key(parent: str, path: str) -> str:
+    """Group each directory's immediate names together regardless of the ordering of its descendants."""
+    return parent + CHILD_KEY_BOUNDARY + path

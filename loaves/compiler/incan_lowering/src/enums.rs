@@ -2,6 +2,7 @@
 
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{EnumDeclaration as PlanEnumDeclaration, EnumVariant, PlanType, source_span};
+use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
     ArgumentBinding, BodyIrModule, Constant, EnumDeclaration as SourceEnumDeclaration, EnumVariantTarget,
@@ -10,23 +11,28 @@ use incan_semantics_core::body_ir::{
 
 use crate::decls::{LayoutFacts, ViewLifetimeLayout, has_derive, library_enum_item, with_serde_derives};
 use crate::layout_types::native_source_type;
-use crate::native_type_identity::ConstructorIndex;
+use crate::native_type_identity::{ConstructorIndex, enum_position};
 use crate::plan_indices::plan_index;
 
 use crate::nominal_instances::nominal_symbol;
 use crate::symbols::model_symbol;
 
 /// A retained source enum, recognized before the model and scalar resolver runs.
-pub fn enum_type(declarations: &[SourceEnumDeclaration], ty: &IncanType) -> Option<PlanType> {
+pub fn enum_type(
+    constructors: &ConstructorIndex,
+    declarations: &[SourceEnumDeclaration],
+    ty: &IncanType,
+) -> Option<PlanType> {
+    let closed;
     let name = match ty {
-        IncanType::Named(name) => name.clone(),
-        IncanType::Generic { base, args } => nominal_symbol(base, args),
+        IncanType::Named(name) => name,
+        IncanType::Generic { base, args } => {
+            closed = nominal_symbol(base, args);
+            &closed
+        }
         _ => return None,
     };
-    declarations
-        .iter()
-        .position(|declaration| declaration.carrier_name() == name)
-        .map(|index| PlanType::Enum(plan_index(index), model_symbol(&name)))
+    enum_position(constructors, declarations, name).map(|index| PlanType::Enum(plan_index(index), model_symbol(name)))
 }
 
 /// Copy checked source-order variants and derives into the native declaration plan.
@@ -155,27 +161,36 @@ pub fn variant_index(
     target: &EnumVariantTarget,
     expected: &PlanType,
 ) -> Result<(usize, usize), String> {
-    for (owner, declaration) in declarations.iter().enumerate() {
-        match expected {
-            PlanType::Enum(selected, _) => {
-                if plan_index(owner) != *selected {
-                    continue;
-                }
-            }
-            _ => return Err("unsupported Body IR enum constructor destination".into()),
-        }
-        for (slot, variant) in declaration.variants.iter().enumerate() {
-            if variant.canonical != target.variant_canonical {
-                continue;
-            }
-            if target.enum_canonical.as_ref() != Some(&declaration.canonical) || target.variant_name != variant.name {
-                return Err("invalid Body IR enum constructor identity".into());
-            }
-            validate_binding(&target.binding, variant.fields.len())?;
-            return Ok((owner, slot));
-        }
+    let (owner, slot) = selected_variant(declarations, &target.variant_canonical, expected)?;
+    let declaration = &declarations[owner];
+    let variant = &declaration.variants[slot];
+    if target.enum_canonical.as_ref() != Some(&declaration.canonical) || target.variant_name != variant.name {
+        return Err("invalid Body IR enum constructor identity".into());
     }
-    Err("unsupported Body IR unretained enum constructor".into())
+    validate_binding(&target.binding, variant.fields.len())?;
+    Ok((owner, slot))
+}
+
+/// Find a canonical variant in the exact native enum selected by a checked destination.
+pub(crate) fn selected_variant(
+    declarations: &[SourceEnumDeclaration],
+    identity: &CanonicalSymbolId,
+    expected: &PlanType,
+) -> Result<(usize, usize), String> {
+    let PlanType::Enum(selected, _) = expected else {
+        return Err("unsupported Body IR enum constructor destination".into());
+    };
+    let owner = usize::try_from(*selected).map_err(|_| "unsupported Body IR enum constructor destination")?;
+    let slot = declarations
+        .get(owner)
+        .and_then(|declaration| {
+            declaration
+                .variants
+                .iter()
+                .position(|variant| variant.canonical == *identity)
+        })
+        .ok_or("unsupported Body IR unretained enum constructor")?;
+    Ok((owner, slot))
 }
 
 /// Resolve the older fieldless constructor vocabulary against the same canonical layout.

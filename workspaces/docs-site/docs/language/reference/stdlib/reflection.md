@@ -23,6 +23,29 @@ Primitive type-argument names such as `T.__class_name__()` for `T=int`, `T=float
 
 ## Types
 
+### `SignatureInfo`
+
+`value.__signature__()` returns this read-only record. The reflection types are available from `std.reflection` by explicit import.
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `parameters` | `ParameterListInfo` | A read-only sequence of `ParameterInfo` entries in caller-facing order |
+| `returns` | `TypeInfo` | Declared result type |
+| `receiver` | `Option[ReceiverInfo]` | Bound receiver and invocation access, when present |
+| `type_parameters` | `SignatureList[TypeInfo]` | The signature's type parameters in declaration order |
+| `name` | `Option[str]` | Declared name, when the signature identifies a declaration |
+| `identity` | `Option[str]` | Canonical declaration identity, when present |
+| `contract` | `Option[ContractInfo]` | Declared invocation contract, when present |
+| `doc` | `Option[DocInfo]` | Parsed declaration docstring, when present |
+
+`TypeInfo.name: FrozenStr` gives the type's display name. Each `ParameterInfo` has `name: Option[str]`, `value_type: TypeInfo`, `type_name: FrozenStr`, `kind: str`, `required: bool`, `is_mut: bool`, and `parent: Option[str]`. `kind` is one of `positional_only`, `positional_or_keyword`, `keyword_only`, `variadic_positional`, or `variadic_keyword`. A fixed parameter is required unless its declaration supports omission. A variadic parameter describes the element type. `parent` carries the signature's declaration identity when present.
+
+`ReceiverInfo` has `source: str` and `access: str`. The source is `bound` for a bound method and `value` for a callable object. The access is `read`, `mutate`, or `consume`. `ContractInfo` has `requires: FrozenList[str]` and `ensures: FrozenList[str]`.
+
+`ParameterListInfo` is `SignatureList[ParameterInfo]`. A `SignatureList[T]` supports `len(entries)`, signed integer indexing, and iteration from the first entry to the last.
+
+`DocInfo` has `summary: Option[str]` for the first paragraph, `description: Option[str]` for the remaining prose, `parameters: SignatureList[DocParameterInfo]`, and `returns: Option[DocReturnInfo]`. Each documented parameter has `name: str` and `description: str`. Documented returns have `type_name: Option[str]` and `description: str`.
+
 ### `FieldInfo`
 
 An Incan model returned in the frozen list from `__fields__()`. `std.primitives.reflection.FieldInfo` and `std.reflection.FieldInfo` name the same type. Explicit construction supplies every field below; `==` and `!=` compare all stored fields.
@@ -42,7 +65,7 @@ An Incan model returned in the frozen list from `__fields__()`. `std.primitives.
 | `default_is_empty` | `bool` | Whether the source default is a literal empty list, dictionary, tuple or set; strings, bytes, missing defaults and unevaluated expressions are false |
 | `position` | `int` | Zero-based slot before the public view removes private fields; class slots follow the checked parent-first layout |
 | `renamed_from_lifecycle` | `Option[LifecycleInfo]` | The rename block's descriptive labels; absent when no lifecycle labels are declared |
-| `extra` | `FrozenDict[FrozenStr, FrozenStr]` | Additional metadata; empty |
+| `extra` | `FrozenDict[FrozenStr, FrozenStr]` | Contains `stored_identity_absence` when a nested source declaration has no persistent owning namespace |
 
 Notes:
 
@@ -74,15 +97,15 @@ A nested model or enum uses its declaring package's persistent identity and clos
 
 Model and class values expose `__field_value__(name: str) -> Option[T]` and `__field_items__() -> list[tuple[str, T]]` directly; no `std.reflection` import is required. `T` is the common field type when all exposed fields share one type, otherwise a union of the exposed field types. These views are read-only and use the same field ordering as `__fields__()`.
 
-## Handwritten typed-value protocols
+## Typed-value protocols
 
-`std.primitives.reflection` and `std.reflection` expose the same declarations. These protocols require explicit adoption and handwritten traversal, reconstruction and shape members.
+`std.primitives.reflection` and `std.reflection` expose the same declarations. Models, enums and newtypes provide automatic traversal, shape and reconstruction when their complete stored types meet the corresponding trait bounds. A class provides its stored representation by adopting the corresponding traits and writing the members.
 
 ### `Walk` and `Reconstruct`
 
 `Walk.__walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]` visits the adopter's stored representation. Its static `__shape__() -> ShapeInfo` supplies the corresponding description without constructing a value. `Reconstruct` extends `Walk` and requires static `__reconstruct__[E, S with Source[E]](mut source: S) -> Result[Self, E]`.
 
-A handwritten reconstruction must restore complete valid state and retain the source's error context. It must not replay constructor input normalization. Handwritten reconstruction owns its validation calls.
+Reconstruction restores complete stored state and keeps the source's error context. A constrained newtype checks its restored value against its declared predicates. A newtype declaring `from_underlying` supplies a written `__reconstruct__` to provide reconstruction.
 
 ### `Walker[E]`
 
@@ -90,7 +113,7 @@ All members return `Result[None, E]` and take `mut self`. Scalar and begin/end d
 
 | Method | Parameters | Default behavior |
 | --- | --- | --- |
-| `bool`, `str`, `bytes` | `value: bool`, `value: str`, `value: bytes`, respectively | No observation |
+| `bool`, `str`, `bytes` | `value: bool`, `value: TextView`, `value: ByteView`, respectively | No observation |
 | `integer`, `unsigned`, `float` | `value: i128`, `value: u128`, `value: f64`, respectively | No observation |
 | `decimal` | `value: DecimalValue` | No observation |
 | `none` | None | No observation |
@@ -104,6 +127,8 @@ All members return `Result[None, E]` and take `mut self`. Scalar and begin/end d
 | `begin_variant` | `info: VariantInfo` | No observation |
 | `member` | `spelling: FrozenStr` | No observation |
 | `reference` | `kind: FrozenStr, identity: FrozenBytes` | No observation; never fetch the referenced value |
+
+`text_view(value: Borrowed[str]) -> Owned[TextView] from value` lends UTF-8 text. `byte_view(value: Borrowed[bytes]) -> Owned[ByteView] from value` lends bytes. `TextView.as_str()` and `ByteView.as_slice()` lend the view's remaining contents. Walker callbacks for owned and baked scalars receive these same view types.
 
 `SequenceKind` has `List`, `Set` and `Tuple` and derives `Eq`. Frozen collections use their corresponding collection kind. A reference identity is format/type-owned data; it is not constrained to the six-byte field identity width.
 
@@ -144,11 +169,24 @@ A present optional field is `Some(None)` when `V=Option[T]`; a missing field is 
 
 ### Shape carriers
 
-`ShapeInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `renamed_from: FrozenList[FrozenStr]`, `renamed_from_lifecycle: Option[LifecycleInfo]`, `spelling: FrozenStr`, `fields: FrozenList[FieldInfo]` and `variants: FrozenList[VariantInfo]`. All are supplied explicitly. Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
+| `ShapeInfo` field | Type | Contract |
+|---|---|---|
+| `name` | `FrozenStr` | Type name for diagnostics |
+| `identity` | `Option[FrozenBytes]` | Six-byte declaration identity for a stored model or enum with a canonical package identity, otherwise `None` |
+| `renamed_from` | `FrozenList[FrozenStr]` | Earlier declaration names in chronological order |
+| `renamed_from_lifecycle` | `Option[LifecycleInfo]` | Lifecycle labels attached to the declaration's rename |
+| `selector` | `Option[FrozenStr]` | Stored-type selector including any concrete type arguments, when the closed type has a persistent selector |
+| `spelling` | `Option[FrozenStr]` | Structural spelling when the type has one |
+| `fields` | `FrozenList[FieldInfo]` | Stored fields in ascending identity order |
+| `variants` | `FrozenList[VariantInfo]` | Enum variants in ascending identity order |
+| `declarations` | `FrozenList[ShapeInfo]` | Other model and enum shapes named by reachable stored selectors, once each in selector order. Entries have empty `declarations`. Defaults to an empty list |
+| `identity_absence` | `Option[FrozenStr]` | Cause of an absent selector when known. Defaults to `None` |
+
+Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
 
 `VariantInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `description: Option[FrozenStr]`, `fields: FrozenList[FieldInfo]`, `extra: FrozenDict[FrozenStr, FrozenStr]`, `renamed_from: FrozenList[FrozenStr]` and `renamed_from_lifecycle: Option[LifecycleInfo]`. All are supplied explicitly.
 
-`LifecycleInfo` has `since`, `retire_in`, `message`, `by` and `issue`, each `Option[FrozenStr]`, defaulting to None. Its derived equality compares all five fields. Field, shape and variant records use this same carrier; an explicitly empty label stays `Some("")`. These are descriptive facts, not authorization. The complete shape's closed nominal identity and its structural spelling have different meanings; neither is recovered from its display name.
+`LifecycleInfo` has `since`, `retire_in`, `message`, `by` and `issue`, each `Option[FrozenStr]`, defaulting to `None`. Its derived equality compares all five fields. Field, shape and variant records use this same carrier. An explicitly empty label stays `Some("")`.
 
 ### `DecimalValue`
 

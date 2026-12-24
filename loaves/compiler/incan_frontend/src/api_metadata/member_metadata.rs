@@ -2,13 +2,10 @@
 
 use super::{
     ApiCallableMetadata, ApiMethod, ApiProperty, CanonicalIdentityExport, CanonicalSymbolId, CheckedField,
-    CheckedMethod, CheckedProperty, CheckedTypeBound, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet,
-    ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTraitBoundInfo,
-    ImplementationTraitBoundOriginExport, ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport,
-    ImplementationTypeParamInfo, MethodAliasDecl, MethodDecl, ReceiverExport, Span, Spanned, SymbolOrigin,
-    TypeBoundExport, TypeChecker, TypeParamExport, VecDeque, Visibility, anchor, checked_api_ownership,
-    decorators_metadata, function_docstring, param_default_from_checked, params_from_checked, parse_docstring,
-    type_ref_from_resolved,
+    CheckedMethod, CheckedProperty, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet, MethodAliasDecl,
+    MethodDecl, ParameterDefaults, ReceiverExport, Span, Spanned, SymbolOrigin, TypeChecker, TypeParamExport, VecDeque,
+    Visibility, anchor, checked_api_ownership, decorators_metadata, function_docstring, param_default_from_checked,
+    parse_docstring, type_ref_from_resolved,
 };
 
 /// Project authored, aliased and compiler-generated checked methods into API metadata without losing callable facts.
@@ -19,6 +16,7 @@ pub(super) fn methods(
     checker: &TypeChecker,
     module_path: &[String],
     owner: &str,
+    defaults: ParameterDefaults,
 ) -> Vec<ApiMethod> {
     let mut checked_by_name: HashMap<&str, VecDeque<&CheckedMethod>> = HashMap::new();
     for method in checked_methods {
@@ -37,6 +35,7 @@ pub(super) fn methods(
         };
         let docstring = method.node.body.as_ref().and_then(|body| function_docstring(body));
         let mut callable = ApiCallableMetadata {
+            result_dependency: Default::default(),
             ownership: checked_api_ownership(checked.ownership.as_ref(), checker),
             name: checked.name.clone(),
             anchor: anchor(module_path, &format!("{owner}.{}", checked.name), method.span),
@@ -45,7 +44,7 @@ pub(super) fn methods(
                 crate::ast::Receiver::Immutable => ReceiverExport::Immutable,
                 crate::ast::Receiver::Mutable => ReceiverExport::Mutable,
             }),
-            params: params_from_checked(&checked.params, &checked.param_defaults),
+            params: defaults.project(&checked.params, &checked.param_defaults),
             return_type: type_ref_from_resolved(&checked.return_type),
             is_async: checked.is_async,
         };
@@ -55,6 +54,7 @@ pub(super) fn methods(
             &mut callable.return_type,
         );
         out.push(ApiMethod {
+            read_decorators: checked_method_read_decorators(checked),
             ownership: callable.ownership.clone(),
             name: callable.name.clone(),
             canonical: canonical_identity_export(checked.canonical.as_ref()),
@@ -65,12 +65,14 @@ pub(super) fn methods(
             docstring,
             decorators: decorators_metadata(&method.node.decorators, checker, Some(&callable)),
             type_params: callable.type_params,
+            owner_type_param_bounds: type_params(&checked.owner_type_param_bounds),
             receiver: callable.receiver,
             params: callable.params,
             return_type: callable.return_type,
             is_async: callable.is_async,
             has_body: checked.has_body,
             made_private: checked.made_private.as_ref().map(Into::into),
+            return_surface_type_name: checker.alias_surface_type_name(&method.node.return_type.node),
         });
     }
     for alias in ast_aliases {
@@ -87,6 +89,7 @@ pub(super) fn methods(
                 module_path,
                 owner,
                 alias.span,
+                defaults,
             ));
         }
     }
@@ -106,6 +109,7 @@ pub(super) fn methods(
             module_path,
             owner,
             identity.declaration_span,
+            defaults,
         ));
     }
     out
@@ -120,12 +124,14 @@ fn method_without_source_body(
     module_path: &[String],
     owner: &str,
     span: Span,
+    defaults: ParameterDefaults,
 ) -> ApiMethod {
     let ownership = checked_api_ownership(checked.ownership.as_ref(), checker);
-    let mut params = params_from_checked(&checked.params, &checked.param_defaults);
+    let mut params = defaults.project(&checked.params, &checked.param_defaults);
     let mut return_type = type_ref_from_resolved(&checked.return_type);
     crate::library_manifest::ownership::mark_types(ownership.as_ref(), &mut params, &mut return_type);
     ApiMethod {
+        read_decorators: checked_method_read_decorators(checked),
         ownership,
         name: checked.name.clone(),
         canonical: canonical_identity_export(checked.canonical.as_ref()),
@@ -136,6 +142,7 @@ fn method_without_source_body(
         docstring_sections: None,
         decorators: Vec::new(),
         type_params: type_params(&checked.type_params),
+        owner_type_param_bounds: type_params(&checked.owner_type_param_bounds),
         receiver: checked.receiver.map(|receiver| match receiver {
             crate::ast::Receiver::Immutable => ReceiverExport::Immutable,
             crate::ast::Receiver::Mutable => ReceiverExport::Mutable,
@@ -145,7 +152,17 @@ fn method_without_source_body(
         is_async: checked.is_async,
         has_body: checked.has_body,
         made_private: checked.made_private.as_ref().map(Into::into),
+        return_surface_type_name: None,
     }
+}
+
+/// Keep source identities when projecting a checked API for an editable module or a package.
+fn checked_method_read_decorators(checked: &CheckedMethod) -> Vec<crate::library_manifest::MethodReadDecoratorExport> {
+    checked
+        .read_decorators
+        .iter()
+        .map(|application| crate::library_manifest::MethodReadDecoratorExport::from_checked(application, None))
+        .collect()
 }
 
 /// Remove the checked method that best matches one AST method declaration.
@@ -224,56 +241,8 @@ pub(super) fn checked_method_shape_matches(
 pub(super) fn type_params(type_params: &[CheckedTypeParam]) -> Vec<TypeParamExport> {
     type_params
         .iter()
-        .map(|type_param| TypeParamExport {
-            name: type_param.name.clone(),
-            bounds: type_param.bounds.iter().map(type_bound).collect(),
-        })
+        .map(crate::library_manifest::type_param_from_checked)
         .collect()
-}
-
-/// Convert a checked trait bound into the exported API metadata representation.
-pub(super) fn type_bound(bound: &CheckedTypeBound) -> TypeBoundExport {
-    TypeBoundExport {
-        name: bound.name.clone(),
-        source_name: bound.source_name.clone(),
-        module_path: bound.module_path.clone(),
-        type_args: bound.type_args.iter().map(type_ref_from_resolved).collect(),
-        implementation_type_params: bound
-            .implementation_type_params
-            .iter()
-            .map(implementation_type_param)
-            .collect(),
-        inferred: bound.inferred,
-    }
-}
-
-/// Convert one checked implementation parameter into API manifest metadata.
-pub(super) fn implementation_type_param(type_param: &ImplementationTypeParamInfo) -> ImplementationTypeParamExport {
-    ImplementationTypeParamExport {
-        name: type_param.name.clone(),
-        bounds: type_param.bounds.iter().map(implementation_trait_bound).collect(),
-    }
-}
-
-/// Convert one checked implementation requirement into API manifest metadata.
-pub(super) fn implementation_trait_bound(bound: &ImplementationTraitBoundInfo) -> ImplementationTraitBoundExport {
-    ImplementationTraitBoundExport {
-        trait_path: bound.trait_path.clone(),
-        type_args: bound.type_args.iter().map(type_ref_from_resolved).collect(),
-        associated_types: bound
-            .associated_types
-            .iter()
-            .map(|(name, ty)| ImplementationAssociatedTypeExport {
-                name: name.clone(),
-                ty: type_ref_from_resolved(ty),
-            })
-            .collect(),
-        origin: match bound.origin {
-            ImplementationTraitBoundOriginInfo::Standard => ImplementationTraitBoundOriginExport::Standard,
-            ImplementationTraitBoundOriginInfo::RustCapability => ImplementationTraitBoundOriginExport::RustCapability,
-            ImplementationTraitBoundOriginInfo::SourceCallable => ImplementationTraitBoundOriginExport::SourceCallable,
-        },
-    }
 }
 
 /// Convert a checked field into API metadata.

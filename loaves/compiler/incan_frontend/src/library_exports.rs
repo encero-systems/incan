@@ -4,6 +4,7 @@
 //! manifest writing) can consume a stable, semantic model.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::ast::{
     AliasDecl, ClassDecl, Declaration, DictEntry, EnumDecl, Expr, FunctionDecl, ImportDecl, ImportItem, ImportKind,
@@ -13,6 +14,7 @@ use crate::ast::{
 use crate::decorator_resolution;
 use crate::diagnostics::{CompileError, errors};
 use crate::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
+use crate::ownership_metadata::StoredBorrows;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{
     BindingRegistration, CallableParam, ClassInfo, FieldInfo, FunctionInfo, ImplementationTypeParamInfo, MethodInfo,
@@ -26,6 +28,8 @@ pub(crate) mod declaration_exports;
 mod members;
 mod partials_and_defaults;
 mod public_exports;
+mod type_origins;
+pub use type_origins::{CheckedTypeOriginPool, CheckedTypeOrigins};
 
 pub(crate) use declaration_exports::checked_function_export;
 #[cfg(test)]
@@ -46,7 +50,9 @@ use partials_and_defaults::checked_preset_value;
 use partials_and_defaults::{checked_param_default, checked_partial_export};
 #[cfg(test)]
 use public_exports::checked_projected_function_export;
-pub use public_exports::{collect_checked_made_private_types, collect_checked_public_exports};
+pub use public_exports::{
+    collect_checked_made_private_types, collect_checked_public_exports, collect_checked_public_exports_with_origin_pool,
+};
 
 /// Retain feature requirements for public names before projection removes inactive declarations. These records
 /// explain an unavailable export; they grant no declaration identity or executable body to an inactive item.
@@ -295,6 +301,8 @@ pub struct CheckedProperty {
 
 #[derive(Debug, Clone)]
 pub struct CheckedMethod {
+    /// Checked read-time decorator applications for consumers of this declaration.
+    pub(crate) read_decorators: Vec<crate::typechecker::MethodReadDecorator>,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     pub ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub name: String,
@@ -303,6 +311,8 @@ pub struct CheckedMethod {
     pub visibility: crate::ast::Visibility,
     pub alias_of: Option<String>,
     pub type_params: Vec<CheckedTypeParam>,
+    /// Bounds required by this default on the enclosing trait's binders.
+    pub owner_type_param_bounds: Vec<CheckedTypeParam>,
     pub receiver: Option<crate::ast::Receiver>,
     pub params: Vec<CallableParam>,
     pub param_defaults: Vec<Option<CheckedParamDefault>>,
@@ -316,6 +326,8 @@ pub struct CheckedMethod {
 /// facts so a private codec can reject a lossy public-contract projection before publishing a reusable header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedFunctionExport {
+    /// Checked input dependency of a returned callable.
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     pub ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub name: String,
@@ -327,6 +339,7 @@ pub struct CheckedFunctionExport {
     pub is_async: bool,
 }
 
+/// The checked declaration and module bindings behind a public export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedExportIdentity {
     /// Provider-local declaration path that owns the semantic identity being exported.
@@ -337,9 +350,8 @@ pub struct CheckedExportIdentity {
     pub canonical: Option<CanonicalSymbolId>,
     /// The declaring checker's source signature for this exact callable.
     pub source_signature: Option<incan_semantics_core::stable_identity::DeclarationSignature>,
-    /// Checked foreign nominal bindings available while this export was projected; only referenced type leaves
-    /// are serialized, so unrelated implementation imports do not become artifact metadata.
-    pub type_origins: std::collections::BTreeMap<String, crate::library_manifest::NominalTypeOriginExport>,
+    /// The checked module's accepted foreign origins, with immutable rows shared across its publication's modules.
+    pub type_origins: Arc<CheckedTypeOrigins>,
 }
 
 impl CheckedExportIdentity {
@@ -530,6 +542,13 @@ pub struct CheckedModelExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: Vec<CheckedField>,
     pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
@@ -544,6 +563,13 @@ pub struct CheckedClassExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: Vec<CheckedField>,
     pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
@@ -585,6 +611,13 @@ pub struct CheckedEnumExport {
     pub variant_aliases: Vec<CheckedEnumVariantAlias>,
     pub methods: Vec<CheckedMethod>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -595,10 +628,15 @@ pub struct CheckedNewtypeExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    pub automatic_derives_listed: bool,
     pub is_rusttype: bool,
     pub underlying: ResolvedType,
     pub checked_constructor: Option<String>,
@@ -681,15 +719,8 @@ impl CheckedNamedExport {
     /// avoids relabeling a renamed declaration as a direct export whose public name no longer matches its canonical
     /// declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the name is
     /// adopted without one, and with no candidate at all the renamed provider identity stands.
-    pub fn projected_through_reexport(
-        &self,
-        exported_name: &str,
-        entrypoint_exports: Option<&HashMap<String, Vec<CheckedNamedExport>>>,
-    ) -> Self {
+    pub fn projected_through_reexport(&self, exported_name: &str, candidates: &[&CheckedNamedExport]) -> Self {
         let mut projected = self.renamed(exported_name);
-        let Some(candidates) = entrypoint_exports.and_then(|exports| exports.get(exported_name)) else {
-            return projected;
-        };
         let checked_projection = candidates
             .iter()
             .find(|candidate| candidate.identity.canonical == self.identity.canonical)
@@ -701,11 +732,14 @@ impl CheckedNamedExport {
     }
 }
 
-/// Group checked exports by public source name while preserving same-name function overload entries.
-pub fn checked_exports_by_name(exports: Vec<CheckedNamedExport>) -> HashMap<String, Vec<CheckedNamedExport>> {
-    let mut grouped: HashMap<String, Vec<CheckedNamedExport>> = HashMap::new();
+/// Name index borrowing a module's checked exports in their original overload order.
+pub type CheckedExportsByName<'a> = HashMap<&'a str, Vec<&'a CheckedNamedExport>>;
+
+/// Group references by public source name so lookup and manifest publication use the same checked values.
+pub fn checked_exports_by_name(exports: &[CheckedNamedExport]) -> CheckedExportsByName<'_> {
+    let mut grouped = CheckedExportsByName::new();
     for export in exports {
-        grouped.entry(export.name.clone()).or_default().push(export);
+        grouped.entry(&export.name).or_default().push(export);
     }
     grouped
 }

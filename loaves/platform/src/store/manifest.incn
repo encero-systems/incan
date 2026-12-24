@@ -1,10 +1,18 @@
 """Names and view keys for the disk store's committed manifests."""
 
-from crate.store.files import StoreError, failure
-from crate.store.failure_kind import StoreFailure
-from crate.store.path import StorePath as Path
+from rust::std::rc import Rc
+from std.primitives.views import MappedView
+from std.primitives.hex import hexlify
+from loaf.store import Snapshot, ViewRoot
+from loaf.store.files import StoreError, decode_text, failure, natural, unreadable_failure
+from loaf.store.history_state import ViewHistory, add_history_line
+from loaf.store.history_manifest import managed_document, managed_publication_link, open_managed_document
+from loaf.store.index import view_digest
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.path import StorePath as Path
 
 pub const MANIFEST_SCHEMA: str = "incan.segment-manifest/3"
+pub const MANAGED_MANIFEST_SCHEMA: str = "incan.segment-manifest/4"
 # Where the view key and its index root sit in a manifest line `view KEY ROOT`.
 pub const VIEW_KEY_WORD: int = 1
 pub const VIEW_ROOT_WORD: int = 2
@@ -25,3 +33,160 @@ pub def check_view_key(name: str) -> Result[None, StoreError]:
                 failure(StoreFailure.Format, name, "view key contains a manifest delimiter or control character"),
             )
     return Ok(None)
+
+
+pub model PublicationLink:
+    """The authenticated ancestry and transaction fields in a published manifest."""
+
+    pub transaction: str
+    pub parent_generation: int
+    pub parent_digest: str
+
+
+pub def publication_link(root: Path, generation: int, digest: str) -> Result[Option[PublicationLink], StoreError]:
+    """Read outcome evidence for an exact manifest, returning None when it has been reclaimed."""
+    path = manifest_path(root, generation, digest)
+    if not path.exists():
+        return Ok(None)
+    image = manifest_extent(root, generation, digest)?
+    if typed_manifest(image):
+        return Ok(Some(managed_publication_link(image, generation, digest)?))
+    lines = legacy_manifest_lines(image, generation, path)?
+    parent = lines[2].split(" ")
+    transaction = lines[3].split(" ")
+    if len(parent) != 3 or parent[0] != "parent" or len(transaction) != 2 or transaction[0] != "transaction":
+        return Err(failure(StoreFailure.Integrity, path.value, "malformed publication ancestry"))
+    if let Some(previous) = natural(parent[1]):
+        if previous == generation - 1 and (previous == 0 or len(parent[2]) == 64):
+            return Ok(Some(PublicationLink(
+                transaction=transaction[1], parent_generation=previous, parent_digest=parent[2],
+            )))
+    return Err(failure(StoreFailure.Integrity, path.value, "malformed publication parent"))
+
+
+pub def manifest_document(
+    latest: Snapshot, views: list[ViewRoot], histories: Borrowed[dict[str, ViewHistory]], transaction: str,
+) -> Result[bytes, StoreError]:
+    """Write managed views through the typed manifest, preserving the plain unmanaged wire format."""
+    if latest.root.managed_layouts or len(histories) > 0:
+        return managed_document(latest, views, histories, transaction)
+    following = latest.generation + 1
+    mut lines = [MANIFEST_SCHEMA, f"generation {following}", f"parent {latest.generation} {latest.digest}"]
+    lines.append(f"transaction {transaction}")
+    for entry in views:
+        if entry.root == "":
+            lines.append(f"view {entry.view}")
+        else:
+            lines.append(f"view {entry.view} {entry.root}")
+    return Ok(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def manifest_extent(root: Path, generation: int, digest: str) -> Result[MappedView, StoreError]:
+    """Admit one immutable backing before either manifest reader opens its fields."""
+    path = manifest_path(root, generation, digest)
+    mapping = path.store_map_read().map_err((error) => unreadable_failure(path, error))?
+    if let Some(view) = mapping.view(0, mapping.len()):
+        if hexlify(view_digest(view)) == digest:
+            return Ok(view)
+    return Err(failure(StoreFailure.Integrity, path.value, "manifest does not match its committed digest"))
+
+
+def typed_manifest(image: MappedView) -> bool:
+    """Distinguish typed managed manifests from the retained positional formats."""
+    if let Some(magic) = image.slice(0, 4):
+        return magic.to_bytes() == b"CRMB"
+    return false
+
+
+def legacy_manifest_lines(data: MappedView, generation: int, path: Path) -> Result[list[str], StoreError]:
+    """Check the common historical header before interpreting its line-oriented fields."""
+    match decode_text(data.to_bytes()):
+        None => return Err(failure(StoreFailure.Integrity, path.value, "manifest is not text"))
+        Some(text) =>
+            lines = text.strip().split("\n")
+            if (
+                len(lines) < 4 or (lines[0] != MANIFEST_SCHEMA and lines[0] != MANAGED_MANIFEST_SCHEMA)
+                or lines[1] != f"generation {generation}"
+            ):
+                return Err(failure(StoreFailure.Integrity, path.value, "malformed manifest"))
+            return Ok(lines)
+
+
+pub model ManifestProof:
+    """The immutable inventory selected at one authenticated store coordinate."""
+
+    root: Path
+    generation: int
+    digest: str
+    views: Rc[list[ViewRoot]]
+    layout_protocol: int
+
+    @staticmethod
+    pub def for_selected(snapshot: Snapshot) -> ManifestProof:
+        """Share the checked inventory without inheriting any individual root lease."""
+        return ManifestProof(
+            root=snapshot.root, generation=snapshot.generation, digest=snapshot.digest, views=snapshot.views,
+            layout_protocol=snapshot.layout_protocol,
+        )
+
+    pub def names(self, snapshot: Snapshot) -> bool:
+        """Check that the requested root belongs to this exact authenticated generation and placement."""
+        if (
+            self.root.placement != snapshot.root.placement
+            or self.root.value != snapshot.root.value
+            or self.root.managed_layouts != snapshot.root.managed_layouts
+            or self.generation != snapshot.generation
+            or self.digest != snapshot.digest
+            or self.layout_protocol != snapshot.layout_protocol
+        ):
+            return false
+        for entry in self.views.as_ref():
+            if entry.view == snapshot.view:
+                return entry.root == snapshot.index
+        return snapshot.index == ""
+
+
+pub def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+    """Read, check and decode one committed generation's manifest."""
+    path = manifest_path(root, generation, digest)
+    image = manifest_extent(root, generation, digest)?
+    if typed_manifest(image):
+        return open_managed_document(root, image, generation, digest, view)
+    lines = legacy_manifest_lines(image, generation, path)?
+    mut views: list[ViewRoot] = []
+    mut histories: dict[str, ViewHistory] = {}
+    mut index = ""
+    for line in lines[4:]:
+        fields = line.split(" ")
+        if len(fields) == 2 and fields[0] == "segment":
+            # A manifest written before segments were named only by the indexes still lists them; its views'
+            # indexes name the same segments.
+            continue
+        elif len(fields) == 3 and fields[0] == "view":
+            check_view_key(fields[VIEW_KEY_WORD])?
+            views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=fields[VIEW_ROOT_WORD]))
+            if fields[VIEW_KEY_WORD] == view:
+                index = fields[VIEW_ROOT_WORD]
+        elif len(fields) == 2 and fields[0] == "view":
+            check_view_key(fields[VIEW_KEY_WORD])?
+            views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
+        elif lines[0] == MANAGED_MANIFEST_SCHEMA and fields[0] in ["history", "revision", "revision-age"]:
+            add_history_line(histories, fields, generation)?
+        else:
+            return Err(failure(StoreFailure.Integrity, path.value, f"malformed manifest line {line}"))
+    if len(histories) > 0:
+        view_names = set([item.view for item in views])
+        for name in histories:
+            if name not in view_names:
+                return Err(failure(StoreFailure.Integrity, path.value, "history has no corresponding view"))
+    return Ok(
+        Snapshot(
+            root=root,
+            generation=generation,
+            digest=digest,
+            view=view,
+            index=index,
+            views=Rc.new(views),
+            histories=Rc.new(histories),
+        ),
+    )

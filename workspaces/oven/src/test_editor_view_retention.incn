@@ -53,11 +53,13 @@ pub def test_editors_inherit_current_units_and_retire_their_own_records() -> Res
     assert store_result(get(captured, "editor capture"))? is not None
     assert store_result(get(store_result(snapshot(store, HOME_VIEW))?, "editor capture"))? is None
 
-    # 3. The next collection records retirement and releases the editor's only payload.
+    # 3. The next collection retires the editor's view and releases its only payload.
     drop(owner)
     _ = collect(store, 0)?
     assert not has_unit(store, editor, authored)?
     assert not authored_payload.is_file()
+    retired = store_result(snapshot(store, "incan.editor-retirements/1"))?
+    assert retired.index == "", "collection retained a retirement record after dropping the editor view"
     assert has_unit(store, HOME_VIEW, current)?
     assert current_payload.is_file()
     return Ok(None)

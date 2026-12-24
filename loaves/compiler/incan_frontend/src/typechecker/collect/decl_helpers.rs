@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{FieldDecl, Ident, MethodAliasDecl, MethodDecl, ParamKind, PropertyDecl, Spanned, Type, TypeParam};
-use crate::symbols::{CallableParam, FieldInfo, MethodInfo, MethodScope, PropertyInfo, ResolvedType, TypeBoundInfo};
+use crate::symbols::{
+    CallableParam, FieldInfo, MethodInfo, MethodScope, PropertyInfo, ResolvedType, ScopeKind, TypeBoundInfo,
+};
 use crate::typechecker::{BodyIrPropertyBindingInfo, FunctionBindingInfo, TypeChecker};
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
@@ -188,7 +190,7 @@ pub(super) fn resolve_declared_type(
     owner_self_ty: Option<&ResolvedType>,
 ) -> ResolvedType {
     let resolved = checker.resolve_type_checked(ty);
-    let resolved = shadow_declared_type_params(resolved, type_param_names);
+    let owner_name = owner_name.filter(|name| !type_param_names.contains(*name));
     resolve_owner_self_reference(resolved, owner_name, owner_self_ty)
 }
 
@@ -263,6 +265,7 @@ fn method_info_from_decl(
             let ty = resolve_declared_type(checker, &annotation, &active_type_params, owner_name, owner_self_ty);
             let ty = checker.canonical_borrow_type(ty, explicit_borrows);
             let is_mut = checker.def_param_shows_changes_to_caller(&p.node, &ty);
+            let ty = checker.callable_value_annotation(ty, &annotation.node, p.node.is_mut);
             CallableParam::named_with_default(p.node.name.clone(), ty, p.node.kind, p.node.default.is_some())
                 .with_mut(is_mut)
                 .with_surface_type_name(surface_type_name)
@@ -288,6 +291,7 @@ fn method_info_from_decl(
             .member_declaration_identity(&method.node.name, SemanticSourceTargetKind::Method, method.span);
     checker.record_caller_visible_mut_params(Some(&identity), &method.node.params, &params);
     MethodInfo {
+        read_decorators: Vec::new(),
         identity: Some(identity),
         scope: MethodScope::written(method.node.visibility, members_type_private),
         owner: owner_name.map(str::to_string),
@@ -320,17 +324,20 @@ pub(super) fn collect_method_overloads(
         if !checker.member_binding_is_active(method.span) {
             continue;
         }
-        overloads
-            .entry(method.node.name.clone())
-            .or_default()
-            .push(method_info_from_decl(
+        let scope = ScopeKind::Method {
+            receiver: method.node.receiver,
+        };
+        let info = checker.with_signature_binders(scope, &method.node.type_params, |checker| {
+            method_info_from_decl(
                 method,
                 checker,
                 owner_name,
                 owner_type_params,
                 owner_self_ty.as_ref(),
                 members_type_private,
-            ));
+            )
+        });
+        overloads.entry(method.node.name.clone()).or_default().push(info);
     }
     overloads
 }
@@ -422,21 +429,29 @@ pub(super) fn collect_fields(
     active_fields
         .into_iter()
         .map(|f| {
-            let ty = resolve_declared_type(
+            let mut ty = resolve_declared_type(
                 checker,
                 &f.node.ty,
                 &active_type_params,
                 Some(owner),
                 Some(&owner_self_ty),
             );
+            let identity =
+                checker
+                    .symbols
+                    .member_declaration_identity(&f.node.name, SemanticSourceTargetKind::Field, f.span);
+            if checker.is_callable_view_annotation(&f.node.ty.node) {
+                ty = checker.callable_value_annotation(ty, &f.node.ty.node, false);
+                checker
+                    .type_info
+                    .declarations
+                    .callable_view_fields
+                    .insert(identity.clone());
+            }
             (
                 f.node.name.clone(),
                 FieldInfo {
-                    identity: Some(checker.symbols.member_declaration_identity(
-                        &f.node.name,
-                        SemanticSourceTargetKind::Field,
-                        f.span,
-                    )),
+                    identity: Some(identity),
                     record_identity: crate::symbols::field_record_identity(&f.node),
                     record_canonical: crate::symbols::field_record_canonical(&f.node),
                     renamed_from: crate::symbols::field_renamed_from(&f.node),
@@ -570,6 +585,7 @@ pub(super) fn inject_validate_methods(
         overloads,
         incan_lang::lang::conventions::NEW_METHOD,
         MethodInfo {
+            read_decorators: Vec::new(),
             identity: Some(identity.clone()),
             scope: MethodScope::Public,
             owner: None,

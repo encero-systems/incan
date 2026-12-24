@@ -1,18 +1,18 @@
 """Compilation identity keeps publication versions and documentation outside a checked library's meaning."""
 
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from publication import publish_binary
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue
 from scratch import scratch_directory
-from files import json_text, read_json
-from json_fields import required_text
+from files import read_bytes
 from lowering_record_fixtures import stop_example_engine
 from pub::incan_platform.error_text import io_result
 from observation import file_digest
 from unit import UnitDescription
-from unit_publication import LOAF_FACTS_SCHEMA, facts_path, record_payload
+from unit_publication import facts_path, record_payload
 from unit_freshness import fingerprint
 from freshness_fixtures import fixture, unit_key, write
 
@@ -38,10 +38,10 @@ def compare_published_versions(binary: str, root: Path, store: Path) -> Result[N
     )?
     before = published_version(binary, root, store, "0.1.0")?
     after = published_version(binary, root, store, "0.2.0")?
-    before_semantic = required_text(before, "semantic_facts")?
-    after_semantic = required_text(after, "semantic_facts")?
-    before_content = required_text(before, "record_content")?
-    after_content = required_text(after, "record_content")?
+    before_semantic = before.semantic_facts
+    after_semantic = after.semantic_facts
+    before_content = before.record_content
+    after_content = after.record_content
     if before_semantic != after_semantic or before_content == after_content:
         return Err(
             f"version-only bake: semantic {before_semantic} -> {after_semantic}; "
@@ -50,7 +50,7 @@ def compare_published_versions(binary: str, root: Path, store: Path) -> Result[N
     return Ok(None)
 
 
-def published_version(binary: str, root: Path, store: Path, version: str) -> Result[JsonValue, str]:
+def published_version(binary: str, root: Path, store: Path, version: str) -> Result[FactSetReceipt, str]:
     """Select this publication version through the release build and read its actual facts sidecar."""
     write(root.joinpath("loaf.toml"), f"[project]\nname = \"priced\"\nversion = \"{version}\"\n")?
     mut command = Command.new(binary)
@@ -60,7 +60,7 @@ def published_version(binary: str, root: Path, store: Path, version: str) -> Res
     if not outcome.status.success():
         return Err(from_utf8(outcome.stderr).map_err((error) => str(error))?)
     facts = root.joinpath("target/incan/loaves/priced/release/priced.incnfacts")
-    return read_json(facts)
+    return FactSetReceipt.decode(read_bytes(facts)?)
 
 
 pub def test_a_documentation_edit_in_a_dependency_keeps_its_consumers_identities() -> Result[None, str]:
@@ -100,11 +100,12 @@ def library_consumer(program: UnitDescription) -> UnitDescription:
 def publish(manifest: Path, text: str, producer: str, facts: str) -> Result[None, str]:
     """Write a manifest and the compiler's semantic facts for its exact bytes, then record its publication."""
     write(manifest, text)?
-    schema = JsonValue.string(LOAF_FACTS_SCHEMA)
-    digest = JsonValue.string(file_digest(manifest)?)
-    semantic = JsonValue.string(fingerprint([facts])?)
-    document = JsonValue.object({"schema": schema, "manifest_digest": digest, "semantic_facts": semantic})
-    write(facts_path(manifest), json_text(document)?)?
+    digest = file_digest(manifest)?
+    receipt = FactSetReceipt(
+        manifest_digest=digest, semantic_facts=fingerprint([facts])?,
+        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
+    )
+    publish_binary(facts_path(manifest), receipt.encode()?)?
     return record_payload(manifest, fingerprint([producer])?)
 
 

@@ -129,3 +129,32 @@ fn an_append_refuses_a_binding_a_view_holds() -> Result<(), Box<dyn std::error::
     );
     Ok(())
 }
+
+/// A checked builtin store moves a clonable owner whose last direct use is the append. A later view use causes a
+/// conflict, and a later direct owner use can still request independent storage.
+#[test]
+fn a_cloneable_append_checks_the_views_of_the_owner_it_would_move() -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = "model Item:\n    name: str\n\ndef peek(v: Item) -> int:\n    return 1\n\ndef main() -> None:\n    mut items: list[Item] = []\n    x = Item(name=\"c\")\n    v: Borrowed[Item] = x\n";
+    let blocked = format!("{prefix}    items.append(x)\n    println(peek(v))\n    println(len(items))\n");
+    let mut checker = TypeChecker::new();
+    let errors = checker
+        .check_test_program(&program(&blocked)?)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        errors.iter().any(|error| {
+            error.stable_code() == Some("INCAN-T0126") && error.message.contains("Moving this value conflicts")
+        }),
+        "{errors:?}"
+    );
+    for suffix in [
+        "    println(peek(v))\n    items.append(x)\n    println(len(items))\n",
+        "    items.append(x)\n    println(peek(v))\n    println(peek(x))\n",
+    ] {
+        let source = format!("{prefix}{suffix}");
+        let mut checker = TypeChecker::new();
+        let errors = checker.check_test_program(&program(&source)?).err().unwrap_or_default();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    Ok(())
+}

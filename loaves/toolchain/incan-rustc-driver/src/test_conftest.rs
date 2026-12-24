@@ -6,61 +6,116 @@
 //! after its own, with every shadowed fixture blanked and every import the file or a nearer conftest already makes
 //! blanked too, so plain, `yield` and async shared fixtures are ordinary declarations beside the tests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use incan_driver::session::CompilationSession;
-use incan_driver::testing::discovery::{CollectionEvalContext, discover_tests_and_fixtures_with_context};
+use incan_driver::testing::discovery::{CollectionEvalContext, discover_tests_in_program};
 use incan_driver::testing::types::{DiscoveryResult, FixtureInfo};
-use incan_frontend::ast::Declaration;
+use incan_frontend::ast::{Declaration, Program};
 use incan_frontend::decorator_resolution::collect_declaration_import_aliases;
+
+/// The directories that can supply conftests, starting at the test file and ending at its nearest tests root.
+pub(crate) fn fixture_directories(test_file: &Path) -> impl Iterator<Item = &Path> {
+    let parents = test_file.ancestors().skip(1);
+    let root = parents
+        .clone()
+        .find(|directory| directory.file_name().is_some_and(|name| name == "tests"));
+    parents.take_while(move |directory| root.is_some_and(|tests| directory.starts_with(tests)))
+}
+
+/// The fixture source slot whose presence controls discovery in this directory.
+pub(crate) fn fixture_source(directory: &Path) -> PathBuf {
+    directory.join("conftest.incn")
+}
 
 /// One `conftest.incn` a test file receives fixtures from, and the fixtures it declares.
 pub(crate) struct Conftest {
     pub(crate) path: PathBuf,
     pub(crate) discovery: DiscoveryResult,
+    pub(crate) authored: Arc<ConftestSource>,
 }
 
-impl Conftest {
+/// One parsed observation shared by every conftest alias and test file in this unit.
+pub(crate) struct ConftestSource {
+    pub(crate) text: String,
+    pub(crate) program: Program,
+}
+
+/// Memoize source observations and directory-local fixture discovery for one test unit.
+#[derive(Default)]
+pub(crate) struct ConftestCensus {
+    directories: HashMap<PathBuf, Option<Arc<Conftest>>>,
+    sources: HashMap<PathBuf, Arc<ConftestSource>>,
+}
+
+impl ConftestCensus {
     /// The conftests of `test_file`, nearest first: its own directory's, then each parent's up to the nearest `tests`
     /// directory above it. Each is collected seeing its parents' fixtures, which it may depend on.
     pub(crate) fn chain(
+        &mut self,
         test_file: &Path,
         context: &CollectionEvalContext,
         session: &CompilationSession,
-    ) -> Result<Vec<Self>, String> {
-        let Some(root) = test_file
-            .ancestors()
-            .skip(1)
-            .find(|directory| directory.file_name().and_then(|name| name.to_str()) == Some("tests"))
-        else {
-            return Ok(Vec::new());
-        };
-        let directories: Vec<&Path> = test_file
-            .ancestors()
-            .skip(1)
-            .take_while(|directory| directory.starts_with(root))
-            .collect();
+    ) -> Result<Vec<Arc<Conftest>>, String> {
+        let directories: Vec<&Path> = fixture_directories(test_file).collect();
         let mut chain = Vec::new();
-        let mut visible: Vec<String> = Vec::new();
         for directory in directories.iter().rev() {
-            let path = directory.join("conftest.incn");
-            if !path.is_file() {
-                continue;
+            if !self.directories.contains_key(*directory) {
+                let discovered = self.discover(directory, &chain, context, session)?;
+                self.directories.insert(directory.to_path_buf(), discovered);
             }
-            let path = path
-                .canonicalize()
-                .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
-            let discovery = discover_tests_and_fixtures_with_context(&path, &visible, &[], &[], context, session)?;
-            visible.extend(discovery.fixtures.iter().map(|fixture| fixture.name.clone()));
-            chain.push(Self { path, discovery });
+            if let Some(Some(conftest)) = self.directories.get(*directory) {
+                chain.push(Arc::clone(conftest));
+            }
         }
         chain.reverse();
         Ok(chain)
     }
 
+    /// Discover a directory's fixtures against its real inherited chain, borrowing the canonical syntax observation.
+    fn discover(
+        &mut self,
+        directory: &Path,
+        inherited: &[Arc<Conftest>],
+        context: &CollectionEvalContext,
+        session: &CompilationSession,
+    ) -> Result<Option<Arc<Conftest>>, String> {
+        let path = fixture_source(directory);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
+        let authored = match self.sources.get(&path) {
+            Some(source) => Arc::clone(source),
+            None => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+                let program = session
+                    .parse_source(&path, &text, false)
+                    .map_err(|errors| format!("cannot parse {}: {errors:?}", path.display()))?;
+                let source = Arc::new(ConftestSource { text, program });
+                self.sources.insert(path.clone(), Arc::clone(&source));
+                source
+            }
+        };
+        let visible = Conftest::names(inherited);
+        let discovery = discover_tests_in_program(&path, &authored.program, &visible, &[], &[], context, session)
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Arc::new(Conftest {
+            path,
+            discovery,
+            authored,
+        })))
+    }
+}
+
+impl Conftest {
     /// Every fixture name a chain offers a test file.
-    pub(crate) fn names(chain: &[Self]) -> Vec<String> {
+    pub(crate) fn names(chain: &[Arc<Self>]) -> Vec<String> {
         chain
             .iter()
             .flat_map(|conftest| conftest.discovery.fixtures.iter().map(|fixture| fixture.name.clone()))
@@ -68,28 +123,25 @@ impl Conftest {
     }
 }
 
-/// A chain's text to append to a test file, and the shared fixtures it keeps, nearest conftest first.
+/// A chain's text to append to a test file, and indexes of the shared fixtures it keeps, nearest conftest first.
+/// The indexes let the draft retain the original conftests without copying their fixture metadata.
 ///
 /// 1. A fixture the test file or a nearer conftest declares shadows a farther one's: the farther one is blanked.
 /// 2. An import whose every name is already imported, by the test file or a nearer conftest, and a conftest's module
 ///    docstring are blanked.
 /// 3. Every other line is kept, so a shared fixture still sees its own conftest's imports and helpers.
-pub(crate) fn appended<'a>(
-    chain: &'a [Conftest],
+pub(crate) fn appended(
+    chain: &[Arc<Conftest>],
     own_fixtures: &[FixtureInfo],
     own_imports: HashSet<String>,
-    session: &CompilationSession,
-) -> Result<(String, Vec<&'a FixtureInfo>), String> {
+) -> (String, Vec<(usize, usize)>) {
     let mut declared: HashSet<String> = own_fixtures.iter().map(|fixture| fixture.name.clone()).collect();
     let mut imported = own_imports;
     let mut text = String::new();
     let mut kept = Vec::new();
-    for conftest in chain {
-        let source = std::fs::read_to_string(&conftest.path)
-            .map_err(|error| format!("cannot read {}: {error}", conftest.path.display()))?;
-        let program = session
-            .parse_source(&conftest.path, &source, false)
-            .map_err(|errors| format!("cannot parse {}: {errors:?}", conftest.path.display()))?;
+    for (layer, conftest) in chain.iter().enumerate() {
+        let source = &conftest.authored.text;
+        let program = &conftest.authored.program;
         let mut regions = Vec::new();
         for declaration in &program.declarations {
             match &declaration.node {
@@ -102,7 +154,7 @@ pub(crate) fn appended<'a>(
                             .iter()
                             .any(|fixture| fixture.name == function.name) =>
                 {
-                    regions.push(crate::test_entries::declaration_region(&source, declaration, function));
+                    regions.push(crate::test_entries::declaration_region(source, declaration, function));
                 }
                 // A conftest's module docstring belongs at the top of its own file only.
                 Declaration::Docstring(_) => regions.push((declaration.span.start, declaration.span.end)),
@@ -117,14 +169,72 @@ pub(crate) fn appended<'a>(
                 _ => {}
             }
         }
-        for fixture in &conftest.discovery.fixtures {
+        for (index, fixture) in conftest.discovery.fixtures.iter().enumerate() {
             if declared.insert(fixture.name.clone()) {
-                kept.push(fixture);
+                kept.push((layer, index));
             }
         }
         // 3. The rest of the conftest, after the file and any nearer conftest.
         text.push_str("\n\n");
-        text.push_str(&crate::test_entries::blank(&source, &regions));
+        text.push_str(&crate::test_entries::blank(source, &regions));
     }
-    Ok((text, kept))
+    (text, kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, CollectionEvalContext, CompilationSession, ConftestCensus};
+    use crate::test_unit::TestDraft;
+    use incan_driver::unit::{UNIT_DESCRIPTION_SCHEMA, UnitDescription};
+    use std::fs;
+
+    /// One draft keeps its test and conftest observations while later reads see their edits.
+    #[test]
+    fn test_conftest_census_pins_one_observation_per_unit() -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let tests = project.path().join("tests");
+        fs::create_dir(&tests)?;
+        let file = tests.join("conftest.incn");
+        fs::write(&file, "def helper() -> int:\n    return 7\n")?;
+        let first = tests.join("test_first.incn");
+        let second = tests.join("test_second.incn");
+        fs::write(&first, "def test_first() -> None:\n    pass\n")?;
+        let unit: UnitDescription = serde_json::from_value(serde_json::json!({
+            "schema": UNIT_DESCRIPTION_SCHEMA,
+            "source": first,
+            "project_root": project.path(),
+            "source_root": tests,
+            "package": "fixture_census",
+            "version": "0.1.0",
+            "profile": "debug",
+            "declared_features": [],
+            "active_features": [],
+            "loaves": [],
+            "rust_crates": [],
+            "contract_models": [],
+            "c_headers": [],
+            "externs": [],
+            "search": [],
+            "rust_abi": [],
+        }))?;
+        let session = CompilationSession::for_formatting(&unit)?;
+        let context = CollectionEvalContext::default();
+        let mut census = ConftestCensus::default();
+        let original = census.chain(&first, &context, &session)?;
+        let draft = TestDraft::parse([&first], &session)?;
+        fs::write(&file, "def helper(")?;
+        fs::write(&first, "def test_first(")?;
+        let retained = census.chain(&second, &context, &session)?;
+        let ([original], [retained]) = (original.as_slice(), retained.as_slice()) else {
+            return Err("the test files must share one conftest".into());
+        };
+        assert!(Arc::ptr_eq(original, retained));
+        assert!(ConftestCensus::default().chain(&second, &context, &session).is_err());
+        let staged = draft.stage(project.path())?;
+        let [test] = staged.tests.as_slice() else {
+            return Err("the staged draft must retain the original test".into());
+        };
+        assert_eq!(test.name, "test_first");
+        Ok(())
+    }
 }

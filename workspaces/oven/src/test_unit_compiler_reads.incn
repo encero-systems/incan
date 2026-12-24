@@ -1,0 +1,85 @@
+"""Compiler input selection for governed test units."""
+
+from compiler_facts import SIGNATURE_CELLS
+from std.fs import Path
+from files import make_directory, write
+from pub::incan_platform.error_text import io_result
+from pub::incan_mir_plan import LoweringEvent, encode_lowering_event
+from macro_compiler_support import selected_reads
+from scratch import scratch_directory
+from toolchain import load_toolchain
+from unit import UnitDescription
+from unit_compiler_reads import unit_compiler_reads
+from unit_compiler import plan_record_counts, take_completed_plan_events
+
+
+pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, str]:
+    """Select exact fixture/signature inputs and transfer completed Plan report inputs once."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    for directory in ["src", "tests/sub", "tests/other/tests/deep", "installed/loaves"]:
+        make_directory(project.joinpath(directory))?
+    entry = project.joinpath("tests/sub/test_entry.incn")
+    member = project.joinpath("tests/other/tests/deep/test_member.incn")
+    shared = project.joinpath("tests/conftest.incn")
+    nested = project.joinpath("tests/other/tests/conftest.incn")
+    unrelated = project.joinpath("tests/other/conftest.incn")
+    cells = project.joinpath("installed/loaves").joinpath(SIGNATURE_CELLS)
+    sibling = project.joinpath("installed/loaves/unselected.crumb")
+    write(cells, "selected signature extents")?
+    write(sibling, "unselected file")?
+    for source in [entry, member, shared, nested, unrelated]:
+        write(source, "# fixture input\n")?
+    unit = UnitDescription(
+        kind="test",
+        source=entry.0,
+        project_root=project.0,
+        source_root=project.joinpath("src").0,
+        package="sample",
+        version="1",
+        profile="debug",
+        declared_features=[],
+        active_features=[],
+        loaves=[],
+        rust_crates=[],
+        contract_models=[],
+        c_headers=[],
+        test_batch=[member.0],
+    )
+    descriptor = project.joinpath("unit.json")
+    mut toolchain = load_toolchain()?
+    toolchain.driver = project.joinpath("installed/bin/incan-rustc-driver").0
+    reads = unit_compiler_reads(unit, toolchain, descriptor)?
+    assert shared.0 in reads.files
+    assert nested.0 in reads.files
+    assert member.0 in reads.files
+    assert unrelated.0 not in reads.files
+    macro_reads = selected_reads(project, [], [], {}, toolchain)?
+    assert cells.0 in macro_reads
+    assert sibling.0 not in macro_reads
+    return verify_completed_plan_events(project)
+
+
+def verify_completed_plan_events(project: Path) -> Result[None, str]:
+    """The census preserves sorted products and transfers them once without retaining a second event vector."""
+    report = project.joinpath("plan-report")
+    make_directory(report)?
+    for key, reused in [("z", true), ("a", false)]:
+        event = LoweringEvent(identity=key, key=key, function=key, product=b"native product", reused=reused)
+        io_result(report.joinpath(key + ".event").write_bytes(encode_lowering_event(event)?))?
+    mut census = plan_record_counts(report, true)?
+    assert census.0.plan_evaluations == 1 and census.0.plan_reuses == 1
+    match census.1:
+        None => return Err("the completed census omitted its retained products")
+        Some(mut completed) =>
+            assert take_completed_plan_events(completed, project).is_err()
+            events, refusals = take_completed_plan_events(completed, report)?
+            assert [event.key for event in events] == ["a", "z"]
+            assert [event.product for event in events] == [b"native product", b"native product"]
+            assert refusals is None
+            consumed, _ = take_completed_plan_events(completed, report)?
+            assert len(consumed) == 0, "the completed census kept a copy of the consumed event vector"
+    counted, discarded = plan_record_counts(report, false)?
+    assert counted.plan_evaluations == census.0.plan_evaluations and counted.plan_reuses == census.0.plan_reuses
+    assert discarded is None
+    return Ok(None)

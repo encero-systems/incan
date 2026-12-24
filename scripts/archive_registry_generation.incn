@@ -35,13 +35,13 @@ pub model PreparedRegistryGeneration:
 
 
 @derive(Clone)
-model RegistryEntry:
+pub model RegistryEntry:
     """A selected published unit, its native locator and physical entry directory."""
 
-    row: JsonValue
-    external: JsonValue
-    directory: Path
-    artifact: Path
+    pub row: JsonValue
+    pub external: JsonValue
+    pub directory: Path
+    pub artifact: Path
 
 
 pub def prepare_registry_generation(
@@ -220,17 +220,19 @@ def registry_entries(closure: JsonValue, directory: Path) -> Result[Dict[str, Re
     return Ok(result)
 
 
-def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
-    """Rejoin the ordinary compiled result to the selected regular native file at the transport boundary."""
-    physical = io_result(entry.artifact.resolve())?
-    if physical.0 != entry.artifact.0 or digest(physical)? != manifest_string(entry.external, "payload_digest")?:
+pub def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
+    """
+    Rejoin the ordinary compiled result to the selected regular native file at the transport boundary. The file itself
+    is never a link; the directories that hold the producer's output may be reached through one.
+    """
+    if entry.artifact.is_symlink() or digest(entry.artifact)? != manifest_string(entry.external, "payload_digest")?:
         return Err(f"{entry.artifact.0}: compiled registry payload disagrees with its producer")
     return Ok(None)
 
 
 def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[None, str]:
     """Allow an already installed entry only when its native and issued identities are unchanged."""
-    if not same_binding(prior.row, current.row)?:
+    if binding_key(prior.row)? != binding_key(current.row)?:
         return Err("a registry generation changed the compiled binding of an existing entry")
     if manifest_string(prior.row, "checksum")? != manifest_string(current.row, "checksum")?:
         return Err("a registry generation changed the source binding of an existing entry")
@@ -258,6 +260,9 @@ def merge_registry_selection(
     mut preferred: set[str] = match replacements:
         Some(_) => set()
         None => set(list(new_entries.keys()))
+    compiled_bindings: set[str] = match replacements:
+        Some(_) => set()
+        None => set([binding_key(entry.row)? for entry in new_entries.values()])
     for row in closure_rows(prior, "units")?:
         entry = manifest_string(row, "entry")?
         if entry not in old_entries:
@@ -269,7 +274,7 @@ def merge_registry_selection(
                 else:
                     selected.append(row)
             None =>
-                if not replaces_binding(old_entries[entry].row, new_entries)?:
+                if binding_key(old_entries[entry].row)? not in compiled_bindings:
                     selected.append(row)
     for entry in sorted(list(preferred)):
         domain = manifest_string(new_entries[entry].row, "domain")?
@@ -279,20 +284,11 @@ def merge_registry_selection(
     return Ok(JsonValue.object(fields))
 
 
-def replaces_binding(prior: JsonValue, current: Dict[str, RegistryEntry]) -> Result[bool, str]:
-    """Keep old producer selections unless this exact demand was compiled again here."""
-    for entry in current.values():
-        if same_binding(prior, entry.row)?:
-            return Ok(true)
-    return Ok(false)
-
-
-def same_binding(left: JsonValue, right: JsonValue) -> Result[bool, str]:
-    """Compare the exact package, issuer, profile and enabled compilation demand."""
-    for field in ["registry", "loaf", "version", "domain", "profile", "target"]:
-        if optional_string(left, field)? != optional_string(right, field)?:
-            return Ok(false)
-    return Ok(closure_features(left)? == closure_features(right)?)
+def binding_key(row: JsonValue) -> Result[str, str]:
+    """Encode the compiled demand for exact equality, including sorted feature membership."""
+    fields = ["registry", "loaf", "version", "domain", "profile", "target"]
+    values = [optional_string(row, field)? for field in fields] + closure_features(row)?
+    return Ok("".join([f"{len(value)}:{value}" for value in values]))
 
 
 def closure_features(row: JsonValue) -> Result[list[str], str]:

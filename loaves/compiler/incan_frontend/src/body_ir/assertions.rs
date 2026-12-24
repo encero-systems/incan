@@ -2,7 +2,7 @@
 
 use incan_lang::lang::errors as runtime_errors;
 use incan_lang::lang::testing::{self, TestingAssertHelperId};
-use incan_semantics_core::SymbolOrigin;
+use incan_semantics_core::{IncanPrimitiveType, SymbolOrigin};
 
 use super::refusals::match_pattern_is_supported;
 use super::{
@@ -10,18 +10,21 @@ use super::{
     SemanticSourceTargetKind, ast, bir, hir_span,
 };
 
+/// Name a messageless boolean assertion's condition in its failure, as authored: `assert <expression>`. The text is a
+/// constant the failure branch materializes, so a passing assertion does no work for it.
+fn condition_text(kind: &ast::AssertKind) -> Option<bir::Constant> {
+    let ast::AssertKind::Condition(condition) = kind else {
+        return None;
+    };
+    Some(bir::Constant::Str(format!(
+        "assert {}",
+        incan_format::expression_text(condition)
+    )))
+}
+
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
-    /// Lower any of RFC 018's three `assert` forms into one [`bir::StatementKind::Assert`], recording a
-    /// [`bir::PanicReason::AssertFailure`] panic fact and an [`AbiV0RuntimeRequirement::PanicStrategy`] runtime
-    /// requirement, because every form can panic. The optional failure message applies to all three and is lowered
-    /// after the form's own operands. Condition messages run only in the failure branch, as on the legacy route.
-    ///
-    ///
-    /// The pattern form reuses [`Self::lower_match_pattern`] rather than approximating the binding, so `v` in
-    /// `assert value is Some(v)` becomes a declared local carrying the same [`bir::PatternBinding`]
-    /// ownership/last-use facts `match value: case Some(v)` would produce. Lowering deliberately does *not* restore
-    /// `self.bindings` afterwards the way [`Self::lower_match`] does at an arm boundary — that persistence is the
-    /// whole point of the form.
+    /// Lower RFC 018 assertions with explicit panic facts. A branch selects whether to compute a condition's or
+    /// pattern's message. A successful pattern assertion leaves its payload binding in the enclosing scope.
     pub(super) fn lower_assert(
         &mut self,
         assert_stmt: &ast::AssertStmt,
@@ -32,14 +35,46 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let Some(kind) = self.lower_assert_kind(&assert_stmt.kind, scope, span, out) else {
             return;
         };
-        if let (bir::AssertionKind::Condition { cond }, Some(message)) = (&kind, &assert_stmt.message) {
-            self.lower_condition_message(cond.clone(), message, scope, span, out);
-            return;
+        match (kind, assert_stmt.message.as_ref()) {
+            (bir::AssertionKind::Condition { cond }, Some(message)) => {
+                let failure = self.lower_assertion_failure(message, scope, span);
+                out.push(bir::Statement {
+                    kind: bir::StatementKind::If {
+                        cond,
+                        then_block: bir::Block {
+                            scope,
+                            stmts: Vec::new(),
+                        },
+                        else_block: Some(failure),
+                    },
+                    span,
+                });
+            }
+            (bir::AssertionKind::Pattern { scrutinee, pattern }, Some(message))
+                if !matches!(message.node, ast::Expr::Literal(ast::Literal::String(_))) =>
+            {
+                let failure = self.lower_assertion_failure(message, scope, span);
+                self.lower_pattern_message(scrutinee, *pattern, failure, scope, span, out);
+            }
+            (kind, Some(message)) => {
+                let message = self.lower_expr_to_operand(message, scope, out);
+                self.push_assertion(kind, Some(message), span, out);
+            }
+            (kind, None) => {
+                let message = condition_text(&assert_stmt.kind).map(bir::Operand::Constant);
+                self.push_assertion(kind, message, span, out);
+            }
         }
-        let message = assert_stmt
-            .message
-            .as_ref()
-            .map(|m| self.lower_expr_to_operand(m, scope, out));
+    }
+
+    /// Emit one assertion and record the panic effect and runtime requirement retained with its body.
+    fn push_assertion(
+        &mut self,
+        kind: bir::AssertionKind,
+        message: Option<bir::Operand>,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) {
         self.panic_facts.push(bir::PanicFact {
             span,
             reason: bir::PanicReason::AssertFailure,
@@ -55,19 +90,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         });
     }
 
-    /// Keep a condition assertion's message computation on its failing path, including calls and ownership facts.
+    /// Lower the failure path shared by boolean and pattern assertions with computed messages.
     ///
     /// The successful path must neither evaluate the message nor initialize its temporaries. Existing Body-IR blocks
     /// express this deferred execution, so consumers need no source-expression reconstruction or extra vocabulary.
     /// An owner read only by the message remains live on the successful path that skips it.
-    fn lower_condition_message(
+    fn lower_assertion_failure(
         &mut self,
-        cond: bir::Operand,
         message: &ast::Spanned<ast::Expr>,
         scope: bir::ScopeId,
         span: HirSourceSpan,
-        out: &mut Vec<bir::Statement>,
-    ) {
+    ) -> bir::Block {
         let failure_scope = self.new_scope(Some(scope), span);
         let subjects = self.input_subject_locals();
         let continuing_moves = self.input_move_state(&subjects);
@@ -77,34 +110,73 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let message = self.lower_expr_to_operand(message, failure_scope, &mut failure);
         self.input_if_scopes.pop();
         self.conditional_scopes.pop();
-        failure.push(bir::Statement {
-            kind: bir::StatementKind::Assert {
-                kind: bir::AssertionKind::Condition {
-                    cond: bir::Operand::Constant(bir::Constant::Bool(false)),
-                },
-                message: Some(message),
-                may_panic: true,
+        self.push_assertion(
+            bir::AssertionKind::Condition {
+                cond: bir::Operand::Constant(bir::Constant::Bool(false)),
             },
+            Some(message),
             span,
-        });
+            &mut failure,
+        );
         self.insert_scope_drops(&mut failure, failure_scope);
         self.restore_input_move_state(&subjects, &continuing_moves);
-        self.panic_facts.push(bir::PanicFact {
-            span,
-            reason: bir::PanicReason::AssertFailure,
-        });
-        self.record_runtime_requirement(AbiV0RuntimeRequirement::PanicStrategy);
+        bir::Block {
+            scope: failure_scope,
+            stmts: failure,
+        }
+    }
+
+    /// Dispatch the checked carrier once. A binding pattern yields its payload into the enclosing local, and the
+    /// wildcard arm runs the same terminal failure block as a boolean assertion.
+    fn lower_pattern_message(
+        &mut self,
+        scrutinee: bir::Operand,
+        mut pattern: bir::Pattern,
+        failure: bir::Block,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) {
+        let fields = match &mut pattern {
+            bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. } => fields.as_mut_slice(),
+            _ => &mut [],
+        };
+        let unit = bir::Operand::Constant(bir::Constant::Unit);
+        let (destination, result) = if let [bir::Pattern::Var(binding)] = fields {
+            let destination = binding.local;
+            let ty = self.locals[destination.index()].ty.clone();
+            let success_scope = self.new_scope(Some(scope), span);
+            binding.local = self.new_temp(ty, success_scope, span);
+            let result = self.temp_operand(binding.local, &self.locals[binding.local.index()].ty);
+            (destination, result)
+        } else {
+            (
+                self.new_temp(IncanType::Primitive(IncanPrimitiveType::Unit), scope, span),
+                unit.clone(),
+            )
+        };
         out.push(bir::Statement {
-            kind: bir::StatementKind::If {
-                cond,
-                then_block: bir::Block {
-                    scope,
-                    stmts: Vec::new(),
+            kind: bir::StatementKind::Assign {
+                place: bir::Place::from_local(destination),
+                rvalue: bir::Rvalue::Match {
+                    scrutinee,
+                    arms: vec![
+                        bir::MatchArm {
+                            pattern,
+                            guard_stmts: Vec::new(),
+                            guard: None,
+                            body_stmts: Vec::new(),
+                            result,
+                        },
+                        bir::MatchArm {
+                            pattern: bir::Pattern::Wildcard,
+                            guard_stmts: Vec::new(),
+                            guard: None,
+                            body_stmts: failure.stmts,
+                            result: unit,
+                        },
+                    ],
                 },
-                else_block: Some(bir::Block {
-                    scope: failure_scope,
-                    stmts: failure,
-                }),
             },
             span,
         });
@@ -151,9 +223,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 // precise facts against places projected out of it.
                 let scrutinee = bir::Operand::place(scrutinee_place.clone(), bir::OwnershipFact::Borrow, false);
 
-                // Binding into `scope` rather than a fresh child scope is what makes the names outlive the
-                // assertion, and leaving `saved_bindings` unrestored is what keeps them visible to the statements
-                // that follow. `seen` still dedupes repeated names within this one pattern.
+                // The binding belongs to the enclosing block. Its checked identity remains visible to later
+                // statements, including when a match arm supplies the local's value.
                 let mut seen: HashMap<String, bir::LocalId> = HashMap::new();
                 let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
                 let pattern = self.lower_match_pattern(
@@ -300,7 +371,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Read the selected helper's message default from its declaration record among the linked Loaves' declarations;
     /// deferred statements and non-string results grant no message.
     fn testing_raises_default_message(&self, identity: &CanonicalSymbolId) -> Option<String> {
-        let parameter = self.published_callables.get(identity)?.parameters.get(1)?;
+        let parameter = self.declarations.published_parameters(identity)?.get(1)?;
         let bir::CallableParamDefault::Source(default) = &parameter.default else {
             return None;
         };

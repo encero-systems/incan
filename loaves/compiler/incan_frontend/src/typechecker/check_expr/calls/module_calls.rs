@@ -1,8 +1,8 @@
 //! Resolve module call spellings once, then check the selected declaration or value.
 
 use super::{
-    CallableParam, CanonicalSymbolId, Expr, IdentKind, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
-    RustItemInfo, RustItemKind, Span, Spanned, SurfaceTypeId, SymbolKind, TypeChecker, TypeInfo,
+    CallableParam, CanonicalSymbolId, Expr, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
+    RustItemInfo, RustItemKind, Spanned, SurfaceTypeId, SymbolKind, TypeChecker, TypeInfo,
     canonical_public_library_type_name, errors, surface_types,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
@@ -68,11 +68,12 @@ impl TypeChecker {
                 return Some(ResolvedType::Unknown);
             }
         };
-        if let Some(library) = resolved.public_library.as_deref()
-            && let Some((_, rest)) = self.loaf_module(&module_path)
-            && let Some(projection) =
-                self.lookup_pub_library_module_partial_projection(library, &rest, member, &callable)
-        {
+        if let Some(mut projection) = resolved.partial_projection {
+            projection.name.clone_from(&callable);
+            self.candidate_map_write(
+                |checker| &mut checker.type_info.declarations.partial_projections,
+                &projection.name,
+            );
             self.type_info.record_partial_projection(projection);
         }
         if let Some(source) = resolved.source_module_path.as_ref()

@@ -74,7 +74,7 @@ impl TypeChecker {
         let value_ty = self.check_expr_with_expected(&static_decl.value, Some(&expected_ty));
         self.checking_registry_entry_static_initializer = previous_registry_entry_context;
         if !self.types_compatible(&value_ty, &expected_ty)
-            && !self.record_validated_newtype_coercion_if_possible(&value_ty, &expected_ty, static_decl.value.span)
+            && !self.record_validated_newtype_coercion_if_possible(&value_ty, &expected_ty, &static_decl.value)
         {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected_ty),
@@ -244,10 +244,12 @@ impl TypeChecker {
             ));
             return;
         };
+        let owner_types = self.registry_value_types(&definition);
         self.type_info
             .registry
             .explicit_entries
             .push(RegistryExplicitEntryInfo {
+                owner_types,
                 registry_name: registry_name.clone(),
                 key: key_value,
                 descriptor: descriptor_value,

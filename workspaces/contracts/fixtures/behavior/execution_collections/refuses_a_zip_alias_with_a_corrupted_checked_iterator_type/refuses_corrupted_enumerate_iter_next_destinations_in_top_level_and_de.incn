@@ -32,7 +32,7 @@ def expression_generator_enumerate_entry() -> int:
 
 def closure_enumerate_entry() -> int:
     """Collect enumeration values through a closure expression."""
-    closure_values: () -> list[int] = () => (closure_value.1 for closure_value in enumerate([6])).collect()
+    closure_values: Callable[() -> list[int]] = () => (closure_value.1 for closure_value in enumerate([6])).collect()
     closure_result = closure_values()
     return closure_result[0]
 

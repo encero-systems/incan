@@ -1,10 +1,11 @@
 //! Closed generic instances: their frames, native layouts and the plan inventories they extend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, StaticCell,
-    UnitNominals, carrier_position,
+    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, SourceSpan, SpanFile,
+    StaticCell, UnitNominals, carrier_position,
 };
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DecoratedInitialization};
@@ -13,9 +14,8 @@ use crate::async_::evaluator_name;
 use crate::checked_values::location;
 use crate::classes::body_module_identity;
 use crate::decls::{library_enum_item, library_item};
-use crate::decorator_caches::{CachedBinding, cached_binding_frames, frame_signature};
-use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
-use crate::function_frames::lower_function;
+use crate::decorator_caches::{BindingFrame, CachedBinding, DecoratorFrame, validate_binding_policy};
+use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{
     InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
@@ -27,7 +27,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{product_nominal_table, sync_carriers, sync_product_models};
-use crate::options::retain_body_carriers;
+use crate::options::retain_instance_carriers;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
 use crate::program_context::retain_nominal_tables;
@@ -35,9 +35,14 @@ use crate::runtime_calls::{
     GovernedFrames, RuntimeInventories, redirect_runtime_calls, retain_runtime_instances, runtime_redirects,
 };
 use crate::runtime_requirements::RuntimeRetention;
-use crate::signature_lifetimes::{LinkedLoan, SignatureLayouts, generic_loans, stored_signature_lifetimes};
+use crate::signature_lifetimes::{
+    SignatureLayouts, SignatureLoan, SignatureLoans, generic_loan_occurrences, plan_signature_loans,
+    stored_signature_lifetimes,
+};
 use crate::type_parameters::merge_instance_requests;
-use crate::type_parameters::{Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate};
+use crate::type_parameters::{
+    Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate, instantiate_declaration,
+};
 use crate::unions::collect_unions;
 
 /// Drain checked instances through an explicit mutable loan and append native layouts in place.
@@ -76,7 +81,10 @@ pub fn lower_instances(
         };
         let runtime = RuntimeInventories {
             functions: &mut inventories.functions,
-            externals: &mut inventories.externals,
+            externals: ExternalBatch {
+                values: &mut inventories.externals,
+                index: &mut inventories.external_index,
+            },
             intrinsics,
             unions: &mut runtime_unions,
         };
@@ -85,17 +93,17 @@ pub fn lower_instances(
     let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
-        let body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        let body = instantiate_declaration(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
-        let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
+        let signature = InstanceSignature::new(templates, template_constructors, &request.body, &request.arguments)?;
         let (role, source_index) = prepare_instance_carriers(
             template_constructors,
             context,
             templates,
             program,
             &body,
-            request.original_callable,
+            &request,
             &source_indexes,
             files,
             nominal_instances,
@@ -112,13 +120,12 @@ pub fn lower_instances(
         let queues = (&mut names, &mut *instances, &mut *cells);
         retain_generic_decorator_frames(context, program, &decorated, unions, intrinsics, inventories, queues)?;
         enqueue_instances(&mut queue, instances);
-        let frame = InstanceFrame {
+        let mut frame = InstanceFrame {
             request: &request,
-            body: &body,
+            body,
             role,
             storage_arguments: &storage_arguments,
-            lifetimes,
-            linked_loans,
+            signature,
             source: &sources[source_index],
             file: &files[source_index],
         };
@@ -126,7 +133,7 @@ pub fn lower_instances(
         let mut scheduled = lower_instance_frame(
             context,
             program,
-            &frame,
+            &mut frame,
             unions,
             &runtime_unions,
             intrinsics,
@@ -145,7 +152,10 @@ pub fn lower_instances(
             };
             let runtime = RuntimeInventories {
                 functions: &mut inventories.functions,
-                externals: &mut inventories.externals,
+                externals: ExternalBatch {
+                    values: &mut inventories.externals,
+                    index: &mut inventories.external_index,
+                },
                 intrinsics,
                 unions: &mut runtime_unions,
             };
@@ -162,22 +172,56 @@ pub fn lower_instances(
     Ok(RuntimeRetention::Complete)
 }
 
-/// Resolve the closed instance's stored argument loans and its template's linked nominal loans.
-fn instance_signature(
-    templates: &BodyIrModule,
-    constructors: &ConstructorIndex,
-    request: &Instance,
-) -> Result<(Vec<Vec<String>>, Vec<LinkedLoan>), String> {
-    let parameters = &request.body.type_parameters;
-    let lifetimes = stored_signature_lifetimes(&request.body, parameters, &request.arguments, templates, constructors)?;
-    let layouts = SignatureLayouts {
-        module: templates,
-        constructors,
-    };
-    Ok((
-        lifetimes,
-        layouts.linked_loans(&request.body, parameters, &request.arguments),
-    ))
+/// A checked instance's source binders and linked nominal loans before their native carriers are placed.
+pub(crate) struct InstanceSignature {
+    lifetimes: SignatureLoans,
+    linked_loans: Vec<SignatureLoan>,
+}
+
+impl InstanceSignature {
+    /// Resolve stored and linked source lifetimes directly from the selected template and checked arguments.
+    pub(crate) fn new(
+        templates: &BodyIrModule,
+        constructors: &ConstructorIndex,
+        body: &Body,
+        arguments: &[IncanType],
+    ) -> Result<Self, String> {
+        let parameters = &body.type_parameters;
+        let lifetimes = stored_signature_lifetimes(body, parameters, arguments, templates, constructors)?;
+        let layouts = SignatureLayouts {
+            module: templates,
+            constructors,
+        };
+        Ok(Self {
+            lifetimes,
+            linked_loans: layouts.linked_loans(body, parameters, arguments),
+        })
+    }
+
+    /// Place the instance's arguments against the retained layout tables without reading its executable.
+    pub(crate) fn place(
+        &mut self,
+        program: &ProgramContext,
+        context: &BodyIrModule,
+        source: (&Body, &[IncanType]),
+        unions: &[IncanType],
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<InstanceAbi, String> {
+        let loans = instance_loans(program, context, source, &self.linked_loans, unions, intrinsics)?;
+        Ok(InstanceAbi {
+            lifetimes: std::mem::take(&mut self.lifetimes),
+            loans,
+        })
+    }
+}
+
+/// The generic part of a native signature, settled against the same layouts as the frame's regular inputs.
+#[derive(Clone)]
+pub(crate) struct InstanceAbi {
+    /// Override the default binders only when the checked template supplies stored signature lifetimes.
+    pub(crate) lifetimes: SignatureLoans,
+    /// Additional loan facts bind original type arguments to the closed native signature.
+    pub(crate) loans: Vec<GenericLoan>,
 }
 
 /// Extend the shared nominal context for a closed frame before either its Plan lookup or its lowering.
@@ -188,7 +232,7 @@ fn prepare_instance_carriers(
     templates: &BodyIrModule,
     program: &mut ProgramContext,
     body: &Body,
-    original_callable: bool,
+    request: &Instance,
     source_indexes: &BTreeMap<&str, usize>,
     files: &[String],
     nominal_instances: &mut Vec<NominalInstance>,
@@ -200,15 +244,17 @@ fn prepare_instance_carriers(
         context.nominal_declarations.extend(declarations);
         *runtime_unions = collect_unions(context);
     }
-    let selection = instance_frame_selection(body, original_callable, source_indexes)?;
+    let selection = instance_frame_selection(body, request.original_callable, source_indexes)?;
     retain_nominal_tables(program, context)?;
-    retain_body_carriers(
+    retain_instance_carriers(
         &program.constructors,
         context,
         intrinsics,
         body,
+        &request.body,
         &files[selection.1],
         &program.recorded,
+        selection.0.checked_role(),
     )?;
     Ok(selection)
 }
@@ -216,13 +262,37 @@ fn prepare_instance_carriers(
 /// One closed instance and the source frame it lowers in.
 struct InstanceFrame<'a> {
     request: &'a Instance,
-    body: &'a Body,
+    body: Body,
     role: DecoratorFrame,
     storage_arguments: &'a [IncanType],
-    lifetimes: Vec<Vec<String>>,
-    linked_loans: Vec<LinkedLoan>,
+    signature: InstanceSignature,
     source: &'a str,
     file: &'a str,
+}
+
+impl InstanceFrame<'_> {
+    /// Keep a live template borrowed through product selection. A miss shares the statement block and restores the
+    /// remaining execution fields. A frame with a checked lease restores those fields directly from the selected
+    /// reader.
+    fn attach_live_execution(&mut self, program: &ProgramContext) -> Result<(), String> {
+        if !program
+            .recorded
+            .is_deferred_role(&self.body, self.role.checked_role())?
+        {
+            let template = &self.request.body;
+            self.body.block = Arc::clone(&template.block);
+            self.body.scopes.clone_from(&template.scopes);
+            self.body.panic_facts.clone_from(&template.panic_facts);
+        }
+        Ok(())
+    }
+
+    /// Resolve generator ownership from the template or its authenticated role record after closing the signature.
+    fn is_generator(&self, program: &ProgramContext) -> Result<bool, String> {
+        program
+            .recorded
+            .is_generator_for_role(&self.request.body, self.role.checked_role())
+    }
 }
 
 /// Lower one closed instance frame, preserving its owner signature alongside callable-argument loans. Retain the
@@ -231,7 +301,7 @@ struct InstanceFrame<'a> {
 fn lower_instance_frame(
     context: &BodyIrModule,
     program: &mut ProgramContext,
-    frame: &InstanceFrame<'_>,
+    frame: &mut InstanceFrame<'_>,
     unions: &[IncanType],
     runtime_unions: &[IncanType],
     intrinsics: &mut Vec<EnumDeclaration>,
@@ -260,37 +330,47 @@ fn lower_instance_frame(
                 &program.constructors,
                 &mut inventories.functions,
                 context,
-                frame.body,
+                &frame.body,
                 frame.source,
                 frame.file,
                 intrinsics,
-                program.recorded.is_generator(frame.body)?,
+                frame.is_generator(program)?,
             )?;
-            merge_externals(&mut inventories.externals, product.runtime)?;
-            return Ok(product.requests);
+            inventories.merge_externals(product.runtime)?;
+            return Ok(product.requests.instances);
         }
     }
-    let executable = program
-        .recorded
-        .executable(frame.body, NamespaceBodyDemand::GenericInstance)?;
-    let (function, runtime, pending, synthesized) = lower_function(
-        context,
+    frame.attach_live_execution(program)?;
+    // Keep an ABI refusal behind the checked body refusal. The ABI itself needs only checked declarations.
+    let (abi, signature_refusal) = match frame.signature.place(
         program,
-        &executable,
-        unions,
-        frame.source,
-        frame.file,
+        context,
+        (&frame.request.body, &frame.request.arguments),
+        runtime_unions,
         intrinsics,
-        frame.storage_arguments,
-        frame.role,
-    )
-    .map_err(|refusal| {
+    ) {
+        Ok(abi) => (Some(abi), None),
+        Err(refusal) => (None, Some(refusal)),
+    };
+    let executable = FrameSelection {
+        module: context,
+        program,
+        body: &frame.body,
+        unions,
+        file: frame.file,
+        type_arguments: frame.storage_arguments,
+        role: frame.role,
+    }
+    .prepare(frame.source, intrinsics)
+    .with_instance_abi(abi)
+    .open(NamespaceBodyDemand::GenericInstance)?;
+    let (function, runtime, pending, synthesized) = executable.lower(intrinsics).map_err(|refusal| {
         if frame.source.is_empty()
             && let Some(identity) = &frame.body.canonical
             && let Some(diagnostic) = crate::method_refusals::instance_refusal(
                 program,
                 identity,
-                &crate::classes::function_name(context, frame.body),
+                &crate::classes::function_name(context, &frame.body),
                 &inventories.functions,
                 &refusal,
             )
@@ -299,26 +379,12 @@ fn lower_instance_frame(
         }
         refusal.in_frame(&frame.body.name, frame.file)
     })?;
-    let mut retained_function = function;
-    if !frame.lifetimes.is_empty() {
-        retained_function.signature_lifetimes.clone_from(&frame.lifetimes);
+    if let Some(refusal) = signature_refusal {
+        return Err(refusal.into());
     }
-    retained_function.generic_loans.extend(instance_loans(
-        program,
-        context,
-        frame.request,
-        &frame.linked_loans,
-        runtime_unions,
-        intrinsics,
-    )?);
     if let (Some(transport), Some(key)) = (products, &key) {
         sync_carriers(nominals, intrinsics);
-        let lowered = (
-            &retained_function,
-            runtime.as_slice(),
-            synthesized.as_slice(),
-            pending.as_slice(),
-        );
+        let lowered = (&function, runtime.as_slice(), synthesized.as_slice(), &pending);
         retain_instance_product(
             transport,
             context,
@@ -328,34 +394,35 @@ fn lower_instance_frame(
             nominals,
         )?;
     }
-    retain_instance(&mut inventories.functions, names, retained_function)?;
+    retain_instance(&mut inventories.functions, names, function)?;
     append_synthesized(&mut inventories.functions, names, synthesized)?;
     append_generator_constructor(
         &program.constructors,
         &mut inventories.functions,
         context,
-        frame.body,
+        &frame.body,
         frame.source,
         frame.file,
         intrinsics,
-        program.recorded.is_generator(frame.body)?,
+        frame.is_generator(program)?,
     )?;
-    merge_externals(&mut inventories.externals, runtime)?;
-    Ok(pending)
+    inventories.merge_externals(runtime)?;
+    Ok(pending.instances)
 }
 
-/// Retain the same canonical argument storage used by native instantiation for signature-loan verification.
+/// Resolve the native storage of each binder the signature uses. A metadata-only type argument has no storage slot.
 fn instance_loans(
     program: &ProgramContext,
     context: &BodyIrModule,
-    request: &Instance,
-    linked: &[LinkedLoan],
+    (body, arguments): (&Body, &[IncanType]),
+    linked: &[SignatureLoan],
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<GenericLoan>, String> {
-    let mut retained = Vec::with_capacity(request.arguments.len());
-    for argument in &request.arguments {
-        retained.push(native_source_type(
+    let occurrences = generic_loan_occurrences(body);
+    plan_signature_loans(occurrences.iter().chain(linked), |slot| {
+        let argument = arguments.get(slot).ok_or("missing instance signature argument")?;
+        native_source_type(
             &program.constructors,
             &context.nominal_declarations,
             &context.enum_declarations,
@@ -363,11 +430,8 @@ fn instance_loans(
             argument,
             intrinsics,
             "",
-        )?);
-    }
-    let mut loans = generic_loans(&request.body, &retained);
-    loans.extend(linked.iter().map(|loan| loan.plan(&retained)));
-    Ok(loans)
+        )
+    })
 }
 
 /// Keep the checked execution role and last matching source owner, refusing an instance without provenance.
@@ -427,60 +491,53 @@ fn retain_generic_decorator_frames(
         }
         let arguments = instance.arguments;
         let original = instantiate(&binding.original_body, arguments, &[])?;
-        let (function, runtime, pending, synthesized) = lower_function(
-            module,
-            program,
-            &original,
-            unions,
-            instance.source,
-            instance.file,
-            intrinsics,
-            arguments,
-            DecoratorFrame::Original,
-        )?;
-        let signature = frame_signature(&function);
-        let original_name = function.name.clone();
+        let initializer = instantiate(template, arguments, &[]);
+        let prepare = |body, role| {
+            FrameSelection {
+                module,
+                program,
+                body,
+                unions,
+                file: instance.file,
+                type_arguments: arguments,
+                role,
+            }
+            .prepare(instance.source, intrinsics)
+        };
+        let original = prepare(&original, DecoratorFrame::Original);
+        let initializer = initializer
+            .as_ref()
+            .map(|body| prepare(body, DecoratorFrame::Initializer));
+        let cache = (|| {
+            CachedBinding::declare(
+                binding,
+                evaluator_name(module, body),
+                original.signature()?,
+                initializer.as_ref().map_err(|why| why.to_string())?.signature()?,
+                plan_index(program.statics.len() + cells.len()),
+                location(&body.span, instance.source, instance.file),
+            )
+        })();
+        // Keep the original frame and initializer's own failures ahead of a cache declaration refusal.
+        let demand = NamespaceBodyDemand::GenericInstance;
+        let (function, runtime, pending, synthesized) = original.open(demand)?.lower(intrinsics)?;
         retain_instance(&mut inventories.functions, names, function)?;
         append_synthesized(&mut inventories.functions, names, synthesized)?;
-        merge_externals(&mut inventories.externals, runtime)?;
-        merge_instance_requests(instances, &pending);
-        let initializer = instantiate(template, arguments, &[])?;
-        let (init_function, init_runtime, init_pending, init_synthesized) = lower_function(
-            module,
-            program,
-            &initializer,
-            unions,
-            instance.source,
-            instance.file,
-            intrinsics,
-            arguments,
-            DecoratorFrame::Initializer,
-        )?;
-        // Decorators generic over the whole callable return the original's exact closed signature.
-        if init_function.return_type != PlanType::FunctionPointer(signature.clone()) {
-            return Err("unsupported Body IR generic decorator initializer outside its original's signature".into());
-        }
-        let initializer_name = init_function.name.clone();
+        inventories.merge_externals(runtime)?;
+        merge_instance_requests(instances, pending.instances);
+        let (init_function, init_runtime, init_pending, init_synthesized) =
+            initializer.map_err(Clone::clone)?.open(demand)?.lower(intrinsics)?;
+        let cache = cache?;
         retain_instance(&mut inventories.functions, names, init_function)?;
         append_synthesized(&mut inventories.functions, names, init_synthesized)?;
-        merge_externals(&mut inventories.externals, init_runtime)?;
-        merge_instance_requests(instances, &init_pending);
-        let cached = CachedBinding {
-            base: evaluator_name(module, body),
-            original: original_name,
-            initializer: initializer_name,
-            signature,
-            slot: plan_index(program.statics.len() + cells.len()),
-            unions,
-            intrinsics,
-        };
-        let span = location(&body.span, instance.source, instance.file);
-        let (cell, frames, cache_runtime) = cached_binding_frames(program, binding, &cached, &span)?;
-        cells.push(cell);
-        for frame in frames {
+        inventories.merge_externals(init_runtime)?;
+        merge_instance_requests(instances, init_pending.instances);
+        cells.push(cache.cell());
+        for role in BindingFrame::ORDER {
+            let (frame, runtime) = cache.lower(role, program)?;
             retain_instance(&mut inventories.functions, names, frame)?;
+            inventories.merge_externals(runtime)?;
         }
-        merge_externals(&mut inventories.externals, cache_runtime)?;
     }
     Ok(())
 }
@@ -523,8 +580,8 @@ fn governed_runtime_module(owners: &[String]) -> bool {
 /// Positions of one plan function list by symbol; each lookup first indexes the rows appended since the last.
 #[derive(Default)]
 pub struct FunctionNames {
-    pub positions: BTreeMap<String, Vec<usize>>,
-    pub indexed: usize,
+    positions: BTreeMap<String, Vec<usize>>,
+    indexed: usize,
 }
 
 /// An empty symbol index over a plan function list; the first lookup indexes every row.
@@ -569,69 +626,238 @@ pub fn append_synthesized(
     Ok(())
 }
 
-/// Retain one exact signature per native path and instantiation; report both checked signatures on conflict.
-pub fn merge_externals(externals: &mut Vec<ExternalFunction>, additions: Vec<ExternalFunction>) -> Result<(), String> {
-    for external in additions {
-        let mut found = false;
-        for retained in externals.iter() {
-            if retained.path == external.path && retained.type_arguments == external.type_arguments {
-                if retained.parameters != external.parameters || retained.return_type != external.return_type {
-                    return Err(conflicting_external_signatures(retained, &external));
-                }
-                found = true;
-            }
-        }
-        if !found {
-            externals.push(external);
-        }
-    }
-    Ok(())
+/// A live append-only declaration list with its request-owned signature index.
+pub(crate) struct ExternalBatch<'a> {
+    pub(crate) values: &'a mut Vec<ExternalFunction>,
+    pub(crate) index: &'a mut ExternalIndex,
 }
 
-/// Positions of each native path's signatures in an externals list that only grows while the index is in use.
+impl ExternalBatch<'_> {
+    /// Retain the additions in order and refuse incompatible declarations for the same instantiation.
+    pub(crate) fn merge(&mut self, additions: Vec<ExternalFunction>) -> Result<(), String> {
+        merge_indexed(self.values, self.index, additions)
+    }
+
+    /// Take the whole ordered roster when it is replaced by a settled one, with every folded site after the rows, so
+    /// merging the roster again folds them again.
+    pub(crate) fn take(&mut self) -> Vec<ExternalFunction> {
+        let mut index = std::mem::take(self.index);
+        let mut values = std::mem::take(self.values);
+        let folded = index.unfold_all(&values);
+        values.extend(folded);
+        values
+    }
+}
+
+/// A call site's exact source coordinates, sharing the file's existing allocation.
+type ExternalCallSite = (SpanFile, i64, i64);
+
+/// Positions of each native path and call site's signatures in the settled declaration prefix, and per path and type
+/// arguments what a merge decides on. A path and type arguments with one ABI keep one row, whichever site declared
+/// it first, and only the further sites' coordinates; once a site declares another ABI for them, every site keeps its
+/// own row and const-argument equation.
 #[derive(Default)]
 pub struct ExternalIndex {
-    pub positions: BTreeMap<String, Vec<usize>>,
+    /// Settled row positions grouped by native path and exact source call coordinates.
+    pub positions: BTreeMap<String, BTreeMap<ExternalCallSite, Vec<usize>>>,
+    /// Length of the declaration prefix already represented in the index.
     pub indexed: usize,
+    /// The declarations of each path, one entry per type arguments.
+    declarations: BTreeMap<String, Vec<ExternalDeclaration>>,
 }
 
-/// An empty index over an externals list; the first indexed merge indexes every retained signature.
-pub fn external_index() -> ExternalIndex {
-    ExternalIndex::default()
+/// The indexed rows of one path and type arguments, and the call sites folded into its row.
+struct ExternalDeclaration {
+    type_arguments: Vec<PlanType>,
+    /// The first indexed row, which further sites with its ABI share.
+    row: Option<usize>,
+    /// Whether every indexed row has the first row's ABI.
+    one_abi: bool,
+    /// Further call sites with the first row's ABI, kept in call-site order.
+    folded: BTreeSet<ExternalCallSite>,
 }
 
-/// Merge as `merge_externals` does, finding a path's retained signatures by key instead of scanning every entry.
+impl ExternalIndex {
+    /// Release a linkage producer's unsettled suffix and remove only its indexed positions. Sites folded into a
+    /// released row are released after the suffix, in call-site order, so the caller sees every declaration the
+    /// suffix stood for.
+    pub(crate) fn split_off(&mut self, externals: &mut Vec<ExternalFunction>, start: usize) -> Vec<ExternalFunction> {
+        let mut touched = BTreeSet::new();
+        while self.indexed > start {
+            self.indexed -= 1;
+            let external = &externals[self.indexed];
+            let path = &external.path;
+            let site = external_call_site(external);
+            if let Some(sites) = self.positions.get_mut(path) {
+                if let Some(bucket) = sites.get_mut(&site) {
+                    bucket.pop();
+                    if bucket.is_empty() {
+                        sites.remove(&site);
+                    }
+                }
+                if sites.is_empty() {
+                    self.positions.remove(path);
+                }
+            }
+            touched.insert(path.clone());
+        }
+        let mut released = externals.split_off(start);
+        for path in touched {
+            let Some(mut declarations) = self.declarations.remove(&path) else {
+                continue;
+            };
+            for declaration in &mut declarations {
+                declaration.row = None;
+                declaration.one_abi = true;
+            }
+            let mut remaining: Vec<usize> = self
+                .positions
+                .get(&path)
+                .into_iter()
+                .flat_map(|sites| sites.values().flatten().copied())
+                .collect();
+            remaining.sort_unstable();
+            for position in remaining {
+                record_row(&mut declarations, externals, position);
+            }
+            for declaration in &mut declarations {
+                if declaration.row.is_none() && !declaration.folded.is_empty() {
+                    let template = released
+                        .iter()
+                        .find(|row| row.path == path && row.type_arguments == declaration.type_arguments)
+                        .cloned();
+                    let sites = std::mem::take(&mut declaration.folded);
+                    if let Some(row) = template {
+                        released.extend(at_sites(row, sites));
+                    }
+                }
+            }
+            declarations.retain(|declaration| declaration.row.is_some() || !declaration.folded.is_empty());
+            if !declarations.is_empty() {
+                self.declarations.insert(path, declarations);
+            }
+        }
+        released
+    }
+
+    /// Index the rows appended since the last lookup.
+    fn catch_up(&mut self, externals: &[ExternalFunction]) {
+        while self.indexed < externals.len() {
+            let external = &externals[self.indexed];
+            self.positions
+                .entry(external.path.clone())
+                .or_default()
+                .entry(external_call_site(external))
+                .or_default()
+                .push(self.indexed);
+            let declarations = self.declarations.entry(external.path.clone()).or_default();
+            record_row(declarations, externals, self.indexed);
+            self.indexed += 1;
+        }
+    }
+
+    /// Release every folded site as a row of its own, after the rows, each declaration's sites in call-site order.
+    fn unfold_all(&mut self, externals: &[ExternalFunction]) -> Vec<ExternalFunction> {
+        let mut released = Vec::new();
+        for declaration in self.declarations.values_mut().flatten() {
+            if let Some(row) = declaration.row {
+                let sites = std::mem::take(&mut declaration.folded);
+                released.extend(at_sites(externals[row].clone(), sites));
+            }
+        }
+        released
+    }
+}
+
+/// Count one indexed row in its path's declarations.
+fn record_row(declarations: &mut Vec<ExternalDeclaration>, externals: &[ExternalFunction], position: usize) {
+    let external = &externals[position];
+    let at = match declarations
+        .iter()
+        .position(|declaration| declaration.type_arguments == external.type_arguments)
+    {
+        Some(at) => at,
+        None => {
+            declarations.push(ExternalDeclaration {
+                type_arguments: external.type_arguments.clone(),
+                row: None,
+                one_abi: true,
+                folded: BTreeSet::new(),
+            });
+            declarations.len() - 1
+        }
+    };
+    let declaration = &mut declarations[at];
+    match declaration.row {
+        None => declaration.row = Some(position),
+        Some(row) => declaration.one_abi &= same_abi(&externals[row], external),
+    }
+}
+
+/// Rebuild a declaration's row at each folded call site.
+fn at_sites(row: ExternalFunction, sites: BTreeSet<ExternalCallSite>) -> impl Iterator<Item = ExternalFunction> {
+    sites.into_iter().map(move |(file, line, column)| ExternalFunction {
+        span: SourceSpan { file, line, column },
+        ..row.clone()
+    })
+}
+
+/// Merge by native path and type arguments, preserving declaration order. A further site with the same ABI is folded
+/// into the retained row; a site with another ABI keeps its own row, and so does every site of that path and type
+/// arguments from then on, so each keeps its const-argument equation. Folded sites are released after that row in
+/// call-site order. Repeated declarations at one site must agree.
 pub fn merge_indexed(
     externals: &mut Vec<ExternalFunction>,
     index: &mut ExternalIndex,
     additions: Vec<ExternalFunction>,
 ) -> Result<(), String> {
-    for external in additions {
-        while index.indexed < externals.len() {
-            index
-                .positions
-                .entry(externals[index.indexed].path.clone())
-                .or_default()
-                .push(index.indexed);
-            index.indexed += 1;
-        }
+    let mut pending = std::collections::VecDeque::from(additions);
+    while let Some(external) = pending.pop_front() {
+        index.catch_up(externals);
+        let site = external_call_site(&external);
         let mut found = false;
-        if let Some(positions) = index.positions.get(&external.path) {
+        if let Some(positions) = index.positions.get(&external.path).and_then(|sites| sites.get(&site)) {
             for position in positions {
                 let retained = &externals[*position];
                 if retained.type_arguments == external.type_arguments {
-                    if retained.parameters != external.parameters || retained.return_type != external.return_type {
+                    if !same_abi(retained, &external) {
                         return Err(conflicting_external_signatures(retained, &external));
                     }
                     found = true;
                 }
             }
         }
-        if !found {
-            externals.push(external);
+        if found {
+            continue;
         }
+        let declaration = index.declarations.get_mut(&external.path).and_then(|declarations| {
+            declarations
+                .iter_mut()
+                .find(|declaration| declaration.type_arguments == external.type_arguments)
+        });
+        if let Some(declaration) = declaration
+            && let Some(row) = declaration.row
+        {
+            if declaration.one_abi && same_abi(&externals[row], &external) {
+                declaration.folded.insert(site);
+                continue;
+            }
+            let sites = std::mem::take(&mut declaration.folded);
+            pending.extend(at_sites(externals[row].clone(), sites));
+        }
+        externals.push(external);
     }
     Ok(())
+}
+
+/// Whether two declarations of one path and type arguments instantiate the same native ABI.
+fn same_abi(retained: &ExternalFunction, external: &ExternalFunction) -> bool {
+    retained.parameters == external.parameters && retained.return_type == external.return_type
+}
+
+/// Index the same physical call coordinates the native adapter uses to select a checked const-argument equation.
+fn external_call_site(external: &ExternalFunction) -> ExternalCallSite {
+    (external.span.file.clone(), external.span.line, external.span.column)
 }
 
 /// Keep each conflicting checked signature and source location in the native merge refusal.
@@ -688,5 +914,100 @@ fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
             .get(table_position(*index))
             .is_some_and(|declaration| !library_enum_item(declaration).is_empty()),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_mir_plan_native::{ExternalFunction, PlanType, source_span};
+
+    use super::{ExternalBatch, ExternalIndex, merge_indexed};
+
+    /// Replacing the unsettled suffix keeps valid prefix order and compares against new signatures.
+    #[test]
+    fn external_index_replaces_an_unsettled_suffix() -> Result<(), String> {
+        let declaration = |path: &str, return_type| ExternalFunction {
+            path: path.into(),
+            type_arguments: Vec::new(),
+            parameters: Vec::new(),
+            return_type,
+            span: source_span("linkage.incn", 1, 1),
+        };
+        let first = declaration("first", PlanType::Int);
+        let old = declaration("unsettled", PlanType::Int);
+        let replacement = declaration("unsettled", PlanType::Bool);
+        let mut externals = Vec::new();
+        let mut index = ExternalIndex::default();
+        merge_indexed(
+            &mut externals,
+            &mut index,
+            vec![first.clone(), old.clone(), old.clone()],
+        )?;
+        assert_eq!(index.split_off(&mut externals, 1), [old]);
+        merge_indexed(&mut externals, &mut index, vec![replacement.clone(), first.clone()])?;
+        assert_eq!(externals, [first.clone(), replacement]);
+        let conflict = declaration("first", PlanType::Bool);
+        let error = merge_indexed(&mut externals, &mut index, vec![conflict])
+            .err()
+            .ok_or("competing signature was accepted")?;
+        assert!(error.contains("conflicting native call signatures for first"));
+        assert_eq!(externals.first(), Some(&first));
+        let mut second_site = first.clone();
+        second_site.span = source_span("linkage.incn", 2, 1);
+        merge_indexed(
+            &mut externals,
+            &mut index,
+            vec![second_site.clone(), second_site.clone()],
+        )?;
+        // A further site with the same ABI shares the first row until another ABI makes every site its own row.
+        assert_eq!(externals.len(), 2);
+        let mut other_extent = second_site.clone();
+        other_extent.return_type = PlanType::Bool;
+        other_extent.span = source_span("linkage.incn", 3, 1);
+        merge_indexed(&mut externals, &mut index, vec![other_extent.clone()])?;
+        assert_eq!(&externals[2..], [other_extent, second_site]);
+        Ok(())
+    }
+
+    /// Many call sites of one declaration keep one row. Once a site declares another ABI for the same path and type
+    /// arguments, every site keeps its own row and const-argument equation, the sites folded earlier included. A
+    /// released suffix and a taken roster return their folded sites, and merging them again folds them again.
+    #[test]
+    fn one_declaration_keeps_one_row_across_its_call_sites() -> Result<(), String> {
+        let at = |line, return_type| ExternalFunction {
+            path: "native::extent".into(),
+            type_arguments: vec![PlanType::Int],
+            parameters: Vec::new(),
+            return_type,
+            span: source_span("sites.incn", line, 5),
+        };
+        let sites =
+            |lines: std::ops::RangeInclusive<i64>| lines.map(|line| at(line, PlanType::Int)).collect::<Vec<_>>();
+        let mut externals = Vec::new();
+        let mut index = ExternalIndex::default();
+        merge_indexed(&mut externals, &mut index, sites(1..=50))?;
+        assert_eq!(externals, [at(1, PlanType::Int)]);
+        let released = index.split_off(&mut externals, 0);
+        assert_eq!(released, sites(1..=50));
+        let mut batch = ExternalBatch {
+            values: &mut externals,
+            index: &mut index,
+        };
+        batch.merge(released)?;
+        assert_eq!(batch.values.len(), 1);
+        let taken = batch.take();
+        assert_eq!(taken, sites(1..=50));
+        batch.merge(taken)?;
+        assert_eq!(batch.values.len(), 1);
+        batch.merge(vec![at(51, PlanType::Bool), at(52, PlanType::Int)])?;
+        let mut lines: Vec<_> = externals.iter().map(|row| row.span.line).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, (1..=52).collect::<Vec<_>>());
+        assert!(
+            externals
+                .iter()
+                .all(|row| (row.return_type == PlanType::Bool) == (row.span.line == 51))
+        );
+        Ok(())
     }
 }

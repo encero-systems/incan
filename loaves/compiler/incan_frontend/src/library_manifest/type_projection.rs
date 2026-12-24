@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use super::model::{
     AliasExport, ClassExport, ConstExport, EnumExport, EnumVariantExport, FieldExport, FieldRequirementExport,
     FunctionExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTypeParamExport,
-    LibraryContractMetadata, LibraryExports, LibraryManifest, MethodExport, ModelExport, NewtypeExport,
-    NominalTypeOriginExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport,
-    ParamDefaultExport, ParamExport, PartialExport, PartialPresetExport, PropertyExport, StaticExport, TraitExport,
-    TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
+    LibraryContractMetadata, LibraryExports, LibraryManifest, MethodExport, MethodReadDecoratorExport, ModelExport,
+    NewtypeExport, NominalTypeOriginExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport,
+    ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, PartialExport, PartialPresetExport, PropertyExport,
+    StaticExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef,
 };
 use crate::api_metadata::{
     ApiAlias, ApiCallableMetadata, ApiClass, ApiConst, ApiDeclaration, ApiEnum, ApiEnumVariant, ApiFunction, ApiMethod,
@@ -62,6 +62,7 @@ impl VisitTypeRefs for TypeRef {
             Self::Ownership { inner, .. }
             | Self::TypeToken { inner }
             | Self::Ref { inner }
+            | Self::SignatureParam { inner, .. }
             | Self::MutParam { inner } => inner.visit_type_refs(visit),
             Self::Tuple { elements } => elements.visit_type_refs(visit),
             Self::Named { .. }
@@ -133,7 +134,8 @@ type_fields! {
     ParamDefaultCallArgExport => [value];
     ParamDefaultDictEntryExport => [key, value];
     FunctionExport => [type_params, params, return_type, ownership];
-    MethodExport => [type_params, params, return_type, ownership];
+    MethodExport => [type_params, params, return_type, ownership, read_decorators];
+    MethodReadDecoratorExport => [type_arguments, result];
     FieldExport => [ty, default];
     PropertyExport => [return_type];
     FieldRequirementExport => [ty];
@@ -152,7 +154,7 @@ type_fields! {
     CheckedApiMetadataPackage => [modules];
     CheckedApiMetadata => [declarations];
     ApiFunction => [decorators, type_params, params, return_type, ownership];
-    ApiMethod => [decorators, type_params, params, return_type, ownership];
+    ApiMethod => [decorators, type_params, params, return_type, ownership, read_decorators];
     ApiCallableMetadata => [type_params, params, return_type, ownership];
     ApiProjectedFunction => [callable, decorators];
     ApiModel => [decorators, type_params, trait_adoptions, fields, properties, methods];
@@ -255,19 +257,36 @@ pub fn with_checked_type_routes<T: VisitTypeRefs>(
     value
 }
 
+/// The exact accepted origin a public type leaf retains, independent of how its module stores import bindings.
+pub trait TypeOriginLookup {
+    /// Materialize only this spelling's origin; an absent or unadmitted binding contributes no origin.
+    fn type_origin(&self, name: &str) -> Option<NominalTypeOriginExport>;
+}
+
+impl TypeOriginLookup for BTreeMap<String, NominalTypeOriginExport> {
+    /// Copy an already decoded origin only when its public leaf needs an owned record.
+    fn type_origin(&self, name: &str) -> Option<NominalTypeOriginExport> {
+        self.get(name).cloned()
+    }
+}
+
+impl<T: TypeOriginLookup + ?Sized> TypeOriginLookup for std::sync::Arc<T> {
+    /// Read the immutable module view through its shared owner.
+    fn type_origin(&self, name: &str) -> Option<NominalTypeOriginExport> {
+        self.as_ref().type_origin(name)
+    }
+}
+
 /// Attach origins selected by the declaring checker to their exact named or generic type positions.
 ///
-/// The map contains accepted bindings from this declaration's module. It is never serialized or used to resolve a
+/// The view contains accepted bindings from this declaration's module. It is never serialized or used to resolve a
 /// consumer name: the resulting leaf carries the exact artifact and declaration identity through later projections.
-pub fn with_checked_type_origins<T: VisitTypeRefs>(
-    mut value: T,
-    origins: &BTreeMap<String, NominalTypeOriginExport>,
-) -> T {
+pub fn with_checked_type_origins<T: VisitTypeRefs>(mut value: T, origins: &(impl TypeOriginLookup + ?Sized)) -> T {
     value.visit_type_refs(&mut |ty| {
         if let TypeRef::Named { name, origin } | TypeRef::Applied { name, origin, .. } = ty
             && origin.is_none()
         {
-            *origin = origins.get(name).cloned();
+            *origin = origins.type_origin(name);
         }
     });
     value

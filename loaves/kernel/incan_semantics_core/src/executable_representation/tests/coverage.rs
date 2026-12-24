@@ -1,12 +1,16 @@
 //! Version refusal, public membership, dependency coverage and fragment index tests.
 
+use std::sync::Arc;
+
+use super::super::checked_bodies::{BodyCatalog, CatalogFrame};
 use super::super::crumb_projection::{self, Kind};
 use super::{
-    BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
+    BTreeMap, BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
     DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
     HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, Statement, StatementKind, SurfaceReader,
     SymbolOrigin, body, call, decode_module, identity, module, publication, publish, require_supported_version,
 };
+use crate::body_ir::IdentityScope;
 use crate::test_rows::{SourceMutRow, run_source_mut_rows};
 
 /// Methods and getters retain their checked receiver identities and erase ordinary local identities.
@@ -49,6 +53,7 @@ fn published_member_bodies_keep_checked_receiver_identities() -> Result<(), Box<
                 name: Some("self".into()),
                 identity: Some(Box::new(receiver.clone())),
                 ty: IncanType::Primitive(IncanPrimitiveType::Int),
+                inferred_loan: false,
                 origin: LocalOrigin::Receiver { mutable },
                 scope: ScopeId(0),
                 span: source.span,
@@ -58,6 +63,7 @@ fn published_member_bodies_keep_checked_receiver_identities() -> Result<(), Box<
                 name: Some("item".into()),
                 identity: Some(Box::new(local)),
                 ty: IncanType::Primitive(IncanPrimitiveType::Int),
+                inferred_loan: false,
                 origin: LocalOrigin::UserBinding,
                 scope: ScopeId(0),
                 span: source.span,
@@ -129,13 +135,31 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     ));
     assert_eq!(crumb_projection::write(Kind::Declaration, &seed)?, old);
 
+    let signature = |params| IncanType::Function {
+        params,
+        return_type: Box::new(IncanType::Primitive(IncanPrimitiveType::Int)),
+    };
     let mut replacement = StaticDeclaration {
         canonical: identity("decorate", 1),
-        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        ty: signature(Vec::new()),
         initial: StaticInitializer::Computed(Box::new(body("decorate", 1))),
     };
     let first = LinkedStaticAccessors::for_declaration(&replacement).ok_or("missing replacement binding")?;
     replacement.canonical = identity("decorate", 2);
+    assert_eq!(
+        LinkedStaticAccessors::for_declaration(&replacement).as_ref(),
+        Some(&first)
+    );
+    replacement.ty = signature(vec![crate::IncanCallableParam {
+        name: Some("value".into()),
+        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        kind: crate::IncanCallableParamKind::Normal,
+        has_default: false,
+        is_partial_preset: false,
+        is_mut: false,
+        native_owned: false,
+        input_access: crate::IncanInputAccess::Inferred,
+    }]);
     let second = LinkedStaticAccessors::for_declaration(&replacement).ok_or("missing overload binding")?;
     assert_ne!(first.load, second.load);
     assert_eq!(first.initialize_module, second.initialize_module);
@@ -166,7 +190,7 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     let entry = identity("read", 1);
     let mut reader = body("read", 1);
     reader.return_type = carrier.clone();
-    reader.block.stmts.push(Statement {
+    Arc::make_mut(&mut reader.block).stmts.push(Statement {
         span: reader.span,
         kind: StatementKind::Return { value: Some(read) },
     });
@@ -236,13 +260,19 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// An implementation catalog includes private and ordinary compiled callables with their actual frames.
+/// An implementation catalog includes private and ordinary compiled callables. Equal values are shared within each
+/// frame, and the frames of a module refer to one name scope in the catalog.
 #[test]
 fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+
     let mut compiled = body("compiled", 1);
     compiled.type_parameters.clear();
-    let private = body("private", 2);
-    let module = module(vec![compiled, private]);
+    let mut private = body("private", 2);
+    let names = BTreeMap::from([("Provider".to_owned(), identity("Provider", 17))]);
+    compiled.named_type_identities = IdentityScope::share(names.clone());
+    private.named_type_identities = IdentityScope::share(names);
+    let module = module(vec![compiled, private, body("nameless", 3)]);
     let public = std::collections::BTreeSet::from([identity("compiled", 1)]);
     let prepared = super::super::prepare_surface(
         std::slice::from_ref(&module),
@@ -257,18 +287,53 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     let catalog_end = contents.len();
     let catalog_footer: [u8; 8] = contents[catalog_end - 8..catalog_end].try_into()?;
     let catalog_start = catalog_end - 8 - usize::try_from(u64::from_le_bytes(catalog_footer))?;
-    let catalog: std::collections::BTreeMap<CanonicalSymbolId, (super::super::PublishedBodyRange, bool)> =
+    let catalog: BodyCatalog<'_> =
         crumb_projection::read(Kind::BodyCatalog, &contents[catalog_start..catalog_end - 8])?;
-    assert_eq!(catalog.len(), module.bodies.len());
+    assert_eq!(catalog.frames.len(), module.bodies.len());
+    assert_eq!(contents.windows(8).filter(|text| text == b"Provider").count(), 1);
     for expected in &module.bodies {
         let identity = expected.canonical.as_ref().ok_or("test body has no checked identity")?;
-        let (range, projected) = catalog.get(identity).ok_or("checked body missing")?;
-        assert!(!projected);
+        let CatalogFrame { range, scope } = catalog.frames.get(identity).ok_or("checked body missing")?;
         let start = usize::try_from(range.offset)?;
         let end = start + usize::try_from(range.length)?;
-        let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
+        assert_eq!(expected.name, identity.declaration_name);
+        assert_eq!(expected.span, identity.declaration_span);
+        crumb_projection::assert_distinct_body_slots(&contents[start..end], &expected.name)?;
+        assert_eq!(range.digest, <[u8; 32]>::from(Sha256::digest(&contents[start..end])));
+        let mut actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
+        assert!(actual.named_type_identities.is_empty());
+        let scope = scope.ok_or("checked body has no name scope")?;
+        actual.named_type_identities = IdentityScope::share(catalog.scope(scope).ok_or("name scope missing")?);
         assert_eq!(&actual, expected);
     }
+    assert_eq!(prepared.encoded_bodies, module.bodies.len());
+
+    // The archive's order comes from its catalog, never from the order the callables were authored in.
+    let archive = |bodies: Vec<Body>| {
+        super::super::prepare_surface(
+            &[crate::body_ir::BodyIrModule {
+                bodies,
+                ..module.clone()
+            }],
+            "probe",
+            "1.2.3",
+            &public,
+            &BTreeSet::new(),
+            true,
+            None,
+        )
+    };
+    let reversed = archive(module.bodies.iter().rev().cloned().collect())?;
+    assert_eq!(&reversed.checked_bodies, contents);
+    let empty = archive(Vec::new())?;
+    assert!(empty.checked_bodies.is_empty());
+    assert_eq!(empty.encoded_bodies, 0);
+    let repeated = archive(vec![
+        module.bodies[1].clone(),
+        module.bodies[0].clone(),
+        module.bodies[1].clone(),
+    ]);
+    assert!(repeated.is_err_and(|error| error.to_string().contains("two checked bodies claim")));
     Ok(())
 }
 
@@ -309,7 +374,7 @@ fn unresolved_named_fields_are_uncovered_and_synthesized_projections_remain_cove
     let mut unresolved = body("unresolved", 1);
     let mut place = Place::from_local(LocalId(0));
     place.projection.push(PlaceElem::field("private_secret", None));
-    unresolved.block.stmts.push(Statement {
+    Arc::make_mut(&mut unresolved.block).stmts.push(Statement {
         span: unresolved.span,
         kind: StatementKind::Return {
             value: Some(Operand::place(place.clone(), OwnershipFact::Copy, false)),
@@ -317,7 +382,7 @@ fn unresolved_named_fields_are_uncovered_and_synthesized_projections_remain_cove
     });
     let mut structural = body("structural", 2);
     place.projection = vec![PlaceElem::structural_field("0")];
-    structural.block.stmts.push(Statement {
+    Arc::make_mut(&mut structural.block).stmts.push(Statement {
         span: structural.span,
         kind: StatementKind::Return {
             value: Some(Operand::place(place, OwnershipFact::Copy, false)),
@@ -364,14 +429,16 @@ fn public_membership_and_explicit_empty_body_coverage() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// Linked declarations keep the checked frame allocation and immediately retire its implementation statements.
+/// A compiled frame retires implementation statements but preserves the checked identity needed to link it.
 #[test]
 fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<(), Box<dyn std::error::Error>> {
     use crate::body_ir::LoafCallable;
 
     let mut function = Box::new(body("compiled", 1));
     function.type_parameters.clear();
-    function.block.stmts.push(call(identity("callee", 2)));
+    Arc::make_mut(&mut function.block)
+        .stmts
+        .push(call(identity("callee", 2)));
     let original = std::ptr::from_ref(function.as_ref());
     assert_eq!(
         LoafCallable::compiled_identity(&function),
@@ -384,6 +451,58 @@ fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<()
     assert_eq!(std::ptr::from_ref(frame), original);
     assert_eq!(frame.block.stmts.capacity(), 0);
     assert_eq!(frame.canonical.as_ref(), Some(&callable.canonical));
+
+    let mut static_member = body("new", 2);
+    static_member.type_parameters.clear();
+    let member = static_member.canonical.as_mut().ok_or("missing method identity")?;
+    member.kind = SemanticSourceTargetKind::Method;
+    member.namespace = crate::SymbolNamespace::Member;
+    let eligible = BTreeSet::from([member.clone()]);
+    let owner = CanonicalSymbolId {
+        kind: SemanticSourceTargetKind::Class,
+        declaration_span: HirSourceSpan::new(199, 300),
+        ..identity("Hasher", 1)
+    };
+    static_member.named_type_identities = crate::body_ir::IdentityScope::share(std::collections::BTreeMap::from([(
+        owner.declaration_name.clone(),
+        owner,
+    )]));
+    let native = static_member
+        .stable_callable_identity(None)
+        .ok_or("missing native member")?;
+    let path = crate::body_ir::loaf_symbol_path(&native).ok_or("missing native path")?;
+    let (declaration, requirements) =
+        publication::project_compiled_frame(&static_member, &module(Vec::new()), "probe", &eligible)
+            .map_err(|reason| reason.to_string())?;
+    let ExecutableDeclaration::CompiledCallableFrame { frame, callables, .. } = declaration else {
+        return Err("expected compiled member frame".into());
+    };
+    assert!(frame.named_type_identities.is_empty());
+    let symbol = crate::encode_emitted_symbol(&native);
+    let declaration = ExecutableDeclaration::CompiledCallableFrame {
+        frame,
+        callables,
+        native_symbol: Some(symbol),
+    };
+    let encoded = crumb_projection::write(Kind::Declaration, &declaration)?;
+    let restored: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &encoded)?;
+    let restored_identity = restored
+        .identity()
+        .ok_or("compiled symbol failed declaration admission")?
+        .clone();
+    let ExecutableDeclaration::CompiledCallableFrame {
+        frame,
+        native_symbol: Some(symbol),
+        ..
+    } = restored
+    else {
+        return Err("compiled member lost its published symbol".into());
+    };
+    let callable =
+        LoafCallable::from_published_frame(frame, &symbol).ok_or("projected static member lost its export")?;
+    assert_eq!(restored_identity, callable.canonical);
+    assert_eq!(callable.item, path);
+    assert!(requirements.is_empty());
     Ok(())
 }
 
@@ -394,9 +513,9 @@ fn compiled_contract_excludes_native_implementation() -> Result<(), Box<dyn std:
     native.origin = SymbolOrigin::RustCrate(vec!["serde_json".into()]);
     let mut compiled = body("compiled", 1);
     compiled.type_parameters.clear();
-    compiled.block.stmts.push(call(native.clone()));
+    Arc::make_mut(&mut compiled.block).stmts.push(call(native.clone()));
     let mut governed = body("governed", 2);
-    governed.block.stmts.push(call(native));
+    Arc::make_mut(&mut governed.block).stmts.push(call(native));
     let bytes = publish(
         &module(vec![compiled, governed]),
         &BTreeSet::from([identity("compiled", 1), identity("governed", 2)]),
@@ -617,11 +736,15 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         name: "missing_and_unsupported_dependencies_are_uncovered_transitively",
         source: "caller",
         check: |_source, mut caller| {
-            caller.block.stmts.push(call(identity("private_secret", 2)));
+            Arc::make_mut(&mut caller.block)
+                .stmts
+                .push(call(identity("private_secret", 2)));
             let mut dependent = body("dependent", 3);
-            dependent.block.stmts.push(call(identity("caller", 1)));
+            Arc::make_mut(&mut dependent.block)
+                .stmts
+                .push(call(identity("caller", 1)));
             let mut unsupported = body("unsupported", 4);
-            unsupported.block.stmts.push(Statement {
+            Arc::make_mut(&mut unsupported.block).stmts.push(Statement {
                 span: unsupported.span,
                 kind: StatementKind::Unsupported {
                     description: "never serialized".into(),
@@ -660,6 +783,7 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
             let mut compiled = module;
             compiled.bodies[2].type_parameters.clear();
             compiled.bodies[2].callable_representation = Some(crate::body_ir::CallableRepresentation {
+                callable_result_dependency: Default::default(),
                 function_pointer_locals: Vec::new(),
                 closure_holding_locals: Vec::new(),
                 closure_holding_parameters: Vec::new(),
@@ -680,8 +804,8 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         source: "alpha",
         check: |_source, mut alpha| {
             let mut beta = body("beta", 2);
-            alpha.block.stmts.push(call(identity("beta", 2)));
-            beta.block.stmts.push(call(identity("alpha", 1)));
+            Arc::make_mut(&mut alpha.block).stmts.push(call(identity("beta", 2)));
+            Arc::make_mut(&mut beta.block).stmts.push(call(identity("alpha", 1)));
             let public = BTreeSet::from([identity("alpha", 1), identity("beta", 2)]);
             let forward = publish(&module(vec![alpha.clone(), beta.clone()]), &public)?;
             let reverse = publish(&module(vec![beta, alpha]), &public)?;
@@ -696,8 +820,8 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         source: "alpha",
         check: |_source, mut alpha| {
             let mut beta = body("beta", 2);
-            alpha.block.stmts.push(call(identity("beta", 2)));
-            beta.block.stmts.push(call(identity("alpha", 1)));
+            Arc::make_mut(&mut alpha.block).stmts.push(call(identity("beta", 2)));
+            Arc::make_mut(&mut beta.block).stmts.push(call(identity("alpha", 1)));
             let public = BTreeSet::from([identity("alpha", 1)]);
             let forward = publish(&module(vec![alpha.clone(), beta.clone()]), &public)?;
             let reverse = publish(&module(vec![beta, alpha]), &public)?;
@@ -735,6 +859,7 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
                 mutable: false,
                 input_access: crate::IncanInputAccess::Inferred,
                 native_owned: false,
+                native_vector: false,
                 kind: crate::IncanCallableParamKind::Normal,
                 local: crate::body_ir::LocalId(0),
                 name: "x".into(),
@@ -767,8 +892,10 @@ fn publication_reports_one_public_refusal_at_the_audited_statement() -> Result<(
     let mut exported = body("exported", 1);
     let helper = body("private_helper", 2);
     let site = HirSourceSpan::new(145, 153);
-    exported.block.stmts.push(call(identity("private_helper", 2)));
-    exported.block.stmts.push(Statement {
+    Arc::make_mut(&mut exported.block)
+        .stmts
+        .push(call(identity("private_helper", 2)));
+    Arc::make_mut(&mut exported.block).stmts.push(Statement {
         span: site,
         kind: StatementKind::Unsupported {
             description: "test audit refusal".into(),

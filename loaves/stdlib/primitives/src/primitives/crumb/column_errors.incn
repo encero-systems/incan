@@ -1,7 +1,7 @@
 """Column-specific refusals preserve shared binary causes and precise byte/member context."""
 
-from crate.primitives.crumb.errors import CrumbError, CrumbFailure
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, primitive as binary_primitive
+from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, primitive as binary_primitive
 
 
 pub enum ColumnFailure(str):

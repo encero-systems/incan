@@ -7,9 +7,9 @@ use crate::resolved_type_subst::{
 use super::{
     CanonicalSymbolId, ClassDecl, ClassInfo, CompileError, ConstDecl, EnumDecl, EnumInfo, EnumVariantAliasDecl, Expr,
     HashMap, Ident, InheritedMembers, MethodInfo, MethodPartialDecl, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo,
-    ResolvedType, SemanticSourceTargetKind, Span, Spanned, StaticDecl, StaticInfo, Symbol, SymbolKind, TraitBound,
-    TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, ValueEnumInfo, VariableInfo, VariantDecl, VariantInfo, Visibility,
-    collect_fields, collect_method_aliases, collect_method_overloads, collect_methods_from_overloads,
+    ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, Spanned, StaticDecl, StaticInfo, Symbol, SymbolKind,
+    TraitBound, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, ValueEnumInfo, VariableInfo, VariantDecl, VariantInfo,
+    Visibility, collect_fields, collect_method_aliases, collect_method_overloads, collect_methods_from_overloads,
     collect_properties, freeze_const_type, inject_validate_methods, newtype_allows_implicit_coercion,
     newtype_constraints, owner_resolved_type, resolve_declared_type, type_param_name_set, value_enum_backing,
     value_enum_value_from_literal,
@@ -66,26 +66,28 @@ impl TypeChecker {
             span,
             scope: 0,
         });
-        if !self.symbols.is_active_lookup_binding(symbol_id) {
-            return;
+        if self.symbols.is_active_lookup_binding(symbol_id) {
+            self.local_static_declarations.insert(span);
         }
-        let decl_index = self.static_decls.len();
-        self.static_decl_positions.insert(static_decl.name.clone(), decl_index);
-        self.static_decls.push((static_decl.clone(), span));
     }
 
     /// Register a model declaration with its fields, methods, and derived traits.
     pub(super) fn collect_model(&mut self, model: &ModelDecl, span: Span) {
         let members_private = crate::symbols::members_are_type_private(false, model.visibility);
-        let fields = collect_fields(&model.fields, self, &model.name, &model.type_params, members_private);
-        let properties = collect_properties(&model.properties, self, Some(&model.name), &model.type_params);
-        let mut method_overloads = collect_method_overloads(
-            &model.methods,
-            self,
-            Some(&model.name),
-            &model.type_params,
-            members_private,
-        );
+        let (fields, properties, mut method_overloads, mut trait_adoptions) =
+            self.with_signature_binders(ScopeKind::Model, &model.type_params, |checker| {
+                let fields = collect_fields(&model.fields, checker, &model.name, &model.type_params, members_private);
+                let properties = collect_properties(&model.properties, checker, Some(&model.name), &model.type_params);
+                let methods = collect_method_overloads(
+                    &model.methods,
+                    checker,
+                    Some(&model.name),
+                    &model.type_params,
+                    members_private,
+                );
+                let traits = checker.collect_trait_adoption_infos(&model.traits, Some(&model.name), &model.type_params);
+                (fields, properties, methods, traits)
+            });
         let mut methods = collect_methods_from_overloads(&method_overloads);
 
         let derives = self.extract_derive_names(&model.decorators);
@@ -111,8 +113,6 @@ impl TypeChecker {
         }
         let method_aliases = collect_method_aliases(&model.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&model.name, &model.method_partials, &mut methods, &mut method_overloads);
-        let mut trait_adoptions =
-            self.collect_trait_adoption_infos(&model.traits, Some(&model.name), &model.type_params);
         trait_adoptions.extend(self.collect_derive_trait_adoption_infos(&derives));
 
         let symbol_id = self.symbols.define(Symbol {
@@ -122,6 +122,9 @@ impl TypeChecker {
                 traits: model.traits.iter().map(|t| t.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 fields,
                 field_order,
                 properties,
@@ -133,7 +136,7 @@ impl TypeChecker {
             scope: 0,
         });
         if self.symbols.is_active_lookup_binding(symbol_id) {
-            self.record_local_rust_derive_paths(&model.name, &model.decorators);
+            self.record_local_derives(symbol_id, &model.name, &model.decorators);
         }
     }
 
@@ -152,7 +155,21 @@ impl TypeChecker {
 
         // A later declaration check diagnoses any repeated field. Keep the inherited slot and its default intact.
         let members_private = crate::symbols::members_are_type_private(true, class.visibility);
-        for (name, field) in collect_fields(&class.fields, self, &class.name, &class.type_params, members_private) {
+        let (own_fields, own_properties, own_method_overloads, mut trait_adoptions) =
+            self.with_signature_binders(ScopeKind::Class, &class.type_params, |checker| {
+                let fields = collect_fields(&class.fields, checker, &class.name, &class.type_params, members_private);
+                let properties = collect_properties(&class.properties, checker, Some(&class.name), &class.type_params);
+                let methods = collect_method_overloads(
+                    &class.methods,
+                    checker,
+                    Some(&class.name),
+                    &class.type_params,
+                    members_private,
+                );
+                let traits = checker.collect_trait_adoption_infos(&class.traits, Some(&class.name), &class.type_params);
+                (fields, properties, methods, traits)
+            });
+        for (name, field) in own_fields {
             fields.entry(name).or_insert(field);
         }
         for field in class
@@ -173,29 +190,15 @@ impl TypeChecker {
             }
             field_provider_libraries.remove(&field.node.name);
         }
-        properties.extend(collect_properties(
-            &class.properties,
-            self,
-            Some(&class.name),
-            &class.type_params,
-        ));
+        properties.extend(own_properties);
 
         // Add own methods (can override inherited ones)
-        let own_method_overloads = collect_method_overloads(
-            &class.methods,
-            self,
-            Some(&class.name),
-            &class.type_params,
-            members_private,
-        );
         methods.extend(collect_methods_from_overloads(&own_method_overloads));
         method_overloads.extend(own_method_overloads);
 
         let derives = self.extract_derive_names(&class.decorators);
         let method_aliases = collect_method_aliases(&class.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&class.name, &class.method_partials, &mut methods, &mut method_overloads);
-        let mut trait_adoptions =
-            self.collect_trait_adoption_infos(&class.traits, Some(&class.name), &class.type_params);
         trait_adoptions.extend(self.collect_derive_trait_adoption_infos(&derives));
 
         let symbol_id = self.symbols.define(Symbol {
@@ -206,6 +209,9 @@ impl TypeChecker {
                 traits: class.traits.iter().map(|t| t.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 fields,
                 field_defaults: Box::new(field_defaults),
                 field_default_metadata: Box::new(field_default_metadata),
@@ -220,7 +226,7 @@ impl TypeChecker {
             scope: 0,
         });
         if self.symbols.is_active_lookup_binding(symbol_id) {
-            self.record_local_rust_derive_paths(&class.name, &class.decorators);
+            self.record_local_derives(symbol_id, &class.name, &class.decorators);
         }
     }
 
@@ -321,7 +327,12 @@ impl TypeChecker {
 
     /// Register a newtype declaration with its underlying type and methods.
     pub(super) fn collect_newtype(&mut self, nt: &NewtypeDecl, span: Span) {
-        let resolved_underlying = self.resolve_type_checked(&nt.underlying);
+        let (resolved_underlying, mut trait_adoptions) =
+            self.with_signature_binders(ScopeKind::Block, &nt.type_params, |checker| {
+                let underlying = checker.resolve_type_checked(&nt.underlying);
+                let traits = checker.collect_trait_adoption_infos(&nt.traits, Some(&nt.name), &nt.type_params);
+                (underlying, traits)
+            });
         let underlying = if nt.is_rusttype {
             self.rust_path_for_rusttype_underlying(&resolved_underlying)
                 .map(ResolvedType::RustPath)
@@ -338,7 +349,6 @@ impl TypeChecker {
             })
             .collect();
         let derives = self.extract_derive_names(&nt.decorators);
-        let mut trait_adoptions = self.collect_trait_adoption_infos(&nt.traits, Some(&nt.name), &nt.type_params);
         trait_adoptions.extend(self.collect_derive_trait_adoption_infos(&derives));
 
         // Define a placeholder symbol FIRST so methods can reference the newtype name
@@ -349,14 +359,16 @@ impl TypeChecker {
                 is_rusttype: nt.is_rusttype,
                 has_interop: !nt.interop_edges.is_empty(),
                 underlying: underlying.clone(),
-                constraints: newtype_constraints(&nt.underlying.node),
+                constraints: newtype_constraints(&nt.underlying.node, nt.is_constrained_scalar),
                 implicit_coercion_enabled: newtype_allows_implicit_coercion(&nt.decorators),
                 method_rebindings,
                 traits: nt.traits.iter().map(|trait_ref| trait_ref.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
-                rust_builtin_derives: Vec::new(),
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
                 derive_list_complete: false,
+                automatic_derives_listed: false,
                 method_aliases: HashMap::new(),
                 methods: HashMap::new(), // Empty for now
                 method_overloads: HashMap::new(),
@@ -367,29 +379,20 @@ impl TypeChecker {
         if !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
-        self.record_local_rust_derive_paths(&nt.name, &nt.decorators);
+        self.record_local_derives(symbol_id, &nt.name, &nt.decorators);
 
         // Now collect methods - they can reference the newtype name
         let members_private = crate::symbols::members_are_type_private(false, nt.visibility);
-        let mut method_overloads =
-            collect_method_overloads(&nt.methods, self, Some(&nt.name), &nt.type_params, members_private);
+        let mut method_overloads = self.with_signature_binders(ScopeKind::Block, &nt.type_params, |checker| {
+            collect_method_overloads(&nt.methods, checker, Some(&nt.name), &nt.type_params, members_private)
+        });
         let mut methods = collect_methods_from_overloads(&method_overloads);
         let method_aliases = collect_method_aliases(&nt.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&nt.name, &nt.method_partials, &mut methods, &mut method_overloads);
 
-        // Store the declaring module's derive evidence with the type used by importers.
-        let derive_facts = self.local_derive_facts.get(&nt.name);
-        let rust_builtin_derives = derive_facts
-            .into_iter()
-            .flat_map(|facts| &facts.rust_builtin_derives)
-            .map(|derive| incan_lang::lang::derives::as_str(*derive).to_owned())
-            .collect();
-        let derive_list_complete = derive_facts.is_some_and(|facts| !facts.has_unclassified_rust_derive);
         if let Some(sym) = self.symbols.get_mut(symbol_id)
             && let SymbolKind::Type(TypeInfo::Newtype(info)) = &mut sym.kind
         {
-            info.rust_builtin_derives = rust_builtin_derives;
-            info.derive_list_complete = derive_list_complete;
             info.methods = methods;
             info.method_aliases = method_aliases;
             info.method_overloads = method_overloads;
@@ -466,18 +469,23 @@ impl TypeChecker {
             .iter()
             .map(|variant| variant.node.name.clone())
             .collect::<Vec<_>>();
-        let variant_fields: HashMap<_, _> = active_variants
-            .iter()
-            .map(|variant| {
-                let fields = variant
-                    .node
-                    .fields
+        let (variant_fields, mut trait_adoptions) =
+            self.with_signature_binders(ScopeKind::Block, &en.type_params, |checker| {
+                let fields = active_variants
                     .iter()
-                    .map(|field| self.resolve_stored_type_checked(field))
-                    .collect();
-                (variant.node.name.clone(), fields)
-            })
-            .collect();
+                    .map(|variant| {
+                        let fields = variant
+                            .node
+                            .fields
+                            .iter()
+                            .map(|field| checker.resolve_stored_type_checked(field))
+                            .collect();
+                        (variant.node.name.clone(), fields)
+                    })
+                    .collect::<HashMap<_, _>>();
+                let traits = checker.collect_trait_adoption_infos(&en.traits, Some(&en.name), &en.type_params);
+                (fields, traits)
+            });
         let variant_aliases: HashMap<_, _> = active_variant_aliases
             .iter()
             .map(|alias| (alias.node.name.clone(), alias.node.target.clone()))
@@ -515,7 +523,6 @@ impl TypeChecker {
                 .collect(),
         });
 
-        let mut trait_adoptions = self.collect_trait_adoption_infos(&en.traits, Some(&en.name), &en.type_params);
         trait_adoptions.extend(self.collect_derive_trait_adoption_infos(&derives));
         let symbol_id = self.symbols.define(Symbol {
             name: en.name.clone(),
@@ -529,6 +536,9 @@ impl TypeChecker {
                 variant_aliases: variant_aliases.clone(),
                 value_enum,
                 derives,
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 methods: HashMap::new(),
                 method_overloads: HashMap::new(),
             })),
@@ -538,11 +548,12 @@ impl TypeChecker {
         if !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
-        self.record_local_rust_derive_paths(&en.name, &en.decorators);
+        self.record_local_derives(symbol_id, &en.name, &en.decorators);
 
         let members_private = crate::symbols::members_are_type_private(false, en.visibility);
-        let method_overloads =
-            collect_method_overloads(&en.methods, self, Some(&en.name), &en.type_params, members_private);
+        let method_overloads = self.with_signature_binders(ScopeKind::Block, &en.type_params, |checker| {
+            collect_method_overloads(&en.methods, checker, Some(&en.name), &en.type_params, members_private)
+        });
         let methods = collect_methods_from_overloads(&method_overloads);
         if let Some(sym) = self.symbols.get_mut(symbol_id)
             && let SymbolKind::Type(TypeInfo::Enum(info)) = &mut sym.kind

@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Mutex;
 
 /// Keep the selected backend, release the plan before the LLVM wait, and preserve any private link handoff.
@@ -25,6 +26,7 @@ pub(super) fn install(
     config: &mut Config,
     handoff: Option<(File, BTreeMap<String, PreviousObject>)>,
     development: bool,
+    retire_inputs: bool,
 ) {
     let selected = config.make_codegen_backend.take();
     config.make_codegen_backend = Some(Box::new(move |session| {
@@ -40,6 +42,7 @@ pub(super) fn install(
         Box::new(NativeCodegen {
             backend,
             development,
+            retire_inputs,
             allocator: Mutex::new(Vec::new()),
             handoff: Mutex::new(handoff.map(|(file, previous)| PendingLink {
                 file,
@@ -54,6 +57,7 @@ pub(super) fn install(
 struct NativeCodegen {
     backend: Box<dyn CodegenBackend>,
     development: bool,
+    retire_inputs: bool,
     allocator: Mutex<Vec<NativeLib>>,
     handoff: Mutex<Option<PendingLink>>,
 }
@@ -135,7 +139,13 @@ impl CodegenBackend for NativeCodegen {
             *allocator = development_allocator::link_arguments(tcx);
             drop(allocator);
         }
-        self.backend.codegen_crate(tcx)
+        let ongoing = self.backend.codegen_crate(tcx);
+        // Every codegen unit has now been compiled or taken from the previous session, so the opt-in query report
+        // sees the colors this compile settled.
+        if let Err(error) = super::query_report::write(tcx) {
+            tcx.dcx().fatal(error);
+        }
+        ongoing
     }
 
     /// rustc has finished every query before invoking this step. Remaining work reads the backend's own modules.
@@ -146,16 +156,21 @@ impl CodegenBackend for NativeCodegen {
         outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        if let Err(error) = super::rustc_queries::retire_active_plan() {
-            session.dcx().fatal(error.to_string());
+        if self.retire_inputs {
+            if let Err(error) = super::rustc_queries::retire_active_plan() {
+                session.dcx().fatal(error.to_string());
+            }
+            crate::native_crates::release_extern_crates();
+            if let Err(error) = crate::spans::release_captured_sources() {
+                session.dcx().fatal(error);
+            }
+            incan_platform_clock::release_free_heap();
+            tracing::trace!(target: "incan::invocation", "native plan heap retired");
         }
-        crate::native_crates::release_extern_crates();
-        if let Err(error) = crate::spans::release_captured_sources() {
+        let (mut modules, products) = self.backend.join_codegen(ongoing, session, outputs, crate_info);
+        if let Err(error) = super::native_caller_locations::append_object(session, &mut modules) {
             session.dcx().fatal(error);
         }
-        incan_platform_clock::release_free_heap();
-        tracing::trace!(target: "incan::invocation", "native plan heap retired");
-        let (modules, products) = self.backend.join_codegen(ongoing, session, outputs, crate_info);
         if let Ok(mut output) = self.handoff.lock()
             && let Some(pending) = output.as_mut()
         {
@@ -180,7 +195,7 @@ impl CodegenBackend for NativeCodegen {
     fn link(
         &self,
         session: &Session,
-        modules: CompiledModules,
+        mut modules: CompiledModules,
         mut crate_info: CrateInfo,
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
@@ -208,8 +223,83 @@ impl CodegenBackend for NativeCodegen {
             crate_info.used_libraries.append(&mut allocator);
             drop(allocator);
         }
+        let _archive = stage_incremental_archive(session, &mut modules, &crate_info, outputs).unwrap_or_else(|error| {
+            session
+                .dcx()
+                .fatal(format!("cannot stage native archive objects: {error}"))
+        });
         self.backend.link(session, modules, crate_info, metadata, outputs);
     }
+}
+
+/// Keep rustc's unique codegen paths out of the archive and its object-name index. Every member is moved or
+/// linked within the codegen directory's filesystem, and rustc still owns the archive and metadata writer.
+fn stage_incremental_archive(
+    session: &Session,
+    modules: &mut CompiledModules,
+    crate_info: &CrateInfo,
+    outputs: &OutputFilenames,
+) -> std::io::Result<Option<tempfile::TempDir>> {
+    use rustc_session::config::{DebugInfo, OutputType};
+    use rustc_target::spec::SplitDebuginfo;
+
+    if session.opts.incremental.is_none()
+        || crate_info.crate_types != [CrateType::Rlib]
+        || !outputs.outputs.should_link()
+    {
+        return Ok(None);
+    }
+    let Some(parent) = modules
+        .modules
+        .iter()
+        .flat_map(|module| [&module.object, &module.global_asm_object])
+        .find_map(|object| object.as_deref().and_then(Path::parent))
+    else {
+        return Ok(None);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let directory = tempfile::Builder::new().prefix(".incan-archive-").tempdir_in(parent)?;
+    let output_name = outputs.with_extension("rlib");
+    let stem = output_name.file_stem().and_then(|stem| stem.to_str()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "native archive output has no file stem",
+        )
+    })?;
+    let archive_paths = OutputFilenames::new(
+        directory.path().into(),
+        crate_info.local_crate_name.to_string(),
+        stem.to_owned(),
+        None,
+        None,
+        None,
+        None,
+        String::new(),
+        outputs.outputs.clone(),
+    );
+    let keep_objects = session.opts.cg.save_temps
+        || outputs.outputs.contains_key(&OutputType::Object)
+        || (session.opts.debuginfo != DebugInfo::None && session.split_debuginfo() == SplitDebuginfo::Unpacked);
+    for module in &mut modules.modules {
+        for (object, extension) in [
+            (&mut module.object, OutputType::Object.extension()),
+            (&mut module.global_asm_object, "asm.o"),
+        ] {
+            let Some(object) = object else { continue };
+            let archive_path = archive_paths.temp_path_ext_for_cgu(extension, &module.name);
+            if keep_objects {
+                std::fs::hard_link(&*object, &archive_path)?;
+            } else {
+                std::fs::rename(&*object, &archive_path)?;
+            }
+            *object = archive_path;
+        }
+    }
+    Ok(Some(directory))
 }
 
 /// Resolve each cache transfer through the backend's saved regular "o" slot, never through an assembly or dwo path.

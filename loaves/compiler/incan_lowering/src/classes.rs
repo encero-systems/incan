@@ -35,6 +35,15 @@ pub fn frame_type(
     if range_value_local(&local.ty, &local.origin) {
         return Ok(PlanType::RangeValue);
     }
+    if let Some(mutable) = receiver_mode(&local.origin)
+        && let Some((_, carrier)) = &constructors.open_primitive_receiver
+    {
+        return if mutable {
+            crate::layout_types::mutable_receiver_type(carrier.clone())
+        } else {
+            crate::layout_types::shared_receiver_type(carrier.clone())
+        };
+    }
     let ty = native_source_type(constructors, nominals, enums, &[], &local.ty, intrinsics, source_file)?;
     match receiver_mode(&local.origin) {
         Some(mutable) => {
@@ -51,6 +60,12 @@ pub fn frame_type(
                     }
                     return Ok(PlanType::EnumRef(*index, name.clone()));
                 }
+                PlanType::Applied(..) | PlanType::Parameter(..) => {
+                    if mutable {
+                        return Ok(PlanType::ScalarMutRef(vec![ty]));
+                    }
+                    return Ok(PlanType::ScalarRef(vec![ty]));
+                }
                 _ => {}
             }
             Err("unsupported Body IR nonnominal receiver".into())
@@ -64,9 +79,28 @@ pub fn frame_type(
 /// frame after an edit moves it. A frame the compiler generated, or one without a checked declaration, keeps its
 /// host's naming.
 pub fn function_name(module: &BodyIrModule, body: &Body) -> String {
-    match declared_frame_name(module, body) {
+    function_name_with_overloads(module, body, |identity| has_overloaded_name(module, identity))
+}
+
+/// Resolve the same native name with an overload lookup already prepared by a batch caller.
+pub(crate) fn function_name_with_overloads(
+    module: &BodyIrModule,
+    body: &Body,
+    overloaded: impl FnOnce(&CanonicalSymbolId) -> bool,
+) -> String {
+    match declared_frame_name(module, body, overloaded) {
         Some(name) => name,
         None => host_frame_name(module, body),
+    }
+}
+
+/// Lend a callable's symbol component even when its visible entry keeps an unqualified source name.
+pub(crate) fn callable_binding_component(body: &Body, identity: &CanonicalSymbolId) -> String {
+    match identity.kind {
+        SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property => {
+            method_frame_name(String::new(), body, identity)
+        }
+        _ => signature(body, identity),
     }
 }
 
@@ -75,7 +109,11 @@ pub fn function_name(module: &BodyIrModule, body: &Body) -> String {
 /// type arguments. Parameter types are spelled for a single definition too, so adding or removing an overload renames
 /// no other frame. In its own module a function that shares its name with no other function keeps its source name, by
 /// which entries and tests are called; a partial is called as the function it presets.
-fn declared_frame_name(module: &BodyIrModule, body: &Body) -> Option<String> {
+fn declared_frame_name(
+    module: &BodyIrModule,
+    body: &Body,
+    overloaded: impl FnOnce(&CanonicalSymbolId) -> bool,
+) -> Option<String> {
     let identity = body.canonical.as_ref()?;
     if body.span.is_generated() {
         return None;
@@ -88,22 +126,37 @@ fn declared_frame_name(module: &BodyIrModule, body: &Body) -> Option<String> {
         module_prefix(&owner)
     };
     match &identity.kind {
-        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial if local => {
-            if !has_overloaded_name(module, identity) {
-                return Some(body.name.clone());
-            }
-            Some(format!("{prefix}_overload{}", signature(body, identity)))
-        }
-        // A function scoped inside another is called only from its host's plan.
         SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial => {
-            (identity.namespace == SymbolNamespace::OrdinaryLexical && identity.scope_discriminant.is_none())
-                .then(|| format!("{prefix}_named{}", signature(body, identity)))
+            free_frame_name(&body.name, identity, local, &prefix, overloaded, || {
+                signature(body, identity)
+            })
         }
         SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property => {
             Some(method_frame_name(prefix, body, identity))
         }
         _ => None,
     }
+}
+
+/// Choose the native scope and spelling shared by a free function and each application of its checked signature.
+fn free_frame_name(
+    name: &str,
+    identity: &CanonicalSymbolId,
+    local: bool,
+    prefix: &str,
+    overloaded: impl FnOnce(&CanonicalSymbolId) -> bool,
+    signature: impl FnOnce() -> String,
+) -> Option<String> {
+    if local {
+        return Some(if overloaded(identity) {
+            format!("{prefix}_overload{}", signature())
+        } else {
+            name.to_owned()
+        });
+    }
+    // A function scoped inside another is called only from its host's plan.
+    (identity.namespace == SymbolNamespace::OrdinaryLexical && identity.scope_discriminant.is_none())
+        .then(|| format!("{prefix}_named{}", signature()))
 }
 
 /// Name a method or property frame by its kind, its declaring owner, the adopter it runs for, the trait instantiations
@@ -185,18 +238,33 @@ fn implemented_component(implemented: &ImplementedTrait) -> String {
 /// a method frame spells that apart. Types use the generic-instance encoding; an instance's name already extends the
 /// source name with its type arguments in that encoding.
 fn signature(body: &Body, identity: &CanonicalSymbolId) -> String {
+    signature_parts(
+        &body.name,
+        identity,
+        (body.params.len(), body.params.iter().map(|parameter| &parameter.ty)),
+        &body.return_type,
+    )
+}
+
+/// Spell the selected signature independently of how its declaration acquired concrete parameters.
+fn signature_parts<'a>(
+    selected_name: &str,
+    identity: &CanonicalSymbolId,
+    (arity, parameters): (usize, impl Iterator<Item = &'a IncanType>),
+    result: &IncanType,
+) -> String {
     let source = identity.declaration_name.as_str();
-    let mut name = format!("{}_params_{}", symbol_component(source), body.params.len());
-    for param in &body.params {
-        name.push_str(&type_component(&param.ty));
+    let mut name = format!("{}_params_{}", symbol_component(source), arity);
+    for parameter in parameters {
+        name.push_str(&type_component(parameter));
     }
     name.push_str("_returns");
-    name.push_str(&type_component(&body.return_type));
-    match body.name.strip_prefix(source) {
+    name.push_str(&type_component(result));
+    match selected_name.strip_prefix(source) {
         Some(arguments) => name.push_str(arguments),
         None => {
             name.push_str("_as");
-            name.push_str(&symbol_component(&body.name));
+            name.push_str(&symbol_component(selected_name));
         }
     }
     name
@@ -211,59 +279,43 @@ fn module_prefix(owner: &str) -> String {
     prefix
 }
 
-/// Name a frame that only its host's plan calls, and that is lowered with it: a compiler-generated frame, a frame
-/// without a checked declaration, and a function scoped inside another.
+/// Name a compiler-generated or internal frame by its checked declaration, signature and receiver specialization.
 fn host_frame_name(module: &BodyIrModule, body: &Body) -> String {
+    let owner = body.canonical.as_ref().and_then(canonical_module_identity);
+    let mut name = module_prefix(owner.as_deref().unwrap_or_else(|| module.module_id.path()));
     let receiver = body
         .locals
         .first()
-        .filter(|first| receiver_mode(&first.origin).is_some())
-        .map(|first| type_component(&first.ty))
-        .unwrap_or_default();
-    // Instances of one generic frame share its span; the instantiated name tells them apart.
-    let instance = if body.type_parameters.is_empty() {
-        String::new()
+        .filter(|first| receiver_mode(&first.origin).is_some());
+    if let Some(receiver) = receiver {
+        name.push_str("_receiver");
+        name.push_str(&type_component(&receiver.ty));
+    }
+    if let Some(identity) = &body.canonical {
+        name.push_str(&symbol_component(identity.kind.as_str()));
+        name.push_str(&signature(body, identity));
     } else {
-        symbol_component(&body.name)
-    };
-    let foreign = body
-        .canonical
-        .as_ref()
-        .and_then(canonical_module_identity)
-        .filter(|owner| owner.as_str() != module.module_id.path());
-    match foreign {
-        Some(owner) => {
-            let receiver = if receiver.is_empty() {
-                receiver
-            } else {
-                format!("_receiver{receiver}")
-            };
-            format!(
-                "{}{receiver}{instance}_{}_{}",
-                module_prefix(&owner),
-                body_span_symbol(body),
-                body.span.end
-            )
+        name.push_str("_helper");
+        name.push_str(&symbol_component(&body.name));
+        for parameter in &body.params {
+            name.push_str(&type_component(&parameter.ty));
         }
-        None => format!("__incan_body_{}{receiver}{instance}", body_span_symbol(body)),
+        name.push_str(&type_component(&body.return_type));
     }
-}
-
-/// Retain authored symbols while distinguishing generated frames by their complete checked declaration identity.
-fn body_span_symbol(body: &Body) -> String {
-    let mut symbol = body.span.start.to_string();
-    if body.span.is_generated() {
-        symbol.push_str(&symbol_component(body.direct_call_id.path()));
-    }
-    symbol
+    name
 }
 
 /// Read explicit checked entry identities; an ordinary imported main keeps ordinary function semantics.
 pub fn is_program_entry(module: &BodyIrModule, body: &Body) -> bool {
+    body.name == "main" && is_named_program_entry(module, body, &function_name(module, body))
+}
+
+/// Determine program entry membership when the caller already selected the native frame name.
+pub(crate) fn is_named_program_entry(module: &BodyIrModule, body: &Body, name: &str) -> bool {
     if body.name != "main" {
         return false;
     }
-    if function_name(module, body) == "main" {
+    if name == "main" {
         return true;
     }
     match &body.canonical {

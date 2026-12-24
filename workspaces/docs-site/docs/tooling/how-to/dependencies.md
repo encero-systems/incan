@@ -1,6 +1,6 @@
 # Manage dependencies
 
-Dev.8 builds local Loaf dependencies and links registry Loaves from the installed toolchain's compiled closure.
+Oven builds local Loaf dependencies and links registry Loaves from the installed toolchain's compiled closure.
 
 ## Add a local Incan library
 

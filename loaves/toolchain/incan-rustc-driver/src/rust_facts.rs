@@ -29,6 +29,9 @@ mod crate_discovery;
 #[cfg(test)]
 mod declaration_tests;
 mod declarations;
+mod headers;
+#[cfg(test)]
+mod implementation_tests;
 mod item_descriptions;
 mod public_paths;
 mod thread_safety;
@@ -36,7 +39,10 @@ mod thread_safety;
 use crate_discovery::{
     describe_crate_items, describe_crates, describe_paths, display, macro_forms, public_items, visible_path,
 };
-pub(crate) use crate_discovery::{native_item_kind, primitive_owner, primitive_types, resolve};
+pub(crate) use crate_discovery::{module_children, native_item_kind, primitive_owner, primitive_types, resolve};
+pub(crate) use headers::{
+    hir_crate_items, local_headers, require_post_header_query, resolve_mixed_header, typeck_root,
+};
 use item_descriptions::{describe, inherent_methods, note_named, trait_impls};
 
 /// Extract the crate being built through the same declaration producer as an installed crate.
@@ -50,8 +56,13 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
     let local = rustc_hir::def_id::LOCAL_CRATE;
     let _source_crate = crate_discovery::SourceCrate::enter(local.as_def_id());
     let name = tcx.crate_name(local).to_string();
-    let entries = public_items(tcx, local.as_def_id(), &name);
+    let mut entries = public_items(tcx, local.as_def_id(), &name);
+    entries.retain(|(_, def)| {
+        !def.as_local()
+            .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
+    });
     let paths = public_paths::LocalExportPaths::enter(tcx, &entries);
+    let _templates = item_descriptions::ImplTemplateScope::enter();
     let mut definitions = BTreeMap::new();
     let mut layouts = HashMap::new();
     let items = describe_crate_items(tcx, entries, false, &mut definitions, &mut layouts);
@@ -73,6 +84,9 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
 
     // ---- Source declarations absent from the source-visible lookup table ----
     for local in tcx.iter_local_def_id() {
+        if crate::adapter::mixed_incan_definition(tcx, local) {
+            continue;
+        }
         let def = local.to_def_id();
         if !crate::rust_graph_records::represented_declaration(tcx.def_kind(def)) || graph_bindings.contains_key(&def) {
             continue;
@@ -289,6 +303,23 @@ pub(crate) fn extract_profiled(
     request: RustFactsRequest<'_>,
     timed: bool,
 ) -> Result<(NativeFacts, Option<RustFactsTimings>), String> {
+    extract_in_session(request, timed, None)
+}
+
+/// Read a caller signature and the archive paths resolved by that same rustc metadata session.
+pub(crate) fn extract_caller_facts(
+    request: RustFactsRequest<'_>,
+    loaded: &mut BTreeMap<String, BTreeSet<PathBuf>>,
+) -> Result<NativeFacts, String> {
+    extract_in_session(request, false, Some(loaded)).map(|(facts, _)| facts)
+}
+
+/// Run one metadata session, recording only the optional outputs requested by its consumer.
+fn extract_in_session(
+    request: RustFactsRequest<'_>,
+    timed: bool,
+    loaded: Option<&mut BTreeMap<String, BTreeSet<PathBuf>>>,
+) -> Result<(NativeFacts, Option<RustFactsTimings>), String> {
     let roots = request.scope.roots();
     // A cross extraction names a procedural macro by its host and its target build; any other root has one artifact.
     let cross = request
@@ -347,6 +378,7 @@ pub(crate) fn extract_profiled(
         stub,
         scope: request.scope,
         facts: NativeFacts::new(),
+        loaded,
         timings: timed.then(|| RustFactsTimings {
             started: Instant::now(),
             rustc_load: Duration::ZERO,
@@ -364,6 +396,7 @@ struct FactsCallbacks<'a> {
     stub: String,
     scope: RustFactsScope<'a>,
     facts: NativeFacts,
+    loaded: Option<&'a mut BTreeMap<String, BTreeSet<PathBuf>>>,
     timings: Option<RustFactsTimings>,
 }
 
@@ -386,6 +419,7 @@ impl rustc_driver::Callbacks for FactsCallbacks<'_> {
         let mut layouts = HashMap::new();
         let consumer = matches!(self.scope, RustFactsScope::Paths { .. }).then_some(tcx);
         let scope = public_paths::LocalExportPaths::bounded(consumer);
+        let _templates = item_descriptions::ImplTemplateScope::enter();
         let public_roots;
         self.facts.items = match &self.scope {
             RustFactsScope::Paths {
@@ -432,6 +466,16 @@ impl rustc_driver::Callbacks for FactsCallbacks<'_> {
         });
         declarations::project(tcx, &mut self.facts, definitions, layouts);
         self.facts.type_names = scope.type_names(public_roots);
+        if let Some(loaded) = &mut self.loaded {
+            for &krate in tcx.crates(()) {
+                if let Some(archive) = tcx.used_crate_source(krate).rlib.as_deref() {
+                    loaded
+                        .entry(tcx.crate_name(krate).to_string())
+                        .or_default()
+                        .insert(archive.to_owned());
+                }
+            }
+        }
         if let (Some(timings), Some(projected)) = (&mut self.timings, projected) {
             timings.declarations = projected.elapsed();
         }

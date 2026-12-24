@@ -2,26 +2,92 @@
 
 from rust::incan_std_primitives::file import File as NativeFile
 from rust::std::cell import RefCell
+from rust::std::io import Error as NativeIoError
 from rust::std::rc import Rc
-from crate.primitives.fs.path import PrimitivePath
+from loaf.primitives.fs.path import PrimitivePath
 
 
 pub class FileHandle:
-    """A retained host file handle released after its last shared handle leaves scope."""
+    """A retained host file handle whose methods preserve native I/O errors."""
 
     pub handle: Rc[RefCell[NativeFile]]
+
+    @staticmethod
+    pub def open_read(path: PrimitivePath) -> Result[Self, NativeIoError]:
+        """Open an owned read-only handle for a primitive path."""
+        return NativeFile.open_read_native(path.value).map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+
+    @staticmethod
+    pub def open_write(path: PrimitivePath) -> Result[Self, NativeIoError]:
+        """Open an owned write handle, creating the file and truncating an existing file."""
+        return NativeFile
+            .open_options_native(path.value, false, true, false, true, true, false)
+            .map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+
+    @staticmethod
+    pub def open_options(
+        path: PrimitivePath,
+        readable: bool,
+        writable: bool,
+        appendable: bool,
+        truncating: bool,
+        creating: bool,
+        creating_new: bool,
+    ) -> Result[Self, NativeIoError]:
+        """Open an owned handle with explicit host flags and no higher-level mode policy."""
+        return NativeFile
+            .open_options_native(path.value, readable, writable, appendable, truncating, creating, creating_new)
+            .map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+
+    pub def read_chunk(self, max_bytes: int) -> Result[bytes, NativeIoError]:
+        """Read at most a positive byte count, permitting a short read and using an empty result for EOF."""
+        mut handle = self.handle.borrow_mut()
+        return handle.read_chunk_native(max_bytes)
+
+    pub def read_remaining(self) -> Result[bytes, NativeIoError]:
+        """Read every remaining byte from the current cursor."""
+        mut handle = self.handle.borrow_mut()
+        return handle.read_remaining_native()
+
+    pub def write_all(self, data: bytes) -> Result[int, NativeIoError]:
+        """Write every byte at the current cursor and return the accepted byte count."""
+        mut handle = self.handle.borrow_mut()
+        return handle.write_all_native(data)
+
+    pub def tell(self) -> Result[int, NativeIoError]:
+        """Return the current byte cursor position."""
+        mut handle = self.handle.borrow_mut()
+        return handle.tell_native()
+
+    pub def seek(self, offset: int, whence: int) -> Result[int, NativeIoError]:
+        """Move the cursor relative to the start, current position or end and return its new position."""
+        mut handle = self.handle.borrow_mut()
+        return handle.seek_native(offset, whence)
+
+    pub def flush(self) -> Result[None, NativeIoError]:
+        """Flush buffered writes to the host handle."""
+        mut handle = self.handle.borrow_mut()
+        return handle.flush_native()
+
+    pub def sync(self) -> Result[None, NativeIoError]:
+        """Ask the host to synchronize file data and metadata to durable storage."""
+        mut handle = self.handle.borrow_mut()
+        return handle.sync_native()
+
+    pub def sync_data(self) -> Result[None, NativeIoError]:
+        """Ask the host to synchronize file data without requiring all metadata."""
+        mut handle = self.handle.borrow_mut()
+        return handle.sync_data_native()
 
 
 pub def open_read(path: PrimitivePath) -> Result[FileHandle, str]:
     """Open an owned read-only handle for a primitive path."""
-    return NativeFile.open_read(path.value).map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+    return FileHandle.open_read(path).map_err((error) => str(error))
 
 
 pub def open_write(path: PrimitivePath) -> Result[FileHandle, str]:
     """Open an owned write handle, creating the file and truncating an existing file."""
-    return NativeFile
-        .open_options(path.value, false, true, false, true, true, false)
-        .map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+    return FileHandle.open_write(path).map_err((error) => str(error))
 
 
 pub def open_options(
@@ -34,54 +100,45 @@ pub def open_options(
     creating_new: bool,
 ) -> Result[FileHandle, str]:
     """Open an owned handle with explicit host flags and no higher-level mode policy."""
-    return NativeFile
-        .open_options(path.value, readable, writable, appendable, truncating, creating, creating_new)
-        .map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+    opened = FileHandle.open_options(path, readable, writable, appendable, truncating, creating, creating_new)
+    return opened.map_err((error) => str(error))
 
 
 pub def read_chunk(file: FileHandle, max_bytes: int) -> Result[bytes, str]:
     """Read at most a positive byte count, permitting a short read and using an empty result for EOF."""
-    mut handle = file.handle.borrow_mut()
-    return handle.read_chunk(max_bytes)
+    return file.read_chunk(max_bytes).map_err((error) => str(error))
 
 
 pub def read_remaining(file: FileHandle) -> Result[bytes, str]:
     """Read every remaining byte from the current cursor."""
-    mut handle = file.handle.borrow_mut()
-    return handle.read_remaining()
+    return file.read_remaining().map_err((error) => str(error))
 
 
 pub def write_all(file: FileHandle, data: bytes) -> Result[int, str]:
     """Write every byte at the current cursor and return the accepted byte count."""
-    mut handle = file.handle.borrow_mut()
-    return handle.write_all(data)
+    return file.write_all(data).map_err((error) => str(error))
 
 
 pub def tell(file: FileHandle) -> Result[int, str]:
     """Return the current byte cursor position."""
-    mut handle = file.handle.borrow_mut()
-    return handle.tell()
+    return file.tell().map_err((error) => str(error))
 
 
 pub def seek(file: FileHandle, offset: int, whence: int) -> Result[int, str]:
     """Move the cursor relative to the start, current position or end and return its new position."""
-    mut handle = file.handle.borrow_mut()
-    return handle.seek(offset, whence)
+    return file.seek(offset, whence).map_err((error) => str(error))
 
 
 pub def flush(file: FileHandle) -> Result[None, str]:
     """Flush buffered writes to the host handle."""
-    mut handle = file.handle.borrow_mut()
-    return handle.flush()
+    return file.flush().map_err((error) => str(error))
 
 
 pub def sync(file: FileHandle) -> Result[None, str]:
     """Ask the host to synchronize file data and metadata to durable storage."""
-    mut handle = file.handle.borrow_mut()
-    return handle.sync()
+    return file.sync().map_err((error) => str(error))
 
 
 pub def sync_data(file: FileHandle) -> Result[None, str]:
     """Ask the host to synchronize file data without requiring all metadata."""
-    mut handle = file.handle.borrow_mut()
-    return handle.sync_data()
+    return file.sync_data().map_err((error) => str(error))

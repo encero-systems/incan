@@ -14,7 +14,7 @@ class Counter:
 
     pub def scaled(self, factor: Borrowed[Counter]) -> int:
         """Read the receiver and another borrowed place through one closure."""
-        read: () -> int = () => self.value * factor.value
+        read: Callable[() -> int] = () => self.value * factor.value
         return read()
 
 
@@ -23,18 +23,18 @@ class Tally:
 
 
 def total(counter: Borrowed[Counter]) -> int:
-    read: () -> int = () => counter.value
+    read: Callable[() -> int] = () => counter.value
     return read() + read()
 
 
 def label_width(name: Borrowed[str], pad: int) -> int:
-    width: (int) -> int = (extra) => len(name) + pad + extra
+    width: Callable[(int) -> int] = (extra) => len(name) + pad + extra
     return width(1) + width(2)
 
 
 def name_score(mut counter: BorrowedMut[Counter], rounds: int) -> int:
     name: Borrowed[str] = counter.name
-    score: (int) -> int = (step) => len(name) * step
+    score: Callable[(int) -> int] = (step) => len(name) * step
     mut total = 0
     mut round = 1
     while round <= rounds:
@@ -45,20 +45,20 @@ def name_score(mut counter: BorrowedMut[Counter], rounds: int) -> int:
 
 
 def items_length(items: Borrowed[list[int]]) -> int:
-    count: () -> int = () => len(items)
+    count: Callable[() -> int] = () => len(items)
     return count() + count()
 
 
 def tally(start: Borrowed[Tally]) -> int:
     mut owned = Tally(value=start.value + 1)
     view: Borrowed[Tally] = owned
-    read: () -> int = () => view.value
+    read: Callable[() -> int] = () => view.value
     return read()
 
 
 def exclusive_capture(mut counter: BorrowedMut[Counter]) -> int:
     """Reborrow an exclusive input shared until the closure's last call."""
-    read: () -> int = () => counter.value
+    read: Callable[() -> int] = () => counter.value
     seen = read()
     counter.value += 2
     return seen + counter.value
@@ -67,7 +67,7 @@ def exclusive_capture(mut counter: BorrowedMut[Counter]) -> int:
 def owned_capture(start: Borrowed[Counter]) -> int:
     """Borrow an owned non-Copy local until the closure's last call."""
     mut owned = Counter(value=start.value, name="owned")
-    read: () -> int = () => owned.value
+    read: Callable[() -> int] = () => owned.value
     seen = read()
     owned.value += 3
     return seen + owned.value
@@ -75,14 +75,14 @@ def owned_capture(start: Borrowed[Counter]) -> int:
 
 def two_borrowed_captures(left: Borrowed[int], right: Borrowed[int]) -> int:
     """Retain two borrowed Copy-valued inputs through the closure's last call."""
-    both: () -> int = () => left + right
+    both: Callable[() -> int] = () => left + right
     return both()
 
 
 def returned_view_capture(mut counter: BorrowedMut[Counter]) -> int:
     """Reborrow a returned view until its closure's last call."""
     view = counter.bump()
-    read: () -> int = () => view.value
+    read: Callable[() -> int] = () => view.value
     seen = read()
     counter.value += 2
     return seen + counter.value

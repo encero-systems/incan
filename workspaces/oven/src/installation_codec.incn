@@ -13,13 +13,14 @@ from installation_runtime import installed_runtime
 from page_values import read_value, write_value
 from payload_types import InstalledPayload, PayloadAdmission
 
-pub const PROFILE: str = "incan.installation-page/35"
+pub const PROFILE: str = "incan.installation-page/36"
 
 
 pub def readable_profiles() -> list[str]:
     """List known page formats so admission can name the relink required by older pages."""
     return [
         PROFILE,
+        "incan.installation-page/35",
         "incan.installation-page/34",
         "incan.installation-page/33",
         "incan.installation-page/32",
@@ -86,7 +87,7 @@ pub def decode(view: MappedView) -> Result[Installation, str]:
     profile = reader.text()?
     if profile not in readable_profiles():
         return Err("unsupported installation page version")
-    if profile not in [PROFILE, "incan.installation-page/34", "incan.installation-page/33"]:
+    if profile not in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33"]:
         return Err(GRAPH_EXECUTABLE_REQUIRED)
     mut toolchain = read_toolchain(reader, profile)?
     mut manifests: list[StandardManifest] = []
@@ -125,10 +126,12 @@ pub def decode(view: MappedView) -> Result[Installation, str]:
         return Err("installation page has duplicate observation paths")
     profiles = driver_profiles(toolchain, documents)?
     toolchain.supports_plan_module_selection_digest = profiles.plan_selection
+    toolchain.supports_paged_plan_module_selection = profiles.paged_plan_selection
     toolchain.supports_library_checked_local = profiles.library_local
     toolchain.supports_provider_body_count = profiles.provider_body_count
+    toolchain.supports_native_library_reuse = profiles.native_library_reuse
     toolchain.installed_runtime = installed_runtime(toolchain, documents)?
-    digest_profiles = [PROFILE, "incan.installation-page/34", "incan.installation-page/33"]
+    digest_profiles = [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33"]
     if toolchain.supports_plan_module_selection_digest and profile not in digest_profiles:
         return Err("driver capability requires installation page profile /33 or later")
     return Ok(
@@ -204,31 +207,33 @@ def read_toolchain(mut reader: Reader, profile: str) -> Result[InstalledCompiler
         compiler_facts=reader.texts()?,
         driver_observation=reader.text()?,
     )
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26", "incan.installation-page/25", "incan.installation-page/24"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26", "incan.installation-page/25", "incan.installation-page/24"]:
         toolchain.search_index_crumb = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26"]:
         toolchain.checked_body_counts_crumb = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27"]:
         toolchain.worker_protocol_crumb = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28"]:
         toolchain.unit_descriptor_crumb = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29"]:
         toolchain.compiler_record_export_crumb = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30"]:
         toolchain.namespace_references = reader.count(1)? == 1
     if profile in [
-        PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32",
-        "incan.installation-page/31",
+        PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33",
+        "incan.installation-page/32", "incan.installation-page/31",
     ]:
         toolchain.retain_checked_modules = reader.count(1)? == 1
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32"]:
         toolchain.captured_source_inputs = reader.count(1)? == 1
     if reader.number().map_err((_) => GRAPH_EXECUTABLE_REQUIRED)? != 1:
         return Err(GRAPH_EXECUTABLE_REQUIRED)
-    if profile in [PROFILE, "incan.installation-page/34"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34"]:
         toolchain.editor_document = reader.count(1)? == 1
-    if profile == PROFILE:
+    if profile in [PROFILE, "incan.installation-page/35"]:
         toolchain.unit_descriptor_schema = reader.text()?
+    if profile == PROFILE:
+        toolchain.captured_source_checks = reader.count(1)? == 1
     return Ok(toolchain)
 
 
@@ -307,7 +312,10 @@ def write_toolchain(buffer: _BytesIO, toolchain: InstalledCompiler) -> Result[No
         put_number(buffer, 1)?
     else:
         put_number(buffer, 0)?
-    return put_text(buffer, toolchain.unit_descriptor_schema)
+    put_text(buffer, toolchain.unit_descriptor_schema)?
+    if toolchain.captured_source_checks:
+        return put_number(buffer, 1)
+    return put_number(buffer, 0)
 
 
 def read_compiler_record_pin(mut reader: Reader, profile: str) -> Result[Option[CompilerRecordPin], str]:
@@ -322,6 +330,6 @@ def read_compiler_record_pin(mut reader: Reader, profile: str) -> Result[Option[
     if root == "" or len(digest) != 64:
         return Err("installation page has an invalid compiler-record pin")
     mut directory = ""
-    if profile in [PROFILE, "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26", "incan.installation-page/25"]:
+    if profile in [PROFILE, "incan.installation-page/35", "incan.installation-page/34", "incan.installation-page/33", "incan.installation-page/32", "incan.installation-page/31", "incan.installation-page/30", "incan.installation-page/29", "incan.installation-page/28", "incan.installation-page/27", "incan.installation-page/26", "incan.installation-page/25"]:
         directory = reader.text()?
     return Ok(Some(CompilerRecordPin(root=root, digest=digest, directory=directory)))

@@ -1,13 +1,22 @@
 """Match a registry request against the declarations retained by a qualified toolchain."""
 
-from registry_request import RegistryRequest
+from registry_request import RegistryRequest, covers_features
 from declared_supply import RegistryOffer
+from semver_req import Version, parse_requirement, parse_version, requirement_matches
+
+
+pub model IndexedRegistryOffer:
+    """One retained declaration and the facts used to match it repeatedly."""
+
+    pub declaration: RegistryOffer
+    pub version: Version
+    pub features: set[str]
 
 
 pub model RegistryOffers:
     """The immutable declarations grouped by their scoped package name."""
 
-    pub by_loaf: Dict[str, list[RegistryOffer]]
+    pub by_loaf: Dict[str, list[IndexedRegistryOffer]]
 
     pub def permitted_versions(self, request: RegistryRequest) -> Result[Dict[str, bool], str]:
         """
@@ -17,28 +26,34 @@ pub model RegistryOffers:
         2. Intersect their offers with the request's version and feature needs.
         3. Refuse an unavailable request with the package's complete retained declarations.
         """
+        # 1. Find the declarations of the requested package.
+        if request.loaf not in self.by_loaf:
+            return Err(unavailable(request, "none"))
+
+        # 2. Intersect the offer index with the request.
+        requirement = parse_requirement(request.requirement)?
+        features = request.feature_membership(false)
         mut permitted: Dict[str, bool] = {}
-        mut descriptions: list[str] = []
-        if request.loaf in self.by_loaf:
-            for offer in self.by_loaf[request.loaf]:
-                if offer.covers(request)?:
-                    permitted[offer.version] = offer.defines_default
-                else:
-                    descriptions.append(f"{offer.request.description()} at {offer.version}")
+        for offer in self.by_loaf[request.loaf]:
+            declaration = offer.declaration
+            if requirement_matches(requirement, offer.version) and covers_features(
+                features, request.default_features, offer.features, declaration.defines_default,
+            ):
+                permitted[declaration.version] = declaration.defines_default
         if len(permitted) > 0:
             return Ok(permitted)
-        mut supplied = ", ".join(descriptions)
-        if supplied == "":
-            supplied = "none"
-        return Err(
-            f"{request.loaf} {request.description()} is outside the toolchain's declared registry supply. "
-            + f"The toolchain supplies {supplied}.",
-        )
+
+        # 3. Render the retained declarations for the refusal.
+        descriptions = [
+            f"{offer.declaration.request.description()} at {offer.declaration.version}"
+            for offer in self.by_loaf[request.loaf]
+        ]
+        return Err(unavailable(request, ", ".join(descriptions)))
 
 
 pub def index_offers(offers: list[RegistryOffer]) -> Result[RegistryOffers, str]:
     """Group decoded declarations and refuse a conflicting default definition for the same package version."""
-    mut by_loaf: Dict[str, list[RegistryOffer]] = {}
+    mut by_loaf: Dict[str, list[IndexedRegistryOffer]] = {}
     mut defaults: Dict[str, bool] = {}
     for offer in offers:
         loaf = offer.request.loaf
@@ -46,7 +61,17 @@ pub def index_offers(offers: list[RegistryOffer]) -> Result[RegistryOffers, str]
         if package in defaults and defaults[package] != offer.defines_default:
             return Err(f"declared registry supply has conflicting default evidence for {package}")
         defaults[package] = offer.defines_default
+        version = parse_version(offer.version)?
+        features = offer.request.feature_membership(offer.defines_default)
         if loaf not in by_loaf:
             by_loaf[loaf] = []
-        by_loaf[loaf].append(offer)
+        by_loaf[loaf].append(IndexedRegistryOffer(declaration=offer, version=version, features=features))
     return Ok(RegistryOffers(by_loaf=by_loaf))
+
+
+def unavailable(request: RegistryRequest, supplied: str) -> str:
+    """Identify the refused request and its retained supply."""
+    return (
+        f"{request.loaf} {request.description()} is outside the toolchain's declared registry supply. "
+        + f"The toolchain supplies {supplied}."
+    )

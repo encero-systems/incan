@@ -1,6 +1,7 @@
 //! Close caller arguments from checked nominal adoptions, without reopening legacy inference or source spellings.
 
 use super::{CanonicalSymbolId, IncanType, TraitInputs, bir};
+use incan_semantics_core::body_ir::NominalLookup;
 use std::collections::BTreeMap;
 
 /// Fill every declared argument from exact trait annotation/adopter pairs; conflicting or incomplete witnesses grant
@@ -11,7 +12,7 @@ pub(super) fn complete_arguments(
     carriers: &[IncanType],
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
 ) -> Option<Vec<IncanType>> {
     if inputs.annotations.len() != carriers.len() {
         return None;
@@ -44,14 +45,14 @@ fn adoption_arguments(
     trait_owner: &CanonicalSymbolId,
     nominals: &[bir::NominalDeclaration],
     adoptions: &BTreeMap<(CanonicalSymbolId, CanonicalSymbolId), Vec<IncanType>>,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
 ) -> Option<Vec<IncanType>> {
     let (name, arguments) = match carrier {
         IncanType::Named(name) => (name, &[][..]),
         IncanType::Generic { base, args } => (base, args.as_slice()),
         _ => return None,
     };
-    let identity = identities.get(name)?;
+    let identity = identities.binding(name)?;
     let owner = nominals
         .iter()
         .find(|owner| &owner.canonical == identity && owner.template_carrier_name() == *name)?;

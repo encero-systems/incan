@@ -36,7 +36,7 @@ Keys must implement the `OrdinalKey` trait. `OrdinalKey` provides deterministic 
 | API | Returns | Description |
 | --- | --- | --- |
 | `OrdinalMap.from_keys(keys: list[K])` | `Result[OrdinalMap[K], OrdinalMapError]` | Construct a map where each key's ordinal is its zero-based position in `keys`. Rejects duplicate keys. |
-| `OrdinalMap.from_pairs(entries: list[tuple[K, int]])` | `Result[OrdinalMap[K], OrdinalMapError]` | Construct a map from explicit ordinals. Rejects duplicate keys, negative ordinals, and duplicate ordinals. |
+| `OrdinalMap.from_pairs(pairs: list[tuple[K, int]])` | `Result[OrdinalMap[K], OrdinalMapError]` | Construct a map from explicit ordinals. Rejects duplicate keys, negative ordinals, and duplicate ordinals. |
 | `map.get(key)` | `Option[int]` | Exact safe lookup; returns `None` when the key is absent. |
 | `map.require(key)` | `Result[int, OrdinalMapError]` | Exact safe lookup; returns an error when the key is absent. |
 | `map[key]` | `int` | Exact lookup. Raises `KeyError` when the key is absent. |
@@ -144,34 +144,36 @@ Common decoding error kinds:
 
 ## Deque
 
-`Deque[T]` stores values in front-to-back order. Paired operation names in the table are aliases.
+`Deque[T]` stores values in front-to-back order. Paired operation names in the table are aliases. `n` is the number of values in the deque.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `Deque[T]()` | `Deque[T]` | Construct an empty deque. |
-| `len(deque)` | `int` | Number of elements. |
-| `deque.push_back(value)` / `deque.append(value)` | `None` | Add to the back. |
-| `deque.push_front(value)` / `deque.appendleft(value)` | `None` | Add to the front. |
-| `deque.pop_back()` / `deque.pop()` | `T` | Remove from the back. Empty queues fail through builtin list indexing behavior. |
-| `deque.pop_front()` / `deque.popleft()` | `T` | Remove from the front. Empty queues fail through builtin list indexing behavior. |
-| `deque.to_list()` | `list[T]` | Snapshot values in front-to-back order. |
-| `deque.clear()` | `None` | Remove all values. |
+| `len(deque)` | `int` | Number of elements, in O(1) time. |
+| `deque.push_back(value)` / `deque.append(value)` | `None` | Add to the back in amortized O(1) time. |
+| `deque.push_front(value)` / `deque.appendleft(value)` | `None` | Add to the front in amortized O(1) time. |
+| `deque.pop_back()` / `deque.pop()` | `T` | Remove from the back in O(1) time. Raises `IndexError` on an empty deque. |
+| `deque.pop_front()` / `deque.popleft()` | `T` | Remove from the front in O(1) time. Raises `IndexError` on an empty deque. |
+| `deque.to_list()` | `list[T]` | Snapshot values in front-to-back order in O(n) time. |
+| `deque.clear()` | `None` | Remove all values and release their storage. |
+
+`deque[index]` reads one position in O(1) time; a negative index counts back from the back. `value in deque` compares values front to back in O(n) time, and iteration copies a front-to-back snapshot in O(n) time. A push that finds every slot in use doubles the storage, so pushes cost amortized O(1) each at either end.
 
 ## Counter
 
-`Counter[T]` stores counts by element. Missing elements read as zero.
+`Counter[T]` stores counts by element. Missing elements read as zero. Elements need equality and hashing (`T with (Eq, Hash)`), as `dict` keys do, so each lookup or update hashes the element once, in expected O(1) time. A count that reaches zero removes its element, moving each later element one place, in O(d) time for `d` distinct elements.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `Counter[T]()` | `Counter[T]` | Construct an empty counter. |
-| `Counter.from_iter(values: list[T])` | `Counter[T]` | Count values from an iterable collection. |
-| `counter.get(value)` | `int` | Count for one value, or zero when absent. |
-| `counter.set(value, count: int)` | `None` | Set the count for one value. |
-| `counter.update(values: list[T])` | `None` | Add one count for each value. |
-| `counter.subtract(values: list[T])` | `None` | Subtract one count for each value. |
-| `counter.total()` | `int` | Sum of counts. |
-| `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Returns up to `n` elements in descending count order, or all elements when `n` is negative. Ties follow first-seen order. |
-| `counter.elements()` | `list[T]` | Expand positive counts back into repeated elements. |
+| `Counter.from_iter(items: list[T])` | `Counter[T]` | Count values from an iterable collection, with one lookup per value. |
+| `counter.get(value)` | `int` | Count for one value, or zero when absent, with one lookup. |
+| `counter.set(value, count: int)` | `None` | Set the count for one value with one lookup. |
+| `counter.update(values: list[T])` | `None` | Add one count for each value, with one lookup per value. |
+| `counter.subtract(values: list[T])` | `None` | Subtract one count for each value, with one lookup per value. |
+| `counter.total()` | `int` | Sum of counts, in O(d) time. |
+| `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Returns up to `n` elements in descending count order, or all elements when `n` is negative. Ties follow first-seen order. All elements take one sort, O(d log d) time; a smaller `n` takes O(d log n) time, and `n = 0` returns at once. |
+| `counter.elements()` | `list[T]` | Expand positive counts back into repeated elements, in time proportional to the total count. |
 
 ## DefaultDict
 
@@ -189,6 +191,8 @@ Common decoding error kinds:
 | `default_dict.values()` | `list[V]` | Current values. |
 | `default_dict.items()` | `list[tuple[K, V]]` | Current key/value pairs. |
 
+Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do, so `default_dict[key]`, `get()`, `set()` and `key in default_dict` each hash the key once, in expected O(1) time. `keys()`, `values()` and `items()` copy in O(n) time for n keys.
+
 ## Ordered Collections
 
 `OrderedDict[K, V]` and `OrderedSet[T]` preserve insertion order for iteration, display, and order-sensitive serialization.
@@ -198,35 +202,41 @@ Common decoding error kinds:
 | `OrderedDict[K, V]()` | `OrderedDict[K, V]` | Construct an empty ordered map. |
 | `ordered_dict.set(key, value)` | `None` | Insert or replace a key without duplicating its position. |
 | `ordered_dict.get(key)` | `Option[V]` | Lookup by key. |
-| `ordered_dict.remove(key)` | `V` | Remove one key. Missing keys fail through builtin list indexing behavior. |
+| `ordered_dict.remove(key)` | `V` | Remove one key. Raises `KeyError` when the key is absent. |
 | `ordered_dict.keys()` | `list[K]` | Keys in insertion order. |
 | `ordered_dict.values()` | `list[V]` | Values in key insertion order. |
 | `ordered_dict.items()` | `list[tuple[K, V]]` | Items in key insertion order. |
+| `ordered_dict.key_at(index)` | `K` | Key at an insertion position, in O(1) time. A negative index counts back from the last key; an index out of range raises `IndexError`. |
+| `ordered_dict.value_at(index)` | `V` | Value at an insertion position, in O(1) time. A negative index counts back from the last key; an index out of range raises `IndexError`. |
 | `OrderedSet[T]()` | `OrderedSet[T]` | Construct an empty ordered set. |
 | `ordered_set.add(value)` | `None` | Add a value if it is absent. |
 | `ordered_set.remove(value)` | `None` | Remove a value when present. |
 | `ordered_set.contains(value)` | `bool` | Membership check. |
 | `ordered_set.to_list()` | `list[T]` | Values in insertion order. |
 
+`OrderedDict` keys and `OrderedSet` values need equality and hashing (`with (Eq, Hash)`), as `dict` keys and `set` values do. Each keeps a hashed index beside its entries, so `set()`, `get()`, `add()`, `contains()` and membership each hash the key once, in expected O(1) time. `remove()` finds the key the same way, then moves each later entry one place, in O(n) time for n entries; `ordered_dict.remove(key)` moves the removed value out without copying it. `OrderedDict.from_items(items)` and `OrderedSet.from_iter(items)` hash once per item. `keys()`, `values()`, `items()` and `to_list()` copy in O(n) time.
+
 ## Sorted Collections
 
-`SortedDict[K, V]` and `SortedSet[T]` preserve sorted order for iteration and range-oriented work. Keys or values must support the ordinary ordering protocol.
+`SortedDict[K, V]` and `SortedSet[T]` preserve sorted order for iteration and range-oriented work. Keys or values must support the ordinary ordering protocol. `n` is the number of keys or values stored, and `k` the number a range returns.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `SortedDict[K, V]()` | `SortedDict[K, V]` | Construct an empty sorted map. |
-| `sorted_dict.set(key, value)` | `None` | Insert or replace a key. |
-| `sorted_dict.get(key)` | `Option[V]` | Lookup by key. |
-| `sorted_dict.remove(key)` | `V` | Remove one key. Missing keys fail through builtin list indexing behavior. |
-| `sorted_dict.keys()` | `list[K]` | Keys in sorted order. |
-| `sorted_dict.values()` | `list[V]` | Values in sorted-key order. |
-| `sorted_dict.items()` | `list[tuple[K, V]]` | Items in sorted-key order. |
+| `sorted_dict.set(key, value)` | `None` | Insert or replace a key with O(log n) comparisons. An insert moves the later entries, O(n) time. |
+| `sorted_dict.get(key)` | `Option[V]` | Lookup by key with O(log n) comparisons. |
+| `sorted_dict.remove(key)` | `V` | Remove one key with O(log n) comparisons and O(n) moves. Raises `KeyError` when the key is absent. |
+| `sorted_dict.keys()` | `list[K]` | Keys in sorted order, copied in O(n) time. |
+| `sorted_dict.values()` | `list[V]` | Values in sorted-key order, copied in O(n) time. |
+| `sorted_dict.items()` | `list[tuple[K, V]]` | Items in sorted-key order, copied in O(n) time. |
 | `SortedSet[T]()` | `SortedSet[T]` | Construct an empty sorted set. |
-| `sorted_set.add(value)` | `None` | Add a value if it is absent. |
-| `sorted_set.remove(value)` | `None` | Remove a value when present. |
-| `sorted_set.contains(value)` | `bool` | Membership check. |
-| `sorted_set.range(start, end)` | `list[T]` | Values where `start <= value < end`. |
-| `sorted_set.to_list()` | `list[T]` | Values in sorted order. |
+| `sorted_set.add(value)` | `None` | Add a value if it is absent, with O(log n) comparisons. An insert moves the later values, O(n) time. |
+| `sorted_set.remove(value)` | `None` | Remove a value when present, with O(log n) comparisons and O(n) moves. |
+| `sorted_set.contains(value)` | `bool` | Membership check with O(log n) comparisons. |
+| `sorted_set.range(start, end)` | `list[T]` | Values where `start <= value < end`, in O(log n + k) time. |
+| `sorted_set.to_list()` | `list[T]` | Values in sorted order, copied in O(n) time. |
+
+Both types find positions by binary search, so membership, `index_of()` and `sorted_dict[key]` also take O(log n) comparisons, and `sorted_dict.range_keys(start, end)` and `range_items(start, end)` take O(log n + k) time. `SortedDict.from_items(items)` and `SortedSet.from_iter(items)` sort their input once, with O(n log n) comparisons; for equal keys a `SortedDict` keeps the last value given and a `SortedSet` keeps the first value given.
 
 ## ChainMap
 
@@ -235,33 +245,35 @@ Common decoding error kinds:
 | API | Returns | Description |
 | --- | --- | --- |
 | `ChainMap.from_layers(layers: list[OrderedDict[K, V]])` | `ChainMap[K, V]` | Construct a layered map. |
-| `chain[key]` | `V` | Return the first matching value. Missing keys fail through builtin list indexing behavior. |
-| `chain.set(key, value)` | `None` | Write to the first writable mapping layer. |
-| `chain.contains(key)` | `bool` | Whether any layer contains the key. |
-| `chain.keys()` | `list[K]` | Distinct visible keys. |
-| `chain.items()` | `list[tuple[K, V]]` | Distinct visible key/value pairs. |
-| `chain.push_layer(layer)` | `None` | Add a highest-precedence mapping layer. |
+| `chain[key]` | `V` | Return the first matching value, asking the layers in precedence order. Raises `KeyError` when no layer holds the key. |
+| `chain.set(key, value)` | `None` | Write to the first writable mapping layer, changing that layer in place. |
+| `chain.contains(key)` | `bool` | Whether any layer contains the key, asking the layers in precedence order. |
+| `chain.keys()` | `list[K]` | Distinct visible keys, in one pass over the layers. |
+| `chain.items()` | `list[tuple[K, V]]` | Distinct visible key/value pairs, in one pass over the layers that copies only visible values. |
+| `chain.push_layer(layer)` | `None` | Add a highest-precedence mapping layer in amortized O(1) time. |
 | `ChainMap.from_field_layers(layers: list[list[tuple[K, V]]])` | `ChainMap[K, V]` | Construct from read-only field snapshots such as `model.__field_items__()`. |
 | `chain.push_field_layer(layer)` | `None` | Add a highest-precedence read-only field snapshot. |
-| `chain.pop_layer()` | `OrderedDict[K, V]` | Remove the highest-precedence mapping layer. |
+| `chain.pop_layer()` | `OrderedDict[K, V]` | Remove the highest-precedence mapping layer in O(1) time. |
+
+Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do. `chain[key]` and `chain.contains(key)` make one expected O(1) lookup per layer they ask. `keys()`, `items()`, iteration and `len()` look each entry's key up among the keys higher layers showed, so with m entries across all layers they take expected O(m) time, and they copy no shadowed key or value.
 
 Model and class field overlays use compiler-generated `__field_value__(name: str) -> Option[T]` and `__field_items__() -> list[tuple[str, T]]` views, where `T` is either the common field type or a union of the exposed field types. `ChainMap` accepts `__field_items__()` snapshots through `from_field_layers()` and `push_field_layer()`; these layers are read-only snapshots and preserve the field ordering reported by `__fields__()`.
 
 ## PriorityQueue
 
-`PriorityQueue[T]` stores values according to priority order.
+`PriorityQueue[T]` pops the smallest value first by default. With `PriorityOrder.MaxFirst`, it pops the largest value first. Values of equal priority pop in insertion order under either policy. `n` is the number of values in the queue, or the input size for `from_iter`.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `PriorityQueue[T]()` | `PriorityQueue[T]` | Construct an empty priority queue. |
-| `PriorityQueue.with_order(order)` | `PriorityQueue[T]` | Construct an empty queue with an explicit ordering policy. |
+| `PriorityQueue.with_order(order: PriorityOrder)` | `PriorityQueue[T]` | Construct an empty queue with an explicit ordering policy. |
 | `PriorityQueue.max_first()` | `PriorityQueue[T]` | Construct an empty max-first queue. |
-| `PriorityQueue.from_iter(values, order)` | `PriorityQueue[T]` | Construct a queue from values and an ordering policy. |
-| `queue.push(value)` | `None` | Add a value. |
-| `queue.peek()` | `Option[T]` | Read the next value without removing it. |
-| `queue.pop()` | `T` | Remove and return the next value. Empty queues fail through builtin list indexing behavior. |
+| `PriorityQueue.from_iter(items: list[T], order: PriorityOrder = PriorityOrder.MinFirst)` | `PriorityQueue[T]` | Construct a queue from values and an ordering policy in O(n) time. |
+| `queue.push(value: T)` | `None` | Add a value in amortized O(log n) time. |
+| `queue.peek()` | `Option[T]` | Read the next value in O(1) time without removing it. Returns `None` if empty. |
+| `queue.pop()` | `T` | Remove and return the next value in O(log n) time. Raises `IndexError` on an empty queue. |
 | `len(queue)` | `int` | Number of queued values. |
 | `queue.is_empty()` | `bool` | Whether the queue is empty. |
-| `queue.to_list()` | `list[T]` | Queued values in pop order. |
+| `queue.to_list()` | `list[T]` | Copy the values in pop order in O(n log n) time. |
 
-Values must support the ordering protocol used by the queue.
+Iteration yields values from an independent snapshot in pop order. A full traversal takes O(n log n) time. Iteration and `to_list()` leave the queue unchanged. Values must support `Clone` and `Ord`.

@@ -9,83 +9,83 @@ that applications would need to support or keep in sync.
 """
 
 from std.registry import Registry, RegistryEntry, RegistrySubject, SubjectKind
-from crate.features._descriptors import FeatureCategory, FeatureDescriptor, FeatureId, FeatureStability
-from crate.features._descriptors import namespaced_stdlib_forms, namespaced_stdlib_references
-from crate.features._descriptors import rust_interop_boundary_forms, rust_interop_boundary_references
-from crate.features._descriptors import checked_c_binding_forms, checked_c_binding_references
-from crate.features._descriptors import oven_interop_requirements_forms, oven_interop_requirements_references
-from crate.features._descriptors import incan_libraries_forms, incan_libraries_references
-from crate.features._descriptors import static_storage_forms, static_storage_references
-from crate.features._descriptors import first_class_functions_forms, first_class_functions_references
-from crate.features._descriptors import call_site_generics_forms, call_site_generics_references
-from crate.features._descriptors import abstract_traits_forms, abstract_traits_references
-from crate.features._descriptors import source_defined_derives_traits_forms, source_defined_derives_traits_references
-from crate.features._descriptors import model_field_metadata_forms, model_field_metadata_references
-from crate.features._descriptors import type_tokens_reflection_forms, type_tokens_reflection_references
-from crate.features._descriptors import value_enums_forms, value_enums_references
-from crate.features._descriptors import union_types_forms, union_types_references
-from crate.features._descriptors import validated_newtypes_forms, validated_newtypes_references
-from crate.features._descriptors import numeric_type_system_forms, numeric_type_system_references
-from crate.features._descriptors import loop_expressions_forms, loop_expressions_references
-from crate.features._descriptors import if_while_let_forms, if_while_let_references
-from crate.features._descriptors import pattern_alternation_forms, pattern_alternation_references
-from crate.features._descriptors import enum_methods_traits_forms, enum_methods_traits_references
-from crate.features._descriptors import computed_properties_forms, computed_properties_references
-from crate.features._descriptors import symbol_aliases_forms, symbol_aliases_references
-from crate.features._descriptors import callable_presets_forms, callable_presets_references
-from crate.features._descriptors import variadic_and_spread_calls_forms, variadic_and_spread_calls_references
-from crate.features._descriptors import user_defined_decorators_forms, user_defined_decorators_references
-from crate.features._descriptors import generators_forms, generators_references
-from crate.features._descriptors import iterator_adapters_forms, iterator_adapters_references
-from crate.features._descriptors import fallible_iteration_forms, fallible_iteration_references
-from crate.features._descriptors import result_combinators_forms, result_combinators_references
-from crate.features._descriptors import protocol_hooks_forms, protocol_hooks_references
-from crate.features._descriptors import rust_trait_adoption_forms, rust_trait_adoption_references
-from crate.features._descriptors import scoped_dsl_surfaces_forms, scoped_dsl_surfaces_references
-from crate.features._descriptors import std_web_forms, std_web_references
-from crate.features._descriptors import std_math_forms, std_math_references
-from crate.features._descriptors import std_collections_forms, std_collections_references
-from crate.features._descriptors import std_graph_forms, std_graph_references
-from crate.features._descriptors import std_fs_forms, std_fs_references
-from crate.features._descriptors import std_io_forms, std_io_references
-from crate.features._descriptors import std_regex_forms, std_regex_references
-from crate.features._descriptors import std_uuid_forms, std_uuid_references
-from crate.features._descriptors import std_compression_forms, std_compression_references
-from crate.features._descriptors import std_encoding_forms, std_encoding_references
-from crate.features._descriptors import std_hash_forms, std_hash_references
-from crate.features._descriptors import std_environ_forms, std_environ_references
-from crate.features._descriptors import std_json_forms, std_json_references
-from crate.features._descriptors import std_toml_forms, std_toml_references
-from crate.features._descriptors import std_tempfile_forms, std_tempfile_references
-from crate.features._descriptors import std_datetime_forms, std_datetime_references
-from crate.features._descriptors import std_telemetry_core_forms, std_telemetry_core_references
-from crate.features._descriptors import std_logging_forms, std_logging_references
-from crate.features._descriptors import std_checksum_forms, std_checksum_references
-from crate.features._descriptors import testing_assertions_forms, testing_assertions_references
-from crate.features._descriptors import test_runner_forms, test_runner_references
-from crate.features._descriptors import async_await_forms, async_await_references
-from crate.features._descriptors import async_race_forms, async_race_references
-from crate.features._descriptors import project_lifecycle_forms, project_lifecycle_references
-from crate.features._descriptors import (
+from loaf.features._descriptors import FeatureCategory, FeatureDescriptor, FeatureId, FeatureStability
+from loaf.features._descriptors import namespaced_stdlib_forms, namespaced_stdlib_references
+from loaf.features._descriptors import rust_interop_boundary_forms, rust_interop_boundary_references
+from loaf.features._descriptors import checked_c_binding_forms, checked_c_binding_references
+from loaf.features._descriptors import oven_interop_requirements_forms, oven_interop_requirements_references
+from loaf.features._descriptors import incan_libraries_forms, incan_libraries_references
+from loaf.features._descriptors import static_storage_forms, static_storage_references
+from loaf.features._descriptors import first_class_functions_forms, first_class_functions_references
+from loaf.features._descriptors import call_site_generics_forms, call_site_generics_references
+from loaf.features._descriptors import abstract_traits_forms, abstract_traits_references
+from loaf.features._descriptors import source_defined_derives_traits_forms, source_defined_derives_traits_references
+from loaf.features._descriptors import model_field_metadata_forms, model_field_metadata_references
+from loaf.features._descriptors import type_tokens_reflection_forms, type_tokens_reflection_references
+from loaf.features._descriptors import value_enums_forms, value_enums_references
+from loaf.features._descriptors import union_types_forms, union_types_references
+from loaf.features._descriptors import validated_newtypes_forms, validated_newtypes_references
+from loaf.features._descriptors import numeric_type_system_forms, numeric_type_system_references
+from loaf.features._descriptors import loop_expressions_forms, loop_expressions_references
+from loaf.features._descriptors import if_while_let_forms, if_while_let_references
+from loaf.features._descriptors import pattern_alternation_forms, pattern_alternation_references
+from loaf.features._descriptors import enum_methods_traits_forms, enum_methods_traits_references
+from loaf.features._descriptors import computed_properties_forms, computed_properties_references
+from loaf.features._descriptors import symbol_aliases_forms, symbol_aliases_references
+from loaf.features._descriptors import callable_presets_forms, callable_presets_references
+from loaf.features._descriptors import variadic_and_spread_calls_forms, variadic_and_spread_calls_references
+from loaf.features._descriptors import user_defined_decorators_forms, user_defined_decorators_references
+from loaf.features._descriptors import generators_forms, generators_references
+from loaf.features._descriptors import iterator_adapters_forms, iterator_adapters_references
+from loaf.features._descriptors import fallible_iteration_forms, fallible_iteration_references
+from loaf.features._descriptors import result_combinators_forms, result_combinators_references
+from loaf.features._descriptors import protocol_hooks_forms, protocol_hooks_references
+from loaf.features._descriptors import rust_trait_adoption_forms, rust_trait_adoption_references
+from loaf.features._descriptors import scoped_dsl_surfaces_forms, scoped_dsl_surfaces_references
+from loaf.features._descriptors import std_web_forms, std_web_references
+from loaf.features._descriptors import std_math_forms, std_math_references
+from loaf.features._descriptors import std_collections_forms, std_collections_references
+from loaf.features._descriptors import std_graph_forms, std_graph_references
+from loaf.features._descriptors import std_fs_forms, std_fs_references
+from loaf.features._descriptors import std_io_forms, std_io_references
+from loaf.features._descriptors import std_regex_forms, std_regex_references
+from loaf.features._descriptors import std_uuid_forms, std_uuid_references
+from loaf.features._descriptors import std_compression_forms, std_compression_references
+from loaf.features._descriptors import std_encoding_forms, std_encoding_references
+from loaf.features._descriptors import std_hash_forms, std_hash_references
+from loaf.features._descriptors import std_environ_forms, std_environ_references
+from loaf.features._descriptors import std_json_forms, std_json_references
+from loaf.features._descriptors import std_toml_forms, std_toml_references
+from loaf.features._descriptors import std_tempfile_forms, std_tempfile_references
+from loaf.features._descriptors import std_datetime_forms, std_datetime_references
+from loaf.features._descriptors import std_telemetry_core_forms, std_telemetry_core_references
+from loaf.features._descriptors import std_logging_forms, std_logging_references
+from loaf.features._descriptors import std_checksum_forms, std_checksum_references
+from loaf.features._descriptors import testing_assertions_forms, testing_assertions_references
+from loaf.features._descriptors import test_runner_forms, test_runner_references
+from loaf.features._descriptors import async_await_forms, async_await_references
+from loaf.features._descriptors import async_race_forms, async_race_references
+from loaf.features._descriptors import project_lifecycle_forms, project_lifecycle_references
+from loaf.features._descriptors import (
     workspace_multi_package_projects_forms,
     workspace_multi_package_projects_references,
 )
-from crate.features._descriptors import toolchain_installer_manifest_forms, toolchain_installer_manifest_references
-from crate.features._descriptors import zero_clone_starter_flow_forms, zero_clone_starter_flow_references
-from crate.features._descriptors import stable_diagnostics_forms, stable_diagnostics_references
-from crate.features._descriptors import (
+from loaf.features._descriptors import toolchain_installer_manifest_forms, toolchain_installer_manifest_references
+from loaf.features._descriptors import zero_clone_starter_flow_forms, zero_clone_starter_flow_references
+from loaf.features._descriptors import stable_diagnostics_forms, stable_diagnostics_references
+from loaf.features._descriptors import (
     build_reports_and_rust_inspection_forms,
     build_reports_and_rust_inspection_references,
 )
-from crate.features._descriptors import build_test_oven_observability_forms, build_test_oven_observability_references
-from crate.features._descriptors import codegraph_inspection_forms, codegraph_inspection_references
-from crate.features._descriptors import checked_api_metadata_forms, checked_api_metadata_references
-from crate.features._descriptors import (
+from loaf.features._descriptors import build_test_oven_observability_forms, build_test_oven_observability_references
+from loaf.features._descriptors import codegraph_inspection_forms, codegraph_inspection_references
+from loaf.features._descriptors import checked_api_metadata_forms, checked_api_metadata_references
+from loaf.features._descriptors import (
     compiled_providers_sdk_components_package_features_forms,
     compiled_providers_sdk_components_package_features_references,
 )
-from crate.features._descriptors import formatter_contract_forms, formatter_contract_references
-from crate.features._descriptors import std_registry_forms, std_registry_references
+from loaf.features._descriptors import formatter_contract_forms, formatter_contract_references
+from loaf.features._descriptors import std_registry_forms, std_registry_references
 
 static features: Registry[FeatureId, FeatureDescriptor] = Registry.define(subjects=[SubjectKind.CompilationUnit])
 static namespaced_stdlib: RegistryEntry[FeatureId, FeatureDescriptor] = features.entry(
@@ -166,7 +166,7 @@ static incan_libraries: RegistryEntry[FeatureId, FeatureDescriptor] = features.e
         since="0.2",
         rfc="RFC 031",
         stability=FeatureStability.Stable,
-        activation="Build libraries with `incan build --lib`; consume dependencies through `pub::` imports.",
+        activation="Build libraries with `incan build src/lib.incn`; consume dependencies through `pub::` imports.",
         summary="Projects publish checked APIs through explicit root facades and source-derived module namespaces.",
         canonical_forms=incan_libraries_forms,
         prefer_over="Copying source files between projects or relying on private module paths.",
@@ -201,7 +201,7 @@ static first_class_functions: RegistryEntry[FeatureId, FeatureDescriptor] = feat
         rfc="RFC 035",
         stability=FeatureStability.Stable,
         activation="None.",
-        summary="Named functions and closures can be passed, stored, typed, and accepted through `CallableN` bounds.",
+        summary="Named functions, closures, and adopting objects satisfy `Callable[Signature]` bounds.",
         canonical_forms=first_class_functions_forms,
         prefer_over="Closures or wrappers whose only job is to pass through an existing named function.",
         references=first_class_functions_references,

@@ -11,7 +11,7 @@ use super::Graph;
 use crate::ast::Span;
 
 /// A caller-visible parameter passed on to another callee's caller-visible parameter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::typechecker) struct MutationForward {
     /// The callable whose parameter is passed on, and that parameter.
     pub(in crate::typechecker) owner: CanonicalSymbolId,

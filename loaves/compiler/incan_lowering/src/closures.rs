@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{
     Callee, CalleeKind, Function, ListLeaf, Local, Operand, OperandKind, Parameter, PlanType, RvalueKind, SourceSpan,
-    TerminatorKind, Unwind, assign, block as plan_block, place as plan_place,
+    TerminatorKind, TupleElement, Unwind, assign, block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::Body;
 use incan_semantics_core::{IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType};
@@ -152,7 +152,7 @@ pub fn packed_input(
     Err("unsupported Body IR checked rest pack representation".into())
 }
 
-/// Admit scalar, list, collection and recursively callable signature components; name every other type.
+/// Admit scalar, list, collection, native validation error and recursively callable signature components.
 pub fn callable_component(ty: &IncanType) -> Result<PlanType, String> {
     match ty {
         IncanType::Primitive(primitive) => return primitive_type(primitive),
@@ -160,7 +160,7 @@ pub fn callable_component(ty: &IncanType) -> Result<PlanType, String> {
         _ => {}
     }
     if let Ok(component) = context_free_type(ty)
-        && (is_list(&component) || is_collection(&component))
+        && (is_list(&component) || is_collection(&component) || component == PlanType::ValidationError)
     {
         return Ok(component);
     }
@@ -220,6 +220,17 @@ pub fn validate_callable_representation(body: &Body) -> Result<(), String> {
 
 /// A selected generic value owns its environment; a call-only parameter owns one temporary lending envelope.
 pub fn parameter_representation(body: &Body, local: usize, ty: PlanType) -> Result<PlanType, String> {
+    if let PlanType::Closure(signature) = &ty
+        && body.callable_representation.as_ref().is_some_and(|representation| {
+            representation
+                .closure_holding_parameters
+                .iter()
+                .any(|held| held.index() == local)
+        })
+    {
+        closure_arguments(signature)?;
+        return Ok(PlanType::LendingClosure(signature.clone()));
+    }
     if let PlanType::FunctionPointer(signature) = &ty
         && let Some(representation) = &body.callable_representation
     {
@@ -236,7 +247,7 @@ pub fn parameter_representation(body: &Body, local: usize, ty: PlanType) -> Resu
             .any(|held| held.index() == local)
         {
             closure_arguments(signature)?;
-            return Ok(PlanType::ExclusiveClosure(signature.clone()));
+            return Ok(PlanType::LendingClosure(signature.clone()));
         }
     }
     Ok(ty)
@@ -273,9 +284,9 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
     Ok(ty)
 }
 
-/// Validate a closure's retained input and result storage, including shared native model references.
+/// Validate retained input and result storage, including native validation errors, loans and reusable callables.
 ///
-/// 1. Validate scalar/text inputs, owned nominals, shared model and collection views, and exclusive `mut` borrows.
+/// 1. Validate scalar/text inputs, owned nominal values, shared views, and exclusive `mut` borrows.
 /// 2. Validate the result's scalar or owned transfer carrier.
 /// 3. Return input types in their checked call order.
 pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String> {
@@ -284,9 +295,11 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         return Err("invalid Body IR callable signature without return type".into());
     };
     for input in inputs {
-        if !closure_value_type(input) && !owned_nominal_input(input) && !borrowed_capture(input) {
+        if !closure_value_type(input) && !owned_nominal_value(input) && !borrowed_capture(input) {
             match input {
-                PlanType::ListRef(..)
+                PlanType::List(..)
+                | PlanType::Dict(..)
+                | PlanType::ListRef(..)
                 | PlanType::SetRef(_)
                 | PlanType::DictRef(..)
                 | PlanType::ListMutRef(..)
@@ -296,10 +309,12 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
                 | PlanType::Model(..)
                 | PlanType::ModelMutRef(..)
                 | PlanType::ModelRef(..)
-                | PlanType::EnumMutRef(..) => {}
+                | PlanType::EnumMutRef(..)
+                | PlanType::Parameter(..)
+                | PlanType::Closure(_) => {}
                 _ => {
                     return Err(
-                        "unsupported Body IR closure input outside scalars, text, models, collection views and borrows"
+                        "unsupported Body IR closure input outside scalars, text, nominal values, collection views and borrows"
                             .into(),
                     );
                 }
@@ -310,7 +325,8 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
     if !closure_value_type(result)
         && !is_owned_collection(result)
         && !is_generator_type(result)
-        && !owned_nominal_result(result)
+        && !owned_nominal_value(result)
+        && !matches!(result, PlanType::Closure(_) | PlanType::Parameter(..))
     {
         return Err(
             "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"
@@ -321,14 +337,9 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
     Ok(inputs.to_vec())
 }
 
-/// Report whether a callable input is an owned model or enum, which the call moves into the callable.
-fn owned_nominal_input(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::Model(..) | PlanType::Enum(..))
-}
-
-/// Admit a retained model, newtype or enum through the owned return path; borrowed and unretained layouts stay refused.
-fn owned_nominal_result(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::Model(..) | PlanType::Enum(..))
+/// Recognize a retained nominal value that can move across either side of a callable boundary.
+fn owned_nominal_value(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Model(..) | PlanType::Enum(..) | PlanType::ValidationError)
 }
 
 /// Admit numeric carriers, bool, unit, text and uninhabited slots at a boxed closure's by-value boundary.
@@ -338,7 +349,8 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 
 /// Admit captures according to the retained reusable or consuming environment contract.
 ///
-/// Reusable environments copy scalars and clone owned text, collection, model, and enum snapshots for every call.
+/// Reusable environments copy scalars and function pointers, and clone owned text, collection, tuple, model, and enum
+/// snapshots for every call.
 /// A reusable environment can also hold checked loans. Each invocation copies a shared reference or reborrows an
 /// exclusive reference for the duration of the call.
 /// A proven consuming environment transfers its captured owners into the lifted body once.
@@ -347,13 +359,14 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
         PlanType::ZipIterator(..) => consumes_environment,
         _ => {
             owned_capture(ty)
+                || matches!(ty, PlanType::FunctionPointer(_))
                 || (closure_value_type(ty) && *ty != PlanType::Unit)
                 || (!consumes_environment && (reference_capture(ty) || exclusive_capture(ty)))
         }
     }
 }
 
-/// Select a shared reference to borrowed text, a collection, a lent slice, a model, an enum, a tuple or a scalar.
+/// Recognize shared capture loans, including references to native validation errors.
 pub fn reference_capture(ty: &PlanType) -> bool {
     matches!(
         ty,
@@ -365,39 +378,76 @@ pub fn reference_capture(ty: &PlanType) -> bool {
             | PlanType::DictRef(..)
             | PlanType::ModelRef(..)
             | PlanType::EnumRef(..)
+            | PlanType::ValidationErrorRef
             | PlanType::TupleRef(_)
+            | PlanType::ZipIteratorRef(..)
             | PlanType::ScalarRef(_)
+            | PlanType::BorrowingClosureRef(_)
     )
 }
 
 /// A checked reference carrier an exclusive closure can retain and reborrow.
 pub fn exclusive_capture(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::ExclusiveClosureRef(_))
+    matches!(ty, PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_))
         || crate::explicit_arguments::reference_contract(ty).is_ok_and(|(_, exclusive)| exclusive)
 }
 
 /// Identify capture fields that borrow storage retained outside a reusable closure's environment.
 pub fn borrowed_capture(ty: &PlanType) -> bool {
-    reference_capture(ty) || exclusive_capture(ty) || matches!(ty, PlanType::ClosureRef(_))
+    reference_capture(ty)
+        || exclusive_capture(ty)
+        || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))
 }
 
-/// Select owned text, collection, callable, model, enum and zip snapshots for construction, validation and invocation.
-
-///
-/// Reusable calls clone these snapshots.
+/// Select owned snapshots for construction, validation and invocation. Reusable calls clone these snapshots.
 pub fn owned_capture(ty: &PlanType) -> bool {
-    matches!(
-        ty,
+    match ty {
+        PlanType::Tuple(elements) => elements.iter().all(owned_tuple_element),
         PlanType::String
-            | PlanType::List(..)
-            | PlanType::Set(_)
-            | PlanType::Dict(..)
-            | PlanType::Model(..)
-            | PlanType::Enum(..)
-            | PlanType::Closure(_)
-            | PlanType::NativeClosure(..)
-            | PlanType::ZipIterator(..)
-    )
+        | PlanType::List(..)
+        | PlanType::Set(_)
+        | PlanType::Dict(..)
+        | PlanType::Closure(_)
+        | PlanType::BorrowingClosure(_)
+        | PlanType::NativeClosure(..)
+        | PlanType::ZipIterator(..) => true,
+        _ => owned_nominal_value(ty),
+    }
+}
+
+/// Whether a tuple holding this element is one snapshot an environment can clone for every call. A loan would tie the
+/// environment to its source, an exclusive callable has no clone, and an open element proves none.
+fn owned_tuple_element(element: &TupleElement) -> bool {
+    match element {
+        TupleElement::Tuple(elements) => elements.iter().all(owned_tuple_element),
+        TupleElement::Int
+        | TupleElement::Float
+        | TupleElement::Numeric(_)
+        | TupleElement::Bool
+        | TupleElement::Unit
+        | TupleElement::Never
+        | TupleElement::String
+        | TupleElement::List(..)
+        | TupleElement::Dict(..)
+        | TupleElement::Set(_)
+        | TupleElement::Model(..)
+        | TupleElement::Enum(..)
+        | TupleElement::FunctionPointer(_)
+        | TupleElement::Closure(_)
+        | TupleElement::FrozenStr
+        | TupleElement::FrozenBytes
+        | TupleElement::FrozenCollection(..)
+        | TupleElement::StaticText
+        | TupleElement::StaticBytes => true,
+        TupleElement::Reference(..)
+        | TupleElement::ModelRef(..)
+        | TupleElement::ModelMutRef(..)
+        | TupleElement::SliceRef(_)
+        | TupleElement::SliceMutRef(_)
+        | TupleElement::ExclusiveClosure(_)
+        | TupleElement::Parameter(..)
+        | TupleElement::Applied(..) => false,
+    }
 }
 
 /// Function items and function pointers have no environment owner and are native Copy values.
@@ -422,60 +472,18 @@ pub fn closure_constructor(
     native_sync: bool,
     lending: bool,
 ) -> Function {
-    let signature = signature.to_vec();
-    let count = plan_index(captures.len());
-    let mut object_type = PlanType::Closure(signature.clone());
-    let mut body_call = CalleeKind::ClosureBody(lifted.to_owned(), count);
-    if native_send || native_sync {
-        object_type = PlanType::NativeClosure(signature.clone(), native_send, native_sync);
-    }
-    if lending || captures.iter().any(exclusive_capture) {
-        object_type = PlanType::ExclusiveClosure(signature.clone());
-    } else if captures.iter().any(borrowed_capture) {
-        object_type = PlanType::BorrowingClosure(signature.clone());
-    }
-    if consumes_environment {
-        object_type = PlanType::ClosureOnce(signature);
-        body_call = CalleeKind::ClosureBodyOnce(lifted.to_owned(), count);
-    }
-    let mut locals = vec![Local {
-        ty: object_type.clone(),
-        span: span.clone(),
-    }];
-    let mut parameters = Vec::with_capacity(captures.len());
-    let mut operands = Vec::with_capacity(captures.len());
-    for (index, capture) in captures.iter().enumerate() {
-        locals.push(Local {
-            ty: capture.clone(),
-            span: span.clone(),
-        });
-        parameters.push(Parameter {
-            name: format!("__incan_capture_{index}"),
-            ty: capture.clone(),
-            span: span.clone(),
-        });
-        // Owned captures move into the environment; Copy scalars are copied.
-        let place = plan_place(plan_index(index) + 1, span);
-        let kind = if consumes_environment || owned_capture(capture) || exclusive_capture(capture) {
-            OperandKind::Move(place)
-        } else {
-            OperandKind::Copy(place)
-        };
-        operands.push(Operand {
-            kind,
-            span: span.clone(),
-        });
-    }
-    let callee = Callee {
-        kind: body_call,
-        span: span.clone(),
-    };
-    let call = TerminatorKind::Call(callee, operands, plan_place(0, span), 1, Unwind::Continue);
-    let blocks = vec![
-        plan_block(Vec::new(), call, span),
-        plan_block(Vec::new(), TerminatorKind::Return, span),
-    ];
-    Function::new(name.to_owned(), parameters, object_type, locals, blocks, span.clone())
+    crate::ClosureConstructor::new(
+        name,
+        lifted,
+        captures,
+        signature,
+        consumes_environment,
+        span,
+        native_send,
+        native_sync,
+        lending,
+    )
+    .lower()
 }
 
 /// Read a retained function or callable-object signature; inputs come first and the result is last.
@@ -490,8 +498,10 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)
         | PlanType::ExclusiveClosure(signature)
-        | PlanType::ExclusiveClosureRef(signature) => Ok(signature.clone()),
-        _ => Err("unsupported Body IR local callable representation".into()),
+        | PlanType::ExclusiveClosureRef(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::LendingClosureRef(signature) => Ok(signature.clone()),
+        _ => Err(format!("unsupported Body IR local callable representation {ty:?}")),
     }
 }
 
@@ -539,11 +549,10 @@ pub fn function_assignment(
     }
 }
 
-/// The operand a forwarder passes for one input: owned text, an owned model or enum, and the exclusive borrow a `mut`
-/// input receives move on; every other input is copied.
+/// Pass owned text, nominal values and exclusive borrows by move. Copy the remaining inputs.
 fn forwarded_input(ty: &PlanType, local: i64, span: &SourceSpan) -> Operand {
     let place = plan_place(local, span);
-    let kind = if *ty == PlanType::String || is_exclusive_borrow(ty) || owned_nominal_input(ty) {
+    let kind = if *ty == PlanType::String || is_exclusive_borrow(ty) || owned_nominal_value(ty) {
         OperandKind::Move(place)
     } else {
         OperandKind::Copy(place)
@@ -554,149 +563,191 @@ fn forwarded_input(ty: &PlanType, local: i64, span: &SourceSpan) -> Operand {
     }
 }
 
-/// Forward a copied function pointer and its inputs through a closure's lifted body.
-pub fn pointer_forwarder(name: &str, signature: &[PlanType], span: &SourceSpan) -> Function {
-    let pointer = PlanType::FunctionPointer(signature.to_vec());
-    let result = signature[signature.len() - 1].clone();
-    let mut locals = vec![
-        Local {
-            ty: result.clone(),
-            span: span.clone(),
-        },
-        Local {
-            ty: pointer.clone(),
-            span: span.clone(),
-        },
-    ];
-    let mut parameters = vec![Parameter {
-        name: "__incan_pointer".into(),
-        ty: pointer,
-        span: span.clone(),
-    }];
-    let mut operands = Vec::with_capacity(signature.len() - 1);
-    for (index, ty) in signature[..signature.len() - 1].iter().enumerate() {
-        locals.push(Local {
-            ty: ty.clone(),
-            span: span.clone(),
-        });
-        parameters.push(Parameter {
-            name: format!("__incan_argument_{index}"),
-            ty: ty.clone(),
-            span: span.clone(),
-        });
-        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
-    }
-    let pointer_value = Operand {
-        kind: OperandKind::Copy(plan_place(1, span)),
-        span: span.clone(),
-    };
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Value(pointer_value),
-            span: span.clone(),
-        },
-        operands,
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    Function::new(
-        name.to_string(),
-        parameters,
-        result,
-        locals,
-        vec![
-            plan_block(Vec::new(), call, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
+/// Declaration of a boxed callable evaluator that forwards through a copied function pointer.
+pub(crate) struct PointerForwarder {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    callee: Callee,
 }
 
-/// Forward the call-owned envelope's lent source using the source's shared or exclusive invocation.
-pub fn borrowed_callable_forwarder(
-    name: &str,
-    signature: &[PlanType],
-    source: PlanType,
-    span: &SourceSpan,
-) -> Result<Function, String> {
-    let callee = match &source {
-        PlanType::ClosureRef(signature) => CalleeKind::CallClosure(signature.clone()),
-        PlanType::BorrowingClosureRef(signature) => CalleeKind::CallBorrowingClosure(signature.clone()),
-        PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
-        _ => return Err("unsupported Body IR borrowing callable argument".into()),
-    };
-    let receiver = if exclusive_capture(&source) {
-        OperandKind::Move(plan_place(1, span))
-    } else {
-        OperandKind::Copy(plan_place(1, span))
-    };
-    let result = signature[signature.len() - 1].clone();
-    let mut locals = vec![
-        Local {
-            ty: result.clone(),
-            span: span.clone(),
-        },
-        Local {
-            ty: source.clone(),
-            span: span.clone(),
-        },
-    ];
-    let mut parameters = vec![Parameter {
-        name: "__incan_callable".into(),
-        ty: source,
-        span: span.clone(),
-    }];
-    let mut operands = Vec::with_capacity(signature.len() - 1);
-    for (index, ty) in signature[..signature.len() - 1].iter().enumerate() {
-        locals.push(Local {
-            ty: ty.clone(),
+impl PointerForwarder {
+    /// Select the pointer ABI and the packed inputs without emitting a body.
+    pub(crate) fn declare(name: String, signature: &[PlanType], span: &SourceSpan) -> Result<Self, String> {
+        let (result, inputs) = signature
+            .split_last()
+            .ok_or("invalid pointer callback without result")?;
+        let mut parameters = Vec::with_capacity(signature.len());
+        parameters.push(Parameter {
+            name: "__incan_pointer".into(),
+            ty: PlanType::FunctionPointer(signature.to_vec()),
             span: span.clone(),
         });
-        parameters.push(Parameter {
+        parameters.extend(inputs.iter().enumerate().map(|(index, ty)| Parameter {
             name: format!("__incan_argument_{index}"),
             ty: ty.clone(),
             span: span.clone(),
-        });
-        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
+        }));
+        let callee = Callee {
+            kind: CalleeKind::Value(Operand {
+                kind: OperandKind::Copy(plan_place(1, span)),
+                span: span.clone(),
+            }),
+            span: span.clone(),
+        };
+        Ok(Self {
+            name,
+            parameters,
+            result: result.clone(),
+            callee,
+        })
     }
-    let inputs = closure_arguments(signature)?;
-    let packed = plan_index(locals.len());
-    locals.push(Local {
-        ty: PlanType::CallableArguments(inputs),
-        span: span.clone(),
-    });
-    let pack = assign(plan_place(packed, span), RvalueKind::Tuple(operands), span);
-    let receiver = Operand {
-        kind: receiver,
-        span: span.clone(),
-    };
-    let arguments = vec![
-        receiver,
-        Operand {
-            kind: OperandKind::Move(plan_place(packed, span)),
+
+    /// Emit the forwarding evaluator when the owning checked body reaches its callable argument.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            callee,
+        } = self;
+        let span = callee.span.clone();
+        let mut locals = Vec::with_capacity(parameters.len() + 1);
+        locals.push(Local {
+            ty: result.clone(),
             span: span.clone(),
-        },
-    ];
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: callee,
+        });
+        locals.extend(parameters.iter().map(|parameter| Local {
+            ty: parameter.ty.clone(),
             span: span.clone(),
-        },
-        arguments,
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    Ok(Function::new(
-        name.to_string(),
-        parameters,
-        result,
-        locals,
-        vec![
-            plan_block(vec![pack], call, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    ))
+        }));
+        let operands = parameters[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| forwarded_input(&parameter.ty, plan_index(index) + 2, &span))
+            .collect();
+        let call = TerminatorKind::Call(callee, operands, plan_place(0, &span), 1, Unwind::Continue);
+        Function::new(
+            name,
+            parameters,
+            result,
+            locals,
+            vec![
+                plan_block(Vec::new(), call, &span),
+                plan_block(Vec::new(), TerminatorKind::Return, &span),
+            ],
+            span,
+        )
+    }
+}
+
+/// The synchronous evaluator of a call-owned envelope that lends a checked callable input.
+pub(crate) struct BorrowedCallableForwarder {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    packed_type: PlanType,
+    callee: Callee,
+}
+
+impl BorrowedCallableForwarder {
+    /// Resolve the shared or exclusive invocation using only the source view and the expected input signature.
+    pub(crate) fn declare(
+        name: &str,
+        signature: &[PlanType],
+        source: PlanType,
+        span: &SourceSpan,
+    ) -> Result<Self, String> {
+        let kind = match &source {
+            PlanType::ClosureRef(signature) => CalleeKind::CallClosure(signature.clone()),
+            PlanType::BorrowingClosureRef(signature) => CalleeKind::CallBorrowingClosure(signature.clone()),
+            PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
+            PlanType::LendingClosureRef(signature) => CalleeKind::CallLendingClosure(signature.clone()),
+            _ => return Err("unsupported Body IR borrowing callable argument".into()),
+        };
+        let (result, inputs) = signature
+            .split_last()
+            .ok_or("invalid Body IR callable signature without result")?;
+        let mut parameters = Vec::with_capacity(signature.len());
+        parameters.push(Parameter {
+            name: "__incan_callable".into(),
+            ty: source,
+            span: span.clone(),
+        });
+        parameters.extend(inputs.iter().enumerate().map(|(index, ty)| Parameter {
+            name: format!("__incan_argument_{index}"),
+            ty: ty.clone(),
+            span: span.clone(),
+        }));
+        Ok(Self {
+            name: name.into(),
+            parameters,
+            result: result.clone(),
+            packed_type: PlanType::CallableArguments(closure_arguments(signature)?),
+            callee: Callee {
+                kind,
+                span: span.clone(),
+            },
+        })
+    }
+
+    /// Forward the declared inputs in their packed order without changing the source view's access.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            packed_type,
+            callee,
+        } = self;
+        let span = callee.span.clone();
+        let mut locals = Vec::with_capacity(parameters.len() + 2);
+        locals.push(Local {
+            ty: result.clone(),
+            span: span.clone(),
+        });
+        locals.extend(parameters.iter().map(|parameter| Local {
+            ty: parameter.ty.clone(),
+            span: span.clone(),
+        }));
+        let operands = parameters[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| forwarded_input(&parameter.ty, plan_index(index) + 2, &span))
+            .collect();
+        let packed = plan_index(locals.len());
+        locals.push(Local {
+            ty: packed_type,
+            span: span.clone(),
+        });
+        let pack = assign(plan_place(packed, &span), RvalueKind::Tuple(operands), &span);
+        let source = plan_place(1, &span);
+        let receiver = if exclusive_capture(&parameters[0].ty) {
+            OperandKind::Move(source)
+        } else {
+            OperandKind::Copy(source)
+        };
+        let arguments = vec![
+            Operand {
+                kind: receiver,
+                span: span.clone(),
+            },
+            Operand {
+                kind: OperandKind::Move(plan_place(packed, &span)),
+                span: span.clone(),
+            },
+        ];
+        let call = TerminatorKind::Call(callee, arguments, plan_place(0, &span), 1, Unwind::Continue);
+        Function::new(
+            name,
+            parameters,
+            result,
+            locals,
+            vec![
+                plan_block(vec![pack], call, &span),
+                plan_block(Vec::new(), TerminatorKind::Return, &span),
+            ],
+            span,
+        )
+    }
 }

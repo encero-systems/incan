@@ -1,7 +1,5 @@
 //! Checked generic result requirements: a substituted Result or Option must have provably independent owned storage.
 
-use std::collections::BTreeMap;
-
 use incan_semantics_core::body_ir::{Body, EnumDeclaration, NominalDeclaration, nominal_carrier_key};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -37,7 +35,7 @@ pub fn validate_result_requirements(
 /// Prove one retained Result/Option requirement through exact declaration identities and owned storage only.
 pub fn independent_result_with_layout(
     ty: &IncanType,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn incan_semantics_core::body_ir::NominalLookup,
     declarations: &[NominalDeclaration],
     enums: &[EnumDeclaration],
     layouts: &mut ViewLifetimeLayout,
@@ -69,10 +67,10 @@ struct Proof<'a> {
 
 impl Proof<'_> {
     /// Accept the exhaustive owned payload grammar; every unlisted semantic type remains dependent.
-    fn payload(&mut self, ty: &IncanType, identities: &BTreeMap<String, CanonicalSymbolId>) -> bool {
+    fn payload(&mut self, ty: &IncanType, identities: &dyn incan_semantics_core::body_ir::NominalLookup) -> bool {
         match ty {
             IncanType::Primitive(_) => true,
-            IncanType::Named(name) => match identities.get(name) {
+            IncanType::Named(name) => match identities.binding(name) {
                 Some(identity) => self.named(name, identity),
                 None => false,
             },

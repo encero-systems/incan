@@ -5,7 +5,8 @@ use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, Termina
 use crate::nominal::{NominalKind, ProductNominal};
 use crate::plan::{
     Carrier, EnumDeclaration, EnumVariant, ExternalFunction, GenericEnumDeclaration, GenericEnumVariant,
-    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, Plan, PlanExport, StaticCell,
+    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, OpenForwarder, OpenOwner,
+    OpenParameter, Plan, PlanExport, StaticCell,
 };
 use crate::record_types::{CheckedPrimitiveType, CheckedType};
 use crate::records::codec::{decode_record_plan, encode_record_plan};
@@ -15,18 +16,26 @@ use crate::records::unit_interface::UnitTable;
 use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
 
-/// Generator calls keep the producer name and relocate their yield carrier like any other nominal.
+/// Generator and call-only callback targets retain their distinct signatures through the shared function codec.
 #[test]
 fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String> {
     let span = source_span("generator_calls.incn", 1, 1);
     let mut function = empty_function("main", PlanType::Unit, &span);
+    for ty in [
+        PlanType::LendingClosure(vec![PlanType::Unit]),
+        PlanType::LendingClosureRef(vec![PlanType::Unit]),
+    ] {
+        function.locals.push(crate::Local { ty, span: span.clone() });
+    }
     let leaf = ListLeaf::Model(4, "Item".into());
     for kind in [
         CalleeKind::SpawnGenerator("items".into(), leaf.clone(), 2),
         CalleeKind::YieldGenerator(leaf.clone(), 2),
         CalleeKind::CollectGenerator(leaf, 2),
         CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
+        CalleeKind::CallLendingClosure(vec![PlanType::Unit]),
         CalleeKind::CloneModel(4, "Item".into()),
     ] {
         let call = TerminatorKind::Call(
@@ -86,6 +95,61 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
 
     let old_header = [b"incan.native-plan-module/2\0".as_slice(), compressed].concat();
     assert!(crate::decode_interface_module(&old_header).is_err());
+
+    // Keep distinct module digests for original values, stored protocol members, and callable aggregates.
+    let mut digests: Vec<Vec<u8>> = Vec::new();
+    for ty in [
+        PlanType::List(ListLeaf::Int, 1),
+        PlanType::HashedIterator(vec![PlanType::Int]),
+        PlanType::List(ListLeaf::Closure(vec![PlanType::Unit]), 1),
+    ] {
+        let mut frame = empty_function("select_profile", PlanType::Unit, &span);
+        frame.locals.push(crate::Local { ty, span: span.clone() });
+        let slot = crate::FunctionSlot::from(frame);
+        let encoded = crate::encode_interface_module(&[(0, &slot)])?;
+        let compressed = encoded.strip_prefix(prefix).ok_or("missing positioned module prefix")?;
+        let raw = snap::raw::Decoder::new()
+            .decompress_vec(compressed)
+            .map_err(|error| error.to_string())?;
+        let digest = raw.get(..32).ok_or("missing positioned module digest")?;
+        assert!(!digests.iter().any(|previous| previous.as_slice() == digest));
+        digests.push(digest.to_vec());
+        assert!(crate::decode_interface_module(&encoded)? == [slot]);
+    }
+    Ok(())
+}
+
+/// Keep zip's two checked layouts shared by its owner and borrow carriers through Plan assembly.
+#[test]
+fn zip_carriers_share_their_checked_elements() -> Result<(), String> {
+    let left = crate::ZipElement::from(TupleElement::Int);
+    let right = crate::ZipElement::from(TupleElement::Dict(ListLeaf::Str, ListLeaf::Int));
+    let owned = PlanType::ZipIterator(left.clone(), right.clone());
+    let shared = PlanType::ZipIteratorRef(left.clone(), right.clone());
+    let exclusive = PlanType::ZipIteratorMutRef(left, right);
+    let (
+        PlanType::ZipIterator(owned_left, owned_right),
+        PlanType::ZipIteratorRef(shared_left, shared_right),
+        PlanType::ZipIteratorMutRef(exclusive_left, exclusive_right),
+    ) = (&owned, &shared, &exclusive)
+    else {
+        return Err("missing checked zip carriers".into());
+    };
+    assert!(std::ptr::eq(&**owned_left, &**shared_left));
+    assert!(std::ptr::eq(&**owned_right, &**exclusive_right));
+    assert!(std::ptr::eq(&**shared_right, &**exclusive_right));
+    assert!(std::ptr::eq(&**exclusive_left, &**owned_left));
+
+    let span = source_span("zip_carriers.incn", 1, 1);
+    let functions = vec![
+        empty_function("owned_zip", owned, &span),
+        empty_function("shared_zip", shared, &span),
+        empty_function("exclusive_zip", exclusive, &span),
+    ];
+    let plan = Plan::new(Vec::new(), Vec::new(), functions, Vec::new(), span);
+    let restored = decode_record_plan(&encode_record_plan(&plan)?)?;
+    assert_eq!(restored.functions.len(), 3);
+    assert!(restored == plan);
     Ok(())
 }
 
@@ -135,17 +199,71 @@ fn complete_plan_round_trip() -> Result<(), String> {
     plan.enums.push(optional);
     assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
 
-    // Exercise each revised description independently and both together in the same model row.
+    // Exercise each aggregate extension alone and together with earlier alternatives in the same model row.
     let empty_list = PlanType::List(ListLeaf::Never, 1);
     let tuple = PlanType::Tuple(vec![TupleElement::Int, TupleElement::Never]);
     let nested = PlanType::Tuple(vec![TupleElement::List(ListLeaf::Never, 1), TupleElement::Never]);
-    for ty in [empty_list, tuple, nested] {
+    let shared = TupleElement::Closure(vec![PlanType::Int, PlanType::Int]);
+    let exclusive = TupleElement::ExclusiveClosure(vec![PlanType::Unit]);
+    let callable_tuple = PlanType::Tuple(vec![shared.clone(), exclusive]);
+    let mixed = PlanType::Tuple(vec![
+        TupleElement::Never,
+        TupleElement::List(ListLeaf::Never, 1),
+        shared,
+    ]);
+    let shared_list = PlanType::List(ListLeaf::Closure(vec![PlanType::Int, PlanType::Int]), 1);
+    let exclusive_list = PlanType::List(ListLeaf::ExclusiveClosure(vec![PlanType::Unit]), 1);
+    for ty in [
+        empty_list,
+        tuple,
+        nested,
+        callable_tuple,
+        mixed,
+        shared_list,
+        exclusive_list,
+    ] {
         plan.models[0].fields[0].ty = ty;
         assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     }
 
     plan.tests.push("main".to_owned());
     assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    Ok(())
+}
+
+/// Retain ordered export names and paths while discarding the producer's checked binding.
+fn check_authored_export(plan: &mut Plan) -> Result<(), String> {
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    let table = UnitTable::Exports;
+    let original = table.encode(plan, &mut retained)?;
+    let whole_original = encode_record_plan(plan)?;
+    plan.exports[0].declaration = Some(CanonicalSymbolId::module_declaration(
+        vec!["native_tables".to_owned()],
+        "Provider",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(0, 10),
+    ));
+    assert_eq!(table.encode(plan, &mut retained)?, original);
+    assert!(retained.exports[0].declaration.is_none());
+    assert!(table.agrees(plan, &retained));
+    let whole_bound = encode_record_plan(plan)?;
+    assert_eq!(whole_bound, whole_original);
+    let decoded = decode_record_plan(&whole_bound)?;
+    assert!(decoded.exports == retained.exports);
+
+    // ---- Changed persisted facts ----
+    retained.exports[0].name.push('2');
+    assert!(!table.agrees(plan, &retained));
+    retained.exports[0].name.pop();
+    retained.exports[0].path.push('2');
+    assert!(!table.agrees(plan, &retained));
+    retained.exports[0].path.pop();
+    retained.exports.swap(0, 1);
+    assert!(!table.agrees(plan, &retained));
+    retained.exports.swap(0, 1);
+    retained.exports.pop();
+    assert!(!table.agrees(plan, &retained));
+    plan.exports[0].declaration = None;
     Ok(())
 }
 
@@ -202,15 +320,37 @@ fn complete_native_inventory() -> Result<(), String> {
     });
     plan.exports = vec![
         PlanExport {
+            declaration: None,
             name: "Published".to_owned(),
             path: "crate::Provider".to_owned(),
         },
         PlanExport {
+            declaration: None,
             name: "Imported".to_owned(),
             path: "::dependency::Name".to_owned(),
         },
     ];
+    check_authored_export(&mut plan)?;
     plan.tests.push("test_storage".to_owned());
+    add_generic_native_inventory(&mut plan, span);
+    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    for &table in UnitTable::ALL {
+        let bytes = table.encode(&plan, &mut retained)?;
+        assert!(table.agrees(&plan, &retained));
+        assert!(table.encode(&plan, &mut retained)? == bytes);
+    }
+    let members: Vec<_> = plan.functions.iter().enumerate().collect();
+    let module = crate::encode_interface_module(&members)?;
+    assert_eq!(module, crate::encode_interface_module(&members)?);
+    assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
+    retained.functions = crate::decode_interface_module(&module)?;
+    assert!(retained == plan);
+    Ok(())
+}
+
+/// Attach generic layout declarations that the unit-table and whole-Plan readers must both preserve.
+fn add_generic_native_inventory(plan: &mut Plan, span: crate::SourceSpan) {
     let parameter = GenericLayoutType::Parameter("T".to_owned());
     let applied = GenericLayoutType::Applied("Provider".to_owned(), vec![parameter.clone()]);
     let signature = GenericLayoutType::FunctionPointer(vec![
@@ -224,13 +364,18 @@ fn complete_native_inventory() -> Result<(), String> {
         fields: vec![
             GenericLayoutField {
                 name: "payload".to_owned(),
-                ty: parameter,
+                ty: parameter.clone(),
                 public: true,
             },
             GenericLayoutField {
                 name: "check".to_owned(),
                 ty: signature,
                 public: false,
+            },
+            GenericLayoutField {
+                name: "transform".to_owned(),
+                ty: GenericLayoutType::CallableView(vec![parameter], true),
+                public: true,
             },
         ],
         derives: vec![derives::as_str(DeriveId::Clone).to_owned()],
@@ -252,20 +397,6 @@ fn complete_native_inventory() -> Result<(), String> {
         derives: Vec::new(),
         span,
     });
-    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
-    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
-    for &table in UnitTable::ALL {
-        let bytes = table.encode(&plan, &mut retained)?;
-        assert!(table.agrees(&plan, &retained));
-        assert!(table.encode(&plan, &mut retained)? == bytes);
-    }
-    let members: Vec<_> = plan.functions.iter().enumerate().collect();
-    let module = crate::encode_interface_module(&members)?;
-    assert_eq!(module, crate::encode_interface_module(&members)?);
-    assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
-    retained.functions = crate::decode_interface_module(&module)?;
-    assert!(retained == plan);
-    Ok(())
 }
 
 /// A keyed product owns its own demand. The interface independently holds the resolved runtime inventory.
@@ -306,6 +437,48 @@ fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
         read_wire(&keyed[0], b"mirpln\x00", schema).is_err(),
         "a function product was accepted under the unit plan selector"
     );
+    Ok(())
+}
+
+/// An open method keeps the by-value method that Rust callers see, with or without documented defaults.
+#[test]
+fn an_open_method_keeps_its_by_value_method() -> Result<(), String> {
+    let span = source_span("open_methods.incn", 1, 1);
+    for (default_docs, forwarder) in [
+        (Vec::new(), None),
+        (vec!["`count` defaults to 1.".to_owned()], None),
+        (
+            Vec::new(),
+            Some(OpenForwarder {
+                method: "get".to_owned(),
+                owned: vec![1],
+            }),
+        ),
+        (
+            vec!["`count` defaults to 1.".to_owned()],
+            Some(OpenForwarder {
+                method: "get".to_owned(),
+                owned: vec![1, 2],
+            }),
+        ),
+    ] {
+        let mut function = empty_function("__incan_open_get", PlanType::Unit, &span);
+        function.open_parameters = vec![OpenParameter {
+            name: "T".to_owned(),
+            bounds: Vec::new(),
+        }];
+        function.open_owner = Some(OpenOwner {
+            item: "Shelf".to_owned(),
+            method: "__incan_open_get".to_owned(),
+            binders: 1,
+            receiver: true,
+            public: forwarder.is_none(),
+            default_docs,
+            forwarder,
+        });
+        let plan = Plan::new(Vec::new(), Vec::new(), vec![function], Vec::new(), span.clone());
+        assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    }
     Ok(())
 }
 

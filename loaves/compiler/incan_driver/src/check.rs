@@ -230,7 +230,11 @@ fn check_report_observed(
         Ok(session) => session,
         Err(error) => return Ok(import_failure(error)),
     };
+    if records.ranked_admission().is_some() && unit.graph_rust_records.is_some() {
+        session.capture_rust_lookup_witnesses(&Default::default());
+    }
     session.set_graph_body_records(records);
+    session.retain_document_tokens(document);
     let modules = match collect_modules_detailed_with_session(unit.source.clone(), &session) {
         Ok(modules) => modules,
         Err(failure) => return Ok(diagnostic_report_from_failure(failure)),
@@ -273,8 +277,10 @@ fn check_report_observed(
             &mut |module, checker, _| {
                 bodies.observe(&roots, module, checker);
                 observe(module, checker);
-                if observed.is_some_and(|index| std::ptr::eq(module, &modules[index])) {
-                    captured = Some(checked_document::editor_document(module, checker));
+                if observed.is_some_and(|index| std::ptr::eq(module, &modules[index]))
+                    && let Some(tokens) = &module.document_tokens
+                {
+                    captured = Some(checked_document::editor_document(module, checker, tokens));
                 }
             },
             crate::typecheck::TypecheckOutput::Diagnostics {
@@ -283,6 +289,16 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
+            if let Some(index) = observed
+                && let Some(document) = &mut captured
+            {
+                checked_document::append_stored_callable_previews(
+                    document,
+                    &checked.type_infos[index],
+                    &checked.stored_callable_contracts,
+                    session.loaves(),
+                );
+            }
             let warnings = std::mem::take(&mut checked.warnings);
             let result: Result<(), CliDiagnosticFailure> = (|| {
                 session.check_receiver_inheritance(&modules, &checked)?;
@@ -300,6 +316,25 @@ fn check_report_observed(
                 }
             }
         });
+    Ok(finish_observed_report(
+        typecheck,
+        retained,
+        captured.zip(observed),
+        &session,
+        &modules,
+        bodies,
+    ))
+}
+
+/// Settle editor reuse and attach observations only after callable and receiver validation end.
+fn finish_observed_report(
+    typecheck: Result<Vec<CliDiagnostic>, CliDiagnosticFailure>,
+    retained: Option<&mut RetainedModuleChecks>,
+    captured: Option<(EditorDocument, usize)>,
+    session: &CompilationSession,
+    modules: &[ParsedModule],
+    bodies: CheckedBodies,
+) -> DiagnosticReport {
     let warnings = match &typecheck {
         Ok(warnings) => warnings,
         Err(failure) => &failure.warnings,
@@ -317,7 +352,7 @@ fn check_report_observed(
     if let Some(cache) = retained {
         cache.settle(typecheck.is_ok());
     }
-    let editor_document = captured.zip(observed).map(|(captured, index)| {
+    let editor_document = captured.map(|(captured, index)| {
         let root = modules[index].file_path.as_path();
         let failed = typecheck.as_ref().err().is_some_and(|failure| {
             failure
@@ -325,7 +360,7 @@ fn check_report_observed(
                 .iter()
                 .any(|diagnostic| Path::new(&diagnostic.file_path) == root)
         });
-        editor_document::complete(captured, &session, &modules, failed)
+        editor_document::complete(captured, session, modules, failed)
     });
     let mut report = match typecheck {
         Ok(warnings) => DiagnosticReport {
@@ -341,7 +376,7 @@ fn check_report_observed(
     };
     report.bodies = bodies;
     report.editor_document = editor_document;
-    Ok(report)
+    report
 }
 
 /// Evaluate one ranked callable with the unit's live declarations and the settled summaries in its read envelope.

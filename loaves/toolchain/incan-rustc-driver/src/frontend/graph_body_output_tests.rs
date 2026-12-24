@@ -1,8 +1,8 @@
 //! Graph body output and provenance fixture controls.
 
 use super::{
-    GraphBodyOutput, canonical_lowering_inputs, fallback_identity, library_executable_suffix, publish_rows,
-    ranked_executable_suffix,
+    GraphBodyOutput, PendingBodyFallback, canonical_lowering_inputs, fallback_identity, library_executable_suffix,
+    publish_rows, ranked_executable_suffix,
 };
 
 /// Explicit sidecar roots resolve aliases and refuse missing roots. Failed publication removes its incomplete staging.
@@ -85,6 +85,55 @@ fn fallback_identity_normalizes_empty_presence() {
     assert_eq!(fallback_identity(Some("owner".to_owned())), Some("owner".to_owned()));
 }
 
+/// Identity-less overloads share one published spelling while the checker report still counts each declaration.
+#[test]
+fn identity_less_overloads_publish_union_of_fallback_reads() -> Result<(), Box<dyn std::error::Error>> {
+    use internal_models_native::compiled_body_rows::{CompiledBodyOutput, decode_compiled_body_row};
+
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join(format!("library{}", library_executable_suffix()));
+    let mut output = GraphBodyOutput::prepare(Some(path.clone()), scratch.path().to_owned(), true)?;
+    for (name, reason) in [("second", "second overload"), ("first", "first overload")] {
+        output.fallbacks.push(PendingBodyFallback {
+            module: "src/lib.incn".into(),
+            name: "spawn".into(),
+            identity: None,
+            reason: reason.into(),
+            artifact_refusals: Vec::new(),
+            dependency_reads: vec![internal_models::CompiledBodyDependencyRead {
+                package: None,
+                module: "lib".into(),
+                name: name.into(),
+                identity: name.into(),
+                reference_subject: name.into(),
+            }],
+        });
+    }
+
+    output.publish(
+        &incan_frontend::checker_records::GraphBodyRecords::default(),
+        None,
+        None,
+    )?;
+    let report = std::fs::read(super::checker_report_path(&path))?;
+    assert_eq!(internal_models::decode_checker_counts(&report)?.all_declarations, 2);
+    let bytes = std::fs::read(super::compiled_row_path(&path, 0, ".crumb"))?;
+    let CompiledBodyOutput::Fallback(row) = decode_compiled_body_row(&bytes).map_err(|error| format!("{error:?}"))?
+    else {
+        return Err("the overloads did not publish their fallback".into());
+    };
+    assert_eq!(row.name, "spawn");
+    assert_eq!(row.reason, "second overload\nfirst overload");
+    let reads = row
+        .dependency_reads
+        .iter()
+        .map(|read| read.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(reads, ["first", "second"]);
+    assert!(!super::compiled_row_path(&path, 1, ".crumb").exists());
+    Ok(())
+}
+
 /// Check one module `source`, lower its Body IR and attach it to a graph-body collector, as a compile does.
 fn attached_output(
     source: &str,
@@ -109,12 +158,16 @@ fn attached_output(
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     );
     let module = incan_frontend::parsed_module::ParsedModule {
         name: "main".into(),
         path_segments: vec!["main".into()],
         file_path: root.join("src/main.incn"),
+        physical_import_path: None,
+        native_trivia: Vec::new(),
+        document_tokens: None,
         source_positions: incan_frontend::diagnostics::SourcePositionIndex::new(source),
         source: source.to_owned(),
         ast,
@@ -189,6 +242,51 @@ fn decorated_owner_and_namespace_preserve_the_two_body_roles() -> Result<(), Box
     assert_eq!(&owner.frame.body, original);
     assert_eq!(wrapper.direct_call_id, original.direct_call_id);
     assert_ne!(wrapper.block, original.block);
+    Ok(())
+}
+
+/// A method reader restored during the same activation keeps its fresh lookup rows and is counted as checked.
+#[test]
+fn retry_publishes_the_current_method_reads_with_the_current_owner() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::checker_records::{CompletedGraphBody, GraphBodyRecord, GraphBodyRecords};
+
+    let source = concat!(
+        "trait Describe[T]:\n    def describe(self, value: T) -> str\n\n",
+        "model Item with Describe[str], Describe[int]:\n",
+        "    def describe(self, value: str) -> str:\n        return value\n",
+        "    def describe(self, value: int) -> str:\n        return str(value)\n\n",
+        "def read_description(item: Item, message: str) -> str:\n    return item.describe(message)\n\n",
+        "def main() -> None:\n    println(read_description(Item(), \"sample\"))\n",
+    );
+    let (mut output, scratch) = attached_output(source, "retry-method-reader")?;
+    let reader = output
+        .values
+        .iter_mut()
+        .find(|value| value.name == "read_description")
+        .ok_or("missing checked method reader")?;
+    let identity = reader.identity.clone();
+    let fresh = std::mem::replace(&mut reader.method_reads, vec![vec![identity.clone()]]);
+    assert!(!fresh.is_empty(), "the checker did not observe the method lookup");
+    let expected = internal_models_native::read_method_lookups(&internal_models::encode_method_lookups(&fresh)?)?;
+    reader.restored = true;
+    reader.restored_body_ir = true;
+
+    let mut selected = GraphBodyRecords::default();
+    selected.retain_current(vec![CompletedGraphBody {
+        record: GraphBodyRecord {
+            identity: identity.clone(),
+            local: Default::default(),
+            final_value: Default::default(),
+            body_ir: None,
+        },
+        method_reads: fresh,
+    }]);
+    let encoded = output.settle_method_reads(&selected)?.ok_or("missing method sidecar")?;
+    assert_eq!(internal_models_native::read_method_lookups(&encoded)?, expected);
+    let counts = internal_models::decode_checker_counts(&output.checker_report()?)?;
+    assert!(!counts.restored.contains(&identity));
+    assert!(!counts.restored_body_ir.contains(&identity));
+    std::fs::remove_dir_all(&scratch)?;
     Ok(())
 }
 
@@ -274,20 +372,78 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     }
     assert!(output.values.iter().any(|value| value.name == "route"));
     let body_bytes = output.namespaces[0].body_ir.clone();
+    verify_indexed_body_rows(&body_bytes, &output)?;
     output.namespaces[0].call_contracts = Some(Vec::new());
     let output_path = scratch
         .canonicalize()?
         .join(format!("bodies{}", ranked_executable_suffix()));
-    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default())?;
+    let namespace_suffix = internal_models::compiled_namespace_row_suffix(&output.namespaces[0].module);
+    output.publish(
+        &incan_frontend::checker_records::GraphBodyRecords::default(),
+        None,
+        None,
+    )?;
     let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
         &output_path,
         0,
+        &namespace_suffix,
     ))?;
     let retained = internal_models_native::checker_records::published_namespace_body(&selected)
         .map_err(|error| format!("{error:?}"))?;
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
     assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
+    Ok(())
+}
+
+/// Read compiler-published bodies by position in reverse order and compare them to the complete namespace.
+fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, restore_graph_executable_namespace};
+
+    let source = "src/main.incn";
+    let row = internal_models::GraphNamespaceValue {
+        module: source.into(),
+        interface: vec![0],
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+        body_ir: bytes.to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+    };
+    let encoded = internal_models::encode_graph_namespace_value(&row).map_err(|why| format!("{why:?}"))?;
+    let view = internal_models::decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
+    let scope = |digest: &str| {
+        let value = output.scope_values.get(digest).ok_or("missing selected scope")?;
+        super::open_graph_executable_scope(value, source, digest).map_err(String::from)
+    };
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let value = internal_models::decode_executable_namespace_view(&reader, &view.body_ir)?;
+    let mut complete = restore_graph_executable_namespace(value, source, scope)?;
+    let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut complete).count();
+    let open = |source| {
+        GraphExecutableBodyRows::open(
+            &reader,
+            &view.body_ir,
+            source,
+            &complete.module_id,
+            complete.bodies.len(),
+            scope_count,
+        )
+    };
+    assert!(open("src/other.incn").is_err());
+    let indexed = open(source)?;
+    assert!(complete.bodies.len() > 1);
+    for (position, expected) in complete.bodies.iter().enumerate().rev() {
+        assert_eq!(&indexed.body(position, expected, scope)?, expected);
+    }
+    let first = &complete.bodies[0];
+    assert!(matches!(
+        indexed.body(1, first, |_| Err("foreign scope was read".into())),
+        Err(reason) if reason.contains("omits its selected frame")
+    ));
+    assert!(indexed.body(complete.bodies.len(), first, scope).is_err());
     Ok(())
 }
 
@@ -299,6 +455,9 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
         name: "provider".into(),
         path_segments: vec!["provider".into()],
         file_path: root.join("src/provider.incn"),
+        physical_import_path: None,
+        native_trivia: Vec::new(),
+        document_tokens: None,
         source_positions: incan_frontend::diagnostics::SourcePositionIndex::new(source),
         source: source.to_owned(),
         ast: incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?,
@@ -314,10 +473,49 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
     output.include_restored_imports(&restored, &indexes, |_| Vec::new())?;
     assert_eq!(output.fallbacks.len(), 1);
     assert_eq!(output.fallbacks[0].name, "retained");
-    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default())?;
+    output.publish(
+        &incan_frontend::checker_records::GraphBodyRecords::default(),
+        None,
+        None,
+    )?;
     let census = std::fs::read(output_path.join(internal_models_native::IMPORT_ORDER_FILE))?;
     let visited = internal_models_native::read_import_closures(&census)?;
     assert_eq!(visited.len(), 1);
     assert!(visited.get("src/provider.incn").is_some_and(Vec::is_empty));
     Ok(())
+}
+
+/// Build real checked owner pages from bounded namespaces with a range of executable body sizes.
+pub(in crate::frontend) fn checked_body_page_inputs() -> Result<Vec<(String, Vec<u8>)>, Box<dyn std::error::Error>> {
+    use std::fmt::Write;
+
+    let mut rows = Vec::new();
+    for namespace in 0..8 {
+        let mut source = String::new();
+        for index in namespace * 48..(namespace + 1) * 48 {
+            writeln!(source, "pub def example_{index}(limit: int) -> int:")?;
+            writeln!(source, "    mut total = limit + {}", index % 17)?;
+            for step in 0..(index % 10 + 1) {
+                writeln!(
+                    source,
+                    "    if total > {step}:\n        total = total - {step}\n    else:\n        total = total + {step}"
+                )?;
+            }
+            writeln!(source, "    return total\n")?;
+        }
+        let (output, scratch) = attached_output(&source, &format!("decoded-body-working-set-{namespace}"))?;
+        std::fs::remove_dir_all(scratch)?;
+        for value in output.values {
+            let row = internal_models_native::GraphBodyValue {
+                identity: value.identity.clone(),
+                local: value.local,
+                r#final: value.final_value,
+                body_ir: value.body_ir,
+            };
+            let encoded = internal_models_native::encode_graph_body_values(std::slice::from_ref(&row))
+                .map_err(|why| format!("{why:?}"))?;
+            rows.push((row.identity, encoded));
+        }
+    }
+    Ok(rows)
 }

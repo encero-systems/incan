@@ -1,15 +1,17 @@
 """Encode every property in the complete metadata tree without interpreting or executing it."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_native_signed
-from crate.primitives.crumb.hash_stream import HashOutput
-from crate.primitives.crumb.values import Metadata, MetadataEntry
-from crate.primitives.crumb.names import valid_name
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_native_signed
+from loaf.primitives.crumb.hash_stream import HashOutput, charge_characters
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.crumb.names import valid_name
+from loaf.primitives.text import encode_utf8
 
 
-pub def emit_metadata(value: Metadata, mut output: HashOutput, mut budget: Budget) -> Result[None, CrumbError]:
+pub def emit_metadata(
+    value: Borrowed[Metadata], mut output: HashOutput, mut budget: Budget,
+) -> Result[None, CrumbError]:
     """D preserves list order and exact strings, while map keys have unique UTF-8 byte ordering."""
     budget.charge_elements(1)?
     budget.enter()?
@@ -18,7 +20,7 @@ pub def emit_metadata(value: Metadata, mut output: HashOutput, mut budget: Budge
     return result
 
 
-def emit_inner(value: Metadata, mut output: HashOutput, mut budget: Budget) -> Result[None, CrumbError]:
+def emit_inner(value: Borrowed[Metadata], mut output: HashOutput, mut budget: Budget) -> Result[None, CrumbError]:
     """Unknown property semantics do not justify erasing their data from this metadata contribution."""
     match value:
         Metadata.Null => return output.write(b"\x00", budget)
@@ -41,15 +43,17 @@ def emit_inner(value: Metadata, mut output: HashOutput, mut budget: Budget) -> R
         Metadata.List(items) =>
             output.write(b"\x05", budget)?
             output.unsigned(len(items), budget)?
-            for item in items:
-                emit_metadata(item, output, budget)?
+            for index in range(len(items)):
+                emit_metadata(items[index], output, budget)?
         Metadata.Map(entries) => return emit_map(entries, output, budget)
     return Ok(None)
 
 
-def emit_map(entries: list[MetadataEntry], mut output: HashOutput, mut budget: Budget) -> Result[None, CrumbError]:
+def emit_map(
+    entries: Borrowed[list[MetadataEntry]], mut output: HashOutput, mut budget: Budget,
+) -> Result[None, CrumbError]:
     """Reject duplicate keys before emitting their table; never silently apply last-write-wins."""
-    mut keys: list[tuple[bytes, int]] = []
+    mut keys: list[tuple[bytes, int, int]] = []
     mut seen: set[str] = set()
     for index in range(len(entries)):
         budget.charge_elements(1)?
@@ -57,16 +61,16 @@ def emit_map(entries: list[MetadataEntry], mut output: HashOutput, mut budget: B
         key = entries[index].key
         if not valid_name(key):
             return Err(CrumbError.invalid_input("metadata map key is not a property name"))
-        for _ in range(12):
-            budget.charge_bytes(len(key))?
+        characters = len(key)
+        charge_characters(characters, 12, budget)?
         if key in seen:
             return Err(CrumbError.invalid_input("duplicate metadata key"))
         seen.add(key)
-        keys.append((encode_utf8(key), index))
+        keys.append((encode_utf8(key), index, characters))
     output.write(b"\x06", budget)?
     output.unsigned(len(entries), budget)?
-    for pair in sorted(keys):
-        entry = entries[pair[1]]
-        output.text(entry.key, budget)?
-        emit_metadata(entry.value, output, budget)?
+    for key, index, characters in sorted(keys):
+        charge_characters(characters, 4, budget)?
+        output.framed(key, budget)?
+        emit_metadata(entries[index].value, output, budget)?
     return Ok(None)

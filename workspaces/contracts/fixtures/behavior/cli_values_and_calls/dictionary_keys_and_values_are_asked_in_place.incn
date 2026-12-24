@@ -1,0 +1,112 @@
+# behavior: the keys and values of a dictionary can be measured, searched and looped over under a name of their own, and a list of them that is kept while the dictionary changes still holds what it held (RFC 164)
+# expect-stdout:
+#   ["c"]
+#   3
+#   true false
+#   true false true
+#   1
+#   3
+#   5
+#   true false
+#   true
+#   [4, 9]
+#   ["a", "b", "z"]
+#   true true false
+
+@derive(Eq)
+enum Color:
+    Red
+    Green
+
+
+static TABLE: dict[str, int] = {"a": 1}
+
+
+class Store:
+    pub rows: dict[str, list[str]]
+    pub seen: int
+
+    pub def missing(self, wanted: list[str]) -> list[str]:
+        known = self.rows.keys()
+        mut out: list[str] = []
+        for name in wanted:
+            if name not in known:
+                out.append(name)
+        return out
+
+    pub def count(mut self) -> int:
+        for row in self.rows.values():
+            self.seen += len(row)
+        self.seen += len(self.rows.keys())
+        return self.seen
+
+
+def nested(tables: dict[str, dict[str, int]], outer: str, inner: str) -> bool:
+    return inner in tables[outer].keys() and len(tables[outer].values()) > 0
+
+
+def words(table: dict[str, str], word: str) -> bool:
+    return word in table.values()
+
+
+def changed(mut table: dict[str, int], name: str) -> int:
+    names = table.keys()
+    table[name] = 1
+    return len(names)
+
+
+def grown(mut table: dict[str, int], name: str) -> int:
+    names = table.keys()
+    size = len(names)
+    table[name] = 1
+    return size + len(table)
+
+
+def doubled(mut table: dict[str, int]) -> int:
+    names = table.keys()
+    for name in names:
+        table[name + "x"] = 1
+    return len(table) + len(names) - 1
+
+
+def colored(table: dict[int, Color], color: Color) -> bool:
+    return color in table.values()
+
+
+def closed(table: dict[str, str], name: str) -> bool:
+    names = table.keys()
+    find = () => name in names
+    return find()
+
+
+def squares(table: dict[str, int]) -> list[int]:
+    values = table.values()
+    return sorted([value * value for value in values])
+
+
+def ordered(table: dict[str, int]) -> list[str]:
+    names = table.keys()
+    mut out: list[str] = []
+    for name in names:
+        out.append(name)
+    return sorted(out)
+
+
+def generic[K with (Eq, Hash), V with Eq](table: dict[K, V], key: K, value: V) -> bool:
+    return key in table.keys() and value in table.values()
+
+
+def main() -> None:
+    mut store = Store(rows={"a": ["x"], "b": []}, seen=0)
+    println(store.missing(["a", "b", "c"]))
+    println(store.count())
+    println(f"{nested({"o": {"i": 1}}, "o", "i")} {nested({"o": {"i": 1}}, "o", "j")}")
+    println(f"{words({"k": "x"}, "x")} {words({"x": "k"}, "x")} {"a" in TABLE.keys() and len(TABLE.keys()) == 1}")
+    println(changed({"a": 1}, "b"))
+    println(grown({"a": 1}, "b"))
+    println(doubled({"a": 1, "b": 2}))
+    println(f"{colored({1: Color.Red}, Color.Red)} {colored({1: Color.Red}, Color.Green)}")
+    println(closed({"n": "x"}, "n"))
+    println(squares({"a": 3, "b": 2}))
+    println(ordered({"b": 1, "a": 2, "z": 3}))
+    println(f"{generic({"a": 7}, "a", 7)} {generic({"a": "v"}, "a", "v")} {generic({"a": "v"}, "a", "w")}")

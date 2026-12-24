@@ -1,7 +1,7 @@
 //! List layout and iteration admission from canonical checked Body IR.
 
 use incan_mir_plan_native::{ListLeaf, PlanType};
-use incan_semantics_core::body_ir::{Block, IterProtocol, MatchArm, Operand, OwnershipFact, Rvalue, StatementKind};
+use incan_semantics_core::body_ir::IterProtocol;
 
 use crate::collections::{collection_reference, leaf_type};
 use crate::layout_types::collection_leaf;
@@ -50,55 +50,6 @@ pub fn list_type_for_element(element: &PlanType) -> Result<PlanType, String> {
     Err(format!("unsupported Body IR element without a list layout {element:?}"))
 }
 
-/// All builtin cursor storage; the checked initializer separately chooses borrowed or consuming storage.
-pub fn list_iterator_locals(block: &Block) -> Vec<i64> {
-    let mut result = Vec::new();
-    for statement in &block.stmts {
-        result.extend(statement_iterator_locals(&statement.kind));
-    }
-    result
-}
-
-/// Inspect the typed canonical statement enum, including nested checked control-flow blocks.
-pub fn statement_iterator_locals(kind: &StatementKind) -> Vec<i64> {
-    let mut result = Vec::new();
-    match kind {
-        StatementKind::IterNext { iterator, protocol, .. } => {
-            if is_builtin_iteration(protocol)
-                && let Operand::Place(read) = iterator
-                && let Some(local) = read.place.local_id()
-            {
-                result.push(i64::from(local.0) + 1);
-            }
-        }
-        StatementKind::Assign {
-            rvalue: Rvalue::Match { arms, .. },
-            ..
-        } => {
-            for arm in arms {
-                collect_arm_iterator_locals(arm, &mut result);
-            }
-        }
-        StatementKind::UnsafeRegion { body, .. } => result.extend(list_iterator_locals(body)),
-        StatementKind::Race { arms, .. } => {
-            for arm in arms {
-                result.extend(list_iterator_locals(&arm.body));
-            }
-        }
-        StatementKind::Loop { body } => result.extend(list_iterator_locals(body)),
-        StatementKind::If {
-            then_block, else_block, ..
-        } => {
-            result.extend(list_iterator_locals(then_block));
-            if let Some(body) = else_block {
-                result.extend(list_iterator_locals(body));
-            }
-        }
-        _ => {}
-    }
-    result
-}
-
 /// Whether a plan type is a list held by value or through a shared or mutable reference.
 pub fn is_list(ty: &PlanType) -> bool {
     list_shape(ty).is_some()
@@ -135,7 +86,7 @@ pub fn list_parameter_type(ty: &PlanType, mutable: bool) -> PlanType {
 }
 
 /// A source parameter's frame storage: the collection and iterable references above, and for a `mut` text, model,
-/// enum or tuple parameter the exclusive borrow of the caller's value, which is how legacy passes it.
+/// enum, tuple or owned callable parameter the exclusive borrow of the caller's value.
 pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
     if is_exclusive_borrow(ty) {
         return ty.clone();
@@ -146,6 +97,7 @@ pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
             PlanType::Model(owner, name) => return PlanType::ModelMutRef(*owner, name.clone()),
             PlanType::Enum(owner, name) => return PlanType::EnumMutRef(*owner, name.clone()),
             PlanType::Tuple(elements) => return PlanType::TupleMutRef(elements.clone()),
+            PlanType::Closure(_) | PlanType::ExclusiveClosure(_) => return PlanType::ScalarMutRef(vec![ty.clone()]),
             _ => {}
         }
     }
@@ -186,75 +138,4 @@ pub fn is_exclusive_borrow(ty: &PlanType) -> bool {
             | PlanType::TupleMutRef(_)
             | PlanType::NativeArrayMutRef(..)
     )
-}
-
-/// Consuming materializations against this whole frame's polls, including same-frame nested blocks.
-pub fn taking_iterator_locals(block: &Block) -> Vec<i64> {
-    taking_block_locals(block, &list_iterator_locals(block))
-}
-
-/// The cursor locals in `iterators` that a block's statements move out of, including those in nested control flow.
-fn taking_block_locals(block: &Block, iterators: &[i64]) -> Vec<i64> {
-    let mut result = Vec::new();
-    for statement in &block.stmts {
-        result.extend(taking_statement_locals(&statement.kind, iterators));
-    }
-    result
-}
-
-/// The cursor locals in `iterators` that one statement moves out of, by a plain move or within its match arms, unsafe
-/// region, race arms, loop or branches.
-fn taking_statement_locals(kind: &StatementKind, iterators: &[i64]) -> Vec<i64> {
-    let mut result = Vec::new();
-    match kind {
-        StatementKind::Assign { place, rvalue } => match rvalue {
-            Rvalue::Use(Operand::Place(read)) => {
-                if read.fact == OwnershipFact::Move
-                    && let Some(local) = place.local_id()
-                {
-                    let index = i64::from(local.0) + 1;
-                    if iterators.contains(&index) {
-                        result.push(index);
-                    }
-                }
-            }
-            Rvalue::Match { arms, .. } => {
-                for arm in arms {
-                    collect_arm_taking_locals(arm, iterators, &mut result);
-                }
-            }
-            _ => {}
-        },
-        StatementKind::UnsafeRegion { body, .. } => result.extend(taking_block_locals(body, iterators)),
-        StatementKind::Race { arms, .. } => {
-            for arm in arms {
-                result.extend(taking_block_locals(&arm.body, iterators));
-            }
-        }
-        StatementKind::Loop { body } => result.extend(taking_block_locals(body, iterators)),
-        StatementKind::If {
-            then_block, else_block, ..
-        } => {
-            result.extend(taking_block_locals(then_block, iterators));
-            if let Some(body) = else_block {
-                result.extend(taking_block_locals(body, iterators));
-            }
-        }
-        _ => {}
-    }
-    result
-}
-
-/// Append the builtin cursor locals polled in a match arm's guard and body statements.
-fn collect_arm_iterator_locals(arm: &MatchArm, result: &mut Vec<i64>) {
-    for statement in arm.guard_stmts.iter().chain(&arm.body_stmts) {
-        result.extend(statement_iterator_locals(&statement.kind));
-    }
-}
-
-/// Append the cursor locals in `iterators` that a match arm's guard and body statements move out of.
-fn collect_arm_taking_locals(arm: &MatchArm, iterators: &[i64], result: &mut Vec<i64>) {
-    for statement in arm.guard_stmts.iter().chain(&arm.body_stmts) {
-        result.extend(taking_statement_locals(&statement.kind, iterators));
-    }
 }

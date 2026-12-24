@@ -1,9 +1,10 @@
 //! Retain metadata-selected native struct layouts and construction bindings for Body IR.
 
+use internal_models_native::NativeLayoutKind;
 use std::collections::HashMap;
 
-use incan_lang::interop::{RustItemKind, RustTypeInfo};
-use incan_semantics_core::{SemanticSourceTargetKind, body_ir};
+use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, body_ir};
 
 use super::TypeChecker;
 use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned};
@@ -28,13 +29,20 @@ impl TypeChecker {
             .rust
             .item_public_paths
             .get(path)
-            .map_or_else(|| path.to_owned(), Clone::clone)
+            .cloned()
+            .or_else(|| self.loaves.projected_rust_type_name(path))
+            .unwrap_or_else(|| path.to_owned())
+    }
+
+    /// Name a Rust item by its public carrier, so that every spelling of one item selects one retained layout.
+    pub(in crate::typechecker) fn rust_public_item_identity(&self, path: &str) -> Option<CanonicalSymbolId> {
+        body_ir::rust_item_identity(&self.rust_public_type_path(path))
     }
 
     /// Read a complete native enum template for both construction and matching. Exact field displays retain Box and
     /// reference storage; named slots follow metadata order. Neither caller may invent a partial executable layout.
     /// Unconditional Copy capability remains a separate checked fact from the open payload templates.
-    pub(in crate::typechecker::check_expr) fn checked_rust_enum_layout(
+    pub(in crate::typechecker) fn checked_rust_enum_layout(
         &self,
         path: &str,
         info: &RustTypeInfo,
@@ -76,6 +84,23 @@ impl TypeChecker {
         })
     }
 
+    /// Whether a checked enum is Rust's Option or Result, including aliases that reach the same definition.
+    /// Construction and matching both use the same intrinsic tags for these exact native layouts.
+    pub(in crate::typechecker) fn rust_enum_has_builtin_tags(&self, path: &str, item: &RustItemMetadata) -> bool {
+        use incan_lang::lang::types::collections::CollectionTypeId;
+
+        let origin = self.loaves.attached_rust_origin(path, item);
+        let definition = origin
+            .as_deref()
+            .map(crate::rust_abi_cache::NativeDeclaration::definition_path)
+            .or(item.definition_path.as_deref())
+            .unwrap_or(&item.canonical_path);
+        matches!(
+            Self::rust_collection_id_from_display_base(definition),
+            Some(CollectionTypeId::Option | CollectionTypeId::Result)
+        )
+    }
+
     /// Retain a metadata-selected native variant and its storage adaptations. Named arguments select the same
     /// declaration slots as ordinary callable binding, independently of written order. Boxed fields carry an explicit
     /// owned Box construction into Body IR's argument boundary while the source signature stays semantic.
@@ -99,8 +124,7 @@ impl TypeChecker {
         };
 
         // ---- Variant identity ----
-        let ancestral = incan_lang::interop::ancestral_rust_path(path);
-        if matches!(ancestral.as_str(), "core::option::Option" | "core::result::Result") {
+        if self.rust_enum_has_builtin_tags(path, &metadata) {
             let Some(constructor) = incan_lang::lang::surface::constructors::from_str(variant) else {
                 return;
             };
@@ -114,6 +138,8 @@ impl TypeChecker {
                 return;
             };
             self.type_info.record_resolved_identity(span, identity);
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_enums, &public_path);
+            self.record_native_layout_demand(&public_path, NativeLayoutKind::Enum);
             self.type_info.rust.checked_enums.insert(public_path, layout);
         }
 
@@ -282,9 +308,11 @@ impl TypeChecker {
     pub(in crate::typechecker) fn retain_rust_copy_owner(&mut self, path: &str, info: &RustTypeInfo) {
         if !info.variants.is_empty() {
             let owner = self.rust_public_type_path(path);
+            self.record_native_layout_demand(&owner, NativeLayoutKind::Enum);
             if !self.type_info.rust.checked_enums.contains_key(&owner)
                 && let Some(layout) = self.checked_rust_enum_layout(path, info)
             {
+                self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_enums, &owner);
                 self.type_info.rust.checked_enums.insert(owner, layout);
             }
             return;
@@ -298,10 +326,14 @@ impl TypeChecker {
             return;
         }
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
+        let owner = self.rust_public_type_path(path);
+        // This body needs only the opaque carrier, whatever layout a sibling body already left in the module table:
+        // its record must not depend on which bodies were checked before it.
+        self.record_native_layout_demand(&owner, NativeLayoutKind::OpaqueCopy);
         self.type_info
             .rust
             .checked_layouts
-            .entry(path.to_owned())
+            .entry(owner)
             .or_insert_with(|| RustCheckedLayout {
                 field_public: Vec::new(),
                 is_copy: true,
@@ -315,10 +347,23 @@ impl TypeChecker {
     /// storage for adapter validation; source reads and construction require their own metadata authority.
     pub(in crate::typechecker::check_expr) fn retain_rust_layout(&mut self, path: &str, info: &RustTypeInfo) {
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
-        let existing = self.type_info.rust.checked_layouts.get(path);
+        let owner = self.rust_public_type_path(path);
+        self.record_native_layout_demand(&owner, NativeLayoutKind::Struct);
+        let existing = self.type_info.rust.checked_layouts.get(&owner);
         if let Some(layout) = self.rust_layout_from_metadata(path, info, existing) {
-            self.type_info.rust.checked_layouts.insert(path.to_owned(), layout);
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_layouts, &owner);
+            self.type_info.rust.checked_layouts.insert(owner, layout);
         }
+    }
+
+    /// Keep a body-owned demand even when the module already holds the storage. Speculative overloads journal the
+    /// write with their other facts, and a complete struct demand supersedes an earlier opaque Copy demand.
+    pub(in crate::typechecker) fn record_native_layout_demand(&mut self, owner: &str, kind: NativeLayoutKind) {
+        if self.type_info.rust.layout_demands.get(owner) == Some(&NativeLayoutKind::Struct) {
+            return;
+        }
+        self.candidate_map_write(|checker| &mut checker.type_info.rust.layout_demands, owner);
+        self.type_info.rust.layout_demands.insert(owner.to_owned(), kind);
     }
 
     /// Build a shared native layout from admitted metadata when the retained definition needs its fields.
@@ -334,7 +379,7 @@ impl TypeChecker {
         }) {
             return None;
         }
-        let owner = body_ir::rust_item_identity(path)?;
+        let owner = self.rust_public_item_identity(path)?;
         let fields = info
             .fields
             .iter()
@@ -388,7 +433,8 @@ impl TypeChecker {
         }
         self.retain_rust_layout(path, info);
         let base = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
-        let layout = self.type_info.rust.checked_layouts.get(base)?;
+        let owner = self.rust_public_type_path(base);
+        let layout = self.type_info.rust.checked_layouts.get(&owner)?;
         let mut bindings = HashMap::new();
         let mut slots = Vec::with_capacity(args.len());
         for (arg, selected) in args.iter().zip(selected) {
@@ -427,7 +473,7 @@ impl TypeChecker {
         self.type_info.calls.body_ir_native_constructor_bindings.insert(
             span,
             (
-                body_ir::rust_item_identity(base)?,
+                body_ir::rust_item_identity(&owner)?,
                 ConstructorFieldBinding {
                     argument_slots: slots,
                     defaulted_slots: defaulted.to_vec(),
@@ -436,5 +482,63 @@ impl TypeChecker {
             ),
         );
         Some(ResolvedType::RustPath(render_resolved_type_as_rust_arg(&result)))
+    }
+}
+
+#[cfg(test)]
+mod copy_owner_tests {
+    use incan_lang::interop::{RustFieldInfo, RustTypeMetadataCompleteness, RustTypeShape};
+
+    use super::*;
+
+    /// A Copy owner whose only field is private, as metadata describes it.
+    fn private_copy_owner() -> RustTypeInfo {
+        RustTypeInfo {
+            fields: vec![RustFieldInfo {
+                name: "secret".into(),
+                type_display: "i64".into(),
+                type_shape: RustTypeShape::Int,
+            }],
+            metadata_completeness: RustTypeMetadataCompleteness::CompleteWithPrivateFields(vec!["secret".into()]),
+            ..RustTypeInfo::default()
+        }
+    }
+
+    /// A body's copy of a private Copy owner demands the opaque layout, whether or not a sibling body already left
+    /// the owner's complete layout in the module, so its record never depends on what other bodies checked first.
+    #[test]
+    fn a_private_copy_owner_demands_its_opaque_layout_whatever_the_module_holds() {
+        let info = private_copy_owner();
+        let mut alone = TypeChecker::new();
+        alone.retain_rust_copy_owner("demo::Token", &info);
+        let mut beside = TypeChecker::new();
+        let complete = RustCheckedLayout {
+            field_public: vec![false],
+            is_copy: true,
+            type_parameters: Vec::new(),
+            fields: vec![CallableParam::named("secret", ResolvedType::Int, ParamKind::Normal)],
+            field_identities: Vec::new(),
+        };
+        beside
+            .type_info
+            .rust
+            .checked_layouts
+            .insert("demo::Token".into(), complete);
+        beside.retain_rust_copy_owner("demo::Token", &info);
+        for checker in [&alone, &beside] {
+            assert_eq!(
+                checker.type_info.rust.layout_demands.get("demo::Token"),
+                Some(&NativeLayoutKind::OpaqueCopy)
+            );
+        }
+        assert!(
+            beside
+                .type_info
+                .rust
+                .checked_layouts
+                .get("demo::Token")
+                .is_some_and(|layout| layout.fields.len() == 1),
+            "the module keeps the complete layout another body admitted"
+        );
     }
 }

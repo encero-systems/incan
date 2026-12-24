@@ -139,7 +139,7 @@ pub def locked_sources(
 
 pub def stage_sources(
     selected: Dict[str, LockedSource], sources: Path, index: SourceIndex, scratch: Path,
-    set_mode: (Path, bool) -> Result[None, str],
+    set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[Dict[str, StagedSource], str]:
     """Stage each selected source once. The extractor receives already verified source bytes."""
     mut staged: Dict[str, StagedSource] = {}
@@ -172,7 +172,7 @@ pub def stage_issued_manifests(
 
 def stage_source(
     source: LockedSource, sources: Path, index: SourceIndex, scratch: Path,
-    set_mode: (Path, bool) -> Result[None, str],
+    set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[StagedSource, str]:
     """Use one admitted archive reading and replace authority from the exact selected index revision."""
     manifest = selected_manifest(index, source)?

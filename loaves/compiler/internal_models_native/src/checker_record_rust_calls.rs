@@ -17,7 +17,7 @@ pub fn rust_artifact_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(1)
         }
-        "checked_calls" => RustCallFields::validate(&field.values, 1),
+        "checked_calls" | "element_adjustments" => RustCallFields::validate(&field.values, 1),
         "iteration_hooks" => RustCallFields::validate(&field.values, 2),
         _ => RustCallFields::value(field),
     }
@@ -44,7 +44,7 @@ const COERCIONS: [&str; 11] = [
 ];
 
 impl<'a> RustCallFields<'a> {
-    /// Validate one checked field carrier, bound item path or argument conversion.
+    /// Validate one checked field carrier, bound item path, boundary conversion, call list or call-site fact.
     fn value(field: &'a CanonicalField) -> Result<usize, CodecFault> {
         let mut reader = RustCallFields {
             values: &field.values,
@@ -61,10 +61,29 @@ impl<'a> RustCallFields<'a> {
                     reader.handle()?;
                 }
             }
-            "arg_coercions" => {
+            "arg_coercions" | "return_coercions" => {
                 reader.handle()?;
                 reader.tag(&COERCIONS)?;
                 reader.checked_type()?;
+            }
+            "argument_adjustments" | "field_adjustments" => {
+                for _ in 0..reader.count()? {
+                    reader.call(0)?;
+                }
+            }
+            "body_ir_diverging_import_calls" => {
+                reader.handle()?;
+                while reader.offset < field.values.len() {
+                    reader.handle()?;
+                }
+            }
+            "native_return_consumers" => {
+                reader.tag(&["true"])?;
+            }
+            "closure_storage" => {
+                for _ in 0..3 {
+                    reader.boolean()?;
+                }
             }
             selector => return Err(CodecFault::Unsupported(selector.to_owned())),
         }

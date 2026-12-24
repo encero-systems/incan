@@ -4,8 +4,9 @@
 answers one such request per JSON line on standard input.
 """
 
+from rust::std::collections import HashMap
+from std.json import JsonValue
 from error_text import json_result
-from files import parse_json
 from json_fields import array_value, required_int, required_text, string_value
 from overlay_graph import GraphAsk, graph_ask
 
@@ -28,12 +29,13 @@ pub model OverlayRequest:
     pub buffer: str
     pub version: int
     pub profile: str
-    # Other documents open in the same editor session, by canonical source path.
-    pub open_buffers: Dict[str, str] = {}
+    # The acknowledged connection generation used instead of an explicit buffer file.
+    pub documents_generation: Option[int] = None
     # A live editor checks the opened document. The standalone command checks the program.
     pub editor_session: bool = false
     # Whether the answer carries the engine's work counters.
     pub report: bool = false
+    pub caller: Option[str] = None
     # Whether the overlay is built, as on a save, so the project's next build finds its unit, instead of only checked.
     pub build: bool = false
     # A hover's one-based line and column in the buffer; 0 asks for diagnostics instead.
@@ -49,23 +51,72 @@ pub model OverlayRequest:
     pub selection: Option[ModelAsk] = None
 
 
-pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
-    """Read a served document request and its optional snapshot of other unsaved buffers."""
-    request = parse_json(line)?
+pub model DocumentChanges:
+    """One validated publication, based on the last acknowledgment or zero for a fresh set."""
+
+    pub base: int
+    pub updates: Dict[str, str]
+    pub removals: list[str]
+
+
+pub class OverlayDocuments:
+    """The live documents and their selected generation, owned by a single served connection."""
+
+    pub generation: int = 0
+    pub sources: Dict[str, str] = {}
+
+    pub def publish(mut self, change: DocumentChanges) -> bool:
+        """Publish the complete change or refuse its predecessor without changing any document."""
+        if change.base == 0:
+            self.sources.clear()
+        elif self.generation != change.base:
+            return false
+        for path in change.removals:
+            _ = HashMap.remove(self.sources, path)
+        for path in change.updates.keys():
+            self.sources[path] = change.updates[path]
+        self.generation = change.base + 1
+        return true
+
+
+pub def parse_document_changes(request: JsonValue) -> Result[DocumentChanges, str]:
+    """Decode and validate the entire publication before the receiver changes its table."""
+    base = required_int(request, "documents_base")?
+    if base < 0 or base == 9223372036854775807:
+        return Err("invalid overlay document predecessor generation")
+    updates = json_result(json_result(request.require("updates"))?.expect_object())?
+    mut sources: Dict[str, str] = {}
+    for path in updates.keys():
+        sources[path] = string_value(updates[path])?
+    mut removals: list[str] = []
+    for path in array_value(json_result(request.require("removals"))?)?:
+        name = string_value(path)?
+        if base == 0 or name in sources:
+            return Err("an overlay document publication names an invalid removal")
+        removals.append(name)
+    return Ok(DocumentChanges(base=base, updates=sources, removals=removals))
+
+
+pub def parse_served(request: JsonValue, profile: str) -> Result[OverlayRequest, str]:
+    """Read an explicit buffer request or a query for an acknowledged document generation."""
     source = required_text(request, "source")?
-    buffer = required_text(request, "buffer")?
     version = required_int(request, "version")?
     if version < 0:
         return Err(f"a document version is a non-negative integer, got {version}")
-    mut answered = OverlayRequest(source=source, buffer=buffer, version=version, profile=profile, editor_session=true)
-    if let Some(open_buffers) = request.get("open_buffers"):
-        buffers = json_result(open_buffers.expect_object())?
-        mut sources: Dict[str, str] = {}
-        for path in buffers.keys():
-            sources[path] = string_value(buffers[path])?
-        answered.open_buffers = sources
+    mut answered = OverlayRequest(source=source, buffer="", version=version, profile=profile, editor_session=true)
+    if request.get("open_buffers").is_some():
+        return Err("an overlay query needs an acknowledged document generation for open documents")
+    if let Some(selected) = request.get("documents_generation"):
+        generation = json_result(selected.expect_int())?
+        if generation <= 0 or request.get("buffer").is_some():
+            return Err("an overlay query selects one positive generation or one explicit buffer")
+        answered.documents_generation = Some(generation)
+    else:
+        answered.buffer = required_text(request, "buffer")?
     if let Some(report) = request.get("report"):
         answered.report = json_result(report.expect_bool())?
+    if let Some(caller) = request.get("caller"):
+        answered.caller = Some(string_value(caller)?)
     if let Some(selected) = request.get("build"):
         answered.build = json_result(selected.expect_bool())?
     if let Some(position) = request.get("hover"):

@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use incan_semantics_core::native_positions::NativePositionMap;
 use internal_models_native::library_metadata::encode_library_metadata;
 use sha2::{Digest, Sha256};
 
@@ -24,7 +25,7 @@ use super::{
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
 };
-use crate::library_manifest::compiler_records::documentation_record;
+use crate::library_manifest::compiler_records::{documentation_record, source_position_record};
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
 use crate::library_manifest::install_record::{INSTALL_RECORD_SCHEMA, LoafInstallRecord};
 use crate::library_manifest::{ExecutableRepresentationExport, LibraryContractMetadata, LibraryManifest};
@@ -92,8 +93,8 @@ fn documented_contract() -> Result<LibraryContractMetadata, Box<dyn std::error::
     })
 }
 
-/// The probe Loaf installed with its contract facts and their documentation as separate records, the contract
-/// metadata it was split from, and what reading only the facts reads.
+/// A probe Loaf with separate contract, documentation, and source-position records. Return the original contract
+/// and the reads required for its compile-time projection.
 fn documented_set(
     root: &Path,
 ) -> Result<(RecordSet, LibraryContractMetadata, RecordReads), Box<dyn std::error::Error>> {
@@ -103,6 +104,7 @@ fn documented_set(
     let contract = crate::library_manifest::fact_value::encode(&facts)?;
     let [documentation] = <[_; 1]>::try_from(documentation).map_err(|_| "probe requires one documented declaration")?;
     let documentation = documentation_record(documentation)?.value;
+    let position = source_position_record(0, "src/lib.incn", &NativePositionMap::default())?;
     let facts_read = RecordReads {
         records: 2,
         bytes: metadata.len() + contract.len(),
@@ -114,6 +116,7 @@ fn documented_set(
             ("metadata", metadata),
             ("contract-metadata", contract),
             ("documentation", documentation),
+            (position.family.as_str(), position.value),
         ],
     )?;
     Ok((set, original, facts_read))
@@ -176,7 +179,7 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     use crate::library_manifest::executable_ranges::{RANGE, prepare_ranges, record_key};
     use crate::library_manifest::executable_surface::own_public_identities;
     use incan_semantics_core::body_ir::BodyIrModule;
-    use incan_semantics_core::encode_incan_symbol_identity;
+    use incan_semantics_core::encode_checked_declaration_identity;
     use incan_semantics_core::executable_representation::{
         DeclarationCoverage, SurfaceReader, build_surface, representation_version,
     };
@@ -205,8 +208,8 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     let path = dir.join("prices.incnbody");
     fs::write(&path, &bytes)?;
     let mut set = installed_library(root.path(), &manifest)?;
-    let first_key = record_key(RANGE, &encode_incan_symbol_identity(first));
-    let other_key = record_key(RANGE, &encode_incan_symbol_identity(other));
+    let first_key = record_key(RANGE, &encode_checked_declaration_identity(first));
+    let other_key = record_key(RANGE, &encode_checked_declaration_identity(other));
     let mut other_content = None;
     for record in prepare_ranges(&manifest, &content_name(b"prices manifest"), &bytes)? {
         let key = record.key();
@@ -312,7 +315,7 @@ fn runtime_planning_reads_only_the_individually_requested_facade() -> Result<(),
     assert_eq!(read.records - baseline.records, 1);
     assert_eq!(
         read.bytes - baseline.bytes,
-        crate::library_manifest::fact_value::encode(&binding)?.len()
+        internal_models_native::library_runtime_facts::encode_runtime_binding(&binding)?.len()
     );
     assert!(
         !thread_selection::read_keys()
@@ -439,14 +442,14 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         check: |root| {
             let (set, _, facts_read) = documented_set(root.path())?;
             let dir = root.path().join("debug");
-            for projection in [Projection::Complete, Projection::Execution] {
-                read_group(&set, &dir, "probe_loaf", projection)?.ok_or("the group is installed")?;
+            for _ in 0..2 {
+                read_group(&set, &dir, "probe_loaf", Projection::Execution)?.ok_or("the group is installed")?;
+                assert_eq!(
+                    set.reads(),
+                    facts_read,
+                    "the compile opens only the metadata and contract facts"
+                );
             }
-            assert_eq!(
-                set.reads(),
-                facts_read,
-                "compiles open the metadata and contract facts, never the documentation"
-            );
             Ok(())
         },
     },
@@ -868,9 +871,9 @@ fn check_released_path_install(
     crate::loaf_index::release_retained_loaves();
 
     let facts = fs::read(&facts_path)?;
-    let mut corrupt: serde_json::Value = serde_json::from_slice(&facts)?;
-    corrupt["record_directory"] = "invalid".into();
-    fs::write(&facts_path, serde_json::to_vec(&corrupt)?)?;
+    let mut corrupt = internal_models_native::library_fact_archive::FactSetReceipt::decode(&facts)?;
+    corrupt.record_directory = "0".repeat(64);
+    fs::write(&facts_path, corrupt.encode()?)?;
     assert!(
         open_path_dependency(directory)
             .and_then(|dependency| dependency.executable_surface())

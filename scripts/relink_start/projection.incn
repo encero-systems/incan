@@ -1,0 +1,224 @@
+"""Compose the release scripts and seed-native helper in one Oven workspace."""
+
+from std.fs import Path
+from std.tempfile import NamedTemporaryFile, TemporaryDirectory
+from bootstrap_io import io_result, make_directory, read, write
+from options import RelinkLocation
+from release_git import command_text
+from seed_projection_inputs import LiveSources
+from seed_projection_witness import ProjectionWitness
+from support_closure import PLATFORM, support_paths
+
+# The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
+const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
+const RUST_PIN_MODULE: str = "rust_release_pin.incn"
+const SEED_SEARCH_MODULE: str = "relink_seed_search.incn"
+# Platform's modules that the scripts import by bare name through links, as the launcher does.
+const PLATFORM_LINKED_MODULES: FrozenList[str] = ["native_source_evidence.incn", "toolchain_location.incn"]
+pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
+# The helper's own program declaration in a seed Oven manifest that builds it beside the Oven.
+const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
+
+
+pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
+    """
+    1. Materialize the native helper's source view without a Git checkout.
+    2. Bind its platform dependency to the shipped source Loaf and add the calling checkout's scripts.
+    3. Expose both entry points under a private package identity in the staged manifest.
+    """
+    # 1. Use the same native helper source that the support build would have used.
+    root = location.lane.joinpath("relink-bootstrap")
+    make_directory(root)?
+    project = root.joinpath("workspaces/oven")
+    shipped_platform = platform.joinpath("loaf.toml").is_file()
+    if shipped_platform:
+        archive_support(location.repo, root, seed, Some(platform))?
+    else:
+        archive_support(location.repo, root, seed, None)?
+    # 2. Every relative Platform edge selects the seed's sources.
+    bind_seed_platform(root, platform, seed, shipped_platform)?
+    sources = project.joinpath("src")
+    stage_scripts(location.repo.joinpath("scripts"), sources)?
+    # 3. Give this helper its own compiler graph origin in the same Bakery as the shipped Oven.
+    name_bootstrap_package(project.joinpath("loaf.toml"))?
+    native = sources.joinpath("toolchain_native.incn")
+    original = read(native)?
+    if len(original.split(NATIVE_MAIN)) != 2:
+        return Err(f"{native.0}: expected one native support entry")
+    write(native, original.replace(NATIVE_MAIN, "pub def run_native_support() -> Result[None, str]:"))?
+    entry = location.repo.joinpath("scripts/relink_bootstrap/main.incn.in")
+    write(sources.joinpath("main.incn"), read(entry)?)?
+    return Ok(project)
+
+
+def name_bootstrap_package(manifest: Path) -> Result[None, str]:
+    """
+    Keep the helper's checked records under its own package while reusing the seed workspace's dependencies. The
+    bootstrap is the projection's one program: without a second declaration it links no shared library of every module.
+    """
+    document = read(manifest)?
+    original = "[project]\nname = \"oven\"\n"
+    if len(document.split(original)) != 2:
+        return Err(f"{manifest.0}: expected one Oven project name")
+    named = document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n")
+    return write(manifest, named.replace(NATIVE_DECLARATION, ""))
+
+
+pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
+    """Keep the one project locator while the launcher holds the projection lock."""
+    paths = [
+        "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
+        "workspaces/oven/src/" + RUST_PIN_MODULE,
+    ]
+    git = ["-C", repo.0, "rev-parse"]
+    objects = command_text("git", git + ["HEAD"] + [f"HEAD:{path}" for path in paths])?.strip().split("\n")
+    head = objects[0]
+    live = LiveSources.capture(repo, head, paths)?
+    shipped = platform.joinpath("loaf.toml").is_file()
+    mut physical = ""
+    mut legacy = ""
+    if shipped:
+        physical = io_result(platform.resolve())?.0
+    else:
+        if seed == "":
+            return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+        legacy = command_text("git", git + [f"{seed}:loaves/platform"])?.strip()
+    witness = ProjectionWitness(
+        scripts=objects[1], loaf_names=objects[2], registry_contract=objects[3], rust_pin=objects[4],
+        live=live.digest, shipped_platform=physical, legacy_platform_tree=legacy,
+    ).canonical()?
+    admission = root.joinpath("projection.comic")
+    # A projection made before the shared modules were copied still links them, and is made again.
+    if admission.is_file() and io_result(admission.read_bytes())? == witness and not links_shared_module(root):
+        return Ok(None)
+
+    make_directory(root)?
+    temporary = io_result(TemporaryDirectory.try_new_with(".seed-sources-", "", Some(root.parent())))?
+    staged = temporary.path()
+    archive_paths(repo, staged, head, paths)?
+    live.place(staged)?
+    copy_linked_modules(staged.joinpath("scripts"))?
+    if shipped:
+        io_result(staged.joinpath("loaves/platform").symlink_to(Path(physical)))?
+    else:
+        archive_paths(repo, staged, seed, ["loaves/platform"])?
+        bind_seed_platform(staged, platform, seed, false)?
+    return replace_seed_projection(root, staged, paths + ["loaves/platform"], admission, witness)
+
+
+def copy_linked_modules(scripts: Path) -> Result[None, str]:
+    """
+    Give the seed its own copy of each shared module the scripts link to, as `stage_scripts` does for the bootstrap.
+
+    A seed of 0.6.0-dev.15 or earlier lowers an item imported through a source symlink as unknown (#4561), so the
+    release programs that import the shared seed search and the Rust pin through links would not compile.
+    """
+    for name in [SEED_SEARCH_MODULE, RUST_PIN_MODULE]:
+        link = scripts.joinpath(name)
+        if link.is_symlink():
+            contents = read(link)?
+            io_result(link.unlink())?
+            write(link, contents)?
+    return Ok(None)
+
+
+def links_shared_module(root: Path) -> bool:
+    """Whether a projected scripts directory still links one of the shared modules the seed reads as files."""
+    for name in [SEED_SEARCH_MODULE, RUST_PIN_MODULE]:
+        if root.joinpath("scripts").joinpath(name).is_symlink():
+            return true
+    return false
+
+
+def replace_seed_projection(
+    root: Path, staged: Path, paths: list[str], admission: Path, witness: bytes,
+) -> Result[None, str]:
+    """Install complete staged sources and publish their witness only after the stable project is ready."""
+    # The target belongs to the project locator, so source replacement does not retire previous builds.
+    target = root.joinpath("target")
+    old_target = root.joinpath("scripts/target")
+    if not old_target.is_symlink() and old_target.is_dir():
+        _ = io_result(old_target.move(target))?
+    make_directory(target)?
+    io_result(staged.joinpath("scripts/target").symlink_to(target))?
+    if admission.is_file():
+        io_result(admission.unlink())?
+    for path in paths:
+        destination = root.joinpath(path)
+        if destination.is_symlink() or destination.is_file():
+            io_result(destination.unlink())?
+        elif destination.is_dir():
+            io_result(destination.remove_tree())?
+        source = staged.joinpath(path)
+        if source.exists() or source.is_symlink():
+            make_directory(destination.parent())?
+            _ = io_result(source.move(destination))?
+    staged_admission = staged.joinpath("projection.comic")
+    io_result(staged_admission.write_bytes(witness))?
+    _ = io_result(staged_admission.replace(admission))?
+    return Ok(None)
+
+
+def bind_seed_platform(root: Path, platform: Path, seed: str, shipped_platform: bool) -> Result[None, str]:
+    """Select shipped Platform sources or the matching commit for a legacy bundle without those sources."""
+    projected = root.joinpath(PLATFORM)
+    if shipped_platform:
+        make_directory(projected.parent())?
+        return io_result(projected.symlink_to(platform))
+    if seed == "" or not projected.joinpath("loaf.toml").is_file():
+        return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+    return Ok(None)
+
+
+def archive_support(repo: Path, root: Path, seed: str, shipped_platform: Option[Path]) -> Result[None, str]:
+    """Export the helper's selected local Loaves and overlay any live source edits."""
+    closure = support_paths(repo, seed, shipped_platform)?
+    paths = closure.paths
+    children = ["loaves", "workspaces/oven/src"]
+    for child in children:
+        projected = root.joinpath(child)
+        if projected.is_dir():
+            io_result(projected.remove_tree())?
+    if seed != "":
+        return archive_paths(repo, root, seed, paths)
+    head = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    remaining = paths + [f":(exclude,literal){name}" for name in closure.live_manifests.keys()]
+    live = LiveSources.capture(repo, head, remaining)?
+    committed = command_text(
+        "git", ["-C", repo.0, "ls-tree", "--name-only", "-z", head, "--"] + paths,
+    )?
+    archive_paths(repo, root, head, [path for path in committed.split("\u{0}") if path != ""])?
+    live.place(root)?
+    for name in closure.live_manifests.keys():
+        manifest = root.joinpath(name)
+        make_directory(manifest.parent())?
+        write(manifest, closure.live_manifests[name])?
+    return Ok(None)
+
+
+def archive_paths(repo: Path, root: Path, revision: str, paths: list[str]) -> Result[None, str]:
+    """Materialize committed source paths without checking out or building another worktree."""
+    archive = io_result(NamedTemporaryFile.try_new_with("relink-sources-", ".tar", Some(root)))?
+    _ = command_text("git", ["-C", repo.0, "archive", "--format=tar", "-o", archive.path().0, revision, "--"] + paths)?
+    _ = command_text("tar", ["-xf", archive.path().0, "-C", root.0])?
+    return Ok(None)
+
+
+def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
+    """Add current script modules beside the seed modules, refusing a name collision."""
+    for script in io_result(scripts.iterdir())?:
+        name = script.name()
+        shared_seed_source = name == SEED_SEARCH_MODULE or name in PLATFORM_LINKED_MODULES
+        rust_pin = name == RUST_PIN_MODULE
+        if name.endswith(".incn") and not name.startswith("test_") and (
+            shared_seed_source or rust_pin or not script.is_symlink()
+        ):
+            destination = sources.joinpath(name)
+            if rust_pin:
+                # The bootstrap compiles the calling checkout's release programs against their own pin.
+                write(destination, read(script)?)?
+                continue
+            if destination.exists():
+                return Err(f"{name} names both a relink script and a native support module")
+            _ = io_result(script.copy(destination, true, false))?
+    return Ok(None)

@@ -1,13 +1,24 @@
 //! Type, symbol, variable and trait lookup, including trait implementation and adoption queries.
 
 use super::{
-    CanonicalSymbolId, DeriveId, HashSet, NewtypeInfo, PUBLIC_LIBRARY_NAMESPACE, ResolvedType,
-    SemanticSourceTargetKind, Span, StaticInfo, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeBoundInfo,
+    CanonicalSymbolId, DeriveId, Expr, HashSet, NewtypeInfo, PUBLIC_LIBRARY_NAMESPACE, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, StaticInfo, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeBoundInfo,
     TypeChecker, TypeInfo, VariableInfo, builtin_derives, canonicalize_library_declaration_module_path,
     derive_requirements, errors, split_canonical_public_library_type_name, stdlib,
 };
 
 impl TypeChecker {
+    /// Return whether `base.variant` names a variant of an enum, which `Wrap.Held(...)` constructs.
+    pub(super) fn names_enum_variant(&self, base: &Spanned<Expr>, variant: &str) -> bool {
+        match &base.node {
+            Expr::Ident(name) => self.lookup_symbol(name).is_some_and(|symbol| match &symbol.kind {
+                SymbolKind::Type(TypeInfo::Enum(info)) => info.variants.iter().any(|known| known == variant),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
     /// Look up a type by name and return its [`TypeInfo`], if known.
     ///
     /// ## Parameters
@@ -340,6 +351,13 @@ impl TypeChecker {
     /// its target. A canonical physical module path can also select that exact published declaration without
     /// requiring a consumer import. An unowned module or a non-trait member grants no adoption.
     pub(super) fn package_trait_declaration(&self, module_path: &[String], name: &str) -> Option<CanonicalSymbolId> {
+        self.package_declaration(module_path, name)
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
+    }
+
+    /// Return the checked identity of any declaration an admitted package or standard module publishes at
+    /// `module_path`, as its identity graph names it; an alias export retains its target.
+    pub(super) fn package_declaration(&self, module_path: &[String], name: &str) -> Option<CanonicalSymbolId> {
         let (manifest, rest) = match module_path {
             [root, library, rest @ ..] if root == PUBLIC_LIBRARY_NAMESPACE => (self.loaves.manifest(library)?, rest),
             [root, rest @ ..] if root == "std" => (self.loaves.owner_of(module_path)?.artifact.manifest.as_ref(), rest),
@@ -367,7 +385,6 @@ impl TypeChecker {
                         .filter(|identity| identity.declaration_name == name)
                     })
             })
-            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
     }
 
     /// Return the checked identity of the `pub::` package trait an adoption names, from the package module and the
@@ -517,18 +534,12 @@ impl TypeChecker {
         // A value may shadow the source spelling after an annotation has already selected a nominal type. Retain
         // that accepted type's exact artifact/declaration identity rather than resolving the value as a type again.
         if let Some(identity) = self.public_library_type_identities.get(name)
-            && let Some(info) = self
-                .public_library_type_identities
-                .iter()
-                .filter(|(binding, candidate)| {
-                    split_canonical_public_library_type_name(binding).is_some() && *candidate == identity
-                })
-                .find_map(|(binding, _)| {
-                    self.transitive_pub_types
-                        .get(binding)
-                        .and_then(|infos| infos.first())
-                        .and_then(|layout| layout.get(self))
-                })
+            && let Some(info) = self.public_library_type_identities.find_canonical(identity, |binding| {
+                self.transitive_pub_types
+                    .get(binding)
+                    .and_then(|infos| infos.first())
+                    .and_then(|layout| layout.get(self))
+            })
         {
             return Some(info);
         }
@@ -586,6 +597,11 @@ impl TypeChecker {
                 SymbolKind::Type(_) => return None,
                 _ => {}
             }
+        }
+        if name.starts_with("pub::")
+            && let Some(info) = self.dependency_module_traits.get(name)
+        {
+            return Some(info);
         }
         let infos = self.transitive_pub_traits.get(name)?;
         if infos.len() != 1 {

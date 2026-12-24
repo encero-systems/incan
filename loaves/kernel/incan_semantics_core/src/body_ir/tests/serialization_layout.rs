@@ -24,6 +24,7 @@ struct LegacyLocalDecl {
     name: Option<String>,
     identity: Option<CanonicalSymbolId>,
     ty: IncanType,
+    inferred_loan: bool,
     origin: LocalOrigin,
     scope: ScopeId,
     span: HirSourceSpan,
@@ -72,6 +73,7 @@ fn boxed_local_identity_preserves_postcard_bytes() -> Result<(), Box<dyn std::er
         name: Some("value".to_string()),
         identity: Some(identity.clone()),
         ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        inferred_loan: false,
         origin: LocalOrigin::UserBinding,
         scope: ScopeId(1),
         span: HirSourceSpan::new(10, 15),
@@ -81,11 +83,33 @@ fn boxed_local_identity_preserves_postcard_bytes() -> Result<(), Box<dyn std::er
         name: Some("value".to_string()),
         identity: Some(Box::new(identity)),
         ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        inferred_loan: false,
         origin: LocalOrigin::UserBinding,
         scope: ScopeId(1),
         span: HirSourceSpan::new(10, 15),
     };
 
     assert_eq!(postcard::to_allocvec(&legacy)?, postcard::to_allocvec(&current)?);
+    Ok(())
+}
+
+/// Joining checked bodies into a native planning context keeps one copy of each unchanged statement tree.
+#[test]
+fn cloned_body_shares_unchanged_statements() -> Result<(), Box<dyn std::error::Error>> {
+    let source = super::sample_body();
+    let mut projected = source.clone();
+    assert!(std::ptr::eq(
+        source.block.stmts.as_ptr(),
+        projected.block.stmts.as_ptr()
+    ));
+
+    assert_eq!(postcard::to_allocvec(&source)?, postcard::to_allocvec(&projected)?);
+    let restored = postcard::from_bytes::<super::Body>(&postcard::to_allocvec(&source)?)?;
+    assert_eq!(restored, source);
+
+    let block = projected.take_statement_block();
+    assert!(std::ptr::eq(source.block.stmts.as_ptr(), block.stmts.as_ptr()));
+    assert!(projected.block.stmts.is_empty());
+    assert_eq!(projected.block.scope, source.block.scope);
     Ok(())
 }

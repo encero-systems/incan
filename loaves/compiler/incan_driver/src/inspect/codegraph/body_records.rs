@@ -54,7 +54,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 let binding = import_bindings.iter().find(|binding| binding.local_name == name);
                 let canonical_identity = binding.and_then(|binding| binding.canonical_identity.clone());
                 let stable_identity = binding.and_then(|binding| binding.stable_identity.clone());
-                self.records.push(CodegraphRecord::Export(export_record(
+                self.push_export(export_record(
                     module,
                     module_id,
                     &import_id,
@@ -64,7 +64,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     canonical_identity,
                     stable_identity,
                     degraded,
-                )));
+                ));
             }
         }
     }
@@ -259,7 +259,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                 self.collect_condition(module, module_id, owner_id, &stmt.condition, degraded);
                 self.collect_statements(module, module_id, owner_id, &stmt.then_body, degraded);
                 for (condition, body) in &stmt.elif_branches {
-                    self.collect_expr(module, module_id, owner_id, condition, degraded);
+                    self.collect_condition(module, module_id, owner_id, condition, degraded);
                     self.collect_statements(module, module_id, owner_id, body, degraded);
                 }
                 if let Some(body) = &stmt.else_body {

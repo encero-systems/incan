@@ -1,13 +1,15 @@
 """OS-backed advisory file locks with owned release guards."""
 
-from rust::std::fs import File as RustFile, OpenOptions
+from rust::std::fs import File as RustFile, OpenOptions, metadata
 from rust::std::io import ErrorKind
+from rust::std::mem import drop
 from rust::std::os::fd import AsFd
+from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import Path as RustPath
 from rust::rustix::fs import FlockOperation, flock
 from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
-from crate.primitives.locking import LockGuard
-from crate.primitives.fs.path import PrimitivePath
+from loaf.primitives.locking import LockGuard
+from loaf.primitives.fs.path import PrimitivePath
 
 
 pub type FileLock = newtype LockGuard:
@@ -20,65 +22,63 @@ pub type FileLock = newtype LockGuard:
 
 pub def shared(path: PrimitivePath) -> Result[FileLock, str]:
     """Acquire a blocking shared advisory lock for a primitive path."""
-    return _shared(f"{path.value}")
+    return _wait(f"{path.value}", FlockOperation.LockShared)
 
 
 pub def exclusive(path: PrimitivePath) -> Result[FileLock, str]:
     """Acquire a blocking exclusive advisory lock for a primitive path."""
-    return _exclusive(f"{path.value}")
+    return _wait(f"{path.value}", FlockOperation.LockExclusive)
 
 
 pub def try_shared(path: PrimitivePath) -> Result[Option[FileLock], str]:
     """Attempt a shared advisory lock without blocking."""
-    return _try_shared(f"{path.value}")
+    return _acquire(f"{path.value}", FlockOperation.NonBlockingLockShared)
 
 
 pub def try_exclusive(path: PrimitivePath) -> Result[Option[FileLock], str]:
     """Attempt an exclusive advisory lock without blocking."""
-    return _try_exclusive(f"{path.value}")
+    return _acquire(f"{path.value}", FlockOperation.NonBlockingLockExclusive)
 
 
-def _shared(path: str) -> Result[FileLock, str]:
-    """Acquire a shared lock through an independently owned path string."""
-    file = _open_lock(path)?
-    match flock(file.as_fd(), FlockOperation.LockShared):
-        Ok(_) => return Ok(FileLock(LockGuard(NativeLockGuard.file(file))))
-        Err(error) => return Err(f"{error}")
+def _wait(path: str, operation: FlockOperation) -> Result[FileLock, str]:
+    """Wait for a guard on the entry that the path names once the lock is held."""
+    match _acquire(path, operation)?:
+        Some(guard) => return Ok(guard)
+        None => return Err("a blocking lock reported contention")
 
 
-def _exclusive(path: str) -> Result[FileLock, str]:
-    """Acquire an exclusive lock through an independently owned path string."""
-    file = _open_lock(path)?
-    match flock(file.as_fd(), FlockOperation.LockExclusive):
-        Ok(_) => return Ok(FileLock(LockGuard(NativeLockGuard.file(file))))
-        Err(error) => return Err(f"{error}")
-
-
-def _try_shared(path: str) -> Result[Option[FileLock], str]:
-    """Attempt a shared lock and classify expected contention."""
-    file = _open_lock(path)?
-    match flock(file.as_fd(), FlockOperation.NonBlockingLockShared):
-        Ok(_) => return Ok(Some(FileLock(LockGuard(NativeLockGuard.file(file)))))
-        Err(error) =>
-            if error.kind() == ErrorKind.WouldBlock:
-                return Ok(None)
-            return Err(f"{error}")
-
-
-def _try_exclusive(path: str) -> Result[Option[FileLock], str]:
-    """Attempt an exclusive lock and classify expected contention."""
-    file = _open_lock(path)?
-    match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
-        Ok(_) => return Ok(Some(FileLock(LockGuard(NativeLockGuard.file(file)))))
-        Err(error) =>
-            if error.kind() == ErrorKind.WouldBlock:
-                return Ok(None)
-            return Err(f"{error}")
-
-
-def _open_lock(path: str) -> Result[RustFile, str]:
-    """Open or create the persistent sibling descriptor that owns one lock identity."""
+def _acquire(path: str, operation: FlockOperation) -> Result[Option[FileLock], str]:
+    """
+    Take one lock, or report contention to a caller that does not wait. An exclusive holder may retire the lock entry,
+    which leaves its waiters with a file that nobody else can lock, so they start again on the entry that is there.
+    """
     lock_path = _lock_path(path)?
+    while true:
+        file = _open_lock(lock_path)?
+        match flock(file.as_fd(), operation):
+            Err(error) =>
+                if error.kind() == ErrorKind.WouldBlock:
+                    return Ok(None)
+                return Err(f"{error}")
+            Ok(_) =>
+                if _still_named(file, lock_path)?:
+                    return Ok(Some(FileLock(LockGuard(NativeLockGuard.file(file)))))
+        drop(file)
+
+
+def _still_named(file: Borrowed[RustFile], path: str) -> Result[bool, str]:
+    """Compare the locked descriptor and its name after acquisition, while the lock excludes retirement."""
+    opened = file.metadata().map_err((error) => str(error))?
+    match metadata(path):
+        Ok(named) => return Ok(opened.dev() == named.dev() and opened.ino() == named.ino())
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound:
+                return Ok(false)
+            return Err(str(error))
+
+
+def _open_lock(lock_path: str) -> Result[RustFile, str]:
+    """Open or create the sibling entry for one lock identity."""
     mut options = OpenOptions.new()
     options.read(true).write(true).create(true).truncate(false)
     match options.open(RustPath.new(lock_path)):

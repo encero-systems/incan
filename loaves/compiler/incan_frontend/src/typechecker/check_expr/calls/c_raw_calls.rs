@@ -1,5 +1,6 @@
 //! Raw C binding symbol calls: signatures, span and output-slot arguments, and resource arguments.
 
+use super::args::CallParameterSlots;
 use super::{
     CAbiOutputSlot, CAbiRawCallResult, CBindingRawCall, CBindingSymbol, CBindingType, COutputMode, CResourceAccess,
     CallArg, CallableParam, CompileError, Expr, HashSet, ParamKind, PendingCAbiOutputSlot, ResolvedType, Span, Spanned,
@@ -62,6 +63,7 @@ impl TypeChecker {
         }
 
         let parameters = Self::c_raw_call_parameters(&binding, &symbol);
+        let slots = CallParameterSlots::new(&parameters);
         let raw_argument_spans = args
             .iter()
             .filter_map(|argument| match argument {
@@ -70,19 +72,12 @@ impl TypeChecker {
             })
             .collect::<Vec<_>>();
         self.c_abi_raw_argument_spans.extend(raw_argument_spans.iter().copied());
-        let arg_types = self.check_call_arg_types_for_params(args, &parameters);
+        let arg_types = self.check_call_arg_types_for_slots(args, &slots);
         for argument in raw_argument_spans {
             self.c_abi_raw_argument_spans.remove(&argument);
         }
         let mut type_bindings = std::collections::HashMap::new();
-        self.validate_checked_c_callable_arg_bindings(
-            &callable,
-            &parameters,
-            args,
-            &arg_types,
-            &mut type_bindings,
-            span,
-        );
+        self.validate_checked_c_callable_arg_slots(&callable, &slots, args, &arg_types, &mut type_bindings, span);
         if !self.validate_c_raw_span_arguments(&symbol, args, span) {
             return Some(ResolvedType::Unknown);
         }
@@ -93,6 +88,7 @@ impl TypeChecker {
         let return_type = Self::c_raw_call_return_type(&binding, &symbol.return_type);
         if matches!(&return_type, ResolvedType::Named(identity) if identity == c_abi::SCOPED_C_STRING_VIEW_TYPE_ID) {
             // The view may only be bound to a local or copied at once; anything else lets it escape (RFC 116).
+            self.candidate_set_write(|checker| &mut checker.unbound_scoped_c_string_views, &span);
             self.unbound_scoped_c_string_views.insert(span);
         }
         self.type_info.c_abi.raw_calls.push(CBindingRawCall {
@@ -103,17 +99,25 @@ impl TypeChecker {
         });
         if let Some(owner) = self.current_c_abi_raw_call_owner.as_ref()
             && owner.visibility == crate::ast::Visibility::Public
-            && self
-                .warned_public_c_abi_raw_call_owners
-                .insert((owner.name.clone(), owner.declaration_span))
         {
-            self.warnings
-                .push(errors::public_checked_c_call_requires_private_bridge(
-                    &owner.name,
-                    owner.declaration_span,
-                ));
+            let key = (owner.name.clone(), owner.declaration_span);
+            if let Some(edits) = &mut self.candidate_edits {
+                edits.restore_set_entry(
+                    |checker| &mut checker.warned_public_c_abi_raw_call_owners,
+                    &key,
+                    self.warned_public_c_abi_raw_call_owners.contains(&key),
+                );
+            }
+            if self.warned_public_c_abi_raw_call_owners.insert(key) {
+                self.warnings
+                    .push(errors::public_checked_c_call_requires_private_bridge(
+                        &owner.name,
+                        owner.declaration_span,
+                    ));
+            }
         }
         if !output_slots.is_empty() {
+            self.candidate_map_write(|checker| &mut checker.unbound_c_abi_raw_call_results, &span);
             self.unbound_c_abi_raw_call_results.insert(
                 span,
                 CAbiRawCallResult {
@@ -485,6 +489,7 @@ impl TypeChecker {
                 slot.constructor_span.end,
             );
             self.record_checked_c_output_slot_type(local_name, slot.constructor_span, expr.span, &slot_identity);
+            self.candidate_map_write(|checker| &mut checker.pending_c_abi_output_slots, local_name);
             if let Some(pending) = self.pending_c_abi_output_slots.get_mut(local_name) {
                 pending.bound = true;
             }
@@ -494,6 +499,7 @@ impl TypeChecker {
                     .iter()
                     .all(|outcome| !outcome.invalidates.contains(&parameter.name))
             {
+                self.candidate_set_write(|checker| &mut checker.available_c_abi_output_slots, &slot_identity);
                 self.available_c_abi_output_slots.insert(slot_identity.clone());
             }
             self.type_info.c_abi.output_slots.push(CAbiOutputSlot {
@@ -579,6 +585,7 @@ impl TypeChecker {
     /// Record local handle transfers for direct raw C calls.
     pub(super) fn record_c_raw_owned_resource_transfers(&mut self, symbol: &CBindingSymbol, args: &[CallArg]) {
         self.for_each_c_raw_resource_argument(symbol, args, CResourceAccess::Owned, |this, name, span| {
+            this.candidate_map_write(|checker| &mut checker.transferred_c_resource_bindings, name);
             this.transferred_c_resource_bindings.insert(name.to_string(), span);
         });
     }

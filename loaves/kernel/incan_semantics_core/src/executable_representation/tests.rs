@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CoverageReason, DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration,
-    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, OLDEST_SUPPORTED_VERSION, SurfaceIndex, SurfaceReader,
-    build_surface, decode_module, encode_module, publication, require_supported_version,
+    ExecutableRepresentationError, OLDEST_SUPPORTED_VERSION, SurfaceIndex, SurfaceReader, build_surface, decode_module,
+    encode_module, publication, require_supported_version,
 };
 use crate::body_ir::{
     ArgumentBinding, Block, Body, BodyIrModule, CallableParam, CallableParamDefault, CallableTarget, Callee,
@@ -27,12 +27,15 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
     let mut second = body("second", 2);
     let third = body("third", 3);
     let bindings = BTreeMap::from([("Provider".into(), identity("Provider", 17))]);
-    first.named_type_identities = Arc::new(bindings.clone());
-    second.named_type_identities = Arc::new(bindings);
+    first.named_type_identities = crate::body_ir::IdentityScope::share(bindings.clone());
+    second.named_type_identities = crate::body_ir::IdentityScope::share(bindings);
     let mut source = module(vec![first, second, third]);
     let native = crate::body_ir::rust_item_identity("std::fs::File").ok_or("missing test carrier")?;
     let mut nominal = crate::body_ir::native_opaque_nominal(&native, 0).ok_or("missing nominal layout")?;
     nominal.named_type_identities = Arc::new(source.bodies[0].named_type_identities.as_ref().clone());
+    let mut defaults = body("defaults", 4);
+    defaults.named_type_identities = Arc::new(source.bodies[0].named_type_identities.as_ref().clone());
+    nominal.field_default_body = Some(Box::new(defaults));
     source.nominal_declarations.push(nominal);
     let mut enumeration =
         crate::body_ir::native_enum_declaration("std::cmp::Ordering", vec![], vec![]).ok_or("missing enum layout")?;
@@ -48,17 +51,20 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
     let ordinary = encode_module(&source)?;
     let (maps, slots) = super::executable_scope_directory(&mut source);
     assert_eq!(maps.len(), 2);
-    assert_eq!(slots, [0, 0, 1, 0, 0, 0]);
-    for (scope, slot) in super::executable_owner_scopes(&mut source).zip(slots) {
-        assert!(Arc::ptr_eq(scope, &maps[slot]));
-    }
+    assert_eq!(slots, [0, 0, 1, 0, 0, 0, 0]);
+    let mut position = 0;
+    super::visit_executable_namespace_scopes(&mut source, |scope| {
+        assert!(Arc::ptr_eq(scope, &maps[slots[position]]));
+        position += 1;
+    });
+    assert_eq!(position, slots.len());
     assert_eq!(encode_module(&source)?, ordinary);
     assert_eq!(decode_module(&ordinary)?, source);
     Ok(())
 }
 
 /// Distinct package identities remain stable even when input bodies are reordered.
-fn identity(name: &str, ordinal: usize) -> CanonicalSymbolId {
+pub(super) fn identity(name: &str, ordinal: usize) -> CanonicalSymbolId {
     CanonicalSymbolId {
         namespace: SymbolNamespace::OrdinaryLexical,
         origin: SymbolOrigin::Package {
@@ -74,7 +80,7 @@ fn identity(name: &str, ordinal: usize) -> CanonicalSymbolId {
 
 /// Build a governed template with a stable identity so codec and body-audit tests retain executable statements.
 /// Tests of compiled contracts explicitly clear this fixture binder.
-fn body(name: &str, ordinal: usize) -> Body {
+pub(super) fn body(name: &str, ordinal: usize) -> Body {
     let identity = identity(name, ordinal);
     Body {
         nominal_instantiation: Vec::new(),
@@ -107,7 +113,8 @@ fn body(name: &str, ordinal: usize) -> Body {
         block: Block {
             scope: ScopeId(0),
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,
@@ -144,7 +151,7 @@ pub(super) fn module(bodies: Vec<Body>) -> BodyIrModule {
 }
 
 /// Build with an explicit public set, as the finalized manifest supplies at the real producer seam.
-fn publish(
+pub(super) fn publish(
     module: &BodyIrModule,
     public: &BTreeSet<CanonicalSymbolId>,
 ) -> Result<Vec<u8>, ExecutableRepresentationError> {
@@ -152,7 +159,7 @@ fn publish(
 }
 
 /// A canonical call participates in closure even before any branch is executed.
-fn call(target: CanonicalSymbolId) -> Statement {
+pub(super) fn call(target: CanonicalSymbolId) -> Statement {
     Statement {
         span: target.declaration_span,
         kind: StatementKind::Call {
@@ -181,6 +188,8 @@ fn generic_holder_declaration(
     crate::body_ir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -197,6 +206,7 @@ fn generic_holder_declaration(
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: crate::body_ir::NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: crate::body_ir::NewtypeStringConversion::Unselected,
         reflection_metadata: None,
         comparison_equality: None,
@@ -228,6 +238,12 @@ fn field_record_metadata_round_trips_and_is_revalidated() -> Result<(), Box<dyn 
         registry_id: "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0".to_owned(),
         scoped_name: "example/catalog".to_owned(),
     });
+    declaration.renamed_from = Some(crate::record_identity::CheckedRename {
+        names: vec!["older.Box".into(), "Crate".into()],
+        package: Some("example/previous".into()),
+        registry: None,
+        lifecycle: None,
+    });
     declaration.reflection_fields = Some(vec![0]);
     declaration.reflection_metadata = Some(vec![crate::body_ir::FieldMetadata {
         position: 0,
@@ -253,6 +269,31 @@ fn field_record_metadata_round_trips_and_is_revalidated() -> Result<(), Box<dyn 
     assert!(module.is_well_formed_nominal_declaration(&declaration));
     let decoded = decode_module(&encode_module(&module)?)?;
     assert_eq!(decoded, module);
+
+    let mut adopted = module.clone();
+    let nominal = adopted
+        .nominal_declarations
+        .first_mut()
+        .ok_or("missing nominal fixture")?;
+    let implementation = nominal.field_identities.first().ok_or("missing field fixture")?;
+    for (name, ordinal) in [("Second", 6), ("First", 5)] {
+        let mut trait_identity = identity(name, ordinal);
+        trait_identity.kind = SemanticSourceTargetKind::Trait;
+        let mut requirement = identity("value", ordinal + 1);
+        requirement.kind = SemanticSourceTargetKind::Field;
+        requirement.namespace = SymbolNamespace::Member;
+        nominal.trait_adoptions.push(crate::body_ir::TraitAdoption {
+            trait_identity,
+            arguments: Vec::new(),
+            methods: Some(Vec::new()),
+            fields: vec![crate::body_ir::TraitFieldImplementation {
+                requirement,
+                implementation: implementation.clone(),
+            }],
+            primitive_adapter: None,
+        });
+    }
+    assert_eq!(decode_module(&encode_module(&adopted)?)?, adopted);
 
     let mut invalid_namespace = declaration.clone();
     if let Some(package) = &mut invalid_namespace.record_package_identity {

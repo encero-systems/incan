@@ -9,6 +9,8 @@ from unit_options import Options
 
 pub def require_command_options(command: str, options: Options) -> Result[None, str]:
     """Each command admits only options it applies, and feature selection requires an owning project."""
+    if (options.authority_mode is not None or len(options.allow) > 0) and command not in ["run", "test"]:
+        return Err("--mode and --allow require run or test")
     if options.codegraph:
         if command != "build":
             return Err("--codegraph requires an Incan library build")
@@ -37,6 +39,8 @@ pub def require_command_options(command: str, options: Options) -> Result[None, 
         return Err("--interop-target requires check, build, test or run")
     if options.unattended and command != "describe-unit":
         return Err("--unattended requires oven describe-unit")
+    if options.executable and command != "describe-unit":
+        return Err("--executable requires oven describe-unit")
     if options.argv0 != None and command != "run":
         return Err("--argv0 requires run")
     if len(options.program_entries) > 0 and command not in ["run", "build"]:

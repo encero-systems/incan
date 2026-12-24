@@ -1,0 +1,23 @@
+"""Set collection features for Oven tests that require ordinary Unix permissions."""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+
+const PERMISSION_TEST_FILES: FrozenList[str] = [
+    "test_bakery.incn", "test_intake.incn", "test_store_payloads.incn",
+]
+
+
+pub def tests_run_as_root() -> Result[bool, str]:
+    """Read the effective UID inherited by the Oven test invocations."""
+    identity = Command.new("/usr/bin/id").arg("-u").output().map_err((error) => f"cannot read test user ID: {error}")?
+    if not identity.status.success():
+        return Err(f"cannot read test user ID: {identity.status}")
+    return Ok(str(RustString.from_utf8_lossy(identity.stdout)).strip() == "0")
+
+
+pub def permission_test_options(source: str, root: bool) -> list[str]:
+    """Tell the collector when a file's permission tests need to be skipped."""
+    if root and source in PERMISSION_TEST_FILES:
+        return ["--feature", "running-as-root"]
+    return []

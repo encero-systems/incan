@@ -5,10 +5,43 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 
 use super::schema_body_records::SHAPE_BODY_RECORDS_STORED_TYPE;
-use super::schema_function_records::{SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET};
-use super::schema_layout_type_records::SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE;
+use super::schema_function_records::{
+    CALL_LENDING_CLOSURE, SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
+};
+use super::schema_layout_type_records::{
+    CLOSURE, EXCLUSIVE_CLOSURE, HASHED_ITERATOR, LENDING_CLOSURE, LENDING_CLOSURE_REF,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+};
 use super::wire_schema::STORED_FUNCTION_SCHEMA;
 use crate::wire::{Shape, ShapeBody, ShapeField};
+
+/// Append-only module revisions keep the original tags and digest for values using only earlier alternatives.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Revision {
+    Original,
+    StoredProtocol,
+    Callable,
+}
+
+impl Revision {
+    const ALL: [Self; 3] = [Self::Original, Self::StoredProtocol, Self::Callable];
+
+    /// Identify the first module revision that admits this alternative in its owning shape.
+    fn for_alternative(shape: &Shape, identity: &[u8]) -> Self {
+        if [SHAPE_METADATA, HASHED_ITERATOR].contains(&identity) {
+            return Self::StoredProtocol;
+        }
+        let aggregate = shape.selector == SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF.selector
+            || shape.selector == SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT.selector;
+        if [CALL_LENDING_CLOSURE, LENDING_CLOSURE, LENDING_CLOSURE_REF].contains(&identity)
+            || (aggregate && [CLOSURE, EXCLUSIVE_CLOSURE].contains(&identity))
+        {
+            return Self::Callable;
+        }
+        Self::Original
+    }
+}
 
 /// One cell in the positioned module profile. Records and alternatives use their declared field order.
 pub(super) enum Cell {
@@ -18,6 +51,7 @@ pub(super) enum Cell {
     Unsigned,
     Byte,
     Float,
+    Binary,
     List(Box<Cell>),
     Optional(Box<Cell>),
     Shape(usize),
@@ -77,6 +111,7 @@ pub(super) struct Field {
 pub(super) struct Variant {
     pub(super) identity: &'static [u8],
     pub(super) fields: Vec<Field>,
+    pub(super) revision: Revision,
 }
 
 /// A closed record or enum in its declared field order.
@@ -93,7 +128,7 @@ pub(super) struct ValueShape {
 
 /// The function schema is bound once per module and shared across all module reads in this process.
 pub(super) struct Profile {
-    pub(super) digest: [u8; 32],
+    digests: [[u8; 32]; Revision::ALL.len()],
     pub(super) function: usize,
     pub(super) shapes: Vec<ValueShape>,
 }
@@ -112,16 +147,36 @@ impl Profile {
             .iter()
             .map(|shape| ValueShape::compile(shape, Self::fields))
             .collect::<Result<_, _>>()?;
-        let mut digest = Sha256::new();
-        for description in STORED_FUNCTION_SCHEMA.profile_descriptions() {
-            digest.update(Sha256::digest(description));
-        }
         let function = shape_index(|shape| shape.selector == SHAPE_FUNCTION_RECORDS_STORED_FUNCTION.selector)?;
         Ok(Self {
-            digest: digest.finalize().into(),
+            digests: Revision::ALL.map(Self::compile_digest),
             function,
             shapes,
         })
+    }
+
+    /// Bind the retained description order and exactly the revisions a module can refer to.
+    fn compile_digest(revision: Revision) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for description in STORED_FUNCTION_SCHEMA
+            .profile_descriptions(|shape, alternative| Revision::for_alternative(shape, alternative) <= revision)
+        {
+            digest.update(Sha256::digest(description));
+        }
+        digest.finalize().into()
+    }
+
+    /// Name the complete description closure for the newest alternative this module uses.
+    pub(super) fn digest(&self, revision: Revision) -> &[u8; 32] {
+        &self.digests[revision as usize]
+    }
+
+    /// Identify the exact admitted schema before reading any positioned tags.
+    pub(super) fn revision(&self, digest: &[u8]) -> Result<Revision, String> {
+        Revision::ALL
+            .into_iter()
+            .find(|&revision| self.digest(revision).as_slice() == digest)
+            .ok_or_else(|| "unrecognized positioned module schema".to_owned())
     }
 
     /// Compile the existing field contracts without copying names or declaring a second set of type relationships.
@@ -153,6 +208,7 @@ impl ValueShape {
                             Ok(Variant {
                                 identity: variant.identity,
                                 fields: fields(variant.fields)?,
+                                revision: Revision::for_alternative(shape, variant.identity),
                             })
                         })
                         .collect::<Result<_, String>>()?,
@@ -191,6 +247,7 @@ impl Cell {
             "u64" => Ok(Self::Unsigned),
             "u8" => Ok(Self::Byte),
             "fp64" => Ok(Self::Float),
+            "binary" => Ok(Self::Binary),
             _ => Err(format!("unknown positioned function field type {storage}")),
         }
     }

@@ -1,16 +1,37 @@
 //! Model declaration checking.
 
+use super::native_trait_adoptions::NativeTraitOwner;
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, HashSet,
-    ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
-    Spanned, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id,
-    derives, errors, substitute_resolved_type, type_param_subst_map,
+    ModelDecl, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, Span, Spanned, SymbolKind, TraitInfo,
+    TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id, derives, errors, substitute_resolved_type,
+    type_param_subst_map,
 };
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
 
 impl TypeChecker {
+    /// Project the native derives already available from the written model declaration and its collected bindings.
+    /// The mixed native unit verifies this list against the checked declaration before using the early layout.
+    pub fn written_model_native_derives(&mut self, model: &ModelDecl) -> Vec<String> {
+        let derives = self.extract_derive_names(&model.decorators);
+        self.model_native_derives(model, &derives).1
+    }
+
+    /// Select the common native derive contract from the model's admitted Rust, stdlib and written declarations.
+    fn model_native_derives(&mut self, model: &ModelDecl, derives: &[String]) -> (Vec<String>, Vec<String>, bool) {
+        let mut declared = self.adopted_serde_derives(&model.traits);
+        let native_complete = self.append_native_rust_derives(&model.name, &mut declared);
+        let native = self.native_derive_selection(derives, declared);
+        let body_ir = self.body_ir_native_derive_selection(&native);
+        (native, body_ir, native_complete)
+    }
+
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.
     pub(super) fn prepare_model_declaration(&mut self, model: &ModelDecl) -> (crate::symbols::PreparedScope, bool) {
         self.symbols.enter_scope(ScopeKind::Model);
+        self.require_shape_for_written_walk(model);
 
         // ---- Declared derives ----
         self.validate_decorators_rejecting_user_defined(&model.decorators, "model");
@@ -20,16 +41,13 @@ impl TypeChecker {
         self.validate_derives(&model.decorators);
         self.validate_rust_derives(&model.decorators, "model", false, &model.traits);
         let derives = self.extract_derive_names(&model.decorators);
-        // Adopted serde derives and checked Rust derives join the model's explicit selection.
-        let mut declared = self.adopted_serde_derives(&model.traits);
-        if self.append_native_rust_derives(&model.name, &mut declared) {
+        let (native_derives, body_ir_derives, native_complete) = self.model_native_derives(model, &derives);
+        if native_complete {
             self.type_info
                 .declarations
                 .rust_native_derive_types
                 .insert(model.name.clone());
         }
-        let native_derives = self.native_derive_selection(&derives, declared);
-        let body_ir_derives = self.body_ir_native_derive_selection(&native_derives);
         self.type_info
             .declarations
             .body_ir_model_derives
@@ -44,22 +62,12 @@ impl TypeChecker {
             .any(|d| derives::from_str(d.as_str()) == Some(DeriveId::Validate));
 
         // ---- Generic binders and trait adoptions ----
-        for param in &model.type_params {
-            self.symbols.define_with_target_kind(
-                Symbol {
-                    name: param.name.clone(),
-                    kind: SymbolKind::Type(TypeInfo::Builtin), // Type-var placeholder
-                    span: param.span,
-                    scope: 0,
-                },
-                SemanticSourceTargetKind::GenericBinder,
-            );
-        }
+        self.define_type_parameter_bindings(&model.type_params);
         self.check_declaration_type_param_bounds(&model.type_params);
         self.enter_owner_bound_scope(&model.type_params);
         self.refuse_unsupported_callable_markers(
             &model.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "model",
                 name: &model.name,
             },
@@ -111,16 +119,36 @@ impl TypeChecker {
         (self.symbols.suspend_scope(), has_validate)
     }
 
+    /// Require an authored model walk to describe the same stored representation through its own shape hook.
+    fn require_shape_for_written_walk(&mut self, model: &ModelDecl) {
+        let walk = magic_methods::as_str(MagicMethodId::Walk);
+        let shape = magic_methods::as_str(MagicMethodId::Shape);
+        let Some(method) = model.methods.iter().find(|method| method.node.name == walk) else {
+            return;
+        };
+        if model.methods.iter().all(|method| method.node.name != shape) {
+            self.errors.push(CompileError::type_error(
+                format!("Model '{}' writes '{walk}' and must also write '{shape}'", model.name),
+                method.span,
+            ));
+        }
+    }
+
     /// Check model members only after its declaration producer has returned final field and default inputs. Keep
     /// post-member derive validation in its legacy position without enclosing a body in the declaration producer.
-    pub(super) fn check_model(&mut self, model: &ModelDecl, span: Span, program: Option<&Program>) {
+    pub(super) fn check_model(
+        &mut self,
+        model: &ModelDecl,
+        span: Span,
+        positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         let index = self.body_checks.len();
         let (scope, has_validate) = self.check_declaration_owner(span, |checker| {
             checker.validate_protected_type_param_bindings(&model.type_params, span);
             checker.prepare_model_declaration(model)
         });
         self.symbols.resume_scope(scope);
-        self.check_model_members(model, index, program);
+        self.check_model_members(model, index, positions);
         self.continue_declaration_owner(index, |checker| {
             checker.complete_model_declaration(model, has_validate);
             checker.symbols.exit_scope();
@@ -129,7 +157,12 @@ impl TypeChecker {
     }
 
     /// Check each model member in source order against the same prepared nominal scope used by its declaration.
-    pub(super) fn check_model_members(&mut self, model: &ModelDecl, declaration: usize, program: Option<&Program>) {
+    pub(super) fn check_model_members(
+        &mut self,
+        model: &ModelDecl,
+        declaration: usize,
+        mut positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         // Check methods
         let active_model_methods = model
             .methods
@@ -142,7 +175,7 @@ impl TypeChecker {
                 method.span,
                 &model.name,
                 &model.type_params,
-                program,
+                positions.as_deref_mut(),
             );
         }
         self.continue_declaration_owner(declaration, |checker| {
@@ -186,9 +219,23 @@ impl TypeChecker {
         derives: &[String],
     ) -> Vec<ResolvedTraitAdoption> {
         let mut resolved_trait_adoptions = Vec::new();
+        let mut native_adoptions = Vec::new();
         for trait_ref in &model.traits {
             let trait_name = trait_ref.node.name.as_str();
-            if self.lookup_trait_info(trait_name).is_some() {
+            if let Some((trait_path, trait_metadata)) = self.imported_rust_trait_candidate(trait_name) {
+                native_adoptions.extend(self.check_native_trait_adoption(
+                    NativeTraitOwner {
+                        kind: "Model",
+                        name: &model.name,
+                        generic: !model.type_params.is_empty(),
+                        methods: &model.methods,
+                    },
+                    &trait_ref.node,
+                    trait_ref.span,
+                    &trait_path,
+                    trait_metadata.as_deref(),
+                ));
+            } else if self.lookup_trait_info(trait_name).is_some() {
                 let Some((trait_info, trait_args)) = self.resolve_adopted_trait_info(&trait_ref.node, trait_ref.span)
                 else {
                     continue;
@@ -215,16 +262,9 @@ impl TypeChecker {
                 self.errors.push(errors::unknown_symbol(trait_name, trait_ref.span));
             }
         }
-        let derive_adoption_span = Self::first_derive_span(&model.decorators);
-        for adoption in self.collect_derive_trait_adoption_infos(derives) {
-            let Some(resolved) = self.resolve_collected_trait_adoption(&adoption, derive_adoption_span) else {
-                continue;
-            };
-            self.record_body_ir_derived_methods(&model.name, &resolved);
-            resolved_trait_adoptions.push(resolved);
-        }
-        self.expand_body_ir_model_derives(&model.name, derives);
+        self.append_derived_trait_adoptions(&model.name, &model.decorators, derives, &mut resolved_trait_adoptions);
         self.record_body_ir_trait_adoptions(&model.name, &resolved_trait_adoptions);
+        self.record_native_trait_adoptions(&model.name, native_adoptions);
         resolved_trait_adoptions
     }
 
@@ -250,9 +290,21 @@ impl TypeChecker {
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
-                let default_ty = self.check_expr_with_expected(default, Some(&field_ty));
-                if !self.types_compatible(&default_ty, &field_ty)
-                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
+                let identity = self.symbols.member_declaration_identity(
+                    &field.node.name,
+                    incan_semantics_core::SemanticSourceTargetKind::Field,
+                    field.span,
+                );
+                let (default_ty, collection) =
+                    self.check_stored_collection_value(default, Some(&field_ty), |checker| {
+                        checker.check_expr_with_expected(default, Some(&field_ty))
+                    });
+                self.attach_stored_collection(collection, Some(&identity), &model.name);
+                let accepted_callable =
+                    self.check_stored_callable_field(default, &default_ty, &field_ty, &identity, &model.name);
+                if !accepted_callable
+                    && !self.types_compatible(&default_ty, &field_ty)
+                    && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default)
                 {
                     self.errors.push(errors::type_mismatch(
                         &self.diagnostic_type(&field_ty),

@@ -1,5 +1,6 @@
 """Select invocation environment for the lifetime of a settlement."""
 
+from pub::incan_platform.error_text import io_result
 from rust::std::env import VarError, temp_dir, var as env_var, var_os, vars_os
 from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
@@ -10,17 +11,20 @@ from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 # The request's scratch directory selection, separate from the resident's own storage.
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 pub const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
+# The verifier project whose generated dependency views can bind files directly from the Bakery.
+pub const TEST_DEPENDENCY_VIEW_PROJECT: str = "OVEN_TEST_DEPENDENCY_VIEW_PROJECT"
 
 # Git's configuration selection belongs to the calling invocation.
-pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+pub const GIT_CONFIG_INPUTS: FrozenList[str] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
 
 # The caller's executable search path, also observed by GCC when looking up its own helpers.
 const EXECUTABLE_SEARCH_PATH: str = "PATH"
 
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
-const OVEN_INPUTS = [
-    STEP_SCRATCH, TEST_EXECUTION_ROOT, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
+const OVEN_INPUTS: FrozenList[str] = [
+    STEP_SCRATCH, TEST_EXECUTION_ROOT, TEST_DEPENDENCY_VIEW_PROJECT,
+    "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
     "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
@@ -118,7 +122,7 @@ pub def oven_environment() -> list[EnvironmentEntry]:
 pub def caller_temp() -> Result[str, str]:
     """Resolve relative temporary roots in the directory that selected them."""
     directory = temp_dir().into_os_string().into_string().map_err((_) => "temporary directory is not Unicode")?
-    return Path(str(directory)).absolute().map((path) => path.0).map_err((error) => error.message())
+    return io_result(Path(str(directory)).absolute().map((path) => path.0))
 
 
 pub def temporary_root() -> Result[str, str]:
@@ -168,13 +172,3 @@ pub def environment_value(name: str) -> Result[Option[str], str]:
 pub def get_or(name: str, default: str) -> str:
     """Read an optional text setting with the foreground command's default behavior."""
     return environment_value(name).unwrap_or(None).unwrap_or(default)
-
-
-pub def seed_driver_selected() -> bool:
-    """
-    Whether a release still selects the driver its seed installed; the release names that seed's home while it does.
-
-    The 0.6.0-dev.14 seed's driver predates parts of what this Oven sends a driver, so the callers that ask keep the
-    form dev.14 reads while it is selected. From dev.16 on, once the dev.15 bundle is the seed, this question goes.
-    """
-    return get_or("SELFBUILD_SEED_DRIVER_HOME", "") != ""

@@ -31,13 +31,14 @@ from std.fs import Path
 from std.primitives.locking import LockGuard
 from files import make_directory, read_json
 from home_paths import home
+from pub::internal_models.manifest_cache import collect_manifest_cache
 pub from home_paths import bakery
 from pub::incan_platform.trace import Operation
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import file_metadata, query_status, trace, verify_watched_payload
 from publication import publish_binary
-from unit_publication import PUBLICATION_SCHEMA, record_path, record_verified_payload
+from unit_publication import PUBLICATION_SCHEMA, packing_payload, record_path, record_verified_payload
 from storage_admission import extend, release, reserve, tree_bytes
 from pub::incan_platform.store import (
     EXPECT_REPAIR,
@@ -46,6 +47,7 @@ from pub::incan_platform.store import (
     Transaction,
     begin,
     commit,
+    commit_group_receipt,
     get,
     keys,
     lookup as store_lookup,
@@ -54,7 +56,9 @@ from pub::incan_platform.store import (
     verify_segments,
 )
 from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.backing import disk_generation_stamp
 from pub::incan_platform.store.files import failure
+from pub::incan_platform.store.payloads import PayloadGeneration, PayloadInput
 from pub::incan_platform.store.repair import quarantine_record
 from pub::incan_platform.path_components import names_no_entry
 from store_path_conversion import (
@@ -65,6 +69,7 @@ from store_path_conversion import (
     quarantine_payload,
     readmit_payload,
     snapshot,
+    store_path,
 )
 from unit import UnitDescription
 from unit_freshness import Key
@@ -78,11 +83,16 @@ from bakery_records import (
     encode_fact,
     encode_unit_variants,
     executable_member,
+    layout_claim,
+    layout_directory,
+    macro_invocation_receipt,
+    name_key,
     record_key,
     staging_root,
     store_failure,
 )
 from bakery_roots import collect, preview_collection
+from rust_macro_files import macro_receipt_name
 from view_lock import read_view_lock, read_view_locks
 pub from view_directory import view_directory
 from view_directory import admit_view, admit_views, clone, is_record, view_file
@@ -109,11 +119,6 @@ pub def unit_name(unit: UnitDescription) -> str:
     return f"{unit.package}\t{unit.version}\t{unit.kind}\t{unit.profile}\t{features}"
 
 
-def name_key(name: str) -> str:
-    """The full store key of the record naming the latest identity of `name`."""
-    return f"incan.bakery.name\t{name}"
-
-
 # ---- Asking ----
 
 
@@ -125,19 +130,17 @@ pub def find(store: Path, identity: str) -> Result[Option[Fact], str]:
     return found
 
 
-pub def find_sole(store: Path, identity: str) -> Result[Option[Fact], str]:
-    """
-    The baked unit of `identity` while it is the only variant, or nothing. A build that pins no payload and meets
-    several variants under its identity selects none of them: it builds its own, which the seal keeps as one more
-    variant or finds equal to one, and pins that payload (RFC 124).
-    """
+pub def candidate_facts(store: Path, identity: str) -> Result[list[Fact], str]:
+    """Read the identity's admitted rows so a caller can select the variant whose observed inputs still apply."""
     clock = begin_work()
     variants = read_unit(store, identity)?
-    mut found: Option[Fact] = None
-    if len(variants) == 1:
-        found = Some(checked_fact(store, variants[0].fact)?)
     record_work(Operation.BakeryFind, identity, clock)
-    return Ok(found)
+    return Ok([variant.fact for variant in variants])
+
+
+pub def verify_fact(store: Path, fact: Fact) -> Result[Fact, str]:
+    """Validate all payloads of a candidate found in the selected unit rows."""
+    return checked_fact(store, fact)
 
 
 def find_unit(store: Path, identity: str) -> Result[Option[Fact], str]:
@@ -393,7 +396,7 @@ def prior_fact(store: Path, identity: str) -> Result[Option[Fact], str]:
             return Ok(Some(largest))
 
 
-def fact_bytes(fact: Fact) -> int:
+pub def fact_bytes(fact: Fact) -> int:
     """The logical bytes of a unit's payload files."""
     mut total = 0
     for file in fact.files:
@@ -419,9 +422,11 @@ pub def seal(
     3. Remove the staging directory.
     """
     clock = begin_work()
-    prepared = prepare_seal(store, identity, staged, kind, name, reaches, provenance, repairing)?
-    published = commit(prepared.transaction).map_err(store_failure)?
-    trace(f"bakery {identity[:12]}: baked {kind} {name} (generation {published.generation})")
+    prepared = prepare_seal(store, identity, staged, kind, name, reaches, provenance, repairing, publishing=true)?
+    published = commit_group_receipt([prepared.transaction]).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
+    trace(f"bakery {identity[:12]}: baked {kind} {name} (generation {published.snapshot.generation})")
     record_work(Operation.BakerySeal, identity, clock)
     return Ok(prepared.fact)
 
@@ -442,12 +447,14 @@ pub def prepare_seal(
     reaches: list[str],
     provenance: str,
     repairing: bool = false,
+    publishing: bool = false,
 ) -> Result[PreparedFact, str]:
     """
     Store immutable payloads before preparing their records; only the caller's commit makes the unit visible.
 
-    Copying the staged files into the store is admitted first. A refusal removes the staging directory, so the
-    decision-required outcome leaves no private state of the attempt behind.
+    Moving the staged files into the store is admitted first. A refusal removes the staging directory, so the
+    decision-required outcome leaves no private state of the attempt behind. A caller `publishing` the transaction
+    in the same request names the name binding it replaces among the request's graph demands.
     """
     relatives = staged_files(staged, "")?
     match extend(store, staged.name(), f"seal {identity}", tree_bytes(staged), preview_collection):
@@ -456,12 +463,14 @@ pub def prepare_seal(
             _ = staged.remove_tree()
             release(store, staged.name())
             return Err(reason)
-    digests = prepare_payloads(store, [staged.joinpath(relative) for relative in relatives]).map_err(store_failure)?
-    mut files: list[FactFile] = []
-    for index in range(len(relatives)):
-        file = stored_file(staged, relatives[index], digests[index].digest)?
-        remember_sealed_payload(store, file)
-        files.append(file)
+    mut files = [staged_file(staged, relative)? for relative in relatives]
+    sources = [staged_payload(staged.joinpath(relative))? for relative in relatives]
+    # The staging directory ends with this seal, so its files move into the store.
+    digests = prepare_payloads(store, sources).map_err(store_failure)?
+    for index in range(len(files)):
+        files[index].digest = digests[index].digest
+        verified[digests[index].digest] = ""
+        remember_sealed_payload(store, files[index])
     fact = Fact(identity=identity, kind=kind, name=name, reaches=reaches, files=files)
     current = snapshot(store).map_err(store_failure)?
     mut transaction = begin(current)
@@ -473,10 +482,32 @@ pub def prepare_seal(
         EXPECT_REPAIR,
     )
     selection = name_key(name)
+    if publishing:
+        # The commit authenticates the binding it replaces, which no lookup in this request may have selected.
+        note_graph_demand("bakery-name", current, selection)
     transaction = put(transaction, selection, encode_binding(selection, identity)?)
     _ = staged.remove_tree()
     release(store, staged.name())
     return Ok(PreparedFact(fact=fact, transaction=transaction))
+
+
+def staged_payload(path: Path) -> Result[PayloadInput, str]:
+    """Pass an already authenticated producer receipt only when it names this exact staged generation."""
+    source = store_path(path)
+    if record_path(path).is_file():
+        if let Some(found) = query_status(path, required=true)?:
+            nanos = 1000000000
+            if found.is_file() and found.advances() and found.changed_ns % nanos != 0 and found.settled_for_capture(0):
+                if let Ok(proof) = packing_payload(path, found.stamp()):
+                    stamp = disk_generation_stamp(
+                        found.device, found.inode, found.size, found.mode,
+                        found.modified_ns // nanos, found.modified_ns % nanos,
+                        found.changed_ns // nanos, found.changed_ns % nanos,
+                    )
+                    return Ok(PayloadInput(path=source, consumed=true, prior=Some(PayloadGeneration(
+                        generation=stamp, digest=proof.payload,
+                    ))))
+    return Ok(PayloadInput(path=source, consumed=true))
 
 
 def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
@@ -489,9 +520,9 @@ def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
 
 
 def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: bool) -> Result[bytes, str]:
-    """Retain distinct executable payloads in the existing atomic unit row."""
+    """Retain distinct executable payloads and their invocation receipts in one atomic unit row."""
     encoded = encode_fact(fact, provenance)?
-    previous = rows_before_seal(current, fact.identity, repairing)?
+    mut previous = rows_before_seal(current, fact.identity, repairing)?
     executable = match executable_member(fact):
         Some(file) => file
         None =>
@@ -502,17 +533,32 @@ def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: 
     if len(previous) == 0:
         return Ok(encoded)
     mut by_digest: dict[str, UnitVariant] = {}
-    for variant in previous:
+    for index in range(len(previous)):
+        variant = previous[index]
         if let Some(retained) = executable_member(variant.fact):
             if retained.path != executable.path or variant.fact.kind != fact.kind or variant.fact.name != fact.name:
                 return Err("an existing executable payload names a different unit layout")
-            if len(previous) > 1 and retained.digest == executable.digest:
-                if not same_variant_members(variant.fact, fact):
+            if retained.digest == executable.digest:
+                keep = len(previous) > 1 or len(variant.receipts) > 0
+                if same_variant_members(variant.fact, fact):
+                    if let Some(digest) = new_invocation_receipt(variant, fact):
+                        previous[index].receipts = sorted(variant.receipts + [digest])
+                        return encode_unit_variants(previous)
+                    if keep:
+                        return encode_unit_variants(previous)
+                elif keep:
                     return Err(f"executable {retained.digest} names different unit payload members")
-                return encode_unit_variants(previous)
             by_digest[retained.digest] = variant
     by_digest[executable.digest] = UnitVariant(fact=fact, encoded=encoded)
     return encode_unit_variants([by_digest[digest] for digest in sorted([key for key in by_digest.keys()])])
+
+
+def new_invocation_receipt(variant: Borrowed[UnitVariant], fact: Borrowed[Fact]) -> Option[str]:
+    """Return additional receipt evidence only when this variant does not already retain those bytes."""
+    if let Some(digest) = macro_invocation_receipt(fact):
+        if Some(digest) != macro_invocation_receipt(variant.fact) and digest not in variant.receipts:
+            return Some(digest)
+    return None
 
 
 def rows_before_seal(current: Snapshot, identity: str, repairing: bool) -> Result[list[UnitVariant], str]:
@@ -532,12 +578,14 @@ def rows_before_seal(current: Snapshot, identity: str, repairing: bool) -> Resul
 
 
 def same_variant_members(first: Fact, second: Fact) -> bool:
-    """Require the same frozen executable's members and reachability on republication."""
+    """Compare frozen members and reachability, allowing only the invocation receipt's bytes to differ."""
     if len(first.files) != len(second.files) or sorted(first.reaches) != sorted(second.reaches):
         return false
     for index in range(len(first.files)):
         left = first.files[index]
         right = second.files[index]
+        if left.path == macro_receipt_name() and left.path == right.path and not left.program and not right.program:
+            continue
         if (
             left.path != right.path
             or left.digest != right.digest
@@ -548,13 +596,12 @@ def same_variant_members(first: Fact, second: Fact) -> bool:
     return true
 
 
-def stored_file(staged: Path, relative: str, digest: str) -> Result[FactFile, str]:
-    """Describe one staged file stored under `digest`."""
+def staged_file(staged: Path, relative: str) -> Result[FactFile, str]:
+    """Describe one staged file before it moves into the store, which names its content."""
     path = staged.joinpath(relative)
     info = metadata(path.0).map_err((error) => f"{path.0}: {error}")?
-    verified[digest] = ""
     program = int(info.permissions().mode()) // 64 % 2 == 1
-    return Ok(FactFile(path=relative, digest=digest, size=int(info.len()), program=program))
+    return Ok(FactFile(path=relative, digest="", size=int(info.len()), program=program))
 
 
 def staged_files(directory: Path, prefix: str) -> Result[list[str], str]:
@@ -609,6 +656,19 @@ pub def lookup(store: Path, name: str) -> Result[Option[str], str]:
                 (detail) => failure(StoreFailure.Integrity, key, detail).message(),
             )?
             return Ok(Some(identity))
+
+
+pub def select_stored(store: Path, name: str, identity: str) -> Result[None, str]:
+    """Make a stored unit the latest result of its name, without writing the unit again. The caller holds its claim."""
+    if lookup(store, name)? == Some(identity):
+        return Ok(None)
+    current = snapshot(store).map_err(store_failure)?
+    selection = name_key(name)
+    transaction = put(begin(current), selection, encode_binding(selection, identity)?)
+    published = commit_group_receipt([transaction]).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
+    return Ok(None)
 
 
 # ---- Views ----
@@ -745,8 +805,8 @@ pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact],
 
 def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> Result[Path, str]:
     """Complete immutable filename bindings under a claim before returning the library to any consumer."""
-    held = claim(store, f"library-layout/{layout}")?
-    selected = store.joinpath("libraries").joinpath(layout)
+    held = claim(store, layout_claim(layout))?
+    selected = layout_directory(store, layout)
     make_directory(selected)?
     for file in fact.files:
         if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):
@@ -869,11 +929,11 @@ def verify_record(store: Path, key: str, value: bytes) -> list[str]:
     for variant in variants:
         if record_key(variant.fact.identity) != key:
             return [failure(StoreFailure.Integrity, key, "unit names another identity").message()]
-        for file in variant.fact.files:
-            if file.digest not in checked and not payload_intact(store, file.digest):
-                path = payload_path(store, file.digest)
+        for digest in [file.digest for file in variant.fact.files] + variant.receipts:
+            if digest not in checked and not payload_intact(store, digest):
+                path = payload_path(store, digest)
                 damaged.append(failure(StoreFailure.Integrity, path.0, "unit payload is damaged").message())
-            checked.add(file.digest)
+            checked.add(digest)
     return damaged
 
 
@@ -923,11 +983,25 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
             return Ok(1)
         return Ok(0)
     collected = collect(store, request, installed)?
+    retained_manifests, retired_files = collect_manifest_cache(home()?.0)?
+    trace(f"bakery: manifest cache kept {retained_manifests} paths, retired {retired_files} files")
     if retire_export_views()?:
         trace("bakery: removed the retired export views under cache/codegraph-exports")
     println(
-        f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, " + f"cleared {collected.staging_cleared} staging directories, reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads ({collected.bytes_reclaimed} bytes)",
+        f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, "
+        + f"cleared {collected.staging_cleared} staging directories ({collected.staging_bytes} bytes), "
+        + f"reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
+        + f"({collected.bytes_reclaimed} bytes)",
     )
+    inputs = collected.link_inputs
+    println(
+        f"superseded {collected.tests_superseded} test slots, segments held {collected.segment_bytes} bytes "
+        + f"({collected.live_segment_bytes} live), compacted {collected.compacted_frames} frames into "
+        + f"{collected.compacted_segments} segments ({collected.compacted_segment_bytes} bytes), "
+        + f"kept {inputs.kept} link inputs and removed {inputs.removed} ({inputs.bytes} bytes)",
+    )
+    if inputs.deferred != "":
+        println(f"kept every link input: {inputs.deferred}")
     return Ok(0)
 
 
@@ -1006,6 +1080,10 @@ def preserve_unit_damage(store: Path, identity: str, view: Snapshot) -> Result[b
                             if file.digest not in damaged and not payload_current(store, file):
                                 quarantine_payload(store, file.digest).map_err(store_failure)?
                                 damaged.add(file.digest)
+                        for digest in variant.receipts:
+                            if digest not in damaged and not payload_intact(store, digest):
+                                quarantine_payload(store, digest).map_err(store_failure)?
+                                damaged.add(digest)
                     return Ok(len(damaged) > 0)
                 Lookup.Deleted => return Ok(false)
                 Lookup.Absent => return Ok(false)

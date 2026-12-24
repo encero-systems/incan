@@ -1,0 +1,1279 @@
+//! Exercise a unit's checked bodies through the stock MIR boundary in the driver's native query harness.
+
+use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
+use super::{NativeBodySource, PlanReader, checked_frames::CheckedNativeInputs};
+use crate::frontend::checked_module_archive::CheckedModuleArchive;
+use crate::native_declarations::{
+    CallableHeader, DeclarationIndexes, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations,
+};
+use crate::native_requirements::NativeRequirements;
+use incan_driver::unit::UnitKind;
+use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
+use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
+use incan_frontend::{lexer, parser, typechecker::TypeChecker};
+use incan_lowering::{
+    AuthoredModule, BodyCustody, BodyReaders, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
+    NamespaceBodyDemand, NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions,
+    PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables, SourceInputs, UnitPlanning, namespace_nominal_frames,
+    reference_contract, unit_plan,
+};
+use incan_mir_plan_native::{ListLeaf, Plan, PlanType, PositionedFunction, list_leaf_type, source_span};
+use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
+use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
+use rustc_hir::def::DefKind;
+use rustc_interface::interface;
+use rustc_middle::ty::TyCtxt;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex, Weak};
+
+#[path = "active_plan_checked_edits_tests.rs"]
+mod edits;
+
+#[path = "active_plan_checked_entry_tests.rs"]
+mod entry_tests;
+
+#[path = "active_plan_checked_header_tests.rs"]
+mod header_tests;
+
+const OWNERS: [&str; 3] = ["zeta", "__incan_async_body_alpha", "alpha"];
+const SOURCE: &str = "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\nasync def alpha() -> Option[int]:\n    return Some(23)\n";
+const FRESH_FIXTURE: &str = "INCAN_CHECKED_MIR_TEST_FIXTURE";
+/// A fixture with this directory, which names its producer, keeps its frame headers there between native processes.
+const NATIVE_STATE: &str = "native";
+
+#[path = "active_plan_checked_runtime_layout_tests.rs"]
+mod runtime_layout_tests;
+
+#[path = "active_plan_checked_session_tests.rs"]
+mod session_tests;
+
+#[path = "active_plan_checked_program_tests.rs"]
+mod program_tests;
+
+#[path = "active_plan_checked_roster_programs.rs"]
+mod roster_programs;
+
+#[path = "active_plan_checked_lent_reads_tests.rs"]
+mod lent_reads;
+
+#[path = "active_plan_checked_library_layouts.rs"]
+mod library_layouts;
+
+#[path = "active_plan_checked_role_tests.rs"]
+mod role_tests;
+
+#[path = "active_plan_checked_inherited_tests.rs"]
+mod inherited_tests;
+
+/// One checked role of one owner.
+type CheckedOwner = (CheckedBodyRole, CompilerNodeId);
+
+/// Observe the statements that the unit's own bodies lend. Weak references leave ownership with the reader, and prove
+/// that a repeated instance demand reads the same template.
+#[derive(Debug)]
+struct ObservedBodies {
+    source: Arc<ResidentExecutables>,
+    opened: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
+}
+
+impl NamespaceExecutableSource for ObservedBodies {
+    /// Route the exact checked role to the unit's own bodies.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        self.source.includes(frame, role)
+    }
+
+    /// Lend the same identity as the unit's own bodies.
+    fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        self.source.identity(body)
+    }
+
+    /// Lend the same identity of an initializer or callable as the unit's own bodies.
+    fn identity_for_role<'a>(
+        &'a self,
+        body: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        self.source.identity_for_role(body, role)
+    }
+
+    /// Count the readers where the unit does.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.source.count_readers(frame, role, readers)
+    }
+
+    /// Register the statements of the demanded frame while its executable is still owned. Each owner is opened once:
+    /// the source refuses a demand past the readers that the unit counted, and lends every earlier one the statements
+    /// that it lent for the first.
+    fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
+        let body = self.source.demand(frame, demand)?;
+        let owner = (demand.role(), body.direct_call_id.clone());
+        let mut opened = self.opened.lock().map_err(|why| why.to_string())?;
+        if let Some(first) = opened.get(&owner) {
+            let lent = first.upgrade().is_some_and(|block| Arc::ptr_eq(&block, &body.block));
+            if !lent {
+                return Err("fixture opened a checked owner twice".into());
+            }
+            return Ok(body);
+        }
+        opened.insert(owner, Arc::downgrade(&body.block));
+        Ok(body)
+    }
+
+    /// Release the shared templates where the unit does.
+    fn release_templates(&self) -> Result<(), String> {
+        self.source.release_templates()
+    }
+
+    /// Lend the original checked declaration's separate default.
+    fn source_default<'a>(&'a self, body: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
+        self.source.source_default(body, slot)
+    }
+}
+
+impl ObservedBodies {
+    /// Count the executables opened so far, each exactly once and none of them still held.
+    fn opened(&self) -> Result<usize, String> {
+        let opened = self.opened.lock().map_err(|why| why.to_string())?;
+        if opened.values().any(|block| block.upgrade().is_some()) {
+            return Err("fixture still holds an executable it lowered".into());
+        }
+        Ok(opened.len())
+    }
+}
+
+/// One fixture activation whose frames all lowered when they were declared, before rustc enters the provider.
+struct CheckedFrames {
+    native: NativeBodies,
+    /// How many of the plan's enums the source declares.
+    source_enums: i64,
+    executables: Arc<ObservedBodies>,
+    local_types: Vec<Option<Vec<PlanType>>>,
+    requested: Mutex<Vec<usize>>,
+}
+
+impl CheckedFrames {
+    /// Request a product directly when a fixture compares checked frame bytes without opening a native session.
+    fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, String> {
+        let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+        self.claim(position, &DeclarationInputs::from_plan(plan, &indexes))
+    }
+}
+
+impl NativeBodySource for CheckedFrames {
+    /// Lend the same checked identity as the native provider.
+    fn checked_input(&self, position: usize) -> Result<Option<&str>, String> {
+        self.native.checked_input(position)
+    }
+
+    /// Observe the requested order and declared locals after the native provider releases the selected checked body.
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        let function = self.native.claim(position, declarations)?;
+        if let Some(types) = &self.local_types[position] {
+            assert!(function.locals.len() >= types.len());
+            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
+        }
+        self.requested.lock().map_err(|why| why.to_string())?.push(position);
+        Ok(function)
+    }
+}
+
+/// Compare a frame's native storage with the types its declaration gave the same slots. Only a loop's site changes a
+/// declared carrier: a declaration types a builtin loop's cursor as a shared reference to its iterable, and its item as
+/// the element, before the body opens.
+fn check_declared_storage<'a>(name: &str, declared: &[PlanType], native: impl Iterator<Item = &'a PlanType> + Clone) {
+    let changed = declared
+        .iter()
+        .zip(native.clone())
+        .filter_map(|(declared, native)| match (declared, native) {
+            (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(..)) => Some(cursor_element(leaf, *depth)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (slot, (declared, native)) in declared.iter().zip(native).enumerate() {
+        if !settles_cursor(declared, native) && !settles_changed_item(declared, native, &changed) {
+            assert_eq!(native, declared, "native storage at {name} slot {slot}");
+        }
+    }
+}
+
+/// Whether lowering settled a loop's cursor where the loop starts: as a lent list input's own slice, as the exclusive
+/// list of a loop that changes its items in place, or as the characters a text loop draws. Each holds the declared
+/// carrier's own elements, so the native roots read from the declaration still cover it.
+fn settles_cursor(declared: &PlanType, native: &PlanType) -> bool {
+    match (declared, native) {
+        (PlanType::ListRef(leaf, depth), PlanType::SliceRef(elements)) => *elements == [cursor_element(leaf, *depth)],
+        (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(held, held_depth)) => leaf == held && depth == held_depth,
+        (PlanType::StringRef, PlanType::List(ListLeaf::Str, 1)) => true,
+        _ => false,
+    }
+}
+
+/// Whether lowering settled a loop's item as the exclusive reference to its own declared type, in a frame whose loop
+/// changes the items of a list of that type.
+fn settles_changed_item(declared: &PlanType, native: &PlanType, changed: &[PlanType]) -> bool {
+    changed.contains(declared) && reference_contract(native) == Ok((declared.clone(), true))
+}
+
+/// The element a cursor over a list of this layout visits.
+fn cursor_element(leaf: &ListLeaf, depth: i64) -> PlanType {
+    match depth {
+        1 => list_leaf_type(leaf),
+        _ => PlanType::List(leaf.clone(), depth - 1),
+    }
+}
+
+/// Produce the fixture's single checked namespace before either executable reader starts.
+fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    check_fixture_for(source, None)
+}
+
+/// Check a fixture under the selected authored package when it publishes a library.
+fn check_fixture_for(source: &str, library: Option<&str>) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    check_fixture_in(source, library, vec!["lease".into()])
+}
+
+/// Check a synthetic authored source in the canonical module that owns its declared runtime carrier.
+fn check_fixture_in(
+    source: &str,
+    library: Option<&str>,
+    owner: Vec<String>,
+) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    let loaves = super::super::fixture_prelude::selected()?;
+    checker.set_loaves(loaves.clone());
+    checker.set_current_module_path(Some(owner.clone()));
+    checker.set_current_package_identity(library.map(str::to_owned));
+    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    let providers = ProviderOperationCatalog::new();
+    let mut module = build_body_ir_module(
+        &parsed,
+        &owner,
+        checker.type_info(),
+        &BodyIrContext {
+            modules: ContextModules::default(),
+            provider_operations: &providers,
+            registry_package: None,
+            library_package: library,
+            include_inline_tests: false,
+            stored_callable_contracts: None,
+        },
+    );
+    module.string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
+        [&parsed],
+        &loaves,
+        &std::collections::BTreeSet::new(),
+    )
+    .ok_or("unsupported fixture string conversion contract identity")?;
+    Ok(module)
+}
+
+/// Admit the bodies of a fixture's module as its unit does, before `layouts` leave the fixture. The fixture publishes
+/// no Loaf, so its custody is lowering's unless it prepares the same layouts twice.
+fn admit_fixture(
+    layouts: &mut RecordedLayouts,
+    module: &mut BodyIrModule,
+    source: &str,
+    custody: BodyCustody,
+) -> Result<Arc<ResidentExecutables>, String> {
+    let authored = AuthoredModule {
+        module,
+        source,
+        keep_resident: false,
+        retained_meanings: None,
+        native_meanings: None,
+    };
+    layouts
+        .admit_authored_modules([authored], custody)?
+        .ok_or_else(|| "checked fixture has no body to admit".into())
+}
+
+/// Check the fixture once and issue its selected declaration records and checked bodies.
+fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
+    issue_fixture_module(directory, source, check_fixture(source)?)
+}
+
+/// Issue the same native preparation records for program and library fixtures.
+fn issue_fixture_module(
+    directory: &Path,
+    source: &str,
+    module: BodyIrModule,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module))?;
+    let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
+    std::fs::write(directory.join("lease.incn"), source)?;
+    std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;
+    Ok(())
+}
+
+/// Choose producer bindings from the checked storage declarations without opening the checked rows.
+fn fixture_static_exports(
+    kind: &str,
+    module: &BodyIrModule,
+) -> Arc<BTreeMap<incan_semantics_core::CanonicalSymbolId, incan_semantics_core::body_ir::LinkedStaticAccessors>> {
+    use incan_semantics_core::body_ir::LinkedStaticAccessors;
+
+    if kind != "library" {
+        return Arc::default();
+    }
+    Arc::new(
+        module
+            .static_declarations
+            .iter()
+            .filter_map(|declaration| {
+                LinkedStaticAccessors::for_declaration(declaration)
+                    .map(|accessors| (declaration.canonical.clone(), accessors))
+            })
+            .collect(),
+    )
+}
+
+/// Bind the fixture's checked declarations and a role reader that observes who holds a body.
+fn fixture_layouts(
+    directory: &Path,
+    source: &str,
+) -> Result<(Vec<BodyIrModule>, Arc<RecordedLayouts>, Arc<ObservedBodies>), Box<dyn std::error::Error>> {
+    let receipt: CheckedModuleArchive = postcard::from_bytes(&std::fs::read(directory.join("receipt"))?)?;
+    let (mut module, nominal) = receipt.open(directory)?;
+    let mut layouts = RecordedLayouts::default();
+    let mut modules = super::super::fixture_prelude::native_modules(&module);
+    for native in &modules {
+        let nominal = namespace_nominal_frames(native);
+        layouts.record_plan_frames(native.module_id.path(), Vec::new(), nominal, "test".into())?;
+    }
+    layouts.record_plan_frames(module.module_id.path(), Vec::new(), nominal, "test".into())?;
+    let observed = Arc::new(ObservedBodies {
+        source: admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?,
+        opened: Mutex::default(),
+    });
+    layouts.supply_authored(observed.clone());
+    modules.push(module);
+    Ok((modules, Arc::new(layouts), observed))
+}
+
+/// Prepare the selected native roster before the fixture requests an executable, and count its source enums.
+fn fixture_native_inputs(
+    directory: &Path,
+    kind: &str,
+    tests: &[&str],
+) -> Result<(CheckedNativeInputs, Arc<ObservedBodies>, i64), Box<dyn std::error::Error>> {
+    let file = directory.join("lease.incn");
+    let source = std::fs::read_to_string(&file)?;
+    let (modules, layouts, executables) = fixture_layouts(directory, &source)?;
+    let entry = modules
+        .len()
+        .checked_sub(1)
+        .ok_or("checked fixture has no source module")?;
+    let file = file.to_str().ok_or("invalid checked fixture path")?;
+    let mut files = modules
+        .iter()
+        .map(|module| module.module_id.path().to_owned())
+        .collect::<Vec<_>>();
+    files[entry] = file.to_owned();
+    let mut sources = vec![String::new(); modules.len()];
+    sources[entry] = source;
+    let state = Some(directory.join(NATIVE_STATE)).filter(|state| state.is_dir());
+    let inputs = SourceInputs {
+        files,
+        scalar_products: state.as_ref().map(|state| state.to_string_lossy().into_owned()),
+        record_report: state
+            .as_ref()
+            .map(|state| state.join("reports").to_string_lossy().into_owned()),
+        recorded_layouts: layouts,
+        linked_static_exports: fixture_static_exports(kind, &modules[entry]),
+        tests: tests.iter().map(|name| (*name).to_owned()).collect(),
+        ..Default::default()
+    };
+    let stores = NativeFrameStores {
+        incremental: state,
+        ..Default::default()
+    };
+    let attempt =
+        PreparedOrdinaryFrames::start_borrowed(&modules, inputs, &sources, stores, i64::try_from(entry)?, kind)?;
+    let CheckedDeclarationAttempt::Ready(ready) = attempt else {
+        return Err("checked fixture asked for a runtime module".into());
+    };
+    let (pending, tables) = *ready;
+    let source_enums = tables.source_enums;
+    let inputs = CheckedNativeInputs::prepare(pending, tables, None, source_span(file, 1, 1))?
+        .ok_or("checked fixture has no program entry")?;
+    Ok((inputs, executables, source_enums))
+}
+
+/// Reopen the same checked owners and layouts and observe which executables the native reader claims.
+fn prepare_frames(
+    directory: &Path,
+    kind: &str,
+    tests: &[&str],
+) -> Result<(Plan, Vec<CallableHeader>, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
+    let (inputs, executables, source_enums) = fixture_native_inputs(directory, kind, tests)?;
+    let CheckedNativeInputs {
+        declarations: plan,
+        callables,
+        locals: local_types,
+        bodies: native,
+    } = inputs;
+    let encoded = postcard::to_allocvec(&callables)?;
+    Ok((
+        plan,
+        postcard::from_bytes(&encoded)?,
+        Arc::new(CheckedFrames {
+            native,
+            source_enums,
+            executables,
+            local_types,
+            requested: Mutex::new(Vec::new()),
+        }),
+    ))
+}
+
+/// Request the declared fixture owners in a controlled order after the normal callbacks finish expansion.
+struct CheckedQueries {
+    native: Callbacks,
+    checked: Arc<CheckedFrames>,
+    order: [usize; 2],
+}
+
+impl RustcCallbacks for CheckedQueries {
+    /// Install the actual MIR provider and active declaration lease.
+    fn config(&mut self, config: &mut interface::Config) {
+        self.native.config(config);
+    }
+
+    /// Inject native declarations without opening the checked source.
+    fn after_crate_root_parsing(
+        &mut self,
+        compiler: &interface::Compiler,
+        krate: &mut rustc_ast::Crate,
+    ) -> Compilation {
+        self.native.after_crate_root_parsing(compiler, krate)
+    }
+
+    /// Ensure each independent owner remains unclaimed until rustc requests that owner's MIR.
+    fn after_expansion(&mut self, compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        let outcome = self.native.after_expansion(compiler, tcx);
+        let reader = active_plan().unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
+        for (requested, position) in self.order.into_iter().enumerate() {
+            {
+                let observed = self
+                    .checked
+                    .requested
+                    .lock()
+                    .unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
+                assert_eq!(&*observed, &self.order[..requested]);
+            }
+            let owner = reader
+                .item(tcx, OWNERS[position])
+                .and_then(|owner| owner.as_local())
+                .unwrap_or_else(|| tcx.dcx().fatal("ordinary checked fixture owner is not declared"));
+            let body = if position == 1 {
+                tcx.hir_body_owners()
+                    .find(|candidate| {
+                        tcx.def_kind(*candidate) == DefKind::Closure
+                            && tcx.parent(candidate.to_def_id()).as_local() == Some(owner)
+                    })
+                    .unwrap_or_else(|| tcx.dcx().fatal("async evaluator coroutine is not declared"))
+            } else {
+                owner
+            };
+            let _ = tcx.mir_built(body);
+            let opened = self
+                .checked
+                .executables
+                .opened()
+                .unwrap_or_else(|why| tcx.dcx().fatal(why));
+            assert_eq!(opened, self.order.len(), "a claim opened an executable again");
+        }
+        let boxed = reader
+            .item(tcx, OWNERS[2])
+            .and_then(|owner| owner.as_local())
+            .unwrap_or_else(|| tcx.dcx().fatal("async export constructor is not declared"));
+        let _ = tcx.mir_built(boxed);
+        let observed = self
+            .checked
+            .requested
+            .lock()
+            .unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
+        assert_eq!(&*observed, &self.order);
+        outcome
+    }
+}
+
+/// Prepare the native session's declarations and tracked inputs from a sealed checked fixture.
+fn checked_fixture_callbacks(directory: &Path) -> Result<(Callbacks, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
+    let (plan, declarations, checked) = prepare_frames(directory, "library", &[])?;
+    let mut requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        |name| declarations.iter().find(|header| header.name == name).map(Into::into),
+        declarations
+            .iter()
+            .zip(&checked.local_types)
+            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
+    );
+    let indexes = crate::native_declarations::DeclarationIndexes::for_names(
+        declarations.iter().map(|header| header.name.as_str()),
+        &plan.externals,
+    );
+    let mut reader = PlanReader::for_checked_unit(
+        Arc::new(plan),
+        declarations.into(),
+        Arc::new(indexes),
+        checked.clone(),
+        Arc::new(std::mem::take(&mut requirements.injected_bodies)),
+        UnitKind::Library,
+        None,
+        None,
+        false,
+    )?;
+    reader.issue_query_inputs()?;
+    let callbacks = Callbacks {
+        features: Vec::new(),
+        library_facades: Default::default(),
+        search: Vec::new(),
+        shared: Vec::new(),
+        development: false,
+        loaded: Vec::new(),
+        timing: crate::native_timing::Timing::requested(),
+        rustc_started: std::time::Instant::now(),
+        codegen_started: None,
+        completed_objects: None,
+        partition: false,
+        reader: Some(Arc::new(reader)),
+        requirements: Arc::new(requirements),
+        plan_report: None,
+        external_verification: external_verification::VerifiedExternals::empty(),
+        macro_selection: None,
+        deferred: None,
+        native_trace: None,
+    };
+    Ok((callbacks, checked))
+}
+
+/// Compile the checked receipt using the actual rustc query provider and return the product for comparison.
+fn checked_fixture_archive(
+    directory: &Path,
+    output: &Path,
+    order: [usize; 2],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let _compilation = COMPILATION.lock().map_err(|why| why.to_string())?;
+    let identity = crate::identity::verify_loaded_test_sysroot()?;
+    let args = compilation_arguments(
+        "checked_queries",
+        output,
+        &identity,
+        UnitKind::Library,
+        false,
+        &[],
+        "2024",
+        super::super::SYNTHETIC_SOURCE_NAME,
+    );
+    let (native, checked) = checked_fixture_callbacks(directory)?;
+    assert_eq!(checked.source_enums, 1, "fixture has no declared enum prefix");
+    let reader = native.reader.as_ref().ok_or("fixture has no native reader")?;
+    assert!(reader.query_owners.iter().map(|owner| owner.name.as_str()).eq(OWNERS));
+    let mut callbacks = CheckedQueries { native, checked, order };
+    rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
+        .map_err(|_| "native checked body demand test failed")?;
+    Ok(std::fs::read(output)?)
+}
+
+/// Prove one checked receipt serves either request order and a fresh rustc process without checking again.
+#[test]
+fn native_checked_frames_can_lower_at_mir_built() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(directory) = std::env::var_os(FRESH_FIXTURE) {
+        let directory = Path::new(&directory);
+        checked_fixture_archive(directory, &directory.join("fresh/libchecked_queries.rlib"), [1, 0])?;
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, SOURCE)?;
+    let output = directory.join("libchecked_queries.rlib");
+    let first = checked_fixture_archive(directory, &output, [0, 1])?;
+    let reverse = checked_fixture_archive(directory, &output, [1, 0])?;
+    assert!(
+        first == reverse,
+        "request order changed the checked fixture's rlib bytes"
+    );
+    std::fs::create_dir(directory.join("fresh"))?;
+    let child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "adapter::active_plan::checked_source_tests::native_checked_frames_can_lower_at_mir_built",
+            "--nocapture",
+        ])
+        .env(FRESH_FIXTURE, directory)
+        .output()?;
+    assert!(
+        child.status.success(),
+        "fresh checked fixture refused\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let fresh = std::fs::read(directory.join("fresh/libchecked_queries.rlib"))?;
+    assert!(
+        first == fresh,
+        "fresh placement changed the checked fixture's rlib bytes"
+    );
+    compare_checked_refusal()
+}
+
+/// A unit that can't lower one of its frames gives the ordinary refusal of the first one while it is declared, so
+/// rustc never requests an owner.
+fn compare_checked_refusal() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::body_ir::StatementKind;
+
+    let source = "pub def first() -> int:\n    return 17\n\npub def second() -> int:\n    return 23\n";
+    let directory = tempfile::tempdir()?;
+    let mut module = check_fixture_for(source, Some("proof"))?;
+    for frame in &mut module.bodies {
+        let statement = Arc::make_mut(&mut frame.block)
+            .stmts
+            .first_mut()
+            .ok_or("fixture has no executable statement")?;
+        statement.kind = StatementKind::Unsupported {
+            description: format!("fixture refusal in {}", frame.name),
+        };
+    }
+    let ordinary = eager_fixture_plan_for(directory.path(), source, "library", &[], module.clone())
+        .err()
+        .ok_or("ordinary lowering did not refuse the fixture")?;
+    assert!(ordinary.to_string().contains("fixture refusal in first"));
+    issue_fixture_module(directory.path(), source, module)?;
+    let refusal = fixture_native_inputs(directory.path(), "library", &[])
+        .err()
+        .ok_or("a declaration lowered the refused fixture")?;
+    assert_eq!(refusal.to_string(), ordinary.to_string());
+    Ok(())
+}
+
+/// A loop that changes a list's items in place settles its cursor and its item as exclusive references, which the
+/// lowered frame's storage check admits against its declaration. Another element, a shared reference in place of the
+/// exclusive one, and an exclusive item outside such a loop are still storage mismatches.
+#[test]
+fn a_loop_settles_only_its_own_list_storage() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "model Entry:\n    pub rank: int\n\n",
+        "pub def raised(mut entries: list[Entry], mut rows: list[list[int]]) -> None:\n",
+        "    for entry in entries:\n",
+        "        entry.rank = entry.rank + 1\n",
+        "    for row in rows:\n",
+        "        row.append(9)\n",
+    );
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), source)?;
+    let (tables, headers, checked) = prepare_frames(directory.path(), "library", &[])?;
+    let position = headers
+        .iter()
+        .position(|header| header.name == "raised")
+        .ok_or("fixture has no in-place loop")?;
+    let raised = checked.claim_from(position, &tables)?;
+    let declared = checked.local_types[position]
+        .as_deref()
+        .ok_or("in-place loop has no declared storage")?;
+    check_declared_storage("raised", declared, raised.locals.iter().map(|local| &local.ty));
+    let holds = |settled: fn(&PlanType) -> bool| raised.locals.iter().any(|local| settled(&local.ty));
+    assert!(holds(|ty| matches!(ty, PlanType::ModelMutRef(..))));
+    assert!(holds(|ty| *ty == PlanType::ListMutRef(ListLeaf::Int, 1)));
+
+    let entry = || PlanType::Model(0, "Entry".into());
+    let entries = || PlanType::ListRef(ListLeaf::Model(0, "Entry".into()), 1);
+    assert!(!settles_cursor(&entries(), &PlanType::SliceRef(vec![PlanType::Int])));
+    assert!(!settles_cursor(&entries(), &PlanType::ListMutRef(ListLeaf::Int, 1)));
+    let exclusive = PlanType::ModelMutRef(0, "Entry".into());
+    assert!(settles_changed_item(&entry(), &exclusive, &[entry()]));
+    assert!(!settles_changed_item(&entry(), &exclusive, &[]));
+    assert!(!settles_changed_item(&PlanType::Int, &exclusive, &[PlanType::Int]));
+    assert!(!settles_changed_item(
+        &entry(),
+        &PlanType::ModelRef(0, "Entry".into()),
+        &[entry()]
+    ));
+    Ok(())
+}
+
+/// Compare an independently selected generator wrapper to the eager ABI and byte product before demanding its producer.
+#[test]
+fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Result<(), Box<dyn std::error::Error>> {
+    let source =
+        "def numbers(value: int) -> Generator[int]:\n    for item in [value, value + 1]:\n        yield item\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
+    assert!(
+        headers
+            .iter()
+            .map(|frame| frame.name.as_str())
+            .eq(["__incan_generator_producer_numbers", "numbers"])
+    );
+    let declarations = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&tables),
+        |name| headers.iter().find(|header| header.name == name).map(Into::into),
+        headers
+            .iter()
+            .zip(&checked.local_types)
+            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
+    );
+    let old_declarations = NativeRequirements::from_plan(&eager);
+    let spawn = declarations
+        .injected_bodies
+        .get("numbers")
+        .and_then(|frame| frame.generator.as_ref());
+    let prior = old_declarations
+        .injected_bodies
+        .get("numbers")
+        .and_then(|frame| frame.generator.as_ref());
+    assert!(spawn.is_some() && spawn == prior);
+
+    let wrapper = checked.claim_from(1, &tables)?;
+    assert!(headers[1].matches(&wrapper));
+    assert_eq!(
+        postcard::to_allocvec(&**wrapper)?,
+        postcard::to_allocvec(&*eager.functions[1])?,
+    );
+    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1]);
+    assert!(
+        checked.checked_input(0)?.is_some(),
+        "generator producer's checked frame was consumed by its wrapper"
+    );
+    let producer = checked.claim_from(0, &tables)?;
+    let carried = checked.local_types[0]
+        .as_deref()
+        .ok_or("missing generator local declarations")?;
+    assert!(
+        carried
+            .iter()
+            .any(|ty| matches!(ty, PlanType::ListRef(..) | PlanType::ListIntoIter(..)))
+    );
+    assert!(
+        producer
+            .locals
+            .iter()
+            .take(carried.len())
+            .map(|local| &local.ty)
+            .eq(carried)
+    );
+    assert_eq!(
+        postcard::to_allocvec(&**producer)?,
+        postcard::to_allocvec(&*eager.functions[0])?
+    );
+    Ok(())
+}
+
+/// Demand a generated process entry before the checked integer evaluator, without changing either product.
+#[test]
+fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def main() -> int:\n    return 17\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "program", &[])?;
+    let eager = eager_fixture_plan(directory, source, "program", &[])?;
+    assert_eq!(tables.programs, eager.programs);
+    assert!(
+        tables.externals == eager.externals,
+        "checked prologue changed the native runtime declarations"
+    );
+    assert!(
+        headers
+            .iter()
+            .map(|frame| frame.name.as_str())
+            .eq(["__incan_integer_main", "main"])
+    );
+    let wrapper = checked.claim_from(1, &tables)?;
+    assert!(headers[1].matches(&wrapper));
+    assert_eq!(
+        postcard::to_allocvec(&**wrapper)?,
+        postcard::to_allocvec(&*eager.functions[1])?
+    );
+    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1]);
+    assert!(checked.checked_input(0)?.is_some());
+
+    let evaluator = checked.claim_from(0, &tables)?;
+    assert_eq!(
+        postcard::to_allocvec(&**evaluator)?,
+        postcard::to_allocvec(&*eager.functions[0])?
+    );
+    Ok(())
+}
+
+/// Inject boxed closure callbacks from checked capture declarations without any Plan block input.
+#[test]
+fn declared_closure_constructors_supply_the_native_callback_abi() -> Result<(), Box<dyn std::error::Error>> {
+    let span = source_span("closed.incn", 3, 5);
+    let shared = ClosureConstructor::new(
+        "shared",
+        "shared_body",
+        &[PlanType::Int],
+        &[PlanType::Int],
+        false,
+        &span,
+        false,
+        false,
+        false,
+    );
+    let exclusive = ClosureConstructor::new(
+        "exclusive",
+        "exclusive_body",
+        &[PlanType::ModelMutRef(0, "State".into())],
+        &[PlanType::Unit],
+        false,
+        &span,
+        false,
+        false,
+        true,
+    );
+    let declarations = [
+        CallableHeader::try_from((shared.signature(), 0))?,
+        CallableHeader::try_from((exclusive.signature(), 0))?,
+    ];
+    let plan = Plan::new(
+        Vec::new(),
+        Vec::new(),
+        vec![shared.lower(), exclusive.lower()],
+        Vec::new(),
+        span,
+    );
+    let check = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        |name| declarations.iter().find(|header| header.name == name).map(Into::into),
+        declarations
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, None)),
+    );
+    assert!(check.injected_bodies.values().all(|body| body.closure.is_some()));
+    assert_eq!(check.injected_bodies.len(), declarations.len());
+    assert_eq!(
+        postcard::to_allocvec(&check)?,
+        postcard::to_allocvec(&NativeRequirements::from_plan(&plan))?
+    );
+    Ok(())
+}
+
+/// Keep callback identities when an unrelated branch allocates more checked locals.
+#[test]
+fn callback_symbols_use_checked_sites_instead_of_local_slots() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def apply(callback: Callable[(int) -> int], value: int) -> int:\n",
+        "    return callback(value)\n\n",
+        "def answer(value: int) -> int:\n",
+        "    if False:\n        pass\n",
+        "    first = apply((item) => item + value, 2)\n",
+        "    return apply((item) => item + first, 3)\n",
+    );
+    let moved_source = source.replace("        pass", "        discarded = 37");
+    let original = check_fixture_for(source, Some("probe"))?;
+    let moved = check_fixture_for(&moved_source, Some("probe"))?;
+    let locals = |module: &BodyIrModule| {
+        module
+            .bodies
+            .iter()
+            .find(|body| body.name == "answer")
+            .map(|body| body.locals.len())
+    };
+    assert!(locals(&moved) > locals(&original));
+    let directory = tempfile::tempdir()?;
+    let original = eager_fixture_plan_for(directory.path(), source, "library", &[], original)?;
+    let moved = eager_fixture_plan_for(directory.path(), &moved_source, "library", &[], moved)?;
+    let callbacks = |plan: &Plan| {
+        plan.functions
+            .iter()
+            .filter_map(|function| {
+                function
+                    .name
+                    .starts_with("__incan_closure_answer")
+                    .then(|| function.name.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = callbacks(&original);
+    assert_eq!(original.len(), 4);
+    assert_eq!(original, callbacks(&moved));
+    Ok(())
+}
+
+/// Build the same checked literal branch for the retained and eager foreign-call oracles.
+fn checked_foreign_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    use incan_semantics_core::IncanPrimitiveType;
+    use incan_semantics_core::body_ir::{
+        ArgumentElement, Block, Callee, CheckedForeignCall, Constant, Operand, Statement, StatementKind,
+        UnsafeAcknowledgment,
+    };
+    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SemanticSourceTargetKind};
+
+    let mut module = check_fixture_for(source, Some("probe"))?;
+    let body = module
+        .bodies
+        .first_mut()
+        .ok_or("missing checked foreign fixture callable")?;
+    let owner = body
+        .canonical
+        .as_ref()
+        .and_then(incan_semantics_core::canonical_module_identity)
+        .ok_or("missing checked foreign fixture module owner")?;
+    let ty = IncanType::Primitive(IncanPrimitiveType::Float);
+    let scope = body.block.scope;
+    let call = |member: &str, position| Statement {
+        kind: StatementKind::Call {
+            callee: Callee::CheckedForeign(Box::new(CheckedForeignCall {
+                binding: CanonicalSymbolId::module_declaration(
+                    vec!["lease".into()],
+                    "Arithmetic",
+                    SemanticSourceTargetKind::Function,
+                    HirSourceSpan::new(0, 3),
+                ),
+                member: member.into(),
+                symbol: member.into(),
+                library: "m".into(),
+                configuration: String::new(),
+                clove: String::new(),
+                framework: false,
+                header: "math.h".into(),
+                parameters: vec![ty.clone()],
+                return_type: ty.clone(),
+            })),
+            args: vec![ArgumentElement::One(Operand::Constant(Constant::Float("3.0".into())))],
+            destination: None,
+            may_panic: false,
+        },
+        span: HirSourceSpan::new(position, position + 1),
+    };
+    let span = HirSourceSpan::new(6, 18);
+    let branch = Statement {
+        kind: StatementKind::If {
+            cond: Operand::Constant(Constant::Bool(false)),
+            then_block: Block {
+                scope,
+                stmts: vec![call("ceil", 10)],
+            },
+            else_block: Some(Block {
+                scope,
+                stmts: vec![call("fabs", 15)],
+            }),
+        },
+        span,
+    };
+    Arc::make_mut(&mut body.block).stmts.insert(
+        0,
+        Statement {
+            kind: StatementKind::UnsafeRegion {
+                acknowledgment: UnsafeAcknowledgment {
+                    receipt: CompilerNodeId::statement_at(&owner, span),
+                    span,
+                    scope,
+                },
+                body: Block {
+                    scope,
+                    stmts: vec![branch],
+                },
+            },
+            span,
+        },
+    );
+    Ok(module)
+}
+
+/// Declare the exact verified foreign call that the frame's own lowering selected.
+#[test]
+fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def answer() -> None:\n    return None\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture_module(directory, source, checked_foreign_fixture(source)?)?;
+    let (plan, headers, checked_frames) = prepare_frames(directory, "library", &[])?;
+    assert_eq!(checked_frames.executables.opened()?, 1);
+    let requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        |name| headers.iter().find(|header| header.name == name).map(Into::into),
+        headers
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, None)),
+    );
+    let [foreign] = requirements.foreign.as_slice() else {
+        return Err("preflight did not retain the single selected foreign call".into());
+    };
+    assert_eq!(foreign.declaration.symbol, "fabs");
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], checked_foreign_fixture(source)?)?;
+    assert_eq!(
+        postcard::to_allocvec(&requirements)?,
+        postcard::to_allocvec(&NativeRequirements::from_plan(&eager))?
+    );
+    let (built, _, _) = fixture_native_inputs(directory, "library", &[])?;
+    let resident = built.into_compilation()?;
+    let receipt = resident.stage(directory)?;
+    let transferred = receipt.open(directory, None)?;
+    let (placed, transferred_headers, transferred_requirements) = transferred.declarations();
+    assert_eq!(
+        postcard::to_allocvec(transferred_requirements)?,
+        postcard::to_allocvec(&requirements)?
+    );
+    let indexes = DeclarationIndexes::for_names(
+        transferred_headers.iter().map(|header| header.name.as_str()),
+        &placed.externals,
+    );
+    let inputs = DeclarationInputs::from_parts(
+        placed,
+        crate::native_declarations::CallableDeclarations::Headers(transferred_headers),
+        &indexes,
+    );
+    let position = transferred_headers
+        .iter()
+        .position(|header| header.name.ends_with("answer"))
+        .ok_or("missing transferred foreign caller")?;
+    let materialized = checked_frames.claim(position, &inputs)?;
+    let expected = eager
+        .functions
+        .iter()
+        .find(|frame| frame.name == materialized.name)
+        .ok_or("missing eager foreign caller")?;
+    assert!(**materialized == **expected);
+    Ok(())
+}
+
+/// Check one pure field-table selection independently of the executable row that later calls the native accessor.
+#[test]
+fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::body_ir::{
+        Block, Callee, Constant, Operand, Statement, StatementKind, TypeMetadataOperation, TypeMetadataTarget,
+    };
+    use incan_semantics_core::{HirSourceSpan, IncanType, SemanticSourceTargetKind};
+
+    let source = "model Entry:\n    value: int\nmodel Other:\n    value: int\nmodel FieldInfo:\n    name: str\ndef inspect_entry() -> None:\n    pass\n";
+    let mut module = check_fixture_in(
+        source,
+        Some(incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF),
+        vec!["primitives".into(), "reflection".into()],
+    )?;
+    let mut selected = None;
+    let mut discarded = None;
+    for model in &module.nominal_declarations {
+        match model.canonical.declaration_name.as_str() {
+            "Entry" => {
+                selected = Some((model.canonical.clone(), model.carrier_name()));
+            }
+            "Other" => {
+                discarded = Some((model.canonical.clone(), model.carrier_name()));
+            }
+            _ => {}
+        }
+    }
+    let body = module
+        .bodies
+        .iter_mut()
+        .find(|body| body.name == "inspect_entry")
+        .ok_or("missing checked field-table caller")?;
+    let operation = |(identity, receiver_type): (CanonicalSymbolId, String), start| Statement {
+        kind: StatementKind::Call {
+            callee: Callee::TypeMetadata(TypeMetadataTarget {
+                member: identity.generated_member("__fields__", SemanticSourceTargetKind::Method),
+                owner: identity,
+                receiver_type: IncanType::Named(receiver_type),
+                operation: TypeMetadataOperation::Fields,
+            }),
+            args: Vec::new(),
+            destination: None,
+            may_panic: false,
+        },
+        span: HirSourceSpan::new(start, start + 1),
+    };
+    let scope = body.block.scope;
+    Arc::make_mut(&mut body.block).stmts.insert(
+        0,
+        Statement {
+            kind: StatementKind::If {
+                cond: Operand::Constant(Constant::Bool(false)),
+                then_block: Block {
+                    scope,
+                    stmts: vec![operation(discarded.ok_or("missing discarded model")?, 5)],
+                },
+                else_block: Some(Block {
+                    scope,
+                    stmts: vec![operation(selected.ok_or("missing selected model")?, 10)],
+                }),
+            },
+            span: HirSourceSpan::new(1, 15),
+        },
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture_module(path, source, module.clone())?;
+    let (plan, mut headers, checked_frames) = prepare_frames(path, "library", &[])?;
+    let requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        |name| headers.iter().find(|header| header.name == name).map(Into::into),
+        headers
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, None)),
+    );
+    let [(owner, carrier)] = requirements.field_metadata.as_slice() else {
+        return Err("preflight must declare one field table for the selected branch".into());
+    };
+    assert_eq!(plan.models[usize::try_from(*owner)?].source_name, "Entry");
+    assert_eq!(plan.models[usize::try_from(*carrier)?].source_name, "FieldInfo");
+    assert_eq!(checked_frames.executables.opened()?, 1);
+    let (position, header) = headers
+        .iter_mut()
+        .enumerate()
+        .find(|(_, header)| !header.native_effects.is_empty())
+        .ok_or("missing native field-table declaration")?;
+    let placed = checked_frames.claim_from(position, &plan)?;
+    header.verify_effects(&placed)?;
+    header.native_effects.clear();
+    let refusal = header.verify_effects(&placed);
+    assert!(matches!(refusal, Err(reason) if reason.contains("undeclared native operation FieldMetadata")));
+    let eager = eager_fixture_plan_for(path, source, "library", &[], module)?;
+    assert_eq!(
+        requirements.field_metadata,
+        NativeRequirements::from_plan(&eager).field_metadata
+    );
+    Ok(())
+}
+
+/// Compare the checked handoff with the current eager unit contract using the same physical source.
+fn eager_fixture_plan(
+    directory: &Path,
+    source: &str,
+    kind: &str,
+    tests: &[&str],
+) -> Result<Plan, Box<dyn std::error::Error>> {
+    eager_fixture_plan_for(directory, source, kind, tests, check_fixture(source)?)
+}
+
+/// Use the eager reader with the exact selected package ownership of a checked fixture.
+fn eager_fixture_plan_for(
+    directory: &Path,
+    source: &str,
+    kind: &str,
+    tests: &[&str],
+    module: BodyIrModule,
+) -> Result<Plan, Box<dyn std::error::Error>> {
+    let source_file = directory.join("lease.incn");
+    let inputs = SourceInputs {
+        sources: vec![source.to_owned()],
+        files: vec![source_file.to_str().ok_or("invalid checked fixture path")?.to_owned()],
+        tests: tests.iter().map(|name| (*name).to_owned()).collect(),
+        linked_static_exports: fixture_static_exports(kind, &module),
+        ..Default::default()
+    };
+    let UnitPlanning::Complete(Some(plan)) = unit_plan(
+        &[module],
+        &inputs,
+        0,
+        kind,
+        &mut Vec::new(),
+        &mut PlanAdmissions::default(),
+    )?
+    else {
+        return Err("eager fixture did not produce its Plan".into());
+    };
+    Ok(plan)
+}
+
+/// Public canonical exports and generic layouts settle with the one public callable that a library declares.
+#[test]
+fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "pub model Holder[T]:\n    pub value: T\n\n",
+        "pub enum Packet[T]:\n    Present(T)\n\n",
+        "pub def answer(value: int) -> int:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    let check = || check_fixture_for(source, Some("probe"));
+    issue_fixture_module(directory, source, check()?)?;
+    let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], check()?)?;
+    assert_eq!(plan.exports.len(), 3);
+    assert_eq!(plan.exports, eager.exports);
+    assert_eq!(plan.generic_models, eager.generic_models);
+    assert_eq!(plan.generic_enums, eager.generic_enums);
+    assert_eq!(checked.executables.opened()?, 1);
+    let [header] = headers.as_slice() else {
+        return Err("fixture does not have one public native callable".into());
+    };
+    let function = checked.claim_from(0, &plan)?;
+    assert!(header.matches(&function));
+    assert_eq!(
+        postcard::to_allocvec(&**function)?,
+        postcard::to_allocvec(&*eager.functions[0])?
+    );
+    Ok(())
+}
+
+/// Describe producer storage aliases and wrappers in the same declarations as the Loaf's one callable.
+#[test]
+fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "pub static COUNT: int = 17\n",
+        "pub static NAME: str = \"incan\"\n",
+        "pub static MEMBERS: set[int] = {1, 2}\n",
+        "pub static ITEMS: list[int] = [3]\n",
+        "pub def answer(value: int) -> int:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    let check = || check_fixture_for(source, Some("probe"));
+    issue_fixture_module(directory, source, check()?)?;
+    let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], check()?)?;
+    let mut exported = plan
+        .exports
+        .iter()
+        .map(|export| library_layouts::exported_static_operation(&plan, &export.path))
+        .collect::<Vec<_>>();
+    exported.sort();
+    let mut expected = ["answer", "scalar cell body", "scalar cell body"]
+        .map(String::from)
+        .to_vec();
+    for name in ["ITEMS", "MEMBERS", "NAME"] {
+        let operations = ["force", "read_guard", "store", "with_mut", "with_ref"];
+        expected.extend(operations.map(|operation| format!("{name} {operation}")));
+    }
+    expected.sort();
+    assert_eq!(exported, expected);
+    assert_eq!(plan.exports, eager.exports);
+    assert_eq!(plan.statics, eager.statics);
+    assert_eq!(plan.externals, eager.externals);
+    let accessors: Vec<_> = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| header.name.starts_with("__incan_cell_body_"))
+        .collect();
+    assert_eq!(accessors.len(), 2);
+    for (position, header) in accessors.into_iter().rev() {
+        assert!(checked.checked_input(position)?.is_some());
+        let product = checked.claim_from(position, &plan)?;
+        assert!(header.matches(&product));
+        let expected = eager
+            .functions
+            .iter()
+            .find(|frame| frame.name == header.name)
+            .ok_or("missing eager static accessor")?;
+        assert_eq!(postcard::to_allocvec(&**product)?, postcard::to_allocvec(&**expected)?);
+    }
+    assert_eq!(checked.executables.opened()?, 1);
+
+    let moved_source = format!("pub static ADDED: int = 0\n{source}");
+    let moved = tempfile::tempdir()?;
+    let moved_module = check_fixture_for(&moved_source, Some("probe"))?;
+    issue_fixture_module(moved.path(), &moved_source, moved_module)?;
+    let (shifted, shifted_headers, shifted_bodies) = prepare_frames(moved.path(), "library", &[])?;
+    for export in plan
+        .exports
+        .iter()
+        .filter(|export| export.path.starts_with("crate::__incan_cell_body_"))
+    {
+        assert!(shifted.exports.contains(export));
+    }
+    assert!(shifted_headers.len() > headers.len());
+    assert_eq!(shifted_bodies.executables.opened()?, 1);
+    Ok(())
+}

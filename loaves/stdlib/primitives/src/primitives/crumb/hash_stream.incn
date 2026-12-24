@@ -1,23 +1,35 @@
 """Incremental digest output with explicit bounded capture and counting modes."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import encode_integer, encode_native_signed, encode_native_unsigned
-from crate.primitives.crumb.native_numbers import normalize_decimal
-from crate.primitives.crumb.ordering import absence_depth, fields_in_order, order_values, order_entries
-from crate.primitives.crumb.scalars import float64_bits
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.values import MapEntry, Projection, Value, ValueField
-from crate.primitives.hash import Sha256Hasher, sha256
-from crate.primitives.text import encode_utf8
+from rust::incan_std_primitives::crumb import Buffer as NativeBuffer
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import encode_integer, encode_native_signed, encode_native_unsigned
+from loaf.primitives.crumb.native_numbers import normalize_decimal
+from loaf.primitives.crumb.ordering import absence_depth, fields_in_order, order_values, order_entries
+from loaf.primitives.crumb.scalars import float64_bits
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.values import MapEntry, Projection, Value, ValueField
+from loaf.primitives.hash import Sha256Hasher, sha256
+from loaf.primitives.text import encode_utf8
 
 
 pub enum OutputMode:
-    """Capture is for inspecting exact preimages; ordinary hashing never retains the full output."""
+    """
+    Capture is for inspecting exact preimages; ordinary hashing never retains the full output. Encode retains the output
+    and computes no digest, for a caller that wants only the bytes.
+    """
 
     Hash
     Capture
     Count
+    Encode
+
+
+pub def charge_characters(characters: int, times: int, mut budget: Budget) -> Result[None, CrumbError]:
+    """Charge a counted text `times` over, one charge at a time. `len` walks a text, so its caller counts it once."""
+    for _ in range(times):
+        budget.charge_bytes(characters)?
+    return Ok(None)
 
 
 pub class HashOutput:
@@ -25,13 +37,13 @@ pub class HashOutput:
 
     mode: OutputMode
     hasher: Sha256Hasher
-    data: list[u8]
+    data: NativeBuffer
     length: int = 0
 
     @staticmethod
     pub def create(mode: OutputMode) -> Self:
         """Start independent output; nested contributions share this output and their caller's budget."""
-        return HashOutput(mode=mode, hasher=sha256.new(), data=[])
+        return HashOutput(mode=mode, hasher=sha256.new(), data=NativeBuffer.new())
 
     pub def write(mut self, chunk: bytes, mut budget: Budget) -> Result[None, CrumbError]:
         """Charge before processing or retaining bytes, and check length arithmetic before incrementing."""
@@ -39,11 +51,10 @@ pub class HashOutput:
         if len(chunk) > 9223372036854775807 - self.length:
             return Err(CrumbError.limit("output length"))
         self.length += len(chunk)
-        if self.mode != OutputMode.Count:
+        if self.mode == OutputMode.Hash or self.mode == OutputMode.Capture:
             self.hasher.update(chunk)
-        if self.mode == OutputMode.Capture:
-            for byte in chunk:
-                self.data.append(byte.saturating_resize[u8]())
+        if self.mode == OutputMode.Capture or self.mode == OutputMode.Encode:
+            self.data.append(chunk)
         return Ok(None)
 
     pub def count(self) -> int:
@@ -51,19 +62,20 @@ pub class HashOutput:
         return self.length
 
     pub def digest(mut self, mut budget: Budget) -> Result[bytes, CrumbError]:
-        """Finish only a hashing mode; counting must never return an empty-input digest as success."""
+        """Finish only a hashing mode; an unhashed output must never return an empty-input digest as success."""
         if self.mode == OutputMode.Count:
             return Err(CrumbError.invalid_input("counting output has no digest"))
+        if self.mode == OutputMode.Encode:
+            return Err(CrumbError.invalid_input("encoded output has no digest"))
         budget.charge_bytes(32)?
         return Ok(self.hasher.finalize_bytes())
 
     pub def captured(self, mut budget: Budget) -> Result[Option[bytes], CrumbError]:
-        """Return an independent captured preimage only when the caller explicitly requested capture."""
-        if self.mode != OutputMode.Capture:
+        """Return an independent copy of the retained output, or nothing when the mode retains none."""
+        if self.mode == OutputMode.Hash or self.mode == OutputMode.Count:
             return Ok(None)
         budget.charge_bytes(self.length)?
-        copy: bytes = self.data.clone()
-        return Ok(Some(copy))
+        return Ok(Some(self.data.finish()))
 
     pub def unsigned(mut self, value: int, mut budget: Budget) -> Result[None, CrumbError]:
         """Write an exact nonnegative count with the shared shortest-U implementation."""
@@ -76,8 +88,7 @@ pub class HashOutput:
 
     pub def text(mut self, value: str, mut budget: Budget) -> Result[None, CrumbError]:
         """Charge a UTF-8 upper bound before encoding, without normalizing source text."""
-        for _ in range(4):
-            budget.charge_bytes(len(value))?
+        charge_characters(len(value), 4, budget)?
         return self.framed(encode_utf8(value), budget)
 
     pub def emit(mut self, value: Value, projection: Projection, mut budget: Budget) -> Result[None, CrumbError]:

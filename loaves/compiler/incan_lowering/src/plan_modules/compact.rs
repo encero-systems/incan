@@ -1,7 +1,6 @@
 //! Request-local admission of complete positioned module notes for native compilation.
 
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -13,7 +12,7 @@ use incan_mir_plan_native::{
 use internal_models_bindings::{complete_view, single_row_reference_prefix, take_mapped_bytes};
 use sha2::{Digest, Sha256};
 
-use super::{FRAME_LIST, ListedFrame, PlanModuleSelection, framed_bytes, parse_frame_list, read_selection_file};
+use super::{PlanModuleSelection, StagedFrames, framed_bytes, read_selection_file};
 use crate::plan_indices::recorded_length;
 
 // A row header, maximum encoded payload length, first reference and seven-byte selector fit in this prefix.
@@ -65,7 +64,7 @@ fn read_admissions(
     let selector = WHOLE_ADMISSION_SELECTOR.to_vec();
     let mut compact = BTreeMap::new();
     let mut scalar = BTreeSet::new();
-    let frames = OnceCell::new();
+    let frames = StagedFrames::new(products);
     for entry in paths {
         let entry = entry.map_err(|error| format!("cannot list {}: {error}", directory.display()))?;
         let name = entry.file_name();
@@ -93,7 +92,7 @@ fn read_admissions(
                 let selected = selected_positioned_module(selection, expected, &note)?;
                 no_sparse_placement(&entry.path())?;
                 let definitions = if read_definitions {
-                    selected_module_definitions(products, selected, &frames)?
+                    selected_module_definitions(&frames, selected)?
                 } else {
                     Vec::new()
                 };
@@ -194,42 +193,25 @@ fn no_sparse_placement(note: &Path) -> Result<(), String> {
 
 /// Read the exact named positioned copy or immutable store frame, then move its bytes into the retained view.
 fn selected_module_definitions(
-    products: &Path,
+    frames: &StagedFrames,
     selected: &PlanSelectedModule,
-    frames: &OnceCell<Result<HashMap<String, ListedFrame>, String>>,
 ) -> Result<Vec<AdmittedDefinition>, String> {
     let basename = format!("{}{POSITIONED_MODULE_PAGE}", hex::encode(&selected.module));
-    let path = products.join(&basename);
+    let path = frames.directory().join(&basename);
     let mut bytes = match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {
-            let named = read_selection_file(&products.join(format!("{basename}.digest")), 64)?;
+            let named = read_selection_file(&frames.directory().join(format!("{basename}.digest")), 64)?;
             if named != selected.digest.as_bytes() {
                 return Err("positioned Plan copy does not name the selected page digest".into());
             }
             read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES)?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let offered = frames
-                .get_or_init(|| current_frame_list(products))
-                .as_ref()
-                .map_err(Clone::clone)?;
-            let frame = offered
-                .get(&basename)
+            let frame = frames
+                .frame(&path)?
                 .ok_or("selected positioned module has no staged page")?;
-            if hex::encode(frame.content) != selected.digest
-                || recorded_length(frame.length) > MAX_PLAN_MODULE_SELECTION_BYTES
-            {
-                return Err("positioned Plan frame does not name a bounded selected page".into());
-            }
-            let segment = std::fs::metadata(&frame.segment)
-                .map_err(|error| format!("cannot inspect {}: {error}", frame.segment.display()))?;
-            if !segment.is_file()
-                || frame
-                    .offset
-                    .checked_add(recorded_length(frame.length))
-                    .is_none_or(|end| end > segment.len())
-            {
-                return Err("selected positioned Plan frame is outside its segment".into());
+            if hex::encode(frame.content) != selected.digest {
+                return Err("positioned Plan frame does not name the selected page".into());
             }
             framed_bytes(frame).ok_or("cannot read the selected positioned Plan frame")?
         }
@@ -261,18 +243,6 @@ fn selected_module_definitions(
     read_positioned_plan_members(&view, selected)
 }
 
-/// Admit this request's actual frame inventory once before reading any offered positioned ranges.
-fn current_frame_list(products: &Path) -> Result<HashMap<String, ListedFrame>, String> {
-    let bytes = read_selection_file(&products.join(FRAME_LIST), MAX_PLAN_MODULE_SELECTION_BYTES)?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|error| format!("selected Plan frame list {FRAME_LIST} is not UTF-8 text: {error}"))?;
-    let frames = parse_frame_list(text).ok_or("malformed selected Plan frame list")?;
-    if frames.len() != text.lines().count() {
-        return Err("selected Plan frame list repeats a page name".into());
-    }
-    Ok(frames)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -283,7 +253,7 @@ mod tests {
         PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, PlanType, RvalueKind,
         TerminatorKind, WholeModuleAdmission, assign, block, encode_lowering_event, encode_module_note,
         encode_plan_function_record, encode_plan_module, encode_product, encode_whole_module_admission, integer, place,
-        plan_function_digest, read_module_admission, source_span, write_module_placement,
+        plan_function_digest, source_span,
     };
     use sha2::{Digest, Sha256};
 
@@ -493,8 +463,8 @@ mod tests {
         let scalar = legacy_scalar_note();
         let scalar_path = admissions.join(format!("{}{PARTIAL_MODULE_NOTE}", hex::encode("legacy")));
         file_access::write_file(&scalar_path, &encode_module_note(&scalar)?)?;
-        write_module_placement(&format!("{}.placement", scalar_path.display()), &scalar)?;
-        assert_eq!(read_module_admission(&scalar_path.to_string_lossy())?, scalar);
+        super::super::store_module_placement(&super::super::placement_path(&scalar_path), &scalar)?;
+        assert_eq!(super::super::read_module_admission(&scalar_path)?, scalar);
         let read = || read_plan_module_admissions(&root, Some(&selected));
         POSITIONED_BACKING_BYTES.with(|count| count.set((0, 0)));
         let kept = read()?;

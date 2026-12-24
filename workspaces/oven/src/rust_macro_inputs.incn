@@ -1,0 +1,201 @@
+"""Files a Rust unit explicitly makes available to its procedural macros."""
+
+from std.fs import Path
+from macro_policy import MacroAuthority, macro_authority
+from native_closure_input import native_bindings
+from native_references import closure_reference, native_anchors
+from files import read_json
+from json_fields import required_items, required_text
+from registry_units import is_dynamic_library
+from toolchain import Toolchain
+from observation import load_ledger
+from retained_readings import installed_digest
+from manifest_fields import RUST_MACRO_INPUTS
+from rust_macro_files import checked_macro_inputs
+from toml_fields import optional_strings, read_manifest
+from pub::incan_platform.error_text import io_result
+
+
+pub def declared_macro_inputs(project: Path) -> Result[list[str], str]:
+    """Resolve the unit owner's explicit input files. A symlink or duplicate cannot extend its declared reach."""
+    if not project.joinpath("loaf.toml").is_file():
+        return Ok([])
+    manifest = read_manifest(project)?
+    names = optional_strings(manifest, "rust.source." + RUST_MACRO_INPUTS)?.unwrap_or([])
+    return checked_macro_inputs(project, names)
+
+
+
+pub model MacroArtifacts:
+    """The materially selected dynamic artifacts and the external mode for their compiler process."""
+
+    pub paths: list[str]
+    pub native_reads: list[str]
+    pub digests: list[str]
+    pub authority: MacroAuthority
+
+
+pub def macro_artifacts(project: Path, externs: list[str], toolchain: Toolchain) -> Result[Option[MacroArtifacts], str]:
+    """Bind the exact directly named and reachable macro bytes before launch or cache lookup."""
+    reached = reachable_artifacts(externs, toolchain)?
+    paths = [path for path in reached if is_dynamic_library(path)]
+    if len(paths) == 0:
+        return Ok(None)
+    mut digests: list[str] = []
+    for path in paths:
+        digests.append("sha256:" + installed_digest(Path(path))?)
+    return Ok(Some(MacroArtifacts(
+        paths=paths, native_reads=reached, digests=digests, authority=macro_authority(digests, project)?,
+    )))
+
+
+pub def additional_metadata_reads(
+    externs: list[str], selected: list[str], toolchain: Toolchain,
+) -> Result[list[str], str]:
+    """Follow admitted native metadata edges outside the procedural macro selection."""
+    known = set(selected)
+    reach = reachable_artifacts(externs, toolchain, selected)?
+    return Ok([path for path in reach if path not in known and not is_dynamic_library(path)])
+
+
+def reachable_artifacts(externs: list[str], toolchain: Toolchain, selected: list[str] = []) -> Result[list[str], str]:
+    """
+    Walk only the exact native producer bindings reached from the selected externs.
+
+    A Rust library can reexport a macro without the consumer naming the macro artifact itself. Registry units
+    retain the edge identities in their frozen graph. Both Rust facets and Incan library providers publish their
+    native bindings alongside the loaded artifact.
+    """
+    registry = Path(toolchain.registry_units)
+    directory = registry.parent().0
+    mut selected_root = ""
+    if registry.is_file():
+        selected_root = io_result(registry.parent().resolve())?.0
+    mut entries: Dict[str, str] = {}
+    mut dependencies: Dict[str, list[str]] = {}
+    mut loaded = false
+    mut visited = set(selected)
+    mut pending = externs.clone()
+    while len(pending) > 0:
+        artifact = selected_registry_spelling(pending.pop(), directory, selected_root)?
+        if artifact in visited:
+            continue
+        visited.add(artifact)
+        if is_dynamic_library(artifact):
+            continue
+        if selected_root != "" and artifact.startswith(selected_root + "/"):
+            if not loaded:
+                artifacts, edges = installed_native_edges(registry, selected_root)?
+                entries = artifacts
+                dependencies = edges
+                loaded = true
+            if artifact not in dependencies and artifact in entries.values():
+                return Err(f"{artifact}: the installed Rust dependency has no locked native reach")
+            for dependency in dependencies.get(artifact, []):
+                if dependency not in entries:
+                    return Err(f"{artifact}: absent locked Rust dependency {dependency}")
+                pending.append(entries[dependency])
+            continue
+        parent = Path(artifact).parent()
+        closure = producer_closure(Path(artifact), parent)
+        if closure.is_file():
+            anchors = native_anchors()?
+            for _, reference in native_bindings(closure, toolchain.native_closures)?:
+                pending.append(closure_reference(parent, reference, anchors)?)
+    return Ok(sorted([path for path in visited]))
+
+
+def producer_closure(artifact: Path, parent: Path) -> Path:
+    """Use the selected Incan library's named closure or the Rust facet's own native binding record."""
+    name = artifact.name()
+    if name.startswith("lib") and name.endswith(".rlib"):
+        mut library = name[3:len(name) - len(".rlib")]
+        package_stem = parent.parent().name()
+        if parent.parent().parent().name() == "loaves" and package_stem.startswith("__incan_loaf_"):
+            library = package_stem
+        facade = parent.joinpath(f"{library}.native.json")
+        if facade.is_file():
+            return facade
+    return parent.joinpath("native.json")
+
+
+def registry_spelling(artifact: str, directory: str, selected_root: str) -> str:
+    """Use one physical spelling for the selected registry and its compiler-home link."""
+    if selected_root != "" and directory != selected_root and artifact.startswith(directory + "/"):
+        return selected_root + artifact[len(directory):]
+    return artifact
+
+
+def selected_registry_spelling(artifact: str, directory: str, selected_root: str) -> Result[str, str]:
+    """Resolve a carried registry alias only when it names the active closure's exact physical entry."""
+    named = registry_spelling(artifact, directory, selected_root)
+    if selected_root == "" or named.startswith(selected_root + "/") or "/entries/" not in named:
+        return Ok(named)
+    source = Path(named)
+    artifacts = source.parent()
+    entry = artifacts.parent()
+    if artifacts.name() != "artifacts" or entry.parent().name() != "entries":
+        return Ok(named)
+    selected_entry = Path(selected_root).joinpath("entries").joinpath(entry.name())
+    selected = selected_entry.joinpath("artifacts").joinpath(source.name())
+    if not selected.is_file() or not source.is_file():
+        return Ok(named)
+    original = io_result(source.resolve())?
+    active = io_result(selected.resolve())?
+    if original == active:
+        return Ok(selected.0)
+    return Ok(named)
+
+
+def installed_native_edges(
+    registry: Path, selected_root: str,
+) -> Result[tuple[Dict[str, str], Dict[str, list[str]]], str]:
+    """Project exact artifact paths and producer edges from the selected installation's admitted registry closure."""
+    directory = registry.parent()
+    document = read_json(registry)?
+    anchors = native_anchors()?
+    mut paths: Dict[str, str] = {}
+    mut edges: Dict[str, list[str]] = {}
+    for unit in required_items(document, "units")?:
+        identity = required_text(unit, "entry")?
+        reference = required_text(unit, "artifact")?
+        artifact = registry_spelling(closure_reference(directory, reference, anchors)?, directory.0, selected_root)
+        paths[identity] = artifact
+        if unit.contains_key("dependencies"):
+            edges[artifact] = [required_text(edge, "entry")? for edge in required_items(unit, "dependencies")?]
+    return Ok((paths, edges))
+
+
+pub def macro_source_reach(project: Path, arguments: list[str]) -> Result[list[str], str]:
+    """The governed compiler's authored Rust sources and the consuming Loaf's declared macro inputs."""
+    return Ok(declared_macro_inputs(project)? + rust_source_files(project, arguments)?)
+
+
+pub def rust_source_files(project: Path, arguments: list[str]) -> Result[list[str], str]:
+    """Name the Rust sources in the selected crate's authored reach, refusing aliases outside its owner."""
+    mut ledger = load_ledger(Path(""), ".rs")
+    root = io_result(project.resolve())?
+    mut roots: set[str] = set()
+    for argument in arguments:
+        if argument.endswith(".rs") and Path(argument).is_file():
+            physical = io_result(Path(argument).resolve())?
+            if not physical.0.startswith(root.0 + "/"):
+                return Err(f"{argument}: Rust source leaves {root.0}")
+            roots.add(physical.parent().0)
+    mut paths: list[str] = []
+    for directory in sorted([path for path in roots]):
+        for file in ledger.sources(Path(directory), true)?:
+            physical = io_result(Path(file).resolve())?
+            if physical.0 != file:
+                return Err(f"{file}: Rust source reach contains a symbolic link")
+            paths.append(file)
+    return Ok(paths)
+
+
+pub def extern_paths(arguments: list[str]) -> list[str]:
+    """Extract named native libraries; rustc's built-in `proc_macro` has no artifact argument."""
+    mut paths: list[str] = []
+    for index in range(1, len(arguments)):
+        if arguments[index - 1] == "--extern" and "=" in arguments[index]:
+            paths.append("=".join(arguments[index].split("=")[1:]))
+    return paths

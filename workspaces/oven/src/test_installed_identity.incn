@@ -1,7 +1,9 @@
 """A home installed from a pack keys each unit as the home it was packed from, so it reuses what that home compiled."""
 
-from rust::std::fs import rename
-from rust::std::process import Command
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from publication import publish_binary
+from rust::std::fs import read_link, rename
+from rust::std::process import Command, Stdio
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
@@ -12,14 +14,15 @@ from core_process import executable
 from engine_client import service_generation
 from files import json_text, read_bytes, read_json
 from freshness_fixtures import compiler_fingerprint, fixture, unit_key, write
+from home_paths import release_directory
 from observation import file_digest, observe
 from frozen_inputs import Document, admit_observations, clear, select
 from lowering_record_fixtures import stop_example_engine
+from rust_target import decoded
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from unit_freshness import artifact_identity, fingerprint
 from unit_publication import (
-    LOAF_FACTS_SCHEMA,
     PUBLICATION_SCHEMA,
     import_payload,
     admitted_identity,
@@ -71,11 +74,12 @@ pub def test_a_transported_loaf_keys_its_consumers_as_where_it_was_built() -> Re
     library.kind = "library"
     # 1. Where the Loaf was built.
     write(manifest, "{\"fixture\":\"standard\"}")?
-    schema = JsonValue.string(LOAF_FACTS_SCHEMA)
-    digest = JsonValue.string(file_digest(manifest)?)
-    semantic = JsonValue.string(fingerprint(["standard facts"])?)
-    document = JsonValue.object({"schema": schema, "manifest_digest": digest, "semantic_facts": semantic})
-    write(facts_path(manifest), json_text(document)?)?
+    digest = file_digest(manifest)?
+    receipt = FactSetReceipt(
+        manifest_digest=digest, semantic_facts=fingerprint(["standard facts"])?,
+        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
+    )
+    publish_binary(facts_path(manifest), receipt.encode()?)?
     record_payload(manifest, fingerprint(["standard"])?)?
     built_program = unit_key(setup.unit, setup.toolchain)?.digest
     built_library = unit_key(library, setup.toolchain)?.digest
@@ -107,6 +111,11 @@ pub def test_a_directory_named_like_a_registry_entry_gives_its_artifacts_no_iden
     select([Document(path=closure.0, stamp="closure-stamp", value=document)], [], [], [], closure.0, "closure", "rustc", "compiler")
     expected = "sha256:" + entry[7:]
     assert artifact_identity(artifact)? == expected
+    # Linking the admitted entry's artifact without a producer record binds its entry and its exact bytes.
+    assert not record_path(artifact).is_file()
+    named, content = publication(artifact)?
+    assert named == expected, "a linked registry artifact lost its entry identity"
+    assert content == file_digest(artifact)?, "a linked registry artifact lost its payload digest"
     physical = observe(artifact)?.stamp
     unrelated = observe(forged)?.stamp
     # A completed catalog adds observations; both the selected producer and the unadmitted file keep their identities.
@@ -202,6 +211,108 @@ def write_portable_producer(path: Path, identity: str, digest: str) -> Result[No
         "observation": JsonValue.string(""),
     })
     return write(record_path(path), json_text(record)?)
+
+
+pub def test_installed_native_inputs_are_read_only() -> Result[None, str]:
+    """
+    1. Select the installed Loaves through a separate requesting home.
+    2. Check an Incan program that links an installed native crate, then check an edit that reuses it.
+    3. Build the program and require the installation to stay unchanged after every operation.
+    """
+    # 1. Use the existing installation, with no inherited validation state in the requesting home.
+    scratch = scratch_directory()?
+    root = scratch.path()
+    installed = release_directory()?
+    caller = root.joinpath("home")
+    io_result(caller.mkdir(true, true))?
+    io_result(caller.joinpath("toolchains").symlink_to(installed.parent()))?
+    probe = installed_probe_project(root)?
+    source = probe.joinpath("src/main.incn")
+    program = (
+        "from std.json import JsonValue\n\n"
+        + "def main() -> None:\n    println(JsonValue.string(\"probe\").is_null())\n"
+    )
+    write(source, program)?
+    mut before: Dict[str, str] = {}
+    snapshot_installed(installed, "", before)?
+    # 2. Resolve and use the exact installed native producer for check and build.
+    cold = installed_probe("check", probe, caller)?
+    assert "unit incan_lang rust: reused installed producer" in cold, cold
+    assert_installed_unchanged(installed, before)?
+    assert "unit incan_lang rust: validated installed producer relocation" in cold, cold
+    # Change only the caller so an exact replay of the first check cannot satisfy this check.
+    write(source, program.replace("\"probe\"", "\"warm\""))?
+    warm = installed_probe("check", probe, caller)?
+    assert "unit incan_lang rust: reused installed producer" in warm, warm
+    assert "validated installed producer relocation" not in warm, warm
+    assert_installed_unchanged(installed, before)?
+    # 3. A native link must use the selected installation without writing to it.
+    built = installed_probe("build", probe, caller)?
+    assert "unit incan_lang rust: reused installed producer" in built, built
+    return assert_installed_unchanged(installed, before)
+
+
+def installed_probe_project(root: Path) -> Result[Path, str]:
+    """Select the runtime Loaf's source so both check and build exercise the installed native producer guard."""
+    authored = Path("../../loaves/kernel/incan_lang")
+    runtime = root.joinpath("kernel/incan_lang")
+    io_result(runtime.mkdir(true, true))?
+    _ = io_result(authored.joinpath("loaf.toml").copy(runtime.joinpath("loaf.toml"), true, false))?
+    _ = io_result(authored.joinpath("src").copy(runtime.joinpath("src"), true, false))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"probe\", \"kernel/incan_lang\"]\n")?
+    manifest = [
+        "[project]",
+        'name = "probe"',
+        'version = "0.1.0"',
+        "[project.scripts]",
+        'main = "src/main.incn"',
+        "[dependencies]",
+        'incan_lang = { loaf = "incan_lang", path = "../kernel/incan_lang" }',
+    ]
+    probe = root.joinpath("probe")
+    write(probe.joinpath("loaf.toml"), "\n".join(manifest) + "\n")?
+    return Ok(probe)
+
+
+def installed_probe(action: str, project: Path, caller: Path) -> Result[str, str]:
+    """Run this tree's Oven through a separate home and return its native selection trace."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.args([action, project.joinpath("src/main.incn").0, "--profile", "release"])
+    command.current_dir(project.0).env("INCAN_HOME", caller.0).env("OVEN_TRACE", "-")
+    command.env_remove("INCAN_BAKERY").env_remove("INCAN_STDLIB")
+    command.env_remove("INCAN_ENGINE_TRACE").stdin(Stdio.null())
+    output = command.output().map_err((error) => f"cannot run {binary}: {error}")?
+    text = decoded(output.stdout) + decoded(output.stderr)
+    assert output.status.success(), text
+    return Ok(text)
+
+
+def snapshot_installed(directory: Path, prefix: str, mut entries: Dict[str, str]) -> Result[None, str]:
+    """Capture each installed filename and physical generation without following directory symlinks."""
+    for entry in io_result(directory.iterdir())?:
+        name = prefix + entry.name()
+        if entry.is_symlink():
+            link = read_link(entry.0).map_err((error) => str(error))?
+            entries[name] = "link " + str(link.to_string_lossy())
+        elif entry.is_dir():
+            entries[name] = "directory"
+            snapshot_installed(entry, name + "/", entries)?
+        else:
+            entries[name] = observe(entry)?.stamp
+    return Ok(None)
+
+
+def assert_installed_unchanged(directory: Path, before: Dict[str, str]) -> Result[None, str]:
+    """Name any added, removed or replaced installed file."""
+    mut after: Dict[str, str] = {}
+    snapshot_installed(directory, "", after)?
+    added = sorted([path for path in after.keys() if path not in before])
+    removed = sorted([path for path in before.keys() if path not in after])
+    changed = sorted([path for path in before.keys() if path in after and after[path] != before[path]])
+    if len(added) + len(removed) + len(changed) > 0:
+        return Err(f"installed changes: added={added}, removed={removed}, changed={changed}")
+    return Ok(None)
 
 
 @test_fixture(autouse=true)

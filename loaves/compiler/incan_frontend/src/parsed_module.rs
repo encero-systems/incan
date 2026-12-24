@@ -1,6 +1,6 @@
 //! One parsed module and the provenance a later stage needs to talk about it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ast::Program;
 use crate::diagnostics::SourcePositionIndex;
@@ -20,14 +20,27 @@ pub struct ParsedModule {
     pub name: String,
     /// Path segments for nested modules, such as `["db", "models"]` for `db::models`.
     pub path_segments: Vec<String>,
-    /// Absolute path to the module file, retained for diagnostics.
+    /// The authored path used for module binding and compiler diagnostics.
     pub file_path: PathBuf,
+    /// Physical source anchor when import resolution found this module through a different spelling.
+    pub physical_import_path: Option<PathBuf>,
     /// Line starts built once with the source and shared by diagnostic and codegraph projections.
     pub source_positions: SourcePositionIndex,
+    /// Comments and blank lines from the ordinary lexer, requested only for native library sources.
+    pub native_trivia: Vec<crate::ast::Span>,
     /// The source text, retained so a diagnostic can quote the span it points at.
     pub source: String,
+    /// Original lexer tokens retained only for an explicitly requested editor document.
+    pub document_tokens: Option<std::sync::Arc<Vec<crate::lexer::Token>>>,
     /// The parsed program.
     pub ast: Program,
     /// Public feature-gated names from the unprojected module, retained only for missing-feature diagnostics.
     pub gated_exports: Vec<crate::library_manifest::ProviderFactRequirement>,
+}
+
+impl ParsedModule {
+    /// Locate the source bytes for codegraph navigation using the target already observed during collection.
+    pub fn source_anchor(&self) -> &Path {
+        self.physical_import_path.as_deref().unwrap_or(&self.file_path)
+    }
 }

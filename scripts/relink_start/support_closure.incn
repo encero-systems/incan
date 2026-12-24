@@ -1,0 +1,93 @@
+"""Discover the native support helper's local build dependencies in one selected source tree."""
+
+from bootstrap_io import toml_result
+from rust::std::fs import read_to_string
+from std.fs import Path
+from std.toml import TomlErrorKind, TomlKind, TomlValue
+from release_git import command_text
+
+
+const OVEN: str = "workspaces/oven"
+pub const PLATFORM: str = "loaves/platform"
+
+
+pub model SupportClosure:
+    """Local source paths with the live manifest bytes used to select them."""
+
+    pub paths: list[str]
+    pub live_manifests: dict[str, str]
+
+
+pub def support_paths(repo: Path, seed: str, shipped_platform: Option[Path]) -> Result[SupportClosure, str]:
+    """Read each reachable manifest once and return the paths to archive from that source tree."""
+    oven = str(OVEN)
+    mut seen: set[str] = {oven}
+    mut pending: list[str] = [oven]
+    mut paths: list[str] = ["loaf.toml", OVEN + "/loaf.toml", OVEN + "/src"]
+    mut manifests: dict[str, str] = {}
+    while len(pending) > 0:
+        project = pending.pop()
+        installed = project == PLATFORM and shipped_platform is not None
+        if project != OVEN and not installed:
+            paths.append(project)
+        manifest = project + "/loaf.toml"
+        source = support_manifest(repo, seed, project, manifest, shipped_platform)?
+        if seed == "" and not installed:
+            manifests[manifest] = source
+        for path in local_dependencies(source).map_err((error) => f"{manifest}: {error}")?:
+            child = local_project(project, path)?
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+    return Ok(SupportClosure(paths=sorted(paths), live_manifests=manifests))
+
+
+def support_manifest(
+    repo: Path, seed: str, project: str, name: str, shipped_platform: Option[Path],
+) -> Result[str, str]:
+    """Read the binding manifest from the exact selected source placement."""
+    if project == PLATFORM:
+        if let Some(platform) = shipped_platform:
+            return read_manifest(platform.joinpath("loaf.toml"))
+    if seed == "":
+        return read_manifest(repo.joinpath(name))
+    return command_text("git", ["-C", repo.0, "show", f"{seed}:{name}"])
+
+
+def read_manifest(path: Path) -> Result[str, str]:
+    """Keep the original UTF-8 bytes for the source selection and the later projection."""
+    return read_to_string(path.0).map((text) => str(text)).map_err((error) => f"{path.0}: {error}")
+
+
+def local_dependencies(source: str) -> Result[list[str], str]:
+    """Read declared project dependencies of the release build, including the native facet's bindings."""
+    manifest = toml_result(TomlValue.parse(source))?
+    dependencies = match manifest.get_value("dependencies"):
+        Ok(table) => toml_result(table.as_table())?
+        Err(error) =>
+            if error.kind == TomlErrorKind.Missing:
+                return Ok([])
+            return Err(error.message())
+    mut paths: list[str] = []
+    for offer in dependencies.values():
+        if offer.kind() == TomlKind.Table:
+            if let Some(path) = toml_result(offer.get_optional[str]("path"))?:
+                paths.append(path)
+    return Ok(paths)
+
+
+def local_project(project: str, dependency: str) -> Result[str, str]:
+    """Resolve a declared local edge within the archived Git tree without consulting the working filesystem."""
+    if dependency.startswith("/") or dependency == "":
+        return Err(f"{project}: invalid local dependency {dependency}")
+    mut parts = project.split("/")
+    for component in dependency.split("/"):
+        if component == "..":
+            if len(parts) == 0:
+                return Err(f"{project}: local dependency {dependency} leaves the selected tree")
+            _ = parts.pop()
+        elif component != "." and component != "":
+            parts.append(component)
+    if len(parts) == 0:
+        return Err(f"{project}: local dependency {dependency} names the workspace root")
+    return Ok("/".join(parts))

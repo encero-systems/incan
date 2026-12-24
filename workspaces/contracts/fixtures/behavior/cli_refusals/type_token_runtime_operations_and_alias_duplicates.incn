@@ -19,6 +19,14 @@ def choose(value: Type[Total]) -> str:
     return "total"
 
 
+def choose_primitive(value: Type[Count]) -> str:
+    return "count"
+
+
+def choose_primitive(value: Type[int]) -> str:
+    return "int"
+
+
 class ConflictingWriter:
     def write(self, value: int) -> int:
         return value

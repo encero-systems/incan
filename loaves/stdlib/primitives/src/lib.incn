@@ -25,6 +25,7 @@ import primitives.crumb.native_numbers
 import primitives.crumb.wide_integer
 import primitives.crumb.scalars
 import primitives.crumb.ordering
+import primitives.crumb.order_keys
 import primitives.crumb.value_admission
 import primitives.crumb.hash_stream
 import primitives.crumb.metadata
@@ -32,6 +33,7 @@ import primitives.crumb.names
 import primitives.crumb.text_names
 import primitives.crumb.hashes
 import primitives.crumb.registrations
+import primitives.crumb.reference_fields
 import primitives.crumb.encoding_buffer
 import primitives.crumb.selectors
 import primitives.crumb.scalar_cells
@@ -49,6 +51,8 @@ import primitives.crumb.encoding_index
 import primitives.crumb.scalar_read
 import primitives.crumb.typed_cells
 import primitives.crumb.typed_rows
+import primitives.crumb.typed_schema
+import primitives.crumb.typed_value
 import primitives.crumb.typed_columns
 import primitives.crumb.cell_read
 import primitives.crumb.row_projection
@@ -102,7 +106,9 @@ import primitives.vocab.transport
 import reflection
 import registry
 import result
+import runtime.capabilities
 import runtime.host
+import runtime.providers
 import this
 import traits.callable
 import traits.convert

@@ -128,16 +128,19 @@ fn import_at(ast: &Program, offset: usize) -> Option<(Vec<String>, &[incan_synta
         if !(declaration.span.start <= offset && offset < declaration.span.end) {
             return None;
         }
-        let (segments, items): (&[String], &[incan_syntax::ast::ImportItem]) = match &import.kind {
-            incan_syntax::ast::ImportKind::Module(path) => (&path.segments, &[]),
-            incan_syntax::ast::ImportKind::From { module, items } => (&module.segments, items),
+        let (path, items): (_, &[incan_syntax::ast::ImportItem]) = match &import.kind {
+            incan_syntax::ast::ImportKind::Module(path) => (path, &[]),
+            incan_syntax::ast::ImportKind::From { module, items } => (module, items),
             _ => return None,
         };
+        if path.is_absolute || path.parent_levels > 0 {
+            return None;
+        }
         matches!(
-            segments.first().map(String::as_str),
+            path.segments.first().map(String::as_str),
             Some("pub") | Some(stdlib::STDLIB_ROOT)
         )
-        .then(|| (segments.to_vec(), items))
+        .then(|| (path.segments.clone(), items))
     })
 }
 

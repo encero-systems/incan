@@ -1,15 +1,18 @@
 //! Native nominal representation identities retain physical callable inputs without source binding metadata.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use incan_lang::lang::types::collections::from_str as collection_type;
-use incan_semantics_core::body_ir::{NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration};
+use incan_semantics_core::body_ir::{
+    EnumDeclaration, NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration, nominal_carrier_key,
+};
 use incan_semantics_core::{
     CanonicalSymbolId, IncanCallableParam, IncanType, SymbolOrigin, function_type, generic, native_array_type,
 };
 
-/// A representation wrapper retained through generic substitution; it is not a source type constructor.
-pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
+pub use incan_semantics_core::OWNED_CALLABLE_STORAGE;
 
 /// Declaration positions for one nominal inventory, without copied declaration facts.
 ///
@@ -19,16 +22,69 @@ pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
 /// `package_versions` retain the authenticated project inputs needed when a checked trait identity becomes a plan
 /// fact. `validated_constructors` admits generated Validate calls without rescanning every declaration at every call
 /// site. `count` is the inventory length indexed so far.
+///
+/// `carriers` keeps every position by the carrier key its declaration's identity encodes, and `enum_carriers` the first
+/// position of each source enum's carrier name, over the first `enum_count` enums. Resolving a type reads them instead
+/// of encoding the key of every declaration; rows appended since the last generation are read directly.
+///
+/// Open binder scopes are local to the defining Loaf while it places the selected generic callables. Detached
+/// readers receive those placed products and only reopen the ordinary constructor tables.
 #[derive(Clone, Debug, Default)]
 pub struct ConstructorIndex {
+    tables: Arc<ConstructorTables>,
+    /// Checked type binders in scope while lowering an open native frame.
+    pub(crate) binders: Arc<[String]>,
+    /// Generic layouts and Self selected by this open frame, separate from the closed nominal tables.
+    pub(crate) open_layouts: Arc<BTreeMap<String, String>>,
+    /// Positions in the source-owned layout table, ambiguous names carry no position.
+    pub(crate) open_layout_positions: Arc<BTreeMap<String, Option<usize>>>,
+    pub(crate) open_self: Option<incan_mir_plan_native::PlanType>,
+    /// Exact declaration paths an open frame can call without requesting a closed instance.
+    pub(crate) open_callees: Arc<BTreeMap<CanonicalSymbolId, String>>,
+    /// Checked declaration headers for inherent calls, independent of closed-specialization pruning.
+    pub(crate) open_method_headers: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
+    /// Source-trait dispatch authorized by the checked slot identities in the defining library.
+    pub(crate) open_trait_slots: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
+    /// Checked field requirements admitted in the current source default with its own Self binder.
+    pub(crate) open_trait_fields: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceField>>>,
+    /// Exact checked primitive adapter payload and the borrow its implementation can use in place.
+    pub(crate) open_primitive_receiver: Option<(CanonicalSymbolId, incan_mir_plan_native::PlanType)>,
+    /// Original nominal field declarations shared by all applied layouts in the open unit.
+    pub(crate) open_templates: Option<Arc<incan_semantics_core::body_ir::BodyIrModule>>,
+    /// Actual native arguments while projecting one field of a generic nominal.
+    pub(crate) layout_arguments: Arc<BTreeMap<String, incan_mir_plan_native::PlanType>>,
+}
+
+/// Nominal identity tables shared by closed frames and by each open frame's binder scope.
+#[derive(Clone, Debug, Default)]
+pub struct ConstructorTables {
     pub owners: HashMap<String, usize>,
     pub generic_owners: HashMap<String, usize>,
     pub generic_arities: HashMap<String, usize>,
     pub named: BTreeMap<String, Vec<usize>>,
+    pub carriers: HashMap<String, Vec<usize>>,
+    pub enum_carriers: HashMap<String, usize>,
+    pub enum_count: usize,
     pub source_files: BTreeMap<String, String>,
     pub package_versions: BTreeMap<String, String>,
     pub validated_constructors: BTreeSet<CanonicalSymbolId>,
     pub count: usize,
+}
+
+impl Deref for ConstructorIndex {
+    type Target = ConstructorTables;
+
+    /// Share the same layout positions across native frames.
+    fn deref(&self) -> &Self::Target {
+        &self.tables
+    }
+}
+
+impl DerefMut for ConstructorIndex {
+    /// Fork layout tables only when the unit appends to a shared generation.
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.tables)
+    }
 }
 
 /// Index each retained constructor once, preserving independent all-row and generic-row first-match order.
@@ -68,11 +124,83 @@ pub fn extend_constructor_index(constructors: &mut ConstructorIndex, declaration
             .entry(declaration.name.clone())
             .or_default()
             .push(position);
+        if let Some(key) = nominal_carrier_key(&declaration.canonical) {
+            constructors.carriers.entry(key).or_default().push(position);
+        }
         if let Some(contract) = &declaration.validated_constructor {
             constructors.validated_constructors.insert(contract.constructor.clone());
         }
     }
     constructors.count = declarations.len();
+}
+
+/// Index the source enums appended since the last generation by carrier name, keeping each name's first position. The
+/// indexed rows must be an unchanged prefix of `declarations`.
+pub fn extend_enum_index(constructors: &mut ConstructorIndex, declarations: &[EnumDeclaration]) {
+    for (position, declaration) in declarations.iter().enumerate().skip(constructors.enum_count) {
+        constructors
+            .enum_carriers
+            .entry(declaration.carrier_name())
+            .or_insert(position);
+    }
+    constructors.enum_count = declarations.len();
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECLARATION_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of declarations this test thread's lookups read because no index covered them.
+#[cfg(test)]
+pub(crate) fn declaration_rows_read() -> usize {
+    DECLARATION_ROWS_READ.with(std::cell::Cell::get)
+}
+
+/// Every position in `declarations` whose identity encodes the carrier key `key`, in table order.
+pub fn carrier_positions(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    key: &str,
+) -> impl Iterator<Item = usize> {
+    let encodes =
+        move |position: &usize| nominal_carrier_key(&declarations[*position].canonical).as_deref() == Some(key);
+    let listed = constructors.carriers.get(key).into_iter().flatten().copied();
+    indexed_positions(listed, constructors.count, declarations.len(), encodes)
+}
+
+/// Every position in `declarations` whose declaration is named `name`, in table order.
+pub fn declared_positions(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    name: &str,
+) -> impl Iterator<Item = usize> {
+    let named = move |position: &usize| declarations[*position].name == name;
+    let listed = constructors.named.get(name).into_iter().flatten().copied();
+    indexed_positions(listed, constructors.count, declarations.len(), named)
+}
+
+/// The indexed positions within a table of `length` rows, then each row after the `indexed` prefix `answers` admits.
+fn indexed_positions(
+    listed: impl IntoIterator<Item = usize>,
+    indexed: usize,
+    length: usize,
+    answers: impl Fn(&usize) -> bool,
+) -> impl Iterator<Item = usize> {
+    let unlisted = (indexed..length).filter(move |position| {
+        #[cfg(test)]
+        DECLARATION_ROWS_READ.with(|count| count.set(count.get() + 1));
+        answers(position)
+    });
+    let listed = listed.into_iter().filter(move |position| *position < length);
+    listed.chain(unlisted)
+}
+
+/// The first of `declarations` a value of carrier `name` is, if it is a source enum.
+pub fn enum_position(constructors: &ConstructorIndex, declarations: &[EnumDeclaration], name: &str) -> Option<usize> {
+    let named = |position: &usize| declarations[*position].carrier_name() == name;
+    let listed = constructors.enum_carriers.get(name).copied();
+    indexed_positions(listed, constructors.enum_count, declarations.len(), named).next()
 }
 
 /// Retain source-template arities beside specialized layout positions without copying invalid template indices.
@@ -246,7 +374,12 @@ fn retains_source_arguments(declarations: &[NominalDeclaration], constructors: &
     if let Some(position) = constructors.owners.get(base) {
         return !native_owner(&declarations[*position]);
     }
-    if base == OWNED_CALLABLE_STORAGE {
+    if matches!(
+        base,
+        OWNED_CALLABLE_STORAGE
+            | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+            | incan_semantics_core::BORROWING_CALLABLE_STORAGE
+    ) {
         return false;
     }
     collection_type(base).is_none()

@@ -1,0 +1,39 @@
+"""Carry the unit key's exact authored inputs to the checked Loaf publication."""
+
+from std.encoding.hex import hexlify, unhexlify
+from std.hash import sha256
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from loaf.publication import publish_binary
+
+const SELECTOR: bytes = b"libsrc\x00"
+const FILES: bytes = b"files_"
+const MODEL: str = "compiler.library.authored-source-inputs/1"
+
+
+pub def publish_authored_inputs(path: Path, root: Path, sources: Dict[str, str]) -> Result[JsonValue, str]:
+    """Publish the selected path and digest pairs and return their private compiler request reference."""
+    prefix = root.0 + "/"
+    mut inputs: list[Value] = []
+    for file in sorted(list(sources.keys())):
+        if not file.startswith(prefix):
+            return Err(f"authored source is outside the declaring Loaf: {file}")
+        relative = file[len(prefix):]
+        digest = unhexlify(sources[file]).map_err((error) => f"invalid authored source digest for {relative}: {error}")?
+        if len(digest) != 32:
+            return Err(f"invalid authored source digest width for {relative}")
+        inputs.append(Value.Tuple([Value.Text(relative), Value.Binary(digest)]))
+    if len(inputs) == 0:
+        return Err("checked Loaf publication has no authored source input evidence")
+    description = model_description(
+        SELECTOR, MODEL, [ModelField(identity=FILES, name="files", storage="list<tuple<string,binary>>")],
+    )
+    content = encode_graph_row(SELECTOR, description, [required_value(FILES, Value.List(inputs))])?
+    publish_binary(path, content)?
+    return Ok(JsonValue.object({
+        "path": JsonValue.string(path.0),
+        "digest": JsonValue.string(hexlify(sha256.digest(content))),
+    }))

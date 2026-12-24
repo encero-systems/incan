@@ -7,17 +7,67 @@ A local Loaf is one admission however an edge spells or reaches it: nested in an
 shared by projects on one Bakery. Its diagnostics name the files in its directory, not its copy.
 """
 
+from rust::std::env::consts import OS
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write
+from loaf.engine_protocol_fixtures import json_text_is
+from loaf.json_fields import required_text
+from loaf.unit_rust import NATIVE_LIBRARY_CODE_GENERATED, NATIVE_LIBRARY_WORK_UNAVAILABLE
 from local_admission import loaf_entries
-from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from source_archive_codec import archive_digest
+from lowering_record_fixtures import (
+    attempt_trace, command_proof, engine_trace_records, metadata_native_starts, proof_count, stop_example_engine,
+)
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
+from bakery_roots import project_roots
+from home_paths import BakeryLocation
+from store_status import Retained, store_status
+
+
+pub def test_collection_keeps_only_the_current_build_and_test_selection() -> Result[None, str]:
+    """
+    Build the same two Loaves and run one test selection across ten body edits. Collection retains the current
+    program, library and test units. The unchanged follow-up replays the selected program.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    incan_loaf(root.joinpath("leaf"), "leaf", [], "7")?
+    app = incan_program(root.joinpath("app"), [("leaf", "../leaf")], "leaf_value() + 10")?
+    testcase = app.joinpath("tests/test_current.incn")
+    make_directory(testcase.parent())?
+    mut first = Retained()
+    for generation in range(11):
+        value = generation + 10
+        source = "from pub::leaf import leaf_value\n\ndef main() -> None:\n    println(leaf_value() + "
+        write(app.joinpath("src/main.incn"), source + f"{value})\n")?
+        write(testcase, f"def test_current() -> None:\n    println({value})\n    assert {value} >= 10\n")?
+        _ = run(binary(), ["build", ".", "--profile", "release"], app, store)?
+        _ = run(binary(), ["test", testcase.0, "--profile", "release", "-k", "test_current"], app, store)?
+        if generation == 0:
+            stop_example_engine(binary(), store)?
+            _ = run(oven(), ["bakery", "gc", "--keep-days", "0"], app, store)?
+            first = store_status(BakeryLocation(path=store, source="fixture"))?.live
+    stop_example_engine(binary(), store)?
+    before = store_status(BakeryLocation(path=store, source="fixture"))?
+    _ = run(oven(), ["bakery", "gc", "--keep-days", "0"], app, store)?
+    after = store_status(BakeryLocation(path=store, source="fixture"))?
+    assert before.collectable.payload_bytes > 0, "the older generations yielded no reclaimable payloads"
+    assert after.collectable.units == 0
+    assert first.units > 0 and after.live.units == first.units, "superseded units still have registrations"
+    assert after.live.payload_bytes > 0, "the current build lost its payloads"
+    for project in project_roots(store)?:
+        assert not project.orphaned
+    outcome = run(binary(), ["run", ".", "--profile", "release", "--engine-report"], app, store)?
+    assert "27" in outcome.printed.split("\n"), outcome.printed
+    assert proof_count(command_proof(outcome.printed.encode("utf-8"))?, "native_bakes")? == 0
+    return stop_example_engine(binary(), store)
 
 
 pub def test_a_locked_consumer_sees_an_edit_only_after_readmission() -> Result[None, str]:
@@ -85,6 +135,425 @@ pub def test_a_consumer_without_a_lock_built_from_its_root_sees_an_edit_only_aft
     return stop_example_engine(binary(), store)
 
 
+pub def test_published_function_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
+    """A changed function docstring reaches its signature query while ordinary calls and neighbor edits replay."""
+    check_documentation_replay(DocumentationForm.Function)?
+    return check_documentation_native_reuse()
+
+
+pub def test_published_method_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
+    """A method query follows the selected method's docstring and ignores a neighboring method's docstring."""
+    return check_documentation_replay(DocumentationForm.Method)
+
+
+pub def test_reexported_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
+    """The signature query observes the declaring module's docstring through a renamed public re-export."""
+    return check_documentation_replay(DocumentationForm.Reexport)
+
+
+enum DocumentationForm:
+    """Three ways to reach the documented declaration without changing the consumer during the test."""
+
+    Function
+    Method
+    Reexport
+
+    pub def target(self) -> tuple[str, str, str]:
+        """The consumer import, the receiver or callable, and its provider source file."""
+        match self:
+            DocumentationForm.Function => return ("describe", "describe", "src/lib.incn")
+            DocumentationForm.Method => return ("Description", "Description(value=3).describe", "src/lib.incn")
+            DocumentationForm.Reexport => return ("reexported", "reexported", "src/authored.incn")
+
+    pub def has_sections(self) -> bool:
+        """Exercise all parsed documentation fields in the free-function replay case."""
+        match self:
+            DocumentationForm.Function => return true
+            _ => return false
+
+    pub def report(self, summary: str, sections: str) -> str:
+        """Expected program output for the selected callable's documented sections."""
+        if self.has_sections():
+            return f"{summary}|Description {sections}.|Argument {sections}.|Result {sections}."
+        return summary
+
+    pub def provider(self, summary: str, neighbor: str, sections: str = "one") -> str:
+        """Keep both edited documents in the same declaring module."""
+        match self:
+            DocumentationForm.Method =>
+                return (
+                    "pub model Description:\n    pub value: int\n\n"
+                    + "    pub def describe(self) -> int:\n"
+                    + f"        \"\"\"{summary}\"\"\"\n        return self.value\n\n"
+                    + f"    pub def neighbor(self) -> int:\n        \"\"\"{neighbor}\"\"\"\n        return self.value\n"
+                )
+            DocumentationForm.Function =>
+                return (
+                    "pub def describe(input: int = 3) -> int:\n"
+                    + f"    \"\"\"{summary}\n\n    Description {sections}.\n\n"
+                    + f"    Args:\n        input: Argument {sections}.\n\n"
+                    + f"    Returns:\n        int: Result {sections}.\n    \"\"\"\n    return input\n\n"
+                    + f"pub def neighbor() -> int:\n    \"\"\"{neighbor}\"\"\"\n    return 4\n"
+                )
+            DocumentationForm.Reexport =>
+                return (
+                    f"pub def describe() -> int:\n    \"\"\"{summary}\"\"\"\n    return 3\n\n"
+                    + f"pub def neighbor() -> int:\n    \"\"\"{neighbor}\"\"\"\n    return 4\n"
+                )
+
+
+def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
+    """
+    Run reflection and an ordinary call against one admitted provider. Republish first the selected docstring and
+    then its neighbor. Compare the retained consumer's output and prove both unaffected requests start no compiler.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    app = root.joinpath("app")
+    ordinary = root.joinpath("ordinary")
+    provider = root.joinpath("doc_provider")
+    imported, target, file = form.target()
+    source = provider.joinpath(file)
+    write_documentation_projects(app, ordinary, provider, imported, target, form.has_sections())?
+    # A renamed re-export retains the declaration in the authored submodule.
+    if file != "src/lib.incn":
+        write(provider.joinpath("src/lib.incn"), "pub from authored import describe as reexported\n")?
+    write(source, form.provider("The first text.", "Old neighbor."))?
+    _ = run(oven(), ["lock"], app, store)?
+    _ = run(oven(), ["lock"], ordinary, store)?
+    original = documentation_run(app, store, "src/main.incn")?
+    assert original.value == form.report("The first text.", "one"), original.value
+    plain = documentation_run(ordinary, store, "src/main.incn")?
+    assert plain.value == "3", plain.value
+
+    write(source, form.provider("The newer text.", "Old neighbor."))?
+    _ = run(oven(), ["update", "doc_provider"], app, store)?
+    _ = run(oven(), ["update", "doc_provider"], ordinary, store)?
+    changed = documentation_run(app, store, "src/main.incn")?
+    assert changed.value == form.report("The newer text.", "one"), f"the retained signature printed {changed.value}"
+    assert proof_count(changed.report, "native_bakes")? == 1, "the native reader did not rebuild"
+    assert proof_count(changed.report, "body_ir_evaluations")? > 0, "the reflected body was not replaced"
+    assert_documentation_replay(ordinary, store, "src/main.incn", "3", attempt_trace(root, "call-replay")?)?
+
+    write(source, form.provider("The newer text.", "New neighbor."))?
+    _ = run(oven(), ["update", "doc_provider"], app, store)?
+    # Publish the provider separately so the trace below records only work on the retained consumer.
+    _ = run(oven(), ["describe-unit", "src/main.incn", "--profile", "release"], app, store)?
+    neighbor_trace = attempt_trace(root, "neighbor-replay")?
+    expected = form.report("The newer text.", "one")
+    assert_documentation_replay(app, store, "src/main.incn", expected, neighbor_trace)?
+    if form.has_sections():
+        write(source, form.provider("The newer text.", "New neighbor.", "two"))?
+        _ = run(oven(), ["update", "doc_provider"], app, store)?
+        sections = documentation_run(app, store, "src/main.incn")?
+        assert sections.value == form.report("The newer text.", "two"), sections.value
+    return stop_example_engine(binary(), store)
+
+
+def check_documentation_native_reuse() -> Result[None, str]:
+    """Prove the installed driver reuses native code for both source placements and profiles."""
+    scratch = scratch_directory()?
+    for joined in [false, true]:
+        name = match joined:
+            true => "joined"
+            false => "standalone"
+        root = scratch.path().joinpath(name)
+        store = root.joinpath("bakery")
+        app, library = prepare_position_fixture(root, joined)?
+        for profile in ["debug", "release"]:
+            check_position_edits(app, library, store, profile, joined)?
+        stop_example_engine(binary(), store)?
+    return Ok(None)
+
+
+def prepare_position_fixture(root: Path, joined: bool) -> Result[tuple[Path, Path], str]:
+    """Select the same provider with either Incan alone or the existing native callback fixture."""
+    app = root.joinpath("ordinary")
+    provider = root.joinpath("doc_provider")
+    make_directory(provider.joinpath("src"))?
+    make_directory(app.joinpath("src"))?
+    mut project = "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n"
+    if joined:
+        project += "[incan.source]\nroot = 'src'\n[rust]\nname = 'doc_provider_native'\ntype = 'lib'\n"
+        project += "build-script = false\n[rust.source]\nroot = 'rust'\n"
+        make_directory(provider.joinpath("rust/src"))?
+        inlined = native("std::hint::black_box(0)").replace(
+            "pub fn native_value", "#[inline(always)]\npub fn native_value",
+        )
+        write(provider.joinpath("rust/src/lib.rs"), inlined)?
+    write(provider.joinpath("loaf.toml"), project)?
+    manifest = "[project]\nname = \"ordinary\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(app.joinpath("loaf.toml"), manifest + "[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n")?
+    calls = match joined:
+        true => "    println(second(identity(3)))\n    println(first(3))\n"
+        false => "    println(second(identity(first())))\n"
+    write(
+        app.joinpath("src/main.incn"),
+        "from pub::doc_provider import first, identity, second\nfrom std.environ import get_or\n\n"
+        + "def main() -> None:\n    if get_or(\"DOCSTRING_POSITION_PROBE\", \"\") != \"\":\n        second(-1)\n"
+        + calls,
+    )?
+    return Ok((app, provider.joinpath("src/lib.incn")))
+
+
+def check_position_edits(app: Path, library: Path, store: Path, profile: str, joined: bool) -> Result[None, str]:
+    """Build each provider edit and check both program launch routes at the authored failure line."""
+    baseline_doc = "The first text with padding."
+    longer = "A longer docstring on a single line."
+    multiline = "A description.\n\n    Another paragraph."
+    build = ["build", "src/main.incn", "--profile", profile]
+    source = native_documentation_provider(baseline_doc, joined)
+    write(library, source)?
+    _ = run(oven(), ["update", "doc_provider"], app, store)?
+    _ = run(binary(), build, app, store)?
+    final_documentation = native_documentation_provider(multiline, joined)
+    above = final_documentation.replace("pub def first", "# Above the next declaration.\npub def first")
+    inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
+    blank = inside.replace("    if value < 0:", "\n    if value < 0:")
+    wide = "".join(list.repeat("# Move the declaration beyond its original DWARF field.\n", 256)) + blank
+    for label, edited in [
+        ("same-length", native_documentation_provider("The other text with padding.", joined)),
+        ("equal-byte-multiline", native_documentation_provider("Short text.\n\n    More text. ", joined)),
+        ("longer", native_documentation_provider(longer, joined)),
+        ("multiline", final_documentation),
+        ("comment-above", above),
+        ("comment-inside", inside),
+        ("blank", blank),
+        ("wide-declaration", wide),
+        ("remove-comment", blank.replace("# Above the next declaration.\n", "")),
+    ]:
+        write(library, edited)?
+        trace = attempt_trace(app, f"{profile}-{label}")?
+        _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+        _ = run(binary(), build, app, store, Some(trace))?
+        expected = len(edited.split("panic_any(\"docstring position probe\")")[0].split("\n"))
+        check_docstring_failure(app, store, profile, trace, expected)?
+        if OS == "macos" and profile == "debug":
+            check_debug_line(app, expected)?
+            declaration = len(edited.split("pub def second")[0].split("\n"))
+            bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
+            archive = app.joinpath("target/incan/loaves/doc_provider/debug/libdoc_provider.rlib")
+            call = match joined:
+                true => Some(len(edited.split("native_value()")[0].split("\n")))
+                false => None
+            check_debug_attributes(bundle, declaration, call)?
+            check_debug_attributes(archive, declaration, call)?
+        operations = native_library_work(trace)?
+        assert len(operations) == 0, f"{profile} {label}: {operations}"
+    write(library, native_documentation_provider(multiline, joined, signature_edit=true))?
+    trace = attempt_trace(app, f"{profile}-signature")?
+    _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+    arguments = ["run", "src/main.incn", "--profile", profile]
+    expected_output = match joined:
+        true => "5\n4.5"
+        false => "7"
+    assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == expected_output
+    operations = native_library_work(trace)?
+    assert len(operations) == 2, f"{profile}: the signature edit must compile both units: {operations}"
+    return Ok(None)
+
+
+def native_documentation_provider(documentation: str, joined: bool, signature_edit: bool = false) -> str:
+    """Retain two closures and exercise the written signatures available in each placement."""
+    mut rust_import = ""
+    mut header = "pub def first(value: int = 3) -> int:"
+    mut returned = "local(value)"
+    mut identity = "pub def identity[T](value: T) -> T:"
+    if joined:
+        rust_import = "from rust::doc_provider_native import native_value\n"
+        header = "pub def first(value: int) -> int:"
+        returned = "local(value) + native_value()"
+        identity = "pub def identity(value: int) -> int:"
+        if signature_edit:
+            header = "pub def first(value: int) -> float:"
+            returned = "float(local(value) + native_value()) + 0.5"
+    elif signature_edit:
+        header = "pub def first(value: int = 4) -> int:"
+    return (
+        "from rust::std::panic import panic_any\n" + rust_import + "\n"
+        + f"{header}\n"
+        + f"    \"\"\"{documentation}\"\"\"\n"
+        + "    local: Callable[(int) -> int] = (amount) => amount + 1\n"
+        + f"    return {returned}\n\n"
+        + f"{identity}\n    return value\n\n"
+        + "pub def second(value: int) -> int:\n"
+        + "    local: Callable[(int) -> int] = (amount) => amount + 2\n"
+        + "    if value < 0:\n        panic_any(\"docstring position probe\")\n"
+        + "    return local(value)\n"
+    )
+
+
+def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, line: int) -> Result[None, str]:
+    """The executable and Oven's launch both display the current authored line and column."""
+    direct = app.joinpath(f"target/incan/{profile}/bin/ordinary")
+    unmanaged: list[str] = []
+    managed = ["run", "src/main.incn", "--profile", profile]
+    for program, arguments in [(direct.0, unmanaged), (binary(), managed)]:
+        mut command = Command.new(program)
+        _ = command.args(arguments).current_dir(app.0)
+        if len(arguments) == 0:
+            _ = command.env_clear()
+        else:
+            _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+        _ = command.env("DOCSTRING_POSITION_PROBE", "1")
+        outcome = command.output().map_err((error) => str(error))?
+        errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+        assert not outcome.status.success(), "the authored-location probe must fail"
+        assert "docstring position probe" in errors and f"src/lib.incn:{line}:9" in errors, errors
+    return Ok(None)
+
+
+def check_debug_line(app: Path, expected: int) -> Result[None, str]:
+    """Check the platform debugger's own line rows for the selected provider statement."""
+    bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
+    mut tool = Command.new("/usr/bin/xcrun")
+    _ = tool.args(["dwarfdump", "--debug-info", "--debug-line", bundle.0])
+    outcome = tool.output().map_err((error) => str(error))?
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    assert outcome.status.success(), errors
+    text = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    owned = provider_line_tables(text)
+    for unit in text.split("debug_line["):
+        if unit.split("]")[0] not in owned and "source/loaves/doc_provider/src" not in unit:
+            continue
+        files = provider_debug_files(unit)
+        for line in unit.split("\n"):
+            fields = [field for field in line.strip().split(" ") if field != ""]
+            if len(fields) >= 4 and fields[0].startswith("0x") and fields[3] in files:
+                if fields[1] == str(expected) and fields[2] == "9":
+                    return Ok(None)
+    return Err(f"debug rows did not include authored src/lib.incn:{expected}:9")
+
+
+def check_debug_attributes(debug_artifact: Path, declaration: int, call: Option[int]) -> Result[None, str]:
+    """Resolve declaration and call coordinates after their original fields may have grown."""
+    output = Command.new("/usr/bin/xcrun").args(["dwarfdump", "--debug-info", debug_artifact.0]).output().map_err(
+        (error) => str(error),
+    )?
+    assert output.status.success(), str(from_utf8(output.stderr).map_err((error) => str(error))?)
+    text = str(from_utf8(output.stdout).map_err((error) => str(error))?)
+    for subprogram in text.split("DW_TAG_subprogram")[1:]:
+        fields = subprogram.split("\n0x")[0]
+        if 'DW_AT_name\t("second")' in fields and 'src/lib.incn")' in fields:
+            assert f"DW_AT_decl_line\t({declaration})" in fields, fields
+            if let Some(line) = call:
+                check_debug_call(text, line)?
+            return Ok(None)
+    return Err("debug information did not contain the second declaration")
+
+
+def check_debug_call(text: str, expected: int) -> Result[None, str]:
+    """Find the forced inline call in the joined object's authored debug scope."""
+    for subprogram in text.split("DW_TAG_inlined_subroutine")[1:]:
+        fields = subprogram.split("\n0x")[0]
+        if "native_value" in fields and 'src/lib.incn")' in fields:
+            assert f"DW_AT_call_line\t({expected})" in fields, fields
+            return Ok(None)
+    return Err("debug information did not contain the joined call site")
+
+
+def provider_line_tables(text: str) -> set[str]:
+    """Find the line-table offsets owned by the provider's compilation units."""
+    mut offsets: set[str] = set()
+    for unit in text.split("DW_TAG_compile_unit"):
+        attributes = unit.split("\n0x")[0]
+        if "source/loaves/doc_provider" not in attributes:
+            continue
+        for line in attributes.split("\n"):
+            if "DW_AT_stmt_list" in line and "(" in line:
+                offsets.add(line.split("(")[1].split(")")[0])
+    return offsets
+
+
+def provider_debug_files(unit: str) -> set[str]:
+    """Pick Incan file indexes so a colocated Rust row cannot satisfy the source check."""
+    mut files: set[str] = set()
+    mut index = ""
+    for line in unit.split("\n"):
+        if line.startswith("file_names["):
+            index = line.split("[")[1].split("]")[0].strip()
+        elif "name:" in line and (line.endswith('lib.incn"') or line.endswith('lib.incn>"')):
+            files.add(index)
+    return files
+
+
+def native_library_work(trace: Path) -> Result[list[str], str]:
+    """Count native code generation from sealed library receipts and completed program invocations."""
+    mut work: list[str] = []
+    for record in engine_trace_records(trace)?:
+        if json_text_is(record, "operation", "reason"):
+            marker = required_text(record, "key")?
+            if marker.startswith("oven: " + NATIVE_LIBRARY_WORK_UNAVAILABLE):
+                return Err(marker)
+            if marker.startswith("oven: " + NATIVE_LIBRARY_CODE_GENERATED):
+                work.append(marker)
+            continue
+        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
+            continue
+        name = required_text(record, "function")?
+        if name.endswith("::native_codegen_completed"):
+            if let Some(fields) = record.get("fields"):
+                if json_text_is(fields, "kind", "Program"):
+                    work.append(name)
+    return Ok(work)
+
+
+def write_documentation_projects(
+    app: Path, ordinary: Path, provider: Path, imported: str, target: str, sections: bool,
+) -> Result[None, str]:
+    """Create independent consumers so their builds share the dependency without sharing a project library."""
+    make_directory(provider.joinpath("src"))?
+    write(provider.joinpath("loaf.toml"), "[project]\nname = \"doc_provider\"\nversion = \"0.1.0\"\n")?
+    scripts = "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    dependency = "\n[dependencies]\ndoc_provider = { path = \"../doc_provider\" }\n"
+    for consumer in [app, ordinary]:
+        make_directory(consumer.joinpath("src"))?
+        manifest = f"[project]\nname = \"{consumer.name()}\"\nversion = \"0.1.0\"\n"
+        write(consumer.joinpath("loaf.toml"), manifest + scripts + dependency)?
+    opening = f"from pub::doc_provider import {imported}\n\ndef main() -> None:\n"
+    write(ordinary.joinpath("src/main.incn"), opening + f"    println({target}())\n")?
+    query = f"    signature = {target}.__signature__()\n"
+    summary = (
+        "    if let Some(doc) = signature.doc:\n"
+        + "        if let Some(summary) = doc.summary:\n            println(summary)\n"
+    )
+    mut details = ""
+    if sections:
+        details = (
+            "        if let Some(description) = doc.description:\n            println(description)\n"
+            + "        println(doc.parameters[0].description)\n"
+            + "        if let Some(returns) = doc.returns:\n            println(returns.description)\n"
+        )
+    return write(app.joinpath("src/main.incn"), opening + query + summary + details)
+
+
+def documentation_run(app: Path, store: Path, source: str) -> Result[Built, str]:
+    """Run the retained consumer and collect both its value and the engine's work receipt."""
+    ran = run(binary(), ["run", source, "--profile", "release", "--engine-report"], app, store)?
+    value = "|".join(ran.printed.strip().split("\n")[1:])
+    return Ok(Built(report=command_proof(ran.printed.encode("utf-8"))?, value=value))
+
+
+def assert_documentation_replay(
+    app: Path, store: Path, source: str, expected: str, trace: Path,
+) -> Result[None, str]:
+    """Check that the affected provider publication kept the consumer's checker, lowering and executable reusable."""
+    ran = run(binary(), ["run", source, "--profile", "release"], app, store, Some(trace))?
+    value = "|".join(ran.printed.strip().split("\n"))
+    assert value == expected, value
+    starts = metadata_native_starts(trace, app.joinpath(source), false, command="run", include_checks=true)?
+    assert len(starts) == 0, f"documentation-only replay started a compiler or linker: {starts}"
+    replay = documentation_run(app, store, source)?
+    assert replay.value == expected, replay.value
+    compile_work = [
+        "native_bakes", "unit_evaluations", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations",
+    ]
+    for counter in compile_work:
+        assert proof_count(replay.report, counter)? == 0, f"{source} performed {counter} on documentation-only replay"
+    return Ok(None)
+
+
 pub def test_a_loaf_admitted_before_it_joined_the_workspace_builds_from_its_sources() -> Result[None, str]:
     """
     A Loaf the consumer admitted while it stood alone, and that then joins the consumer's workspace, builds from its
@@ -121,10 +590,71 @@ pub def test_a_workspace_members_edit_reaches_its_consumer_at_once() -> Result[N
     return stop_example_engine(binary(), store)
 
 
+pub def test_a_rust_facet_path_edge_uses_its_admitted_copy_until_update() -> Result[None, str]:
+    """A pinned Rust path edge builds with its selected include and keeps both source files frozen until update."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    library = root.joinpath("lib_b")
+    chain_rust(library, "40 + OFFSET")?
+    source = library.joinpath("src/lib.rs")
+    included = library.joinpath("src/included.rs")
+    write(source, "include!(\"included.rs\");\n" + chain_native("40 + OFFSET"))?
+    write(included, "const OFFSET: i64 = 2;\n")?
+    app = rust_facet_consumer(root.joinpath("app"))?
+    locked = run(oven(), ["lock"], app, store)?
+    assert "admitted the local Loaf crates-io/lib_b from" in locked.printed, locked.printed
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "42"
+    write(source, "include!(\"included.rs\");\n" + chain_native("41 + OFFSET"))?
+    write(included, "const OFFSET: i64 = 3;\n")?
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "42"
+    _ = run(oven(), ["update", "crates-io/lib_b"], app, store)?
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "44"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_rust_facet_workspace_members_edit_reaches_its_consumer_at_once() -> Result[None, str]:
+    """The same Rust path edge reads the workspace member directly and sees its next edit."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"lib_b\"]\n")?
+    library = root.joinpath("lib_b")
+    chain_rust(library, "7")?
+    app = rust_facet_consumer(root.joinpath("app"))?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "7" and len(admissions(first)) == 0, first.printed + first.errors
+    write(library.joinpath("src/lib.rs"), chain_native("8"))?
+    edited = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert edited.printed.strip() == "8" and len(admissions(edited)) == 0, edited.printed + edited.errors
+    return stop_example_engine(binary(), store)
+
+
+pub def test_oven_update_reports_the_rust_facet_archive_it_readmits() -> Result[None, str]:
+    """With no lock, update finds a Rust path slot in an array and reports the digest of the new archive."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    library = root.joinpath("lib_b")
+    chain_rust(library, "7")?
+    app = rust_facet_consumer(root.joinpath("app"), array_slot=true)?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "7" and len(admissions(first)) == 1, first.printed + first.errors
+    assert not app.joinpath("oven.lock").is_file()
+    write(library.joinpath("src/lib.rs"), chain_native("8"))?
+    digest = archive_digest(loaf_entries(library)?)?
+    updated = run(oven(), ["update", "crates-io/lib_b"], app, store)?
+    assert "crates-io/lib_b: admitted again from ../lib_b" in updated.printed, updated.printed
+    assert "admitted the local Loaf crates-io/lib_b from" in updated.printed, updated.printed
+    assert digest in updated.printed and digest not in first.errors, updated.printed
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "8"
+    return stop_example_engine(binary(), store)
+
+
 pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None, str]:
     """
     A Rust part that reads a file outside its `.rs` tree fails its build from the admitted copy, and the failure names
-    that file relative to the Loaf as one the Loaf's facets do not select, not only rustc's path into the Bakery.
+    that file relative to the Loaf. An absolute include outside the copy is also refused when the file exists.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -132,7 +662,7 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
     leaf(root.joinpath("leaf"), "7")?
     make_directory(root.joinpath("leaf/data"))?
     write(root.joinpath("leaf/data/value.txt"), "7\n")?
-    reading = "pub fn native_value() -> i64 {\n    include_str!(\"../../data/value.txt\").trim().parse().unwrap()\n}\n"
+    reading = 'pub fn native_value() -> i64 { if include_str!("../../data/value.txt").is_empty() { 0 } else { 1 } }\n'
     write(root.joinpath("leaf/rust/src/lib.rs"), reading)?
     app = consumer(root.joinpath("app"), "../leaf")?
     match run(binary(), ["run", "src/main.incn"], app, store):
@@ -141,6 +671,14 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
             physical = io_result(root.joinpath("leaf").resolve())?
             named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
             assert named in refusal, refusal
+    library = root.joinpath("lib_b")
+    external = io_result(root.joinpath("leaf/data/value.txt").resolve())?
+    chain_rust(library, f"if include_str!(\"{external.0}\").is_empty() {{ 0 }} else {{ 1 }}")?
+    direct = rust_facet_consumer(root.joinpath("direct"))?
+    match run(binary(), ["run", "src/main.incn"], direct, store):
+        Ok(_) => return Err("a Rust facet built with a live source outside its admitted copy")
+        Err(refusal) =>
+            assert f"`{external.0}` is outside the admitted copy of the local Loaf" in refusal, refusal
     return stop_example_engine(binary(), store)
 
 
@@ -345,6 +883,19 @@ def chain_consumer(root: Path) -> Result[Path, str]:
     return Ok(io_result(root.resolve())?)
 
 
+def rust_facet_consumer(root: Path, array_slot: bool = false) -> Result[Path, str]:
+    """A program that calls its sibling Rust Loaf directly through the declared dependency alias."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    mut edge = '{ loaf = "crates-io/lib_b", path = "../lib_b" }'
+    if array_slot:
+        edge = "[" + edge + "]"
+    write(root.joinpath("loaf.toml"), manifest + f"\n[dependencies]\nlib_b = {edge}\n")?
+    program = "from rust::lib_b import b_value\n\ndef main() -> None:\n    println(b_value())\n"
+    write(root.joinpath("src/main.incn"), program)?
+    return Ok(io_result(root.resolve())?)
+
+
 def verify_unadmitted_edit(root: Path, app: Path, store: Path) -> Result[None, str]:
     """
     Edit the Loaf's Rust and Incan sources: the next build still prints the admitted value and does no native work.
@@ -401,21 +952,20 @@ def from_root(app: Path, store: Path) -> Result[JsonValue, str]:
     return command_proof(outcome.printed.encode("utf-8"))
 
 
-def run(program: str, arguments: list[str], directory: Path, store: Path) -> Result[Ran, str]:
-    """Run one command in `directory` against `store`, refusing a failed command with what it printed."""
-    outcome = Command
-        .new(program)
-        .args(arguments)
-        .current_dir(directory.0)
-        .env("INCAN_BAKERY", store.0)
-        .env_remove("INCAN_ENGINE_TRACE")
-        .output()
-        .map_err((error) => str(error))?
+def run(
+    program: str, arguments: list[str], directory: Path, store: Path, trace: Option[Path] = None,
+) -> Result[Ran, str]:
+    """Run one command in the fixture's Bakery and optionally retain its compiler-start trace."""
+    mut command = Command.new(program)
+    _ = command.args(arguments).current_dir(directory.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    if let Some(path) = trace:
+        _ = command.env("INCAN_ENGINE_TRACE", path.0)
+    outcome = command.output().map_err((error) => str(error))?
     printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
     errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
     if not outcome.status.success():
-        command = " ".join([program] + arguments)
-        return Err(f"{command} failed: {printed}{errors}")
+        invocation = " ".join([program] + arguments)
+        return Err(f"{invocation} failed: {printed}{errors}")
     return Ok(Ran(printed=printed, errors=errors))
 
 

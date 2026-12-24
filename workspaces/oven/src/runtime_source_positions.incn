@@ -1,0 +1,156 @@
+"""Authenticate current Loaf positions and place the executable image that carries them."""
+
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.io import BytesIO, Endian
+from pub::internal_models.library_fact_archive import published_runtime_positions
+from pub::incan_platform.error_text import io_result
+from loaf.codegen import SOURCE_PREFIX
+from loaf.bakery import payload_current
+from loaf.bakery_records import FactFile
+from loaf.store_path_conversion import payload_path
+from loaf.darwin_executable import append_image_positions
+from loaf.darwin_debug_positions import retire_link_debug_map, write_authored_debug_bundle
+from loaf.dwarf_line_program import line_positions
+from loaf.native_caller_positions import bind_caller_positions
+from loaf.elf_debug_positions import write_authored_elf_positions
+from loaf.files import make_directory
+from loaf.publication import place
+from loaf.target_selection import targets_apple, targets_linux
+from loaf.unit_freshness import fingerprint
+from loaf.view_directory import clone, replace_view_directory
+from loaf.view_lock import read_view_lock
+from loaf.toolchain import Toolchain
+from loaf.unit import UnitDescription
+from loaf.unit_publication import record_payload, verified_payload
+from loaf.verification_execution_layout import execution_file
+
+
+pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Borrowed[Toolchain]) -> list[str]:
+    """Carry the selected manifest paths with the launch descriptor without reading any position records."""
+    if not toolchain.supports_native_library_reuse:
+        return []
+    mut entries: set[str] = set()
+    for loaf in unit.loaves:
+        manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
+        entries.add(f"{native_crate_name(loaf.name)}\t{manifest.0}")
+    return sorted([entry for entry in entries])
+
+
+pub def runtime_positions(sources: list[str]) -> Result[str, str]:
+    """Authenticate each selected manifest under its view hold and render only its position rows."""
+    mut maps: list[str] = []
+    for source in sources:
+        binding = source.split("\t")
+        if len(binding) != 2:
+            return Err("malformed runtime position source binding")
+        manifest = Path(binding[1])
+        held = read_view_lock(manifest.parent())?
+        admitted = verified_payload(manifest)?
+        rows = published_runtime_positions(manifest.0, admitted.payload, f"{SOURCE_PREFIX}/loaves/{binding[0]}")?
+        if rows != "":
+            maps.append(rows)
+    return Ok("".join(maps))
+
+
+pub def positioned_image_key(code: str, rows: str, debug: bool) -> Result[str, str]:
+    """Identify the executable and the exact positions it carries, independently of native selection."""
+    if rows == "":
+        return Ok(code)
+    if debug and targets_linux():
+        return fingerprint(["incan.positioned-executable.elf-debug/1", code, rows])
+    if debug and targets_apple():
+        return fingerprint(["incan.positioned-executable.darwin-debug/2", code, rows])
+    return fingerprint(["incan.positioned-executable/1", code, rows])
+
+
+pub def positioned_file(output: Path, identity: str, code: str, rows: str) -> Result[Path, str]:
+    """Name the image of `output` that carries the positions in `rows` beside its baked code."""
+    debug = output.parent().parent().name() == "debug"
+    return execution_file(output, identity, positioned_image_key(code, rows, debug)?)
+
+
+pub def view_positioned_image(
+    store: Path, code: FactFile, destination: Path, rows: str, debug: bool,
+) -> Result[bool, str]:
+    """
+    Under the executable view hold, retain a matching position image or publish a complete one.
+
+    1. Authenticate both the selected baked code and any reusable positioned image.
+    2. Embed the new position data in a private executable, then publish its own byte receipt.
+    """
+    # 1. The view and the baked code have separate receipts.
+    elf_debug = debug and targets_linux()
+    key = positioned_image_key(code.digest, rows, debug)?
+    if let Some(debug_ready) = current_positioned_view(destination, key)?:
+        return Ok(debug_ready)
+    if not payload_current(store, code):
+        return Err(f"{code.path}: native payload changed before position publication")
+    # 2. A reader never sees the partially updated or unsigned file.
+    make_directory(destination.parent())?
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-positions-", "", Some(destination.parent())))?
+    staged = scratch.path().joinpath(destination.name())
+    clone(payload_path(store, code.digest), staged, true)?
+    footer = position_payload(rows)?
+    positions = line_positions(rows)?
+    staged_debug = bundle_path(staged)
+    target_debug = bundle_path(destination)
+    mut members: list[str] = []
+    mut authored = false
+    if debug and targets_apple():
+        authored = write_authored_debug_bundle(store, staged, positions, scratch.path(), staged_debug)?
+        if authored:
+            retire_link_debug_map(staged)?
+    if targets_apple() or targets_linux():
+        bind_caller_positions(staged, positions)?
+    if targets_apple():
+        append_image_positions(staged, footer)?
+    else:
+        if elf_debug:
+            _ = write_authored_elf_positions(staged, positions)?
+        file = io_result(staged.open("ab"))?
+        _ = io_result(file.write_bytes(footer))?
+    if authored:
+        replace_view_directory(staged_debug, target_debug)?
+        record_payload(debug_data(target_debug, destination.name()), key)?
+        members.append("authored-dsym")
+    place(staged, destination)?
+    record_payload(destination, key, members)?
+    return Ok(len(members) > 0)
+
+
+def current_positioned_view(destination: Path, key: str) -> Result[Option[bool], str]:
+    """Check the signed executable and any debug data as separately authenticated outputs."""
+    if let Ok(found) = verified_payload(destination):
+        if found.identity == key:
+            if "authored-dsym" not in found.provenance:
+                return Ok(Some(false))
+            data = debug_data(bundle_path(destination), destination.name())
+            if let Ok(debug) = verified_payload(data):
+                if debug.identity == key:
+                    return Ok(Some(true))
+    return Ok(None)
+
+
+pub def bundle_path(binary: Path) -> Path:
+    """Name the platform debugger's separate bundle for this executable."""
+    return Path(f"{binary.0}.dSYM")
+
+
+def debug_data(bundle: Path, name: str) -> Path:
+    """Select the DWARF image named for the executable inside Apple's bundle."""
+    return bundle.joinpath("Contents/Resources/DWARF").joinpath(name)
+
+
+def position_payload(rows: str) -> Result[bytes, str]:
+    """Write UTF-8 bytes followed by a fixed length and versioned magic."""
+    data = rows.encode("utf-8")
+    if len(data) > 64 * 1024 * 1024:
+        return Err("native source positions exceed the executable table limit")
+    buffer = BytesIO(data)
+    _ = io_result(buffer.seek(0, 2))?
+    count: u64 = len(data).wrapping_resize()
+    _ = io_result(buffer.write(count, Endian.Little))?
+    _ = io_result(buffer.write_bytes(b"INCNPOS1"))?
+    return Ok(buffer.getvalue())

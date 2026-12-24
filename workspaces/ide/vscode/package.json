@@ -21,6 +21,7 @@
     }
   },
   "main": "./out/extension.js",
+  "activationEvents": ["workspaceContains:loaf.toml"],
   "contributes": {
     "languages": [
       {
@@ -116,7 +117,7 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "test": "npm run compile && node --test out/binaryResolution.test.js",
+    "test": "npm run compile && node --test out/binaryResolution.test.js out/extension.test.js",
     "watch": "tsc -watch -p ./"
   },
   "dependencies": {

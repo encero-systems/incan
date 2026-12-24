@@ -4,21 +4,28 @@ test in its own process, every invocation afresh, under the runner options of on
 """
 
 from rust::std::cell import RefCell
-from rust::std::env import temp_dir
+from rust::std::env import temp_dir, var_os
+from rust::std::ffi import OsString
 from rust::std::fs import File
+from rust::std::mem import take
+from rust::std::ops import Deref, DerefMut
 from rust::std::process import Child, Command, Stdio, id as process_id
-from rust::std::io import Write, stderr, stdout
+from rust::std::io import BufRead, BufReader, Write, stderr, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
+from rust::std::os::unix::ffi import OsStringExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from std.json import JsonValue
-from files import parse_json, read, read_bytes
+from files import parse_json, read, read_bytes, write
 from bakery import bakery, fact_file
+from compiler_worker import TestWorker
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
-from pub::incan_platform.children import spawn_unmasked
+from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
+from exit_status import signal_text
+from program_authority import ProgramPolicy, rust_harness_catalog
 from intake import read_project, source_root_of
 from json_fields import array, text_field
 from observation import trace_launch
@@ -28,9 +35,11 @@ from runner_reports import Outcome, Status, json_record, json_summary, junit, sl
 from runner_selection import keyword_matches, keyword_may_select, markers_match, shuffle_seed, shuffled
 from rust_target import decoded
 from rust_binaries import BuiltBinary
+from runner_executables import EXECUTABLE_STORE
 from toolchain import Toolchain
 from unit import UnitDescription
 from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_sources(project: Path) -> Result[list[Path], str]:
@@ -122,12 +131,16 @@ pub def tests_binary(unit: UnitDescription) -> Path:
     return stored_executable(unit, f"tests/{test_source_name(unit)}")
 
 
-pub def compile_tests(unit: UnitDescription, toolchain: Toolchain) -> Result[Made, str]:
+pub def compile_tests(
+    unit: UnitDescription, toolchain: Toolchain, test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[Made, str]:
     """
     Compile a test unit once, unless its stored executable is current; the compiler's status and the executable. A
     test module of a project links the project's shared library (`project_library`) rather than compiling its modules.
     """
-    return make_unit(with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true)
+    return make_unit(
+        with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true, test_worker=test_worker,
+    )
 
 
 pub def run_tests(unit: UnitDescription, toolchain: Toolchain) -> Result[i32, str]:
@@ -145,9 +158,10 @@ pub def run_collected(binary: Path, file: str) -> Result[i32, str]:
     return run_session(collected_cases(binary, file, file)?, RunnerOptions(), 0)
 
 
-pub def run_rust_harness(binary: Path, project: Path) -> Result[i32, str]:
+pub def run_rust_harness(binary: Path, project: Path, rustc: str) -> Result[i32, str]:
     """Report each discovered Rust unit test with the same outcome and exit semantics as Incan tests."""
-    return run_session(rust_cases(binary, project)?, RunnerOptions(), 0)
+    selected = ProgramLaunch.rust_harness(binary.0, binary.0, None)
+    return run_session(listed_rust_cases(binary, project, selected, rustc)?, RunnerOptions(), 0)
 
 
 pub model TestCase:
@@ -165,6 +179,8 @@ pub model TestCase:
     pub selected: Option[ProgramLaunch] = None
     # The directory a Rust harness runs in; empty for an Incan test.
     pub project: str = ""
+    # The compiler that built this Rust harness.
+    pub rustc: Option[str] = None
     pub skip: Option[str] = None
     pub xfail: Option[str] = None
     pub slow: bool = false
@@ -199,20 +215,6 @@ pub model TestCase:
             names.append(mark)
         return names
 
-    pub def admissible(self, running: list[TestCase]) -> bool:
-        """Whether a test may start beside the running ones: no shared `@resource`, and `@serial` runs alone."""
-        if len(running) == 0:
-            return true
-        if self.serial:
-            return false
-        for other in running:
-            if other.serial:
-                return false
-            for resource in self.resources:
-                if resource in other.resources:
-                    return false
-        return true
-
     pub def limit(self, runner: RunnerOptions) -> int:
         """A test's time limit in milliseconds: its `@timeout`, otherwise `--timeout`; zero sets none."""
         if self.timeout_ms > 0:
@@ -227,11 +229,8 @@ pub model TestCase:
         command.arg("--exact").arg(self.native).arg("--nocapture")
         if self.project != "":
             command.current_dir(self.project)
-        command.stdin(Stdio.null())
-        command.stdout(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
-        command.stderr(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
         trace_launch(self.binary)
-        child = spawn_unmasked(command).map_err((error) => f"cannot run {self.binary}: {error}")?
+        child = self.start(command, output, errors)?
         return Ok(
             Running(
                 position=position,
@@ -242,15 +241,18 @@ pub model TestCase:
             ),
         )
 
-    pub def judged(self, item: Running, passed: bool, elapsed: int, runner: RunnerOptions) -> Result[Finished, str]:
+    pub def judged(
+        self, item: Running, terminal: ChildTerminal, elapsed: int, runner: RunnerOptions,
+    ) -> Result[Finished, str]:
         """
         One ended test's outcome under its collected policy.
 
         1. An exact selection that ran no native test failed, whatever its status.
         2. A Rust test its harness ignored is skipped.
         3. An expected failure holds when it fails and does not when it passes, unless `--run-xfail` runs it plainly.
-        4. Any other test passed or failed by its status.
+        4. Any other test passed or failed by its status; a failure a signal caused names the signal as its reason.
         """
+        passed = terminal.succeeded()
         printed = read_bytes(item.output)?
         complained = read_bytes(item.errors)?
         mut finished = Finished(outcome=self.outcome(Status.Passed, "", elapsed), output=printed, errors=complained)
@@ -278,6 +280,8 @@ pub model TestCase:
         # 4. Any other test holds when it passed.
         if not passed:
             finished.outcome.status = Status.Failed
+            if let ChildTerminal.Signaled(signal) = terminal:
+                finished.outcome.reason = f"ended by {signal_text(signal)}"
         return Ok(finished)
 
     pub def timed_out(self, item: Running, elapsed: int, limit: int) -> Result[Finished, str]:
@@ -288,16 +292,45 @@ pub model TestCase:
         return Ok(Finished(outcome=self.outcome(Status.Failed, reason, elapsed), output=printed, errors=complained))
 
     pub def command(self) -> Command:
-        """Bind the compiled executable while retaining the ordinary test name as its argument zero."""
-        mut command = Command.new(self.executable())
-        command.arg0(self.binary)
-        return command
+        """Prepare the same executable and Rust compiler selection used for discovery."""
+        return test_command(self.executable(), self.binary, self.rustc)
+
+    pub def start(
+        self, mut command: BorrowedMut[Command], output: Path, errors: Path, cases: Option[str] = None,
+    ) -> Result[Child, str]:
+        """
+        Use the selected executable's launch request while retaining the runner's output files. A contained test gets
+        a private temporary directory beside them, which the runner's scratch removes with them.
+        """
+        printed = Stdio.from(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
+        complained = Stdio.from(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
+        if let Some(selected) = self.selected:
+            temporary = output.parent().joinpath(output.stem() + ".tmp")
+            temporary.mkdir(true, true).map_err((error) => f"{temporary.0}: cannot {error.message()}")?
+            private = temporary.resolve().map_err((error) => f"{temporary.0}: cannot {error.message()}")?
+            return selected.start(command, Stdio.null(), printed, complained, cases, Some(private.0))
+        if let Some(group) = cases:
+            command.env("INCAN_TEST_CASES", group)
+        command.stdin(Stdio.null()).stdout(printed).stderr(complained)
+        return spawn_unmasked(command).map_err((error) => f"cannot run {self.binary}: {error}")
 
     pub def executable(self) -> str:
         """Return the exact executable owned by this case, or the file an explicit caller supplied."""
         if let Some(selected) = self.selected:
             return selected.program
         return self.binary
+
+    pub def runner_owner(self) -> str:
+        """The runner's owner of this case's executable; empty when the runner does not own it."""
+        if let Some(selected) = self.selected:
+            return selected.runner_owner()
+        return ""
+
+    pub def retire_runner(self) -> Result[None, str]:
+        """Retire this case's runner-owned executable with its view."""
+        if let Some(selected) = self.selected:
+            _ = selected.retire_runner()?
+        return Ok(None)
 
     pub def outcome(self, status: Status, reason: str, elapsed: int) -> Outcome:
         """An outcome for `self`, named as its reports name it."""
@@ -320,8 +353,9 @@ pub model TestCase:
 
     pub def group_finished(
         self,
-        item: Running,
-        printed: str,
+        found: GroupCase,
+        errors: bytes,
+        terminal: ChildTerminal,
         tail: str,
         elapsed: int,
         runner: RunnerOptions,
@@ -329,11 +363,10 @@ pub model TestCase:
         """
         One case of an ended file group, settled from its markers as `judged` settles a test of its own.
 
-        1. A case the group never finished failed, with the group's own error output.
+        1. A case the group never finished failed, with the group's own error output and the signal that ended it.
         2. An expected failure inverts the observed outcome, unless `--run-xfail` runs it plainly.
         3. Any other case holds when its end marker says it passed; a failure shows the message it was raised with.
         """
-        found = group_case(printed, self.member, self.native)
         mut finished = Finished(
             outcome=self.outcome(Status.Passed, "", group_duration(found, elapsed)),
             output=RustString.from(found.output + tail).into_bytes(),
@@ -341,8 +374,11 @@ pub model TestCase:
         # 1. The group ended before this case finished.
         if not found.finished:
             finished.outcome.status = Status.Failed
-            finished.errors = read_bytes(item.errors)?
-            finished.note = f"{self.binary} ended before {self.member} finished\n"
+            finished.errors = errors
+            mut ending = "ended"
+            if let ChildTerminal.Signaled(signal) = terminal:
+                ending = f"was ended by {signal_text(signal)}"
+            finished.note = f"{self.binary} {ending} before {self.member} finished\n"
             return Ok(finished)
         # 2. An expected failure inverts the observed outcome.
         match self.xfail:
@@ -367,9 +403,12 @@ pub def collected_cases(binary: Path, file: str, label: str, path: str = "") -> 
     return cases_from_report(test_report(binary), binary, file, label, path, None)
 
 
-pub def selected_cases(made: Made, binary: Path, file: str, label: str, path: str = "") -> Result[list[TestCase], str]:
+pub def selected_cases(
+    made: Made, binary: Path, file: str, label: str, path: str = "", policy: ProgramPolicy = ProgramPolicy(),
+) -> Result[list[TestCase], str]:
     """Read the report that belongs to the exact executable owned by every returned test case."""
-    launch = ProgramLaunch.from_compilation(made, binary)?
+    mut launch = ProgramLaunch.from_compilation(made, binary)?
+    launch.select_authority(policy)?
     mut report = test_report(made.launch)
     if let Some(fact) = made.fact:
         name = test_report(Path(binary.name())).0
@@ -384,6 +423,13 @@ def cases_from_report(
 ) -> Result[list[TestCase], str]:
     """Collect metadata without running a program or reopening a replaceable report."""
     document = parse_json(read(report)?)?
+    return decode_cases(document, binary, file, label, path, selected)
+
+
+pub def decode_cases(
+    document: JsonValue, binary: Path, file: str, label: str, path: str, selected: Option[ProgramLaunch] = None,
+) -> Result[list[TestCase], str]:
+    """Name cases from the compiler's census or from the companion to a selected executable."""
     tests = array(document, []).map_err((_) => "compiler test report must be an array")?
     mut cases: list[TestCase] = []
     for test in tests:
@@ -450,26 +496,22 @@ def names(test: JsonValue, field: str) -> list[str]:
     return found
 
 
-pub def rust_cases(binary: Path, project: Path) -> Result[list[TestCase], str]:
-    """The tests a Rust harness lists, which is their inventory authority rather than source scanning."""
-    return listed_rust_cases(binary, project, None)
+pub def selected_rust_cases(
+    built: BuiltBinary, project: Path, rustc: str, policy: ProgramPolicy, profile: str,
+) -> Result[list[TestCase], str]:
+    """List and run the same Rust harness with its build compiler and selected authority."""
+    mut selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
+    if policy.requested():
+        selected.select_authority(policy, Some(rust_harness_catalog(profile)?))?
+    return listed_rust_cases(Path(built.view), project, selected, rustc)
 
 
-pub def selected_rust_cases(built: BuiltBinary, project: Path) -> Result[list[TestCase], str]:
-    """List and later run the same Rust harness, with its ordinary name for reporting."""
-    selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
-    return listed_rust_cases(Path(built.view), project, Some(selected))
-
-
-def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunch]) -> Result[list[TestCase], str]:
+def listed_rust_cases(binary: Path, project: Path, selected: ProgramLaunch, rustc: str) -> Result[list[TestCase], str]:
     """Ask the selected harness for the exact tests it compiled."""
-    mut program = binary.0.clone()
-    if let Some(launch) = selected:
-        program = launch.program
-    mut command = Command.new(program)
-    command.arg0(binary.0)
+    mut command = test_command(selected.program, binary.0, Some(rustc))
     command.arg("--list").arg("--format").arg("terse").current_dir(project.0)
-    output = command.output().map_err((error) => f"cannot list {binary.0}: {error}")?
+    child = selected.start(command, Stdio.null(), Stdio.piped(), Stdio.piped())?
+    output = child.wait_with_output().map_err((error) => f"cannot list {binary.0}: {error}")?
     if not output.status.success():
         return Err(f"cannot list {binary.0}: {decoded(output.stderr)}")
     mut cases: list[TestCase] = []
@@ -480,10 +522,29 @@ def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunc
         cases.append(
             TestCase(
                 file=binary.name(), label=binary.name(), name=name, native=name,
-                binary=binary.0, project=project.0, selected=selected,
+                binary=binary.0, project=project.0, selected=Some(selected), rustc=Some(rustc),
             ),
         )
     return Ok(cases)
+
+
+def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
+    """
+    Keep the harness's logical name and give Rust tests the compiler that built them. The runner's executable store
+    belongs to this invocation alone, so the commands a test starts keep the Bakery's reuse.
+    """
+    mut command = Command.new(program)
+    command.arg0(logical)
+    command.env_remove(str(EXECUTABLE_STORE))
+    if let Some(compiler) = rustc:
+        # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name.
+        mut search = OsString.from_vec(Path(compiler).parent().0.encode())
+        search.push(":")
+        match var_os("PATH"):
+            Some(inherited) => _ = search.push(inherited)
+            None => _ = search.push("/usr/bin:/bin")
+        command.env("RUSTC", compiler).env("PATH", search)
+    return command
 
 
 def reason(test: JsonValue, marker: str) -> Option[str]:
@@ -502,8 +563,10 @@ pub def run_session(cases: list[TestCase], runner: RunnerOptions, compiled: i32)
     3. Run the tests and write the requested reports; any failed test or unexpected pass fails the run.
     """
     started = Instant.now()
-    # 1. Selection reads only the compiler's report.
+    # 1. Selection reads only the compiler's report. A runner-owned executable none of whose tests is selected goes now.
     selected, seed = selection(cases, runner)?
+    mut owners = runner_owners(selected)
+    retire_unselected(cases, owners)?
     if runner.list:
         for test_case in selected:
             println(f"{test_case.file}::{test_case.name}")
@@ -529,7 +592,7 @@ pub def run_session(cases: list[TestCase], runner: RunnerOptions, compiled: i32)
     if let Some(value) = seed:
         if runner.format == ReportFormat.Console:
             println(f"shuffle seed: {value}")
-    outcomes = execute(selected, runner)?
+    outcomes = execute(selected, runner, owners)?
     elapsed = int(started.elapsed().as_millis())
     report_session(outcomes, runner, elapsed, seed)?
     for outcome in outcomes:
@@ -543,6 +606,15 @@ def selection(cases: list[TestCase], runner: RunnerOptions) -> Result[tuple[list
     The tests a run selects, in run order, and the shuffle seed when it shuffles. Slow tests need `--slow`; marker
     selection needs the compiler's marker report.
     """
+    chosen = matching_cases(cases, runner)?
+    if not runner.shuffle:
+        return Ok((chosen, None))
+    seed = shuffle_seed(runner.seed)
+    return Ok(([chosen[index] for index in shuffled(len(chosen), seed)], Some(seed)))
+
+
+pub def matching_cases(cases: list[TestCase], runner: RunnerOptions) -> Result[list[TestCase], str]:
+    """Apply case selection and marker policy in discovery order before choosing a test partition."""
     marker_policy = runner.markers != "" or runner.strict_markers
     for test_case in cases:
         if marker_policy and not test_case.marked:
@@ -560,10 +632,34 @@ def selection(cases: list[TestCase], runner: RunnerOptions) -> Result[tuple[list
         if not markers_match(runner.markers, test_case.markers())?:
             continue
         chosen.append(test_case)
-    if not runner.shuffle:
-        return Ok((chosen, None))
-    seed = shuffle_seed(runner.seed)
-    return Ok(([chosen[index] for index in shuffled(len(chosen), seed)], Some(seed)))
+    return Ok(chosen)
+
+
+model TestJob:
+    """A harness process has one admission claim covering every selected case it will execute."""
+
+    positions: list[int] = []
+    resources: set[str] = set()
+    serial: bool = false
+
+    def include(mut self, position: int, test_case: Borrowed[TestCase]) -> None:
+        """Append one case in selection order and include the resources it could acquire."""
+        self.positions.append(position)
+        if test_case.serial:
+            self.serial = true
+        for resource in test_case.resources:
+            self.resources.add(resource)
+
+    def admissible(self, active: Borrowed[list[Running]], jobs: Borrowed[list[TestJob]]) -> bool:
+        """Start only when no active process holds a requested resource and any serial case can run alone."""
+        for item in active:
+            let other: Borrowed[TestJob] = jobs[item.job]
+            if self.serial or other.serial:
+                return false
+            for resource in self.resources:
+                if resource in other.resources:
+                    return false
+        return true
 
 
 model Running:
@@ -574,8 +670,11 @@ model Running:
     child: Rc[RefCell[Child]]
     output: Path
     errors: Path
+    pub job: int = 0
     # The selection positions a file group settles together; empty for one test.
     members: list[int] = []
+    group: Option[Rc[RefCell[GroupCapture]]] = None
+    monitor_group: bool = false
 
 
 model Finished:
@@ -587,47 +686,115 @@ model Finished:
     note: str = ""
 
 
-def execute(selected: list[TestCase], runner: RunnerOptions) -> Result[list[Outcome], str]:
+def execute(selected: list[TestCase], runner: RunnerOptions, mut owners: Dict[str, int]) -> Result[list[Outcome], str]:
     """
     Run the selected tests, at most `--jobs` at once, each in a process of its own, and print each outcome in
-    selection order as soon as every earlier one has settled. `--exitfirst` starts no test after a failure.
+    selection order as soon as every earlier one has settled. `--exitfirst` starts no test after a failure. A
+    runner-owned executable is retired once its last test has settled, or here when the run stops before that.
     """
     scratch = scratch_directory()?
-    mut settled: list[Option[Finished]] = [None for _ in selected]
     mut active: list[Running] = []
+    outcomes = execute_jobs(selected, runner, scratch, active, owners)
+    for item in active:
+        # A refused spawn, poll, or capture read leaves every previously started child here.
+        _ = item.child.borrow_mut().kill()
+        _ = item.child.borrow_mut().wait()
+    retired = retire_remaining(selected, owners)
+    cleanup = scratch.remove_tree().map_err((error) => f"test output directory: cannot {error.message()}")
+    result = outcomes?
+    retired?
+    cleanup?
+    return Ok(result)
+
+
+def runner_owners(selected: Borrowed[list[TestCase]]) -> Dict[str, int]:
+    """How many selected tests each runner-owned executable has still to settle."""
+    mut owners: Dict[str, int] = {}
+    for test_case in selected:
+        owner = test_case.runner_owner()
+        if owner != "":
+            owners[owner] = owners.get(owner, 0) + 1
+    return owners
+
+
+def retire_unselected(cases: Borrowed[list[TestCase]], mut owners: Dict[str, int]) -> Result[None, str]:
+    """Retire each runner-owned executable none of whose tests the run selected."""
+    for test_case in cases:
+        owner = test_case.runner_owner()
+        if owner != "" and owner not in owners:
+            owners[owner] = 0
+            test_case.retire_runner()?
+    return Ok(None)
+
+
+def retire_settled(test_case: Borrowed[TestCase], mut owners: Dict[str, int]) -> Result[None, str]:
+    """Count one selected test as settled; its runner-owned executable is retired with the last of its tests."""
+    owner = test_case.runner_owner()
+    if owner == "" or owners.get(owner, 0) == 0:
+        return Ok(None)
+    owners[owner] = owners[owner] - 1
+    if owners[owner] == 0:
+        test_case.retire_runner()?
+    return Ok(None)
+
+
+def retire_remaining(selected: Borrowed[list[TestCase]], mut owners: Dict[str, int]) -> Result[None, str]:
+    """Retire each runner-owned executable that a stopped or failed run left with tests unsettled."""
+    for test_case in selected:
+        owner = test_case.runner_owner()
+        if owner != "" and owners.get(owner, 0) > 0:
+            owners[owner] = 0
+            test_case.retire_runner()?
+    return Ok(None)
+
+
+def execute_jobs(
+    selected: Borrowed[list[TestCase]], runner: RunnerOptions, scratch: Path, mut active: list[Running],
+    mut owners: Dict[str, int],
+) -> Result[list[Outcome], str]:
+    """Launch admitted jobs, observe their settlements, and report cases in their selection order."""
+    jobs = planned_jobs(selected)
+    mut settled: list[Option[Finished]] = [None for _ in selected]
     mut outcomes: list[Outcome] = []
     mut next = 0
-    mut claimed: list[bool] = [false for _ in selected]
+    mut printed = 0
     mut stopping = false
-    while (next < len(selected) and not stopping) or len(active) > 0:
-        while not stopping and next < len(selected) and len(active) < runner.jobs:
-            test_case = selected[next]
-            if claimed[next]:
-                next += 1
-                continue
-            if test_case.skip == None and not test_case.admissible([selected[item.position] for item in active]):
+    while (next < len(jobs) and not stopping) or len(active) > 0:
+        while not stopping and next < len(jobs) and len(active) < runner.jobs:
+            let job: Borrowed[TestJob] = jobs[next]
+            position = job.positions[0]
+            let test_case: Borrowed[TestCase] = selected[position]
+            if test_case.skip is None and not job.admissible(active, jobs):
                 break
             match test_case.skip:
-                Some(why) => settled[next] = Some(Finished(outcome=test_case.outcome(Status.Skipped, why, 0)))
+                Some(why) => settled[position] = Some(Finished(outcome=test_case.outcome(Status.Skipped, why, 0)))
                 None =>
-                    if test_case.member != "":
-                        members = group_members(selected, next, claimed)
-                        for member in members:
-                            claimed[member] = true
-                        active.append(launch_group(selected, members, scratch)?)
-                    else:
-                        active.append(test_case.launch(next, scratch)?)
+                    mut started = match test_case.member:
+                        "" => test_case.launch(position, scratch)?
+                        _ => launch_group(selected, job.positions, scratch, runner)?
+                    started.job = next
+                    active.append(started)
             next += 1
-        active = reaped(selected, active, settled, runner, saturated(selected, next, active, runner))?
-        while len(outcomes) < len(selected):
-            match settled[len(outcomes)]:
-                None => break
+        mut full = next == len(jobs) or len(active) >= runner.jobs
+        if not full and not stopping:
+            full = not jobs[next].admissible(active, jobs)
+        remaining, failed = reaped(selected, active, settled, runner, full)?
+        active = remaining
+        if runner.exitfirst and failed and not stopping:
+            stopping = true
+            for item in active:
+                if let Some(group) = item.group:
+                    group.borrow().deref().stop()?
+        while printed < len(selected):
+            match settled[printed]:
+                None =>
+                    if not stopping or len(active) > 0:
+                        break
                 Some(finished) =>
                     print_finished(finished, runner)
                     outcomes.append(finished.outcome)
-                    if finished.outcome.failed() and runner.exitfirst:
-                        stopping = true
-    _ = scratch.remove_tree()
+            retire_settled(selected[printed], owners)?
+            printed += 1
     return Ok(outcomes)
 
 
@@ -637,54 +804,63 @@ def reaped(
     mut settled: list[Option[Finished]],
     runner: RunnerOptions,
     full: bool,
-) -> Result[list[Running], str]:
+) -> Result[tuple[list[Running], bool], str]:
     """
     Settle every started test that has ended or run out of time, and return those still running. Without a time
     limit, a full set of workers waits for its oldest test, so polling never spins while every slot is busy.
     """
     mut running: list[Running] = []
+    mut failed = false
     for index in range(len(active)):
         item = active[index].clone()
-        mut ended: Option[bool] = None
-        if index == 0 and full and unlimited(selected, active, runner):
+        mut ended: Option[ChildTerminal] = None
+        if index == 0 and full and not runner.exitfirst and unlimited(selected, active, runner):
             status = item.child.borrow_mut().wait().map_err((error) => str(error))?
-            ended = Some(status.success())
+            ended = Some(terminal_from_status(status))
         else:
             match item.child.borrow_mut().try_wait().map_err((error) => str(error))?:
-                Some(status) => ended = Some(status.success())
+                Some(status) => ended = Some(terminal_from_status(status))
                 None => pass
         elapsed = int(item.started.elapsed().as_millis())
-        limit = selected[item.position].limit(runner) * group_size(item)
+        if let Some(group) = item.group:
+            if ended is None and not item.monitor_group:
+                running.append(item)
+                continue
+            mut held = group.borrow_mut()
+            mut capture: BorrowedMut[GroupCapture] = held.deref_mut()
+            ended = capture.observe(selected, item, runner, ended)?
+            if let Some(terminal) = ended:
+                settle_group(selected, item, terminal, elapsed, runner, capture, settled)?
+                for member in item.members:
+                    if let Some(finished) = settled[member]:
+                        failed = failed or finished.outcome.failed()
+            else:
+                running.append(item)
+            failed = failed or capture.failed
+            continue
+        limit = selected[item.position].limit(runner)
         match ended:
-            Some(passed) =>
-                if len(item.members) > 0:
-                    settle_group(selected, item, elapsed, runner, settled)?
-                else:
-                    settled[item.position] = Some(selected[item.position].judged(item, passed, elapsed, runner)?)
+            Some(terminal) =>
+                finished = selected[item.position].judged(item, terminal, elapsed, runner)?
+                failed = failed or finished.outcome.failed()
+                settled[item.position] = Some(finished)
             None =>
                 if limit > 0 and elapsed >= limit:
                     _ = item.child.borrow_mut().kill()
                     _ = item.child.borrow_mut().wait()
-                    for member in [item.position] + item.members[1:]:
-                        settled[member] = Some(selected[member].timed_out(item, elapsed, limit)?)
+                    settled[item.position] = Some(selected[item.position].timed_out(item, elapsed, limit)?)
+                    failed = true
                 else:
                     running.append(item)
     if len(running) > 0 and len(running) == len(active):
         sleep(Duration.from_millis(2))
-    return Ok(running)
-
-
-def saturated(selected: list[TestCase], next: int, active: list[Running], runner: RunnerOptions) -> bool:
-    """Whether no further test can start until a running one ends."""
-    if next >= len(selected) or len(active) >= runner.jobs:
-        return true
-    return selected[next].skip == None and not selected[next].admissible([selected[item.position] for item in active])
+    return Ok((running, failed))
 
 
 def unlimited(selected: list[TestCase], active: list[Running], runner: RunnerOptions) -> bool:
     """Whether no running test has a time limit, so waiting for the oldest cannot miss one."""
     for item in active:
-        if selected[item.position].limit(runner) > 0:
+        if item.monitor_group or selected[item.position].limit(runner) > 0:
             return false
     return true
 
@@ -763,41 +939,62 @@ def write_err(data: bytes) -> None:
     _ = err.write_all(data)
 
 
-def group_members(selected: list[TestCase], first: int, claimed: list[bool]) -> list[int]:
+def planned_jobs(selected: Borrowed[list[TestCase]]) -> list[TestJob]:
     """
-    The positions one file group runs together: every selected case of its executable and group entry from `first` on
-    that is not claimed or skipped, in selection order.
+    Index selected harness groups once and retain the position of each job's first case.
+    Skipped cases have their own reporting position and contribute no process claims.
     """
-    lead = selected[first]
-    mut members: list[int] = []
-    for position in range(first, len(selected)):
-        candidate = selected[position]
-        if claimed[position] or candidate.skip != None or candidate.member == "":
-            continue
-        if (
-            candidate.binary == lead.binary
-            and candidate.executable() == lead.executable()
-            and candidate.native == lead.native
-        ):
-            members.append(position)
-    return members
+    mut jobs: list[TestJob] = []
+    mut groups: Dict[tuple[str, str, str], int] = {}
+    for position in range(len(selected)):
+        let test_case: Borrowed[TestCase] = selected[position]
+        mut job = len(jobs)
+        if test_case.skip is None and test_case.member != "":
+            group = (test_case.binary, test_case.executable(), test_case.native)
+            job = groups.get(group, job)
+            groups[group] = job
+        if job == len(jobs):
+            jobs.append(TestJob())
+        jobs[job].include(position, test_case)
+    return jobs
 
 
-def launch_group(selected: list[TestCase], members: list[int], scratch: Path) -> Result[Running, str]:
-    """Start a file group once for its selected cases, which it reads from `INCAN_TEST_CASES`."""
+def launch_group(
+    selected: list[TestCase], members: list[int], scratch: Path, runner: RunnerOptions,
+) -> Result[Running, str]:
+    """Start a group with each member's limit and exit-first policy, and retain its capture cursor."""
     lead = selected[members[0]]
     output = scratch.joinpath(f"{members[0]}.out")
     errors = scratch.joinpath(f"{members[0]}.err")
-    cases = ",".join([selected[member].member for member in members])
+    temporary = output.parent().joinpath(output.stem() + ".tmp")
+    io_result(temporary.mkdir(true, true))?
+    marker = io_result(temporary.resolve())?.joinpath("stop")
+    mut positions: Dict[str, int] = {}
+    mut has_deadline = false
+    mut rules = [",".join([selected[member].member for member in members]) + ",", marker.0]
+    for member in members:
+        test_case = selected[member]
+        positions[test_case.member] = member
+        mut stop = ""
+        if runner.exitfirst:
+            stop = match test_case.xfail is not None and not runner.run_xfail:
+                true => "passed"
+                false => "failed"
+        limit = test_case.limit(runner)
+        has_deadline = has_deadline or limit > 0
+        rules.append(f"{test_case.member},{limit},{stop}")
     mut command = lead.command()
-    command.arg("--exact").arg(lead.native).arg("--nocapture").env("INCAN_TEST_CASES", cases)
+    command.arg("--exact").arg(lead.native).arg("--nocapture")
     if lead.project != "":
         command.current_dir(lead.project)
-    command.stdin(Stdio.null())
-    command.stdout(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
-    command.stderr(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
     trace_launch(lead.binary)
-    child = spawn_unmasked(command).map_err((error) => f"cannot run {lead.binary}: {error}")?
+    mut child = lead.start(command, output, errors, Some("\n".join(rules)))?
+    reader = match File.open(output.0):
+        Ok(file) => file
+        Err(error) =>
+            _ = child.kill()
+            _ = child.wait()
+            return Err(str(error))
     return Ok(
         Running(
             position=members[0],
@@ -806,6 +1003,10 @@ def launch_group(selected: list[TestCase], members: list[int], scratch: Path) ->
             output=output,
             errors=errors,
             members=members,
+            monitor_group=runner.exitfirst or has_deadline,
+            group=Some(Rc.new(RefCell.new(GroupCapture(
+                reader=Rc.new(RefCell.new(BufReader.new(reader))), marker=marker, positions=positions,
+            )))),
         ),
     )
 
@@ -819,52 +1020,152 @@ pub model GroupCase:
     pub message: str = ""
     # The case's own duration, as the group measured it.
     pub duration_ms: int = 0
+    pub timed_out: bool = false
 
 
 pub def group_case(printed: str, entry: str, native: str) -> GroupCase:
-    """
-    One case of a file group's output: what the group printed since the previous case ended, such as a shared fixture
-    set up for this case and, before the first case, the native harness's own lines, then the case's own lines between
-    its `incan-case-start` and `incan-case-end` markers, and its end marker's verdict, duration and message.
-    """
-    start = f"incan-case-start {entry}"
-    end = f"incan-case-end {entry} "
-    mut found = GroupCase()
-    mut inside = false
-    mut pending: list[str] = []
-    mut lines: list[str] = []
-    for line in printed_lines(printed):
+    """Return one grouped case's captures and verdict for the indicated harness entry."""
+    return group_transcript(printed, native).cases.get(entry, GroupCase())
+
+
+model GroupTranscript:
+    """Assign output and verdicts to cases while retaining the final fixture teardown."""
+
+    pub cases: Dict[str, GroupCase] = {}
+    active: str = ""
+    last: str = ""
+    pending: list[str] = []
+    lines: list[str] = []
+
+    def push(mut self, line: str, native: str) -> Option[str]:
+        """Accept one line, returning the marker of a completed case."""
         text = harness_free(line, native)
-        if text == start:
-            inside = true
-            lines = pending
-        elif inside and text.startswith(end):
-            parts = text[len(end):].split(" ")
-            found.finished = true
-            found.passed = parts[0] == "passed"
-            if len(parts) > 1:
-                match count("duration", parts[1]):
-                    Ok(milliseconds) => found.duration_ms = milliseconds
-                    # A duration not printed as a count leaves the case unmeasured; its verdict still stands.
-                    Err(_) => pass
-            if len(parts) > 2:
-                found.message = " ".join(parts[2:])
-            inside = false
-        elif inside:
-            lines.append(text)
-        elif text.startswith("incan-case-start ") or text.startswith("incan-case-end "):
-            pending = []
+        start = "incan-case-start "
+        end = "incan-case-end "
+        if self.active == "" and text.startswith(start):
+            self.active = text[len(start):]
+            self.lines = take(self.pending)
+        elif self.active != "" and text.startswith(end + self.active + " "):
+            self.last = self.active
+            verdict = text[len(end) + len(self.active) + 1:]
+            self.cases[self.active] = completed_group_case(joined(self.lines), verdict)
+            self.active = ""
+            return Some(self.last)
+        elif self.active != "":
+            self.lines.append(text)
+        elif text.startswith(end):
+            self.pending = []
         else:
-            pending.append(line)
-    found.output = joined(lines)
+            self.pending.append(line)
+        return None
+
+    def close(mut self) -> None:
+        """Keep the output of the last started case even if its process had to be killed."""
+        if self.active != "":
+            self.last = self.active
+            self.cases[self.active] = GroupCase(output=joined(self.lines))
+
+    def tail(self) -> str:
+        """The output following the last verdict, including shared fixture teardown."""
+        return joined(self.pending)
+
+
+def group_transcript(printed: str, native: str) -> GroupTranscript:
+    """Decode a complete capture through the same parser as the live runner."""
+    mut result = GroupTranscript()
+    for line in printed_lines(printed):
+        _ = result.push(line, native)
+    result.close()
+    return result
+
+
+model GroupCapture:
+    """One group's incrementally read output, pending deadline, and stop instruction."""
+
+    reader: Rc[RefCell[BufReader[File]]]
+    marker: Path
+    positions: Dict[str, int]
+    transcript: GroupTranscript = GroupTranscript()
+    partial: bytes = b""
+    started: Option[Instant] = None
+    deadline: Option[Instant] = None
+    timed_out: str = ""
+    failed: bool = false
+
+    def stop(self) -> Result[None, str]:
+        """Stop the group at its next case boundary so responsive fixtures can unwind."""
+        if self.marker.is_file():
+            return Ok(None)
+        return write(self.marker, "")
+
+    def observe(
+        mut self, selected: list[TestCase], item: Running, runner: RunnerOptions, ended: Option[ChildTerminal],
+    ) -> Result[Option[ChildTerminal], str]:
+        """Read only new output and stop the process if its active case cannot leave in time."""
+        self.read_cases(selected, item, runner, ended is not None)?
+        if ended is not None:
+            return Ok(ended)
+        if let Some(deadline) = self.deadline:
+            # Give a responsive case one turn to return through the fixture stack.
+            if deadline.elapsed().as_millis() >= 50:
+                _ = item.child.borrow_mut().kill()
+                terminal = item.child.borrow_mut().wait().map_err((error) => str(error))?
+                self.read_cases(selected, item, runner, true)?
+                return Ok(Some(terminal_from_status(terminal)))
+        elif self.transcript.active in self.positions:
+            test_case = selected[self.positions[self.transcript.active]]
+            limit = test_case.limit(runner)
+            if let Some(started) = self.started:
+                if limit > 0 and int(started.elapsed().as_millis()) >= limit:
+                    self.timed_out = self.transcript.active
+                    self.deadline = Some(Instant.now())
+                    self.failed = true
+                    self.stop()?
+        return Ok(None)
+
+    def read_cases(
+        mut self, selected: list[TestCase], item: Running, runner: RunnerOptions, ended: bool,
+    ) -> Result[None, str]:
+        """Feed newly appended complete lines to the transcript and observe their case transitions."""
+        reader = self.reader.clone()
+        mut input = reader.borrow_mut()
+        while input.deref_mut().read_until(10u8, self.partial).map_err((error) => str(error))? > 0:
+            end = len(self.partial) - 1
+            if self.partial[end] != 10u8:
+                break
+            self.record_line(selected, item, runner, decoded(self.partial[:end]))
+            self.partial = b""
+        if ended:
+            if len(self.partial) > 0:
+                self.record_line(selected, item, runner, decoded(self.partial))
+            self.transcript.close()
+        return Ok(None)
+
+    def record_line(mut self, selected: list[TestCase], item: Running, runner: RunnerOptions, line: str) -> None:
+        """Start the clock on a new marker and recognize a failed verdict exactly once."""
+        waiting = self.transcript.active == ""
+        if let Some(marker) = self.transcript.push(line, selected[item.position].native):
+            self.started = None
+            if marker in self.positions:
+                test_case = selected[self.positions[marker]]
+                outcome = self.transcript.cases[marker]
+                expected_failure = test_case.xfail is not None and not runner.run_xfail
+                self.failed = self.failed or outcome.timed_out or outcome.passed == expected_failure
+        elif waiting and self.transcript.active != "":
+            self.started = Some(Instant.now())
+
+
+def completed_group_case(output: str, verdict: str) -> GroupCase:
+    """Decode a case's verdict and optional duration without including the marker in its captured output."""
+    parts = verdict.split(" ")
+    mut found = GroupCase(
+        output=output, finished=true, passed=parts[0] == "passed", timed_out=parts[0] == "timed-out",
+    )
+    if len(parts) > 1:
+        found.duration_ms = count("duration", parts[1]).unwrap_or(0)
+    if len(parts) > 2:
+        found.message = " ".join(parts[2:])
     return found
-
-
-def group_size(item: Running) -> int:
-    """How many tests a started process runs: its file group's cases, or one."""
-    if len(item.members) > 0:
-        return len(item.members)
-    return 1
 
 
 pub def group_tail(printed: str, native: str) -> str:
@@ -872,14 +1173,7 @@ pub def group_tail(printed: str, native: str) -> str:
     What a file group printed after its last case ended, such as a shared fixture's teardown and the native harness's
     own closing lines; the last case's output ends with it.
     """
-    mut after: list[str] = []
-    for line in printed_lines(printed):
-        text = harness_free(line, native)
-        if text.startswith("incan-case-start ") or text.startswith("incan-case-end "):
-            after = []
-        else:
-            after.append(line)
-    return joined(after)
+    return group_transcript(printed, native).tail()
 
 
 def printed_lines(printed: str) -> list[str]:
@@ -906,23 +1200,35 @@ def joined(lines: list[str]) -> str:
 
 
 def settle_group(
-    selected: list[TestCase],
-    item: Running,
-    elapsed: int,
-    runner: RunnerOptions,
-    mut settled: list[Option[Finished]],
+    selected: list[TestCase], item: Running, terminal: ChildTerminal, elapsed: int, runner: RunnerOptions,
+    capture: Borrowed[GroupCapture], mut settled: list[Option[Finished]],
 ) -> Result[None, str]:
-    """Settle every case of an ended file group; the last case's output ends with what the group printed after it."""
-    printed = decoded(read_bytes(item.output)?)
-    native = selected[item.position].native
-    tail = group_tail(printed, native)
-    last = len(item.members) - 1
-    for index in range(len(item.members)):
-        member = item.members[index]
-        mut after = ""
-        if index == last:
-            after = tail
-        settled[member] = Some(selected[member].group_finished(item, printed, after, elapsed, runner)?)
+    """Keep finished cases, report the overrun once, and skip cases the stop instruction prevented."""
+    transcript = capture.transcript
+    stopped = capture.marker.is_file()
+    mut errors: Option[bytes] = None
+    for member in item.members:
+        test_case = selected[member]
+        found = transcript.cases.get(test_case.member, GroupCase())
+        tail = match test_case.member == transcript.last:
+            true => transcript.tail()
+            false => ""
+        if test_case.member == capture.timed_out or found.timed_out:
+            reason = f"timed out after {test_case.limit(runner)}ms"
+            duration = match found.finished:
+                true => found.duration_ms
+                false => test_case.limit(runner)
+            settled[member] = Some(Finished(
+                outcome=test_case.outcome(Status.Failed, reason, duration),
+                output=RustString.from(found.output + tail).into_bytes(),
+            ))
+        elif stopped and not found.finished and terminal.succeeded():
+            settled[member] = Some(Finished(outcome=test_case.outcome(Status.Skipped, "group stopped", 0)))
+        else:
+            if not found.finished and errors is None:
+                errors = Some(read_bytes(item.errors)?)
+            decided = test_case.group_finished(found, errors.unwrap_or(b""), terminal, tail, elapsed, runner)?
+            settled[member] = Some(decided)
     return Ok(None)
 
 

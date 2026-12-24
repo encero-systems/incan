@@ -8,6 +8,7 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::{CanonicalSymbolId, body_ir::nominal_carrier_key};
 
 use super::{TypeChecker, fill_open_result_parts};
+use crate::typechecker::nominal_names::DeclarationScope;
 
 impl TypeChecker {
     /// Retain nominal leaves of a selected function's declared result before consumer names can replace its scope.
@@ -52,7 +53,7 @@ impl TypeChecker {
         declaration: Option<&CanonicalSymbolId>,
     ) -> Option<ResolvedType> {
         declaration?;
-        let unbound = std::collections::BTreeMap::new();
+        let unbound = DeclarationScope::default();
         let scope = declaration
             .and_then(|identity| self.declaration_nominal_scopes.get(identity))
             .map(AsRef::as_ref)
@@ -101,7 +102,8 @@ impl TypeChecker {
     }
 
     /// Give a literal aggregate or `None` the selected declaration's expected owners while checking has its scope.
-    /// Aggregate elements keep their independently checked owners; contextual storage never substitutes their values.
+    /// Aggregate elements keep their independently checked owners; contextual storage never substitutes their values. A
+    /// callable value keeps its own checked type and settles only the destination it was checked against.
     pub(in crate::typechecker::check_expr) fn retain_contextual_literal_type(
         &mut self,
         expression: &Spanned<Expr>,
@@ -145,9 +147,10 @@ impl TypeChecker {
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_)
         ) && !matches!(&expression.node, Expr::Literal(Literal::None) if expected.option_inner_type().is_some())
         {
+            self.settle_callable_destination(expression.span, expected);
             return;
         }
-        let unbound = std::collections::BTreeMap::new();
+        let unbound = DeclarationScope::default();
         let scope = declaration
             .and_then(|identity| self.declaration_nominal_scopes.get(identity))
             .map(AsRef::as_ref)
@@ -158,6 +161,25 @@ impl TypeChecker {
             .expressions
             .body_ir_expr_types
             .insert(expression.span, ty);
+    }
+
+    /// Close the destination a callable value was checked against while its call's type arguments were still open.
+    ///
+    /// The value is built in the caller, where the callee's `T` names nothing, so Body IR takes the settled inputs and
+    /// result. A destination that is already closed stays as checking recorded it.
+    fn settle_callable_destination(&mut self, span: Span, expected: &ResolvedType) {
+        let signature = expected.stored_callable_signature().unwrap_or(expected);
+        let Some(recorded) = self.type_info.expressions.body_ir_expr_types.get_mut(&span) else {
+            return;
+        };
+        if !matches!(signature, ResolvedType::Function(..)) || Self::is_settled_type_argument(recorded) {
+            return;
+        }
+        if recorded.stored_callable_signature().is_some() {
+            recorded.clone_from(expected);
+        } else if let ResolvedType::Function(..) = recorded {
+            recorded.clone_from(signature);
+        }
     }
 
     /// Apply a selected aggregate's context only to its written members. Nonempty members retain their own checked
@@ -252,7 +274,8 @@ impl TypeChecker {
             .insert(span, ResolvedType::Function(parameters.to_vec(), Box::new(returned)));
     }
 
-    /// Preserve an initializer's executable carrier under its canonical lexical binding identity.
+    /// Preserve the stored executable carrier under its canonical lexical binding identity. A native initializer
+    /// keeps its own expression type when the checked destination requires a conversion.
     pub(in crate::typechecker) fn retain_body_ir_assignment_value(&mut self, assignment: &AssignmentStmt) {
         self.bind_open_value(assignment.value.span, assignment.name_span, &assignment.name);
         self.retain_body_ir_empty_collection_initializer(assignment);
@@ -264,13 +287,14 @@ impl TypeChecker {
                 .native_return_consumers
                 .insert(assignment.value.span);
             self.type_info.rust.return_coercions.remove(&assignment.value.span);
-            self.retain_rust_value_binding(&assignment.name, &assignment.value);
             self.type_info
                 .expressions
                 .body_ir_expr_types
                 .insert(assignment.value.span, native_slice);
         }
-        let Some(actual) = self.body_ir_checked_value_type(assignment.value.span).cloned() else {
+        let destination = self.retain_rust_value_binding(&assignment.name, &assignment.value, assignment.ty.is_some());
+        let Some(actual) = destination.or_else(|| self.body_ir_checked_value_type(assignment.value.span).cloned())
+        else {
             return;
         };
         let Some(identity) = self
@@ -722,11 +746,7 @@ fn same_retained_nominal_head(checker: &TypeChecker, recorded: &str, actual: &st
 
 /// Preserve expected nominal leaves through their declaration's retained bindings. This only projects a
 /// checker-selected destination, never a value's independently owned type or an unproven caller binding.
-fn qualify_contextual_nominals(
-    ty: &mut ResolvedType,
-    template: &ResolvedType,
-    scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
-) {
+fn qualify_contextual_nominals(ty: &mut ResolvedType, template: &ResolvedType, scope: &DeclarationScope) {
     match ty {
         ResolvedType::Named(name) => {
             let ResolvedType::Named(original) = template else {

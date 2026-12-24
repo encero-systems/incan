@@ -174,6 +174,27 @@ pub fn decode_library_symbols(encoded: &[u8]) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Write each distinct shared implementation signature once in the already-open archive directory.
+pub fn encode_library_signature_cells(cells: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+    write(
+        b"libsig\0",
+        "incan.library.signature_cells/1",
+        "list<binary>",
+        cells.into_iter().map(Value::Binary).collect(),
+    )
+}
+
+/// Read the directory's shared signature extents without opening any declaration range.
+pub fn decode_library_signature_cells(encoded: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    read(b"libsig\0", "incan.library.signature_cells/1", "list<binary>", encoded)?
+        .into_iter()
+        .map(|value| match value {
+            Value::Binary(cell) if !cell.is_empty() => Ok(cell),
+            _ => Err("invalid shared Rust implementation signature".into()),
+        })
+        .collect()
+}
+
 /// Encode the physical block directory, independent from the rows each block contains.
 pub fn encode_library_blocks(blocks: impl Iterator<Item = LibraryBlock>) -> Result<Vec<u8>, String> {
     let blocks =
@@ -286,12 +307,12 @@ pub(crate) fn visit_pages(
 }
 
 /// Place a byte count in the unsigned Crumb domain without truncation.
-fn unsigned(number: u64) -> Value {
+pub(crate) fn unsigned(number: u64) -> Value {
     Value::Integer(IntegerValue::Unsigned(u128::from(number)))
 }
 
 /// Enforce the full unsigned storage width before building a plaintext range.
-fn decode_unsigned(value: Value) -> Result<u64, String> {
+pub(crate) fn decode_unsigned(value: Value) -> Result<u64, String> {
     let Value::Integer(IntegerValue::Unsigned(value)) = value else {
         return Err("invalid unsigned library index bound".into());
     };

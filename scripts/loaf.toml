@@ -1,14 +1,19 @@
 [project]
 name = "incan_release_scripts"
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.16"
 description = "Incan repository checks, release production and development utilities"
 
 [project.scripts]
 memory_budget = "memory_budget.incn"
 
 [dependencies]
+incan_loaf_names = { loaf = "incan_loaf_names", path = "../loaves/kernel/incan_loaf_names" }
 incan_platform = { path = "../loaves/platform" }
 incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract" }
 
 [envs.test.dependencies]
-internal_models = { path = "../loaves/compiler/internal_models" }
+internal_models_bindings = { path = "../loaves/compiler/internal_models_bindings" }
+
+# Release and repository checks start the build tools and manage their scratch installations.
+[tool.incan.authority.environments.test]
+mode = "permissive"

@@ -1,7 +1,9 @@
 //! A namespace header carries a checked namespace record's admission facts, and nothing else.
 
 use crate::checker_record_models::{GraphNamespaceValue, SettledCallRead};
-use crate::checker_records::{encode_graph_namespace_value, encode_graph_namespace_with_warnings};
+use crate::checker_records::{
+    encode_graph_namespace_value, encode_graph_namespace_with_warnings, published_namespace_body,
+};
 use crate::namespace_headers::{
     NamespaceHeaderValue, decode_namespace_header, decode_namespace_header_with_warnings, encode_namespace_header,
     namespace_admission_records, namespace_header_of,
@@ -26,17 +28,21 @@ fn namespace() -> GraphNamespaceValue {
         }],
         call_reads_known: true,
         identity_proof: b"proof bytes".to_vec(),
+        stored_callable_evidence: Vec::new(),
     }
 }
 
 /// A namespace record's header carries its admission facts exactly and none of its interface or Body IR bytes.
 #[test]
 fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads() -> Result<(), String> {
-    let value = namespace();
+    use internal_models_bindings::{complete_view, mapped_bytes, view_bytes};
+
+    let mut value = namespace();
     let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("a current namespace record has no header")?;
-    let (selected_header, selected_interface) =
-        namespace_admission_records(&record)?.ok_or("a current namespace has no admission records")?;
+    let (roots, admission) = namespace_admission_records(&record)?;
+    assert_eq!(roots, value.package_roots);
+    let (selected_header, selected_interface) = admission.ok_or("a current namespace has no admission records")?;
     assert_eq!(selected_header, header);
     assert_eq!(selected_interface, value.interface);
     assert!(header.len() < record.len());
@@ -46,6 +52,7 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
     let expected = NamespaceHeaderValue {
         module: value.module.clone(),
         identity_proof: value.identity_proof.clone(),
+        stored_callable_evidence: Vec::new(),
         lowering_inputs: value.lowering_inputs.clone(),
         package_roots: value.package_roots.clone(),
         call_reads: value.call_reads.clone(),
@@ -59,6 +66,12 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
         decode_namespace_header_with_warnings(&header)?,
         (expected, warnings.to_vec())
     );
+    value.stored_callable_evidence = b"checked stored callable guarantees".to_vec();
+    let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
+    let mapped = mapped_bytes(&record).map_err(|fault| format!("{fault:?}"))?;
+    let view = complete_view(&mapped).ok_or("a published namespace has no complete view")?;
+    let body = published_namespace_body(&view).map_err(|fault| format!("{fault:?}"))?;
+    assert_eq!(view_bytes(&body), value.body_ir);
     Ok(())
 }
 
@@ -69,7 +82,9 @@ fn a_namespace_header_needs_a_proof_and_refuses_damage() -> Result<(), String> {
     older.identity_proof.clear();
     let record = encode_graph_namespace_value(&older).map_err(|fault| format!("{fault:?}"))?;
     assert!(namespace_header_of(&record)?.is_none());
-    assert!(namespace_admission_records(&record)?.is_none());
+    let (roots, admission) = namespace_admission_records(&record)?;
+    assert!(admission.is_none());
+    assert_eq!(roots, older.package_roots);
     let record = encode_graph_namespace_value(&namespace()).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("missing header")?;
     assert!(decode_namespace_header(&header[..header.len() - 1]).is_err());
@@ -100,12 +115,16 @@ fn a_namespace_header_has_its_own_key_and_reference_page() -> Result<(), String>
         offset: 0,
         length: 4096,
         frame_digest: vec![7; 32],
+        inline_value: true,
         value_digest: "cd".repeat(32),
     };
-    let page = encode_namespace_references(std::slice::from_ref(&reference))?;
-    assert_eq!(decode_namespace_references(&page)?, vec![reference.clone()]);
+    let page = encode_namespace_references(std::slice::from_ref(&reference))
+        .map_err(|detail| format!("write marked header page: {detail}"))?;
+    let marked = decode_namespace_references(&page).map_err(|detail| format!("read marked header page: {detail}"))?;
+    assert_eq!(marked, vec![reference.clone()]);
     let interface = NamespaceReference {
         key: namespace_interface_key("app", "src/domain.incn"),
+        inline_value: false,
         ..reference
     };
     assert_ne!(
@@ -113,6 +132,46 @@ fn a_namespace_header_has_its_own_key_and_reference_page() -> Result<(), String>
         namespace_header_reference_filename()
     );
     let page = encode_namespace_references(std::slice::from_ref(&interface))?;
-    assert_eq!(decode_namespace_references(&page)?, vec![interface]);
+    assert_eq!(decode_namespace_references(&page)?, vec![interface.clone()]);
+    let legacy = released_reference_page(&interface).map_err(|detail| format!("write released page: {detail}"))?;
+    let legacy = decode_namespace_references(&legacy).map_err(|detail| format!("read released page: {detail}"))?;
+    assert_eq!(legacy, vec![interface.clone()]);
+    let mixed = [
+        interface.clone(),
+        NamespaceReference {
+            key: namespace_interface_key("app", "src/other.incn"),
+            inline_value: true,
+            ..interface
+        },
+    ];
+    let page = encode_namespace_references(&mixed)?;
+    assert_eq!(decode_namespace_references(&page)?, mixed);
     Ok(())
+}
+
+/// Encode the released page independently of the current writer to pin the six-field compatibility contract.
+fn released_reference_page(reference: &crate::NamespaceReference) -> Result<Vec<u8>, String> {
+    use crate::{KEY_TYPE, ModelField, encode_graph_row, integer, key_value, model_description, required_value};
+    use internal_models_bindings::Value;
+
+    let selector = b"nsrefs\x00";
+    let storage = format!("list<tuple<{KEY_TYPE},string,i64,i64,binary,string>>");
+    let description = model_description(
+        selector,
+        "incan.compiler.namespace-references/1",
+        &[ModelField::new(b"frames", "frames", &storage)],
+    );
+    let frame = Value::Tuple(vec![
+        key_value(&reference.key),
+        Value::Text(reference.segment.clone()),
+        integer(reference.offset),
+        integer(reference.length),
+        Value::Binary(reference.frame_digest.clone()),
+        Value::Text(reference.value_digest.clone()),
+    ]);
+    encode_graph_row(
+        selector,
+        &description,
+        vec![required_value(b"frames", Value::List(vec![frame]))],
+    )
 }

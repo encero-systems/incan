@@ -355,7 +355,7 @@ pub fn internal_statement_to_public(stmt: &ast::Statement) -> Result<incan_vocab
             target: assign.name.clone(),
             value: internal_expr_to_public(&assign.value.node)?,
         }),
-        ast::Statement::If(if_stmt) => Ok(incan_vocab::IncanStatement::If {
+        ast::Statement::If(if_stmt) if !if_stmt.with_context => Ok(incan_vocab::IncanStatement::If {
             condition: internal_condition_expr_to_public(&if_stmt.condition)?,
             then_body: internal_statements_to_public(&if_stmt.then_body)?,
             else_body: if_stmt

@@ -1,0 +1,33 @@
+"""Repair a directly selected pointer only when no managed graph must change."""
+
+from loaf.error_text import store_result
+from loaf.store import begin, commit, get, locate_value, put, snapshot
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.memory import root
+from loaf.store.relocated_frames import EvacuationCursor, frame_key
+from loaf.store.repair import repair_current
+
+
+pub def test_current_repair_requires_an_unmanaged_store() -> Result[None, str]:
+    """Direct pointer repair cannot roll a managed store back without its graph publication protocol."""
+    store = root().managed()
+    initial = store_result(snapshot(store))?
+    _ = store_result(commit(put(begin(initial), "key", b"before")))?
+    previous = store_result(snapshot(store))?
+    current = store_result(commit(put(begin(previous), "key", b"after")))?
+    match repair_current(previous):
+        Ok(_) => return Err("direct pointer repair accepted a managed store")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    reopened = store_result(snapshot(store))?
+    assert reopened.digest == current.digest
+    assert store_result(get(reopened, "key"))? == Some(b"after")
+    assert store_result(get(previous, "key"))? == Some(b"before")
+    match store_result(locate_value(previous, "key"))?:
+        None => return Err("the segment did not publish its frame")
+        Some(location) =>
+            cursor = store_result(EvacuationCursor.open(store, location.segment))?
+            match store_result(cursor.at(0))?:
+                None => return Err("the directory did not expose its written frame")
+                Some(frame) => assert frame.key == frame_key(location)
+            assert store_result(cursor.at(1))?.is_none()
+    return Ok(None)

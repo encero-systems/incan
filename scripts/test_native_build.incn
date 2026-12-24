@@ -11,48 +11,140 @@ from native_build import (
     NativeContext,
     ShippedToolOverlap,
     StandardProfile,
-    build_standard_packages,
+    build_standard_packages, standard_build_waves, standard_package_root,
     shipped_tool_overlap,
     tool_build_plan,
 )
 
-from release_support import STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace
+from release_support import (
+    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReservedStep, Step, described_executable, run_reserved_steps,
+)
+from release_trace import ReleaseTrace
 from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const GIB: int = 1073741824
 
 # One stand-in for the native description helper and driver. Each output records the package the driver received.
-const RECORDING_NATIVE: str = """#!/usr/bin/env ruby
-case ARGV.first
-when "--unit"
-  package = ARGV.fetch(2)
-  if package == "compression" && File.file?(File.join(ENV.fetch("DEV8_LANE"), "refuse-compile"))
-    abort "recording driver refused compression"
-  end
-  File.write(ARGV.fetch(3), package)
-when "--readmit"
-  exit 0
-else
-  case ARGV.fetch(1)
-  when "identify"
-    File.write(ARGV.fetch(2) + ".arguments", "")
-  when "publish"
-    unit = File.basename(ARGV.fetch(2), ".unit.json")
-    refuse = File.join(ENV.fetch("DEV8_LANE"), "refuse-publish")
-    if unit == "compression" && File.file?(refuse)
-      abort "recording helper refused compression publication"
-    end
+const RECORDING_NATIVE: str = """#!/bin/sh
+set -e
+
+candidate_description=
+case "$1" in
+  --internal-describe-standard)
+    candidate_description=1
+    shift
+    ;;
+  --internal-standard-native|--internal-standard-native-closed) ;;
+  --unit)
+    package=$3
+    output=$4
+    if [ "$package" = compression ] && [ -f "$DEV8_LANE/refuse-compile" ]; then
+      echo 'recording driver refused compression' >&2
+      exit 1
+    fi
+    case "$package" in
+      codecs|data)
+        if [ -f "$DEV8_LANE/defer-native" ]; then
+          output=${output%.rlib}.rustc-handoff
+        fi
+        ;;
+    esac
+    printf '%s' "$package" > "$output"
     exit 0
-  else
-    if ARGV.fetch(1) == "vocab"
-      admitted = File.readlines(ENV.fetch("SELFBUILD_ADMITTED_STDLIB"), chomp: true)
-      abort "vocab was offered an incomplete or reordered wave" unless admitted.last(3) == %w[codecs compression data]
-    end
-    generation = File.basename(File.dirname(ENV.fetch("SELFBUILD_ADMITTED_STDLIB")))
-    puts %({"generation":"#{generation}"})
-  end
-end
+    ;;
+  --readmit) exit 0 ;;
+  --internal-standard-caller)
+    case "$2" in
+      debug|release) exit 0 ;;
+      *) echo 'recording builder expected a standard caller profile' >&2; exit 1 ;;
+    esac
+    ;;
+esac
+
+case "$2" in
+  identify)
+    : > "$3.arguments"
+    ;;
+  publish)
+    unit=${3##*/}
+    unit=${unit%.unit.json}
+    if [ "$unit" = compression ] && [ -f "$DEV8_LANE/refuse-publish" ]; then
+      echo 'recording helper refused compression publication' >&2
+      exit 1
+    fi
+    packet="$4/lib$unit.rustc-handoff"
+    if [ -f "$packet" ]; then
+      mv "$packet" "$4/lib$unit.rlib"
+    fi
+    ;;
+  *)
+    admitted=${SELFBUILD_ADMITTED_STDLIB:?}
+    if [ "$2" = vocab ] && ! awk -v candidate="$candidate_description" '
+      { sub(/\\r$/, ""); first = second; second = third; third = fourth; fourth = $0 }
+      END {
+        if (candidate == "1")
+          exit !(first == "codecs" && second == "compression" && third == "data" && fourth == "incan_platform")
+        exit !(second == "codecs" && third == "compression" && fourth == "data")
+      }
+    ' "$admitted"; then
+      echo 'vocab was offered an incomplete or reordered wave' >&2
+      exit 1
+    fi
+    generation=${admitted%/*}
+    if [ "$candidate_description" = 1 ]; then
+      printf '{"unit":{"generation":"%s"},"crate_name":"%s"}\\n' "${generation##*/}" "$2"
+    else
+      printf '{"generation":"%s"}\\n' "${generation##*/}"
+    fi
+    ;;
+esac
 """
+
+
+def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[None, str]:
+    """Keep a silent child's deadline distinct from an ordinary failure, in plan order (#3751)."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = directory.path()
+    timeout_log = root.joinpath("timeout.log")
+    exit_log = root.joinpath("exit.log")
+    timed_out = Step(
+        name="support-tool-build", executable="/bin/sleep", arguments=["5"], environment={},
+        remove_environment=[], directory=None, log=timeout_log, timeout_seconds=1,
+    )
+    exited = Step(
+        name="other-build", executable="/bin/sh",
+        arguments=["-c", "printf 'early-log-content\n%070000d\ndiagnostic\n' 0 >&2; exit 7"], environment={},
+        remove_environment=[], directory=None, log=exit_log, timeout_seconds=30,
+    )
+    failures = run_reserved_steps(
+        [ReservedStep(child=timed_out, reservation=1), ReservedStep(child=exited, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    details = "\n".join(failures)
+    assert len(failures) == 2, details
+    assert failures[0] == f"support-tool-build timed out after 1s; log: {timeout_log.0}", details
+    assert failures[1].startswith(f"other-build failed with status 7; log: {exit_log.0}"), details
+    assert "diagnostic" in failures[1], details
+    assert "early-log-content" not in failures[1] and len(failures[1]) < 66000
+    assert "early-log-content" in read(exit_log)?
+
+    started = Step(
+        name="already-admitted", executable="/bin/sh", arguments=["-c", "/bin/sleep 1; printf 'settled\n'"],
+        environment={}, remove_environment=[], directory=None, log=root.joinpath("sibling.log"), timeout_seconds=30,
+    )
+    missing = Step(
+        name="unstartable", executable=root.joinpath("missing-compiler").0, arguments=[], environment={},
+        remove_environment=[], directory=None, log=root.joinpath("startup.log"), timeout_seconds=30,
+    )
+    startup = run_reserved_steps(
+        [ReservedStep(child=started, reservation=1), ReservedStep(child=missing, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    assert len(startup) == 1, "\n".join(startup)
+    assert startup[0].startswith("cannot start unstartable:"), startup[0]
+    assert read(started.log)? == "settled\n"
+    return Ok(None)
+
 
 
 def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_read() -> Result[None, str]:
@@ -113,8 +205,11 @@ def verify_candidate_release_wave() -> Result[None, str]:
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     sources = root.joinpath("source")
-    for package in STANDARD_PACKAGES:
-        project = sources.joinpath(f"loaves/stdlib/{package}")
+    mut packages = [STANDARD_PACKAGES[0]]
+    for wave in standard_build_waves():
+        packages.extend(wave)
+    for package in packages:
+        project = standard_package_root(sources, package)
         make_directory(project)?
         manifest = f"[project]\nname = \"{package}\"\n"
         write(project.joinpath("loaf.toml"), manifest)?
@@ -124,15 +219,16 @@ def verify_candidate_release_wave() -> Result[None, str]:
     assert status.success(), "the recording native helper must be executable"
 
     pair_bytes = 2 * STANDARD_RESERVATION_BYTES
-    for name, jobs, memory, opening, refusal in [
-        ("two-slots", 2, pair_bytes, 2, ""),
-        ("three-slots", 3, 3 * STANDARD_RESERVATION_BYTES, 3, ""),
-        ("serial", 1, pair_bytes, 1, ""),
-        ("memory", 2, pair_bytes - 1, 1, ""),
-        ("compile-refused", 2, pair_bytes, 2, "compile"),
-        ("publication-refused", 2, pair_bytes, 2, "publish"),
+    for name, jobs, memory, opening, refusal, deferred in [
+        ("two-slots", 2, pair_bytes, 2, "", false),
+        ("three-slots", 3, 3 * STANDARD_RESERVATION_BYTES, 3, "", false),
+        ("serial", 1, pair_bytes, 1, "", false),
+        ("memory", 2, pair_bytes - 1, 1, "", false),
+        ("compile-refused", 2, pair_bytes, 2, "compile", false),
+        ("publication-refused", 2, pair_bytes, 2, "publish", false),
+        ("deferred-native-wave", 2, pair_bytes, 2, "", true),
     ]:
-        verify_candidate_wave_control(root.joinpath(name), sources, driver, jobs, memory, opening, refusal)?
+        verify_candidate_wave_control(root.joinpath(name), sources, driver, jobs, memory, opening, refusal, deferred)?
     return Ok(None)
 
 
@@ -144,6 +240,7 @@ def verify_candidate_wave_control(
     memory: int,
     opening: int,
     refusal: str,
+    deferred: bool,
 ) -> Result[None, str]:
     """Run one isolated build and compare the actual scheduler trace with the published products."""
     home = lane.joinpath("home")
@@ -154,6 +251,8 @@ def verify_candidate_wave_control(
     write(toolchain.joinpath("toolchain.json"), text)?
     if refusal != "":
         io_result(lane.joinpath(f"refuse-{refusal}").write_bytes(b"refuse"))?
+    if deferred:
+        write(lane.joinpath("defer-native"), "defer")?
     trace_dir = lane.joinpath("trace")
     trace = ReleaseTrace.open(trace_dir)?
     evidence = lane.joinpath("evidence")
@@ -171,9 +270,9 @@ def verify_candidate_wave_control(
         timeout_seconds=60,
         trace=Some(trace),
     )
-    check_seed_evidence = opening == 2 and refusal == ""
+    check_seed_evidence = opening == 2 and refusal == "" and not deferred
     if check_seed_evidence:
-        build_standard_packages(context, driver, "", [StandardProfile.Release])?
+        build_standard_packages(context, driver, "", [StandardProfile.Release], bootstrap=true)?
     match build_standard_packages(context, driver, "candidate-", [StandardProfile.Release]):
         Ok(_) =>
             assert refusal == "", "a refused standard unit must fail the build"
@@ -216,7 +315,10 @@ def verify_candidate_wave_control(
     begins, compile_events = candidate_wave_trace(trace_dir, watched, compiles)?
     mut expected = prepared + compiles
     if refusal == "":
-        expected += published + next_wave
+        completion_order = match deferred:
+            true => [published[0], published[2], published[1]]
+            false => published
+        expected += completion_order + next_wave
     elif refusal == "publish":
         expected += published[:2]
     assert begins == expected, "candidate Release starts: " + ", ".join(begins)
@@ -241,7 +343,14 @@ def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
         description = evidence.joinpath(f"{primitives}-describe.log")
         text = read(description)?
         document = json_result(JsonValue.parse(text))?
-        assert trace_text(document, "generation")? == generation, description.0
+        mut observed = ""
+        if prefix == "candidate-":
+            assert trace_text(document, "crate_name")? == "primitives"
+            unit = json_result(document.require("unit"))?
+            observed = trace_text(unit, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
+        else:
+            observed = trace_text(document, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
+        assert observed == generation, description.0
         for phase in [
             f"{primitives}-describe", f"{primitives}-identify", primitives, f"{primitives}-publish",
             f"{primitives}-readmit", f"{prefix}std-codecs-release-wave-readmit",
@@ -283,3 +392,49 @@ def candidate_wave_trace(
 def trace_text(record: JsonValue, key: str) -> Result[str, str]:
     """Read a required string from the scheduler trace."""
     return required_text(record, key)
+
+
+def test_a_program_build_s_executable_is_where_its_builder_says() -> Result[None, str]:
+    """
+    A program declared beside `main` writes its executable under its declaration's name, so a step that builds it
+    asks the installed `oven` where, in the step's own environment and directory:
+
+    1. The builder's answer, its last line, is the executable.
+    2. A builder that cannot answer, and a step that builds nothing, give no executable.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = directory.path()
+    make_directory(root.joinpath("bin"))?
+    oven = root.joinpath("bin/oven")
+    write(
+        oven,
+        "#!/bin/sh\n[ \"$1\" = describe-unit ] && [ \"$3\" = --executable ] && [ \"$4\" = --profile ] || exit 2\n"
+            + "echo 'tracing the unit'\necho \"$PWD/target/incan/release/bin/$HELPER_NAME\"\n",
+    )?
+    status = Command.new("chmod").arg("755").arg(oven.0).status().map_err((error) => str(error))?
+    assert status.success()
+    physical = io_result(root.resolve())?
+    build = Step(
+        name="driver-helper-build", executable=root.joinpath("bin/incan").0,
+        arguments=["build", "src/toolchain_native.incn", "--profile", "release"],
+        environment={"HELPER_NAME": "toolchain-native"}, remove_environment=[], directory=Some(physical),
+        log=root.joinpath("helper-build.log"), timeout_seconds=30,
+    )
+    # 1. The builder's answer.
+    match described_executable(build):
+        Some(executable) => assert executable.0 == physical.joinpath("target/incan/release/bin/toolchain-native").0
+        None => return Err("the builder's answer was not read")
+    # 2. No answer, and no program build.
+    unprofiled = Step(
+        name="driver-helper-build", executable=root.joinpath("bin/incan").0,
+        arguments=["build", "src/toolchain_native.incn"], environment={}, remove_environment=[],
+        directory=Some(physical), log=root.joinpath("helper-build.log"), timeout_seconds=30,
+    )
+    assert described_executable(unprofiled).is_none()
+    tested = Step(
+        name="driver-helper-test", executable=root.joinpath("bin/incan").0,
+        arguments=["test", "src/toolchain_native.incn", "--profile", "release"], environment={},
+        remove_environment=[], directory=Some(physical), log=root.joinpath("helper-test.log"), timeout_seconds=30,
+    )
+    assert described_executable(tested).is_none()
+    return Ok(None)

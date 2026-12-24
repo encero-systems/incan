@@ -4,7 +4,6 @@
 //! no manifest: everything a session needs about the project arrives here.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +32,12 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
+    /// Whether a native unit executes entry points rather than publishing a library. Programs and test harnesses
+    /// share resident source-body custody; their invocation-owned entry selections are removed before retention.
+    pub fn is_executable(self) -> bool {
+        matches!(self, Self::Program | Self::Test)
+    }
+
     /// The kind spelling shared with Incan lowering and Oven's unit description.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -54,6 +59,9 @@ pub struct UnitDescription {
     /// Request-local source bytes admitted by Oven. The compiler invocation, not its durable unit, selects them.
     #[serde(skip)]
     pub captured_sources: Option<PathBuf>,
+    /// Oven's activation-local authored file proofs, before the checker associates them with modules.
+    #[serde(skip)]
+    pub authored_source_inputs: Option<std::sync::Arc<BTreeMap<String, [u8; 32]>>>,
     /// The entry contract; descriptions predating explicit kinds describe programs.
     #[serde(default)]
     pub kind: UnitKind,
@@ -84,6 +92,9 @@ pub struct UnitDescription {
     pub source_root: PathBuf,
     /// The package name, which is also the package identity of a library unit's declarations.
     pub package: String,
+    /// Oven selected a standalone source outside a Loaf manifest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_script: bool,
     /// Registry declared by this package's own manifest. Absence does not synthesize a default root key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_id: Option<String>,
@@ -169,7 +180,8 @@ pub struct UnitDescription {
     /// activation, including the absent import slots.
     #[serde(
         default,
-        rename = "graph_rust_witnesses",
+        rename = "graph_rust_demand",
+        alias = "graph_rust_witnesses",
         alias = "graph_rust_records",
         skip_serializing_if = "Option::is_none"
     )]
@@ -324,17 +336,23 @@ pub struct UnitLoaf {
 impl UnitDescription {
     /// Read a unit description Oven wrote.
     pub fn read(path: &Path) -> CliResult<Self> {
-        let bytes = fs::read(path).map_err(|error| {
+        Self::read_with_bytes(path).map(|(unit, _)| unit)
+    }
+
+    /// Admit the unit and retain its exact input bytes for a compiler handoff's descriptor witness.
+    pub fn read_with_bytes(path: &Path) -> CliResult<(Self, Vec<u8>)> {
+        let bytes = internal_models_native::read_unit_document_bytes(path).map_err(|error| {
             CliError::failure(format!("cannot read the unit description {}: {error}", path.display()))
         })?;
-        Self::parse(&bytes, path)
+        let unit = Self::parse(&bytes, path)?;
+        Ok((unit, bytes))
     }
 
     /// Decode and validate a description from Oven, retaining its origin in schema and registration failures.
     /// Every client receives the same search-index merge and prepared-vocabulary admission checks.
     pub fn parse(bytes: &[u8], origin: &Path) -> CliResult<Self> {
         let mut unit: Self = if bytes.starts_with(b"CRMB") {
-            let fields = internal_models::decode_unit_document(&bytes.to_vec())
+            let fields = internal_models_native::decode_unit_document(bytes)
                 .map_err(|error| CliError::failure(format!("{}: {error}", origin.display())))?;
             serde_json::to_value(fields).and_then(serde_json::from_value)
         } else {
@@ -369,13 +387,27 @@ impl UnitDescription {
     /// Retain a persistent record namespace only when the unit declares both a registry and a scoped name.
     /// Scripts and packages without the released default registry key keep ordinary reflection without a selector.
     pub fn record_package_identity(&self) -> Option<incan_semantics_core::record_identity::RecordPackageIdentity> {
-        if !self.package.contains('/') {
+        if self.standalone_script || !self.package.contains('/') {
             return None;
         }
         Some(incan_semantics_core::record_identity::RecordPackageIdentity {
             registry_id: self.registry_id.as_ref()?.clone(),
             scoped_name: self.package.clone(),
         })
+    }
+
+    /// Explain why the admitted unit cannot supply a persistent declaration namespace.
+    pub fn record_identity_absence(&self) -> Option<incan_semantics_core::record_identity::RecordIdentityAbsence> {
+        use incan_semantics_core::record_identity::RecordIdentityAbsence;
+        if self.standalone_script {
+            Some(RecordIdentityAbsence::Script)
+        } else if !self.package.contains('/') {
+            Some(RecordIdentityAbsence::UnscopedPackage)
+        } else if self.registry_id.is_none() {
+            Some(RecordIdentityAbsence::MissingRegistryId)
+        } else {
+            None
+        }
     }
 
     /// Keep the description's own directories in `own_search` and merge the search index it names into `search`.
@@ -395,6 +427,31 @@ impl UnitDescription {
         });
         merged.dedup();
         self.search = merged;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnitDescription;
+
+    /// Refuse a sparse unit file at the intake boundary before attempting to decode its contents.
+    #[test]
+    fn oversized_unit_file_is_refused_before_decoding() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(super::UnitKind::Program.is_executable());
+        assert!(super::UnitKind::Test.is_executable());
+        assert!(!super::UnitKind::Library.is_executable());
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("unit.crumb");
+        std::fs::File::create(&path)?.set_len(65 * 1024 * 1024)?;
+        let error = UnitDescription::read(&path)
+            .err()
+            .ok_or("oversized unit description was accepted")?;
+        assert!(
+            error.message.contains("unit description exceeds its byte limit"),
+            "{}",
+            error.message
+        );
         Ok(())
     }
 }

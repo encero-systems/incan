@@ -1,4 +1,4 @@
-# Former case explicit_body_accepts_owned_call_results: an explicit input body accepts an ordinary call that produces fresh owned storage, and a named cursor keeps its temporary aggregate owner alive (#2500)
+# Former case explicit_body_accepts_owned_call_results: a local view can follow calls on independent owned temporaries, and a named cursor keeps its aggregate owner alive
 
 class Graph:
     pub values: list[int]
@@ -24,12 +24,43 @@ class Cursor[S]:
     pub selection: S
 
 
+class Description:
+    pub text: str
+
+    @staticmethod
+    pub def create(text: str) -> Description:
+        return Description(text=text)
+
+    pub def replace(self, text: str) -> Description:
+        return Description(text=text)
+
+    pub def size(self) -> int:
+        return len(self.text)
+
+    pub def view(self) -> Borrowed[str] from self.text:
+        return self.text
+
+
+def describe(text: str) -> Description:
+    return Description(text=text)
+
+
+def view_after_owned_calls() -> None:
+    assert describe("free").size() == 4
+    assert Description.create("static").size() == 6
+    assert Description(text="old").replace("method").size() == 6
+    local = Description(text="local")
+    view = local.view()
+    assert len(view) == 5
+
+
 def build_graph() -> Graph:
     """Build fresh graph storage for the caller."""
     return Graph(values=[1, 2])
 
 
 pub def main() -> None:
+    view_after_owned_calls()
     graph = build_graph()
     reader = graph.read_view()
     println(len(reader.values))

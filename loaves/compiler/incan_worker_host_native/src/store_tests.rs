@@ -207,6 +207,21 @@ fn snapshot_descriptors_are_staged_resolved_and_scoped_by_digest() -> Result<(),
             .map_err(|fault| fault.message())?,
         None
     );
+    // The index entry that authenticates a value also fixes its length, so a bound needs none of its bytes.
+    assert_eq!(
+        opened.value_length(ALLOWED).map_err(|fault| fault.message())?,
+        Some(b"old".len())
+    );
+    assert_eq!(
+        opened
+            .value_length("compiler.input\tmissing")
+            .map_err(|fault| fault.message())?,
+        None
+    );
+    assert_eq!(
+        fault_kind(opened.value_length("compiler.other\toutside")),
+        Some(SnapshotFaultKind::RootOutside)
+    );
     assert_eq!(
         outputs.staged_page("value")?.as_deref(),
         Some(b"local-value".as_slice())
@@ -283,5 +298,70 @@ fn two_homes_over_one_bakery_keep_their_own_views() -> Result<(), String> {
         found_text(reopened.read(ALLOWED).map_err(|fault| fault.message())?)?,
         "new"
     );
+    Ok(())
+}
+
+/// Cold execution selects only ordinary declaration families in the real multi-page installed directory.
+#[test]
+fn installed_directory_selects_only_cold_execution_rows() -> Result<(), String> {
+    use crate::record_directory::{
+        classed_directory_name, classed_directory_pin, directory_member_key, read_directory,
+    };
+    use internal_models_native::library_fact_families::REACHABLE_DECLARATION_ORDINAL;
+
+    let scratch = Scratch::new("execution-directory")?;
+    let predecessor = scratch.dir("selection")?;
+    let classed = scratch.dir(&classed_directory_name())?;
+    let seal = digest(b"installed execution selection");
+    let group = "loaf/release/probe/";
+    let model = format!("{group}model/");
+    let metadata = format!("{group}metadata/");
+    let revision = digest(b"selected ordinary declaration");
+    let mut keys = vec![
+        format!("{metadata}00000000/{revision}"),
+        format!("{model}00000000/{revision}"),
+    ];
+    for ordinal in 0..320 {
+        let reachable = REACHABLE_DECLARATION_ORDINAL + ordinal;
+        keys.push(format!("{model}{reachable:08}/{revision}"));
+        keys.push(format!("{group}documentation/{ordinal:08}/{revision}"));
+    }
+
+    // ---- Publish equal logical memberships under the old and current physical key orders ----
+    let empty = Vec::new();
+    let mut previous = put(begin(&open(&predecessor, "view")?), format!("@{seal}"), &empty, 0);
+    let mut current = put(begin(&open(&classed, "view")?), format!("@{seal}"), &empty, 0);
+    for key in keys {
+        let (facet_and_ordinal, name) = key.rsplit_once('/').ok_or("missing fixture member")?;
+        let (facet, ordinal) = facet_and_ordinal.rsplit_once('/').ok_or("missing fixture ordinal")?;
+        previous = put(
+            previous,
+            format!("{seal}\t{facet}/{name}/{ordinal}/{revision}"),
+            &empty,
+            0,
+        );
+        current = put(current, directory_member_key(&seal, &key, &revision)?, &empty, 0);
+    }
+    let previous = commit(previous).map_err(store_text)?;
+    let current = commit(current).map_err(store_text)?;
+
+    // ---- Compare the first narrow read with the predecessor's whole Loaf range ----
+    let pin = classed_directory_pin(&current.index);
+    let old = read_directory(
+        &text(&predecessor),
+        &previous.index,
+        &seal,
+        vec![group.into()],
+        None,
+        false,
+        0,
+    )?;
+    let prefixes = vec![metadata.clone(), model.clone()];
+    let cold = read_directory(&text(&predecessor), &pin, &seal, prefixes.clone(), None, true, 0)?;
+    assert_eq!(old.members.len(), 642);
+    assert_eq!(cold.members.len(), 2);
+    assert!(cold.checked_bytes > 0 && cold.checked_bytes < old.checked_bytes);
+    let limited = read_directory(&text(&predecessor), &pin, &seal, prefixes, None, true, 1)?;
+    assert_eq!(limited.members.len(), 1);
     Ok(())
 }

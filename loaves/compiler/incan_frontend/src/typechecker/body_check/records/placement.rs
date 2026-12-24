@@ -1,6 +1,7 @@
 //! Relocate straight-line frames of primitive values only when their full historical physical-input digest matches.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{BodyLocal, CanonicalSymbolId, Fields, Positions, Span};
 use incan_lang::lang::types::collections::CollectionTypeId;
@@ -12,7 +13,7 @@ use incan_semantics_core::{
 
 /// Each historical range is paired with the same structured syntax path in this invocation.
 pub(super) struct Placement {
-    previous_nodes: BTreeMap<String, Span>,
+    previous_nodes: BTreeMap<Arc<str>, Span>,
     current: BTreeMap<Span, Span>,
     previous: BTreeMap<Span, Span>,
     historical_targets: BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
@@ -53,7 +54,7 @@ impl Placement {
     }
 
     /// Return the prior ranges keyed by the syntax path used in the original physical digest.
-    pub(super) fn nodes(&self) -> &BTreeMap<String, Span> {
+    pub(super) fn nodes(&self) -> &BTreeMap<Arc<str>, Span> {
         &self.previous_nodes
     }
 
@@ -343,7 +344,7 @@ pub(super) fn relocate(
         return None;
     }
     let mut layout = Placement::new(positions, coordinates)?;
-    let current = positions.identities.get(&positions.nodes.owner().render_compact())?;
+    let current = positions.bound_identity(&positions.nodes.owner().render_compact())?;
     let previous = body.canonical.as_mut()?;
     if previous.kind != SemanticSourceTargetKind::Function {
         return None;
@@ -363,7 +364,7 @@ pub(super) fn relocate(
         layout.span(&mut decl.span)?;
     }
     let sites = positions.nodes.direct_call_sites().collect::<BTreeMap<_, _>>();
-    for statement in &mut body.block.stmts {
+    for statement in &mut Arc::make_mut(&mut body.block).stmts {
         layout.span(&mut statement.span)?;
         let ir::StatementKind::Call {
             callee: ir::Callee::Function(ir::CallableTarget::Named(call)),

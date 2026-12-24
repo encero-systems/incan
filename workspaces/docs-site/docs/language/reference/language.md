@@ -82,6 +82,8 @@ Reservation describes how a spelling is reserved: `Hard` keywords are always res
 | In | `in` |  | Hard | - | Operator | Operator | RFC 000 | 0.1 | Stable |
 | Is | `is` |  | Hard | - | Operator | Operator | RFC 000 | 0.1 | Stable |
 
+`loaf` is a contextual import prefix. It selects the source root before `.` or `::` at the head of an import path. In all other positions it is an identifier. See [Module paths](imports_and_modules.md#module-paths).
+
 ## Soft keywords
 
 Soft keywords are only reserved when one of their activating `std.*` namespaces is imported.
@@ -94,6 +96,8 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | Namespace | Runtime facet | Submodules | Activates soft keywords |
 |---|---|---|---|
 | `std.web` | `incan_std_web` | `std.web.app`, `std.web.routing`, `std.web.request`, `std.web.response`, `std.web.macros`, `std.web.prelude` | - |
+| `std.data` | `incan_std_data` | - | - |
+| `std.db` | - | - | - |
 | `std.testing` | `incan_std_testing` | - | - |
 | `std.logging` | - | - | - |
 | `std.registry` | - | - | - |
@@ -310,7 +314,7 @@ User-defined decorators are accepted on top-level `def` and `async def` declarat
 def parse(value: int) -> int:
     return value
 
-def as_int(func: (int) -> str) -> (int) -> int:
+def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
     return parse
 
 @as_int
@@ -332,7 +336,7 @@ def main() -> None:
 | Refusals | `INCAN-T0001`: a decorator that is not callable, a factory call that does not return a callable, a decorator result that is not callable, a decorated callable of a type the decorator does not accept, a type-valued factory argument such as `@name(int)`, and a user-defined decorator on a class, model, trait, enum, newtype, field, alias or module declaration. |
 
 ```incan
-def registered[F](function_ref: str) -> ((F) -> F):
+def registered[F](function_ref: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered("incql.functions.col")

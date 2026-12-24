@@ -1,6 +1,6 @@
 //! Lower calls to library methods with their receivers, arguments, and results.
 
-use incan_mir_plan_native::{CalleeKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, LoafCallable, MethodTarget, Operand as SourceOperand, Place as SourcePlace,
 };
@@ -72,35 +72,15 @@ pub fn lower_library_method(
     parameters.extend(ordinary_types.iter().cloned());
     let argument_types = boxed_closure_argument_types(&ordinary_types);
     let result = library_method_result(builder, delegation, target, destination, &names, &closed, span)?;
-    // A member partial of a linked class binds its presets from the frame its owner retains for that name, as a unit of
-    // the class's own package may call it (DD-0007); every other call binds the callee's own defaults.
-    let partial = match delegation.declaration_frame() {
-        Some(frame) => crate::method_calls::method_partial_arguments(
-            module,
-            builder,
-            target,
-            arguments,
-            frame,
-            &argument_types,
-            span,
-        )?,
-        None => None,
-    };
-    let boxed_operands = match partial {
-        Some(values) => values,
-        None => library_call_operands(
-            module,
-            builder,
-            delegation,
-            &target.binding,
-            arguments,
-            &argument_types,
-            span,
-            1,
-            false,
-        )?,
-    };
-    let ordinary = shared_sdk_operands(builder, &ordinary_types, boxed_operands, span)?;
+    let ordinary = library_method_operands(
+        module,
+        builder,
+        delegation,
+        target,
+        arguments,
+        (&argument_types, &ordinary_types),
+        span,
+    )?;
     let mut operands = vec![read_place(reference.clone(), true, span)];
     operands.extend(ordinary);
     let type_arguments = sdk_callable_type_arguments(builder, delegation, &names, &closed, &owned)?;
@@ -166,6 +146,47 @@ pub fn lower_library_method(
     )
 }
 
+/// Prepare bound ordinary operands, using a retained partial's presets or the callee's own defaults.
+fn library_method_operands(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    delegation: &LoafCallable,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    (argument_types, ordinary_types): (&[PlanType], &[PlanType]),
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
+    // A member partial of a linked class binds its presets from the frame its owner retains for that name, as a unit of
+    // the class's own package may call it (DD-0007); every other call binds the callee's own defaults.
+    let partial = match delegation.declaration_frame() {
+        Some(frame) => crate::method_calls::method_partial_arguments(
+            module,
+            builder,
+            target,
+            arguments,
+            frame,
+            argument_types,
+            span,
+        )?,
+        None => None,
+    };
+    let boxed_operands = match partial {
+        Some(values) => values,
+        None => library_call_operands(
+            module,
+            builder,
+            delegation,
+            &target.binding,
+            arguments,
+            argument_types,
+            span,
+            1,
+            false,
+        )?,
+    };
+    shared_sdk_operands(builder, ordinary_types, boxed_operands, span)
+}
+
 /// The plan types of a stdlib method's parameters after its receiver: the declaring frame's checked parameter types,
 /// or the native types of the delegation's substituted parameters, each a supported native union.
 fn library_ordinary_parameter_types(
@@ -179,7 +200,7 @@ fn library_ordinary_parameter_types(
         let parameter = substitute(&delegation.parameters[index], names, closed)?;
         require_native_union_signature(&parameter, &builder.intrinsics, native_delegation(delegation))?;
         match delegation.declaration_frame() {
-            Some(frame) => ordinary_types.push(call_parameter_type(builder, frame, &frame.params[index])?),
+            Some(frame) => ordinary_types.push(call_parameter_type(builder, frame.into(), &frame.params[index])?),
             None => ordinary_types.push(native_source_type(
                 builder.constructors(),
                 builder.nominals(),
@@ -333,23 +354,31 @@ fn library_receiver(
         receiver = dereferenced_place(&receiver, referent.clone(), span)?;
         source = referent;
     }
-    match declared {
-        IncanType::Ref(_) => {
-            let reference = temporary(builder, shared_receiver_type(source)?, span);
-            builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(receiver), span));
-            Ok(reference)
-        }
-        IncanType::RefMut(_) => match source {
-            PlanType::Model(owner, name) => {
-                let reference = temporary(builder, PlanType::ModelMutRef(owner, name), span);
-                builder.emit(plan_assign(reference.clone(), RvalueKind::MutBorrow(receiver), span));
-                Ok(reference)
-            }
-            _ => Err(format!(
-                "the mutable standard library receiver requires a nominal layout; body={}; receiver={source:?}; at={}:{}:{}",
-                builder.name, span.file, span.line, span.column
-            )),
-        },
+    let ty = library_receiver_parameter_type(declared, source, &builder.name, span)?;
+    let reference = temporary(builder, ty, span);
+    let loan = if matches!(declared, IncanType::RefMut(_)) {
+        RvalueKind::MutBorrow(receiver)
+    } else {
+        RvalueKind::Borrow(receiver)
+    };
+    builder.emit(plan_assign(reference.clone(), loan, span));
+    Ok(reference)
+}
+
+/// Declare the compiled method's receiver loan from the checked source storage after any required reborrow.
+pub(crate) fn library_receiver_parameter_type(
+    declared: &IncanType,
+    source: PlanType,
+    body: &str,
+    span: &SourceSpan,
+) -> Result<PlanType, String> {
+    match (declared, source) {
+        (IncanType::Ref(_), source) => shared_receiver_type(source),
+        (IncanType::RefMut(_), PlanType::Model(owner, name)) => Ok(PlanType::ModelMutRef(owner, name)),
+        (IncanType::RefMut(_), source) => Err(format!(
+            "the mutable standard library receiver requires a nominal layout; body={body}; receiver={source:?}; at={}:{}:{}",
+            span.file, span.line, span.column
+        )),
         _ => Err("unsupported Body IR by-value stdlib method receiver".into()),
     }
 }
@@ -449,7 +478,7 @@ pub fn lower_standard_slot(
         lower_display_str(builder, arguments, destination, span)?;
         return Ok(true);
     }
-    lower_callable_bound_call(builder, target, arguments, destination, span)
+    lower_callable_bound_call(module, builder, target, arguments, destination, span)
 }
 
 /// Borrow an indexed receiver as the stdlib method declares it: exclusively in place, or shared through its copy.

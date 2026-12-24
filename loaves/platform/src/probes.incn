@@ -4,12 +4,12 @@ from rust::std::env::consts import OS
 from rust::std::fs import read_to_string
 from rust::std::thread import available_parallelism
 from std.fs import Path
+pub from loaf.process_resources import TreeUsage, process_tree_usage, process_tree_usages
 from rust::incan_platform_clock import (
     current_process_footprint as native_current_footprint,
     current_process_live_allocated as native_current_live_allocated,
     darwin_sysctl_number,
     process_table_text,
-    process_tree_text,
 )
 
 # Where each reading sits in a process row `PID\tPARENT\tFOOTPRINT\tPEAK\tRESIDENT\tNAME` of the platform adapter.
@@ -19,11 +19,6 @@ const FOOTPRINT_COLUMN: int = 2
 const PEAK_COLUMN: int = 3
 const RESIDENT_COLUMN: int = 4
 const NAME_COLUMN: int = 5
-# Where each reading sits in a process-tree row `PID\tFOOTPRINT\tPEAK\tCPU_NS` of the platform adapter.
-const TREE_FOOTPRINT_COLUMN: int = 1
-const TREE_PEAK_COLUMN: int = 2
-const TREE_CPU_COLUMN: int = 3
-const TREE_COLUMNS: int = 4
 # The Darwin readings: the kernel's usable physical memory, and its memory pressure level as the delivery flag it
 # sends pressure observers (1 normal, 2 warning, 4 critical).
 const USABLE_MEMORY_KEY: str = "hw.memsize_usable"
@@ -31,13 +26,14 @@ const PRESSURE_KEY: str = "kern.memorystatus_vm_pressure_level"
 const PRESSURE_NORMAL: int = 1
 const PRESSURE_WARNING: int = 2
 const PRESSURE_CRITICAL: int = 4
-# The Linux readings: total memory, and the memory limit of the process's own cgroup v2 group.
+# The Linux readings: total memory and the process's cgroup memory controller.
 const MEMINFO: str = "/proc/meminfo"
 const CGROUP: str = "/proc/self/cgroup"
 const CGROUP_ROOT: str = "/sys/fs/cgroup"
 const CGROUP_V1_MEMORY_ROOT: str = "/sys/fs/cgroup/memory"
 const CGROUP_V2_PREFIX: str = "0::"
 const CGROUP_NO_LIMIT: str = "max"
+const CGROUP_STATS: str = "memory.stat"
 # Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
 const MEMINFO_LABEL_WORD: int = 0
 const MEMINFO_VALUE_WORD: int = 1
@@ -77,16 +73,83 @@ pub enum DeploymentMemory:
     Unavailable(str)
 
 
-pub model TreeUsage:
-    """One reading of a process and its live descendants: the memory they hold now and the CPU time they used."""
+@derive(Eq)
+pub enum CgroupMemoryHierarchy(str):
+    """The Linux hierarchy that owns a memory limit and the counters charged against it."""
 
-    # The summed current physical footprint of every process read.
-    pub footprint: int
-    # The root's own lifetime maximum footprint; lifetime maxima of several processes never add up to a peak.
-    pub root_peak: int
-    # The summed user and system CPU time of every process read, in nanoseconds.
-    pub cpu_ns: int
-    pub processes: int
+    Legacy = "cgroup v1"
+    Unified = "cgroup v2"
+
+pub model CgroupMemoryLimit:
+    """A finite memory limit with the hierarchy and file that supplied it."""
+
+    pub bytes: int
+    pub hierarchy: CgroupMemoryHierarchy
+    pub file: Path
+
+    pub def read_usage(self) -> Result[CgroupMemoryUsage, str]:
+        """
+        Read bytes charged to this limit, naming both files if a counter cannot be read.
+
+        1. Read the selected group's memory table.
+        2. Decode the hierarchy's counters, including the separate kernel or swap file.
+        """
+        # 1. A parent can impose the limit, so use the limit file's directory.
+        directory = self.file.parent()
+        stats_file = directory.joinpath(CGROUP_STATS)
+        stats = self.read_counter_file(stats_file)?
+
+        # 2. Legacy totals include descendants, as unified counters do.
+        return match self.hierarchy:
+            CgroupMemoryHierarchy.Legacy => Ok(CgroupMemoryUsage(
+                limit=self.bytes,
+                anonymous=self.read_stat(stats_file, stats, "total_rss")?,
+                kernel=self.read_byte_counter(directory.joinpath("memory.kmem.usage_in_bytes"))?,
+                shared=self.read_stat(stats_file, stats, "total_shmem")?,
+                swapped=self.read_stat(stats_file, stats, "total_swap")?,
+            ))
+            CgroupMemoryHierarchy.Unified => Ok(CgroupMemoryUsage(
+                limit=self.bytes,
+                anonymous=self.read_stat(stats_file, stats, "anon")?,
+                kernel=self.read_stat(stats_file, stats, "kernel")?,
+                shared=self.read_stat(stats_file, stats, "shmem")?,
+                swapped=self.read_byte_counter(directory.joinpath("memory.swap.current"))?,
+            ))
+
+    def read_counter_file(self, file: Path) -> Result[str, str]:
+        """Read a counter file with the context of the limit that requires it."""
+        return read_to_string(file.0).map_err((error) => self.counter_error(file, str(error)))
+
+    def read_byte_counter(self, file: Path) -> Result[int, str]:
+        """Read a counter whose file contains one byte count."""
+        return counter_bytes(self.read_counter_file(file)?).map_err((error) => self.counter_error(file, error))
+
+    def read_stat(self, file: Path, stats: str, key: str) -> Result[int, str]:
+        """Read a named byte count from an already loaded memory table."""
+        for line in stats.split("\n"):
+            fields = [field for field in line.split(" ") if field != ""]
+            if len(fields) >= 2 and fields[0] == key:
+                return counter_bytes(fields[1]).map_err((error) => self.counter_error(file, f"{key}: {error}"))
+        return Err(self.counter_error(file, f"missing counter {key}"))
+
+    def counter_error(self, file: Path, reason: str) -> str:
+        """Identify the unreadable counter and the limit that made it necessary."""
+        return f"{file.0}: {reason} (limit from {self.hierarchy.value()} file {self.file.0})"
+
+
+pub model CgroupMemoryUsage:
+    """Anonymous, kernel, shared, and swapped bytes charged to a finite cgroup memory limit."""
+
+    pub limit: int
+    pub anonymous: int
+    pub kernel: int
+    pub shared: int
+    pub swapped: int
+
+    pub def headroom(self, capacity: int) -> int:
+        """Available bytes under both the cgroup limit and the caller's capacity."""
+        # File cache can be reclaimed. Swapped anonymous pages still belong to the same admitted work.
+        return min([self.limit, capacity]) - self.anonymous - self.kernel - self.shared - self.swapped
 
 
 pub def current_footprint() -> Result[int, str]:
@@ -126,29 +189,6 @@ pub def parse_process_table(text: str) -> list[ProcessResource]:
     return processes
 
 
-pub def process_tree_usage(root: int) -> Result[TreeUsage, str]:
-    """
-    One reading of the process `root` and its live descendants, summed.
-
-    The root must be live: a root that has ended, a tree too large to read and a platform without per-process readings
-    are errors. A descendant that ends while the tree is read is left out.
-    """
-    text = process_tree_text(root).map_err((error) => f"process tree of {root}: {error}")?
-    mut usage = TreeUsage(footprint=0, root_peak=0, cpu_ns=0, processes=0)
-    for line in text.split("\n"):
-        if line == "":
-            continue
-        fields = line.split("\t")
-        if len(fields) != TREE_COLUMNS:
-            return Err(f"process tree of {root}: malformed row `{line}`")
-        if usage.processes == 0:
-            usage.root_peak = int(fields[TREE_PEAK_COLUMN])
-        usage.footprint += int(fields[TREE_FOOTPRINT_COLUMN])
-        usage.cpu_ns += int(fields[TREE_CPU_COLUMN])
-        usage.processes += 1
-    return Ok(usage)
-
-
 pub def allowed_cpus() -> Result[int, str]:
     """How many CPUs the operating system lets this process run on at once, or why it cannot say."""
     return available_parallelism().map((count) => int(count.get())).map_err((error) => f"allowed CPUs: {error}")
@@ -178,10 +218,26 @@ pub def deployment_memory() -> DeploymentMemory:
     never replaced by an invented one.
     """
     if OS == "linux":
-        return linux_cgroup_memory()
+        match linux_cgroup_memory_limit():
+            Ok(Some(limit)) => return DeploymentMemory.Limited(limit.bytes)
+            Ok(None) => return DeploymentMemory.Unrestricted
+            Err(reason) => return DeploymentMemory.Unavailable(reason)
     if OS == "macos":
         return DeploymentMemory.Unavailable("macOS publishes no deployment memory limit for a process")
     return DeploymentMemory.Unavailable(f"no deployment memory probe on {OS}")
+
+
+pub def deployment_memory_usage() -> Result[Option[CgroupMemoryUsage], str]:
+    """
+    Read live usage charged to the process's visible finite deployment limit.
+
+    Return None on hosts with no readable finite limit. If a limit is found, a failed counter read is an error.
+    """
+    if OS != "linux":
+        return Ok(None)
+    if let Ok(Some(limit)) = linux_cgroup_memory_limit():
+        return limit.read_usage().map((usage) => Some(usage))
+    return Ok(None)
 
 
 pub def memory_pressure() -> Result[MemoryPressure, str]:
@@ -236,29 +292,45 @@ def linux_total_memory() -> Result[int, str]:
     return Err(f"{MEMINFO}: no `MemTotal` in kB")
 
 
-def linux_cgroup_memory() -> DeploymentMemory:
-    """Find the process's memory controller on cgroup v2 or the legacy memory hierarchy."""
-    match read_to_string(CGROUP):
-        Err(error) => return DeploymentMemory.Unavailable(f"{CGROUP}: {error}")
-        Ok(text) =>
-            mut unified = ""
-            for line in text.split("\n"):
-                if line.startswith(CGROUP_V2_PREFIX):
-                    unified = line[len(CGROUP_V2_PREFIX):]
-                else:
-                    fields = line.split(":")
-                    if len(fields) >= 3 and "memory" in fields[1].split(","):
-                        offset = len(fields[0]) + len(fields[1]) + 2
-                        return cgroup_ancestry_memory(CGROUP_V1_MEMORY_ROOT, line[offset:], "memory.limit_in_bytes")
-            if unified.startswith("/"):
-                return cgroup_ancestry_memory(CGROUP_ROOT, unified, "memory.max")
-            return DeploymentMemory.Unavailable(f"{CGROUP}: no memory controller membership")
+def linux_cgroup_memory_limit() -> Result[Option[CgroupMemoryLimit], str]:
+    """Find the process's finite memory limit using the Linux kernel's membership file and mounts."""
+    return find_cgroup_memory_limit(Path(CGROUP), Path(CGROUP_ROOT), Path(CGROUP_V1_MEMORY_ROOT))
 
 
-def cgroup_ancestry_memory(root: str, group: str, limit_name: str) -> DeploymentMemory:
+pub def find_cgroup_memory_limit(
+    membership: Path, unified_root: Path, legacy_memory_root: Path,
+) -> Result[Option[CgroupMemoryLimit], str]:
+    """
+    Find the smallest finite limit visible from a Linux cgroup membership file.
+
+    The legacy root is the mount for the memory controller. Its membership takes precedence over a unified entry.
+    Return None when the selected hierarchy publishes only unlimited values.
+    """
+    text = read_to_string(membership.0).map_err((error) => f"{membership.0}: {error}")?
+    mut unified = ""
+    for line in text.split("\n"):
+        if line.startswith(CGROUP_V2_PREFIX):
+            unified = line[len(CGROUP_V2_PREFIX):]
+        else:
+            fields = line.split(":")
+            if len(fields) >= 3 and "memory" in fields[1].split(","):
+                offset = len(fields[0]) + len(fields[1]) + 2
+                return cgroup_ancestry_memory(legacy_memory_root.0, line[offset:], CgroupMemoryHierarchy.Legacy)
+    if unified.startswith("/"):
+        return cgroup_ancestry_memory(unified_root.0, unified, CgroupMemoryHierarchy.Unified)
+    return Err(f"{membership.0}: no memory controller membership")
+
+
+def cgroup_ancestry_memory(
+    root: str, group: str, hierarchy: CgroupMemoryHierarchy,
+) -> Result[Option[CgroupMemoryLimit], str]:
     """Read the visible limits from the process's group through the root of the memory controller."""
     mut directory = Path(root + group)
+    limit_name = match hierarchy:
+        CgroupMemoryHierarchy.Legacy => "memory.limit_in_bytes"
+        CgroupMemoryHierarchy.Unified => "memory.max"
     mut limit = 0
+    mut limit_file = ""
     mut observed = false
     mut unavailable = ""
     while directory.0 == root or directory.0.startswith(root + "/"):
@@ -268,21 +340,30 @@ def cgroup_ancestry_memory(root: str, group: str, limit_name: str) -> Deployment
             Ok(value) =>
                 observed = true
                 # The legacy hierarchy uses page-aligned LONG_MAX for an unlimited memory controller.
-                if limit_name == "memory.limit_in_bytes" and value.strip().startswith("9223372036854"):
+                if hierarchy == CgroupMemoryHierarchy.Legacy and value.strip().startswith("9223372036854"):
                     directory = directory.parent()
                     continue
                 match cgroup_memory_limit(file, value):
                     DeploymentMemory.Limited(bytes) =>
                         if limit == 0 or bytes < limit:
                             limit = bytes
+                            limit_file = file
                     DeploymentMemory.Unrestricted => pass
-                    DeploymentMemory.Unavailable(reason) => return DeploymentMemory.Unavailable(reason)
+                    DeploymentMemory.Unavailable(reason) => return Err(reason)
         directory = directory.parent()
     if limit > 0:
-        return DeploymentMemory.Limited(limit)
+        return Ok(Some(CgroupMemoryLimit(bytes=limit, hierarchy=hierarchy, file=Path(limit_file))))
     if observed:
-        return DeploymentMemory.Unrestricted
-    return DeploymentMemory.Unavailable(unavailable)
+        return Ok(None)
+    return Err(unavailable)
+
+
+def counter_bytes(raw: str) -> Result[int, str]:
+    """Parse a nonnegative byte count that fits the integer type."""
+    value = raw.strip()
+    if not decimal(value):
+        return Err(f"invalid memory byte count: {value}")
+    return Ok(int(value))
 
 
 def decimal(text: str) -> bool:

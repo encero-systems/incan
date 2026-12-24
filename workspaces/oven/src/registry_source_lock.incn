@@ -6,9 +6,11 @@ from closure_installed import BootstrapInstalled, resolve_bootstrap_installed
 from files import json_text, read
 from closure_sources import IssuedManifest, LockedSource, archive_digest, coordinates
 from loaf_local_graph import LocalFacet
-from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock
+from lock_format import (
+    LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
+)
 from observation import file_digest
-from project_lock import LockCommand, LockResult, root_project, selected_mode, toolchain_entry
+from project_lock import LockCommand, LockResult, reconcile_source_lock, root_project, selected_mode, toolchain_entry
 from publication import publish
 from rust_activation import DependencyDomain, TargetConfiguration
 
@@ -23,7 +25,7 @@ pub model IssuedSourceGraph:
 
 pub def lock_issued_project(
     command: LockCommand, toolchain: LockToolchain, configuration: TargetConfiguration,
-    activate: (Path, TargetConfiguration, str, Dict[str, IssuedManifest]) -> Result[IssuedSourceGraph, str],
+    activate: Callable[(Path, TargetConfiguration, str, Dict[str, IssuedManifest]) -> Result[IssuedSourceGraph, str]],
     manifests: Dict[str, IssuedManifest], pins: list[BootstrapUnitPin], installed: BootstrapInstalled,
 ) -> Result[LockResult, str]:
     """Run the same explicit oven lock operands against the staged release's already authenticated source provider."""
@@ -36,19 +38,18 @@ pub def lock_issued_project(
         previous = Some(read_lock(path)?)
     mode = selected_mode(previous, command.mode)
     selected = activate(root, configuration, mode, manifests)?
-    lock = source_lock(root, toolchain, configuration.triple, mode, selected, installed)?
+    mut lock = source_lock(root, toolchain, configuration.triple, mode, selected, installed)?
     _ = verify_bootstrap_lock(lock, pins, installed)?
-    resolution = root.joinpath("source-resolution.json")
-    if resolution.is_symlink():
-        return Err(f"{resolution.0}: expected a regular staged source acquisition document")
-    encoded = issued_source_resolution(lock)?
-    changed = match previous:
-        None => true
-        Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
-    if changed:
-        write_lock(path, lock)?
-    if not resolution.is_file() or read(resolution)? != encoded:
-        publish(resolution, encoded)?
+    changed = reconcile_source_lock(path, previous, lock, toolchain.identity, command.check)?
+    if not command.check:
+        resolution = root.joinpath("source-resolution.json")
+        if resolution.is_symlink():
+            return Err(f"{resolution.0}: expected a regular staged source acquisition document")
+        encoded = issued_source_resolution(lock)?
+        if changed:
+            write_lock(path, lock)?
+        if not resolution.is_file() or read(resolution)? != encoded:
+            publish(resolution, encoded)?
     for loaf in lock.loaves:
         if loaf.origin == "root":
             return Ok(LockResult(name=loaf.name, version=loaf.version, mode=mode, changed=changed, untested=selected.untested))
@@ -58,7 +59,7 @@ pub def lock_issued_project(
 def source_lock(
     root: Path, toolchain: LockToolchain, target: str, mode: str, selected: IssuedSourceGraph, installed: BootstrapInstalled,
 ) -> Result[OvenLock, str]:
-    """Project actual selected aliases, versions and domains without inventing a compiled entry identity."""
+    """Project source bindings without a compiled identity; the shared lock comparator seals their graph once."""
     linked = resolve_bootstrap_installed(installed, selected.facets)?
     mut by_key: Dict[str, LocalFacet] = {}
     for facet in selected.facets:
@@ -79,9 +80,7 @@ def source_lock(
         else:
             entries.append(issued_entry(facet, dependencies, features, selected.sources)?)
     entries.append(toolchain_entry(installed.unit, linked.units, selected.facets, linked.bindings, target)?)
-    mut result = OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=entries)
-    result.graph = graph_identity(result)?
-    return Ok(result)
+    return Ok(OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=entries))
 
 
 pub def selected_features(facet: LocalFacet, target: str) -> LockFeatures:

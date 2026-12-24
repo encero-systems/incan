@@ -1,0 +1,143 @@
+# behavior: typed Crumb readers refuse a same-named model from another package or registry before reconstruction (#2751)
+# expect-stdout-contains:
+#   test_crumb_model_identity.incn::test_typed_rows_require_the_written_model PASSED
+#   test_crumb_model_identity.incn::test_typed_columns_require_the_written_model PASSED
+
+from std.primitives.crumb import Budget, CrumbError, CrumbFailure
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.typed_columns import TypedColumnReader, TypedColumnWriter
+from std.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from std.primitives.crumb.typed_schema import describe_field
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from std.primitives.reflection import FieldInfo, ShapeInfo, VariantInfo
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedFile, MappedView
+
+
+# The declaration identities and selectors for the three canonical producers in the Oven test.
+const ROOT_KEY: FrozenBytes = b"\xc3\x36\x56\x33\x62\xdb\x00"
+const ROOT_ID: FrozenBytes = b"\xc3\x36\x56\x33\x62\xdb"
+const OTHER_SCOPE_ID: FrozenBytes = b"\xbf\x08\x3c\xe5\x7d\x47"
+const OTHER_REGISTRY_ID: FrozenBytes = b"\x29\xb4\xbc\x8d\xbd\xdd"
+const ROOT_SELECTOR: FrozenStr = "record@c336563362db"
+const OTHER_SCOPE_SELECTOR: FrozenStr = "record@bf083ce57d47"
+const OTHER_REGISTRY_SELECTOR: FrozenStr = "record@29b4bc8dbddd"
+const NO_RENAMES: FrozenList[FrozenStr] = []
+const NO_FIELDS: FrozenList[FieldInfo] = []
+const NO_VARIANTS: FrozenList[VariantInfo] = []
+const NO_EXTRA: FrozenDict[FrozenStr, FrozenStr] = {}
+
+
+def test_typed_rows_require_the_written_model() -> Result[None, str]:
+    """Write one record and require the exact model selector before handing out a row source."""
+    mut budget = crumb_result(Budget.create(1048576, 1048576, 64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    mut writer = crumb_result(TypedRowWriter.create([description()], registry, false, budget))?
+    refuses(writer.root(shape(None, None)), CrumbFailure.MissingModelIdentity)?
+    refuses(writer.root(shape(Some(ROOT_ID), None)), CrumbFailure.MissingModelIdentity)?
+    refuses(writer.root(shape(Some(ROOT_ID), Some(OTHER_SCOPE_SELECTOR))), CrumbFailure.InvalidInput)?
+    mut root = crumb_result(writer.root(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    crumb_result(root.begin_model(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    crumb_result(root.end_model())?
+    crumb_result(writer.append(root))?
+    data = crumb_result(writer.finish())?
+    reader = crumb_result(TypedRowReader.create(view_of(data)?, [], registry, false, budget))?
+    for identity, selector in [(OTHER_SCOPE_ID, OTHER_SCOPE_SELECTOR), (OTHER_REGISTRY_ID, OTHER_REGISTRY_SELECTOR)]:
+        refuses(reader.source(0, shape(Some(identity), Some(selector))), CrumbFailure.ModelIdentityMismatch)?
+    refuses(reader.source(0, shape(None, None)), CrumbFailure.MissingModelIdentity)?
+    mut source = crumb_result(reader.source(0, shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    refuses(source.begin_model(shape(Some(OTHER_SCOPE_ID), Some(OTHER_SCOPE_SELECTOR))), CrumbFailure.ModelIdentityMismatch)?
+    crumb_result(source.begin_model(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    crumb_result(source.end_model())?
+    return unsupported_field_path()
+
+
+def test_typed_columns_require_the_written_model() -> Result[None, str]:
+    """Require the same selector and failures before extracting any indexed field cells."""
+    mut budget = crumb_result(Budget.create(1048576, 1048576, 64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    mut writer = crumb_result(TypedColumnWriter.create([description()], registry, false, budget))?
+    refuses(writer.root(shape(None, None)), CrumbFailure.MissingModelIdentity)?
+    refuses(writer.root(shape(Some(ROOT_ID), None)), CrumbFailure.MissingModelIdentity)?
+    mut root = crumb_result(writer.root(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    crumb_result(root.begin_model(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    crumb_result(root.end_model())?
+    crumb_result(writer.append(root))?
+    data = crumb_result(writer.finish())?
+    reader = crumb_result(TypedColumnReader.create(view_of(data)?, [], registry, false, budget))?
+    for identity, selector in [(OTHER_SCOPE_ID, OTHER_SCOPE_SELECTOR), (OTHER_REGISTRY_ID, OTHER_REGISTRY_SELECTOR)]:
+        refuses(reader.source(0, shape(Some(identity), Some(selector))), CrumbFailure.ModelIdentityMismatch)?
+    refuses(reader.source(0, shape(None, None)), CrumbFailure.MissingModelIdentity)?
+    _ = crumb_result(reader.source(0, shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
+    return Ok(None)
+
+
+def unsupported_field_path() -> Result[None, str]:
+    """Name an unsupported declared field and its type without encoding process state."""
+    mut budget = crumb_result(Budget.create(1048576, 1048576, 64))?
+    field = FieldInfo(
+        name="session", identity=ROOT_ID, canonical=true, renamed_from=NO_RENAMES, renamed_from_lifecycle=None,
+        position=0, default_is_empty=false, stored_type=None, alias=None, description=None, wire_name="session",
+        type_name="LiveSession", has_default=false, extra=NO_EXTRA,
+    )
+    match describe_field(field, budget, "Envelope.rows"):
+        Err(error) =>
+            assert error.kind == CrumbFailure.UnsupportedStoredField
+            assert error.detail == "Envelope.rows.session of type LiveSession"
+        Ok(_) => return Err("a live session acquired a stored selector")
+    return Ok(None)
+
+
+def shape(identity: Option[FrozenBytes], selector: Option[FrozenStr]) -> ShapeInfo:
+    """Keep the caller's model shape identical while selecting a stored identity."""
+    return ShapeInfo(
+        name="Customer",
+        identity=identity,
+        renamed_from=NO_RENAMES,
+        renamed_from_lifecycle=None,
+        selector=selector,
+        spelling=None,
+        fields=NO_FIELDS,
+        variants=NO_VARIANTS,
+    )
+
+
+def description() -> Description:
+    """Write an inline description with the original producer's closed selector."""
+    return Description(
+        metadata=Metadata.Map(
+            [
+                MetadataEntry(key="kind", value=Metadata.Text("Record")),
+                MetadataEntry(key="nominal", value=Metadata.Binary(copy_frozen_bytes(ROOT_KEY))),
+                MetadataEntry(key="path", value=Metadata.Text("customers.Customer")),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+                MetadataEntry(key="fields", value=Metadata.List([])),
+            ],
+        ),
+        mode=DescriptionMode.Inline,
+    )
+
+
+def view_of(data: bytes) -> Result[MappedView, str]:
+    """Retain an owned mapping for a completed envelope."""
+    owner = MappedFile.owned(data)?
+    match owner.view(0, owner.len()):
+        Some(view) => return Ok(view)
+        None => return Err("missing envelope view")
+
+
+def refuses[T](result: Result[T, CrumbError], expected: CrumbFailure) -> Result[None, str]:
+    """Require the model-level failure category and guidance for the supplied shape."""
+    match result:
+        Ok(_) => return Err("typed codec admitted the wrong model identity")
+        Err(error) =>
+            assert error.kind == expected, error.message()
+            if expected == CrumbFailure.MissingModelIdentity:
+                assert error.detail == "the shape supplies no closed model selector"
+    return Ok(None)
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Expose the codec's diagnostic if a fixture operation fails."""
+    return result.map_err((error) => error.message())

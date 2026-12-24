@@ -1,0 +1,89 @@
+# behavior: a closure that captures a value which cannot cross threads can be called, and passed to a call-only parameter or a generic `Callable` bound
+# expect-stdout:
+#   1 kept
+#   2 kept
+#   3 passed
+#   4 generic
+#   5
+#   6 method
+#   a
+#   text
+#   debug
+#   copy
+
+from rust::std::rc import Rc
+
+
+model Owner:
+    shared: Rc[int]
+    label: str
+
+    def described(self, value: int) -> str:
+        show: Callable[(int) -> str] = (item) => describe(self, item)
+        return show(value)
+
+
+def describe(owner: Owner, value: int) -> str:
+    return f"{value} {owner.label}"
+
+
+def once(step: Callable[(int) -> str]) -> str:
+    return step(3)
+
+
+def through_bound[F with Callable[(int) -> str]](step: F) -> str:
+    return step(4)
+
+
+def checked(owner: Owner, value: int) -> Result[int, str]:
+    if owner.label == "":
+        return Err("no label")
+    return Ok(value + 1)
+
+
+def settled(owner: Owner, start: Result[int, str]) -> Result[int, str]:
+    run: Callable[(int) -> Result[int, str]] = (value) => checked(owner, value)
+    return start.and_then(run)
+
+
+def tagged[T](value: T, text: str, index: int) -> str:
+    """Read the generic capture without consuming it."""
+    return text
+
+
+def named[T with Clone](value: T, text: str) -> str:
+    """Select a generic capture's storage in the closed instance."""
+    keep: Callable[(int) -> str] = (index) => tagged(value, text, index)
+    return keep(1)
+
+
+def debug_named[T with (Clone, Debug)](value: T) -> str:
+    """Keep a capture whose declaration supplies a second bound."""
+    keep: Callable[(int) -> str] = (index) => tagged(value, "debug", index)
+    return keep(1)
+
+
+def copy_named[T with Copy](value: T) -> str:
+    """Keep a scalar capture behind its generic Copy bound."""
+    keep: Callable[(int) -> str] = (index) => tagged(value, "copy", index)
+    return keep(1)
+
+
+def main() -> None:
+    shared: Rc[int] = Rc.new(7)
+    kept = Owner(shared=shared, label="kept")
+    show: Callable[(int) -> str] = (value) => describe(kept, value)
+    println(show(1))
+    println(show(2))
+    passed = Owner(shared=shared, label="passed")
+    println(once((value) => describe(passed, value)))
+    generic = Owner(shared=shared, label="generic")
+    println(through_bound((value) => describe(generic, value)))
+    match settled(kept, Ok(4)):
+        Ok(value) => println(value)
+        Err(message) => println(message)
+    println(Owner(shared=shared, label="method").described(6))
+    println(named(shared, "a"))
+    println(named("captured", "text"))
+    println(debug_named(shared))
+    println(copy_named(4))

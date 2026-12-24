@@ -2,14 +2,13 @@
 //! layouts.
 
 use super::{
-    BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, ContextModules, DeriveId,
-    FunctionDefaultSource, FunctionDefaultSources, HashMap, HashSet, IncanPrimitiveType, IncanType,
-    LocalFunctionDeclarations, LocalReceiverMethod, ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
-    checked_json, derives, is_direct_native_enum, is_direct_replacement_checked_class,
-    is_direct_replacement_checked_model, is_direct_replacement_checked_newtype, is_direct_replacement_fieldless_enum,
-    is_direct_replacement_value_enum, lower_constant_initializer_body, lower_static_initializer_body,
-    newtype_string_conversion, parameter_types, partials, primitives, registry_descriptions, registry_effects,
-    semantic_type_from_resolved, source_comparison,
+    BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, DeriveId, FunctionDefaultSource,
+    FunctionDefaultSources, HashSet, IncanPrimitiveType, IncanType, LocalFunctionDeclarations, LocalReceiverMethod,
+    ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir, checked_json, derives, is_direct_native_enum,
+    is_direct_replacement_checked_class, is_direct_replacement_checked_model, is_direct_replacement_checked_newtype,
+    is_direct_replacement_fieldless_enum, is_direct_replacement_value_enum, lower_constant_initializer_body,
+    lower_static_initializer_body, newtype_string_conversion, parameter_types, partials, primitives,
+    registry_descriptions, registry_effects, semantic_type_from_resolved, source_comparison,
 };
 use crate::typechecker::ClassLayoutInfo;
 
@@ -20,12 +19,12 @@ mod nominal_declarations;
 mod trait_implementations;
 
 pub(super) use callable_facts::{
-    PublishedCallables, collect_function_default_sources, collect_local_function_declarations,
-    collect_local_nongeneric_function_identities, collect_published_callables, collect_published_newtype_returns,
+    collect_function_default_sources, collect_local_function_declarations,
+    collect_local_nongeneric_function_identities, declared_newtype_return_owner, method_default_key,
 };
 pub(super) use constants_and_statics::{
-    collect_computed_constants, collect_constants, collect_local_receiver_methods, collect_published_storage_types,
-    collect_statics, collect_type_aliases, frozen_literal_constant,
+    collect_computed_constants, collect_constants, collect_local_receiver_methods, collect_statics,
+    collect_type_aliases, frozen_literal_constant,
 };
 pub(super) use nominal_declarations::{
     collect_local_enum_declarations, collect_local_fieldless_enum_declarations, collect_local_nominal_declarations,
@@ -37,11 +36,11 @@ pub(super) use trait_implementations::{
 
 /// The source-owned return of one checked nongeneric method, indexed without resolving a consumer spelling.
 #[derive(Clone, PartialEq)]
-pub(super) struct PublishedNewtypeReturn {
+pub(super) struct PublishedNewtypeReturn<'a> {
     /// The providing frame's checked return carrier, with its own canonical type binding.
-    pub(super) ty: IncanType,
+    pub(super) ty: &'a IncanType,
     /// Exact checked storage selected by that return binding; a consumer must retain this same declaration.
-    pub(super) declaration: bir::NominalDeclaration,
+    pub(super) declaration: &'a bir::NominalDeclaration,
 }
 
 /// One source-local trait an admitted adopter implements, at the instantiation the checker recorded for it.

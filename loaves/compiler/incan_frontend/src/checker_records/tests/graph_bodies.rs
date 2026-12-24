@@ -8,7 +8,7 @@ use super::{
 
 use crate::typechecker::executable_frames::{
     ExecutableOwnerInputs, ExecutableScopeRecords, encode_graph_executable_owner, open_graph_executable_owner,
-    open_graph_executable_scope,
+    open_graph_executable_scope, prepare_graph_executable_owner,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::executable_representation::EncodedOwnerRepresentation;
@@ -23,21 +23,37 @@ fn selected_executable_owner(
     coordinates: &[(u32, u32)],
     call_witness: Option<&[u8]>,
 ) -> Result<EncodedOwnerRepresentation, Box<dyn std::error::Error>> {
+    let meaning = incan_semantics_core::semantic_digest::body_semantic_digest(&mut module.bodies[body_index].clone())?;
     let scopes = ExecutableScopeRecords::pack(source, module)?;
     let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
-    let encoded = encode_graph_executable_owner(
+    let native_meaning = physical_inputs
+        .map(|_| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(incan_semantics_core::executable_representation::PreparedNativeMeaning {
+                body: incan_semantics_core::semantic_digest::semantic_digest(&module.bodies[body_index])?,
+                documentation: incan_semantics_core::semantic_digest::body_docstring(&module.bodies[body_index])
+                    .map(str::to_owned),
+                scope: incan_semantics_core::semantic_digest::semantic_digest(
+                    module.bodies[body_index].named_type_identities.as_ref(),
+                )?,
+            })
+        })
+        .transpose()?;
+    let encoded = prepare_graph_executable_owner(
         ExecutableOwnerInputs {
             module: &module.module_id,
             source,
             identity,
             physical_inputs,
+            meaning: Some(&meaning),
             coordinates,
             call_witness,
             scope_digest,
         },
         &mut module.bodies[body_index],
-    )?;
+    )?
+    .encode(native_meaning.as_ref())?;
     let mut opened = open_graph_executable_owner(&encoded)?;
+    assert_eq!(opened.frame.native_meaning.as_deref(), native_meaning.as_ref());
     if let Some(digest) = opened.scope_digest {
         let bytes = scopes.values.get(&digest).ok_or("missing selected scope")?;
         opened.frame.body.named_type_identities = open_graph_executable_scope(bytes, source, &digest)?;
@@ -60,6 +76,7 @@ fn lower_graph_test_module(
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     )
 }
@@ -94,7 +111,7 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
         };
         assert_eq!(owner.identity, stable);
         for fields in [&owner.declaration, &owner.local, &owner.final_value] {
-            assert_eq!(fields[0][1], stable);
+            assert_eq!(fields.rows[0][1], stable);
         }
         assert!(
             owner
@@ -245,39 +262,40 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
         &[],
         Some(&witness),
     )?);
-    let mut selected = select(record.clone())?;
+    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)
+}
+
+/// Check owner-only call reads across a current retry and an independently reopened caller.
+fn check_reopened_call_reads(
+    owner: &str,
+    source: &str,
+    reader: &str,
+    record: GraphBodyRecord,
+    reads: &[crate::body_ir::SettledCallRead],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut selected = super::GraphBodyRecords::new(vec![record.clone()])?;
     let mut retry = super::GraphBodyRecords::default();
-    retry.retain_current(vec![record.clone()]);
-    assert!(retry.checked_here(&owner.identity));
+    retry.retain_current(vec![crate::checker_records::CompletedGraphBody {
+        record: record.clone(),
+        method_reads: Vec::new(),
+    }]);
     assert!(
         retry
-            .get(&owner.identity)?
-            .ok_or("missing current provider")?
-            .body_ir
-            .is_some()
+            .current_method_reads(owner)
+            .ok_or("missing current owner")?
+            .is_empty()
     );
-    assert_eq!(retry.selected_call_reads(&source)?, reads);
-    assert!(
-        selected
-            .get(&owner.identity)?
-            .ok_or("missing current frame")?
-            .body_ir
-            .is_some()
-    );
-    assert_eq!(selected.selected_call_reads(&source)?, reads);
+    assert!(retry.get(owner)?.ok_or("missing current provider")?.body_ir.is_some());
+    assert_eq!(retry.selected_call_reads(source)?, reads);
+    assert!(selected.get(owner)?.ok_or("missing current frame")?.body_ir.is_some());
+    assert_eq!(selected.selected_call_reads(source)?, reads);
     selected.reopen_callers(
-        [(source.clone(), [read.reader.clone()].into_iter().collect())]
+        [(source.to_owned(), [reader.to_owned()].into_iter().collect())]
             .into_iter()
             .collect(),
     )?;
-    assert!(
-        selected
-            .get(&owner.identity)?
-            .ok_or("missing checked pair")?
-            .body_ir
-            .is_none()
-    );
-    assert!(selected.selected_call_reads(&source)?.is_empty());
+    assert!(selected.get(owner)?.ok_or("missing checked pair")?.body_ir.is_none());
+    assert!(selected.selected_call_reads(source)?.is_empty());
     Ok(())
 }
 
@@ -313,6 +331,7 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
     let selected = selected_graph_record(owner.clone())?;
     let allocation = selected
         .local
+        .rows
         .iter()
         .find(|row| row[0] == "scope")
         .ok_or("no lexical scope tree")?;
@@ -333,6 +352,7 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
 
     let mut bad = selected;
     let layout = std::sync::Arc::make_mut(&mut bad.local)
+        .rows
         .iter_mut()
         .find(|row| row[0] == "scope")
         .ok_or("missing scope tree")?;
@@ -488,6 +508,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
     ] {
         let after = program(&changed)?;
         let warm = check(&after, records.clone())?;
+        assert_eq!(warm.type_info().selected_native_meanings().count(), records.len());
         let fresh = check(&after, Vec::new())?;
         let fresh_module = lower_graph_test_module(&after, &fresh);
         for decl in &after.declarations {
@@ -502,18 +523,62 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
                 "retained frame for {} in {changed}",
                 fresh_body.name
             );
+            let expected_meaning =
+                incan_semantics_core::semantic_digest::body_semantic_digest(&mut fresh_body.clone())?;
             assert_eq!(
-                warm.completed_graph_body_digest(decl.span),
-                warm.graph_body_physical_inputs(&after, decl.span)
+                warm.type_info()
+                    .selected_callable_meanings()
+                    .find(|(owner, _)| **owner == fresh_body.direct_call_id)
+                    .map(|(_, meaning)| meaning),
+                Some(expected_meaning.as_str())
+            );
+            let before = TypeChecker::computed_physical_input_digests();
+            let retained = warm
+                .graph_body_inputs(&after, decl.span, true)
+                .ok_or("missing retained proof")?;
+            assert_eq!(
+                TypeChecker::computed_physical_input_digests(),
+                before,
+                "coordinates reuse the admitted digest"
+            );
+            assert_eq!(warm.completed_graph_body_digest(decl.span), Some(retained.0));
+            let independent = fresh
+                .graph_body_inputs(&after, decl.span, true)
+                .ok_or("missing fresh proof")?;
+            assert_eq!(TypeChecker::computed_physical_input_digests() - before, 1);
+            assert_eq!(
+                retained, independent,
+                "stored digest and coordinates must match independent fresh inputs"
             );
         }
         assert_eq!(lower_graph_test_module(&after, &warm).bodies, fresh_module.bodies);
+        let carried = warm
+            .type_info()
+            .selected_callable_meanings()
+            .map(|(owner, meaning)| (owner.clone(), meaning.to_owned()))
+            .collect::<Vec<_>>();
+        let mut retiring = warm.into_type_info();
+        retiring.release_body_ir_facts();
+        assert_eq!(retiring.selected_callable_meanings().count(), 0);
+        assert_eq!(carried.len(), fresh_module.bodies.len());
+        for (owner, meaning) in carried {
+            let body = fresh_module
+                .bodies
+                .iter()
+                .find(|body| body.direct_call_id == owner)
+                .ok_or("carried meaning has no fresh body")?;
+            assert_eq!(
+                meaning,
+                incan_semantics_core::semantic_digest::body_semantic_digest(&mut body.clone())?
+            );
+        }
         let mut corrupted = records.clone();
         for record in &mut corrupted {
             let frame = record.body_ir.as_mut().ok_or("no selected body")?;
             frame.physical_inputs = Some([0x42; 32]);
         }
         let refused = check(&after, corrupted)?;
+        assert_eq!(refused.type_info().selected_native_meanings().count(), 0);
         assert!(
             after
                 .declarations
@@ -603,6 +668,7 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
                     source: "main.incn",
                     identity: &owner.identity,
                     physical_inputs: Some(physical),
+                    meaning: None,
                     coordinates: &[],
                     call_witness: None,
                     scope_digest: None,
@@ -646,7 +712,9 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
         candidate.physical_inputs = proof;
         record.body_ir = Some(candidate);
         if corrupt_rows {
-            Arc::make_mut(&mut record.final_value).retain(|row| !row.first().is_some_and(|field| field == "scope"));
+            Arc::make_mut(&mut record.final_value)
+                .rows
+                .retain(|row| !row.first().is_some_and(|field| field == "scope"));
         }
         let warm = check(&parsed, vec![record], Some(selection))?;
         let fresh = check(&parsed, vec![], None)?;
@@ -919,22 +987,26 @@ fn loan_free_match_owner_publishes_reusable_value() -> Result<(), Box<dyn std::e
     assert!(
         owner
             .final_value
+            .rows
             .iter()
             .any(|row| row[0] == "artifact-protocol" && row[2] == "loan_free_scrutinees" && row[3] == "true")
     );
     Ok(())
 }
 
-/// A checked owner whose signature cannot produce a stable identity remains an explicit source fallback. The Rust
-/// carrier `Rc` has no source identity, so the signature publishes no portable key.
+/// A checked owner whose signature cannot produce a stable identity remains an explicit source fallback. Its module
+/// imports an alias of an `Rc` but not `Rc` itself, so nothing in the module identifies that Rust item.
 #[test]
 fn identityless_checked_owner_publishes_fallback_reason() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::std::rc import Rc\n\nmodel Guard:\n    held: int\n\ndef required_pin(pin: Option[Rc[Guard]]) -> Result[Rc[Guard], str]:\n    return Err(\"missing\")\n";
+    let guards =
+        program("from rust::std::rc import Rc\n\npub model Guard:\n    pub held: int\n\npub type Pin = Rc[Guard]\n")?;
+    let source = "from guards import Pin\n\ndef required_pin(pin: Option[Pin]) -> Result[Pin, str]:\n    return Err(\"missing\")\n";
     let program = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.register_dependency_module_path_segments("guards", vec!["guards".into()]);
     checker
-        .check_test_program(&program)
+        .check_test_program_with_imports(&program, &[("guards", &guards)])
         .map_err(|errors| format!("{errors:?}"))?;
 
     let outputs = checked_owner_record_outputs(&program, &checker, &["main".into()])?;

@@ -273,6 +273,9 @@ Only applies when the diff touches a language feature (not a pure refactor or do
 - [ ] **Compiler/runtime parity uses `incan_lang`** — shared semantics, canonical error text, and policy should come from `incan_lang` rather than duplicated logic or string literals.
 - [ ] **Single source of truth is preserved** — do not recreate ad hoc registries, handwritten mirrors, or one-off resolution rules when a canonical table/module already exists.
 - [ ] **Language features use the right path** — prefer stdlib functions or builtins over new syntax unless control flow, evaluation rules, or typing rules genuinely require syntax; for import-activated features, prefer the semantics-pack path over ad hoc keyword handling.
+- [ ] **The design is deliberate** — passing tests do not clear a design. For each mechanism the change adds or reshapes, its cost per operation in source terms, what releases everything it creates, and why it beats the obvious alternative can be stated from the code, commit message, or design record. A fix stacked on fixes in the same mechanism calls for rethinking the mechanism.
+- [ ] **No needless work** — nothing is read or parsed again inside a loop whose selecting inputs do not change; no whole-store, whole-collection, or whole-record pass where the operation needs only what it owns or reads; cost grows with the operation's own work, not with history or store size; no value built per character or per item where a direct operation exists; no nested scans over growing collections; no check, build, or test that another one already guarantees.
+- [ ] **Every lifetime has an owner** — locks, leases, workers, temporary files, caches, and records are released on every exit path, so state grows with live use rather than with history.
 
 ---
 

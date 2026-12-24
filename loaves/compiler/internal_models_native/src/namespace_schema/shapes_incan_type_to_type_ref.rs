@@ -354,18 +354,25 @@ fn shape_newtype_constraint_export() -> Description {
     )
 }
 
-/// The `checked_namespace.NewtypeConstraintKeyExport` enum description: the greater-or-equal, greater, less-or-equal
-/// and less bound keys.
-fn shape_newtype_constraint_key_export() -> Description {
+/// Select the enum alternatives used in a namespace. Runtime-only constraints keep their existing dictionary.
+fn shape_newtype_constraint_key_export(check_known_scalars: bool) -> Description {
+    let mut keys = vec![
+        variant_schema(b"\x95\x4e\xdb\xbc\x5f\x5c", "Ge", &[]),
+        variant_schema(b"\x12\xb5\xd5\x58\xbc\xfd", "Gt", &[]),
+        variant_schema(b"\xa2\xfb\xc7\x54\xb9\xee", "Le", &[]),
+        variant_schema(b"\xc2\x8e\x01\xd0\x9a\xdf", "Lt", &[]),
+    ];
+    if check_known_scalars {
+        keys.extend(
+            CHECKED_SCALAR_KEYS
+                .iter()
+                .map(|(selector, name)| variant_schema(selector, name, &[])),
+        );
+    }
     enum_schema(
         b"\x90\x0c\x47\x12\x55\x3d\x00",
         "checked_namespace.NewtypeConstraintKeyExport",
-        vec![
-            variant_schema(b"\x95\x4e\xdb\xbc\x5f\x5c", "Ge", &[]),
-            variant_schema(b"\x12\xb5\xd5\x58\xbc\xfd", "Gt", &[]),
-            variant_schema(b"\xa2\xfb\xc7\x54\xb9\xee", "Le", &[]),
-            variant_schema(b"\xc2\x8e\x01\xd0\x9a\xdf", "Lt", &[]),
-        ],
+        keys,
     )
 }
 
@@ -595,7 +602,7 @@ fn shape_param_export() -> Description {
     )
 }
 
-/// The `checked_namespace.ParamKindExport` enum description: a normal, rest-positional or rest-keyword parameter.
+/// The `checked_namespace.ParamKindExport` enum description for fixed and rest declaration roles.
 fn shape_param_kind_export() -> Description {
     enum_schema(
         b"\x98\xca\x24\x18\x12\xa0\x00",
@@ -604,6 +611,8 @@ fn shape_param_kind_export() -> Description {
             variant_schema(b"\xa7\x24\x8e\xeb\x45\xeb", "Normal", &[]),
             variant_schema(b"\xed\xe4\x21\xe1\x68\xfb", "RestPositional", &[]),
             variant_schema(b"\xff\xad\x05\x37\x44\x21", "RestKeyword", &[]),
+            variant_schema(b"\x2a\x3c\xdf\x89\xa8\x27", "PositionalOnly", &[]),
+            variant_schema(b"\xb1\xe2\x20\x79\xbb\x0c", "KeywordOnly", &[]),
         ],
     )
 }
@@ -899,6 +908,19 @@ fn shape_source_slot() -> Description {
     )
 }
 
+/// The `checked_namespace.StoredBorrows` record description: whether a nominal's values hold a borrow, and the
+/// positions of the type arguments whose values they store.
+fn shape_stored_borrows() -> Description {
+    model_description(
+        b"\x46\x8a\xf2\x21\xf6\x71\x00",
+        "checked_namespace.StoredBorrows",
+        &[
+            ModelField::new(b"\x3b\x97\x26\x0d\x76\xd3", "holds", "boolean"),
+            ModelField::new(b"\xb1\x92\x01\x7d\xa4\x7f", "arguments", "list<u32>"),
+        ],
+    )
+}
+
 /// The `checked_namespace.SymbolNamespace` enum description: the lexical, member or module-path namespace of a symbol.
 fn shape_symbol_namespace() -> Description {
     enum_schema(
@@ -920,9 +942,9 @@ fn shape_symbol_origin() -> Description {
         "checked_namespace.SymbolOrigin",
         vec![
             variant_schema(
-                b"\xf1\x48\x22\x4a\xe4\x4f",
+                MODULE_ORIGIN,
                 "Module",
-                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "list<string>")],
+                &[ModelField::new(MODULE_ORIGIN_PATH, "arg0", "list<string>")],
             ),
             variant_schema(
                 b"\x59\xde\x12\x1d\xb1\xb8",
@@ -1003,110 +1025,120 @@ fn shape_type_param_export() -> Description {
 
 /// The `checked_namespace.TypeRef` enum description: a manifest type reference, from named and applied types through
 /// functions, tuples, references and Rust paths to native unions, ownership modes and traits.
-fn shape_type_ref() -> Description {
-    enum_schema(
-        b"\x20\xbf\x1c\x61\x74\x20\x00",
-        "checked_namespace.TypeRef",
-        vec![
-            variant_schema(
-                b"\x86\x05\x60\x5a\xe0\x26",
-                "Named",
-                &[
-                    ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-                    ModelField::new(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "option<record@4b2b68504951>"),
-                ],
-            ),
-            variant_schema(
-                b"\x0c\x79\xa9\xc2\x22\x84",
-                "Applied",
-                &[
-                    ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-                    ModelField::new(b"\x09\x07\x72\xcf\x40\x68", "args", "list<enum@20bf1c617420>"),
-                    ModelField::new(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "option<record@4b2b68504951>"),
-                ],
-            ),
-            variant_schema(
-                b"\xc8\x03\x71\x03\x02\xd5",
-                "Function",
-                &[
-                    ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<enum@20bf1c617420>"),
-                    ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
-                ],
-            ),
-            variant_schema(
-                b"\xeb\x90\x0d\x77\x64\xd0",
-                "TypeToken",
-                &[ModelField::new(
-                    b"\x33\xbf\x6f\xbd\x7c\xd8",
-                    "inner",
-                    "enum@20bf1c617420",
-                )],
-            ),
-            variant_schema(
-                b"\xf1\x36\xee\x78\xc3\x3b",
-                "Tuple",
-                &[ModelField::new(
-                    b"\xb0\xb1\x78\x93\xa5\x13",
-                    "elements",
-                    "list<enum@20bf1c617420>",
-                )],
-            ),
-            variant_schema(
-                b"\x80\x75\x61\xa2\x90\x4e",
-                "TypeParam",
-                &[ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string")],
-            ),
-            variant_schema(b"\x80\x30\x24\x93\xf2\xd4", "SelfType", &[]),
-            variant_schema(
-                b"\x9b\x6e\x88\xe8\x94\x3a",
-                "Ref",
-                &[ModelField::new(
-                    b"\x33\xbf\x6f\xbd\x7c\xd8",
-                    "inner",
-                    "enum@20bf1c617420",
-                )],
-            ),
-            variant_schema(
-                b"\x44\x2d\xe1\x4c\xd6\x78",
-                "RustPath",
-                &[ModelField::new(b"\xa0\xaf\x9f\x86\x5b\xf6", "path", "string")],
-            ),
-            variant_schema(b"\xb7\x64\xcd\xc0\xea\xb7", "Unknown", &[]),
-            variant_schema(
-                b"\xda\x42\x6b\x7c\xa6\x34",
-                "NativeUnion",
-                &[ModelField::new(
-                    b"\xcc\x1d\x0d\xe5\xa7\x73",
-                    "arg0",
-                    "record@5aab40c5d837",
-                )],
-            ),
-            variant_schema(
-                b"\x43\x19\xf9\x30\x2d\x74",
-                "MutParam",
-                &[ModelField::new(
-                    b"\x33\xbf\x6f\xbd\x7c\xd8",
-                    "inner",
-                    "enum@20bf1c617420",
-                )],
-            ),
-            variant_schema(
-                b"\xc7\xd3\xac\xc8\x26\xa8",
-                "Ownership",
-                &[
-                    ModelField::new(b"\xe6\x42\xb1\x29\x01\xa6", "mode", "enum@f3f860857e6c"),
-                    ModelField::new(b"\x33\xbf\x6f\xbd\x7c\xd8", "inner", "enum@20bf1c617420"),
-                ],
-            ),
-            variant_schema(
-                b"\x28\xe3\xe4\x79\xe0\x87",
-                "Trait",
-                &[ModelField::new(
-                    b"\x68\x9f\x6a\x62\x73\x84",
-                    "identity",
-                    "record@28cdd429f7ec",
-                )],
-            ),
-        ],
-    )
+fn shape_type_ref(rich: bool) -> Description {
+    let mut variants = vec![
+        variant_schema(
+            b"\x86\x05\x60\x5a\xe0\x26",
+            "Named",
+            &[
+                ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+                ModelField::new(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "option<record@4b2b68504951>"),
+            ],
+        ),
+        variant_schema(
+            b"\x0c\x79\xa9\xc2\x22\x84",
+            "Applied",
+            &[
+                ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+                ModelField::new(b"\x09\x07\x72\xcf\x40\x68", "args", "list<enum@20bf1c617420>"),
+                ModelField::new(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "option<record@4b2b68504951>"),
+            ],
+        ),
+        variant_schema(
+            b"\xc8\x03\x71\x03\x02\xd5",
+            "Function",
+            &[
+                ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<enum@20bf1c617420>"),
+                ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
+            ],
+        ),
+        variant_schema(
+            b"\xeb\x90\x0d\x77\x64\xd0",
+            "TypeToken",
+            &[ModelField::new(
+                b"\x33\xbf\x6f\xbd\x7c\xd8",
+                "inner",
+                "enum@20bf1c617420",
+            )],
+        ),
+        variant_schema(
+            b"\xf1\x36\xee\x78\xc3\x3b",
+            "Tuple",
+            &[ModelField::new(
+                b"\xb0\xb1\x78\x93\xa5\x13",
+                "elements",
+                "list<enum@20bf1c617420>",
+            )],
+        ),
+        variant_schema(
+            b"\x80\x75\x61\xa2\x90\x4e",
+            "TypeParam",
+            &[ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string")],
+        ),
+        variant_schema(b"\x80\x30\x24\x93\xf2\xd4", "SelfType", &[]),
+        variant_schema(
+            b"\x9b\x6e\x88\xe8\x94\x3a",
+            "Ref",
+            &[ModelField::new(
+                b"\x33\xbf\x6f\xbd\x7c\xd8",
+                "inner",
+                "enum@20bf1c617420",
+            )],
+        ),
+        variant_schema(
+            b"\x44\x2d\xe1\x4c\xd6\x78",
+            "RustPath",
+            &[ModelField::new(b"\xa0\xaf\x9f\x86\x5b\xf6", "path", "string")],
+        ),
+        variant_schema(b"\xb7\x64\xcd\xc0\xea\xb7", "Unknown", &[]),
+        variant_schema(
+            b"\xda\x42\x6b\x7c\xa6\x34",
+            "NativeUnion",
+            &[ModelField::new(
+                b"\xcc\x1d\x0d\xe5\xa7\x73",
+                "arg0",
+                "record@5aab40c5d837",
+            )],
+        ),
+        variant_schema(
+            b"\x43\x19\xf9\x30\x2d\x74",
+            "MutParam",
+            &[ModelField::new(
+                b"\x33\xbf\x6f\xbd\x7c\xd8",
+                "inner",
+                "enum@20bf1c617420",
+            )],
+        ),
+        variant_schema(
+            b"\xc7\xd3\xac\xc8\x26\xa8",
+            "Ownership",
+            &[
+                ModelField::new(b"\xe6\x42\xb1\x29\x01\xa6", "mode", "enum@f3f860857e6c"),
+                ModelField::new(b"\x33\xbf\x6f\xbd\x7c\xd8", "inner", "enum@20bf1c617420"),
+            ],
+        ),
+        variant_schema(
+            b"\x28\xe3\xe4\x79\xe0\x87",
+            "Trait",
+            &[ModelField::new(
+                b"\x68\x9f\x6a\x62\x73\x84",
+                "identity",
+                "record@28cdd429f7ec",
+            )],
+        ),
+    ];
+    if rich {
+        variants.push(variant_schema(
+            &SIGNATURE_PARAM.to_be_bytes()[2..],
+            "SignatureParam",
+            &[
+                ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "option<string>"),
+                ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@98ca241812a0"),
+                ModelField::new(b"\x68\x2a\x77\x7c\x23\x28", "has_default", "boolean"),
+                ModelField::new(b"\xc5\x7d\x21\xc0\xf9\x5b", "is_mut", "boolean"),
+                ModelField::new(b"\x33\xbf\x6f\xbd\x7c\xd8", "inner", "enum@20bf1c617420"),
+            ],
+        ));
+    }
+    enum_schema(b"\x20\xbf\x1c\x61\x74\x20\x00", "checked_namespace.TypeRef", variants)
 }

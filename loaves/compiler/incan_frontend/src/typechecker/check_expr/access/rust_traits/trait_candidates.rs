@@ -3,8 +3,9 @@
 use super::{
     Arc, HashMap, IdentKind, ResolvedType, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
     RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
-    numerics, render_resolved_type_as_rust_arg,
+    numerics,
 };
+use crate::symbols::render_rust_signature_argument;
 use incan_lang::lang::traits::TraitId;
 
 impl TypeChecker {
@@ -121,7 +122,7 @@ impl TypeChecker {
         let owner_display = Self::rust_owner_display(&storage, call.rust_path);
         let displays = bindings
             .iter()
-            .map(|(name, value)| (name.as_str(), render_resolved_type_as_rust_arg(value)))
+            .map(|(name, value)| (name.as_str(), render_rust_signature_argument(value)))
             .collect::<HashMap<_, _>>();
         let mut closed = displays.clone();
         for (name, template) in &substitutions {
@@ -250,7 +251,7 @@ impl TypeChecker {
         if *storage == ResolvedType::Str {
             path.to_owned()
         } else {
-            render_resolved_type_as_rust_arg(storage)
+            render_rust_signature_argument(storage)
         }
     }
 
@@ -413,7 +414,6 @@ impl TypeChecker {
             &selected.signature,
             call.args,
             call.arg_types,
-            false,
             call.span,
         );
         if self.errors.len() != errors_before {
@@ -452,6 +452,7 @@ impl TypeChecker {
             ));
             return Some(ResolvedType::Unknown);
         }
+        self.candidate_map_write(|checker| &mut checker.open_rust_generic_calls, &call.span);
         self.open_rust_generic_calls.insert(
             call.span,
             crate::typechecker::OpenRustGenericCall {
@@ -496,6 +497,7 @@ impl TypeChecker {
                 tied.push(display);
             }
         }
+        self.candidate_map_write(|checker| &mut checker.tied_rust_trait_callees, &span);
         self.tied_rust_trait_callees.entry(span).or_insert(tied);
     }
 
@@ -755,8 +757,7 @@ impl TypeChecker {
         call: &RustPathMethodCall<'_>,
         selected: TraitCandidate,
     ) -> Option<()> {
-        if call.method == "clone"
-            && let Some((trait_path, _)) = selected.path.rsplit_once("::")
+        if let Some((trait_path, _)) = selected.path.rsplit_once("::")
             && self.rust_trait_matches(trait_path, TraitId::Clone)
             && self.refuse_disproved_native_trait(
                 &selected.self_type,

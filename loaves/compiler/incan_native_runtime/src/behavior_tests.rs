@@ -46,12 +46,13 @@ use crate::{
     skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text, slice_text_bounds, sorted_float,
     sorted_list, split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator,
     strip_text, sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
-    text_codec_encoding_valid, text_codec_errors_valid, text_items, truth_bool, truth_float, truth_int, truth_list,
-    truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some,
-    unwrap_err, unwrap_none, upper_text, validate_encoder_label, validate_newtype_constraint, validate_range,
-    values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8, write_file_text,
-    write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit,
-    write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators, zip_lists, zip_lists_generator,
+    text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width, truth_bool,
+    truth_float, truth_int, truth_list, truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model,
+    unequal_set, unequal_text, unexpected_some, unwrap_err, unwrap_none, upper_text, validate_encoder_label,
+    validate_newtype_constraint, validate_range, values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8,
+    wrapping_sub_u8, write_file_text, write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit,
+    write_static_int_set_in_unit, write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators,
+    zip_lists, zip_lists_generator,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -364,8 +365,8 @@ mod texts {
         greater_text, invalid_decoder_options, invalid_utf8_error, join_text, length_frozen_bytes, length_text,
         less_equal_text, less_text, lower_text, not_contains_text, panic_message, replace_text, slice_text,
         slice_text_bounds, split_default_text, split_text, split_whitespace_text, starts_text, strip_text, text,
-        text_codec_encoding_valid, text_codec_errors_valid, text_items, unequal_text, upper_text,
-        validate_encoder_label,
+        text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width,
+        unequal_text, upper_text, validate_encoder_label,
     };
 
     /// Strip, case changes, length, slicing (bounds, negative starts and steps), replace and concatenation work on
@@ -416,8 +417,15 @@ mod texts {
     /// Text iterates and enumerates by Unicode scalar, bytes enumerate as integers, and lists enumerate from index 0.
     #[test]
     fn text_iteration_yields_scalars() {
-        assert_eq!(text_items(&text("hé!")), vec!["h", "é", "!"]);
-        assert_eq!(text_items(&String::new()), Vec::<String>::new());
+        assert_eq!(
+            [0, 1, 3].map(|offset| text_scalar_at(&text("hé!"), offset)),
+            [text("h"), text("é"), text("!")]
+        );
+        assert_eq!(text_items(&text("hé!")), [text("h"), text("é"), text("!")]);
+        assert_eq!(
+            [0, 1, 3, 4].map(|offset| text_scalar_width(&text("hé!"), offset)),
+            [1, 2, 1, 0]
+        );
         assert_eq!(enumerate_text(&text("hé")), vec![(0, text("h")), (1, text("é"))]);
         assert_eq!(enumerate_bytes(&vec![7_u8, 255]), vec![(0, 7), (1, 255)]);
         assert_eq!(
@@ -478,8 +486,10 @@ mod texts {
 }
 
 mod lists_and_collections {
+    use crate::{borrow_mut_dict_with_key_text, get_dict_with_key_text};
+
     use super::{
-        HashSet, append_list, borrow_list_mut, borrow_mut_dict, clone_dict, clone_list, clone_set, clone_zip,
+        HashMap, HashSet, append_list, borrow_list_mut, borrow_mut_dict, clone_dict, clone_list, clone_set, clone_zip,
         concat_list, contains_dict, contains_list, contains_set, count_list, default_dict, empty_dict, empty_list,
         empty_set, equal_dict, equal_list, equal_set, extend_dict, extend_list, extend_list_set, extend_set, get_dict,
         get_list, index_list, insert_dict, insert_set, keys_dict, length_dict, length_list, length_set, nth_dict,
@@ -547,8 +557,7 @@ mod lists_and_collections {
         );
     }
 
-    /// Dictionary reads copy values out, default and optional reads cover absent keys, and a missing key raises the
-    /// quoted KeyError.
+    /// Seed lookups and formatter-bearing lookups preserve reads, writable aliases, and quoted KeyError messages.
     #[test]
     fn dictionaries_copy_values_and_report_missing_keys() {
         let mut values = empty_dict::<String, i64>();
@@ -561,7 +570,7 @@ mod lists_and_collections {
         assert_eq!(optional_dict(&values, text("a")), Some(1));
         assert_eq!(optional_dict(&values, text("zz")), None);
         *borrow_mut_dict(&mut values, text("b")) += 10;
-        assert_eq!(get_dict(&values, text("b")), 12);
+        assert_eq!(get_dict_with_key_text(&values, text("b"), String::clone), 12);
         let mut keys = keys_dict(&values);
         keys.sort();
         assert_eq!(keys, vec![text("a"), text("b")]);
@@ -579,6 +588,16 @@ mod lists_and_collections {
         let mut target = empty_dict::<String, i64>();
         extend_dict(&mut target, &values);
         assert_eq!(target, values);
+
+        let mut pairs = HashMap::from([((3, false), 1)]);
+        let format_pair = |pair: &(i64, bool)| format!("{pair:?}");
+        assert_eq!(optional_dict(&pairs, (3, false)), Some(1));
+        *borrow_mut_dict_with_key_text(&mut pairs, (3, false), format_pair) += 1;
+        assert_eq!(get_dict_with_key_text(&pairs, (3, false), format_pair), 2);
+        assert_eq!(
+            panic_message(|| get_dict_with_key_text(&pairs, (3, true), format_pair)).as_deref(),
+            Some("KeyError: '(3, true)' not found in dict")
+        );
     }
 
     /// Sets deduplicate inserts, a cursor reads in the live iteration order, and an out-of-bounds cursor raises

@@ -1,13 +1,16 @@
 [project]
 name = "oven"
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.16"
 
 [project.scripts]
 main = "src/main.incn"
+# The native support helper, built beside the Oven so both programs link this project's shared library.
+toolchain-native = "src/toolchain_native.incn"
 
 [dependencies]
 ar_archive_writer = { loaf = "crates-io/ar_archive_writer", version = "=0.5.3", default-features = false }
 object = { loaf = "crates-io/object", version = "=0.39.1", features = ["read", "std"], default-features = false }
+incan_authority = { loaf = "incan_authority", path = "../../loaves/kernel/incan_authority" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../loaves/kernel/incan_loaf_names" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../loaves/kernel/incan_semantics_core" }
 toml = { loaf = "crates-io/toml", version = "0.9", default-features = true }
@@ -17,3 +20,7 @@ incan_worker_host = { path = "../../loaves/compiler/incan_worker_host" }
 internal_models = { path = "../../loaves/compiler/internal_models" }
 internal_models_bindings = { path = "../../loaves/compiler/internal_models_bindings" }
 incan_mir_plan = { path = "../../loaves/compiler/incan_mir_plan" }
+
+# Oven integration tests start compiler workers and communicate over local sockets.
+[tool.incan.authority.environments.test]
+mode = "permissive"

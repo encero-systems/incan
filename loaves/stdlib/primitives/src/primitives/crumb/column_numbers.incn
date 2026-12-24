@@ -1,12 +1,12 @@
 """Exact widened coefficients shared by column packing and numeric dictionaries."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.native_numbers import integer_wide
-from crate.primitives.crumb.scalar_cells import decimal_coefficient, scalar_cell
-from crate.primitives.crumb.types import TypeNode
-from crate.primitives.crumb.values import IntegerValue, Value
-from crate.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.native_numbers import integer_wide
+from loaf.primitives.crumb.scalar_cells import decimal_coefficient, scalar_cell
+from loaf.primitives.crumb.types import TypeNode
+from loaf.primitives.crumb.values import IntegerValue, Value
+from loaf.primitives.crumb.wide_integer import WideInteger
 
 
 pub def numeric_type(node: TypeNode) -> bool:

@@ -1,0 +1,39 @@
+"""Anonymous host backing for an ephemeral store's spilled payloads."""
+
+from pub::incan_platform.error_text import io_result
+from rust::std::fs import File
+from pub::incan_platform.store.path import SpoolPolicy
+from pub::incan_platform.store.segment_data import SegmentData
+from std.primitives.fs import Path as PrimitivePath, map_read
+from std.primitives.views import MappedFile
+from std.tempfile import NamedTemporaryFile
+
+
+pub def policy(threshold: int) -> SpoolPolicy:
+    """Bind the host temporary allocator without opening a file before the first spill."""
+    return SpoolPolicy(threshold=threshold, write_bytes=spill_bytes, write_segment=spill_segment)
+
+
+def spill_bytes(data: bytes) -> Result[MappedFile, str]:
+    """Bind one immutable byte object to a private temporary inode."""
+    file = io_result(NamedTemporaryFile.try_new_with("incan-db-", "", None))?
+    path = file.path()
+    io_result(path.write_bytes(data))?
+    return unlinked_mapping(path.0)
+
+
+def spill_segment(data: SegmentData) -> Result[tuple[MappedFile, str], str]:
+    """Stream a canonical segment to an immutable temporary inode."""
+    temporary = io_result(NamedTemporaryFile.try_new_with("incan-db-", "", None))?
+    path = temporary.path()
+    output = File.create(path.0).map_err((error) => str(error))?
+    name = data.write_file(output)?
+    backing = unlinked_mapping(path.0)?
+    return Ok((backing, name))
+
+
+def unlinked_mapping(path: str) -> Result[MappedFile, str]:
+    """Remove the temporary name while the mapping holds the immutable inode."""
+    backing = map_read(PrimitivePath(value=path))?
+    PrimitivePath(value=path).remove()?
+    return Ok(backing)

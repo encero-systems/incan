@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use incan_std_async::runtime::{RuntimeInitError, block_on};
+use incan_std_primitives::runtime::{RuntimeInitError, block_on};
 use incan_std_primitives::task::RuntimeFuture;
 
 use crate::panic_hook::initialize_panic_hook;

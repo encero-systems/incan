@@ -5,14 +5,14 @@ use incan_semantics_core::{IncanInputAccess, SymbolOrigin};
 
 use super::{InputFlow, TypeChecker};
 
-const DATA: &str = "incan_stdlib_data";
+const DATA: &str = "std/data";
 const SELECT: &str = r#"
 enum TomlError:
     InvalidPath
 
 def exercise[T](
     text: Borrowed[str],
-    select: (Borrowed[str]) -> Result[T, TomlError],
+    select: Callable[(Borrowed[str]) -> Result[T, TomlError]],
     proof: Owned[int] = 0,
 ) -> Result[Option[T], TomlError]:
     return Ok(Some(select(text)?))
@@ -21,12 +21,12 @@ const BORROWED_RESULT: &str = r#"
 class View:
     pub value: Borrowed[str]
 
-def exercise(text: Borrowed[str], select: (Borrowed[str]) -> Result[View, str], proof: Owned[int] = 0) -> Result[int, str]:
+def exercise(text: Borrowed[str], select: Callable[(Borrowed[str]) -> Result[View, str]], proof: Owned[int] = 0) -> Result[int, str]:
     selected = select(text)?
     return Ok(len(selected.value))
 "#;
 const TEXT: &str = r#"
-def exercise(base: Borrowed[str], select: (str) -> Result[int, str], proof: Owned[int] = 0) -> Result[int, str]:
+def exercise(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], proof: Owned[int] = 0) -> Result[int, str]:
     selected = base + "/x"
     result = select(selected)
     return result
@@ -126,7 +126,11 @@ fn callback_proof_refuses_a_different_origin() -> Result<(), Box<dyn std::error:
 fn checked_as(source: &str, package: Option<&str>) -> Result<TypeChecker, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let directory = tempfile::tempdir()?;
     let mut checker = TypeChecker::new();
+    checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+        directory.path(),
+    )?);
     checker.set_current_module_path(Some(vec!["toml".into()]));
     checker.set_current_package_identity(package.map(str::to_owned));
     checker.set_own_standard_package(standard_package_namespace_policy(DATA).ok_or("missing Data namespace policy")?);

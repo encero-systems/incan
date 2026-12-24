@@ -1,10 +1,14 @@
 //! Rust receiver paths, contextual Rust receivers, and Rust owner type arguments and signatures.
 
+use incan_lang::interop::RustCollectionFamily;
+
 use super::{
-    Arc, CollectionTypeId, Expr, HashMap, ResolvedType, RustCollectionFamily, RustFunctionSig, RustImportBindingKind,
-    RustItemKind, RustItemMetadata, Spanned, SymbolKind, TypeChecker, TypeInfo, collection_type_id, numerics,
-    render_resolved_type_as_rust_arg, substitute_resolved_type, surface_types, type_param_subst_map,
+    Arc, CollectionTypeId, Expr, HashMap, ResolvedType, RustFunctionSig, RustImportBindingKind, RustItemKind,
+    RustItemMetadata, Spanned, SymbolKind, TypeChecker, TypeInfo, collection_type_id, numerics,
+    substitute_resolved_type, surface_types, type_param_subst_map,
 };
+
+use crate::symbols::render_rust_signature_argument;
 
 impl TypeChecker {
     /// Return the receiver's Rust item path, keeping instantiated arguments on the checked receiver type.
@@ -151,7 +155,7 @@ impl TypeChecker {
     }
 
     /// Whether a contextual type specializes the native owner, including its registered source collection projection.
-    pub(super) fn contextual_type_matches_rust_owner(expected: &ResolvedType, rust_path: &str) -> bool {
+    pub(super) fn contextual_type_matches_rust_owner(&self, expected: &ResolvedType, rust_path: &str) -> bool {
         // Metadata records the ancestral spelling of an owner (`alloc::boxed::Box`); the source imported the `std`
         // one. Every re-export of one item is an alias of it, so the owner match must happen in the ancestral
         // namespace or a `Self`-returning call like `Box.new(x)` never reconciles with its expected `Box<T>`.
@@ -161,10 +165,16 @@ impl TypeChecker {
                 .split('<')
                 .next()
                 .is_some_and(|base| incan_lang::interop::ancestral_rust_path(base) == owner),
-            ResolvedType::Generic(name, _) | ResolvedType::Named(name) => {
+            ResolvedType::Generic(name, _) => {
                 incan_lang::interop::ancestral_rust_path(name) == owner
                     || RustCollectionFamily::for_canonical_path(rust_path)
                         .is_some_and(|family| RustCollectionFamily::for_type_name(name) == Some(family))
+            }
+            ResolvedType::Named(name) => {
+                self.rust_canonical_path_for_nominal_receiver(name, None)
+                    .is_some_and(|path| {
+                        self.rust_native_type_identity_path(&path) == self.rust_native_type_identity_path(rust_path)
+                    })
             }
             _ => false,
         }
@@ -172,13 +182,14 @@ impl TypeChecker {
 
     /// Find the concrete receiver occupying a `Self` position in one expected result.
     pub(super) fn contextual_rust_receiver_type(
+        &self,
         actual: &ResolvedType,
         expected: &ResolvedType,
         rust_path: &str,
     ) -> Option<ResolvedType> {
         match actual {
             ResolvedType::RustPath(path)
-                if path == "Self" && Self::contextual_type_matches_rust_owner(expected, rust_path) =>
+                if path == "Self" && self.contextual_type_matches_rust_owner(expected, rust_path) =>
             {
                 Some(expected.clone())
             }
@@ -186,25 +197,25 @@ impl TypeChecker {
                 if path.split('<').next().is_some_and(|base| {
                     incan_lang::interop::ancestral_rust_path(base)
                         == incan_lang::interop::ancestral_rust_path(rust_path)
-                }) && Self::contextual_type_matches_rust_owner(expected, rust_path) =>
+                }) && self.contextual_type_matches_rust_owner(expected, rust_path) =>
             {
                 Some(expected.clone())
             }
             ResolvedType::Generic(_name, _) | ResolvedType::Named(_name)
-                if Self::contextual_type_matches_rust_owner(actual, rust_path)
-                    && Self::contextual_type_matches_rust_owner(expected, rust_path) =>
+                if self.contextual_type_matches_rust_owner(actual, rust_path)
+                    && self.contextual_type_matches_rust_owner(expected, rust_path) =>
             {
                 Some(expected.clone())
             }
             ResolvedType::Ref(inner) => match expected {
                 ResolvedType::Ref(expected_inner) => {
-                    Self::contextual_rust_receiver_type(inner, expected_inner, rust_path)
+                    self.contextual_rust_receiver_type(inner, expected_inner, rust_path)
                 }
                 _ => None,
             },
             ResolvedType::RefMut(inner) => match expected {
                 ResolvedType::RefMut(expected_inner) => {
-                    Self::contextual_rust_receiver_type(inner, expected_inner, rust_path)
+                    self.contextual_rust_receiver_type(inner, expected_inner, rust_path)
                 }
                 _ => None,
             },
@@ -214,7 +225,7 @@ impl TypeChecker {
                 {
                     args.iter()
                         .zip(expected_args)
-                        .find_map(|(actual, expected)| Self::contextual_rust_receiver_type(actual, expected, rust_path))
+                        .find_map(|(actual, expected)| self.contextual_rust_receiver_type(actual, expected, rust_path))
                 }
                 _ => None,
             },
@@ -222,7 +233,7 @@ impl TypeChecker {
                 ResolvedType::Tuple(expected_items) if items.len() == expected_items.len() => items
                     .iter()
                     .zip(expected_items)
-                    .find_map(|(actual, expected)| Self::contextual_rust_receiver_type(actual, expected, rust_path)),
+                    .find_map(|(actual, expected)| self.contextual_rust_receiver_type(actual, expected, rust_path)),
                 _ => None,
             },
             _ => None,
@@ -262,7 +273,7 @@ impl TypeChecker {
             // The receiver may name the owner through any re-export (`alloc::boxed::Box`, a prelude `Box`) while
             // the import spelled `std::boxed::Box`; every spelling of one item must yield its type arguments.
             ResolvedType::Generic(name, args)
-                if Self::contextual_type_matches_rust_owner(receiver, rust_path)
+                if self.contextual_type_matches_rust_owner(receiver, rust_path)
                     || self
                         .rust_canonical_path_for_nominal_receiver(name, None)
                         .is_some_and(|path| {
@@ -407,7 +418,7 @@ impl TypeChecker {
         let count = earlier.len().min(index).min(owner.type_params.len());
         let displays = earlier[..count]
             .iter()
-            .map(render_resolved_type_as_rust_arg)
+            .map(render_rust_signature_argument)
             .collect::<Vec<_>>();
         let displays = displays.iter().map(String::as_str).collect::<Vec<_>>();
         let default = Self::substitute_rust_display_params(default, &owner.type_params[..count], &displays);
@@ -429,7 +440,7 @@ impl TypeChecker {
                 "{rust_path}<{}>",
                 type_args
                     .iter()
-                    .map(render_resolved_type_as_rust_arg)
+                    .map(render_rust_signature_argument)
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -437,7 +448,7 @@ impl TypeChecker {
         let substitutions = type_params
             .iter()
             .zip(type_args)
-            .map(|(param, arg)| (param.as_str(), render_resolved_type_as_rust_arg(arg)))
+            .map(|(param, arg)| (param.as_str(), render_rust_signature_argument(arg)))
             .collect::<HashMap<_, _>>();
         self.rust_signature_projections(Self::specialize_rust_signature(
             sig,
@@ -458,7 +469,7 @@ impl TypeChecker {
             .iter()
             .zip(type_args)
             .filter(|(_, arg)| !matches!(arg, ResolvedType::CallSiteInfer | ResolvedType::Unknown))
-            .map(|(param, arg)| (param.as_str(), render_resolved_type_as_rust_arg(arg)))
+            .map(|(param, arg)| (param.as_str(), render_rust_signature_argument(arg)))
             .collect::<HashMap<_, _>>();
         Self::specialize_rust_signature(sig, &substitutions, rust_path)
     }

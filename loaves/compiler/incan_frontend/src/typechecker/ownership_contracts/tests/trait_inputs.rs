@@ -100,6 +100,21 @@ fn imported_trait_inputs_are_inherited() -> Result<(), Box<dyn std::error::Error
         matches!(&binding.params[0].ty, ResolvedType::Generic(name, _) if name == "Borrowed"),
         "{binding:?}"
     );
+
+    // Qualified trait results hide an adopter; they do not declare stored view fields.
+    let provider = super::one_type::parsed("pub trait Serialize:\n    def size(self) -> int: ...\n")?;
+    for (imports, result) in [
+        ("from serde.json import Serialize", "Serialize"),
+        ("from serde import json", "json.Serialize"),
+        ("import serde", "serde.json.Serialize"),
+    ] {
+        let source = format!("{imports}\ndef make(value: {result}) -> {result}:\n    return value\n");
+        let mut checker = TypeChecker::new();
+        checker.register_dependency_module_path_segments("serde_json", vec!["serde".into(), "json".into()]);
+        let result =
+            checker.check_test_program_with_imports(&super::one_type::parsed(&source)?, &[("serde_json", &provider)]);
+        assert!(result.is_ok(), "{source}: {result:?}");
+    }
     Ok(())
 }
 

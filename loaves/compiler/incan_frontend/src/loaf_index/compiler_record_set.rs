@@ -2,30 +2,30 @@
 //!
 //! Oven converts and validates the installed standard/runtime manifests once. A compiler process sees exactly the
 //! resulting root and digest in its environment, verifies the sealed-set receipt, and reads only content-addressed
-//! record values. Each Loaf's record group is read and authenticated once per process; later demands in the same
-//! process, including later compilations in one worker, share the decoded group. Packages outside the installed set
-//! retain their ordinary Loaf artifact contract.
+//! record values. Manifest projections and their decoded groups live until the compilation settles. The process pin
+//! keeps the immutable directory and small inventory projections available between requests. Packages outside the
+//! installed set retain their ordinary Loaf artifact contract.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::library_manifest::{
-    AliasExport, ClassExport, ConstExport, EnumExport, FunctionExport, LibraryContractMetadata, LibraryExports,
-    LibraryManifest, LibraryRustAbi, MadePrivateTypeExport, ModelExport, NewtypeExport, PartialExport,
-    SoftKeywordActivation, SoftKeywordExports, StaticExport, TraitExport, TypeAliasExport, VocabExports,
+    AliasExport, ClassExport, ConstExport, EnumExport, FunctionExport, LibraryExports, LibraryManifest, LibraryRustAbi,
+    MadePrivateTypeExport, ModelExport, NewtypeExport, PartialExport, SoftKeywordActivation, SoftKeywordExports,
+    StaticExport, TraitExport, TypeAliasExport, VocabExports,
 };
 
 use super::LoafIndexError;
 use super::lazy_entry::Summary;
 use crate::api_metadata::ApiDocumentation;
-use crate::library_manifest::executable_ranges::{HEAD, RANGE, record_key};
+use crate::library_manifest::executable_ranges::{HEAD, RANGE, RangeHead, RangeRecord, record_key};
 use crate::library_manifest::executable_surface::ExecutableSurface;
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
 
@@ -36,11 +36,12 @@ mod inventory;
 mod runtime_bindings;
 #[cfg(test)]
 mod thread_selection;
-use crate::library_manifest::compiler_records::REACHABLE_DECLARATION_ORDINAL;
+use crate::library_manifest::compiler_records::{REACHABLE_DECLARATION_ORDINAL, RecordFamily};
 use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
 use internal_models_native::library_documentation::decode_library_documentation;
+use internal_models_native::library_fact_archive::decode_documentation_sections;
 use internal_models_native::library_metadata::decode_library_metadata;
 use inventory::{Metadata, read_summary};
 pub(super) use inventory::{admit_capabilities, summary};
@@ -82,6 +83,10 @@ struct RecordEntry {
     value: String,
 }
 
+/// A selected value or proven absence under this set's exact immutable directory.
+type RangeSelections<T> = Mutex<BTreeMap<String, Option<Arc<T>>>>;
+type CapabilityProfile = Arc<BTreeMap<String, crate::library_manifest::capabilities::Contributions>>;
+
 /// The immutable installed set after its root receipt has been authenticated.
 struct RecordSet {
     /// Immutable installation receipt covering every record selected from this set.
@@ -89,8 +94,9 @@ struct RecordSet {
     root: PathBuf,
     entries: Vec<RecordEntry>,
     directory: Option<(String, String)>,
-    /// Authenticated values for demanded executable range heads and memberships.
-    range_values: Mutex<BTreeMap<String, Arc<Vec<u8>>>>,
+    /// Authenticated range heads and memberships selected during the current request.
+    range_heads: RangeSelections<RangeHead>,
+    ranges: RangeSelections<RangeRecord>,
     /// Records this process has read from the payload directory.
     records_read: AtomicUsize,
     /// Payload bytes this process has read from the payload directory.
@@ -100,8 +106,7 @@ struct RecordSet {
     /// Inventory summaries this process already read and authenticated, by metadata key prefix.
     summaries: Mutex<BTreeMap<String, Summary>>,
     /// Profiles whose global contributor inventory was checked, including older installations without one.
-    capability_profiles:
-        Mutex<BTreeMap<String, BTreeMap<String, crate::library_manifest::capabilities::Contributions>>>,
+    capability_profiles: Mutex<VecDeque<(String, CapabilityProfile)>>,
     /// Parser registrations already authenticated under this installed set and Loaf profile.
     vocabularies: Mutex<BTreeMap<String, (Arc<VocabExports>, String)>>,
     /// Executable surfaces this process already read and authenticated, by package prefix.
@@ -133,13 +138,18 @@ enum Projection {
     /// public members that representation coverage must admit. Callable, alias, constant, static, vocabulary and Rust
     /// ABI values are unrelated to this demand and remain unopened.
     Execution,
-    /// The complete library manifest with its checked API documentation, for readers that show documentation.
+    /// A separately admitted manifest with checked documentation restored into its API.
+    /// The semantic projection never acquires these source facts through a prior documented read.
     Documented,
 }
 
 impl Projection {
     /// Whether records of `family` belong to this projection.
     fn admits(self, family: &str) -> bool {
+        // The launcher owns these rows. Semantic readers have no use for the source position of native code.
+        if family == RecordFamily::SourcePosition.as_str() {
+            return false;
+        }
         let surface = matches!(
             family,
             EXECUTABLE_DESCRIPTOR | PUBLIC_IDENTITIES | RUNTIME_BINDINGS | HEAD | RANGE
@@ -174,7 +184,8 @@ impl RecordSet {
         entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         Self {
             pin: None,
-            range_values: Mutex::default(),
+            range_heads: Mutex::default(),
+            ranges: Mutex::default(),
             present_named_families: Mutex::default(),
             directory: None,
             root,
@@ -213,6 +224,8 @@ impl RecordSet {
     /// Drop every decoded group, keeping only the small named records, summaries and vocabularies already read.
     fn release_groups(&self) {
         self.admitted.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.range_heads.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.ranges.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Records and payload bytes read from the payload directory so far.
@@ -247,13 +260,24 @@ impl RecordSet {
     }
 }
 
-/// Select an exact range fact by binary search over the authenticated directory. Old pins have no range head.
-pub(super) fn range_value<T: DeserializeOwned>(
+/// Select the requested Loaf's checked executable range head.
+pub(super) fn range_head(dir: &Path, name: &str) -> Result<Option<Arc<RangeHead>>, LoafIndexError> {
+    range_value(dir, name, HEAD, name, |set| &set.range_heads)
+}
+
+/// Select only the requested checked declaration's executable membership.
+pub(super) fn range_record(dir: &Path, name: &str, member: &str) -> Result<Option<Arc<RangeRecord>>, LoafIndexError> {
+    range_value(dir, name, RANGE, member, |set| &set.ranges)
+}
+
+/// Select and decode one exact address under the current set. A repeat demand borrows its request-local result.
+fn range_value<T: DeserializeOwned>(
     dir: &Path,
     name: &str,
     family: &str,
     member: &str,
-) -> Result<Option<T>, LoafIndexError> {
+    selections: fn(&RecordSet) -> &RangeSelections<T>,
+) -> Result<Option<Arc<T>>, LoafIndexError> {
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
@@ -262,31 +286,32 @@ pub(super) fn range_value<T: DeserializeOwned>(
         .and_then(|value| value.to_str())
         .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
     let key = format!("loaf/{profile}/{name}/{}", record_key(family, member));
+    let mut cached = selections(&set).lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(value) = cached.get(&key) {
+        return Ok(value.clone());
+    }
     let prefix = format!("loaf/{profile}/{name}/{family}/");
-    let hash = format!("{:x}", Sha256::digest(member.as_bytes()));
+    let hash = key
+        .rsplit('/')
+        .next()
+        .ok_or_else(|| unreadable(dir, name, "missing range address".into()))?;
     let rows = set
-        .members(&prefix, Some(&hash), 0)
+        .members(&prefix, Some(hash), 2)
         .map_err(|reason| unreadable(dir, name, reason))?;
     let fail = |reason| unreadable(dir, name, record_failure(&key, reason));
-    let Some(entry) = rows.first() else { return Ok(None) };
-    if rows.len() != 1 || entry.key != key {
-        return Err(fail("ambiguous or invalid installed executable member".into()));
-    }
-    if entry.revision != entry.value {
-        return Err(fail("distinct revision and content identities".into()));
-    }
-    let mut cached = set.range_values.lock().unwrap_or_else(PoisonError::into_inner);
-    let bytes = match cached.entry(key.clone()) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(slot) => {
-            validate_payload_directory(&set.root).map_err(fail)?;
-            let bytes = set.read_record(entry).map_err(fail)?;
-            slot.insert(bytes)
+    let selected = match rows.as_slice() {
+        [] => None,
+        [entry] if entry.key == key && entry.revision == entry.value => {
+            validate_payload_directory(&set.root).map_err(&fail)?;
+            let bytes = set.read_record(entry).map_err(&fail)?;
+            Some(Arc::new(
+                crate::library_manifest::fact_value::decode(&bytes).map_err(|error| fail(error.to_string()))?,
+            ))
         }
+        _ => return Err(fail("ambiguous or invalid installed executable member".into())),
     };
-    Ok(Some(
-        crate::library_manifest::fact_value::decode(bytes).map_err(|error| fail(error.to_string()))?,
-    ))
+    cached.insert(key, selected.clone());
+    Ok(selected)
 }
 
 /// Read one installed standard/runtime Loaf through its independently addressed records.
@@ -307,12 +332,42 @@ pub(super) fn read_documented(
     read_selected(dir, name, Projection::Documented)
 }
 
+/// Read a reflected declaration's documentation without decoding other installed Loaf facts.
+pub(super) fn installed_docstring(dir: &Path, name: &str, anchor: &str) -> Result<Option<String>, LoafIndexError> {
+    let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
+        return Ok(None);
+    };
+    let profile = dir
+        .file_name()
+        .and_then(|part| part.to_str())
+        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let prefix = format!("loaf/{profile}/{name}/{DOCUMENTATION}/");
+    let hash = format!("{:x}", Sha256::digest(anchor.as_bytes()));
+    let entries = set
+        .members(&prefix, Some(&hash), 2)
+        .map_err(|reason| unreadable(dir, name, reason))?;
+    let entry = match entries.as_slice() {
+        [] => return Ok(None),
+        [entry] if entry.revision == entry.value => entry,
+        _ => {
+            return Err(unreadable(
+                dir,
+                name,
+                format!("invalid documentation record for '{anchor}'"),
+            ));
+        }
+    };
+    validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
+    let bytes = set.read_record(entry).map_err(|reason| unreadable(dir, name, reason))?;
+    decode_documentation_sections(&bytes, anchor).map_err(|reason| unreadable(dir, name, reason))
+}
+
 /// Read what executable resolution needs of one installed Loaf: its name, version, descriptor and public identities.
 pub(super) fn read_surface(dir: &Path, name: &str) -> Result<Option<(Arc<ExecutableSurface>, String)>, LoafIndexError> {
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    read_surface_in(set, dir, name)
+    read_surface_in(&set, dir, name)
 }
 
 /// Read one Loaf group's executable surface from `set`: its metadata, descriptor and public identities records only.
@@ -412,7 +467,7 @@ fn read_selected(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    read_group(set, dir, name, projection)
+    read_group(&set, dir, name, projection)
 }
 
 /// Read a baked path Loaf using the same record families as an installed Loaf. The local publication's payload proof
@@ -486,23 +541,19 @@ fn read_group(
         tracing::trace!(target: "incan::invocation", phase = "reuse", loaf = name);
         return Ok(Some(group));
     }
-    let entries = {
-        let _selection = tracing::trace_span!(
-            target: "incan::invocation",
-            "incan_frontend::select_compiler_record_group",
-            loaf = name
-        )
-        .entered();
-        set.members(&prefix, None, 0)
-            .map_err(|reason| unreadable(dir, name, reason))?
-    };
+    let prefixes = RecordFamily::ALL
+        .into_iter()
+        .map(RecordFamily::as_str)
+        .filter(|family| projection.admits(family))
+        .map(|family| format!("{prefix}{family}/"))
+        .collect();
+    let entries = set
+        .ordinary_members(prefixes)
+        .map_err(|reason| unreadable(dir, name, reason))?;
     if entries.is_empty() {
         return Ok(None);
     }
-    let selected = select_records(entries.iter().collect(), &prefix, dir, name)?
-        .into_iter()
-        .filter(|(family, ordinal, _)| projection.admits(family) && *ordinal < REACHABLE_DECLARATION_ORDINAL)
-        .collect::<Vec<_>>();
+    let selected = select_records(entries.iter().collect(), &prefix, dir, name)?;
     let records = selected.len();
     let _invocation = tracing::trace_span!(
         target: "incan::invocation",
@@ -703,16 +754,17 @@ fn decode_manifest(
         .map(|value| VocabExports::decode_fact_value(&value, name))
         .transpose()
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
-    #[derive(Deserialize)]
-    struct PublishedContract {
-        #[serde(flatten)]
-        metadata: LibraryContractMetadata,
-        package_internal: Option<crate::library_manifest::PackageInternalExports>,
-    }
-    let PublishedContract {
+    let contract = single_value(&mut families, "contract-metadata", name, dir)?;
+    let crate::typechecker::contract_projection::PublishedContract {
         metadata: mut contract_metadata,
         package_internal,
-    } = decode_single(&mut families, "contract-metadata", name, dir)?;
+    } = match crate::typechecker::contract_projection::decode(&contract)
+        .map_err(|error| unreadable(dir, name, error))?
+    {
+        Some(typed) => typed,
+        None => crate::library_manifest::fact_value::decode(&contract)
+            .map_err(|error| unreadable(dir, name, format!("invalid compiler-record contract metadata: {error}")))?,
+    };
     // Compilation projections exclude documentation values entirely.
     let documentation = values(&mut families, DOCUMENTATION);
     if !documentation.is_empty() {
@@ -789,14 +841,34 @@ pub(super) fn release_admitted_groups() {
     }
 }
 
+/// The immutable process pin or, in a fixture, an owned handle that survives the scope of its thread-local lookup.
+enum InstalledSet {
+    Process(&'static RecordSet),
+    #[cfg(test)]
+    Test(Arc<RecordSet>),
+}
+
+impl std::ops::Deref for InstalledSet {
+    type Target = RecordSet;
+
+    /// Borrow the selected set for the duration of a reader's demand.
+    fn deref(&self) -> &RecordSet {
+        match self {
+            Self::Process(set) => set,
+            #[cfg(test)]
+            Self::Test(set) => set,
+        }
+    }
+}
+
 /// Return the process's one immutable installed set; the worker cannot select another root between requests.
-fn installed() -> Result<Option<&'static RecordSet>, String> {
+fn installed() -> Result<Option<InstalledSet>, String> {
     #[cfg(test)]
     if let Some(set) = thread_selection::selected() {
-        return Ok(Some(set));
+        return Ok(Some(InstalledSet::Test(set)));
     }
     match INSTALLED.get_or_init(load_installed) {
-        Ok(Some(set)) => Ok(Some(set)),
+        Ok(Some(set)) => Ok(Some(InstalledSet::Process(set))),
         Ok(None) => Ok(None),
         Err(reason) => Err(reason.clone()),
     }
@@ -922,7 +994,7 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
             "vocabulary publication must select one content-named record".to_owned(),
         ));
     }
-    let Some(summary) = read_summary(set, dir, name)? else {
+    let Some(summary) = read_summary(&set, dir, name)? else {
         return Ok(None);
     };
     validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
@@ -1057,18 +1129,6 @@ fn optional_value(
     Ok(selected.pop())
 }
 
-/// Decode exactly one required family value after enforcing its singleton cardinality.
-fn decode_single<T: DeserializeOwned>(
-    families: &mut RecordFamilies<'_>,
-    family: &str,
-    name: &str,
-    dir: &Path,
-) -> Result<T, LoafIndexError> {
-    let value = single_value(families, family, name, dir)?;
-    crate::library_manifest::fact_value::decode(&value)
-        .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
-}
-
 /// Require a JSON array of one exact arity.
 fn array<'a>(value: &'a Value, length: usize, label: &str) -> Result<&'a [Value], String> {
     let values = value.as_array().ok_or_else(|| format!("{label} is not an array"))?;
@@ -1103,7 +1163,7 @@ fn record_failure(key: &str, reason: String) -> String {
 /// Attach record failures to the corresponding ordinary Loaf artifact path.
 fn unreadable(dir: &Path, name: &str, reason: String) -> LoafIndexError {
     LoafIndexError::Unreadable {
-        path: dir.join(format!("{name}.incnlib")),
+        path: dir.join(format!("{}.incnlib", incan_loaf_names::artifact_stem(name))),
         reason,
     }
 }

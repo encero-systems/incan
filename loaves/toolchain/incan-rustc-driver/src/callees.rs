@@ -37,7 +37,7 @@ pub fn constant(tcx: TyCtxt<'_>, path: &str) -> Result<DefId, PlanError> {
 /// Resolve a planned source name, canonical external path, or explicit runtime operation to its exact function.
 /// Explicit plan arguments are checked separately.
 pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
-    match &callee.kind {
+    let definition = match &callee.kind {
         CalleeKind::Planned(name) => planned(tcx, name),
         CalleeKind::InstallPanicHook(signature) => planned(tcx, &crate::panic_hooks::name(signature)),
         CalleeKind::Foreign(declaration) => crate::foreign::resolve(tcx, &declaration.name),
@@ -46,8 +46,8 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
             "local callable has no declaration callee".into(),
         )),
         CalleeKind::CallClosure(_) | CalleeKind::CallBorrowingClosure(_) => fn_call(tcx),
-        CalleeKind::CallExclusiveClosure(_) => fn_mut_call(tcx),
-        CalleeKind::CloneClosure(signature) => crate::cloneable_closures::clone_method(tcx, signature),
+        CalleeKind::CallExclusiveClosure(_) | CalleeKind::CallLendingClosure(_) => fn_mut_call(tcx),
+        CalleeKind::CloneClosure(_) => crate::cloneable_closures::clone_method(tcx),
         CalleeKind::CallClosureOnce(_) => fn_once_call(tcx),
         CalleeKind::ClosureBody(..) | CalleeKind::ClosureBodyOnce(..) => Err(PlanError::UnknownCallee(
             "closure constructors keep rustc's own body".into(),
@@ -64,15 +64,40 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         CalleeKind::CollectGenerator(leaf, depth) => generator_method(tcx, "Generator", "collect", leaf, *depth),
         CalleeKind::External(path) => external(tcx, path),
         CalleeKind::CloneModel(_, _) | CalleeKind::CloneEnum(_, _) => clone_method(tcx),
-        CalleeKind::StaticLoad(slot) => planned(tcx, &crate::statics::load_name(*slot)),
-        CalleeKind::StaticStore(slot) => planned(tcx, &crate::statics::store_name(*slot)),
-        CalleeKind::StaticForce(slot) => planned(tcx, &crate::statics::force_name(*slot)),
-        CalleeKind::ModuleInitialized(slot) => planned(tcx, &crate::statics::initialized_name(*slot)),
-        CalleeKind::ModuleComplete(slot) => planned(tcx, &crate::statics::complete_name(*slot)),
-        CalleeKind::FieldMetadata(owner, _) => planned(tcx, &crate::field_metadata::name(*owner)),
-        CalleeKind::StaticMethod(slot, method) => planned(tcx, &crate::statics::method_name(*slot, method)),
+        CalleeKind::StaticLoad(slot) => static_call(tcx, *slot, |cell| cell.accessor("load")),
+        CalleeKind::StaticStore(slot) => static_call(tcx, *slot, |cell| cell.accessor("store")),
+        CalleeKind::StaticForce(slot) => static_call(tcx, *slot, |cell| cell.accessor("force")),
+        CalleeKind::ModuleInitialized(slot) => static_call(tcx, *slot, |cell| cell.completion("initialized")),
+        CalleeKind::ModuleComplete(slot) => static_call(tcx, *slot, |cell| cell.completion("complete")),
+        CalleeKind::FieldMetadata(owner, _) => field_metadata(tcx, *owner),
+        CalleeKind::StaticMethod(slot, method) => static_call(tcx, *slot, |cell| cell.method(method)),
+        CalleeKind::ShapeMetadata(name, ..) => planned(tcx, name),
         CalleeKind::LinkedStaticMethod(path, method) => planned(tcx, &crate::statics::linked_method_name(path, method)),
+    }?;
+    // MIR calls depend on the callable's signature, independently of the selected definition's body record.
+    if definition.is_local() && tcx.def_kind(definition) == DefKind::Fn {
+        let _ = tcx.fn_sig(definition);
     }
+    Ok(definition)
+}
+
+/// Resolve an operation by its checked cell declaration and native symbol within the active session.
+fn static_call(
+    tcx: TyCtxt<'_>,
+    slot: i64,
+    operation: impl FnOnce(&crate::static_native_names::StaticNativeName) -> String,
+) -> Result<DefId, PlanError> {
+    let plan = crate::adapter::active_plan().map_err(|why| PlanError::UnknownCallee(why.to_string()))?;
+    let name = operation(plan.static_names.cell(slot)?);
+    plan.item(tcx, &name).ok_or(PlanError::UnknownCallee(name))
+}
+
+/// Resolve the placed model to its stable checked metadata accessor in the active declarations.
+fn field_metadata(tcx: TyCtxt<'_>, owner: i64) -> Result<DefId, PlanError> {
+    let reader =
+        crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(format!("field metadata owner {owner}")))?;
+    let name = crate::field_metadata::name_at(&reader.models, owner)?;
+    reader.item(tcx, &name).ok_or(PlanError::UnknownCallee(name))
 }
 
 /// Resolve the `Clone::clone` trait method through the language item, never through a source-spelled path.
@@ -84,7 +109,17 @@ pub fn clone_method(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(trait_id)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "clone")
+        .find(|def| {
+            tcx.def_kind(*def) == DefKind::AssocFn
+                && tcx
+                    .fn_sig(*def)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .skip_binder()
+                    .inputs()
+                    .len()
+                    == 1
+        })
         .ok_or_else(|| PlanError::UnknownCallee("Clone::clone".into()))
 }
 
@@ -117,7 +152,7 @@ pub fn fn_call(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(fn_trait)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "call")
+        .find(|def| tcx.def_kind(*def) == DefKind::AssocFn)
         .ok_or_else(|| PlanError::UnknownCallee("Fn::call".into()))
 }
 
@@ -130,7 +165,7 @@ fn fn_mut_call(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(trait_id)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "call_mut")
+        .find(|def| tcx.def_kind(*def) == DefKind::AssocFn)
         .ok_or_else(|| PlanError::UnknownCallee("FnMut::call_mut".into()))
 }
 
@@ -143,7 +178,7 @@ pub fn fn_once_call(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(trait_id)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "call_once")
+        .find(|def| tcx.def_kind(*def) == DefKind::AssocFn)
         .ok_or_else(|| PlanError::UnknownCallee("FnOnce::call_once".into()))
 }
 
@@ -290,11 +325,7 @@ pub fn external(tcx: TyCtxt<'_>, path: &str) -> Result<DefId, PlanError> {
 /// `Option<&mut T>::copied`; the checked parameters and result do.
 fn instantiated_external(tcx: TyCtxt<'_>, path: &str, types: &[crate::plan::PlanType]) -> Result<DefId, PlanError> {
     let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.into()))?;
-    let external = plan
-        .externals
-        .iter()
-        .find(|external| external.path == path && external.type_arguments == types)
-        .ok_or_else(|| PlanError::UnknownCallee(path.into()))?;
+    let external = plan.external(tcx, path, types, crate::adapter::ExternalSite::Signature)?;
     external_with_signature(tcx, path, Some(external))
 }
 
@@ -311,6 +342,14 @@ fn external_with_signature(
     path: &str,
     external: Option<&crate::plan::ExternalFunction>,
 ) -> Result<DefId, PlanError> {
+    if let Some(name) = path.strip_prefix("crate::")
+        && let Ok(plan) = crate::adapter::active_plan()
+        && plan
+            .callable_declaration(name)
+            .is_some_and(|function| !function.open_parameters.is_empty())
+    {
+        return planned(tcx, name);
+    }
     // A public primitive alias names the primitive itself; scalar buckets resolve first, text and slices below.
     let primitive = path
         .strip_prefix("std::primitive::")
@@ -330,8 +369,7 @@ fn external_with_signature(
     while let Some(segment) = segments.next() {
         let last = segments.peek().is_none();
         current = match tcx.def_kind(current) {
-            DefKind::Mod => tcx
-                .module_children(current)
+            DefKind::Mod => crate::rust_facts::module_children(tcx, current)
                 .iter()
                 .filter(|child| child.ident.name.as_str() == segment && (!last || child.vis.is_public()))
                 .filter_map(|child| child.res.opt_def_id())
@@ -454,11 +492,6 @@ fn object_inherent_function(
 }
 
 /// Select one public inherent associated function from the exact nominal owner. The caller instantiates the owner's
-/// type parameters separately before validating the signature.
-fn inherent_function(tcx: TyCtxt<'_>, owner: DefId, name: &str) -> Option<DefId> {
-    inherent_function_in(tcx, &owner_inherent_impls(tcx, owner), name)
-}
-
 /// Select one inherent function, specializing a genuinely ambiguous method set by the complete checked external
 /// signature. This preserves the adapter's unique-callee rule without guessing from method names or impl order.
 fn inherent_function_for_external(
@@ -661,8 +694,10 @@ pub fn inferred_arguments(
 
 /// Instantiate explicit plan arguments after checking their count against the resolved metadata declaration.
 ///
-/// Trailing parameters the plan omits take the item's own defaults (`HashMap`'s `S = RandomState`, `Arc`'s
-/// `A = Global`), instantiated over the arguments before them, as rustc does for a written path.
+/// Parameters the plan omits take the item's own defaults (`HashMap`'s `S = RandomState`, `Arc`'s `A = Global`),
+/// instantiated over the arguments before them, as rustc does for a written path. They are the trailing ones, or every
+/// parameter with a default when the plan gives one type for each parameter without: `HashMap::get` takes its key,
+/// value and probe, and its hasher and allocator stand between them.
 /// Lifetime parameters receive erased regions and consume no retained type argument. Omitted const parameters use
 /// their declaration's defaults; an explicit const value still requires a retained value contract and is refused.
 pub fn arguments<'tcx>(
@@ -677,23 +712,26 @@ pub fn arguments<'tcx>(
             reason: "generic argument count differs from metadata".into(),
         });
     }
-    let mut types = types.iter();
+    let omits_defaults = types.len() == required_types(tcx, def);
+    let mut types = types.iter().peekable();
     let mut arguments = Vec::new();
     for index in 0..generics.count() {
         let parameter = generics.param_at(index, tcx);
         let argument = match parameter.kind {
             rustc_middle::ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
-            rustc_middle::ty::GenericParamDefKind::Type { .. } => match types.next() {
-                Some(ty) => crate::types::native_type(tcx, ty)?.into(),
-                None => parameter
-                    .default_value(tcx)
-                    .map(|default| default.instantiate(tcx, tcx.mk_args(&arguments)).skip_normalization())
-                    .or_else(|| owner_parameter_default(tcx, def, index, &arguments))
-                    .ok_or_else(|| PlanError::Invalid {
-                        function: tcx.def_path_str(def),
-                        reason: "omitted generic argument has no default".into(),
-                    })?,
-            },
+            rustc_middle::ty::GenericParamDefKind::Type { .. } => {
+                match types.next_if(|_| !omits_defaults || !has_default(tcx, def, index)) {
+                    Some(ty) => crate::types::native_type(tcx, ty)?.into(),
+                    None => parameter
+                        .default_value(tcx)
+                        .map(|default| default.instantiate(tcx, tcx.mk_args(&arguments)).skip_normalization())
+                        .or_else(|| owner_parameter_default(tcx, def, index, &arguments))
+                        .ok_or_else(|| PlanError::Invalid {
+                            function: tcx.def_path_str(def),
+                            reason: "omitted generic argument has no default".into(),
+                        })?,
+                }
+            }
             rustc_middle::ty::GenericParamDefKind::Const { .. } => parameter
                 .default_value(tcx)
                 .map(|default| default.instantiate(tcx, tcx.mk_args(&arguments)).skip_normalization())
@@ -805,10 +843,30 @@ fn owner_parameter_default<'tcx>(
         .map(|default| default.instantiate(tcx, owner_arguments).skip_normalization())
 }
 
+/// Whether an item's type parameter has a default of its own, or through the receiver of its impl.
+fn has_default(tcx: TyCtxt<'_>, def: DefId, index: usize) -> bool {
+    tcx.generics_of(def).param_at(index, tcx).default_value(tcx).is_some()
+        || owner_parameter_default(tcx, def, index, &[]).is_some()
+}
+
+/// How many type parameters of an item have no default.
+fn required_types(tcx: TyCtxt<'_>, def: DefId) -> usize {
+    let generics = tcx.generics_of(def);
+    (0..generics.count())
+        .filter(|index| {
+            matches!(
+                generics.param_at(*index, tcx).kind,
+                rustc_middle::ty::GenericParamDefKind::Type { .. }
+            ) && !has_default(tcx, def, *index)
+        })
+        .count()
+}
+
 /// Whether `written` type arguments instantiate `def`: lifetimes consume no slot, omitted types need defaults, and
 /// omitted const parameters need declaration defaults. Written const values require a separate value contract.
 pub fn arity_admits(tcx: TyCtxt<'_>, def: DefId, written: usize) -> bool {
     let generics = tcx.generics_of(def);
+    let omits_defaults = written == required_types(tcx, def);
     let mut supplied = 0;
     for index in 0..generics.count() {
         let parameter = generics.param_at(index, tcx);
@@ -816,10 +874,12 @@ pub fn arity_admits(tcx: TyCtxt<'_>, def: DefId, written: usize) -> bool {
             rustc_middle::ty::GenericParamDefKind::Lifetime => continue,
             rustc_middle::ty::GenericParamDefKind::Const { .. } if parameter.default_value(tcx).is_some() => continue,
             rustc_middle::ty::GenericParamDefKind::Const { .. } => return false,
-            rustc_middle::ty::GenericParamDefKind::Type { .. } if supplied < written => supplied += 1,
             rustc_middle::ty::GenericParamDefKind::Type { .. }
-                if parameter.default_value(tcx).is_some()
-                    || owner_parameter_default(tcx, def, index, &[]).is_some() => {}
+                if supplied < written && !(omits_defaults && has_default(tcx, def, index)) =>
+            {
+                supplied += 1;
+            }
+            rustc_middle::ty::GenericParamDefKind::Type { .. } if has_default(tcx, def, index) => {}
             _ => return false,
         }
     }
@@ -838,14 +898,22 @@ pub fn verify_bounds<'tcx>(
     def: DefId,
     args: rustc_middle::ty::GenericArgsRef<'tcx>,
 ) -> Result<(), PlanError> {
+    verify_bounds_in(tcx, def, args, ty::TypingEnv::fully_monomorphized())
+}
+
+/// Check a native call against the caller's declared predicates when its arguments retain open binders.
+pub(crate) fn verify_bounds_in<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    environment: ty::TypingEnv<'tcx>,
+) -> Result<(), PlanError> {
     use rustc_infer::infer::TyCtxtInferExt;
     use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
-    let (infcx, param_env) = tcx
-        .infer_ctxt()
-        .build_with_typing_env(rustc_middle::ty::TypingEnv::fully_monomorphized());
+    let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(environment);
     for (clause, _) in tcx.predicates_of(def).instantiate(tcx, args) {
         let predicate = tcx
-            .try_normalize_erasing_regions(rustc_middle::ty::TypingEnv::fully_monomorphized(), clause)
+            .try_normalize_erasing_regions(environment, clause)
             .map_err(|error| PlanError::Unsupported {
                 function: tcx.def_path_str(def),
                 reason: format!("callee bound has no concrete native projection; arguments {args:?}; {error:?}"),

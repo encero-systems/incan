@@ -1,5 +1,6 @@
-# behavior: An owned call can move the owner after the view’s last use (#3922).
+# behavior: Direct and held owned calls can move the owner after the view's last use (#3922).
 # expect-stdout:
+#   1
 #   1
 
 model Item:
@@ -15,7 +16,15 @@ def main() -> None:
     v: Borrowed[Item] = x
     println(peek(v))
     keep(x)
+    invoke(keep)
 
 
 def keep(value: Owned[Item]) -> None:
     pass
+
+
+def invoke(consume: Callable[(Owned[Item]) -> None]) -> None:
+    x = Item(name="c")
+    v: Borrowed[Item] = x
+    println(peek(v))
+    consume(x)

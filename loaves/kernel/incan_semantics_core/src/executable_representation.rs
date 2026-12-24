@@ -27,17 +27,17 @@ mod source_locations;
 mod surface_build;
 mod surface_reading;
 
-pub use checked_bodies::PublishedBodyRange;
+pub use checked_bodies::{CheckedBodyRole, PublishedBodyRange};
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
-    decode_module, encode_module, representation_version, require_supported_version, supports_version,
-    validate_required_trait_fields,
+    decode_module, decode_native_declaration, encode_module, encode_native_declaration, representation_version,
+    require_supported_version, supports_version, validate_required_trait_fields,
 };
 /// Bound optional relocation work independently of an executable owner's supported size.
 pub const MAX_OWNER_COORDINATES: usize = 128;
 use module_codec::{restore_trait_fields, trait_fields};
-pub use namespace_codec::{executable_owner_scopes, executable_scope_directory};
+pub use namespace_codec::{executable_owner_scopes, executable_scope_directory, visit_executable_namespace_scopes};
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
@@ -126,7 +126,17 @@ use crate::body_ir::{
 /// Version 65 includes the shared input decisions for tuples, dictionaries, sets, Option, and Result.
 /// Version 66 publishes executable indexes and checked declarations as compiler-owned Crumb rows.
 /// Version 67 gives equal values one address within each independently readable checked declaration or body.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 67;
+/// Version 68 retains checked rename history and the reason a source declaration has no record namespace.
+/// Version 69 retains metadata for every stored model field. The checked reflection slots still select the public view.
+/// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
+/// Version 71 carries checked callable result dependencies in executable declaration frames.
+/// Version 72 retains checked provider-operation authority.
+/// Version 74 binds compiled callable frames to the emitted name selected by their native plan.
+/// Version 75 takes a list, set or dictionary input that its body stores, returns or hands to an owned slot by value,
+/// and records on each list input whether the body views it as a native vector.
+/// Version 76 records on each local whether the shared-read settlement inferred its loan, so that an instance lends the
+/// loop items and match payloads of a generic frame that its body only reads.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 76;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
@@ -150,6 +160,19 @@ struct TraitFieldBindings {
 /// accept and refuse the same artifact depending only on how it was opened.
 pub const MAX_SURFACE_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// A native frame meaning tied to the exact prepared nominal scope of its authenticated source owner.
+/// The checker must first admit current physical inputs; runtime preparation may change only the selected body's
+/// nominal bindings, which must match `scope` before `body` can replace a full-frame computation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedNativeMeaning {
+    /// Complete native frame digest computed by the producing compiler.
+    pub body: String,
+    /// Complete prepared nominal-scope digest from the same native activation.
+    pub scope: String,
+    /// Leading documentation is outside the physical replay witness but remains part of the full native frame.
+    pub documentation: Option<String>,
+}
+
 /// The native checked owner restored from a typed executable record.
 ///
 /// The module identity and logical source retain the provenance that a whole-module container otherwise supplies.
@@ -165,6 +188,11 @@ pub struct EncodedOwnerRepresentation {
     pub identity: String,
     /// Exact source coordinates and native binding handles from the producing activation, when authenticated.
     pub physical_inputs: Option<[u8; 32]>,
+    /// Producer-computed checked body meaning, authenticated with this graph owner and reused only after the current
+    /// checker accepts its physical inputs. Inline callable products carry their own fingerprints instead.
+    pub meaning: Option<String>,
+    /// Native preparation proof carried by the same authenticated graph owner, after current physical admission.
+    pub native_meaning: Option<std::sync::Arc<PreparedNativeMeaning>>,
     /// Previous coordinates in the frontend's stable syntax-path order. Graph-only and bounded independently of the
     /// body.
     pub coordinates: Vec<(u32, u32)>,
@@ -201,6 +229,12 @@ pub enum ExecutableRepresentationError {
     #[error("executable representation could not be decoded: {reason}")]
     Malformed {
         /// Decoder's account of what it could not read.
+        reason: String,
+    },
+    /// The producer could not write the checked implementation archive to its selected sink.
+    #[error("could not write checked implementation archive: {reason}")]
+    CheckedArchiveWrite {
+        /// The sink's error text.
         reason: String,
     },
     /// The surface is valid and simply does not cover this declaration.
@@ -298,6 +332,8 @@ pub enum ExecutableDeclaration {
         frame: Box<Body>,
         /// Producer-selected native callees used by retained default computations.
         callables: Vec<crate::body_ir::LoafCallable>,
+        /// The exact identifier exported by this Loaf's native plan. A source-only publication has no native item.
+        native_symbol: Option<String>,
     },
     /// A generic wrapper, original and initializer template close together and use the checked per-instance policy.
     GenericDecoratedBody {
@@ -406,8 +442,17 @@ impl ExecutableDeclaration {
             Self::NativeBody { body, callables } => (!callables.is_empty() && valid_native_calls(callables))
                 .then_some(body.canonical.as_ref())
                 .flatten(),
-            Self::CompiledCallableFrame { frame, callables } => crate::body_ir::LoafCallable::compiled_identity(frame)
-                .filter(|_| frame.block.stmts.is_empty() && valid_native_calls(callables)),
+            Self::CompiledCallableFrame {
+                frame,
+                callables,
+                native_symbol,
+            } => crate::body_ir::LoafCallable::compiled_identity(frame).filter(|identity| {
+                frame.block.stmts.is_empty()
+                    && valid_native_calls(callables)
+                    && native_symbol
+                        .as_deref()
+                        .is_none_or(|symbol| crate::body_ir::LoafCallable::compiled_symbol_matches(symbol, identity))
+            }),
             Self::InvocationDecoratedBody { .. } => None,
             Self::GenericDecoratedBody {
                 body,

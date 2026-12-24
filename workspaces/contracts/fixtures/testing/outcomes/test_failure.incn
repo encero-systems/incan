@@ -1,9 +1,15 @@
-# behavior: an Err test reports failure while later Result tests complete and the command fails (#1530, #2256)
+# behavior: an Err test reports failure while later Result tests complete and the command fails (#1530, #2256); a failed `assert` without a message names its condition and the authored place, also through a Callable
 # expect-stdout-contains:
 #   test_failure.incn::test_fails FAILED
 #   test_failure.incn::test_later PASSED
+#   test_failure.incn::test_assert_names_its_condition FAILED
+#   test_failure.incn::test_assert_through_a_callable FAILED
 # expect-stderr-contains:
 #   deliberate failure
+#   AssertionError: assert total == 3
+#   test_failure.incn:34:
+#   AssertionError: assert value > 0
+#   test_failure.incn:39:
 # expect-exit: 1
 
 """A failure cannot hide a later collected test."""
@@ -20,3 +26,24 @@ def test_later() -> Result[None, str]:
     result: Result[None, str] = Ok(None)
     result?
     return Ok(None)
+
+
+def test_assert_names_its_condition() -> None:
+    """A failed assert without a message reports what it asserted and where."""
+    total = 1 + 1
+    assert total == 3
+
+
+def positive(value: int) -> None:
+    """Assert inside a function that the test calls through a Callable."""
+    assert value > 0
+
+
+def apply(check: Callable[(int) -> None], value: int) -> None:
+    """Call the check through its Callable value."""
+    check(value)
+
+
+def test_assert_through_a_callable() -> None:
+    """The place is the assert itself, not the Callable's caller."""
+    apply(positive, -1)

@@ -3,10 +3,13 @@
 
 use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{integer as signed_value, items, number, text, tuple_items};
-use crate::plan_wire_rows::{read_wire, write_wire};
+use crate::plan_wire_rows::{MAX_WIRE_BYTES, read_wire, write_wire};
 use internal_models_bindings::{Description, JsonValue, NativeJsonValue, Value, ValueField, json_native, json_value};
 use serde_json::Value as Json;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 /// The six-byte selector stays fixed when unit fields are added or declarations are reordered.
 struct UnitField {
@@ -175,6 +178,22 @@ const UNIT_DESCRIPTOR_FIELDS: &[UnitField] = &[
     f(
         "graph_rust_witnesses",
         b"f00041",
+        "text",
+        "option<string>",
+        false,
+        "omitted",
+    ),
+    f(
+        "standalone_script",
+        b"f00042",
+        "boolean",
+        "option<boolean>",
+        false,
+        "omitted",
+    ),
+    f(
+        "graph_rust_demand",
+        b"f00043",
         "text",
         "option<string>",
         false,
@@ -530,6 +549,29 @@ pub fn encode_unit_document(document: &JsonValue) -> Result<Vec<u8>, String> {
     let native = json_native(document);
     let projected = project_object("unit_descriptor", native.as_serde())?;
     write_wire(b"unitdf\x00", &descriptions()?, projected)
+}
+
+/// Read one regular unit document under the same encoded byte limit as the unit record codec.
+pub fn read_unit_document_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unit description is not a regular file",
+        ));
+    }
+    let limit = u64::try_from(MAX_WIRE_BYTES).map_err(io::Error::other)?;
+    let oversized = || io::Error::new(io::ErrorKind::InvalidData, "unit description exceeds its byte limit");
+    if metadata.len() > limit {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).map_err(io::Error::other)?);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > usize::try_from(limit).map_err(io::Error::other)? {
+        return Err(oversized());
+    }
+    Ok(bytes)
 }
 
 /// Restore the closed field projection for the compiler's existing unit validator.

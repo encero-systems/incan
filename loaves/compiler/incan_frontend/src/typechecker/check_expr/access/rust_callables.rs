@@ -50,7 +50,7 @@ impl TypeChecker {
         let rust_field = Self::rust_field_for_source_name(info, field)?;
         self.retain_rust_layout(path, info);
         let base = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
-        if let Some(owner) = incan_semantics_core::body_ir::rust_item_identity(base) {
+        if let Some(owner) = self.rust_public_item_identity(base) {
             self.type_info.record_resolved_identity(
                 span,
                 Self::synthetic_member_identity(&owner, &rust_field.name, SemanticSourceTargetKind::Field),
@@ -249,7 +249,12 @@ impl TypeChecker {
         display: &str,
     ) -> Option<ResolvedType> {
         let (owner, arguments) = Self::rust_generic_base_and_args(display)?;
-        if !incan_lang::interop::is_box_carrier_path(owner) || arguments.len() != 1 {
+        if arguments.len() != 1
+            || !(incan_lang::interop::is_box_carrier_path(owner)
+                || self
+                    .rust_definition_for_path(owner)
+                    .is_some_and(|path| incan_lang::interop::is_box_carrier_path(&path)))
+        {
             return None;
         }
         let signature = self.rust_callable_alias_signature(&ResolvedType::RustPath(display.to_owned()))?;
@@ -311,7 +316,16 @@ impl TypeChecker {
                 return None;
             };
             let segment = trait_bound.path.segments.last()?;
-            if !matches!(segment.ident.to_string().as_str(), "Fn" | "FnMut" | "FnOnce") {
+            let path = trait_bound
+                .path
+                .segments
+                .iter()
+                .map(|part| part.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            if incan_lang::interop::rust_callable_trait(&path).is_none()
+                && !incan_lang::interop::is_rust_callable_capability_bound(&path)
+            {
                 return None;
             }
             let PathArguments::Parenthesized(args) = &segment.arguments else {

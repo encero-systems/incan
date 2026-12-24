@@ -1,0 +1,64 @@
+"""A program that a signal ends under `incan run` is reported by the signal's name and the shell's status."""
+
+from rust::std::fs import File
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.environ import get_or
+from std.fs import Path
+from files import read, write
+from scratch import scratch_directory
+
+# A program that records its process number, says it started, then waits to be ended.
+const WAITING_PROGRAM: str = """from rust::std::process import id
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.fs import Path
+
+
+def main() -> None:
+    staged = Path("program.pid.next")
+    staged.write_text(str(id()), "utf-8", "strict", None).unwrap()
+    _ = staged.replace(Path("program.pid")).unwrap()
+    println("started")
+    sleep(Duration.from_secs(120))
+"""
+
+# How long the program may take to compile and start before the test gives up on it.
+const START_SECONDS: int = 600
+
+
+pub def test_run_reports_the_signal_that_ended_its_program() -> Result[None, str]:
+    """`SIGTERM` sent once to the program ends `incan run` with status 143 and one stderr line that names it."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write(root.joinpath("main.incn"), WAITING_PROGRAM)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    printed = root.joinpath("stdout")
+    complained = root.joinpath("stderr")
+    mut child = Command.new(binary)
+        .args(["run", "main.incn"])
+        .current_dir(root.0)
+        .stdout(Stdio.from(File.create(printed.0).map_err((error) => str(error))?))
+        .stderr(Stdio.from(File.create(complained.0).map_err((error) => str(error))?))
+        .spawn()
+        .map_err((error) => str(error))?
+    recorded = root.joinpath("program.pid")
+    began = Instant.now()
+    while not recorded.is_file():
+        if child.try_wait().map_err((error) => str(error))?.is_some():
+            return Err(f"incan run ended before its program started: {read(complained)?}")
+        if began.elapsed().as_secs() > START_SECONDS:
+            _ = child.kill()
+            _ = child.wait()
+            return Err("the program did not start")
+        sleep(Duration.from_millis(50))
+    program = read(recorded)?
+    sent = Command.new("/bin/kill").args(["-TERM", program]).status().map_err((error) => str(error))?
+    assert sent.success(), f"cannot send SIGTERM to {program}"
+    status = child.wait().map_err((error) => str(error))?
+    errors = read(complained)?
+    assert read(printed)? == "started\n", read(printed)?
+    assert status.code() == Some(143i32), f"status={status.code()} stderr={errors}"
+    assert errors.endswith("incan run: the program was ended by signal 15 (SIGTERM)\n"), errors
+    return Ok(None)

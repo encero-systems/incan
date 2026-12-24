@@ -1,0 +1,8 @@
+"""The kinds of failure."""
+
+
+@derive(Eq)
+pub enum Kind(str):
+    Missing = "missing"
+    Busy = "busy"
+    Closed = "closed"

@@ -1,0 +1,11 @@
+# behavior: A Rust trait result can lend a published model directly to a sibling module
+# expect-stdout:
+#   value
+
+from rust::std::rc import Rc
+from pub::entries import Entry
+from reader import name
+
+def main() -> None:
+    entry = Rc.new(Entry(name="value"))
+    println(name(entry.as_ref()))

@@ -2,17 +2,28 @@
 
 from std.fs import Path
 from rust::std::fs import remove_dir_all
+from pub::incan_platform.store import Snapshot
 from pub::internal_models import CompiledBodyOutputs, NamespaceOrder
+from pub::internal_models.namespace_order import IMPORT_ORDER_FILE, certified_namespace_order, ranked_output_suffix
+from compiler_graph_records import EditCutoff
+from compiler_publication_reuse import PublicationReuse
 from pub::internal_models.overload_members import MethodLookup, MethodReads
 from pub::incan_platform.trace import Operation
 from compiler_captured_sources import source_origin
 from compiler_body_projection import ProjectionRefusalMode, projection_refusal_mode, projection_refusals
-from compiler_body_rows import compiled_method_reads, compiled_namespace_order, read_compiled_body_rows
+from compiler_body_rows import (
+    compiled_import_closures, compiled_method_reads, compiled_namespace_order, compiled_rust_witnesses,
+    read_selected_compiled_body_rows,
+)
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
+from compiler_signature_documentation import (
+    SIGNATURE_DOCUMENTATION_FILE, SignatureDocRead, read_signature_documentation,
+)
 from compiler_executable_scopes import ExecutableScopeInputs, compiled_executable_scopes
 from compiler_namespace_layouts import read_compiled_layouts
 from jec import begin as begin_work, record as record_work
 from unit import UnitDescription
+from trace_adapter import reason
 
 
 pub model AuthenticatedCompiledBodies:
@@ -25,12 +36,15 @@ pub model AuthenticatedCompiledBodies:
 
     pub scopes: ExecutableScopeInputs
     pub methods: MethodReads
+    pub rust_witnesses: str
+    pub documentation: Dict[str, list[SignatureDocRead]]
     pub origin: str
     pub owner_evaluations: int
     pub owner_reuses: int
     pub body_ir_evaluations: int
-    # The invocation restored these owners from selected records, including owners offered via whole modules.
+    # Selected owners whose saved inputs remain authoritative for namespace publication.
     pub restored_owners: set[str]
+    pub reuse: PublicationReuse
 
 
 pub def authenticate_compiled_bodies(
@@ -41,23 +55,53 @@ pub def authenticate_compiled_bodies(
     restored_body_ir: list[str],
     covered: Borrowed[CoveredBodyOwners],
     ranked_methods: Dict[str, list[MethodLookup]],
+    selected: Option[Snapshot] = None, cutoff: EditCutoff = EditCutoff(),
+    namespace_ranks: Dict[str, tuple[int, str]] = {}, expected_owners: Option[int] = None,
 ) -> Result[AuthenticatedCompiledBodies, str]:
     """Authenticate one compiler row directory, consume it and count the owners checked or restored this activation."""
     authenticating = begin_work()
     if not output.is_dir():
         return Err("successful graph-enabled compile did not publish body output rows")
-    rows = read_compiled_body_rows(output)?
-    outputs = rows.outputs
-    layouts = read_compiled_layouts(output, outputs.namespaces)?
     origin = source_origin(unit)
-    order = compiled_namespace_order(output, origin, outputs.namespaces)?
-
+    mut reuse = PublicationReuse(
+        selected=selected, cutoff=cutoff, origin=origin,
+        records={record.identity: record.authority for record in retained},
+        restored=set(restored), frames=set(restored_body_ir), namespace_ranks=namespace_ranks, covered=covered.owners,
+    )
     mut methods = compiled_method_reads(output)?
+    mut fresh_methods: set[str] = set()
+    for owner in methods.groups.keys():
+        fresh_methods.add(str(owner))
+    for owner in ranked_methods.keys():
+        fresh_methods.add(owner)
+    mut closures: Dict[str, list[str]] = {}
+    if output.0.endswith(ranked_output_suffix()) and output.joinpath(IMPORT_ORDER_FILE).exists():
+        closures = compiled_import_closures(output)?
+        reuse.order = certified_namespace_order(origin, closures)?
+        reuse.prepare_addresses(fresh_methods)?
+    rows = read_selected_compiled_body_rows(output, reuse)?
+    outputs = rows.outputs
+    if let Some(expected) = expected_owners:
+        if len(outputs.values) + len(reuse.owners) != expected:
+            return Err("compiled owner row census differs from the completed compiler report")
+    layouts = read_compiled_layouts(output, outputs.namespaces)?
+    mut order = reuse.order
+    if len(closures) == 0:
+        order = compiled_namespace_order(output, origin, outputs.namespaces)?
+    else:
+        for namespace in outputs.namespaces:
+            if namespace.module not in closures or namespace.dependencies != closures[namespace.module]:
+                return Err("compiled namespace and import inventory disagree: " + namespace.module)
+
     scopes = compiled_executable_scopes(output, origin, outputs)?
+    witnesses = compiled_rust_witnesses(output)?
+    documentation = read_signature_documentation(output.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
     remove_dir_all(output.0).map_err((error) => f"cannot consume compiled body output {output.0}: {error}")?
     chosen = set([record.identity for record in retained])
     installed_frames = set(restored_body_ir)
-    published = set([value.identity for value in outputs.values])
+    mut published = set([value.identity for value in outputs.values])
+    for owner in reuse.owners.keys():
+        published.add(owner)
     for reader in methods.groups.keys():
         if reader not in published:
             return Err("fresh method lookup reader is not a published owner")
@@ -74,7 +118,7 @@ pub def authenticate_compiled_bodies(
         if owner not in published:
             return Err("compiler reported a restored Body IR frame outside its published owners")
     # A settled-call retry may obtain an originally covered owner directly from this pinned graph.
-    restored_identities = set([owner for owner in restored if owner in chosen or owner in covered.owners])
+    mut restored_identities = set([owner for owner in restored if owner in chosen or owner in covered.owners])
     mut owner_evaluations = len(outputs.fallbacks)
     mut owner_reuses = 0
     mut body_ir_evaluations = len(outputs.fallbacks)
@@ -85,6 +129,18 @@ pub def authenticate_compiled_bodies(
             owner_reuses += 1
         else:
             owner_evaluations += 1
+    for owner in reuse.owners.keys():
+        if owner in restored_identities:
+            owner_reuses += 1
+        else:
+            owner_evaluations += 1
+            restored_identities.add(owner)
+        if owner not in installed_frames:
+            body_ir_evaluations += 1
+        if owner in methods.groups:
+            return Err("a carried owner published fresh method lookup evidence: " + owner)
+        if owner in methods.retained:
+            methods.retained.remove(owner)
     if projection_refusal_mode()? == ProjectionRefusalMode.List:
         refusals = projection_refusals(unit, origin, outputs.values, rows.project_sources)
         if len(refusals) > 0:
@@ -93,6 +149,8 @@ pub def authenticate_compiled_bodies(
                     [f"{index + 1}. {refusals[index]}" for index in range(len(refusals))],
                 ),
             )
+    reason(f"body-publication authenticated={len(outputs.values)} carried={len(reuse.owners)} "
+        + f"namespaces={len(outputs.namespaces)} namespace_carried={len(reuse.namespaces)}")
     record_work(Operation.EngineSidecarAuthentication, output.0, authenticating)
     return Ok(
         AuthenticatedCompiledBodies(
@@ -103,10 +161,12 @@ pub def authenticate_compiled_bodies(
 
             scopes=scopes,
             methods=methods,
+            rust_witnesses=witnesses,
+            documentation=documentation,
             origin=origin,
             owner_evaluations=owner_evaluations,
             owner_reuses=owner_reuses,
             body_ir_evaluations=body_ir_evaluations,
-            restored_owners=restored_identities,
+            restored_owners=restored_identities, reuse=reuse,
         ),
     )

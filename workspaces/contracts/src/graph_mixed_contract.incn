@@ -2,7 +2,8 @@
 
 from std.fs import Path
 from std.json import JsonValue
-from files import items, json_text, optional_text, parse_json, read, required, required_text
+from files import io_result, items, json_text, optional_text, parse_json, read, required, required_text
+from graph_native_commands import mixed_fixture_run
 from run import invoke
 
 
@@ -12,9 +13,9 @@ pub def build_mixed_fixture(incan: str, project: Path) -> Result[None, str]:
     initial = invoke(incan, query, project)?
     if initial.code != Some(0):
         return Err(f"mixed fixture inspection before building failed: {initial.stderr}")
-    output = invoke(incan, ["run", "src/main.incn"], project)?
+    output = invoke(incan, mixed_fixture_run(), project)?
     if output.code != Some(0) or output.stdout.strip() != "917":
-        return Err(f"mixed fixture run failed: {output.stdout} {output.stderr}")
+        return Err("mixed fixture run failed")
     return Ok(None)
 
 
@@ -26,6 +27,9 @@ pub def check_mixed_receipt(incan: str, project: Path) -> Result[None, str]:
         return Err("the Incan call did not resolve to the checked Rust declaration")
     if required_text(call, "stable_key")? != required_text(declaration, "stable_key")?:
         return Err("the Incan call names another Rust declaration identity")
+    canonical = required(declaration, "canonical_identity")?
+    if canonical.is_null() or json_text(canonical)? != json_text(required(call, "canonical_identity")?)?:
+        return Err("the Incan call and Rust declaration have different checked identities")
     _ = required_text(declaration, "semantic_digest")?
     publication = required(declaration, "native_publication")?
     if json_text(publication)? != json_text(required(call, "native_publication")?)?:
@@ -40,7 +44,7 @@ def published_call(incan: str, project: Path, target: str) -> Result[JsonValue, 
     """Find the mixed edge in the public JSONL export."""
     output = invoke(incan, ["inspect", "codegraph", ".", "--format", "jsonl"], project)?
     if output.code != Some(0):
-        return Err(output.stderr)
+        return Err("the mixed fixture inspection failed")
     mut calls: list[JsonValue] = []
     for line in output.stdout.split("\n"):
         if line == "":
@@ -60,7 +64,7 @@ pub def selected_record(
     """Select one native boundary record from the public structured query response."""
     output = invoke(incan, ["inspect", "codegraph", ".", "--query", query, term, "--format", "json"], project)?
     if output.code != Some(0):
-        return Err(output.stderr)
+        return Err("the mixed fixture inspection failed")
     records = items(parse_json(output.stdout)?)?
     hits = [
         row for row in records if optional_text(row, "record") == kind and optional_text(row, "language") == language
@@ -70,13 +74,13 @@ pub def selected_record(
     return Ok(hits[0])
 
 
-def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]:
+pub def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]:
     """Require the selected archive, its graph and its checker records to share one native producer."""
     output = project.joinpath("target/incan/rust/debug")
     artifact = required_text(publication, "artifact")?
     unit = required_text(publication, "unit")?
     graph = required_text(publication, "crate")? + ".incngraph"
-    for directory in output.iterdir().map_err((error) => error.message())?:
+    for directory in io_result(output.iterdir())?:
         receipt = directory.joinpath(artifact + ".oven-unit")
         if receipt.is_file():
             native = parse_json(read(receipt)?)?

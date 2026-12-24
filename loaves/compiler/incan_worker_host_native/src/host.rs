@@ -30,9 +30,9 @@ use crate::retention::{Retention, Selection};
 /// An incoming activation has no authenticated caller lifetime. Bound its request and reply I/O.
 const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 10;
-/// Lower-only bounds for tests and constrained machines, both read once by [`lowered`] when the worker starts: each
-/// shortens its bound and never lengthens it. The footprint ceiling, in bytes.
-const FOOTPRINT_SETTING: &str = "INCAN_WORKER_FOOTPRINT_BOUND";
+/// Lower-only bounds for tests and constrained machines, both read once when the worker starts: each shortens its bound
+/// and never lengthens it. The footprint ceiling, in bytes.
+pub const FOOTPRINT_SETTING: &str = "INCAN_WORKER_FOOTPRINT_BOUND";
 /// The release window, in milliseconds.
 const RELEASE_SETTING: &str = "INCAN_WORKER_RELEASE_BOUND_MILLIS";
 /// How often a waiting worker checks that its socket still reaches it.
@@ -382,12 +382,20 @@ impl WorkerHost {
     /// The request one caller sends, admitted, or `None` when the caller was refused or answered. Only the worker's
     /// own user is served; a frame that is not a request is refused; a request of another protocol or generation
     /// retires the worker; an admitted request opens the activation.
-    fn receive(&mut self, connection: Connection) -> Option<WorkerActivation> {
+    fn receive(&mut self, mut connection: Connection) -> Option<WorkerActivation> {
         let activity = match &self.retention {
             Some(retention) => match retention.protect_activation() {
                 Ok(Some(lock)) => Some(lock),
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     self.retire(Retirement::Budget);
+                    return None;
+                }
+                Err(error) => {
+                    self.retire(Retirement::Unsafe);
+                    if self.served_peer(&connection) {
+                        bound_writes(&mut connection, WRITE_SECONDS);
+                        self.answer(connection, &Reply::Refused(error.to_string()));
+                    }
                     return None;
                 }
             },
@@ -585,7 +593,7 @@ pub fn start(arguments: &[String], footprint: i64) -> Result<WorkerHost, String>
             ..Bounds::new(
                 IDLE_SECONDS * 1000,
                 FOOTPRINT_MARGIN,
-                lowered(FOOTPRINT_SETTING, FOOTPRINT_CEILING),
+                footprint_ceiling(&environment_or(FOOTPRINT_SETTING)),
             )
         },
         owner: None,
@@ -745,7 +753,13 @@ fn worker_observer() -> Option<Emitter> {
     )
 }
 
-/// A bound, lowered by its lower-only `setting` (see [`FOOTPRINT_SETTING`]).
+/// The footprint above which a worker does not go idle: [`FOOTPRINT_CEILING`], lowered by its setting's `text`. A
+/// caller that keeps its own compiler processes holds them to the same ceiling.
+pub fn footprint_ceiling(text: &str) -> i64 {
+    lowered_bound(text, FOOTPRINT_CEILING)
+}
+
+/// A bound, lowered by its lower-only `setting` (see [`RELEASE_SETTING`]).
 fn lowered(setting: &str, bound: i64) -> i64 {
     lowered_bound(&environment_or(setting), bound)
 }

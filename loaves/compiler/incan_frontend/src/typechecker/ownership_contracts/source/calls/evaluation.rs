@@ -150,10 +150,10 @@ impl Builder<'_> {
             })
             && conditional_result(result))
         .then(|| result.clone());
-        let closed_source_result = matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
-            && contract.is_none_or(|contract| contract.result_source.is_none())
-            && !self.checker.type_holds_borrow(result)
-            && !self.checker.type_holds_source_storage_loan(result);
+        let closed_source_result = self.closed_source_call_result(call, contract, result);
+        // A source value with stored loans follows the evaluated inputs into its holder; it is not an opaque native
+        // result whose lifetime relationship needs rustc evidence.
+        let structural_result = call.kind == InputCallKind::Ordinary && self.value_holds_loan(result);
         if !has_view
             && native_dependencies.is_none()
             && !native_independent_result
@@ -165,6 +165,7 @@ impl Builder<'_> {
             && !independent_callable_result
             && result_requirement.is_none()
             && !closed_source_result
+            && !structural_result
             && call.generic_result_source.is_none()
             && !lends_nothing
             && !self.independent_call_results.contains(&span)
@@ -181,12 +182,27 @@ impl Builder<'_> {
             selected_result_map_err,
             path_join_independent_result,
             check_retained_sources: !has_view
+                && !structural_result
                 && !owned_dependent_result
                 && !owned_independent_result
                 && !native_independent_result
                 && native_dependencies.is_none()
                 && call.generic_result_source.is_none(),
         })
+    }
+
+    /// Check the selected source contract for a result that carries no checked input relation or storage loan.
+    pub(super) fn closed_source_call_result(
+        &self,
+        call: &InputCall,
+        contract: Option<&crate::ownership_metadata::CheckedOwnershipContract>,
+        result: &ResolvedType,
+    ) -> bool {
+        matches!(call.kind, InputCallKind::Ordinary | InputCallKind::Explicit)
+            && call.generic_result_source.is_none()
+            && contract.is_none_or(|contract| contract.result_source.is_none())
+            && !self.checker.type_holds_borrow(result)
+            && !self.checker.type_holds_source_storage_loan(result)
     }
 
     /// Opaque values can carry their input's stored dependencies. Invocation-only loans do not carry into
@@ -241,7 +257,6 @@ impl Builder<'_> {
     pub(super) fn evaluate_native_value_receiver(
         &mut self,
         receiver: &Spanned<Expr>,
-        span: Span,
         start_node: usize,
         mut incoming: Vec<usize>,
         invocation: &mut Invocation,
@@ -457,6 +472,22 @@ impl Builder<'_> {
             source.is_some() || value.loan.is_some(),
             value.result.incoming,
         )?;
+        // A held Callable's owned slot takes its argument even when the ordinary source projection observes a
+        // cloneable value as a read. Use its evaluated source event so the loan analysis sees the transfer.
+        if site.call.kind == InputCallKind::Indirect
+            && value.access == IncanInputAccess::Owned
+            && source.is_some()
+            && let Some(node) = evaluation.source_node
+            && self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_some_and(|ty| !self.copy_value(ty))
+            && let Event::Access { access, .. } = &mut self.graph.nodes[node].event
+            && *access == Access::Read
+        {
+            *access = Access::Move;
+        }
         if let Some(loan) = value.loan
             && value.reserved
         {

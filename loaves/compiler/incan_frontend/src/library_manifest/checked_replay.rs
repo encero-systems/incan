@@ -11,9 +11,8 @@ use super::{
     CanonicalIdentityExport, EnumValueExport, EnumValueTypeExport, ExportIdentityKind, ExportIdentityProjection,
     FieldExport, FunctionExport, ImplementationTraitBoundOriginExport, LibraryExports, LibraryManifest,
     LibraryManifestError, MemberVisibilityExport, MethodExport, NewtypeConstraintExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ReceiverExport,
-    TypeBoundExport, TypeParamExport, TypeRef, VisitTypeRefs, params_from_checked,
-    resolved_type_from_manifest_type_ref,
+    ParamExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ReceiverExport, TypeBoundExport,
+    TypeParamExport, TypeRef, VisitTypeRefs, params_from_checked, resolved_type_from_manifest_type_ref,
 };
 use crate::library_exports::{
     CheckedAliasExport, CheckedClassExport, CheckedConstExport, CheckedEnumExport, CheckedEnumVariant,
@@ -31,7 +30,7 @@ use incan_semantics_core::CanonicalSymbolId;
 /// A reconstructed export shape paired with the manifest kind that must match its exact root identity.
 type ReplayShape = (ExportIdentityKind, CheckedExportKind);
 
-const REPLAY_SCHEMA_VERSION: u32 = 2;
+const REPLAY_SCHEMA_VERSION: u32 = 5;
 
 /// Versioned checked export replay, binding each exact public shape to its original checked identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +188,9 @@ fn append_nominal_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
                 properties: properties(&value.properties),
                 methods: methods(&value.methods)?,
@@ -205,6 +207,9 @@ fn append_nominal_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
                 properties: properties(&value.properties),
                 methods: methods(&value.methods)?,
@@ -267,6 +272,9 @@ fn append_nominal_replay_shapes(
                     .collect(),
                 methods: methods(&value.methods)?,
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
+                derive_list_complete: value.derive_list_complete,
             }),
         ));
     }
@@ -288,8 +296,10 @@ fn append_remaining_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
-                rust_builtin_derives: value.rust_builtin_derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
+                builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
+                automatic_derives_listed: value.automatic_derives_listed,
                 is_rusttype: value.is_rusttype,
                 underlying: resolved_type_from_manifest_type_ref(&value.underlying),
                 checked_constructor: value.checked_constructor.clone(),
@@ -409,7 +419,7 @@ fn finish_replayed_export(
             projection,
             canonical: Some(canonical),
             source_signature: identity.source_signature.clone(),
-            type_origins: origins,
+            type_origins: std::sync::Arc::new(origins.into()),
         },
         kind: shape,
     })
@@ -621,11 +631,7 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
             name: Some(value.name.clone()),
             ty: resolved_type_from_manifest_type_ref(&value.ty),
             surface_type_name: value.surface_type_name.clone(),
-            kind: match value.kind {
-                ParamKindExport::Normal => crate::ast::ParamKind::Normal,
-                ParamKindExport::RestPositional => crate::ast::ParamKind::RestPositional,
-                ParamKindExport::RestKeyword => crate::ast::ParamKind::RestKeyword,
-            },
+            kind: value.kind.into(),
             has_default: value.has_default,
             is_partial_preset: false,
             is_mut: value.is_mut,
@@ -636,6 +642,7 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
 /// Recover the exact callable signature and separately materializable defaults.
 fn function(value: &FunctionExport) -> Result<CheckedFunctionExport, LibraryManifestError> {
     Ok(CheckedFunctionExport {
+        result_dependency: value.result_dependency,
         ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
         name: value.name.clone(),
         emitted_name: value.emitted_name.clone(),
@@ -760,12 +767,18 @@ fn methods(values: &[MethodExport]) -> Result<Vec<CheckedMethod>, LibraryManifes
         .iter()
         .map(|value| {
             Ok(CheckedMethod {
+                read_decorators: value
+                    .read_decorators
+                    .iter()
+                    .map(super::MethodReadDecoratorExport::hydrate)
+                    .collect(),
                 ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
                 name: value.name.clone(),
                 canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),
                 visibility: value.visibility.into(),
                 alias_of: value.alias_of.clone(),
                 type_params: type_params(&value.type_params),
+                owner_type_param_bounds: type_params(&value.owner_type_param_bounds),
                 receiver: value.receiver.as_ref().map(|receiver| match receiver {
                     ReceiverExport::Immutable => crate::ast::Receiver::Immutable,
                     ReceiverExport::Mutable => crate::ast::Receiver::Mutable,

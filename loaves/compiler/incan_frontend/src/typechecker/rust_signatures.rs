@@ -3,7 +3,7 @@
 use super::{
     CallableParam, CollectionTypeId, NumericTypeId, ParamKind, RUST_NEVER_TYPE_DISPLAY, ResolvedType, RustFunctionSig,
     RustImportBindingKind, RustItemKind, RustPayloadCarrier, RustTypeShape, Symbol, SymbolKind, TypeChecker, TypeInfo,
-    collection_name, collection_type_id, numerics, render_rust_type_shape_path, rust_display_is_owned_string,
+    collection_name, numerics, render_rust_type_shape_path, rust_display_is_owned_string,
     split_canonical_public_library_type_name, strip_rust_borrow_lifetimes,
 };
 
@@ -11,19 +11,24 @@ impl TypeChecker {
     /// Derive one checked call's loan identities from its retained Rust signature. Explicit lifetime names and type
     /// parameters keep their declaration identity; ordinary elision selects the receiver or sole reference input.
     pub(super) fn native_signature_loan_identities(signature: &RustFunctionSig) -> Vec<Vec<String>> {
-        Self::native_signature_loan_identities_with_owner(signature, &signature.type_params, None)
+        Self::native_signature_loan_identities_with_owner(
+            signature,
+            |name| signature.type_params.iter().any(|parameter| parameter == name),
+            None,
+        )
     }
 
     /// Include the selected impl's binders in a method's source and result relationships. A `Self` position keeps the
-    /// type and lifetime identities of the checked impl carrier.
+    /// type and lifetime identities of the checked impl carrier. The caller selects which type binders can hold
+    /// loans after substitution. Explicit lifetime identities remain independent of those type binders.
     pub(super) fn native_signature_loan_identities_with_owner(
         signature: &RustFunctionSig,
-        type_parameters: &[String],
+        tracks_type_parameter: impl Fn(&str) -> bool,
         impl_self_type: Option<&str>,
     ) -> Vec<Vec<String>> {
-        let owner = impl_self_type.map(|display| native_signature_tokens(display, type_parameters));
+        let owner = impl_self_type.map(|display| native_signature_tokens(display, &tracks_type_parameter));
         let identities = |display| {
-            let mut tokens = native_signature_tokens(display, type_parameters);
+            let mut tokens = native_signature_tokens(display, &tracks_type_parameter);
             if let Some(owner) = &owner
                 && tokens.iter().any(|token| token == "type:Self")
             {
@@ -193,28 +198,19 @@ impl TypeChecker {
         text.trim()
     }
 
-    /// Return the body of a Rust callable bound display such as `impl FnMut(A) -> B`.
+    /// Read the parenthesized argument list of the callable trait selected by a native signature display.
     pub(in crate::typechecker) fn rust_callable_bound_body(display: &str) -> Option<&str> {
-        let trimmed = Self::trim_top_level_rust_bound_suffix(display.trim());
-        for prefix in ["impl ", "dyn "] {
-            if let Some(rest) = trimmed.strip_prefix(prefix)
-                && matches!(rest, r if r.starts_with("Fn") || r.starts_with("std::ops::Fn") || r.starts_with("core::ops::Fn"))
-            {
-                return Some(rest.trim());
-            }
-        }
-        for compact_prefix in ["impl", "dyn"] {
-            if let Some(rest) = trimmed.strip_prefix(compact_prefix)
-                && matches!(rest, r if r.starts_with("Fn") || r.starts_with("std::ops::Fn") || r.starts_with("core::ops::Fn"))
-            {
-                return Some(rest.trim());
-            }
-        }
-        if trimmed.starts_with("Fn") || trimmed.starts_with("std::ops::Fn") || trimmed.starts_with("core::ops::Fn") {
-            Some(trimmed)
-        } else {
-            None
-        }
+        let display = Self::trim_top_level_rust_bound_suffix(display.trim());
+        let body = display
+            .strip_prefix("impl")
+            .or_else(|| display.strip_prefix("dyn"))
+            .unwrap_or(display)
+            .trim_start();
+        let start = body.find('(')?;
+        let path = body[..start].trim_end();
+        (incan_lang::interop::rust_callable_trait(path).is_some()
+            || incan_lang::interop::is_rust_callable_capability_bound(path))
+        .then_some(&body[start..])
     }
 
     /// Return the byte index of the matching close paren for an opening paren at the start of `text`.
@@ -248,15 +244,7 @@ impl TypeChecker {
         let after_name = if let Some(pointer) = rust_ty.trim().strip_prefix("fn") {
             pointer.trim_start()
         } else {
-            let body = Self::rust_callable_bound_body(rust_ty)?;
-            let body = body
-                .strip_prefix("std::ops::")
-                .or_else(|| body.strip_prefix("core::ops::"))
-                .unwrap_or(body);
-            ["FnOnce", "FnMut", "Fn"]
-                .into_iter()
-                .find_map(|name| body.strip_prefix(name))?
-                .trim_start()
+            Self::rust_callable_bound_body(rust_ty)?
         };
         if !after_name.starts_with('(') {
             return None;
@@ -416,20 +404,24 @@ impl TypeChecker {
         Some((base, Self::split_top_level_generic_args(inner)))
     }
 
-    /// Classify collection vocabulary only when a qualified storage owner has a canonical native collection identity.
-    /// A foreign ADT named `Vec` remains nominal; its spelling grants neither list storage nor list method lookup.
+    /// Project the native signature vocabulary for the collection layouts Incan shares with Rust.
+    /// Only exact definitions, standard re-exports, and canonical prelude displays authorize these layouts.
     pub(super) fn rust_collection_id_from_display_base(base: &str) -> Option<CollectionTypeId> {
-        let collection = incan_lang::lang::types::collections::from_rust_display_base(base)?;
-        let native_owner = match collection {
-            CollectionTypeId::List => {
-                incan_lang::interop::ancestral_rust_path(base) == incan_lang::interop::ancestral_rust_path("Vec")
-            }
-            CollectionTypeId::Dict | CollectionTypeId::Set => {
-                incan_lang::interop::RustCollectionFamily::for_canonical_path(base).is_some()
-            }
-            _ => true,
-        };
-        (!base.contains("::") || native_owner).then_some(collection)
+        use incan_lang::interop::RustCollectionFamily::{self, HashMap, HashSet};
+
+        match incan_lang::interop::ancestral_rust_path(base).as_str() {
+            "alloc::vec::Vec" => Some(CollectionTypeId::List),
+            "core::option::Option" => Some(CollectionTypeId::Option),
+            "core::result::Result" => Some(CollectionTypeId::Result),
+            "incan_std_primitives::frozen::FrozenList" => Some(CollectionTypeId::FrozenList),
+            "incan_std_primitives::frozen::FrozenDict" => Some(CollectionTypeId::FrozenDict),
+            "incan_std_primitives::frozen::FrozenSet" => Some(CollectionTypeId::FrozenSet),
+            path => match RustCollectionFamily::for_canonical_path(path) {
+                Some(HashMap) => Some(CollectionTypeId::Dict),
+                Some(HashSet) => Some(CollectionTypeId::Set),
+                _ => None,
+            },
+        }
     }
 
     /// Return the resolved Rust display type for a structural parameter.
@@ -474,14 +466,10 @@ impl TypeChecker {
                 collection_name(CollectionTypeId::Option).to_string(),
                 args,
             )),
-            CollectionTypeId::Result if args.len() <= 2 => {
-                let ok = args.first().cloned().unwrap_or(ResolvedType::Unknown);
-                let err = args.get(1).cloned().unwrap_or(ResolvedType::Unknown);
-                Ok(ResolvedType::Generic(
-                    collection_name(CollectionTypeId::Result).to_string(),
-                    vec![ok, err],
-                ))
-            }
+            CollectionTypeId::Result if args.len() == 2 => Ok(ResolvedType::Generic(
+                collection_name(CollectionTypeId::Result).to_string(),
+                args,
+            )),
             CollectionTypeId::Tuple => Ok(ResolvedType::Tuple(args)),
             CollectionTypeId::FrozenList if args.len() == 1 => Ok(ResolvedType::FrozenList(Box::new(args.remove(0)))),
             CollectionTypeId::FrozenSet if args.len() == 1 => Ok(ResolvedType::FrozenSet(Box::new(args.remove(0)))),
@@ -674,12 +662,25 @@ impl TypeChecker {
 
     /// Recover an admitted source declaration when Rust returns its native carrier. Published layouts are indexed
     /// by canonical identity even when the consumer imports only a function; no lexical type binding is introduced.
+    /// A public Rust reexport must supply its metadata's definition path before it can name the same source layout.
     pub(super) fn resolved_source_from_rust_carrier(&self, normalized: &str) -> Option<ResolvedType> {
-        let key = if normalized.starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX) {
-            normalized
-        } else {
-            compiled_layout_carrier_key(normalized)?
-        };
+        if let Some(key) = normalized
+            .starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+            .then_some(normalized)
+            .or_else(|| compiled_layout_carrier_key(normalized))
+        {
+            return self.resolved_source_from_carrier_key(key);
+        }
+        // Structural displays reenter this boundary at each nominal leaf. They are never metadata item paths.
+        if !normalized.contains("::")
+            || !normalized
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':'))
+        {
+            return None;
+        }
+        let metadata = self.lookup_rust_item_metadata_for_path(normalized)?;
+        let key = compiled_layout_carrier_key(metadata.definition_path.as_deref()?)?;
         self.resolved_source_from_carrier_key(key)
     }
 
@@ -737,8 +738,8 @@ impl TypeChecker {
             _ if !normalized.is_empty() => {
                 if self.lookup_type_info(normalized.as_str()).is_some() {
                     ResolvedType::Named(normalized)
-                } else if let Some(path) = self.unique_imported_rust_item_path_for_display_tail(normalized.as_str()) {
-                    ResolvedType::RustPath(path)
+                } else if normalized.contains("::") {
+                    ResolvedType::RustPath(self.rust_public_type_path(&normalized))
                 } else {
                     ResolvedType::RustPath(normalized)
                 }
@@ -753,45 +754,18 @@ impl TypeChecker {
     /// copy.
     pub(super) fn resolved_parameterized_rust_display(&self, display: String, normalized: String) -> ResolvedType {
         if let Some((base, args)) = Self::rust_generic_base_and_args(display.as_str()) {
-            let tail = base.rsplit("::").next().unwrap_or(base);
-            match collection_type_id(tail) {
-                Some(CollectionTypeId::Option) => {
-                    let inner = args.first().copied().unwrap_or("");
-                    return ResolvedType::Generic(
-                        collection_name(CollectionTypeId::Option).to_string(),
-                        vec![self.resolved_type_from_rust_display(inner)],
-                    );
+            if let Some(id) = Self::rust_collection_id_from_display_base(base) {
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.resolved_type_from_rust_display(arg))
+                    .collect();
+                if let Ok(structural) = Self::resolved_structural_rust_arguments(id, arguments) {
+                    return structural;
                 }
-                Some(CollectionTypeId::Result) => {
-                    // A `Result` alias (`std::thread::Result<T>`, `std::io::Result<T>`) fixes the error arm its
-                    // display omits; the alias item's recorded target names it.
-                    if args.len() != 2
-                        && let Some(expanded) = self.rust_alias_expansion(base, &args)
-                    {
-                        return self.resolved_type_from_rust_display(expanded.as_str());
-                    }
-                    let ok_ty = args
-                        .first()
-                        .map(|p| self.resolved_type_from_rust_display(p))
-                        .unwrap_or(ResolvedType::Unknown);
-                    // Without alias metadata (`datafusion_common::error::Result<T>` outside the inspected
-                    // graph) keep the success path semantic and degrade only the
-                    // missing error arm.
-                    let err_ty = args
-                        .get(1)
-                        .map(|p| self.resolved_type_from_rust_display(p))
-                        .unwrap_or(ResolvedType::Unknown);
-                    return ResolvedType::Generic(
-                        collection_name(CollectionTypeId::Result).to_string(),
-                        vec![ok_ty, err_ty],
-                    );
-                }
-                _ => {}
-            }
-            if let Some(structural) = self.resolved_structural_rust_param_display(display.as_str(), |checker, arg| {
-                checker.resolved_type_from_rust_display(arg)
-            }) {
-                return structural;
+            } else if let Some(expanded) = self.rust_alias_expansion(base, &args)
+                && expanded != display
+            {
+                return self.resolved_type_from_rust_display(&expanded);
             }
             if let Some(source) = self.resolved_source_generic_from_rust_display(base, &args) {
                 return source;
@@ -975,7 +949,7 @@ pub(super) fn compiled_layout_carrier_key(normalized: &str) -> Option<&str> {
 
 /// Collect named lifetime and type-parameter identities from one portable Rust display. Static lifetimes deliberately
 /// contribute no identity; an anonymous lifetime is retained as the elision marker.
-fn native_signature_tokens(display: &str, type_parameters: &[String]) -> Vec<String> {
+fn native_signature_tokens(display: &str, tracks_type_parameter: &impl Fn(&str) -> bool) -> Vec<String> {
     let characters = display.chars().collect::<Vec<_>>();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -1001,7 +975,7 @@ fn native_signature_tokens(display: &str, type_parameters: &[String]) -> Vec<Str
                 index += 1;
             }
             let name = characters[start..index].iter().collect::<String>();
-            if name == "Self" || type_parameters.contains(&name) {
+            if name == "Self" || tracks_type_parameter(&name) {
                 push_identity(&mut tokens, &format!("type:{name}"));
             }
             continue;

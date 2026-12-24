@@ -1,22 +1,25 @@
 """Native release build steps over the existing Oven-owned unit-description authority."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from rust::std::time import Instant
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from release_programs import RELEASE_PROFILE, ReleaseProgram, bundle_programs
+from release_trace import ReleaseTrace, finish_traced_result
 from release_support import (
     STANDARD_PACKAGES,
     TOOLCHAIN_DIRECTORY,
     BackgroundStep,
     ReservedStep,
-    ReleaseSpan,
-    ReleaseTrace,
     Step,
     append_timing,
+    begin_step_trace,
     cancel_background_step,
+    described_executable,
     finish_background_step,
     log_tail,
     reserved_admitted,
@@ -98,16 +101,26 @@ pub model PendingToolBuild:
     pub worker: BackgroundStep
 
 
+enum StandardPublisher:
+    """The publisher and callable surface selected by the standard build generation."""
+
+    Seed
+    Candidate
+    CandidateClosed
+
+
 model PreparedStandardPackage:
     """One identified standard unit whose temporary outputs remain private until compilation and publication succeed."""
 
     package: str
     name: str
+    crate_name: str
     profile: str
     unit: Path
     staged: Path
     parent: Path
     requested_graph: bool
+    publisher: StandardPublisher
     temporary: TemporaryDirectory
     child: Step
 
@@ -133,35 +146,56 @@ pub def standard_profiles(generation: StandardGeneration) -> list[StandardProfil
         StandardGeneration.Candidate => return [StandardProfile.Release, StandardProfile.Debug]
 
 
-pub def build_support_tool(context: NativeContext, builder_home: Path) -> Result[Path, str]:
-    """Build and install the isolated Incan native-description helper before source providers exist."""
-    plan = support_build_plan(context, builder_home)?
+pub const BOOTSTRAP_OMITTED_STANDARD: FrozenList[str] = ["db", "incan_platform"]
+
+
+pub def build_support_tool(context: NativeContext, builder_home: Path, package: str = "") -> Result[Path, str]:
+    """
+    Build and install the isolated Incan native-description helper before source providers exist. Built alone, it
+    compiles its own source graph, not the Oven project's whole shared library.
+    """
+    plan = support_build_plan(context, builder_home, package)?
     run_build_plans(context, [plan])?
     return complete_build_plan(plan)
 
 
-pub def build_source_tools(
-    context: NativeContext, builder_home: Path, conductor_bakery: Option[Path],
-) -> Result[tuple[Path, Path], str]:
-    """Build the projected conductor in its selected Bakery and the support helper through the released seed."""
-    conductor = conductor_build_plan(context, conductor_bakery)?
-    helper = support_build_plan(context, builder_home)?
-    run_build_plans(context, [conductor, helper])?
-    return Ok((complete_build_plan(conductor)?, complete_build_plan(helper)?))
+pub def build_tools_beside(context: NativeContext, plans: list[NativeBuildPlan]) -> Result[list[Path], str]:
+    """
+    Build planned programs under the release's budgets and install each one built, in plan order, from where the
+    builder says it writes each one. When it names every program's executable apart, they build side by side;
+    otherwise each builds and installs before the next starts, so none replaces another's executable first.
+    """
+    mut placed: list[NativeBuildPlan] = []
+    mut apart: set[str] = set()
+    for plan in plans:
+        match described_executable(plan.child):
+            Some(executable) =>
+                apart.add(executable.0)
+                placed.append(with_output(plan, executable))
+            None => placed.append(plan)
+    mut built: list[Path] = []
+    if len(placed) < 2 or len(apart) == len(placed):
+        run_build_plans(context, placed)?
+        for plan in placed:
+            built.append(complete_build_plan(plan)?)
+        return Ok(built)
+    # Only for builders older than per-declaration executable names (`describe-unit --executable`); the next line's
+    # seed carries them, so this order and the support plan's package-named output can go then.
+    for plan in placed:
+        run_build_plans(context, [plan])?
+        built.append(complete_build_plan(plan)?)
+    return Ok(built)
 
 
-pub def start_conductor(context: NativeContext, bakery: Option[Path]) -> Result[PendingToolBuild, str]:
-    """Start the seed's build of the conductor in the background, to be joined with `finish_tool_build`."""
-    plan = conductor_build_plan(context, bakery)?
-    return Ok(PendingToolBuild(plan=plan, worker=start_background_step(plan.child)?))
-
-
-def conductor_build_plan(context: NativeContext, bakery: Option[Path]) -> Result[NativeBuildPlan, str]:
-    """Bind both seed build schedules to the same Bakery when compiling projected sources."""
-    mut plan = tool_build_plan(context, "oven", false, "conductor-build")?
-    if let Some(selected) = bakery:
-        plan.child.environment["INCAN_BAKERY"] = selected.0
-    return Ok(plan)
+def with_output(plan: NativeBuildPlan, output: Path) -> NativeBuildPlan:
+    """The same build plan, installing the executable at `output`."""
+    return NativeBuildPlan(
+        name=plan.name,
+        output=output,
+        destination=plan.destination,
+        child=plan.child,
+        reservation=plan.reservation,
+    )
 
 
 pub def publish_support(context: NativeContext, helper: Path) -> Result[None, str]:
@@ -218,17 +252,26 @@ pub def build_standard_packages(
     helper: Path,
     phase_prefix: str,
     profiles: list[StandardProfile],
+    bootstrap: bool = false,
 ) -> Result[None, str]:
-    """Build each profile in dependency-ready waves while compiling independent standard packages concurrently."""
+    """Admit standard providers in dependency-ready waves. The seed omits packages introduced by the new driver."""
     standards = context.evidence.joinpath(f"{phase_prefix}standards")
     make_directory(standards)?
     for selected in profiles:
         profile = standard_profile_name(selected)
         admitted = standards.joinpath(f"{profile}-admitted.txt")
         write(admitted, "")?
-        build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix)?
+        build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix, not bootstrap)?
         for wave in standard_build_waves():
-            build_standard_wave(context, helper, wave, profile, admitted, phase_prefix)?
+            packages = [package for package in wave if not bootstrap or package not in BOOTSTRAP_OMITTED_STANDARD]
+            if len(packages) != 0:
+                build_standard_wave(context, helper, packages, profile, admitted, phase_prefix, not bootstrap)?
+        if not bootstrap:
+            phase = f"{phase_prefix}standard-caller-{profile}"
+            require_native_step(context, step(
+                context, phase, context.builder, ["--internal-standard-caller", profile],
+                common_environment(context), context.repo, context.evidence.joinpath(f"{phase}.log"),
+            ))?
     return Ok(None)
 
 
@@ -284,12 +327,20 @@ def standard_profile_name(profile: StandardProfile) -> str:
         StandardProfile.Debug => return "debug"
 
 
+pub def standard_package_root(repository: Path, package: str) -> Path:
+    """Locate a release provider in its source Loaf, including the platform support Loaf."""
+    if package == "incan_platform":
+        return repository.joinpath("loaves/platform")
+    return repository.joinpath(f"loaves/stdlib/{package}")
+
+
 pub def standard_build_waves() -> list[list[str]]:
     """Admit only packages whose source-level standard-library providers were published by earlier waves."""
     return [
         ["testing", "async", "system", "web", "observability"],
         ["codecs", "compression", "data"],
-        ["vocab"],
+        ["incan_platform"],
+        ["vocab", "db"],
         ["interop"],
     ]
 
@@ -396,16 +447,6 @@ def publish_debug_providers(context: NativeContext, helper: Path, phase_prefix: 
     return build_standard_packages(context, helper, phase_prefix, [StandardProfile.Debug])
 
 
-pub def refused_after(started: Option[BackgroundStep], message: str) -> str:
-    """A refusal, after stopping a started step that is still running; a failure to stop it is named too."""
-    match started:
-        None => return message
-        Some(running) =>
-            match cancel_background_step(running):
-                Ok(_) => return message
-                Err(reason) => return f"{message}; stopping the running step failed: {reason}"
-
-
 pub def beside_project(context: NativeContext) -> NativeContext:
     """The capacity left beside one running project child: a child and a project-scale memory allowance fewer."""
     return reserve_project_capacity(context, context.jobs - 1, context.memory - PROJECT_RESERVATION_BYTES)
@@ -473,12 +514,14 @@ def build_standard_package(
     profile: str,
     admitted: Path,
     phase_prefix: str,
+    candidate: bool,
 ) -> Result[None, str]:
     """Describe, compile, publish, and atomically select one standard package profile."""
-    prepared = prepare_standard_package(context, helper, package, profile, admitted, phase_prefix)?
+    prepared = prepare_standard_package(context, helper, package, profile, admitted, phase_prefix, candidate)?
     name = prepared.name
     require_native_step(context, prepared.child)?
-    complete_standard_package(context, helper, prepared)?
+    require_native_step(context, standard_publication(context, helper, prepared))?
+    select_standard_package(prepared)?
     readmit_build_home(context, helper, f"{prepared.child.name}-readmit")?
     return append_standard_packages(admitted, [name])
 
@@ -490,9 +533,10 @@ def prepare_standard_package(
     profile: str,
     admitted: Path,
     phase_prefix: str,
+    candidate: bool,
 ) -> Result[PreparedStandardPackage, str]:
     """Describe and identify one standard unit in a private directory without publishing partial outputs."""
-    project = context.repo.joinpath(f"loaves/stdlib/{package}")
+    project = standard_package_root(context.repo, package)
     if not project.joinpath("loaf.toml").is_file():
         return Err(f"unknown standard package: {package}")
     name = project_name(project.joinpath("loaf.toml"))?
@@ -501,44 +545,57 @@ def prepare_standard_package(
     driver = absolute(manifest_text(manifest, "driver")?, toolchain)
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain)
     requested_graph = codegraph_on_request(manifest)?
-    parent = toolchain.joinpath(f"loaves/{name}")
+    stem = artifact_stem(name)
+    parent = toolchain.joinpath("loaves").joinpath(stem)
     make_directory(parent)?
     temporary = io_result(TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)))?
     staged = temporary.path()
-    unit = staged.joinpath(f"{name}.unit.json")
+    unit = staged.joinpath(f"{stem}.unit.json")
     phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
-    prepared = helper_json(
-        context,
-        helper,
-        [context.repo.0, package, profile],
-        environment,
-        f"{phase}-describe",
-    )?
+    arguments = [context.repo.0, package, profile]
+    prepared, crate_name = describe_prepared_standard(context, helper, name, arguments, environment, phase, candidate)?
     write_json(unit, prepared)?
-    identify(context, helper, unit, false, f"{phase}-identify")?
+    mut publisher = StandardPublisher.Seed
+    if candidate:
+        publisher = StandardPublisher.Candidate
+        if package == "incan_platform":
+            publisher = StandardPublisher.CandidateClosed
+    identification = prepared_standard_step(context, helper, ["identify", unit.0], f"{phase}-identify", publisher)
+    require_native_step(context, identification)?
     return Ok(
         PreparedStandardPackage(
             package=package,
             name=name,
+            crate_name=crate_name,
             profile=profile,
             unit=unit,
             staged=staged,
             parent=parent,
             requested_graph=requested_graph,
+            publisher=publisher,
             temporary=temporary,
-            child=compile_library_step(context, driver, sysroot, unit, name, staged, phase)?,
+            child=compile_library_step(context, driver, sysroot, unit, crate_name, staged, phase)?,
         ),
     )
 
 
-def complete_standard_package(
-    context: NativeContext,
-    helper: Path,
-    package: PreparedStandardPackage,
-) -> Result[None, str]:
-    """Publish a compiled standard unit and its graph before the enclosing wave admits them."""
-    publish(context, helper, package.unit, package.staged, false, f"{package.child.name}-publish")?
+def describe_prepared_standard(
+    context: NativeContext, helper: Path, name: str, arguments: list[str], environment: Dict[str, str], phase: str,
+    candidate: bool,
+) -> Result[tuple[JsonValue, str], str]:
+    """Use the crate name of the toolchain that will compile and publish this prepared unit."""
+    if not candidate:
+        prepared = helper_json(context, helper, arguments, environment, f"{phase}-describe")?
+        return Ok((prepared, native_crate_name(name)))
+    prepared = helper_json(
+        context, Path(context.builder), ["--internal-describe-standard"] + arguments, environment, f"{phase}-describe",
+    )?
+    return Ok((json_result(prepared.require("unit"))?, manifest_text(prepared, "crate_name")?))
+
+
+def select_standard_package(package: PreparedStandardPackage) -> Result[None, str]:
+    """Select a completed standard unit and its graph before the enclosing wave admits them."""
     require_requested_codegraph(package.requested_graph, package.staged, package.name)?
     output = package.parent.joinpath(package.profile)
     replace_directory(package.temporary, output)?
@@ -554,23 +611,37 @@ def build_standard_wave(
     profile: str,
     admitted: Path,
     phase_prefix: str,
+    candidate: bool,
 ) -> Result[None, str]:
     """
     Build one dependency-ready wave under a single installation admission.
 
-    1. Prepare every member against the preceding wave, then compile them within the available capacity.
-    2. Publish in declaration order. Admit the whole wave before adding it to the next wave's dependency roster.
+    1. Prepare every member against the preceding wave. Settle lowering and native handoffs within the capacity.
+    2. Select the completed outputs in declaration order, then admit them together for the next wave.
     """
     # 1. Every member reads the same admitted dependencies.
     mut prepared: list[PreparedStandardPackage] = []
     for package in packages:
-        prepared.append(prepare_standard_package(context, helper, package, profile, admitted, phase_prefix)?)
+        prepared.append(
+            prepare_standard_package(context, helper, package, profile, admitted, phase_prefix, candidate)?,
+        )
     run_standard_compiles(context, prepared, profile, phase_prefix)?
+    mut completed: set[str] = set()
+    mut deferred: list[ReservedStep] = []
+    for package in prepared:
+        if package.staged.joinpath(f"lib{package.crate_name}.rustc-handoff").is_file():
+            publication = standard_publication(context, helper, package)
+            deferred.append(ReservedStep(child=publication, reservation=STANDARD_RESERVATION_BYTES))
+            completed.add(package.name)
+    if len(deferred) > 0:
+        require_reserved_success(context, deferred)?
 
     # 2. A partial publication never reaches the next wave's admission or dependency roster.
     names = [package.name for package in prepared]
     for package in prepared:
-        complete_standard_package(context, helper, package)?
+        if package.name not in completed:
+            require_native_step(context, standard_publication(context, helper, package))?
+        select_standard_package(package)?
     readmit_build_home(context, helper, f"{prepared[0].child.name}-wave-readmit")?
     return append_standard_packages(admitted, names)
 
@@ -605,14 +676,16 @@ def compile_library_step(
     driver: Path,
     sysroot: Path,
     unit: Path,
-    name: str,
+    crate_name: str,
     output: Path,
     phase: str,
 ) -> Result[Step, str]:
     """Describe one native library compiler child that retains its graph from the same checked activation."""
     arguments_file = Path(f"{unit.0}.arguments")
     flags = lines(read(arguments_file)?)
-    arguments = ["--unit", unit.0, name, output.joinpath(f"lib{name}.rlib").0, sysroot.0, "--library"] + flags
+    arguments = [
+        "--unit", unit.0, crate_name, output.joinpath(f"lib{crate_name}.rlib").0, sysroot.0, "--library",
+    ] + flags
     return Ok(
         Step(
             name=phase,
@@ -638,51 +711,29 @@ def compile_library(
     phase: str,
 ) -> Result[None, str]:
     """Compile one prepared unit through the candidate driver with its exact emitted native arguments."""
-    return require_native_step(context, compile_library_step(context, driver, sysroot, unit, name, output, phase)?)
+    child = compile_library_step(context, driver, sysroot, unit, native_crate_name(name), output, phase)?
+    return require_native_step(context, child)
 
 
-def identify(context: NativeContext, helper: Path, unit: Path, metadata_only: bool, phase: str) -> Result[None, str]:
-    """Retain one prepared unit identity and its native compiler arguments before compilation."""
-    mut environment = common_environment(context)
-    if metadata_only:
-        environment["SELFBUILD_METADATA_ONLY"] = "1"
-    return require_native_step(
-        context,
-        step(
-            context,
-            phase,
-            helper.0,
-            [context.repo.0, "identify", unit.0],
-            environment,
-            context.repo,
-            context.evidence.joinpath(f"{phase}.log"),
-        ),
+def prepared_standard_step(
+    context: NativeContext, helper: Path, arguments: list[str], phase: str, publisher: StandardPublisher,
+) -> Step:
+    """Settle each prepared handoff with the Oven that implements its compiler's receipt protocol."""
+    executable, prefix = match publisher:
+        StandardPublisher.Seed => (helper.0.clone(), [context.repo.0])
+        StandardPublisher.Candidate => (context.builder.clone(), ["--internal-standard-native"])
+        StandardPublisher.CandidateClosed => (context.builder.clone(), ["--internal-standard-native-closed"])
+    return step(
+        context, phase, executable, prefix + arguments,
+        common_environment(context), context.repo, context.evidence.joinpath(f"{phase}.log"),
     )
 
 
-def publish(
-    context: NativeContext,
-    helper: Path,
-    unit: Path,
-    directory: Path,
-    metadata_only: bool,
-    phase: str,
-) -> Result[None, str]:
-    """Publish one completed unit under the identity retained before compilation."""
-    mut environment = common_environment(context)
-    if metadata_only:
-        environment["SELFBUILD_METADATA_ONLY"] = "1"
-    return require_native_step(
-        context,
-        step(
-            context,
-            phase,
-            helper.0,
-            [context.repo.0, "publish", unit.0, directory.0],
-            environment,
-            context.repo,
-            context.evidence.joinpath(f"{phase}.log"),
-        ),
+def standard_publication(context: NativeContext, helper: Path, package: PreparedStandardPackage) -> Step:
+    """Settle a pending native handoff and publish the private unit under its pre-compilation identity."""
+    phase = f"{package.child.name}-publish"
+    return prepared_standard_step(
+        context, helper, ["publish", package.unit.0, package.staged.0], phase, package.publisher,
     )
 
 
@@ -690,7 +741,7 @@ def require_requested_codegraph(requested: bool, directory: Path, name: str) -> 
     """Require a requested graph retained by the native compiler's existing checked activation."""
     if not requested:
         return Ok(None)
-    graph = directory.joinpath(f"{name}.incngraph")
+    graph = directory.joinpath(f"{artifact_stem(name)}.incngraph")
     if not graph.is_file():
         return Err(f"native compilation produced no requested graph: {graph.0}")
     return Ok(None)
@@ -703,9 +754,17 @@ def helper_json(
     environment: Dict[str, str],
     phase: str,
 ) -> Result[JsonValue, str]:
-    """Run the native-description helper and parse its sole JSON document."""
+    """Trace execution and the admission of the native helper's sole JSON document."""
+    span = begin_step_trace(context.trace, phase)?
+    outcome = native_helper_document(context, helper, arguments, environment, phase)
+    return finish_traced_result(context.trace, span, outcome)
+
+
+def native_helper_document(
+    context: NativeContext, helper: Path, arguments: list[str], environment: Dict[str, str], phase: str,
+) -> Result[JsonValue, str]:
+    """Run the description helper, retain its streams, and parse the admitted document."""
     started = Instant.now()
-    span = begin_native_trace(context.trace, phase)?
     mut command = Command.new(helper.0)
     command.current_dir(context.repo.0)
     for argument in arguments:
@@ -720,7 +779,6 @@ def helper_json(
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
     write(context.evidence.joinpath(f"{phase}.log"), stdout + stderr)?
     append_timing(context.timings, phase, started.elapsed().as_secs_f64())?
-    finish_native_trace(context.trace, span)?
     if not output.status.success():
         log = context.evidence.joinpath(f"{phase}.log")
         return Err(f"{phase} failed; log: {log.0}\n{log_tail(log)}")
@@ -751,7 +809,7 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
         "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": context.builder,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
+        "RUSTUP_TOOLCHAIN": RUST_RELEASE,
         "INCAN_RUST_INCREMENTAL": "0",
         "DEV8_LANE": context.lane.0,
         "SELFBUILD_HOME": context.home.0,
@@ -794,20 +852,6 @@ pub def step(
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
     )
-
-
-def begin_native_trace(trace: Option[ReleaseTrace], name: str) -> Result[Option[ReleaseSpan], str]:
-    """Open a directly executed native-helper span when release tracing is active."""
-    match trace:
-        Some(selected) => return Ok(Some(selected.begin(name)?))
-        None => return Ok(None)
-
-
-def finish_native_trace(trace: Option[ReleaseTrace], span: Option[ReleaseSpan]) -> Result[None, str]:
-    """Close a directly executed native-helper span when release tracing is active."""
-    match (trace, span):
-        (Some(selected), Some(opened)) => return selected.finish(opened)
-        _ => return Ok(None)
 
 
 pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase: str) -> Result[NativeBuildPlan, str]:
@@ -881,40 +925,83 @@ def tool_build_step(
     )
 
 
-def support_build_plan(context: NativeContext, builder_home: Path) -> Result[NativeBuildPlan, str]:
-    """Plan the support helper in a private Oven project so it may build beside the release conductor."""
+pub def shared_support_plan(
+    context: NativeContext, builder_home: Path, bakery: Option[Path],
+) -> Result[NativeBuildPlan, str]:
+    """
+    Plan the support helper in the repository's own Oven project, which declares it beside the conductor, so both
+    programs link the project's shared library and `bakery`, when given, holds it for both.
+    """
     programs = bundle_programs()
     program = programs.native_support
-    project = prepare_support_project(context, program)?
-    output = project.joinpath(f"target/incan/{program.profile}/bin/{programs.shipped.name}")
+    project = context.repo.joinpath(program.project)
+    manifest = project.joinpath("loaf.toml")
+    if support_declaration(program) not in read(manifest)?:
+        return Err(f"{manifest.0}: expected the {program.name} program declaration")
+    # A builder older than per-declaration names writes the package's; `build_tools_beside` asks a newer one.
+    return Ok(support_plan(context, builder_home, bakery, project, programs.shipped.name))
+
+
+def support_build_plan(context: NativeContext, builder_home: Path, package: str = "") -> Result[NativeBuildPlan, str]:
+    """
+    Plan the support helper alone in a private copy of the Oven project that declares only the conductor, so the helper
+    compiles its own source graph rather than the project's shared library that nothing else here links.
+    """
+    programs = bundle_programs()
+    name = match package:
+        "" => programs.shipped.name
+        selected => selected
+    project = prepare_support_project(context, programs.native_support, programs.shipped.name, name)?
+    return Ok(support_plan(context, builder_home, None, project, name))
+
+
+def support_plan(
+    context: NativeContext, builder_home: Path, bakery: Option[Path], project: Path, executable: str,
+) -> NativeBuildPlan:
+    """The support helper's build in `project`, whose executable it names `executable`."""
+    program = bundle_programs().native_support
     mut environment = common_environment(context)
     environment["INCAN_HOME"] = builder_home.0
-    return Ok(
-        NativeBuildPlan(
-            name="support",
-            output=output,
-            destination=context.lane.joinpath("out/native-builds/toolchain-native"),
-            child=step(
-                context,
-                "support-tool-build",
-                context.builder,
-                program.build_arguments("build", project),
-                environment,
-                project,
-                context.evidence.joinpath("support-tool-build.log"),
-            ),
-            reservation=PROJECT_RESERVATION_BYTES,
+    if let Some(selected) = bakery:
+        environment["INCAN_BAKERY"] = selected.0
+    return NativeBuildPlan(
+        name="support",
+        output=project.joinpath(f"target/incan/{program.profile}/bin/{executable}"),
+        destination=context.lane.joinpath("out/native-builds/toolchain-native"),
+        child=step(
+            context,
+            "support-tool-build",
+            context.builder,
+            program.build_arguments("build", project),
+            environment,
+            project,
+            context.evidence.joinpath("support-tool-build.log"),
         ),
+        reservation=PROJECT_RESERVATION_BYTES,
     )
 
 
-def prepare_support_project(context: NativeContext, program: ReleaseProgram) -> Result[Path, str]:
+def support_declaration(program: ReleaseProgram) -> str:
+    """The helper's program declaration in the Oven project's `[project.scripts]`."""
+    return f"{program.name} = \"{program.entry}\"\n"
+
+
+def prepare_support_project(
+    context: NativeContext, program: ReleaseProgram, authored_name: str, selected_name: str,
+) -> Result[Path, str]:
     """Stage the support project as an isolated workspace member and return the member directory."""
     root = context.lane.joinpath("support-build")
     project = root.joinpath(program.project)
     authored = context.repo.joinpath(program.project)
     make_directory(project)?
-    _ = io_result(authored.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), true, false))?
+    # Without the helper's declaration the copy's helper is an undeclared entry, which links no shared library.
+    mut document = read(authored.joinpath("loaf.toml"))?.replace(support_declaration(program), "")
+    if authored_name != selected_name:
+        original = f"[project]\nname = \"{authored_name}\"\n"
+        if len(document.split(original)) != 2:
+            return Err(f"{authored.0}/loaf.toml: expected one {authored_name} project name")
+        document = document.replace(original, f"[project]\nname = \"{selected_name}\"\n")
+    write(project.joinpath("loaf.toml"), document)?
     _ = io_result(authored.joinpath("src").copy(project.joinpath("src"), true, false))?
     # A lane relinks into one home many times and prepares this project again over its previous one.
     replace_symlink(context.repo.joinpath("loaves"), root.joinpath("loaves"))?
@@ -935,12 +1022,7 @@ def require_reserved_success(context: NativeContext, planned: list[ReservedStep]
     failed = run_reserved_steps(planned, context.jobs, context.memory, context.timings)?
     if len(failed) == 0:
         return Ok(None)
-    mut details: list[str] = []
-    for index in failed:
-        details.append(
-            f"{planned[index].child.name}: {planned[index].child.log.0}\n{log_tail(planned[index].child.log)}",
-        )
-    return Err("native build failures:\n" + "\n".join(details))
+    return Err("native build failures:\n" + "\n".join(failed))
 
 
 def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:

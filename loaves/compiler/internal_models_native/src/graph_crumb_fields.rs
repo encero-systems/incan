@@ -264,8 +264,8 @@ pub(crate) fn admit_graph_input(
 ) -> Result<RowSet, String> {
     let descriptions = vec![description.clone()];
     let rows = match input {
-        GraphRowInput::Bytes(bytes) => admit_rows(bytes, &descriptions, maximum, budget)?,
-        GraphRowInput::Mapped(view) => admit_rows_view(view, &descriptions, maximum, budget)?,
+        GraphRowInput::Bytes(bytes) => admit_rows(bytes, descriptions, maximum, budget)?,
+        GraphRowInput::Mapped(view) => admit_rows_view(view, descriptions, maximum, budget)?,
     };
     let dictionary = row_descriptions(&rows, budget).map_err(|error| binary_message(&error))?;
     if row_count(&rows) != 1 || dictionary.len() != 1 {

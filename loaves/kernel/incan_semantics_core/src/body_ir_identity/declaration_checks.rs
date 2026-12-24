@@ -60,7 +60,8 @@ impl BodyIrModule {
     }
 
     /// Validate a replacement against its module's storage and the retained project-wide callable declarations.
-    /// Context contributes authenticated signatures only; it grants no additional original implementation body.
+    /// Context contributes authenticated signatures only. A replacement's initializer agrees with its storage
+    /// carrier, while its public wrapper agrees with the caller-facing signature of that carrier.
     pub fn is_well_formed_decorated_binding_in_project(
         &self,
         binding: &crate::body_ir::DecoratedBinding,
@@ -105,7 +106,7 @@ impl BodyIrModule {
             && initializer_matches
             && modules.iter().flat_map(Self::callable_declaration_frames).any(|body| {
                 body.canonical == original.canonical
-                    && matches!(&replacement.ty, IncanType::Function { params, return_type }
+                    && matches!(replacement.ty.callable_view_signature(), IncanType::Function { params, return_type }
                         if params.len() == body.params.len()
                             && params.iter().zip(&body.params).all(|(left, right)| decorated_parameter_matches(body, left, right))
                             && **return_type == body.return_type)
@@ -165,6 +166,22 @@ impl BodyIrModule {
     /// Copy capability and projected payload bindings. The adapter verifies the concrete Rust type.
     pub fn is_well_formed_native_enum_declaration(&self, declaration: &crate::body_ir::EnumDeclaration) -> bool {
         if !Self::record_package_matches_owner(declaration.record_package_identity.as_ref(), &declaration.canonical) {
+            return false;
+        }
+        if declaration.record_package_identity.is_some() && declaration.record_identity_absence.is_some() {
+            return false;
+        }
+        if declaration
+            .renamed_from
+            .as_ref()
+            .is_some_and(|rename| rename.validate(true).is_err())
+            || declaration.variants.iter().any(|variant| {
+                variant
+                    .renamed_from
+                    .as_ref()
+                    .is_some_and(|rename| rename.validate(false).is_err())
+            })
+        {
             return false;
         }
         if declaration.type_parameters.iter().any(String::is_empty)
@@ -283,12 +300,25 @@ impl BodyIrModule {
         .then(|| CompilerNodeId::declaration_at(self.module_id.path(), identity.declaration_span))
     }
 
-    /// Whether a body is governed by its own type parameters or by the checked parameters of its enclosing owner.
-    /// A receiver method need not repeat its owner's binders on the method declaration; it still requires caller
-    /// instantiation and must not become a compiled nongeneric Loaf callable. An open Self receiver or return slot
-    /// also requires specialization even when its trait and method declare no type parameters.
+    /// Identify a default authored inside a checked trait, including a static method with no explicit `Self` slots.
+    pub fn body_is_trait_default(&self, body: &Body) -> bool {
+        let Some(identity) = &body.canonical else {
+            return false;
+        };
+        identity.namespace == SymbolNamespace::Member
+            && self
+                .trait_declarations
+                .iter()
+                .any(|owner| owner.origin == identity.origin && declares_member(owner, identity))
+    }
+
+    /// Whether a body is governed by its own binders, its checked owner, or a trait adopter's specialization.
+    /// A concrete instance receiver closes written `Self` in the result at the compiled declaration boundary.
+    /// Trait defaults retain their bodies through publication so each adopter can select its own associated frame.
     pub fn body_requires_instantiation(&self, body: &Body) -> bool {
         if !body.type_parameters.is_empty()
+            || self.body_is_trait_default(body)
+            || (body.return_type.contains_self_type() && body.declaring_receiver_type().is_none())
             || body
                 .locals
                 .first()

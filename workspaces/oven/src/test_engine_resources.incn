@@ -5,16 +5,23 @@ selects its budget from the host and charges, reports and settles each reservati
 
 from rust::std::os::fd import OwnedFd
 from rust::std::os::unix::net import UnixStream
-from rust::std::process import Child, Command, Stdio
+from rust::std::env::consts import OS
+from rust::std::process import Child, Command, Stdio, id
+from rust::std::str import from_utf8
 from rust::std::thread import sleep
 from rust::std::time import Duration
+from std.environ import get_or
 from pub::incan_platform.children import ChildGrant, ChildTerminal, OwnedChild
 from pub::incan_platform.ipc import Connection
-from pub::incan_platform.probes import DeploymentMemory, MemoryPressure, process_table, process_tree_usage
+from pub::incan_platform.probes import (
+    DeploymentMemory, MemoryPressure, process_table, process_tree_usage, process_tree_usages,
+)
 from core_process import Process
 from engine_channel import Channel
 from engine_slot import Slot
 from engine_wire import zero_id
+from files import make_directory, write
+from scratch import scratch_directory
 from engine_resources import (
     Admission,
     BudgetSettings,
@@ -25,6 +32,7 @@ from engine_resources import (
     ReservationEnd,
     ResourceLimits,
     UsageReport,
+    USAGE_SAMPLE_MS,
     WaitReason,
 )
 
@@ -39,6 +47,57 @@ const STEP_MS: int = 5
 const EXIT_SETTLE_MS: u64 = 300
 # A retiring settlement's deadline on the test's clock, in milliseconds.
 const RETIRE_DEADLINE_MS: int = 1000
+
+const CLAIM_PROBE_MANIFEST: str = """
+[project]
+name = "fixtures/coordinated-claim"
+version = "0.1.0"
+registry-id = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+
+const CLAIM_PROBE_SOURCE: str = """
+from std import db
+from std.primitives.crumb import Budget, operation_budget
+
+pub model BudgetedRecord:
+    pub value: int
+
+def db_failure(error: db.DbError) -> str:
+    return error.kind.value() + " " + error.operation
+
+def main() -> Result[None, str]:
+    database = db.memory()
+    store = database.acquire().map_err(db_failure)?
+    family = store.family[BudgetedRecord]("frames").map_err(db_failure)?
+    writer = database.write().acquire().map_err(db_failure)?
+    _ = writer.declare(family).map_err(db_failure)?
+    record = writer.insert(family, BudgetedRecord(value=19)).map_err(db_failure)?
+
+    snapshot = database.read().acquire().map_err(db_failure)?
+    mut prepare = operation_budget().map_err((error) => error.message())?
+    permit = snapshot.grant(family, record, prepare).map_err(db_failure)?
+    frame = permit.claim_bytes(prepare).map_err((error) => error.message())?
+
+    mut budget = Budget.create(bytes=RESERVED_BYTES, elements=512, depth=16).map_err((error) => error.message())?
+    mut claim = db.read_claim[BudgetedRecord](frame, budget).map_err(db_failure)?
+    read_bytes, read_steps = budget.codec_allowance()
+    assert read_bytes < RESERVED_BYTES and read_steps < 512
+    granted = db.reconstruct_grant(claim, permit, budget).map_err(db_failure)?
+    left_bytes, left_steps = budget.codec_allowance()
+    assert left_bytes < read_bytes and left_steps < read_steps
+    row = granted.read(family).map_err(db_failure)?
+    assert row.value.value == 19
+
+    claim.revision = "another revision"
+    match db.reconstruct_grant(claim, permit, budget):
+        Ok(_) => return Err("a changed claim was granted")
+        Err(error) => assert error.kind == db.DbFailure.Access
+    println("claim budget charged")
+    return Ok(None)
+"""
 
 
 pub def test_a_granted_child_is_ended_at_its_limit() -> Result[None, str]:
@@ -184,6 +243,7 @@ pub def test_limits_come_from_the_host_and_its_operator() -> Result[None, str]:
     large = ResourceLimits.select(host(32, 256 * GIB, DeploymentMemory.Limited(64 * GIB)), BudgetSettings())?
     assert small.cpu_tokens == 4 and small.memory_bytes == 12 * GIB, small.describe()
     assert large.cpu_tokens == 32 and large.memory_bytes == 48 * GIB, large.describe()
+    assert small.settlements() == 4 and large.settlements() == 32
     assert large.memory_source == "deployment limit", large.describe()
     # 2. The operator lowers the budget.
     lowered = ResourceLimits.select(
@@ -205,6 +265,33 @@ pub def test_limits_come_from_the_host_and_its_operator() -> Result[None, str]:
     match refusing.reserve("one", Purpose.Activation, Demand(cpu_tokens=1, memory_bytes=GIB), 0):
         Ok(_) => return Err("a coordinator without a budget admitted an activation")
         Err(reason) => assert "has no resource budget" in reason, reason
+    return prove_measured_activations()
+
+
+def prove_measured_activations() -> Result[None, str]:
+    """Two measured native activations fit on a 7 GiB host, while an unmeasured one first runs alone."""
+    mut resources = CoordinatorResources.start(
+        host(4, 7 * GIB, DeploymentMemory.Unrestricted), Ok(BudgetSettings()), 0,
+    )
+    a = ("view-a", "build", "")
+    b = ("view-b", "build", "")
+    assert resources.limits.settlements() == 4
+    unknown = resources.activation(a)
+    check = resources.activation(("view-a", "check", ""))
+    assert unknown.exclusive and unknown.memory_bytes == 2 * GIB
+    assert not check.exclusive and check.memory_bytes == GIB // 4
+    assert granted(resources.reserve("first", Purpose.Activation, unknown, 0)?)
+    assert waiting(resources.reserve("second", Purpose.Activation, resources.activation(b), 1)?) == "memory"
+    resources.active[0].peak_bytes = GIB // 8
+    _ = resources.settle("first", ReservationEnd.Completed, 2)
+    assert granted(resources.reserve("second", Purpose.Activation, resources.activation(b), 3)?)
+    resources.active[0].peak_bytes = GIB // 4
+    _ = resources.settle("second", ReservationEnd.Completed, 4)
+    assert granted(resources.reserve("third", Purpose.Activation, resources.activation(a), 5)?)
+    assert granted(resources.reserve("fourth", Purpose.Activation, resources.activation(b), 5)?)
+    assert resources.held().memory_bytes == 3 * GIB // 8 and resources.held().cpu_tokens == 2
+    resources.active[0].peak_bytes = 5 * GIB
+    assert waiting(resources.reserve("check", Purpose.Activation, check, 6)?) == "memory"
     return Ok(None)
 
 
@@ -260,8 +347,90 @@ pub def test_reservations_report_use_and_waits_and_settle_once() -> Result[None,
     frames = Demand(cpu_tokens=0, memory_bytes=5 * GIB)
     assert granted(resources.reserve("frames", Purpose.Reconstruction, frames, now + 4)?)
     assert waiting(resources.reserve("fourth", Purpose.Activation, half, now + 4)?) == "memory"
-    rebuilt = report_of(resources.settle("frames", ReservationEnd.Completed, now + 5))?
+    admitted = reconstruction_spends_reserved_budget(frames.memory_bytes)
+    end = match admitted.is_ok():
+        true => ReservationEnd.Completed
+        false => ReservationEnd.Refused
+    rebuilt = report_of(resources.settle("frames", end, now + 5))?
     assert rebuilt.purpose == Purpose.Reconstruction and rebuilt.line().startswith("engine resources settled:")
+    assert rebuilt.reserved.memory_bytes == frames.memory_bytes
+    admitted?
+    return Ok(None)
+
+
+pub def test_due_reservations_share_one_process_observation() -> Result[None, str]:
+    """Measure two and five due process roots and check that an absent root leaves live results intact."""
+    mut children: list[OwnedChild] = []
+    started = start_probe_children(children)
+    measured = started.and_then((_) => measure_due_children(children))
+    mut cleanup: Result[None, str] = Ok(None)
+    while len(children) > 0:
+        mut owned = children.pop()
+        if let Err(reason) = owned.cancel():
+            cleanup = Err(reason)
+    cleanup?
+    return measured
+
+
+def start_probe_children(mut children: list[OwnedChild]) -> Result[None, str]:
+    """Start the test's own distinct, idle process roots with automatic timeout."""
+    for _index in range(5):
+        mut command = Command.new("/bin/sleep")
+        command.arg("15")
+        children.append(OwnedChild.start(command, ChildGrant())?)
+    return Ok(None)
+
+
+def measure_due_children(children: Borrowed[list[OwnedChild]]) -> Result[None, str]:
+    """Check independent root observations and count Linux status reads at actual coordinator turns."""
+    mut resources = CoordinatorResources.start(
+        host(8, 24 * GIB, DeploymentMemory.Unrestricted), Ok(BudgetSettings()), 0,
+    )
+    mut rows: list[int] = []
+    for count in [2, 5]:
+        for index in range(len(resources.active), count):
+            holder = f"sample-{index}"
+            if not granted(resources.reserve(holder, Purpose.Activation, Demand(cpu_tokens=1, memory_bytes=1), 0)?):
+                return Err("cannot admit the sample reservation")
+            resources.watch(holder, children[index].pid, 0)
+        now = count * USAGE_SAMPLE_MS
+        rows.append(resources.observe(now))
+        if resources.observe(now) != 0:
+            return Err("an unchanged turn read the process table again")
+    if OS == "linux" and (rows[0] == 0 or rows[1] == 0 or rows[1] >= 2 * rows[0]):
+        return Err(f"due reservations did not share one status inventory: {rows}")
+    println(f"status rows for 2 and 5 due reservations: {rows}")
+
+    sample = process_tree_usages([int(id()), children[0].pid, -1])
+    parent = sample.trees[0]?
+    child = sample.trees[1]?
+    if parent.processes < 6 or child.processes != 1 or not sample.trees[2].is_err():
+        return Err("the shared process observation lost root or descendant liveness")
+    if sample.usage_reads != parent.processes + 1:
+        return Err("an overlapping tree opened a second selected reading")
+    return Ok(None)
+
+
+def reconstruction_spends_reserved_budget(reserved_bytes: int) -> Result[None, str]:
+    """Run the scoped claim reader under the coordinator's selected byte allowance."""
+    temporary = scratch_directory()?
+    root = temporary.path()
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), CLAIM_PROBE_MANIFEST)?
+    source = CLAIM_PROBE_SOURCE + f"\nconst RESERVED_BYTES: int = {reserved_bytes}\n# {root.0}\n"
+    write(root.joinpath("src/main.incn"), source)?
+    home = get_or("INCAN_HOME", "")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{home}/bin/incan")
+    output = Command
+        .new(binary)
+        .args(["run", "src/main.incn", "--profile", "release"])
+        .current_dir(root.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
+    actual = str(from_utf8(output.stdout).map_err((error) => str(error))?).strip()
+    assert actual == "claim budget charged", actual
     return Ok(None)
 
 

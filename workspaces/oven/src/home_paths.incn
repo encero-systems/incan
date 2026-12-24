@@ -5,7 +5,9 @@ The bakery is resolved here and only here: `INCAN_BAKERY`, then `[storage] root`
 `bakery` in the home. Every command reaches the bakery through `bakery()` or `bakery_location()`.
 """
 
+from std.encoding.hex import hexlify
 from std.environ import get_or
+from std.hash import sha256
 from std.fs import Path
 from pub::incan_platform.toolchain_location import (
     TOOLCHAINS, active_generation, executable_generation, selected_generation,
@@ -14,7 +16,7 @@ from rust::std::env import current_exe
 from storage_policy import StoragePolicy, policy_file, read_policy
 from target_selection import cross_target, target_support
 
-pub const TOOLCHAIN: str = "0.6.0-dev.15"
+pub const TOOLCHAIN: str = "0.6.0-dev.16"
 # The environment override of `[storage] root`, and the source a location it selects reports.
 pub const BAKERY_OVERRIDE: str = "INCAN_BAKERY"
 
@@ -163,7 +165,7 @@ pub def release_directory_at(carrier: Path) -> Result[Path, str]:
 
 
 pub def qualify_generation[Context](
-    generation: Path, context: Context, qualify: (Path, Context) -> Result[None, str],
+    generation: Path, context: Context, qualify: Callable[(Path, Context) -> Result[None, str]],
 ) -> Result[None, str]:
     """Give the installer's own validation the prepared generation without changing the home's entry point."""
     QUALIFICATION.select(generation.0)
@@ -179,6 +181,31 @@ pub def native_support_directory() -> Result[Path, str]:
     if target == "":
         return Ok(support)
     return Ok(support.joinpath("targets").joinpath(target))
+
+
+pub def located(directory: Path, path: str) -> str:
+    """
+    A manifest path as a usable one: relative to the toolchain `directory`, or as written when absolute.
+
+    A relative path is joined lexically with `.` and `..` collapsed, so one artifact named from different documents has
+    one spelling and equal artifacts compare equal.
+    """
+    if path.startswith("/"):
+        return path
+    mut parts = directory.0.split("/")
+    for part in path.split("/"):
+        if part == "..":
+            if len(parts) > 1:
+                parts = parts[:len(parts) - 1]
+        elif part != "." and part != "":
+            parts.append(part)
+    return "/".join(parts)
+
+
+pub def installed_native_state(producer: Path) -> Result[Path, str]:
+    """The requesting home's validation state for one selected installed native producer directory."""
+    name = hexlify(sha256.digest(producer.0.encode("utf-8")))
+    return Ok(home()?.joinpath("cache/installed-native").joinpath(name))
 
 
 pub def installed(directory: Path) -> bool:

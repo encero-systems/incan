@@ -1,11 +1,13 @@
 //! Generic native ADTs published by their declaring Loaf, without consumer-owned replacement structs.
 
+use incan_lang::interop::metadata::RustCollectionFamily;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{GenericLayoutField, GenericLayoutType, GenericModelDeclaration, source_span as plan_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, NewtypeDeserialize, NominalDeclaration, StaticInitializer};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType, SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType, MUTABLE_CALLABLE_STORAGE,
+    OWNED_CALLABLE_STORAGE, SemanticSourceTargetKind,
 };
 
 use crate::closures::{callable_component, packed_input};
@@ -14,8 +16,8 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 
-/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays
-/// local to its users until the producer itself needs an instance in its compiled layout or code.
+/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays local
+/// until a closed instance or open native callable requires the defining Loaf to publish the layout.
 ///
 /// 1. Inventory template references in checked frame and field types.
 /// 2. Select public, instantiated or referenced source templates.
@@ -25,6 +27,7 @@ pub fn generic_models(
     module: &BodyIrModule,
     referenced: &[String],
     instances: &[NominalInstance],
+    open_native_callables: bool,
     file: &str,
 ) -> Result<Vec<GenericModelDeclaration>, String> {
     let mut models = Vec::new();
@@ -39,7 +42,7 @@ pub fn generic_models(
         if !declaration.public && !instantiated && !referenced.contains(&declaration.name) {
             continue;
         }
-        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated {
+        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated && !open_native_callables {
             continue;
         }
         if matches!(declaration.newtype_deserialize, NewtypeDeserialize::Checked(_)) {
@@ -60,7 +63,7 @@ pub fn generic_models(
             fields.push(GenericLayoutField {
                 name: name.clone(),
                 ty,
-                public: declaration.field_public[index],
+                public: crate::decls::native_field_public(declaration, index),
             });
         }
         let derives = generic_derives(declaration)?;
@@ -130,6 +133,18 @@ pub fn generic_field_type(
             }
             Ok(GenericLayoutType::Parameter(name.clone()))
         }
+        IncanType::Generic { base, .. }
+            if matches!(base.as_str(), OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE) =>
+        {
+            let IncanType::Function { params, return_type } = ty.callable_view_signature() else {
+                return Err("invalid Body IR named callable view field".into());
+            };
+            let signature = generic_callable_signature(constructors, module, params, return_type, parameters, true)?;
+            Ok(GenericLayoutType::CallableView(
+                signature,
+                base == MUTABLE_CALLABLE_STORAGE,
+            ))
+        }
         IncanType::Generic { base, args } => {
             let path = generic_layout_path(module, base)?;
             let mut applied = Vec::with_capacity(args.len());
@@ -146,11 +161,7 @@ pub fn generic_field_type(
             Ok(GenericLayoutType::Tuple(fields))
         }
         IncanType::Function { params, return_type } => {
-            let mut signature = Vec::with_capacity(params.len() + 1);
-            for parameter in params {
-                signature.push(generic_callable_input(constructors, module, parameter, parameters)?);
-            }
-            signature.push(generic_field_type(constructors, module, return_type, parameters)?);
+            let signature = generic_callable_signature(constructors, module, params, return_type, parameters, false)?;
             Ok(GenericLayoutType::FunctionPointer(signature))
         }
         _ => Ok(GenericLayoutType::Concrete(native_source_type(
@@ -165,9 +176,35 @@ pub fn generic_field_type(
     }
 }
 
+/// Keep open parameter and result types in declaration order. An erased argument with a default carries the same
+/// native Option layout as a closed view's presence bit.
+fn generic_callable_signature(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    params: &[IncanCallableParam],
+    result: &IncanType,
+    parameters: &[String],
+    erased: bool,
+) -> Result<Vec<GenericLayoutType>, String> {
+    let mut signature = Vec::with_capacity(params.len() + 1);
+    for parameter in params {
+        let input = if erased && parameter.has_default {
+            GenericLayoutType::Applied(
+                "std::option::Option".into(),
+                vec![generic_field_type(constructors, module, &parameter.ty, parameters)?],
+            )
+        } else {
+            generic_callable_input(constructors, module, parameter, parameters)?
+        };
+        signature.push(input);
+    }
+    signature.push(generic_field_type(constructors, module, result, parameters)?);
+    Ok(signature)
+}
+
 /// Preserve the settled input ABI around the same structural layout in every instantiation. An open binder
 /// without a shared passing mode keeps its by-value ABI.
-fn generic_callable_input(
+pub(crate) fn generic_callable_input(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     parameter: &IncanCallableParam,
@@ -205,19 +242,22 @@ fn generic_callable_input(
     Ok(GenericLayoutType::Concrete(storage))
 }
 
-/// Use the checked declaration's native item or its local carrier; collection heads have fixed native ADTs.
+/// Use the checked declaration's native item or its local carrier; collection heads have fixed native ADTs. A
+/// dictionary and a set are the standard hashed collections every closed `dict` and `set` lowers to.
 fn generic_layout_path(module: &BodyIrModule, base: &str) -> Result<String, String> {
     match collection_type(base) {
         Some(CollectionTypeId::List) => return Ok("std::vec::Vec".into()),
+        Some(CollectionTypeId::Dict) => return Ok(RustCollectionFamily::HashMap.canonical_path().into()),
+        Some(CollectionTypeId::Set) => return Ok(RustCollectionFamily::HashSet.canonical_path().into()),
         Some(CollectionTypeId::Option) => return Ok("std::option::Option".into()),
         Some(CollectionTypeId::Result) => return Ok("std::result::Result".into()),
         _ => {}
     }
-    if let Some(declaration) = module
-        .nominal_declarations
-        .iter()
-        .find(|declaration| declaration.name == base)
-    {
+    if let Some(declaration) = module.nominal_declarations.iter().find(|declaration| {
+        declaration.name == base
+            || (base.starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+                && declaration.template_carrier_name() == base)
+    }) {
         let item = library_item(declaration);
         if !item.is_empty() {
             return Ok(item.to_string());

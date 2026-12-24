@@ -8,9 +8,12 @@ entries and removed cases whose only visible child is a target directory are ski
 and empty areas are refused.
 """
 
+from rust::std::primitive import u128 as RustU128
+from rust::std::str import FromStr
 from std.fs import Path
 from std.fs.file import _decode_text
 from std.io import IoError
+from std.uuid import UUID
 from timing import work, work_clock
 from files import io_result, make_directory, read, read_bytes, write
 from fixture_dependencies import staged_dependencies
@@ -20,12 +23,19 @@ from fixture_input import FixtureInput
 # directory in each one. The runner writes it before any case is prepared; its family workers share the scratch and
 # read the same number.
 const FRESH_RUN_FILE: str = ".fresh-project-run"
+# Legacy run numbers fit in an int. Use the high bit to keep the new numbers outside that range.
+const FRESH_RUN_NAMESPACE: u128 = 170141183460469231731687303715884105728u128
+const FRESH_RUN_LIMIT: u128 = 340282366920938463463374607431768211455u128
 # The manifest every single-file and module fixture runs under.
 pub const MINIMAL_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
 # The manifest a testing fixture runs under: a project with no program.
 const PROJECT_ONLY_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
 # Cases with external path dependencies keep their relative layout inside an exclusive scratch directory.
 const STAGED_TREE: str = ".fixture-tree"
+# A fixture that exercises the compiler's own standard source namespace owns this private source root.
+const STANDARD_SOURCE_PROJECT: str = "stdlib/source"
+# The test that obtains its own temporary directory from the built-in harness fixtures.
+const BUILTIN_SCRATCH_CASE: str = "testing/fixtures/test_builtin_fixtures"
 
 
 pub model Fixture:
@@ -47,9 +57,19 @@ pub model Fixture:
         """The case's name in reports and selectors: `<family>/<area>/<name>`."""
         return f"{self.family}/{self.area}/{self.name}"
 
+    pub def launch_environment(self, project: Path) -> list[str]:
+        """Select fixture-owned temporary paths and standard sources for cases that declare them."""
+        if self.case_name() == BUILTIN_SCRATCH_CASE:
+            return [f"TMPDIR={project.0}"]
+        if self.standard_library_source():
+            return [f"INCAN_STDLIB={project.parent().0}"]
+        return []
+
     pub def project_path(self, scratch: Path) -> Path:
         """Locate the prepared project, including when it sits beside its declared dependencies."""
         directory = self.case_path(scratch)
+        if self.standard_library_source():
+            return directory.joinpath(STANDARD_SOURCE_PROJECT)
         if self.shape == "project":
             staged = directory.joinpath(STAGED_TREE).joinpath(self.case_name())
             if staged.joinpath("loaf.toml").is_file():
@@ -74,6 +94,12 @@ pub model Fixture:
         """Whether the case's header declares `fresh-project:`; admission refuses an unreadable header separately."""
         match self.input.program(self.program):
             Ok(program) => return program.header.fresh_project
+            Err(_) => return false
+
+    pub def standard_library_source(self) -> bool:
+        """Whether the case exercises a Loaf from a selected standard source directory."""
+        match self.input.program(self.program):
+            Ok(program) => return program.header.standard_library_source
             Err(_) => return false
 
 
@@ -193,11 +219,16 @@ pub def materialize_copy(fixture: Fixture, directory: Path) -> Result[Path, str]
     uses_tree, dependencies = staged_dependencies(fixture.entry, fixture.case_name(), source)?
     # 2. The manifest's paths work unchanged and each case still owns all its scratch inputs.
     mut project = ""
-    mut manifest_path = "loaf.toml"
-    if uses_tree:
+    if fixture.standard_library_source():
+        if uses_tree:
+            return Err("a standard source fixture must contain its own dependencies")
+        project = STANDARD_SOURCE_PROJECT
+    elif uses_tree:
         project = f"{STAGED_TREE}/{fixture.case_name()}"
-        manifest_path = f"{project}/loaf.toml"
     mut staged: Dict[str, bytes] = {}
+    mut manifest_path = "loaf.toml"
+    if project != "":
+        manifest_path = f"{project}/loaf.toml"
     staged[manifest_path] = content
     collect(fixture.entry, project, staged, fixture.input)?
     for dependency in dependencies:
@@ -213,12 +244,17 @@ pub def materialize_copy(fixture: Fixture, directory: Path) -> Result[Path, str]
 
 
 pub def begin_fresh_run(scratch: Path) -> Result[None, str]:
-    """Number a new runner invocation in `scratch`, before any case is prepared, for its `fresh-project:` cases."""
+    """Seed each new scratch counter from a UUID and advance the counter when the scratch is retained."""
     make_directory(scratch)?
-    previous = fresh_run(scratch)
-    mut next = 1
-    if previous != "0":
-        next = int(previous) + 1
+    previous = RustU128.from_str(fresh_run(scratch)).map_err((error) => str(error))?
+    if previous == FRESH_RUN_LIMIT:
+        return Err("the fresh-project run counter is exhausted")
+    mut next = previous + 1u128
+    if previous < FRESH_RUN_NAMESPACE:
+        # A release builds this runner under its seed's standard library, whose refusal type may differ: name none.
+        match UUID.v4():
+            Ok(identity) => next = identity.to_int() | FRESH_RUN_NAMESPACE
+            Err(_) => return Err("a fresh-run identity could not be generated")
     return write(scratch.joinpath(FRESH_RUN_FILE), f"{next}\n")
 
 
@@ -282,12 +318,29 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
         # A test file runs from the project's `tests/` directory; the project has no program of its own.
         collect(fixture.entry, f"tests/{fixture.name}.incn", files, fixture.input)?
         manifest = PROJECT_ONLY_MANIFEST.replace("{name}", fixture.name)
+        manifest += test_authority(fixture)
     elif fixture.shape == "module":
         collect(fixture.entry, "src", files, fixture.input)?
     else:
         collect(fixture.entry, "src/main.incn", files, fixture.input)?
     files["loaf.toml"] = manifest.encode("utf-8")
     return Ok(files)
+
+
+def test_authority(fixture: Fixture) -> str:
+    """Select the launch policy for cases that access staged files or invoke the installed toolchain."""
+    name = fixture.case_name()
+    if name == "testing/outcomes/test_compiler_lock_identity":
+        # The child Oven builds and tests a project through the installed compiler, linker, and Bakery.
+        return "\n[tool.incan.authority.environments.test]\nmode = \"observe\"\n"
+    scratch = name == BUILTIN_SCRATCH_CASE
+    filesystem = name in ["testing/std/test_file_lock", "testing/std/test_file_mapping"]
+    if not scratch and not filesystem:
+        return ""
+    mut grants = ["\"host.fs.read:path=.\"", "\"host.fs.write:path=.\""]
+    if scratch:
+        grants.append("\"host.env.read:key=TMPDIR\"")
+    return "\n[tool.incan.authority.environments.test]\nallow = [" + ", ".join(grants) + "]\n"
 
 
 def collect(

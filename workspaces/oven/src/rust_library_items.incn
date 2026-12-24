@@ -2,11 +2,15 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from home_paths import installed, installed_native_state
+from graph_interop import publication as receipt_fields, rust_dependencies
 from publication import place
+from macro_policy import RELAXED_MACRO_REFUSAL
 from toolchain_types import NativeCrate
-from rust_library_item_paths import declaration_set, linked_record_path
-from unit_freshness import Key, record
-from unit_publication import publication, record_path
+from rust_library_identity import rust_library_graph_key
+from rust_library_item_paths import declaration_set, linked_graph_path
+from unit_freshness import Key, record, reusable
+from unit_publication import publication, record_path, verified_payload
 
 
 pub def graph_members(graph: Path) -> list[Path]:
@@ -31,42 +35,74 @@ pub def record_graph_observation(stamp: Path, key: Key, graph: Path) -> Result[N
     return record(stamp, key, outputs, borrowed=outputs)
 
 
-pub def linked_rust_records(native: NativeCrate) -> Result[Option[str], str]:
-    """Admit only facts authenticated by the producer identity of the selected library."""
+pub def selected_record_path(native: NativeCrate, driver: str) -> Result[Path, str]:
+    """Locate the declaration set of the graph selected for this native artifact."""
+    return Ok(declaration_set(selected_library_graph(Path(native.path), linked_graph_path(native), driver)?))
+
+
+pub def linked_rust_records(native: NativeCrate, driver: str) -> Result[Option[str], str]:
+    """Admit the selected library's authenticated declaration set when it can be reused."""
     artifact = Path(native.path)
-    items = linked_record_path(native)
+    items = selected_record_path(native, driver)?
     if not items.is_file() or not record_path(items).is_file():
         return Ok(None)
-    producer = publication(artifact)?.0
+    producer = verified_payload(artifact)?
+    if producer.refusal.startswith(RELAXED_MACRO_REFUSAL):
+        return Ok(None)
+    if producer.refusal != "":
+        return Err(producer.refusal)
     published = publication(items)?.0
-    if published != producer:
+    if published != producer.identity:
         return Err(f"{items.0}: Rust declarations name another native library")
     return Ok(Some(items.0))
 
 
 pub def append_linked_record_sets(
-    natives: list[NativeCrate], roots: list[str], mut selected: list[str],
+    natives: list[NativeCrate], roots: list[str], mut selected: list[str], driver: str,
 ) -> Result[None, str]:
     """Append authenticated records for selected Rust imports to the caller's existing list."""
     for native in natives:
         if native.name in roots:
-            if let Some(items) = linked_rust_records(native)?:
+            if let Some(items) = linked_rust_records(native, driver)?:
                 if items not in selected:
                     selected.append(items)
     return Ok(None)
 
 
-pub def graph_publication(native: NativeCrate, graph: Path, profile: str) -> Result[Option[JsonValue], str]:
+pub def graph_publication(
+    native: NativeCrate, graph: Path, profile: str, target: str, package: str, version: str, features: list[str],
+) -> Result[Option[JsonValue], str]:
     """Correlate a published Rust declaration with the verified Oven unit and its linked artifact."""
-    if let Some(items) = linked_rust_records(native)?:
+    items = declaration_set(graph)
+    if items.is_file() and record_path(items).is_file():
         artifact = Path(native.path)
-        unit, payload = publication(artifact)?
-        graph_unit = publication(graph)?.0
-        if graph_unit != unit or items != declaration_set(graph).0:
+        producer = verified_payload(artifact)?
+        if producer.refusal.startswith(RELAXED_MACRO_REFUSAL):
+            return Ok(None)
+        if producer.refusal != "":
+            return Err(producer.refusal)
+        if publication(graph)?.0 != producer.identity or publication(items)?.0 != producer.identity:
             return Err(f"{graph.0}: Rust graph names another native library")
-        return Ok(Some(JsonValue.object(
-            {"engine": JsonValue.string("oven"), "unit": JsonValue.string(unit),
-             "crate": JsonValue.string(native.name), "profile": JsonValue.string(profile),
-             "artifact": JsonValue.string(artifact.name()), "payload_digest": JsonValue.string(payload)},
-        )))
+        mut fields = receipt_fields(producer.identity, producer.identity, artifact.name(), producer.payload, profile, target)?
+        fields["crate"] = JsonValue.string(native.name)
+        fields["package"] = JsonValue.string(package)
+        fields["version"] = JsonValue.string(version)
+        fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in sorted(features)])
+        fields["dependencies"] = JsonValue.array(rust_dependencies(artifact.parent(), artifact, producer.identity, producer.payload)?)
+        return Ok(Some(JsonValue.object(fields)))
     return Ok(None)
+
+
+pub def selected_library_graph(artifact: Path, graph: Path, driver: str) -> Result[Path, str]:
+    """Use a refreshed installed graph only while it names the selected native producer and observer."""
+    if not installed(artifact.parent()):
+        return Ok(graph)
+    state = installed_native_state(artifact.parent())?
+    refreshed = state.joinpath(graph.name())
+    if not refreshed.is_file():
+        return Ok(graph)
+    identity = publication(artifact)?.0
+    key = rust_library_graph_key(Key(digest=identity, parts=[]), driver)?
+    if reusable(graph_members(refreshed), state.joinpath("library.graph-inputs"), key)?:
+        return Ok(refreshed)
+    return Ok(graph)

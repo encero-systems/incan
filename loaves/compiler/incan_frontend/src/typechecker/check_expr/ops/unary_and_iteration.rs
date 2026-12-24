@@ -6,6 +6,8 @@ use super::{
     ResolvedType, Span, Spanned, TypeChecker, UnaryOp, errors, inherit_same_trait_dispatch_module, magic_methods,
     numeric_ty_from_resolved, numerics,
 };
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
+use incan_lang::lang::callables;
 
 impl TypeChecker {
     /// Type-check a unary operation and return its result type.
@@ -92,10 +94,7 @@ impl TypeChecker {
                 }
             }
             UnaryOp::Not => {
-                if !self.types_compatible(&operand_ty, &ResolvedType::Bool) {
-                    self.errors
-                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&operand_ty), span));
-                }
+                self.require_truth_value(&operand_ty, operand, span);
                 ResolvedType::Bool
             }
             UnaryOp::Invert => {
@@ -143,8 +142,21 @@ impl TypeChecker {
         Some(ret)
     }
 
+    /// The one rule for a value read as a truth value: by `not`, by either side of `and` and `or`, by `assert`, and
+    /// by a condition whose type has no RFC 068 `__bool__`. It must be a `bool`, whatever holds it, a local or a
+    /// static; a comparison whose method answers another type is named as such. The refusal points at `span`.
+    pub(in crate::typechecker) fn require_truth_value(&mut self, ty: &ResolvedType, value: &Spanned<Expr>, span: Span) {
+        if let Some(error) = self.non_boolean_comparison_condition(ty, value) {
+            self.errors.push(error);
+        } else if !self.types_compatible(ty, &ResolvedType::Bool) && !matches!(ty, ResolvedType::Unknown) {
+            self.errors
+                .push(errors::type_mismatch("bool", &self.diagnostic_type(ty), span));
+        }
+    }
+
     /// Validate a boolean control-flow condition using RFC 068 structural `__bool__` when needed. Preserve its
-    /// receiver's original value identity separately for Body IR; legacy keeps the synthetic method's reference.
+    /// receiver's original value identity separately for Body IR; legacy keeps the synthetic method's reference. Any
+    /// other condition is a truth value (`require_truth_value`).
     pub(in crate::typechecker) fn validate_truthiness_condition(
         &mut self,
         cond_ty: &ResolvedType,
@@ -153,20 +165,12 @@ impl TypeChecker {
         let span = condition.span;
         let key = span;
         self.type_info.protocols.body_ir_truthiness_receivers.remove(&key);
-        if let Some(error) = self.non_boolean_comparison_condition(cond_ty, condition) {
-            self.errors.push(error);
-            return;
-        }
-        if self.types_compatible(cond_ty, &ResolvedType::Bool) || matches!(cond_ty, ResolvedType::Unknown) {
-            return;
-        }
-        if cond_ty.is_option() || cond_ty.is_result() {
-            self.errors
-                .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
-            return;
-        }
-
-        if self.is_user_operator_receiver(cond_ty) {
+        let hooked = self.non_boolean_comparison_condition(cond_ty, condition).is_none()
+            && !self.types_compatible(cond_ty, &ResolvedType::Bool)
+            && !cond_ty.is_option()
+            && !cond_ty.is_result()
+            && self.is_user_operator_receiver(cond_ty);
+        if hooked {
             let receiver_identity = self.type_info.resolved_identity(span).cloned();
             let method = "__bool__";
             let args: Vec<CallArg> = Vec::new();
@@ -193,9 +197,7 @@ impl TypeChecker {
             }
             return;
         }
-
-        self.errors
-            .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
+        self.require_truth_value(cond_ty, condition, span);
     }
 
     /// Require a direct comparison used as a condition to return `bool`. Parentheses retain the inner dispatch
@@ -253,8 +255,11 @@ impl TypeChecker {
                 Some(ResolvedType::Int)
             }
             None => {
-                self.errors
-                    .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
+                let mut error = errors::missing_method(&self.diagnostic_type(receiver_ty), method, span);
+                if self.is_generic_placeholder_type(receiver_ty) {
+                    error = error.with_hint("Declare a `Len` bound with `__len__(self) -> int` for `len`");
+                }
+                self.errors.push(error);
                 None
             }
         }
@@ -294,23 +299,73 @@ impl TypeChecker {
     /// Resolve `receiver(...)` for callable user-defined objects through `__call__`.
     pub(in crate::typechecker) fn resolve_call_dunder(
         &mut self,
+        receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         args: &[CallArg],
         arg_types: &[ResolvedType],
         span: Span,
     ) -> Option<ResolvedType> {
-        let method = "__call__";
+        let method = callables::METHOD_NAME;
         let ret = self.resolve_operator_dunder(receiver_ty, method, args, arg_types, span, None);
         match ret {
             Some(ret) => {
-                self.type_info
-                    .record_resolved_operator_call(span, method, ResolvedOperatorKind::Call);
+                let kind = self.call_dunder_access(receiver, receiver_ty, span);
+                self.type_info.record_resolved_operator_call(span, method, kind);
                 Some(ret)
             }
             None => {
                 self.errors
                     .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
                 None
+            }
+        }
+    }
+
+    /// Apply the checked callable marker or the concrete hook's access. An open stored field with only a signature
+    /// must permit mutation because the signature alone supplies no shared invocation proof.
+    fn call_dunder_access(&mut self, receiver: &Spanned<Expr>, ty: &ResolvedType, span: Span) -> ResolvedOperatorKind {
+        let marker = self
+            .generic_placeholder_name(ty)
+            .and_then(|name| self.innermost_type_param_bounds(name))
+            .into_iter()
+            .flatten()
+            .filter_map(|bound| {
+                callable_receiver(&bound.name).or_else(|| CallableReceiver::from_requirement(&bound.name))
+            })
+            .min();
+        let access = marker.unwrap_or_else(|| {
+            use crate::typechecker::receiver_change::ReceiverChange;
+            let mut place = receiver;
+            while let Expr::Paren(inner) = &place.node {
+                place = inner;
+            }
+            if (matches!(place.node, Expr::Field(..)) && self.is_generic_placeholder_type(ty))
+                || self.method_receiver_change(ty, callables::METHOD_NAME, span) == ReceiverChange::Changes
+            {
+                CallableReceiver::Mutable
+            } else {
+                CallableReceiver::Shared
+            }
+        });
+        match access {
+            CallableReceiver::Shared => ResolvedOperatorKind::Call,
+            CallableReceiver::Consuming => {
+                self.note_native_borrow_body();
+                ResolvedOperatorKind::ConsumingCall
+            }
+            CallableReceiver::Mutable => {
+                self.refuse_write_through_read_only_binding(receiver, span);
+                self.note_mut_param_write(receiver);
+                if let Some(place) = Self::self_rooted_place(receiver) {
+                    self.reject_write_through_immutable_self(
+                        &place,
+                        errors::SelfMutation::MutatingCall {
+                            callee: callables::METHOD_NAME,
+                        },
+                        span,
+                    );
+                }
+                ResolvedOperatorKind::MutableCall
             }
         }
     }
@@ -637,3 +692,7 @@ impl TypeChecker {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "truth_values_tests.rs"]
+mod truth_values_tests;

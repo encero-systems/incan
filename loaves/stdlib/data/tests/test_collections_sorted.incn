@@ -1,0 +1,190 @@
+"""Check SortedDict and SortedSet search, bulk construction and ranges through the public collections facade."""
+
+from rust::std::vec import Vec
+from std.collections import SortedDict, SortedSet
+from std.derives.comparison import Ord
+
+const SPARE_ROOM: int = 64
+
+
+@derive(Clone)
+model Tagged with Ord:
+    """Compare by key alone while keeping the tag that shows which of several equal values a collection kept."""
+
+    pub key: int
+    pub tag: int
+
+    def __eq__(self, other: Self) -> bool:
+        """Treat values with the same key as equal."""
+        return self.key == other.key
+
+    def __lt__(self, other: Self) -> bool:
+        """Order values by key alone."""
+        return self.key < other.key
+
+    def __le__(self, other: Self) -> bool:
+        """Include equal keys in ascending order."""
+        return self.key <= other.key
+
+    def __gt__(self, other: Self) -> bool:
+        """Order values by descending key."""
+        return self.key > other.key
+
+    def __ge__(self, other: Self) -> bool:
+        """Include equal keys in descending order."""
+        return self.key >= other.key
+
+
+@derive(Clone)
+model Spare:
+    """A value whose list has spare room, which a copy of the list does not keep."""
+
+    pub items: list[int]
+
+
+def spare(items: list[int]) -> Spare:
+    """Return a value holding `items` in a list with room for `SPARE_ROOM` more."""
+    mut held: list[int] = []
+    held.reserve(SPARE_ROOM)
+    held.extend(items)
+    return Spare(items=held)
+
+
+def is_moved(value: Borrowed[Spare]) -> bool:
+    """Return whether `value` still holds the list `spare()` made rather than a copy of it."""
+    native: Borrowed[Vec[int]] = value.items
+    return int(native.capacity()) >= SPARE_ROOM
+
+
+def scrambled(count: int, distinct: int) -> list[int]:
+    """Return `count` keys in a scattered order, with each of `distinct` keys repeated about equally often."""
+    return [(index * 7919) % distinct for index in range(count)]
+
+
+def test_sorted_bulk_construction_keeps_the_documented_duplicate() -> None:
+    """A later pair replaces an earlier equal key; a set keeps the first of several equal values."""
+    keys = scrambled(5000, 1000)
+    pairs = [(Tagged(key=key, tag=index), index) for index, key in enumerate(keys)]
+    table: SortedDict[Tagged, int] = SortedDict.from_items(pairs)
+    assert len(table) == 1000
+    assert [key.key for key in table.keys()] == [key for key in range(1000)]
+    mut last: list[int] = list.repeat(-1, 1000)
+    mut first: list[int] = list.repeat(-1, 1000)
+    for index, key in enumerate(keys):
+        last[key] = index
+        if first[key] < 0:
+            first[key] = index
+    assert [key.tag for key in table.keys()] == last
+    assert table.values() == last
+    values = SortedSet[Tagged].from_iter([Tagged(key=key, tag=index) for index, key in enumerate(keys)])
+    assert [value.tag for value in values.to_list()] == first
+    assert SortedSet[int].from_iter([]).to_list() == []
+    empty: SortedDict[int, int] = SortedDict.from_items([])
+    assert empty.items() == []
+
+
+def test_sorted_dict_matches_a_model_under_updates() -> None:
+    """Interleave inserts, replacements and removals and compare every view with a model indexed by key."""
+    mut table = SortedDict[int, str]()
+    mut mirror: list[Option[str]] = list.repeat(None, 211)
+    for step in range(3000):
+        key = (step * 37) % 211
+        if step % 4 != 3:
+            table[key] = f"v{step}"
+            mirror[key] = Some(f"v{step}")
+            continue
+        match mirror[key]:
+            Some(value) =>
+                assert table.remove(key) == value
+                mirror[key] = None
+            None => assert key not in table
+    present = [key for key in range(211) if mirror[key] != None]
+    assert table.keys() == present
+    assert [Some(value) for value in table.values()] == [mirror[key] for key in present]
+    for key in range(-1, 213):
+        expected = stored_at(mirror, key)
+        assert table.get(key) == expected
+        assert (key in table) == (expected != None)
+        if key in table:
+            assert table.index_of(key) == present.index(key)
+        else:
+            assert table.index_of(key) == -1
+
+
+def stored_at(mirror: list[Option[str]], key: int) -> Option[str]:
+    """Return the mirror's value for `key`, or None for a key outside the mirror."""
+    if key < 0 or key >= len(mirror):
+        return None
+    return mirror[key]
+
+
+def remove_absent() -> None:
+    """Remove a key between two stored keys."""
+    mut table: SortedDict[int, str] = SortedDict.from_items([(1, "one"), (3, "three")])
+    table.remove(2)
+
+
+def test_sorted_dict_refuses_absent_keys() -> None:
+    """Removing or indexing a key that falls between stored keys raises `KeyError`."""
+    assert remove_absent() raises KeyError
+    assert read_absent() raises KeyError
+
+
+def read_absent() -> None:
+    """Index a key past the last stored key."""
+    table: SortedDict[int, str] = SortedDict.from_items([(1, "one"), (3, "three")])
+    _ = table[4]
+
+
+def test_sorted_dict_remove_moves_the_stored_value_out() -> None:
+    """`remove()` returns the value the dict stored rather than a copy, and the other keys keep their values."""
+    mut table = SortedDict[int, Spare]()
+    table.set(3, spare([3, 4]))
+    table.set(1, spare([1]))
+    table.set(2, spare([2]))
+    removed = table.remove(2)
+    assert removed.items == [2]
+    assert is_moved(removed)
+    assert table.keys() == [1, 3]
+    assert [value.items for value in table.values()] == [[1], [3, 4]]
+
+
+def test_sorted_ranges_are_half_open() -> None:
+    """Ranges include the start, exclude the end, and are empty when the end does not follow the start."""
+    table: SortedDict[int, int] = SortedDict.from_items([(key * 2, key) for key in range(50)])
+    assert table.range_keys(10, 20) == [10, 12, 14, 16, 18]
+    assert table.range_keys(11, 21) == [12, 14, 16, 18, 20]
+    assert table.range_items(96, 1000) == [(96, 48), (98, 49)]
+    assert table.range_keys(-10, 1) == [0]
+    assert table.range_keys(20, 20) == []
+    assert table.range_keys(30, 10) == []
+    assert table.range_items(1000, 2000) == []
+    values = SortedSet[int].from_iter([key * 3 for key in range(40)])
+    assert values.range(9, 19) == [9, 12, 15, 18]
+    assert values.range(19, 9) == []
+    assert values.range(-5, 0) == []
+
+
+def test_sorted_set_matches_a_model_under_updates() -> None:
+    """Add, re-add and remove values and compare membership, positions and order with a sorted model."""
+    mut values = SortedSet[int]()
+    mut mirror: list[int] = []
+    for step in range(3000):
+        value = (step * 53) % 307
+        if step % 3 == 2:
+            values.remove(value)
+            if value in mirror:
+                mirror.remove(mirror.index(value))
+        else:
+            values.add(value)
+            if value not in mirror:
+                mirror.append(value)
+    ordered = sorted(mirror)
+    assert values.to_list() == ordered
+    assert len(values) == len(ordered)
+    for value in range(-1, 309):
+        assert values.contains(value) == (value in ordered)
+        if value in ordered:
+            assert values.index_of(value) == ordered.index(value)
+        else:
+            assert values.index_of(value) == -1

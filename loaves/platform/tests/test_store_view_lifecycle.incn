@@ -1,0 +1,56 @@
+"""Verify that a view and its history keep one valid manifest selection."""
+
+from loaf.error_text import store_result
+from loaf.store import begin, commit, get, put, snapshot
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.history import set_history
+from loaf.store.history_state import HistoryPolicy
+from loaf.store.memory import root
+from loaf.store.public_views import ensure_view
+from loaf.store.view_layers import drop_compared_views, drop_views
+
+
+pub def test_setting_history_requires_a_registered_view() -> Result[None, str]:
+    """Unknown view names leave the committed manifest usable, and empty registered views can change policy."""
+    store = root()
+    empty = store_result(snapshot(store))?
+    current = store_result(commit(put(begin(empty), "key", b"value")))?
+    policy = HistoryPolicy(expire_after=None, keep_last=2)
+    match set_history(store, "unknown", policy):
+        Ok(_) => return Err("setting history accepted an unregistered view")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    reopened = store_result(snapshot(store))?
+    assert reopened.digest == current.digest
+    assert store_result(get(reopened, "key"))? == Some(b"value")
+
+    named = store_result(snapshot(store, "empty"))?
+    store_result(ensure_view(named))?
+    store_result(set_history(store, "empty", policy))?
+    updated = store_result(snapshot(store, "empty"))?
+    assert updated.index == ""
+    assert updated.histories.as_ref()["empty"].policy.keep_last == 2
+    return Ok(None)
+
+
+pub def test_dropping_an_unmanaged_view_preserves_managed_history() -> Result[None, str]:
+    """The transient-view removal route refuses a history-managed member before publishing any removals."""
+    store = root()
+    for name in ["retained", "transient"]:
+        named = store_result(snapshot(store, name))?
+        store_result(ensure_view(named))?
+    store_result(set_history(store, "retained", HistoryPolicy(expire_after=None, keep_last=1)))?
+    current = store_result(snapshot(store))?
+    match drop_views(store, {"retained", "transient"}):
+        Ok(_) => return Err("transient view cleanup accepted a view with history")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    assert store_result(snapshot(store))?.digest == current.digest
+
+    prior = store_result(snapshot(store, "transient"))?
+    next = store_result(commit(put(begin(prior), "key", b"new owner")))?
+    assert store_result(drop_compared_views(store, {"transient": prior.index}))? == 0
+    assert store_result(snapshot(store, "transient"))?.index == next.index
+    store_result(drop_views(store, {"transient"}))?
+    updated = store_result(snapshot(store))?
+    assert [entry.view for entry in updated.views.as_ref()] == ["retained"]
+    assert updated.histories.as_ref()["retained"].policy.keep_last == 1
+    return Ok(None)

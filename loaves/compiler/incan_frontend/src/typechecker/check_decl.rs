@@ -6,9 +6,8 @@ use crate::ast::{
     CallArg, CapabilityDecl, ClassDecl, ConstDecl, Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictEntry,
     EnumDecl, Expr, FieldDecl, FunctionDecl, ImportPath, InteropAdapterKind, InteropDirection, InteropEdgeDecl,
     ListEntry, Literal, MethodDecl, MethodPartialDecl, ModelDecl, NewtypeDecl, Param, ParamKind, PartialArg,
-    PartialDecl, Program, PropertyDecl, Receiver, Span, Spanned, Statement, StaticDecl, SurfaceModifier,
-    TestModuleDecl, TraitBound, TraitDecl, Type, TypeAliasDecl, TypeParam, UnaryOp, ValueEnumLiteral, ValueEnumType,
-    Visibility,
+    PartialDecl, PropertyDecl, Receiver, Span, Spanned, Statement, StaticDecl, SurfaceModifier, TestModuleDecl,
+    TraitBound, TraitDecl, Type, TypeAliasDecl, TypeParam, UnaryOp, ValueEnumLiteral, ValueEnumType, Visibility,
 };
 use crate::ast_walk::any_expr_in_body;
 use crate::diagnostics::errors::{DerivedMember, StoredTypeParamOwner};
@@ -65,8 +64,10 @@ mod interop_adapters;
 mod member_preparation;
 mod method_visibility;
 mod models;
+mod native_trait_adoptions;
 mod newtypes;
 mod registry_decorators;
+mod registry_value_types;
 mod static_type_sharing;
 mod statics_and_registries;
 mod trait_adoptions;
@@ -132,7 +133,7 @@ fn property_infos_identical(a: &PropertyInfo, b: &PropertyInfo) -> bool {
 /// Resolve the local type used for a checked function parameter.
 fn local_type_for_param(kind: ParamKind, ty: ResolvedType) -> ResolvedType {
     match kind {
-        ParamKind::Normal => ty,
+        ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => ty,
         ParamKind::RestPositional => list_ty(ty),
         ParamKind::RestKeyword => dict_ty(ResolvedType::Str, ty),
     }
@@ -183,7 +184,7 @@ pub(in crate::typechecker) struct TraitMethodEntry {
 type TraitMethodMatch = (String, Option<Vec<String>>, Vec<ResolvedType>, MethodInfo);
 
 enum AsyncFixtureYieldShape {
-    Valid { has_teardown: bool },
+    Valid,
     Missing,
     Invalid(Span),
     MissingValue(Span),
@@ -229,7 +230,7 @@ fn validate_async_fixture_yield_shape(body: &[Spanned<Statement>]) -> AsyncFixtu
         return AsyncFixtureYieldShape::MissingValue(yield_expr.span);
     }
 
-    AsyncFixtureYieldShape::Valid { has_teardown: true }
+    AsyncFixtureYieldShape::Valid
 }
 
 /// Return whether a function body contains any valued `return` statement.

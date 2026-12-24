@@ -4,8 +4,7 @@ use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BuiltinFnId, BuiltinMethodId, CallLoweringSite, CollectionTypeId,
     CompilerNodeId, DeclaredSlot, HirSourceSpan, IncanCallableParamKind, IncanPrimitiveType, IncanType, ListMethodId,
     MethodCallBinding, OptionMethodId, ResolvedType, ResultMethodId, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
-    collect, collection_method_changes_receiver, collections, fixed_elements, hir_span, parameter_types,
-    plan_declared_args,
+    collect, collection_method_changes_receiver, collections, fixed_elements, hir_span, plan_declared_args,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -34,9 +33,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         };
         let owner = super::parameter_types::retained_nominal_identity(&owner_name, self.type_info)?;
-        self.local_nominal_declarations
-            .values()
-            .find(|declaration| &declaration.canonical == owner && declaration.type_parameters.is_empty())?;
+        self.declarations
+            .nominal(owner)
+            .filter(|declaration| declaration.type_parameters.is_empty())?;
         let selected = collect::checked_slot_method_name(self.type_info, owner, name);
         let mut candidates = self
             .local_receiver_methods
@@ -74,6 +73,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(value) = self.lower_signature_reflection(span, scope, out) {
+            return value;
+        }
         let call = CallLoweringSite {
             type_args,
             args,
@@ -81,6 +83,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             scope,
             hir_span: hir_span(span),
         };
+        if self
+            .type_info
+            .expressions
+            .bound_method_values
+            .get(&span)
+            .is_some_and(|selected| selected.undecorated.is_some())
+        {
+            let callee = ast::Spanned::new(ast::Expr::Field(Box::new(recv.clone()), name.to_owned()), span);
+            if let Some(bir::Operand::Place(bound)) =
+                self.lower_bound_method_value(&callee, recv, scope, call.hir_span, out)
+                && let Some(local) = bound.place.local_id()
+            {
+                return self.lower_local_callable_value(&callee, name, local, &call, out);
+            }
+            return self.unsupported_operand(
+                "decorated method read without local callable storage".into(),
+                scope,
+                call.hir_span,
+                out,
+            );
+        }
         if self.is_scalar_copy_clone(recv, name, type_args, args) {
             return self.lower_expr_to_operand(recv, scope, out);
         }
@@ -606,7 +629,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         let (type_args, args, span, scope, hir_span_value) =
             (call.type_args, call.args, call.span, call.scope, call.hir_span);
-        let IncanType::Function { params, .. } = &ty else {
+        let IncanType::Function { params, .. } = ty.callable_view_signature() else {
             return self.unsupported_operand(
                 "callable expression without a checked function signature".to_string(),
                 scope,
@@ -633,7 +656,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
         let planned = match plan_declared_args("callable expression", &slots, args) {
             Ok(planned) => planned,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),
@@ -855,37 +878,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Return the helper operation selected by a checked string-method call, or a source-span-preserving refusal.
     ///
-    /// Body IR only maps the retained [`StringMethodId`](incan_lang::lang::surface::string_methods::StringMethodId)
-    /// to a [`bir::HelperOp`]. The source registry is consulted solely to validate that an admitted spelling still
-    /// agrees with the checked identity, so a missing or corrupted fact cannot turn a raw method name into runtime
-    /// dispatch.
+    /// Body IR maps the retained identity to a [`bir::HelperOp`] and checks its receiver. A shared text reference
+    /// uses the same helper and retains its reference operand so the call reads the original storage.
     pub(super) fn checked_string_helper_for_method_call(
         &self,
         receiver: &ast::Spanned<ast::Expr>,
         span: ast::Span,
     ) -> Result<Option<bir::HelperOp>, String> {
-        let checked = match self.type_info.resolved_builtin_method_call(span) {
-            Some(BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method)) => Some(method),
-            _ => None,
+        let Some(BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method)) =
+            self.type_info.resolved_builtin_method_call(span)
+        else {
+            return Ok(None);
         };
-        let string_receiver = matches!(
-            self.resolve_ty(receiver.span),
-            IncanType::Primitive(IncanPrimitiveType::Str | IncanPrimitiveType::FrozenStr)
-        );
+        let receiver = self.resolve_ty(receiver.span);
+        let string_receiver = match &receiver {
+            IncanType::Ref(referent) => matches!(referent.as_ref(), IncanType::Primitive(IncanPrimitiveType::Str)),
+            IncanType::Primitive(IncanPrimitiveType::Str | IncanPrimitiveType::FrozenStr) => true,
+            _ => false,
+        };
         if !string_receiver {
-            return match checked {
-                Some(_) => Err("checked string helper identity has a non-string receiver".to_string()),
-                None => Ok(None),
-            };
+            return Err("checked string helper identity has a non-string receiver".to_string());
         }
-        match checked {
-            Some(method) => {
-                let Some(helper) = bir::HelperOp::for_selected_string_method(method) else {
-                    return Ok(None);
-                };
-                Ok(Some(helper))
-            }
-            None => Ok(None),
-        }
+        Ok(bir::HelperOp::for_selected_string_method(method))
     }
 }

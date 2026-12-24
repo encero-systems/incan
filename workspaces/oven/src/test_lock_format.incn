@@ -3,6 +3,7 @@
 from rust::std::fs import OpenOptions, metadata
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
+from rust::incan_loaf_names import artifact_stem
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -164,11 +165,20 @@ pub def test_graph_identity_ignores_table_and_edge_order() -> Result[None, str]:
 
 pub def test_two_versions_of_one_loaf_remain_distinct() -> Result[None, str]:
     """Exact edge versions and compiled entries distinguish two compatibility classes with one Loaf name."""
-    lock = example_lock()?
+    mut lock = example_lock()?
     matches = [entry for entry in lock.loaves if entry.name == "crates-io/getrandom"]
     assert len(matches) == 2
     assert sorted([entry.version for entry in matches]) == ["0.2.17", "0.3.4"]
     assert graph_identity(lock)? == lock.graph
+    original_stamp = lock.toolchain.identity.clone()
+    lock.toolchain.identity = "different-build"
+    assert graph_identity(lock)? != lock.graph, "the full closure omitted the compiler stamp"
+    lock.toolchain.identity = original_stamp
+    assert graph_identity(lock)? == lock.graph
+    # Hold the compiler stamp fixed and change only the selected producer and the exact edge to it.
+    lock.loaves[0].dependencies[2].entry = "replacement"
+    lock.loaves[3].entry = "replacement"
+    assert graph_identity(lock)? != lock.graph, "the exact producer identity was discarded"
     return Ok(None)
 
 
@@ -382,6 +392,35 @@ pub def test_a_changed_static_archive_is_refused_by_a_locked_build() -> Result[N
     return Ok(None)
 
 
+pub def test_a_selected_clove_compile_predicate_is_locked() -> Result[None, str]:
+    """Lock the selected Clove compile entries and refuse a locked change to that selection (#4582)."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("app")
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
+    target = target_triple()
+    vendor = target.split("-")[1]
+    predicate = f'cfg(target_vendor = "{vendor}")'
+    mut manifest = '[project]\nname = "app"\nversion = "0.1.0"\n\n[c]\nlibrary = "app"\n'
+    manifest += 'public-headers = ["shim.h"]\n\n[[c.compile]]\nsources = ["shim.c"]\n'
+    manifest += f"target = '{predicate}'\n\n[[c.compile]]\nsources = [\"other.c\"]\ntarget = 'cfg(any())'\n"
+    path = root.joinpath("loaf.toml")
+    write(path, manifest)?
+    write(root.joinpath("shim.h"), "int shim(void);\n")?
+    write(root.joinpath("shim.c"), "int shim(void) { return 1; }\n")?
+    write(root.joinpath("other.c"), "int shim(void) { return 2; }\n")?
+    _ = lock_project(LockCommand(path=root.0))?
+    locked = read_lock(root.joinpath("oven.lock"))?
+    assert locked.loaves[0].features[0].target == target
+    assert locked.loaves[0].features[0].predicates == [predicate], "the selected compile predicate was omitted"
+    _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    write(path, manifest.replace(predicate, "cfg(any())"))?
+    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
+        Ok(_) => return Err("locked mode accepted a different set of Clove compile entries")
+        Err(message) => assert "would change" in message, message
+    return Ok(None)
+
+
 pub def test_a_loaf_name_with_a_capital_letter_is_refused_not_folded() -> Result[None, str]:
     """
     RFC 125: a Loaf name has no capital letter, and Oven refuses one rather than fold its case. A lock whose graph
@@ -508,10 +547,10 @@ pub def test_a_fresh_lock_records_the_declaration_selected_compiled_edge() -> Re
 
 def verify_installed_standard_registry_lock() -> Result[None, str]:
     """Prepare and lock a standard source fixture using the registry artifact its installed provider records."""
-    package = "incan_stdlib_primitives"
+    package = "std/primitives"
     loaf = "crates-io/tempfile"
     directory = standard_artifact_dir(package, "release")?
-    closure = directory.joinpath(f"{package}.native.json")
+    closure = directory.joinpath(f"{artifact_stem(package)}.native.json")
     toolchain = load_toolchain()?
     registry = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
     entries = {unit.artifact: unit.entry for unit in registry.units if unit.loaf == loaf}

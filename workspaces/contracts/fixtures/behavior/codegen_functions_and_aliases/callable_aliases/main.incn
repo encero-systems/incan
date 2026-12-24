@@ -1,4 +1,4 @@
-# behavior: Callable aliases, stored and mixed-mode inputs, defaults, partials, and capture snapshots (#2831, #3895).
+# behavior: Callable aliases, stored and mixed-mode inputs, defaults, partials, capture snapshots, and decoder error mapping (#2831, #3895).
 # expect-stdout:
 #  10
 #  5
@@ -34,6 +34,10 @@
 #  flavor
 #  count
 #  positive
+#  unconstrained
+#  int charge
+#  positive charge
+#  5
 #  user id
 #  trait
 #  trait token

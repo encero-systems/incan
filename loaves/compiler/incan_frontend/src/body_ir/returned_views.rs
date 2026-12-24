@@ -242,7 +242,7 @@ impl BodyBuilder<'_, '_> {
                 .expressions
                 .expression_type_identities
                 .get(&span)
-                .cloned()
+                .map(|identities| identities.to_map())
                 .unwrap_or_default(),
             carried,
         );

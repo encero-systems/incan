@@ -137,7 +137,8 @@ pub(crate) fn innermost_type_node_at_offset(ty: &Spanned<Type>, offset: usize) -
             }
             Some(ty)
         }
-        Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+        Type::SignatureParameter(parameter) => innermost_type_node_at_offset(&parameter.ty, offset).or(Some(ty)),
+        Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
             innermost_call_site_type_in_type(inner, offset).or(Some(ty))
         }
         Type::Qualified(_)
@@ -362,7 +363,7 @@ fn call_site_type_in_stmt(stmt: &Statement, offset: usize) -> Option<&Spanned<Ty
             .or_else(|| call_site_types_in_stmts(&i.then_body, offset))
             .or_else(|| {
                 i.elif_branches.iter().find_map(|(c, b)| {
-                    call_site_type_in_expr(c, offset).or_else(|| call_site_types_in_stmts(b, offset))
+                    call_site_type_in_condition(c, offset).or_else(|| call_site_types_in_stmts(b, offset))
                 })
             })
             .or_else(|| i.else_body.as_ref().and_then(|b| call_site_types_in_stmts(b, offset))),

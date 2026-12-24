@@ -53,7 +53,7 @@ pub(super) fn emit_contract_model_command_payload(
     path: &Path,
     model: &str,
     format: ContractModelCommandFormat,
-    profile: &str,
+    overlay: &engine_overlay::OverlaySession,
 ) -> std::result::Result<serde_json::Value, String> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -62,7 +62,7 @@ pub(super) fn emit_contract_model_command_payload(
             .map_err(|error| format!("failed to determine current directory: {error}"))?
             .join(path)
     };
-    let answer = engine_overlay::model(&absolute, model, format.as_str(), profile)?;
+    let answer = overlay.model(&absolute, model, format.as_str())?;
     model_payload(&answer, format)
 }
 

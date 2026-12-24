@@ -4,8 +4,8 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from build_toolchain_pin import PIN_FILE, BuildToolchainPin
-from check_support import io_result, json_result, make_directory, repository_root, write
-from release_helpers import command_text
+from check_support import io_result, json_result, make_directory, repository_from_working_directory, write
+from release_git import command_text
 from release_pin import (
     bundle_inputs,
     changed_toolchain_sources,
@@ -106,7 +106,7 @@ def test_toolchain_source_is_what_the_release_builds_or_packs_into_a_bundle() ->
     for path in ["workbench/a", ".agents/skills/a.md", "Makefile", "README.md", "loaves", "loaves-old/a.incn"]:
         assert not toolchain_source(path, programs), path
     # 1. The inputs are files of this checkout.
-    root = repository_root()?
+    root = repository_from_working_directory()?
     for path in bundle_inputs():
         assert root.joinpath(path).is_file(), path
     return Ok(None)

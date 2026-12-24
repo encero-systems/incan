@@ -8,8 +8,8 @@ from std.json import JsonValue
 from compiler_graph_records import (
     KEY_FAMILY_FIELD, KEY_IDENTITY_FIELD, OUTPUT_FAMILY_FIELD, OUTPUT_IDENTITY_FIELD, OUTPUT_SCHEMA_FIELD,
 )
-from engine_protocol_fixtures import stop_engine
 from files import make_directory, parse_json, write
+from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from json_fields import required_int, required_items, required_text
@@ -29,7 +29,7 @@ pub def test_only_current_import_reach_selects_namespace_and_plan_modules() -> R
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     exercised = measure_reach(binary, project, store)
     if store.joinpath("CURRENT").is_file():
-        stop_engine(store, binary)?
+        stop_example_engine(binary, store)?
     return exercised
 
 

@@ -1,7 +1,87 @@
 """The options of `scripts/verify_installation.incn`, which verifies a toolchain that is already installed."""
 
+from std.environ import get_or
 from std.fs import Path
+from std.toml import TomlValue
+from check_support import read
 from release_support import positive
+
+
+pub const RETIRE_BUILDER_BAKERY: str = "INCAN_RELEASE_RETIRE_BUILDER_BAKERY"
+pub const RETAIN_VERIFICATION_BAKERY: str = "INCAN_RELEASE_RETAIN_VERIFICATION_BAKERY"
+pub const RECLAIM_VERIFICATION_WORK: str = "INCAN_RELEASE_RECLAIM_VERIFICATION_WORK"
+pub const TEST_DEPENDENCY_VIEW_PROJECT: str = "OVEN_TEST_DEPENDENCY_VIEW_PROJECT"
+# The manifest tables whose path dependencies a Loaf's own tests compile.
+const TEST_DEPENDENCY_TABLES: FrozenList[str] = ["dependencies", "envs.test.dependencies"]
+
+
+pub def loaf_test_environment(shared: Dict[str, str], root: Path, loaf: Path) -> Dict[str, str]:
+    """
+    The environment one Loaf's own tests run with: the step's shared selections, and the checkout's `loaves/stdlib`
+    root for a Loaf that is a standard Loaf of the checkout or reaches one.
+
+    A standard Loaf claims the `std` scope, which a compiler admits only under the selected standard library. So the
+    checkout's root is selected for a Loaf inside that tree, at any depth, and for a Loaf whose own manifest names a
+    path dependency, ordinary or test, that resolves inside it. Every other Loaf, and Oven's own sources, keep the
+    step's selection. A manifest that cannot be read or parsed names no dependency here; the test command reports it.
+    """
+    stdlib = root.joinpath("loaves/stdlib").0
+    if inside(loaf.0, stdlib) or reaches(loaf, stdlib):
+        return standard_library_environment(shared, root)
+    return shared.clone()
+
+
+pub def standard_library_environment(shared: Dict[str, str], root: Path) -> Dict[str, str]:
+    """The step's shared selections with the checkout's `loaves/stdlib` as the selected standard library."""
+    mut environment = shared.clone()
+    environment["INCAN_STDLIB"] = root.joinpath("loaves/stdlib").0
+    return environment
+
+
+def inside(path: str, directory: str) -> bool:
+    """Whether a path lies inside a directory, at any depth."""
+    return path.startswith(directory + "/")
+
+
+def reaches(loaf: Path, directory: str) -> bool:
+    """Whether a Loaf's manifest names a path dependency, ordinary or test, that resolves inside a directory."""
+    text = match read(loaf.joinpath("loaf.toml")):
+        Ok(contents) => contents
+        Err(_) => return false
+    manifest = match TomlValue.parse(text):
+        Ok(document) => document
+        Err(_) => return false
+    for table in TEST_DEPENDENCY_TABLES:
+        match manifest.get_value(table).and_then((value) => value.as_table()):
+            Ok(entries) =>
+                for entry in entries.values():
+                    match entry.get_optional[str]("path"):
+                        Ok(Some(path)) =>
+                            if inside(normalized(loaf.0, path), directory):
+                                return true
+                        _ => pass
+            Err(_) => pass
+    return false
+
+
+def normalized(base: str, path: str) -> str:
+    """A path relative to `base`, or absolute, as an absolute path with its `.` and `..` segments folded away."""
+    mut parts: list[str] = []
+    mut segments = path.split("/")
+    if not path.startswith("/"):
+        segments = base.split("/") + segments
+    for part in segments:
+        if part == "..":
+            if len(parts) > 0:
+                _ = parts.pop()
+        elif part != "." and part != "":
+            parts.append(part)
+    return "/" + "/".join(parts)
+
+
+pub def disposable_verification_views() -> bool:
+    """Select read-only dependency placement only in verification work the release owns and will reclaim."""
+    return get_or(str(RECLAIM_VERIFICATION_WORK), "") == "1"
 
 
 pub model VerificationOptions:

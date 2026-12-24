@@ -19,8 +19,8 @@ pub use decls::{
     DecoratorArgValue, EnumDecl, EnumVariantAliasDecl, FieldDecl, FieldMetadata, FunctionDecl, InteropAdapterKind,
     InteropDirection, InteropEdgeDecl, LifecycleMetadata, MadePrivateMetadata, MethodAliasDecl, MethodDecl,
     MethodPartialDecl, ModelDecl, NewtypeDecl, Param, ParamKind, PartialDecl, PropertyDecl, RebindingDecl, Receiver,
-    ResultSource, SurfaceModifier, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl, TypeParam, ValueEnumLiteral,
-    ValueEnumType, VariantDecl,
+    RenameMetadata, ResultSource, SurfaceModifier, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl, TypeParam,
+    ValueEnumLiteral, ValueEnumType, VariantDecl,
 };
 pub use exprs::{
     BinaryOp, CallArg, ComprehensionClause, DecimalLiteral, DictComp, DictEntry, EmbeddedAttr, EmbeddedDeclaration,
@@ -36,5 +36,5 @@ pub use stmts::{
     SurfaceStmtPayload, TupleAssignStmt, TupleUnpackStmt, UnsafeStmt, VocabBlockStmt, VocabExpressionItemModifierStmt,
     VocabExpressionItemStmt, VocabKeywordBinding, VocabSignatureHead, WhileStmt,
 };
-pub use types::{Type, TypeConstraint, TypeConstraintKey};
+pub use types::{SignatureParameter, Type, TypeConstraint, TypeConstraintKey};
 pub use visitor::Visitor;

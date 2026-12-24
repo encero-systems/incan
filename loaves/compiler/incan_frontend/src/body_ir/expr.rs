@@ -6,7 +6,7 @@ use super::{
     BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir,
     collect, hir_span, lower_unary_op, parameter_types, registry_effects,
 };
-use crate::typechecker::CheckedCallTarget;
+use crate::typechecker::{CheckedCallTarget, TypeChecker};
 use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolNamespace;
@@ -58,7 +58,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         };
         let owner = parameter_types::retained_nominal_identity(owner, self.type_info)?;
-        let declaration = self.local_nominal_declarations.get(&owner.render_compact())?;
+        let declaration = self.declarations.published_nominal(owner)?;
         if !declaration.type_parameters.is_empty() || declaration.type_parameter_count != 0 {
             return None;
         }
@@ -69,7 +69,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         declaration.field_types.get(slot).cloned()
     }
 
-    /// Retain the checker's constant tuple index, including negative literals, before flattening ordinary expressions.
+    /// Name a tuple's element by its position from the front, however the checked constant index is written. An index
+    /// outside the tuple, which checking has reported, keeps its written number.
     /// Other indexes capture checked scalar projections and owned text when evaluated, keeping a deferred receiver's
     /// key alive across its later call arguments without changing the key's ownership decision.
     fn lower_checked_index_operand(
@@ -79,10 +80,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        if tuple_type_elements(&self.resolve_ty(base.span)).is_some()
-            && let Some(value) = crate::typechecker::TypeChecker::constant_tuple_index(index)
+        if let Some(elements) = tuple_type_elements(&self.resolve_ty(base.span))
+            && let Some(written) = TypeChecker::constant_tuple_index(index)
         {
-            return bir::Operand::Constant(bir::Constant::Int(value));
+            let position = TypeChecker::tuple_position(written, elements.len())
+                .and_then(|position| i64::try_from(position).ok())
+                .unwrap_or(written);
+            return bir::Operand::Constant(bir::Constant::Int(position));
         }
         let value = self.lower_expr_to_operand(index, scope, out);
         self.retain_evaluated_value_read(index, value, scope, out)
@@ -150,7 +154,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && let Some(returned) = self
                 .type_info
                 .resolved_identity(base.span)
-                .and_then(|method| self.published_newtype_returns.get(method))
+                .and_then(|method| self.declarations.newtype_return(method))
         {
             let identity = self.published_newtype_field_owner(owner, returned.as_ref()).cloned();
             return bir::PlaceElem::field(name, identity);
@@ -196,11 +200,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     fn published_newtype_field_owner<'declaration>(
         &'declaration self,
         owner: &str,
-        returned: Option<&collect::PublishedNewtypeReturn>,
+        returned: Option<&collect::PublishedNewtypeReturn<'_>>,
     ) -> Option<&'declaration CanonicalSymbolId> {
         let returned = returned?;
         let canonical = &returned.declaration.canonical;
-        let IncanType::Named(returned_name) = &returned.ty else {
+        let IncanType::Named(returned_name) = returned.ty else {
             return None;
         };
         let carrier = bir::nominal_carrier_key(canonical);
@@ -218,8 +222,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 return None;
             }
         }
-        let declaration = self.local_nominal_declarations.get(&canonical.render_compact())?;
-        (declaration == &returned.declaration).then_some(&declaration.canonical)
+        let declaration = self.declarations.published_nominal(canonical)?;
+        (declaration == returned.declaration).then_some(&declaration.canonical)
     }
 
     /// Compiler-provided metadata results have a checked native owner without requiring a lexical import. Select a
@@ -229,11 +233,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let IncanType::Named(owner_name) = ty else {
             return None;
         };
-        let declaration = self.local_nominal_declarations.values().find(|declaration| {
-            declaration.name == *owner_name
-                && !declaration.native_item.is_empty()
-                && bir::native_nominal_item(&declaration.canonical).as_deref() == Some(declaration.native_item.as_str())
-        })?;
+        let declaration = self.declarations.native_nominal(owner_name)?;
         for owner in self
             .type_info
             .declarations
@@ -259,7 +259,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             _ => return None,
         };
         let owner = self.type_info.declarations.named_type_identities.get(owner_name)?;
-        let declaration = self.local_nominal_declarations.get(&owner.render_compact())?;
+        let declaration = self.declarations.published_nominal(owner)?;
         let slot = declaration.fields.iter().position(|field| field == name)?;
         declaration.field_identities.get(slot).cloned()
     }
@@ -277,7 +277,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         }
         let float = IncanType::Primitive(IncanPrimitiveType::Float);
-        if let Some(value) = self.published_constants.get(&global.identity) {
+        if let Some(value) = self.declarations.constant(&global.identity) {
             return Some(match value {
                 bir::Constant::Int(number) if *ty == float => bir::Constant::Float(number.to_string()),
                 value => value.clone(),
@@ -349,6 +349,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         self.retain_result_scalar_context(expr);
         let span = hir_span(expr.span);
+        if let Some(projection) = self.stored_callable_projection(expr.span) {
+            let value = self.lower_expression_form(expr, scope, span, out);
+            return self.lower_projected_stored_callable(projection, value, scope, span, out);
+        }
         if let Some((actual, expected)) = self.type_info.held_callable_conversion(expr) {
             let actual = self.checked_type(actual);
             let destination = self
@@ -557,6 +561,29 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.source_place_operand(place, &ty, span)
     }
 
+    /// The declaration name of a function read by a name that settles it: a generic function with no instantiation,
+    /// which has no function pointer to look its name up by, or an alias or import rename of a function. Either way
+    /// its `__name__` is its declaration's name, never the spelling that reached it (RFC 107).
+    fn declared_function_name(&self, base: &ast::Spanned<ast::Expr>) -> Option<String> {
+        let mut receiver = base;
+        while let ast::Expr::Paren(inner) = &receiver.node {
+            receiver = inner;
+        }
+        let ast::Expr::Ident(name) = &receiver.node else {
+            return None;
+        };
+        if self.bindings.contains_key(name) {
+            return None;
+        }
+        let identity = self.type_info.resolved_identity(receiver.span)?;
+        if identity.kind != SemanticSourceTargetKind::Function {
+            return None;
+        }
+        let renamed = identity.declaration_name != *name;
+        let open = incan_semantics_core::substitute_type_parameters(&self.resolve_ty(receiver.span), &[], &[]).is_err();
+        (renamed || open).then(|| identity.declaration_name.to_string())
+    }
+
     /// Lower a field's checked callable, property, enum, module or projected value before retaining ownership facts.
     fn lower_field_value(
         &mut self,
@@ -571,12 +598,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let ty = self.resolve_ty(expr.span);
             return self.source_place_operand(place, &ty, span);
         }
+        if let Some(value) = self.lower_bound_method_value(expr, base, scope, span, out) {
+            return value;
+        }
         if self
             .type_info
             .expressions
             .body_ir_callable_name_reads
             .contains(&expr.span)
         {
+            if let Some(declaration) = self.declared_function_name(base) {
+                return bir::Operand::Constant(bir::Constant::Str(declaration));
+            }
             let value = self.lower_expr_to_operand(base, scope, out);
             return self.push_call_temp(
                 bir::Callee::Helper(bir::HelperOp::CallableName),
@@ -585,6 +618,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 scope,
                 span,
                 false,
+                out,
+            );
+        }
+        if name == "__name__" && matches!(self.resolve_ty(base.span), IncanType::TypeVar(_)) {
+            return self.unsupported_operand(
+                "reflection `__name__` requires a declared trait method supplying the source declaration name"
+                    .to_owned(),
+                scope,
+                span,
                 out,
             );
         }
@@ -641,7 +683,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.source_place_operand(place, &ty, span)
     }
 
-    /// Materialize an already selected function item as a capture-free partial and retain its callable storage.
+    /// Materialize a selected function item. A checked erased view with a different slot layout receives a
+    /// forwarding closure instead of treating the item's declaration order as its caller order.
     fn lower_function_item_value(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,
@@ -653,6 +696,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             type_args: Vec::new(),
             args: Vec::new(),
         };
+        if let Some(value) = self.lower_projected_function_item(&partial, scope, out) {
+            return value;
+        }
         let value = self.lower_partial(&partial, expr.span, scope, out);
         self.retain_function_item(out);
         value
@@ -674,7 +720,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Lower an expression used where a place is needed: a method receiver, or the base of a field or index projection.
     /// Names, fields and indexing lower to places; constants, property reads, enum variants and other values are
-    /// materialized into a fresh temporary.
+    /// materialized into a fresh temporary. A slice produces an independent collection, so its value is stored before
+    /// a subsequent projection or loan; it must not become a path that mutates the original collection.
     pub(super) fn lower_expr_to_place(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,
@@ -780,6 +827,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 place
             }
             ast::Expr::Paren(inner) => self.lower_expr_to_place(inner, scope, out),
+            ast::Expr::Slice(..) => {
+                let operand = self.lower_expr_to_operand(expr, scope, out);
+                let operand =
+                    self.push_assign_temp(bir::Rvalue::Use(operand), ty.clone(), scope, hir_span(expr.span), out);
+                self.materialize_operand_to_place(operand, ty, scope, hir_span(expr.span), out)
+            }
             _ => {
                 let ty = self.resolve_ty(expr.span);
                 let operand = self.lower_expr_to_operand(expr, scope, out);

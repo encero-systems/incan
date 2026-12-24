@@ -336,7 +336,7 @@ pub(crate) fn mark_types(contract: Option<&OwnershipExport>, params: &mut [super
 fn component<'a>(ty: &'a mut TypeRef, path: &[usize]) -> Option<&'a mut TypeRef> {
     // Callable mutation is parameter metadata, not an extra semantic type child.
     let ty = match ty {
-        TypeRef::MutParam { inner } => inner.as_mut(),
+        TypeRef::MutParam { inner } | TypeRef::SignatureParam { inner, .. } => inner.as_mut(),
         other => other,
     };
     let Some((&index, rest)) = path.split_first() else {
@@ -372,7 +372,7 @@ fn markers(
     path: &mut Vec<usize>,
     output: &mut Vec<(Option<usize>, Vec<usize>, OwnershipMode)>,
 ) {
-    if let TypeRef::MutParam { inner } = ty {
+    if let TypeRef::MutParam { inner } | TypeRef::SignatureParam { inner, .. } = ty {
         markers(inner, parameter, path, output);
         return;
     }
@@ -656,7 +656,7 @@ mod tests {
         };
 
         const TARGET: &str = "pub enum Notice:\n    Empty\n    One(int)\n    Three(int, int, int)\npub def view(value: Borrowed[str], marker: Owned[int] = 0) -> Borrowed[str] from value:\n    return value\n";
-        const FACADE: &str = "pub from crate.views import Notice, view as forwarded_view\n";
+        const FACADE: &str = "pub from loaf.views import Notice, view as forwarded_view\n";
 
         let target_tokens = lexer::lex(TARGET).map_err(|errors| format!("{errors:?}"))?;
         let target_program = parser::parse(&target_tokens).map_err(|errors| format!("{errors:?}"))?;
@@ -911,7 +911,7 @@ mod tests {
     /// A callable's mut marker does not shift its explicit ownership component path.
     #[test]
     fn nested_mutable_callable_modes_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "pub def accept(action: (mut Owned[str]) -> str) -> None:\n    pass\n";
+        let source = "pub def accept(action: Callable[(mut Owned[str]) -> str]) -> None:\n    pass\n";
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();

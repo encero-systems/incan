@@ -14,6 +14,10 @@ pub enum MagicMethodId {
     FieldValue,
     FieldItems,
     Slice,
+    Walk,
+    Shape,
+    Reconstruct,
+    Signature,
 }
 
 /// Metadata entry for a magic method.
@@ -93,6 +97,38 @@ pub const MAGIC_METHODS: &[MagicMethodInfo] = &[
         RFC::_000,
         Since(0, 1),
     ),
+    info(
+        MagicMethodId::Walk,
+        "__walk__",
+        &[],
+        "Visit typed stored values.",
+        "RFC 173",
+        Since(0, 6),
+    ),
+    info(
+        MagicMethodId::Shape,
+        "__shape__",
+        &[],
+        "Describe a stored type.",
+        "RFC 173",
+        Since(0, 6),
+    ),
+    info(
+        MagicMethodId::Reconstruct,
+        "__reconstruct__",
+        &[],
+        "Restore and validate stored values.",
+        "RFC 173",
+        Since(0, 6),
+    ),
+    info(
+        MagicMethodId::Signature,
+        "__signature__",
+        &[],
+        "Return the checked signature of a callable value.",
+        "RFC 128",
+        Since(0, 6),
+    ),
 ];
 
 /// Resolve a magic method name to its stable id.
@@ -129,6 +165,10 @@ pub fn info_for(id: MagicMethodId) -> MagicMethodInfo {
         MagicMethodId::FieldValue => MAGIC_METHODS[6],
         MagicMethodId::FieldItems => MAGIC_METHODS[7],
         MagicMethodId::Slice => MAGIC_METHODS[8],
+        MagicMethodId::Walk => MAGIC_METHODS[9],
+        MagicMethodId::Shape => MAGIC_METHODS[10],
+        MagicMethodId::Reconstruct => MAGIC_METHODS[11],
+        MagicMethodId::Signature => MAGIC_METHODS[12],
     }
 }
 

@@ -1,8 +1,14 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
-from files import json_text, make_directory
+from rust::std::process import Command
+from rust::incan_stdlib::testing import TestEnv
+from rust::std::str import from_utf8
+from files import json_text, make_directory, read
+from freshness_fixtures import write
 from json_fields import required_text
+from native_closure_input import NativeClosureInput, native_bindings
 from native_references import (
+    NATIVE_CLOSURE_SCHEMA,
     RUST_NATIVE_SCHEMA,
     NativeAnchors,
     anchor_arguments,
@@ -11,10 +17,80 @@ from native_references import (
     linked_trees,
     rust_native_document,
 )
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from toolchain_types import NativeCrate
+from std.environ import get_or
 from std.fs import Path
-from pub::incan_platform.error_text import io_result
+from std.testing import fixture
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store.collection import registered_readers
+from home_paths import installation_catalog, toolchain_directory
+from installation_page import begin_command, end_command
+from store_path_conversion import store_path
+from toolchain import load_toolchain_at
+
+
+@fixture(autouse=true)
+def resident_scratch() -> None:
+    """Keep the build's Bakery until every resident process can be stopped."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
+
+
+pub def test_a_native_closure_whose_registry_store_is_gone_is_rebuilt() -> Result[None, str]:
+    """
+    A source dependency's native closure keeps a valid producer entry from a removed registry generation.
+    The build sets the closure aside once and publishes the dependency with the selected registry.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    library = root.joinpath("library")
+    app = root.joinpath("app")
+    dependency = "serde = { loaf = \"crates-io/serde\", version = \"1\", features = [\"derive\"] }\n"
+    write(library.joinpath("loaf.toml"), """[project]
+name = "rebuild_dep"
+version = "0.1.0"
+[dependencies]
+""" + dependency)?
+    write(library.joinpath("src/lib.incn"), "pub def answer() -> int:\n    return 17\n")?
+    write(app.joinpath("loaf.toml"), """[project]
+name = "rebuild_app"
+version = "0.1.0"
+[project.scripts]
+main = "src/main.incn"
+[dependencies]
+rebuild_dep = { path = "../library" }
+""" + dependency)?
+    source = app.joinpath("src/main.incn")
+    write(source, "from pub::rebuild_dep import answer\n\ndef main() -> None:\n    println(answer())\n")?
+    closure = app.joinpath("target/incan/loaves/rebuild_dep/release/rebuild_dep.native.json")
+    removed = root.joinpath("toolchains/.generation-removed/registry")
+    entry = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    artifact = removed.joinpath(f"entries/{entry}/artifacts/libserde.rlib")
+    write(
+        closure,
+        f"{{\"schema\":\"{NATIVE_CLOSURE_SCHEMA}\",\"externs\":[[\"serde\",\"absolute:{artifact.0}\"]],\"search\":[]}}",
+    )?
+
+    home = Path(get_or("INCAN_HOME", ""))
+    oven = get_or("OVEN_ENGINE_BINARY", home.joinpath("bin/incan").0)
+    result = Command
+        .new(oven)
+        .args(["run", source.0, "--profile", "release"])
+        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .output()
+        .map_err((error) => str(error))?
+    diagnostics = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+    assert result.status.success(), diagnostics
+    notices = [line for line in diagnostics.split("\n") if "Setting aside stale native closure" in line]
+    assert len(notices) == 1, diagnostics
+    assert closure.0 in notices[0] and removed.joinpath("closure.json").0 in notices[0], notices[0]
+    assert str(from_utf8(result.stdout).map_err((error) => str(error))?) == "17\n"
+    rebuilt = native_bindings(closure, NativeClosureInput())?
+    serde = [path for name, path in rebuilt if name == "serde"]
+    assert len(serde) == 1 and serde[0].startswith("toolchain:registry/entries/"), read(closure)?
+    return Ok(None)
 
 
 pub def test_reference_published_in_one_home_resolves_in_another() -> Result[None, str]:
@@ -118,8 +194,26 @@ pub def test_a_compiler_home_anchors_the_installed_trees_it_links() -> Result[No
     assert search == "toolchain:native/d", search
     # 2. A reader finds it through its own toolchain directory.
     resolved = closure_reference(root, search, anchors)?
-    assert Path(resolved).resolve().map_err((error) => error.message())?.0 == installed.joinpath("native/d").0
+    assert io_result(Path(resolved).resolve())?.0 == installed.joinpath("native/d").0
     # 3. The cache's runtime is no toolchain tree.
     outside = anchored_reference(runtime.joinpath("lib").0, anchors)
     assert outside == f"absolute:{runtime.0}/lib", outside
+    return Ok(None)
+
+
+pub def test_a_completed_command_releases_its_installation_catalog_lease(mut env: TestEnv) -> Result[None, str]:
+    """A resident retains the selected installation while its command uses it and releases the hold at command end."""
+    installed = toolchain_directory()?
+    scratch = scratch_directory()?
+    # Share the installed generation but keep this command's catalog selections in the test home.
+    io_result(scratch.path().joinpath("toolchains").symlink_to(installed.parent()))?
+    env.set("INCAN_HOME", scratch.path().0)
+    store = store_path(installation_catalog()?)
+    _ = load_toolchain_at(installed)?
+    begin_command()
+    _ = load_toolchain_at(installed)?
+    active = len(store_result(registered_readers(store))?)
+    end_command()
+    assert active > 0, "installation use did not enroll a reader"
+    assert len(store_result(registered_readers(store))?) == 0, "an idle command retained an installation reader"
     return Ok(None)

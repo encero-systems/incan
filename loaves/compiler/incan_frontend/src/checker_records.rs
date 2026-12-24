@@ -6,11 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
+mod namespace_planning;
+mod namespace_planning_error;
 mod owner_records;
 
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
+pub use namespace_planning::{
+    NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
+};
+pub use namespace_planning_error::NamespacePlanningError;
 pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
@@ -22,13 +29,22 @@ pub const GRAPH_BODY_RECORD_PROFILE: &str = internal_models_native::CHECKER_PROF
 pub struct GraphBodyRecord {
     /// Stable declaration identity authenticated by the Incan checker-record codec.
     pub identity: String,
-    /// Pending local-family field primitives retained for publication through the graph authority.
-    pub local: Arc<Vec<Vec<String>>>,
-    /// Settled final-family field primitives restored through the ordinary checked-body assembly.
-    pub final_value: Arc<Vec<Vec<String>>>,
+    /// Pending local-family fields retained for publication through the graph authority.
+    pub local: Arc<internal_models_native::CheckerFields>,
+    /// Settled final-family fields restored through the ordinary checked-body assembly.
+    pub final_value: Arc<internal_models_native::CheckerFields>,
     /// Kernel-decoded source owner frame, when the graph selected a complete Body IR value with the checker
     /// pair. The checker validates its stable owner identity and declaration name before exposing it to Body IR.
     pub body_ir: Option<incan_semantics_core::executable_representation::EncodedOwnerRepresentation>,
+}
+
+/// A checked owner completed before a settled-call retry, with its fresh method membership publication rows.
+#[derive(Debug, Clone)]
+pub struct CompletedGraphBody {
+    /// The local and final checker products and the completed Body IR frame.
+    pub record: GraphBodyRecord,
+    /// The method lookups this activation actually evaluated, in sidecar order within each row.
+    pub method_reads: Vec<Vec<String>>,
 }
 
 /// The module identity is needed to select a namespace. Its checked declaration tables are only needed
@@ -60,33 +76,6 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
 
-/// The request boundary that consumes a retained declaration projection.
-#[derive(Clone, Copy, Debug)]
-pub enum NamespaceDeclarationUse {
-    /// Validate the calling contract of an inherited receiver.
-    ReceiverInheritance,
-    /// Supply the declarations reached by a rechecked source's Body IR construction.
-    SourceImports,
-}
-
-/// Independently authenticated namespace facts used before opening executable statements.
-pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
-    /// Return the exact positioned targets of this namespace that may need canonical rebinding.
-    fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
-
-    /// Decode the compact declaration inventory against the same snapshot's nominal scope references.
-    fn read_declarations(
-        &self,
-        demand: NamespaceDeclarationUse,
-    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
-
-    /// Decode the Plan roster, retaining exact executable scope and default records by reference.
-    fn read_plan_roster(&self) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
-
-    /// Lend the positioned calls and exact constructions proved by this namespace.
-    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
-}
-
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
 pub struct GraphNamespaceHeader {
@@ -94,13 +83,15 @@ pub struct GraphNamespaceHeader {
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Positioned receiver inputs this unchanged namespace contributes to the declaring compilation.
+    pub stored_callable_evidence: Arc<crate::typechecker::StoredCallableEvidence>,
     /// Ordered checker warnings of the exact positioned source this namespace represents.
     pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.
     pub interface: Arc<dyn GraphNamespaceInterface>,
     /// Exact external declarations the ordinary checker selected for executable dependency resolution.
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
-    /// Stable Body IR owner ids paired with the lowering witnesses authenticated by this namespace's cold check.
+    /// Checked executable addresses paired with the lowering witnesses authenticated by this namespace.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
     /// Independently authenticated input for replaying the source namespace's imported calls.
     pub planning: Option<Arc<dyn NamespacePlanningSource>>,
@@ -188,8 +179,9 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
 /// Immutable eager fixtures or a keyed page source shared by module checkers in one compilation session.
 #[derive(Debug, Clone, Default)]
 pub struct GraphBodyRecords {
+    signature_documentation: Arc<internal_models_native::library_fact_archive::SignatureDocumentation>,
     eager: Arc<BTreeMap<String, GraphBodyRecord>>,
-    current: Arc<BTreeMap<String, GraphBodyRecord>>,
+    current: Arc<BTreeMap<String, CompletedGraphBody>>,
     source: Option<Arc<dyn GraphBodyRecordSource>>,
     ranked_owner: Option<Arc<RankedOwner>>,
     call_reads: Arc<Mutex<BTreeMap<String, Arc<[SettledCallRead]>>>>,
@@ -229,12 +221,14 @@ pub struct CheckedOwnerRecordFields {
     pub span: crate::ast::Span,
     /// Stable declaration identity shared by the checker-record values and their eligibility decision.
     pub identity: String,
-    /// Declaration-family field primitives.
-    pub declaration: Vec<Vec<String>>,
-    /// Pending local-family field primitives.
-    pub local: Vec<Vec<String>>,
-    /// Settled final-family field primitives.
-    pub final_value: Vec<Vec<String>>,
+    /// Declaration-family fields.
+    pub declaration: internal_models_native::CheckerFields,
+    /// Pending local-family fields.
+    pub local: internal_models_native::CheckerFields,
+    /// Settled final-family fields.
+    pub final_value: internal_models_native::CheckerFields,
+    /// The invocation's witnessed native reads. These travel beside the owner rows, which retain only selectors.
+    pub rust_witnesses: BTreeMap<String, Arc<crate::loaf_index::RustLookupWitness>>,
     /// Exact overload families the checked owner enumerated before selecting its dispatch.
     pub method_lookups: Option<Vec<CheckedMethodLookup>>,
     /// Exact project and package declaration records read by this owner, derived from checked semantic facts.
@@ -306,6 +300,23 @@ pub fn record_row_artifact_field(row: &[String]) -> Option<String> {
 }
 
 impl GraphBodyRecords {
+    /// Bind the documentation read sets of namespaces the graph offered to this compilation.
+    pub fn with_signature_documentation(
+        mut self,
+        reads: internal_models_native::library_fact_archive::SignatureDocumentation,
+    ) -> Self {
+        self.signature_documentation = Arc::new(reads);
+        self
+    }
+
+    /// Retain the read set only for a namespace this activation restored without checking its source.
+    pub fn restored_signature_documentation(
+        &self,
+        source: &str,
+    ) -> Option<&BTreeSet<internal_models_native::library_fact_archive::SignatureDocumentationRead>> {
+        self.signature_documentation.get(source)
+    }
+
     /// Whether the active graph transport accepts independently addressed namespace preparation.
     pub fn publishes_namespace_planning(&self) -> bool {
         self.source
@@ -472,7 +483,8 @@ impl GraphBodyRecords {
         if !self.allows_ranked_summary(identity) {
             return Ok(None);
         }
-        let mut record = match self.current.get(identity).or_else(|| self.eager.get(identity)) {
+        let current = self.current.get(identity).map(|body| &body.record);
+        let mut record = match current.or_else(|| self.eager.get(identity)) {
             Some(record) => Some(record.clone()),
             None => match &self.source {
                 Some(source) => source.read(identity)?,
@@ -647,17 +659,17 @@ impl GraphBodyRecords {
             .collect())
     }
 
-    /// Reuse completed source work when a changed call contract requires another attempt in this same activation.
-    pub fn retain_current(&mut self, values: Vec<GraphBodyRecord>) {
+    /// Reuse completed source work and its publication evidence across a call-contract retry in this activation.
+    pub fn retain_current(&mut self, values: Vec<CompletedGraphBody>) {
         let current = Arc::make_mut(&mut self.current);
         for value in values {
-            current.insert(value.identity.clone(), value);
+            current.insert(value.record.identity.clone(), value);
         }
     }
 
-    /// The current compile checked this owner itself, even if a subsequent attempt recovered its result.
-    pub fn checked_here(&self, identity: &str) -> bool {
-        self.current.contains_key(identity)
+    /// Read the method memberships produced earlier in this activation for a completed owner.
+    pub fn current_method_reads(&self, identity: &str) -> Option<&[Vec<String>]> {
+        Some(&self.current.get(identity)?.method_reads)
     }
 
     /// Reopen exactly these readers' executable bodies. Their checked local and final products remain admissible.
@@ -693,6 +705,33 @@ impl GraphBodyRecords {
         Ok(())
     }
 
+    /// Reopen a retained namespace whose external declaration positions changed. Its individual owners are
+    /// available for normal checked reuse under the current provider instance.
+    pub fn reopen_namespace_headers(&mut self, sources: BTreeSet<String>) -> Result<(), SettledCallError> {
+        let mut added = false;
+        for source in sources {
+            let std::collections::btree_map::Entry::Vacant(slot) = self.changed_callers.entry(source.clone()) else {
+                continue;
+            };
+            let peers = BTreeSet::new();
+            if let Some(records) = &self.source {
+                records
+                    .reopen_namespace_peers(&source, &peers)
+                    .map_err(SettledCallError::Reopen)?;
+            }
+            slot.insert(peers);
+            added = true;
+        }
+        if !added {
+            return Err(SettledCallError::NoProgress);
+        }
+        self.selected_calls
+            .lock()
+            .map_err(|_| SettledCallError::ReaderLockPoisoned)?
+            .clear();
+        Ok(())
+    }
+
     /// Report whether this transport carries any graph-selected bodies.
     pub fn is_empty(&self) -> bool {
         self.eager.is_empty() && self.source.is_none()
@@ -701,13 +740,21 @@ impl GraphBodyRecords {
 
 /// Return one fixture owner's field primitives and destroy its native checker before returning. `declaration`
 /// selects the independent declaration/default writer; false selects the settled statement owner.
-pub fn fixture_record(source: &str, name: &str, declaration: bool) -> Result<Vec<Vec<String>>, RecordAdapterFault> {
+pub fn fixture_record(
+    source: &str,
+    name: &str,
+    declaration: bool,
+) -> Result<internal_models_native::CheckerFields, RecordAdapterFault> {
     crate::typechecker::body_check::records::fixture_record(source, name, declaration)
 }
 
 /// Rebind canonical primitives through a new fixture revision and compare every native field with a separate cold
 /// baseline. Returns rendered current diagnostics. This test sink is neither a production source nor a reuse counter.
-pub fn verify_fixture(source: &str, name: &str, fields: Vec<Vec<String>>) -> Result<Vec<String>, RecordAdapterFault> {
+pub fn verify_fixture(
+    source: &str,
+    name: &str,
+    fields: internal_models_native::CheckerFields,
+) -> Result<Vec<String>, RecordAdapterFault> {
     crate::typechecker::body_check::records::verify_fixture(source, name, fields)
 }
 
@@ -716,7 +763,7 @@ pub fn verify_fixture(source: &str, name: &str, fields: Vec<Vec<String>>) -> Res
 fn verify_fixture_with_loaves(
     source: &str,
     name: &str,
-    fields: Vec<Vec<String>>,
+    fields: internal_models_native::CheckerFields,
     loaves: Arc<crate::loaf_index::LoafIndex>,
     module_path: Vec<String>,
 ) -> Result<Vec<String>, RecordAdapterFault> {
@@ -731,9 +778,9 @@ fn verify_fixture_with_loaves(
 pub fn produce_local_record(
     source: &str,
     name: &str,
-    declaration: Vec<Vec<String>>,
-    environment: Vec<(String, String, Vec<Vec<String>>)>,
-) -> Result<Vec<Vec<String>>, RecordAdapterFault> {
+    declaration: internal_models_native::CheckerFields,
+    environment: Vec<(String, String, internal_models_native::CheckerFields)>,
+) -> Result<internal_models_native::CheckerFields, RecordAdapterFault> {
     crate::typechecker::body_check::records::produce_local_record(source, name, declaration, environment)
 }
 
@@ -884,8 +931,8 @@ fn collect_scalar_lookup_names(
 pub fn produce_closed_declaration(
     source: &str,
     name: &str,
-    previous: Vec<Vec<String>>,
-) -> Result<Option<Vec<Vec<String>>>, RecordAdapterFault> {
+    previous: internal_models_native::CheckerFields,
+) -> Result<Option<internal_models_native::CheckerFields>, RecordAdapterFault> {
     crate::typechecker::body_check::records::produce_closed_declaration(source, name, previous)
 }
 
@@ -897,9 +944,9 @@ pub fn produce_closed_declaration(
 pub fn produce_final_record(
     source: &str,
     name: &str,
-    local: Vec<Vec<String>>,
-    environment: Vec<(String, String, Vec<Vec<String>>)>,
-) -> Result<Vec<Vec<String>>, RecordAdapterFault> {
+    local: internal_models_native::CheckerFields,
+    environment: Vec<(String, String, internal_models_native::CheckerFields)>,
+) -> Result<internal_models_native::CheckerFields, RecordAdapterFault> {
     crate::typechecker::body_check::records::produce_final_record(source, name, local, environment)
 }
 
@@ -990,8 +1037,8 @@ fn checked_graph_callable_outputs(
         module_path,
         owners.into_iter().filter(|(_, span, _)| {
             demanded.is_none_or(|identity| {
-                crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, program, *span)
-                    .is_ok_and(|nodes| nodes.owner().render_compact() == identity)
+                crate::typechecker::canonical_nodes::SemanticNodeBindings::identity(checker, program, *span)
+                    .is_ok_and(|owner| owner.render_compact() == identity)
             })
         }),
     )
@@ -1002,29 +1049,41 @@ impl crate::typechecker::TypeChecker {
     fn checked_method_lookups(&self, owner: crate::ast::Span) -> Option<Vec<CheckedMethodLookup>> {
         let body = self.checked_body(owner)?;
         let mut result = BTreeSet::new();
-        for call in body.calls().resolved_method_calls.values() {
+        for (span, call) in &body.calls().resolved_method_calls {
             let lookup = call.lookup.as_ref()?;
             let incan_semantics_core::SymbolOrigin::Module(module) = &lookup.receiver.origin else {
                 return None;
             };
             let mut members = Vec::with_capacity(lookup.candidates.len());
             for candidate in &lookup.candidates {
-                let stable = self.type_info().declarations.source_identities.get(candidate)?;
-                let incan_semantics_core::stable_identity::StableDeclarationLocation::Nested { owner, .. } =
-                    &stable.location
-                else {
-                    return None;
-                };
-                // This graph format witnesses one declared receiver. Inherited implementations require the
-                // source scopes of all their declaring receivers before they can use the same preparation.
-                if owner.origin != lookup.receiver.origin
-                    || owner.declaration_name != lookup.receiver.declaration_name
-                    || owner.kind != lookup.receiver.kind
-                    || stable.signature.is_none()
+                if candidate.origin == lookup.receiver.origin
+                    && lookup.receiver.declaration_span.start <= candidate.declaration_span.start
+                    && candidate.declaration_span.end <= lookup.receiver.declaration_span.end
                 {
+                    // A checked namespace already supplies the exact keys for its own overloads.
+                    let key = self
+                        .type_info()
+                        .declarations
+                        .source_identities
+                        .get(candidate)
+                        .filter(|identity| identity.signature.is_some())
+                        .map(StableDeclarationId::render_compact)
+                        .or_else(|| self.dependency_member_keys.get(candidate).cloned())?;
+                    members.push(key);
+                } else if lookup.candidates.len() == 1
+                    && matches!(candidate.origin, incan_semantics_core::SymbolOrigin::Package { .. })
+                    && body.references().resolved_identities.get(span) == Some(candidate)
+                {
+                    // An admitted package owns the sole adopted method and supplies its separate dependency
+                    // witness. The receiver source guards the adoption and any newly authored override.
+                    let context = body.references().stable_declaration_contexts.get(span)?;
+                    members.push(
+                        self.stable_dependency_identity_with_context(candidate, Some(context))?
+                            .render_compact(),
+                    );
+                } else {
                     return None;
                 }
-                members.push(stable.render_compact());
             }
             members.sort();
             members.dedup();
@@ -1055,8 +1114,13 @@ impl crate::typechecker::TypeChecker {
         dependency: &incan_semantics_core::CanonicalSymbolId,
         context: Option<&incan_semantics_core::CanonicalStableDeclarationContext>,
     ) -> Option<StableDeclarationId> {
-        if let Some(identity) = self.type_info().declarations.source_identities.get(dependency).cloned() {
-            return Some(identity);
+        let indexed = self.type_info().declarations.source_identities.get(dependency);
+        let project_field =
+            dependency.kind == SemanticSourceTargetKind::Field && matches!(dependency.origin, SymbolOrigin::Module(_));
+        if let Some(identity) = indexed
+            .filter(|identity| !project_field || matches!(identity.location, StableDeclarationLocation::Nested { .. }))
+        {
+            return Some(identity.clone());
         }
         if let Some(context) = context {
             return stable_member_identity(dependency, &context.owner, context.binding_ordinal);
@@ -1069,24 +1133,42 @@ impl crate::typechecker::TypeChecker {
         {
             return stable_member_identity(dependency, owner, 0);
         }
-        let owner = self
-            .symbols
-            .all_symbols()
-            .iter()
-            .enumerate()
-            .find_map(|(index, symbol)| {
-                let crate::symbols::SymbolKind::Type(info) = &symbol.kind else {
-                    return None;
-                };
-                nominal_type_owns_member(info, dependency)
-                    .then(|| self.symbols.identity_of(index))
-                    .flatten()
-            });
-        if let Some(owner) = owner {
+        if project_field && let Some(owner) = self.project_field_owner(dependency) {
+            let mut identity = stable_member_identity(dependency, owner, 0)?;
+            identity.signature = indexed.and_then(|previous| previous.signature.clone());
+            return Some(identity);
+        }
+        if let Some(owner) = self.nominal_member_owner(dependency) {
             return stable_member_identity(dependency, owner, 0);
+        }
+        if let Some(identity) = indexed {
+            return Some(identity.clone());
         }
         let signature = self.imported_function_source_signature(dependency).ok()?;
         StableDeclarationId::from_canonical(dependency, signature, None)
+    }
+
+    /// Find a project field's unique enclosing declaration in the checked source module, including when its nominal
+    /// type has no lexical binding in the consumer.
+    fn project_field_owner(
+        &self,
+        field: &incan_semantics_core::CanonicalSymbolId,
+    ) -> Option<&incan_semantics_core::CanonicalSymbolId> {
+        let SymbolOrigin::Module(module) = &field.origin else {
+            return None;
+        };
+        let declarations = self.dependency_direct_member_identities.get(&module.join("_"))?;
+        let mut owners = declarations.values().filter(|owner| {
+            matches!(
+                owner.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
+            ) && owner.origin == field.origin
+                && owner.declaration_span.expansion == field.declaration_span.expansion
+                && owner.declaration_span.start <= field.declaration_span.start
+                && field.declaration_span.end <= owner.declaration_span.end
+        });
+        let owner = owners.next()?;
+        owners.all(|candidate| candidate == owner).then_some(owner)
     }
 }
 
@@ -1127,27 +1209,6 @@ fn stable_dependency_contexts(
                 .flatten()
         })
         .collect()
-}
-
-/// Test canonical member provenance carried by one checked nominal type; spelling is never consulted.
-fn nominal_type_owns_member(
-    info: &crate::symbols::TypeInfo,
-    dependency: &incan_semantics_core::CanonicalSymbolId,
-) -> bool {
-    match info {
-        crate::symbols::TypeInfo::Class(info) => info
-            .fields
-            .values()
-            .any(|field| field.identity.as_ref() == Some(dependency)),
-        crate::symbols::TypeInfo::Model(info) => info
-            .fields
-            .values()
-            .any(|field| field.identity.as_ref() == Some(dependency)),
-        crate::symbols::TypeInfo::Enum(info) => info.variant_identities.values().any(|identity| identity == dependency),
-        crate::symbols::TypeInfo::Builtin
-        | crate::symbols::TypeInfo::TypeAlias
-        | crate::symbols::TypeInfo::Newtype(_) => false,
-    }
 }
 
 /// Name the first missing producer stage using its retained refusal when one was emitted.

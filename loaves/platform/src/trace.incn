@@ -13,7 +13,7 @@ from rust::std::process import id
 from rust::std::thread import current
 from rust::std::time import SystemTime, UNIX_EPOCH
 from rust::incan_platform_clock import raw_uptime_ns
-pub from crate.trace.schema import Clock, Operation, WorkObserver
+pub from loaf.trace.schema import Clock, Operation, WorkObserver
 
 pub const SCHEMA: str = "incan.engine.trace/1"
 pub const MAX_TEXT: int = 4096
@@ -25,7 +25,7 @@ const MAX_CHANNELS: int = 8
 pub enum TraceError:
     """A trace is incomplete when a field, record or output channel is refused."""
 
-    # A text field exceeds MAX_TEXT UTF-8 bytes.
+    # A producer, run or request name exceeds MAX_TEXT UTF-8 bytes. A longer key or line is shortened instead.
     FieldBound
     # The encoded observation exceeds MAX_RECORD UTF-8 bytes.
     RecordBound
@@ -91,10 +91,9 @@ pub model Emitter:
         Complete a typed operation directly into the bounded native serializer.
 
         Only dynamic data is validated per event. Configuration was bounded at open and operation keys are an enum.
-        No intermediate EngineSpan or JSON value is allocated, and the writer is already retained.
+        No intermediate EngineSpan or JSON value is allocated, and the writer is already retained. A key over the
+        bound keeps its start and a note of its length.
         """
-        if not bounded(key):
-            return Err(TraceError.FieldBound)
         ended = ORIGIN.now()
         if bytes < 0 or clock.span <= 0 or clock.start_ns < 0 or ended < clock.start_ns:
             return Err(TraceError.InvalidSpan)
@@ -111,7 +110,7 @@ pub model Emitter:
             work=f"{self.process}:{clock.span}",
             producer=self.producer,
             operation=operation.value(),
-            key=key,
+            key=shortened(key, MAX_TEXT),
             snapshot="",
             thread=f"{current().id():?}",
             outcome="done",
@@ -164,9 +163,12 @@ pub model Writer:
         output.write_all(scratch.as_slice().split_at(used).0).map_err((_) => TraceError.Channel)?
         return Ok(None)
 
-    pub def append(self, text: Borrowed[str]) -> Result[None, TraceError]:
-        """Queue one bounded record; the native buffer drains with back-pressure at its size bound."""
-        payload = RustString.from(text).into_bytes()
+    pub def append(self, text: str) -> Result[None, TraceError]:
+        """
+        Queue one bounded record; the native buffer drains with back-pressure at its size bound. A record over the
+        bound keeps its start and a note of its length, and its final line break.
+        """
+        payload = RustString.from(shortened_record(text)).into_bytes()
         return self.write_bytes(payload)
 
     def write_bytes(self, payload: Vec[u8]) -> Result[None, TraceError]:
@@ -189,7 +191,7 @@ model Channels:
 
     writers: Dict[str, Writer] = {}
 
-    def append(mut self, destination: str, text: Borrowed[str]) -> Result[None, TraceError]:
+    def append(mut self, destination: str, text: str) -> Result[None, TraceError]:
         """Open each channel once, reporting failed opens instead of silently dropping records."""
         return self.writer(destination)?.append(text)
 
@@ -390,7 +392,7 @@ def wire_record(span: Borrowed[EngineSpan]) -> Result[TraceRecord, TraceError]:
     Validate a completed span and project its fields into the flat wire schema.
 
     1. Validate numeric invariants.
-    2. Bound every source text field before serialization.
+    2. Bound every source text field before serialization: a longer one keeps its start and a note of its length.
     """
     # 1. Durations and aggregate counters cannot be negative.
     if span.span <= 0 or span.parent < 0 or span.process < 0 or span.start_ns < 0 or span.end_ns < span.start_ns:
@@ -403,22 +405,20 @@ def wire_record(span: Borrowed[EngineSpan]) -> Result[TraceRecord, TraceError]:
                 return Err(TraceError.InvalidSpan)
         None => pass
     # 2. Bound source fields before the native serializer can expand their escapes.
-    if not fields_bounded(span):
-        return Err(TraceError.FieldBound)
     row = TraceRecord(
         schema=SCHEMA,
         kind="span",
-        run=span.run,
-        request=span.request,
-        work=span.work,
-        producer=span.producer,
-        operation=span.operation,
-        key=span.key,
-        snapshot=span.snapshot,
-        thread=span.thread,
-        outcome=span.outcome,
+        run=shortened(span.run, MAX_TEXT),
+        request=shortened(span.request, MAX_TEXT),
+        work=shortened(span.work, MAX_TEXT),
+        producer=shortened(span.producer, MAX_TEXT),
+        operation=shortened(span.operation, MAX_TEXT),
+        key=shortened(span.key, MAX_TEXT),
+        snapshot=shortened(span.snapshot, MAX_TEXT),
+        thread=shortened(span.thread, MAX_TEXT),
+        outcome=shortened(span.outcome, MAX_TEXT),
         clock="host-monotonic-raw",
-        clock_id=span.clock_id,
+        clock_id=shortened(span.clock_id, MAX_TEXT),
         span=span.span,
         parent=span.parent,
         process=span.process,
@@ -456,25 +456,34 @@ def encoding_error(error: JsonError) -> TraceError:
     return TraceError.InvalidSpan
 
 
-def fields_bounded(span: Borrowed[EngineSpan]) -> bool:
-    """Check borrowed fields without allocating an inventory of copied strings for each event."""
-    return (
-        bounded(span.run)
-        and bounded(span.request)
-        and bounded(span.work)
-        and bounded(span.producer)
-        and bounded(span.operation)
-        and bounded(span.key)
-        and bounded(span.snapshot)
-        and bounded(span.thread)
-        and bounded(span.outcome)
-        and bounded(span.clock_id)
-    )
-
-
 def bounded(value: Borrowed[str]) -> bool:
     """Whether a source string fits its UTF-8 wire bound before native JSON escaping."""
-    return int(value.len()) <= MAX_TEXT
+    return int(RustString.len(value)) <= MAX_TEXT
+
+
+pub def shortened(text: str, bound: int) -> str:
+    """
+    The text itself when it fits `bound` UTF-8 bytes. A longer text keeps its start and ends with a note of how many
+    bytes it had, so that its reader sees that it was cut; the whole fits the bound.
+    """
+    size = int(RustString.len(text))
+    if size <= bound:
+        return text
+    note = f" ... [shortened from {size} bytes]"
+    budget = bound - int(RustString.len(note))
+    # Each character takes at least one byte, so the second cut leaves at most `budget` bytes.
+    mut kept = text[:budget]
+    excess = int(RustString.len(kept)) - budget
+    if excess > 0:
+        kept = kept[:max([0, len(kept) - excess])]
+    return kept + note
+
+
+def shortened_record(text: str) -> str:
+    """Bound one appended record, keeping the line break that ends it."""
+    if int(RustString.len(text)) <= MAX_RECORD or not text.endswith("\n"):
+        return shortened(text, MAX_RECORD)
+    return shortened(text[:len(text) - 1], MAX_RECORD - 1) + "\n"
 
 
 def names_no_file(destination: str) -> bool:
@@ -491,12 +500,13 @@ pub def record(destination: str, span: Borrowed[EngineSpan]) -> Result[None, Tra
     return CHANNELS.record(destination, span)
 
 
-pub def append(destination: str, text: Borrowed[str]) -> Result[None, TraceError]:
-    """Queue one bounded record on a retained channel; callers flush at their process lifecycle boundary."""
+pub def append(destination: str, text: str) -> Result[None, TraceError]:
+    """
+    Queue one bounded record on a retained channel; callers flush at their process lifecycle boundary. A record over
+    the bound keeps its start and a note of its length.
+    """
     if names_no_file(destination):
         return Err(TraceError.Channel)
-    if len(text) > MAX_RECORD:
-        return Err(TraceError.RecordBound)
     return CHANNELS.append(destination, text)
 
 

@@ -4,9 +4,9 @@ use incan_lang::lang::surface::methods::clone_methods::{self, CloneMethodId};
 
 use super::{
     BindingRegistration, FieldDecl, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl,
-    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TypeChecker, TypeInfo,
-    builtin_traits, errors, method_infos_identical, property_infos_identical, register_binding, substitute_method_info,
-    substitute_property_info, type_param_subst_map,
+    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TraitMethodEntry,
+    TypeChecker, TypeInfo, builtin_traits, errors, method_infos_identical, property_infos_identical, register_binding,
+    substitute_method_info, substitute_property_info, type_param_subst_map,
 };
 
 impl TypeChecker {
@@ -246,12 +246,27 @@ impl TypeChecker {
             return;
         }
         match method_overloads.get(method_name) {
+            None if method_info
+                .identity
+                .as_ref()
+                .is_some_and(|identity| self.derived_callable_slot(identity)) =>
+            {
+                let expected = self.method_sig_string_named(method_name, method_info);
+                self.errors.push(errors::trait_method_signature_mismatch(
+                    via_trait,
+                    type_name,
+                    method_name,
+                    &expected,
+                    "<missing>",
+                    adoption_span,
+                ));
+            }
             None => self
                 .errors
                 .push(errors::missing_trait_method(via_trait, method_name, adoption_span)),
             Some(found_group) => {
                 if !found_group.iter().any(|found| {
-                    Self::method_trait_target_matches(found, via_trait)
+                    self.method_trait_target_matches(found, via_trait)
                         && self.method_sigs_compatible(method_info, found)
                 }) {
                     let expected_sig = self.method_sig_string_named(method_name, method_info);
@@ -367,7 +382,7 @@ impl TypeChecker {
         }
     }
 
-    /// If a concrete type overrides a trait default method, the override must remain signature-compatible.
+    /// Validate each default selected by an adoption, or check its replacement's signature.
     pub(super) fn enforce_trait_default_method_overrides(
         &mut self,
         type_name: &str,
@@ -391,6 +406,7 @@ impl TypeChecker {
                 continue;
             }
             let Some(found_group) = concrete_method_overloads.get(&entry.method_name) else {
+                self.enforce_selected_default_bounds(&adoption, &entry);
                 continue;
             };
             let expected = self.concretize_trait_method_requirement(&entry.info, &self_ty);
@@ -413,6 +429,48 @@ impl TypeChecker {
                 ));
             }
         }
+    }
+
+    /// Discharge the bounds that a selected default puts on enclosing trait arguments. The method's own generic
+    /// arguments are still checked at calls, and an override skips the default's body requirements.
+    fn enforce_selected_default_bounds(&mut self, adoption: &ResolvedTraitAdoption, entry: &TraitMethodEntry) {
+        if entry.info.type_param_bound_details.is_empty() {
+            return;
+        }
+        let trait_info = if entry.origin_trait == adoption.name {
+            Some(&adoption.info)
+        } else {
+            self.lookup_semantic_trait_info(&entry.origin_trait)
+        };
+        let Some(trait_info) = trait_info else {
+            return;
+        };
+        let mut refusals = Vec::new();
+        for (binder, actual) in trait_info.type_params.iter().zip(&entry.origin_type_args) {
+            if entry.info.type_params.contains(binder) {
+                continue;
+            }
+            let needs_clone = entry.info.type_param_bound_details.get(binder).is_some_and(|bounds| {
+                bounds
+                    .iter()
+                    .any(|bound| bound.inferred && self.bound_is_builtin_trait(bound, TraitId::Clone))
+            });
+            if needs_clone
+                && !self.generic_placeholder_name(actual).map_or_else(
+                    || self.is_clone_type(actual),
+                    |name| self.active_type_param_satisfies_builtin_bound(name, TraitId::Clone),
+                )
+            {
+                refusals.push(errors::trait_default_requires_clone(
+                    &entry.origin_trait,
+                    &entry.method_name,
+                    binder,
+                    &self.diagnostic_type(actual),
+                    adoption.span,
+                ));
+            }
+        }
+        self.errors.extend(refusals);
     }
 
     /// If a trait method partial explicitly overrides an inherited trait method, its projected signature must remain
@@ -466,7 +524,7 @@ impl TypeChecker {
             .join(", ")
     }
 
-    /// Reject identical generic trait instantiations adopted more than once by one type.
+    /// Reject an identical generic trait instantiation adopted more than once.
     pub(super) fn validate_duplicate_trait_instantiations(&mut self, adoptions: &[ResolvedTraitAdoption]) {
         let mut seen: HashMap<(String, String), Span> = HashMap::new();
         for adoption in adoptions {
@@ -489,7 +547,7 @@ impl TypeChecker {
         }
     }
 
-    /// Reject competing instance members at adoption and same-name method obligations from unrelated traits.
+    /// Reject competing instance members, unrelated same-name obligations and multiple callable contracts.
     fn validate_cross_trait_method_collisions(
         &mut self,
         owner: &str,
@@ -499,8 +557,22 @@ impl TypeChecker {
         declared: &[Spanned<MethodDecl>],
     ) {
         let mut by_method: HashMap<String, Vec<(String, MethodInfo, Span)>> = HashMap::new();
+        let mut first_callable = None;
         for adoption in adoptions {
             for entry in self.trait_method_entries_for_adoption(adoption) {
+                if entry
+                    .info
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| self.derived_callable_slot(identity))
+                {
+                    if let Some(first) = first_callable {
+                        self.errors
+                            .push(errors::duplicate_callable_adoption(first, adoption.span));
+                    } else {
+                        first_callable = Some(adoption.span);
+                    }
+                }
                 by_method
                     .entry(entry.method_name)
                     .or_default()
@@ -546,7 +618,10 @@ impl TypeChecker {
             }
             let mut origins: Vec<(String, Span)> = Vec::new();
             for (origin, _) in filtered_entries {
-                if origins.iter().any(|(existing, _)| existing == &origin) {
+                if origins
+                    .iter()
+                    .any(|(existing, _)| existing == &origin || self.same_trait_declaration(existing, &origin))
+                {
                     continue;
                 }
                 let span = entries
@@ -577,6 +652,13 @@ impl TypeChecker {
         }
     }
 
+    /// Whether two obligation origins name one trait declaration, as a direct adoption's local spelling and a
+    /// supertrait's package path do for a trait imported through a facade.
+    fn same_trait_declaration(&self, left: &str, right: &str) -> bool {
+        self.trait_identity_named(left)
+            .is_some_and(|identity| self.trait_identity_named(right).as_ref() == Some(&identity))
+    }
+
     /// Check the same automatic Clone exposure that nominal method lookup uses for this owner.
     pub(super) fn owner_has_automatic_clone(&self, owner: &str) -> bool {
         match self.lookup_semantic_type_info(owner) {
@@ -587,11 +669,11 @@ impl TypeChecker {
     }
 
     /// Return whether a collected method may satisfy the named trait target.
-    pub(super) fn method_trait_target_matches(method_info: &MethodInfo, trait_name: &str) -> bool {
+    pub(super) fn method_trait_target_matches(&self, method_info: &MethodInfo, trait_name: &str) -> bool {
         method_info
             .trait_target
             .as_ref()
-            .is_none_or(|target| target.name == trait_name)
+            .is_none_or(|target| self.trait_name_matches(&target.name, trait_name))
     }
 
     /// Group source spans by method name so overload diagnostics can point at the matching declaration.

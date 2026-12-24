@@ -3,6 +3,7 @@
 from rust::incan_loaf_names import artifact_stem
 from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom
+from rust::std::path import Path as RustPath
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.fs.locking import FileLock
@@ -12,9 +13,10 @@ from std.json import JsonValue, parse
 from bakery import bakery, claim
 from files import json_text, make_directory, parse_json, read
 from home import home
+from graph_store import ROWS_ENTRY, project_rows
 from driver_command import driver_command
 from toolchain import Toolchain
-from observation import Ledger, file_metadata, load_ledger, note_directory, skipped_directory, trace
+from observation import Ledger, PassReads, file_metadata, load_ledger, note_directory, skipped_directory, trace
 from graph_queries import relationship_keys, text
 from publication import publish
 from unit_freshness import artifact_identity, fingerprint
@@ -65,6 +67,7 @@ pub model GraphUnit:
     pub package: str = ""
     pub version: str = ""
     pub native_publication: Option[JsonValue] = None
+    pub program_product: Option[JsonValue] = None
     # Only source-backed exports observe current authored bytes; published Loaves remain bound to their artifact.
     pub source_root: str = ""
     # The graph generation selected while its editable directory was held.
@@ -102,13 +105,15 @@ pub model GraphUnit:
             return self.path
         return unchecked_marker(self.path)
 
-    pub def read_graph(self, toolchain: Toolchain, group: str, fields: str = "") -> Result[str, str]:
+    pub def read_graph(self, toolchain: Toolchain, group: str, fields: str = "", identity: str = "") -> Result[str, str]:
         """Decode indexed records with an optional field projection; only storage runs, never checking or codegen."""
         held = hold_graph_views([self])?
-        return self.read_held_graph(toolchain, group, fields)
+        return self.read_held_graph(toolchain, group, fields, identity)
 
-    def read_held_graph(self, toolchain: Toolchain, group: str, fields: str) -> Result[str, str]:
+    def read_held_graph(self, toolchain: Toolchain, group: str, fields: str, identity: str = "") -> Result[str, str]:
         """Decode one graph while its caller holds the view, through the child's exit."""
+        if self.path.name() == ROWS_ENTRY:
+            return project_rows(self.path, self.root, group, fields, toolchain, identity)
         if not self.path.is_file() and is_unchecked(self.path):
             return Ok("")
         mut command = driver_command(toolchain)?
@@ -262,15 +267,26 @@ pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[
     """The origins of every given graph through one driver process; no process when none of them exists."""
     held = hold_graph_views(units)?
     read = origin_reads(units)
-    if len(read) == 0:
-        return Ok({})
+    mut committed: Dict[str, list[str]] = {}
+    mut artifacts: list[GraphUnit] = []
+    for unit in read:
+        if unit.path.name() == ROWS_ENTRY:
+            lines = project_rows(unit.path, unit.root, "origins", "", toolchain)?.split("\n")
+            committed[unit.path.0] = [line for line in lines if line != ""]
+        else:
+            artifacts.append(unit)
+    if len(artifacts) == 0:
+        return Ok(committed)
     mut command = driver_command(toolchain)?
-    for argument in origins_arguments(read):
+    for argument in origins_arguments(artifacts):
         command.arg(argument)
     result = command.output().map_err((error) => str(error))?
     if not result.status.success():
         return Err(output_text(result.stderr)?)
-    return parse_origins(output_text(result.stdout)?)
+    origins = parse_origins(output_text(result.stdout)?)?
+    for path in origins.keys():
+        committed[path] = origins[path]
+    return Ok(committed)
 
 
 pub def output_text(content: bytes) -> Result[str, str]:
@@ -279,9 +295,10 @@ pub def output_text(content: bytes) -> Result[str, str]:
     return Ok(str(value))
 
 
-pub def tree_inputs(root: Path) -> Result[list[str], str]:
+pub def tree_inputs(root: Path, source_pass: PassReads = PassReads()) -> Result[list[str], str]:
     """
-    Return the existing ordered content keys, including manifests and assets, excluding build outputs.
+    Return ordered content keys for files, including manifests and assets. Directory walks omit build outputs and
+    the selected Bakery.
 
     1. Load observations under this consumer's home, even for a source tree outside its project.
     2. Read directory entries and reconcile file digests in their original traversal order.
@@ -289,21 +306,27 @@ pub def tree_inputs(root: Path) -> Result[list[str], str]:
     """
     # 1. Load observations for this root.
     mut ledger = graph_observations(root)?
+    ledger.pass_reads = source_pass
     # 2. Keep the original file ordering and content digests.
-    inputs = observed_tree(root, ledger)?
+    mut inputs: list[str] = []
+    if root.is_file():
+        inputs = [root.0, ledger.digest(root)?]
+    elif root.is_dir():
+        physical = root.resolve().map_err((error) => f"{root.0}: {error.message()}")?
+        inputs = observed_tree(root, physical, bakery()?, ledger)?
     # 3. Retain only the work that can be reused next time.
     save_observations(ledger)
     return Ok(inputs)
 
 
-pub def content_facts(root: Path) -> Result[tuple[list[str], bool], str]:
+pub def content_facts(root: Path, source_pass: PassReads = PassReads()) -> Result[tuple[list[str], bool], str]:
     """
     Identify exact source bytes and logical alias bindings without retaining physical source anchors.
 
     Source aliases inside the project name their resolved project-relative binding. An alias outside it cannot be
     rendered under another project's root, so the caller must not retain that checked export.
     """
-    observed = tree_inputs(root)?
+    observed = tree_inputs(root, source_pass)?
     mut base = root.clone()
     if root.is_file():
         base = root.parent()
@@ -342,7 +365,7 @@ def graph_observations(root: Path) -> Result[Ledger, str]:
     """Keep inspection's optional observations in its own home, never inside a selected external source or artifact."""
     name = fingerprint([root.0])?
     directory = home()?.joinpath("cache").joinpath("codegraph-observations")
-    return Ok(load_ledger(directory.joinpath(f"{name}.crumb"), ""))
+    return Ok(load_ledger(directory.joinpath(f"{name}.crumb"), "", raw_only=true))
 
 
 pub def save_observations(mut ledger: Ledger) -> None:
@@ -352,10 +375,14 @@ pub def save_observations(mut ledger: Ledger) -> None:
         Err(reason) => trace(f"graph observations not retained: {reason}")
 
 
-def observed_tree(root: Path, mut ledger: Ledger) -> Result[list[str], str]:
-    """Preserve tree selection, ordering and read failures while reconciling file digests against observations."""
+def observed_tree(root: Path, physical: Path, store: Path, mut ledger: Ledger) -> Result[list[str], str]:
+    """Keep authored paths in order while using physical paths to exclude the Bakery, including through aliases."""
+    if RustPath.new(physical.0).starts_with(RustPath.new(store.0)):
+        return Ok([])
     if root.is_file():
         return Ok([root.0, ledger.digest(root)?])
+    if not root.is_dir():
+        return Ok([])
     # A watching request also needs the directory itself: an added or removed entry changes the selection.
     note_directory(root)?
     mut by_name: Dict[str, Path] = {}
@@ -366,7 +393,11 @@ def observed_tree(root: Path, mut ledger: Ledger) -> Result[list[str], str]:
         by_name[name] = entry
     mut inputs: list[str] = []
     for name in sorted([key for key in by_name.keys()]):
-        for value in observed_tree(by_name[name], ledger)?:
+        entry = by_name[name]
+        mut location = physical.joinpath(name)
+        if entry.is_symlink() and (entry.is_dir() or entry.is_file()):
+            location = entry.resolve().map_err((error) => f"{entry.0}: {error.message()}")?
+        for value in observed_tree(entry, location, store, ledger)?:
             inputs.append(value)
     return Ok(inputs)
 

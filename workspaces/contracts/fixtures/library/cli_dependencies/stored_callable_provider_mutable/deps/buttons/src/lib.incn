@@ -1,0 +1,13 @@
+"""A button with a callback stored in its published layout."""
+
+from std.traits.callable import Callable
+
+
+pub model Button:
+    """A button that calls its callback once per click."""
+
+    pub on_click: Callable[() -> int]
+
+    pub def click(mut self) -> int:
+        """Invoke the stored callback."""
+        return self.on_click()

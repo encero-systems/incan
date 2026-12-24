@@ -1,0 +1,7 @@
+[project]
+name = "caller_case"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_case"
+path = "src/main.rs"

@@ -319,7 +319,7 @@ pub(crate) fn parameters(
                 id: ast::DUMMY_NODE_ID,
                 ident: ident(name, span),
                 attrs: ThinVec::new(),
-                bounds: if let Some(bound) = bound.filter(|_| fields.iter().any(|field| uses_parameter(field, name))) {
+                bounds: if let Some(bound) = bound.filter(|_| fields.iter().any(|field| field.stores_parameter(name))) {
                     vec![trait_bound(global_path(bound, span), span)]
                 } else {
                     Vec::new()
@@ -331,20 +331,6 @@ pub(crate) fn parameters(
             .collect(),
         where_clause: ast::WhereClause::default(),
         span,
-    }
-}
-
-/// Whether a field requires its binder's Clone or Debug implementation. Function pointers implement both traits
-/// independently of their input and output types, and the compiler-private marker never imposes either bound.
-fn uses_parameter(ty: &GenericLayoutType, parameter: &str) -> bool {
-    match ty {
-        GenericLayoutType::Parameter(name) => name == parameter,
-        GenericLayoutType::Applied(_, arguments) | GenericLayoutType::Tuple(arguments) => {
-            arguments.iter().any(|argument| uses_parameter(argument, parameter))
-        }
-        GenericLayoutType::Concrete(_)
-        | GenericLayoutType::FunctionPointer(_)
-        | GenericLayoutType::SharedReference(_) => false,
     }
 }
 
@@ -372,6 +358,21 @@ pub(crate) fn layout_type(layout: &GenericLayoutType, span: Span) -> Box<ast::Ty
                 span,
             )
         }
+        GenericLayoutType::CallableView(signature, exclusive) => {
+            let arguments = signature.split_last().map(|(result, inputs)| {
+                (
+                    inputs.iter().map(|input| layout_type(input, span)).collect(),
+                    layout_type(result, span),
+                )
+            });
+            let object = crate::cloneable_closures::object_ty_from_arguments(arguments, *exclusive, span);
+            Box::new(ast::Ty {
+                id: ast::DUMMY_NODE_ID,
+                kind: crate::cloneable_closures::view_ast(object, span),
+                span,
+                tokens: None,
+            })
+        }
         GenericLayoutType::SharedReference(referent) => Box::new(ast::Ty {
             id: ast::DUMMY_NODE_ID,
             kind: ast::TyKind::Ref(
@@ -384,24 +385,29 @@ pub(crate) fn layout_type(layout: &GenericLayoutType, span: Span) -> Box<ast::Ty
             span,
             tokens: None,
         }),
-        GenericLayoutType::Applied(name, arguments) => {
-            let mut segments = name.split("::");
-            let mut path = ast::Path::from_ident(ident(segments.next().unwrap_or_default(), span));
-            for segment in segments {
-                path.segments.push(ast::PathSegment::from_ident(ident(segment, span)));
-            }
-            if let Some(last) = path.segments.last_mut() {
-                last.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
-                    span,
-                    args: arguments
-                        .iter()
-                        .map(|argument| ast::AngleBracketedArg::Arg(ast::GenericArg::Type(layout_type(argument, span))))
-                        .collect(),
-                })));
-            }
-            path_ty(path, span)
-        }
+        GenericLayoutType::Applied(name, arguments) => path_ty(
+            applied_path(name, arguments.iter().map(|value| layout_type(value, span)), span),
+            span,
+        ),
     }
+}
+
+/// Apply native type arguments to the last segment of the selected declaration's path.
+pub(crate) fn applied_path(name: &str, arguments: impl Iterator<Item = Box<ast::Ty>>, span: Span) -> ast::Path {
+    let mut segments = name.split("::");
+    let mut path = ast::Path::from_ident(ident(segments.next().unwrap_or_default(), span));
+    for segment in segments {
+        path.segments.push(ast::PathSegment::from_ident(ident(segment, span)));
+    }
+    if let Some(last) = path.segments.last_mut() {
+        last.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
+            span,
+            args: arguments
+                .map(|ty| ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty)))
+                .collect(),
+        })));
+    }
+    path
 }
 
 /// Clone authored fields and recreate the zero-sized marker without requiring unused parameters to implement Clone.

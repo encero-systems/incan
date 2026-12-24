@@ -5,14 +5,379 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use incan_driver::modules::{
-    SourceFileSurface, collect_modules_detailed_with_session, collect_source_graph_reads, source_file_surface,
+    SourceFileSurface, collect_library_source_graph, collect_modules_detailed_with_session, collect_source_graph_reads,
+    source_file_surface,
 };
 use incan_driver::session::{CompilationSession, imported_rust_paths};
-use incan_driver::sources::captured_source_options;
-use incan_driver::unit::UnitDescription;
+use incan_driver::sources::{captured_source_options, retain_import_capture};
+use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::ast::{Declaration, ImportKind};
 use incan_frontend::parsed_module::ParsedModule;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
+use rustc_hir::intravisit::{self, Visitor};
+use rustc_middle::ty::TyCtxt;
 use sha2::{Digest, Sha256};
+
+mod mixed_models;
+pub(crate) use mixed_models::require_layout as require_mixed_model_layout;
+
+/// Written declarations available during expansion, and callable results that must be refused after resolution.
+pub(crate) struct MixedWrittenDeclarations {
+    pub(crate) plan: crate::plan::Plan,
+    unsettled: Vec<(String, String)>,
+}
+
+impl MixedWrittenDeclarations {
+    /// Identify a resolved Rust back-reference before diagnosing a cycle. The placeholder result of an unsettled
+    /// declaration can reach name resolution, but never checking or code generation.
+    pub(crate) fn require_settled(&self, tcx: TyCtxt<'_>) -> Result<(), String> {
+        let Some((name, dependency)) = self.unsettled.first() else {
+            return Ok(());
+        };
+        let target = resolved_local_function(tcx, std::iter::once(name.as_str()));
+        let caller = resolved_local_function(tcx, dependency.split("::").skip(1));
+        if let (Some(target), Some(caller)) = (target, caller) {
+            let mut reference = BackReference {
+                target: target.to_def_id(),
+                found: false,
+            };
+            reference.visit_body(tcx.hir_body_owned_by(caller));
+            if reference.found {
+                return Err(format!(
+                    "Incan declaration `{name}`: cyclic signature inference through Rust item `{dependency}`; declare an explicit native result instead of returning an inferred capturing callable"
+                ));
+            }
+        }
+        Err(format!(
+            "Incan declaration `{name}` needs an explicit native result for its callable before checking Rust item `{dependency}`"
+        ))
+    }
+}
+
+/// Resolve one admitted Rust module path to a local function without querying the crate-wide HIR inventory.
+fn resolved_local_function<'a>(tcx: TyCtxt<'_>, segments: impl Iterator<Item = &'a str>) -> Option<LocalDefId> {
+    let mut definition = CRATE_DEF_ID;
+    for segment in segments {
+        if tcx.def_kind(definition) != DefKind::Mod {
+            return None;
+        }
+        definition = tcx
+            .module_children_local(definition)
+            .iter()
+            .find(|child| child.ident.name.as_str() == segment)?
+            .res
+            .opt_def_id()?
+            .as_local()?;
+    }
+    (tcx.def_kind(definition) == DefKind::Fn).then_some(definition)
+}
+
+struct BackReference {
+    target: DefId,
+    found: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for BackReference {
+    /// Check the resolved call path in the named Rust declaration, independent of Rust's body type tables.
+    fn visit_expr(&mut self, expr: &'tcx rustc_hir::Expr<'tcx>) {
+        use rustc_hir::{ExprKind, QPath};
+
+        if let ExprKind::Call(callee, _) = expr.kind
+            && let ExprKind::Path(QPath::Resolved(_, path)) = callee.kind
+            && path.res.opt_def_id() == Some(self.target)
+        {
+            self.found = true;
+        }
+        if !self.found {
+            intravisit::walk_expr(self, expr);
+        }
+    }
+}
+
+/// The declaration and dependency search inputs of the mixed unit's dependency-only Rust invocation.
+pub(crate) struct MixedDependencyDeclarations {
+    pub(crate) written: MixedWrittenDeclarations,
+    pub(crate) search: Vec<rustc_session::search_paths::SearchPath>,
+}
+
+/// Dep-info discovery resolves the same Incan declarations and native dependency directories as the mixed
+/// build. Derive expansion can load installed crates whose directories are retained in the unit's search index.
+pub(crate) fn mixed_dependency_declarations(
+    description: &str,
+    arguments: &[String],
+) -> Result<MixedDependencyDeclarations, Box<dyn std::error::Error>> {
+    let (capture, arguments) = captured_source_options(arguments)?;
+    let mut unit = UnitDescription::read(Path::new(description)).map_err(|error| error.message)?;
+    unit.captured_sources = capture.map(Path::to_path_buf);
+    let name = arguments
+        .windows(2)
+        .find(|options| options[0] == "--crate-name")
+        .and_then(|options| options.get(1))
+        .ok_or("mixed Rust dependency discovery needs a crate name")?;
+    let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
+    let modules = if unit.kind == incan_driver::unit::UnitKind::Library {
+        incan_driver::modules::collect_library_modules_detailed_with_vocabulary_source(
+            unit.source.clone(),
+            &session,
+            None,
+        )
+    } else {
+        collect_modules_detailed_with_session(unit.source.clone(), &session)
+    }
+    .map_err(|error| error.render_human())?;
+    let written = mixed_declarations(
+        &modules,
+        session.loaves(),
+        name,
+        (unit.kind == incan_driver::unit::UnitKind::Library).then_some(unit.package.as_str()),
+    )?;
+    let search = crate::native_search::dependency_directories(
+        unit.externs.iter().map(|native| native.path.as_path()),
+        &unit.search,
+    );
+    Ok(MixedDependencyDeclarations { written, search })
+}
+
+/// Project the written Incan declarations from the shared source collection. The normal native declaration
+/// emitter consumes this plan header before Rust expansion, and native compilation binds the full plan to it.
+pub(crate) fn mixed_declarations(
+    modules: &[ParsedModule],
+    loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
+    rust_crate: &str,
+    package: Option<&str>,
+) -> Result<MixedWrittenDeclarations, String> {
+    use crate::plan::{Function, Plan};
+    use incan_frontend::typechecker::TypeChecker;
+    use incan_mir_plan_native::PlanExport;
+    use incan_semantics_core::stable_identity::StableDeclarationId;
+    use std::collections::BTreeSet;
+
+    let mut names = BTreeSet::new();
+    let mut functions = Vec::new();
+    let mut models = Vec::new();
+    let mut exports = Vec::new();
+    let mut unsettled = Vec::new();
+    for module in modules {
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(std::sync::Arc::clone(loaves));
+        checker.set_current_module_path(Some(module.path_segments.clone()));
+        checker.set_current_package_identity(package.map(str::to_owned));
+        checker.collect_written_declarations(&module.ast);
+        for declaration in &module.ast.declarations {
+            if let Declaration::Model(model) = &declaration.node
+                && let Some(mut model) =
+                    mixed_models::project(&mut checker, model, mixed_source_span(module, declaration.span)?)
+            {
+                if package.is_some()
+                    && model.public
+                    && let Some(binding) = checker.check_environment().lookup(&model.source_name)
+                    && let Some(identity) = binding.canonical
+                {
+                    if let Some(stable) = StableDeclarationId::from_canonical(identity, None, None) {
+                        exports.push(PlanExport {
+                            name: incan_semantics_core::encode_emitted_symbol(&stable),
+                            path: format!("crate::{}", model.name),
+                            declaration: Some(identity.clone()),
+                        });
+                    }
+                }
+                // Published Loaves expose the native layout while the manifest keeps source visibility.
+                model.public |= package.is_some();
+                models.push(model);
+                continue;
+            }
+            let Declaration::Function(function) = &declaration.node else {
+                continue;
+            };
+            let failure = |reason: &str| {
+                format!(
+                    "{}: Incan declaration `{}`: {reason}",
+                    module.file_path.display(),
+                    function.name
+                )
+            };
+            let header = checker
+                .declaration_view()
+                .function(declaration.span)
+                .ok_or_else(|| failure("written signature is unavailable"))?;
+            if !names.insert(function.name.as_str()) {
+                return Err(failure("the shared Rust crate needs a unique Incan declaration name"));
+            }
+            if package.is_some()
+                && let Some(identity) = &header.identity
+            {
+                let stable = checker
+                    .declaration_view()
+                    .source_identity(identity)
+                    .ok_or_else(|| failure("checked source signature is unavailable"))?;
+                exports.push(PlanExport {
+                    name: incan_semantics_core::encode_emitted_symbol(stable),
+                    path: format!("crate::{}", function.name),
+                    declaration: Some(identity.clone()),
+                });
+            }
+            let dependency = inferred_callback_dependency(module, function, &header.return_type, rust_crate);
+            functions.push(mixed_function(
+                module,
+                function,
+                declaration.span,
+                header,
+                rust_crate,
+                dependency.is_some(),
+            )?);
+            if let Some(dependency) = dependency {
+                unsettled.push((function.name.clone(), dependency));
+            }
+        }
+    }
+    let span = functions
+        .first()
+        .map(|function: &Function| function.span.clone())
+        .ok_or("the mixed unit has no Incan function declarations")?;
+    let mut plan = Plan::new(Vec::new(), models, functions, Vec::new(), span);
+    plan.exports = exports;
+    Ok(MixedWrittenDeclarations { plan, unsettled })
+}
+
+/// Use the same context-free carrier projection as ordinary lowering, and leave body-dependent parameters to
+/// the checked native signature comparison. An unresolved annotation never enters Rust name resolution.
+fn mixed_function(
+    module: &ParsedModule,
+    function: &incan_frontend::ast::FunctionDecl,
+    span: incan_frontend::ast::Span,
+    header: &incan_frontend::typechecker::FunctionBindingInfo,
+    rust_crate: &str,
+    unresolved_result: bool,
+) -> Result<crate::plan::Function, String> {
+    use crate::plan::{Function, Parameter, PlanType};
+    use incan_frontend::typechecker::semantic_type_from_resolved;
+
+    let location = mixed_source_span(module, span)?;
+    let project = |ty: &incan_frontend::symbols::ResolvedType| {
+        let projected = incan_lowering::context_free_type(&semantic_type_from_resolved(ty))?;
+        if matches!(
+            projected,
+            PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
+        ) {
+            Ok(projected)
+        } else {
+            Err("the written type needs additional native declaration evidence".to_owned())
+        }
+    };
+    let error = |reason: String| {
+        format!(
+            "{}:{}:{}: Incan declaration `{}` cannot settle its signature before Rust crate `{rust_crate}`: {reason}",
+            location.file.as_str(),
+            location.line,
+            location.column,
+            function.name
+        )
+    };
+    if header.is_async || !function.type_params.is_empty() || !function.decorators.is_empty() {
+        return Err(error(
+            "the declaration needs an async, generic, or decorated carrier".into(),
+        ));
+    }
+    let parameters = header
+        .params
+        .iter()
+        .map(|parameter| {
+            let ty = project(&parameter.ty).map_err(&error)?;
+            if parameter.is_mut || parameter.has_default {
+                return Err(error(
+                    "the parameter needs a mutable or default argument carrier".into(),
+                ));
+            }
+            Ok(Parameter {
+                name: parameter
+                    .name
+                    .clone()
+                    .ok_or_else(|| error("the parameter has no binding".into()))?,
+                ty,
+                span: location.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let result = if unresolved_result {
+        PlanType::Unit
+    } else {
+        project(&header.return_type).map_err(&error)?
+    };
+    Ok(Function::new(
+        function.name.clone(),
+        parameters,
+        result,
+        Vec::new(),
+        Vec::new(),
+        location,
+    ))
+}
+
+/// Keep the authoring location on a projected declaration's native diagnostics.
+fn mixed_source_span(
+    module: &ParsedModule,
+    span: incan_frontend::ast::Span,
+) -> Result<crate::plan::SourceSpan, String> {
+    let position = module.source_positions.position_for_offset(&module.source, span.start);
+    Ok(crate::plan::SourceSpan {
+        file: incan_mir_plan_native::SpanFile::new(module.file_path.to_string_lossy().into_owned()),
+        line: i64::try_from(position.line).map_err(|error| error.to_string())?,
+        column: i64::try_from(position.column).map_err(|error| error.to_string())?,
+    })
+}
+
+/// Find the named same-Loaf Rust input of a capturing callable result. Its environment type is determined by
+/// checking the function body, so the written callable shape alone cannot supply Rust's early declaration.
+fn inferred_callback_dependency(
+    module: &ParsedModule,
+    function: &incan_frontend::ast::FunctionDecl,
+    result: &incan_frontend::symbols::ResolvedType,
+    rust_crate: &str,
+) -> Option<String> {
+    use incan_frontend::ast::Expr;
+    use incan_frontend::ast_walk::any_expr_in_body;
+    use incan_frontend::symbols::ResolvedType;
+
+    if !(matches!(result, ResolvedType::Function(..)) || result.stored_callable_signature().is_some())
+        || !any_expr_in_body(&function.body, |expression| matches!(expression, Expr::Closure(..)))
+    {
+        return None;
+    }
+    for declaration in &module.ast.declarations {
+        let Declaration::Import(import) = &declaration.node else {
+            continue;
+        };
+        let ImportKind::RustFrom {
+            crate_name,
+            path,
+            items,
+            ..
+        } = &import.kind
+        else {
+            continue;
+        };
+        if crate_name != rust_crate {
+            continue;
+        }
+        for item in items {
+            let binding = item.alias.as_ref().unwrap_or(&item.name);
+            if any_expr_in_body(&function.body, |expression| {
+                matches!(expression, Expr::Call(callee, ..)
+                    if matches!(&callee.node, Expr::Ident(name) if name == binding))
+            }) {
+                return Some(
+                    std::iter::once(crate_name.as_str())
+                        .chain(path.iter().map(String::as_str))
+                        .chain([item.name.as_str()])
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                );
+            }
+        }
+    }
+    None
+}
 
 /// Print the source graph's Rust crate requests without checking Rust items or selecting artifacts. Oven resolves
 /// these requests before checking; parsing uses the same module collection and dependency vocabulary as compilation.
@@ -22,11 +387,11 @@ use sha2::{Digest, Sha256};
 /// same Rust crate requests when collection completes, so one request answers both questions. A collection the
 /// compiler would refuse still prints what it read and probed (`complete` is false, no `imports` or `surfaces`): the
 /// refusal depends on exactly those inputs. Each surface names one file read and the digest of what it contributed
-/// to the collection (see [`surface_digest`]).
+/// to the collection (see [`surface_digest`]). A library report also names its actual root files in `roots`.
 ///
 /// `--rust-imports UNIT --source-surfaces FILE...` collects only the named files of that graph, as
 /// `{"surfaces": [...]}`: a recorded graph whose edited files kept their surfaces is still the unit's graph.
-pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::error::Error>> {
     let failure = || "usage: incan-rustc-driver --rust-imports UNIT [--captured-sources DIRECTORY] [--source-graph | --source-surfaces FILE...]";
     let (path, args) = arguments.split_first().ok_or_else(failure)?;
     let (captured_sources, args) = captured_source_options(args)?;
@@ -43,70 +408,139 @@ pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     match mode.map(String::as_str) {
         Some("--source-graph") => {
-            let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
+            let (roots, reads, collected) = if unit.kind == UnitKind::Library {
+                let (roots, reads, collected) = collect_library_source_graph(unit.source.clone(), &session, None);
+                (Some(roots), reads, collected)
+            } else {
+                let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
+                (None, reads, collected)
+            };
             let mut report = serde_json::json!({
                 "read": reads.read,
                 "absent": reads.absent,
                 "complete": collected.is_ok(),
             });
+            if let Some(roots) = roots {
+                report["roots"] = serde_json::to_value(roots)?;
+            }
             if let Ok(modules) = collected {
-                report["surfaces"] = serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules));
+                report["surfaces"] =
+                    serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules, &unit.project_root));
                 report["imports"] = serde_json::Value::Array(rust_crate_requests(&modules));
+                retain_import_texts(&session, import_texts(modules), resident)?;
             }
             println!("{}", serde_json::to_string(&report)?);
         }
         Some(_) => {
             let mut surfaces = Vec::with_capacity(files.len());
+            let mut modules = Vec::new();
             for file in files {
                 let (surface, module) =
                     source_file_surface(PathBuf::from(file), &session).map_err(|failure| failure.render_human())?;
-                surfaces.push(surface_entry(&surface, &module));
+                surfaces.push(surface_entry(&surface, &module, &unit.project_root));
+                if resident && captured_sources.is_some() {
+                    modules.push((module.file_path, module.source));
+                }
             }
+            retain_import_texts(&session, modules, resident)?;
             println!("{}", serde_json::to_string(&serde_json::json!({"surfaces": surfaces}))?);
         }
         None => {
             let modules = collect_modules_detailed_with_session(unit.source.clone(), &session)
                 .map_err(|failure| failure.render_human())?;
             println!("{}", serde_json::to_string(&rust_crate_requests(&modules))?);
+            retain_import_texts(&session, import_texts(modules), resident)?;
         }
     }
     Ok(())
 }
 
+/// Move source text out of the parsed modules after the import report uses their syntax.
+fn import_texts(modules: Vec<ParsedModule>) -> impl Iterator<Item = (PathBuf, String)> {
+    modules.into_iter().map(|module| (module.file_path, module.source))
+}
+
+/// Pass only texts read from the unit's private staged capture to its next resident checker activation.
+fn retain_import_texts(
+    session: &CompilationSession,
+    texts: impl IntoIterator<Item = (PathBuf, String)>,
+    resident: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if resident && let Some(directory) = session.unit().captured_sources.as_deref() {
+        let captured = session.take_captured_source_paths().map_err(|error| error.message)?;
+        retain_import_capture(
+            directory,
+            texts.into_iter().filter_map(|(path, source)| {
+                let path = path.into_os_string().into_string().ok()?;
+                captured.contains(&path).then_some((path, source))
+            }),
+        )
+        .map_err(|error| error.message)?;
+    }
+    Ok(())
+}
+
 /// Each collected file's surface entry, in reading order.
-fn collected_surfaces(surfaces: &[SourceFileSurface], modules: &[ParsedModule]) -> Vec<serde_json::Value> {
+fn collected_surfaces(
+    surfaces: &[SourceFileSurface],
+    modules: &[ParsedModule],
+    project: &Path,
+) -> Vec<serde_json::Value> {
     let by_path: HashMap<&PathBuf, &ParsedModule> = modules.iter().map(|module| (&module.file_path, module)).collect();
     surfaces
         .iter()
-        .filter_map(|surface| by_path.get(&surface.path).map(|module| surface_entry(surface, module)))
+        .filter_map(|surface| {
+            by_path
+                .get(&surface.path)
+                .map(|module| surface_entry(surface, module, project))
+        })
         .collect()
 }
 
 /// One file's surface entry: its path and [`surface_digest`].
-fn surface_entry(surface: &SourceFileSurface, module: &ParsedModule) -> serde_json::Value {
-    serde_json::json!({"path": surface.path, "surface": surface_digest(surface, module)})
+fn surface_entry(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> serde_json::Value {
+    serde_json::json!({"path": surface.path, "surface": surface_digest(surface, module, project)})
 }
 
 /// The digest of what one file contributes to its graph's collection: the module files its imports resolve to, the
 /// absent paths their lookups probed, and its Rust crate requests. A graph whose edited files keep their digests is
-/// collected the same.
-fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule) -> String {
+/// collected the same. Project-local coordinates are stable in an editor mirror. Paths outside the project still
+/// identify their original files.
+fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> String {
+    let modules = surface
+        .modules
+        .iter()
+        .map(|path| surface_coordinate(project, path))
+        .collect::<Vec<_>>();
+    let absent = surface
+        .absent
+        .iter()
+        .map(|path| surface_coordinate(project, path))
+        .collect::<Vec<_>>();
     let document = serde_json::json!({
-        "modules": surface.modules,
-        "absent": surface.absent,
-        "imports": module_crate_requests(module),
+        "modules": modules,
+        "absent": absent,
+        "imports": module_crate_requests(module, surface_coordinate(project, &module.file_path)),
         "rust_items": imported_rust_paths(std::slice::from_ref(module)),
     });
     format!("{:x}", Sha256::digest(document.to_string().as_bytes()))
 }
 
+/// Preserve each path's project-relative coordinate or its external identity.
+fn surface_coordinate<'a>(project: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(project).unwrap_or(path)
+}
+
 /// Each Rust crate request the collected modules import, with its version, features and the module it came from.
 fn rust_crate_requests(modules: &[ParsedModule]) -> Vec<serde_json::Value> {
-    modules.iter().flat_map(module_crate_requests).collect()
+    modules
+        .iter()
+        .flat_map(|module| module_crate_requests(module, &module.file_path))
+        .collect()
 }
 
 /// Each Rust crate request one module imports, in declaration order.
-fn module_crate_requests(module: &ParsedModule) -> Vec<serde_json::Value> {
+fn module_crate_requests(module: &ParsedModule, source: &Path) -> Vec<serde_json::Value> {
     let mut imports = Vec::new();
     for declaration in &module.ast.declarations {
         let Declaration::Import(import) = &declaration.node else {
@@ -131,7 +565,7 @@ fn module_crate_requests(module: &ParsedModule) -> Vec<serde_json::Value> {
             "crate": crate_name,
             "version": version,
             "features": features,
-            "source": module.file_path,
+            "source": source,
         }));
     }
     imports

@@ -1,6 +1,6 @@
 # Tooling
 
-Dev.8's installed command line is Oven, authored in Incan.
+The installed toolchain provides the `incan` and `oven` commands.
 
 ## Start a project
 

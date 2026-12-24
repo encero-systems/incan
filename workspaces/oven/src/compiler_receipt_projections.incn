@@ -54,6 +54,7 @@ model ReceiptProjection:
     """Verified receipt metadata and the exact backing generation and frame it came from."""
 
     revision: bytes
+    inline_value: bool
     segment: str
     offset: int
     length: int
@@ -65,7 +66,12 @@ model ReceiptProjection:
 
     def matches(self, location: Location, generation: str) -> bool:
         """Require the original authenticated bytes at their current physical placement."""
-        return self.segment == location.segment and self.offset == location.offset and self.length == location.length and self.revision == location.digest and self.generation == generation
+        return (
+            self.segment == location.segment and self.offset == location.offset
+            and self.length == location.length and self.revision == location.digest
+            and self.inline_value == location.inline_value
+            and self.generation == generation
+        )
 
 
 pub class ReceiptProjectionCache:
@@ -148,7 +154,8 @@ pub class ReceiptProjectionCache:
             self.entries = {}
             self.retained_bytes = 0
         self.entries[key] = ReceiptProjection(
-            revision=location.digest, segment=location.segment, offset=location.offset, length=location.length,
+            revision=location.digest, inline_value=location.inline_value,
+            segment=location.segment, offset=location.offset, length=location.length,
             generation=generation, output=output, profile=profile, certificate=certificate, size=cost,
         )
         self.retained_bytes += cost

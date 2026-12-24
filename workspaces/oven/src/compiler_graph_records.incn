@@ -2,7 +2,8 @@
 
 from rust::std::rc import Rc
 from cfg_predicate import identifier
-from compiler_body_keys import EXECUTABLE_BODY_PROFILE
+from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE
+from compiler_source_projection import SourceFamily
 from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
 from graph_read_demands import note_graph_demand
@@ -21,7 +22,6 @@ from pub::incan_platform.store import (
     begin,
     commit,
     get,
-    first_stored_key,
     keys_with_prefix,
     locate_value,
     lookup,
@@ -31,15 +31,12 @@ from pub::incan_platform.store import (
     stage_delete,
     stage_put,
 )
+from pub::incan_platform.store.segment_data import StagedValue, payload_hash_work
+from pub::incan_platform.store.staged_values import stage_value
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
 from pub::incan_platform.store.index import Location
 from pub::incan_platform.store.view_layers import visible_entries_for_prefixes, visible_prefix_entries
-from pub::internal_models import (
-    ProducerRank,
-    ProducerStage,
-    decode_read_receipt_view,
-    encode_read_receipt,
-)
+from pub::internal_models import ProducerRank, decode_read_receipt_view, encode_read_receipt
 from pub::internal_models.records import (
     ReadReceipt,
     ReadWitness,
@@ -51,11 +48,49 @@ from pub::internal_models.records import (
 pub from compiler_graph_witnesses import witness_request, witnesses_validate
 pub from compiler_receipt_projections import ReceiptProjectionCache
 from compiler_receipt_projections import authenticated_receipt, receipt_record_key, validate_receipt_authority
+from compiler_evaluation_history import SupersededOutput, retained_evaluation, stage_superseded
 from compiler_graph_rows import (
-    Evaluation, IncomingEdge, OutgoingEdge, encode_evaluation, encode_incoming, encode_pointer,
-    evaluation_value_digest, read_evaluation, read_identity, read_incoming, read_outgoing, read_pointer,
+    Evaluation,
+    IncomingEdge,
+    OutgoingEdge,
+    encode_evaluation,
+    encode_incoming,
+    encode_pointer,
+    evaluation_value_digest,
+    read_evaluation,
+    read_identity,
+    read_outgoing,
+    read_pointer,
 )
 from pub::incan_platform.error_text import store_result
+from compiler_graph_readers import index_components, record_slot, required_value, reverse_prefix, slot_index_key
+from pub::incan_platform.store.record_rows import StoreRow
+from std.primitives.crumb.values import Value
+pub from compiler_graph_readers import (
+    KEY_FAMILY_FIELD,
+    KEY_IDENTITY_PROFILE_FIELD,
+    KEY_ORIGIN_FIELD,
+    KEY_IDENTITY_FIELD,
+    KEY_FACET_FIELD,
+    KEY_CONTEXT_FIELD,
+    REVERSE_EDGE,
+    EditCutoff,
+    DirectReader,
+    InputReaders,
+    EditReaders,
+    edit_cutoff,
+    select_edit_readers,
+    readers_of,
+    decode_record_key,
+)
+
+static RUST_READER_PREFIX: str = (
+    REVERSE_EDGE + "\t" + SourceFamily.DeclarationLookup.value() + "\t" + SOURCE_PROFILE + "\t"
+)
+static RUST_DECLARATION_READER_PREFIX: str = (
+    REVERSE_EDGE + "\t" + SourceFamily.LibraryDeclaration.value() + "\t" + IDENTITY_PROFILE + "\t"
+)
+
 
 # Where the schema and the slot's family, origin and identity sit in an output-index key, which names its schema and
 # profile and then the slot's family, identity profile, origin, identity and facet.
@@ -63,15 +98,6 @@ pub const OUTPUT_SCHEMA_FIELD: int = 0
 pub const OUTPUT_FAMILY_FIELD: int = 2
 pub const OUTPUT_ORIGIN_FIELD: int = 4
 pub const OUTPUT_IDENTITY_FIELD: int = 5
-# Where each field sits in an encoded six-field record key.
-pub const KEY_FAMILY_FIELD: int = 0
-pub const KEY_IDENTITY_PROFILE_FIELD: int = 1
-pub const KEY_ORIGIN_FIELD: int = 2
-pub const KEY_IDENTITY_FIELD: int = 3
-pub const KEY_FACET_FIELD: int = 4
-pub const KEY_CONTEXT_FIELD: int = 5
-
-
 pub model PublishedEvaluation:
     """The one selected generation and identities installed by a completed evaluation transaction."""
 
@@ -101,9 +127,13 @@ pub model ReusableEvaluation:
     pub value: bytes
     pub value_digest: str
     pub receipt: ReadReceipt
+    # The content root that names the receipt, which a later read of one of its witnesses reports as its demand.
+    pub receipt_root: str
     pub receipt_bytes: int
     pub namespace: int
     pub location: Option[Location] = None
+    # The retained generation an evaluation its slot moved on from was read from, leased until its frame is read.
+    pub holder: Option[Snapshot] = None
 
 
 pub model ReusableRecord:
@@ -115,6 +145,7 @@ pub model ReusableRecord:
     pub receipt: ReadReceipt
     pub namespace: int
     pub location: Option[Location] = None
+    pub holder: Option[Snapshot] = None
 
 
 model EdgeFact:
@@ -157,6 +188,21 @@ pub def prepare_evaluation(
     receipt: ReadReceipt,
     expected_value_digest: str = "",
 ) -> Result[PreparedEvaluation, str]:
+    """Capture one immutable value and stage its evaluation, receipt and reverse read edges."""
+    return prepare_staged_evaluation(
+        transaction, claim_key, rank,
+        StagedValue.create(value), receipt, expected_value_digest,
+    )
+
+
+pub def prepare_staged_evaluation(
+    mut transaction: Transaction,
+    claim_key: str,
+    rank: ProducerRank,
+    value: StagedValue,
+    receipt: ReadReceipt,
+    expected_value_digest: str = "",
+) -> Result[PreparedEvaluation, str]:
     """
     Stage a value, evaluation, completed receipt and the reverse edges of its reads in a caller-owned transaction.
 
@@ -168,18 +214,18 @@ pub def prepare_evaluation(
     if rank.namespace < 0 or rank.dependency < 0:
         return Err("a completed evaluation requires a nonnegative certified rank")
     value_key = encode_record_key(receipt.preparation.output)?
-    value_digest = content_digest(value)
+    value_digest = hexlify(value.payload_digest())
     if expected_value_digest != "" and value_digest != expected_value_digest:
         return Err("retained compiler value differs from its selected witness")
     edges = normalized_edges(receipt.witnesses)?
-    receipt_bytes = encode_read_receipt(receipt)?
-    receipt_root = content_digest(receipt_bytes)
+    receipt_value = StagedValue.create(encode_read_receipt(receipt)?)
+    receipt_root = hexlify(receipt_value.payload_digest())
     receipt_key = "incan.engine.receipt\t" + receipt_root
     evaluation_key = evaluation_record_key(receipt.scope.profile, value_key)
     evaluation = encode_evaluation(receipt.scope.profile, value_key, claim_key, value_digest, receipt_root, rank)?
 
-    stage_put(transaction, value_key, value)
-    stage_put(transaction, receipt_key, receipt_bytes)
+    stage_value(transaction, value_key, value)
+    stage_value(transaction, receipt_key, receipt_value)
     stage_put(transaction, evaluation_key, evaluation)
     stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, encode_pointer(value_key)?)
     forward = forward_reads(value_key, receipt.scope.profile, edges)
@@ -198,85 +244,6 @@ pub def prepare_evaluation(
             edge_count=len(edges),
         ),
     )
-
-
-pub model EditCutoff:
-    """
-    The selected evaluations whose witnesses an edit can have made stale, named once from the prior graph's reverse
-    edges: every evaluation that reads a record the edit changed, and every evaluation that reads such an
-    evaluation's output, in the profiles the edit is read in. Every other evaluation is valid by the snapshot it is
-    selected from, so its witnesses are not read back through the store. The default cutoff is inactive and validates
-    every selected evaluation.
-    """
-
-    pub active: bool = false
-    pub stale: set[str] = set()
-    # The unit's modules captured with the bytes their selected projection was made from: their source records are
-    # the selected graph's, so a retained owner's current source need not be projected to be compared with them.
-    pub carried: set[str] = set()
-
-    pub def revalidates(self, value_key: str) -> bool:
-        """Whether the evaluation of this output must have its witnesses read back before it is reused."""
-        return not self.active or value_key in self.stale
-
-
-pub def edit_cutoff(selected: Snapshot, changed: list[RecordKey], profiles: list[str]) -> Result[EditCutoff, str]:
-    """Name every evaluation of `profiles` that reads one of the `changed` records, directly or through other readers."""
-    return Ok(select_edit_readers(selected, changed, profiles, true)?.cutoff)
-
-
-pub model DirectReader:
-    """A selected output and the producer profile under which it read the input."""
-
-    pub profile: str
-    pub output: RecordKey
-
-
-pub model InputReaders:
-    """The exact input and current outputs whose prior evaluations read it."""
-
-    pub input: RecordKey
-    pub readers: list[DirectReader] = []
-
-
-pub model EditReaders:
-    """The direct readers of changed inputs and the transitive cutoff derived from the same snapshot."""
-
-    pub direct: list[InputReaders]
-    pub cutoff: EditCutoff
-
-
-pub def select_edit_readers(
-    selected: Snapshot, changed: list[RecordKey], profiles: list[str], follow_readers: bool,
-) -> Result[EditReaders, str]:
-    """
-    Load the direct readers once for all profiles and retain the exact input causes for downstream selection.
-    When requested, follow those same readers to build the cutoff. Only this walk owns the decoded index rows.
-    """
-    mut ranges = ReaderRanges()
-    direct = ranges.select(selected, changed, profiles)?
-    if not follow_readers:
-        return Ok(EditReaders(direct=direct, cutoff=EditCutoff()))
-    mut cutoff = EditCutoff(active=true)
-    mut frontier = stale_reader_outputs(direct, cutoff)?
-    while len(frontier) > 0:
-        readers = ranges.select(selected, frontier, profiles)?
-        frontier = stale_reader_outputs(readers, cutoff)?
-    return Ok(EditReaders(direct=direct, cutoff=cutoff))
-
-
-def stale_reader_outputs(
-    inputs: Borrowed[list[InputReaders]], mut cutoff: EditCutoff,
-) -> Result[list[RecordKey], str]:
-    """Mark every reached output stale and visit a shared or cyclic reader's own range at most once."""
-    mut frontier: list[RecordKey] = []
-    for input in inputs:
-        for reader in input.readers:
-            output = encode_record_key(reader.output)?
-            if output not in cutoff.stale:
-                cutoff.stale.add(output)
-                frontier.append(reader.output)
-    return Ok(frontier)
 
 
 pub def reusable_evaluation(
@@ -328,50 +295,66 @@ pub def evaluation_authority(
 ) -> Result[Option[tuple[Evaluation, ReadReceipt]], str]:
     """Bind an exact output slot to its completed, content-addressed read receipt."""
     match sized_evaluation_authority(selected, output, profile, plan_reads)?:
-        Some((evaluation, receipt, _)) => return Ok(Some((evaluation, receipt)))
+        Some((evaluation, receipt, _, _)) => return Ok(Some((evaluation, receipt)))
         None => return Ok(None)
 
 
 def sized_evaluation_authority(
-    selected: Snapshot, output: RecordKey, profile: str, plan_reads: PlanReads,
-) -> Result[Option[tuple[Evaluation, ReadReceipt, int]], str]:
-    """Keep the authenticated receipt's encoded size for request-local retention limits."""
+    selected: Snapshot, output: RecordKey, profile: str, plan_reads: PlanReads, retained: bool = false,
+) -> Result[Option[tuple[Evaluation, ReadReceipt, int, Option[Snapshot]]], str]:
+    """
+    Keep the authenticated receipt's encoded size for request-local retention limits, and the retained generation an
+    evaluation was read from when `retained` lets its slot have moved on from it.
+    """
     value_key = encode_record_key(output)?
-    evaluation = match selected_evaluation(selected, value_key, profile, plan_reads)?:
+    evaluation, holder = match selected_evaluation(selected, value_key, profile, plan_reads, retained)?:
         Some(value) => value
         None => return Ok(None)
-    mapped = evaluation_receipt_frame(selected, evaluation, plan_reads)?
+    mapped = evaluation_receipt_frame(selected, evaluation, plan_reads, holder)?
     receipt_bytes = mapped.len()
     receipt = decode_read_receipt_view(mapped)?
     validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
-    return Ok(Some((evaluation, receipt, receipt_bytes)))
+    return Ok(Some((evaluation, receipt, receipt_bytes, holder)))
 
 
 def evaluation_receipt_frame(
-    selected: Snapshot, evaluation: Borrowed[Evaluation], plan_reads: PlanReads,
+    selected: Snapshot, evaluation: Borrowed[Evaluation], plan_reads: PlanReads, holder: Option[Snapshot] = None,
 ) -> Result[MappedView, str]:
     """Share authentication of the same lowering receipt during reuse and retirement."""
     if evaluation.profile != LOWERING_PROFILE:
+        if let Some(held) = holder:
+            return authenticated_receipt(held, evaluation.receipt_root)
         return authenticated_receipt(selected, evaluation.receipt_root)
-    key = "incan.engine.receipt\t" + evaluation.receipt_root
+    key = receipt_record_key(evaluation.receipt_root)
     match plan_reads.frame(selected, key, "receipt-frame")?:
         Some(frame) => return Ok(frame)
         None => return Err("selected compiler evaluation is incomplete")
 
 
 def selected_evaluation(
-    selected: Snapshot, value_key: str, profile: str, plan_reads: PlanReads = PlanReads(),
-) -> Result[Option[Evaluation], str]:
-    """Authenticate the exact evaluation before consulting its receipt or value."""
+    selected: Snapshot, value_key: str, profile: str, plan_reads: PlanReads = PlanReads(), retained: bool = false,
+) -> Result[Option[tuple[Evaluation, Option[Snapshot]]], str]:
+    """
+    Authenticate the exact evaluation before consulting its receipt or value. When `retained` allows it, an evaluation
+    whose slot moved on is read from the generation that still holds it, which is returned leased; the request's Plan
+    reads then select its value and receipt there too.
+    """
     if profile == "":
         return Err("a reusable compiler evaluation requires a producer profile")
     evaluation_key = evaluation_record_key(profile, value_key)
     mut value: Option[bytes] = None
-    if profile == LOWERING_PROFILE or plan_reads.shared_graph_inputs:
+    plan_frames = profile == LOWERING_PROFILE or plan_reads.shared_graph_inputs
+    if plan_frames:
         value = plan_reads.value(selected, evaluation_key, "evaluation")?
     else:
         note_graph_demand("evaluation", selected, evaluation_key)
         value = store_result(get(selected, evaluation_key))?
+    mut holder: Option[Snapshot] = None
+    if value is None and retained:
+        if let Some(held) = retained_evaluation(selected, evaluation_key)?:
+            note_graph_demand("evaluation", held, evaluation_key)
+            value = store_result(get(held, evaluation_key))?
+            holder = Some(held)
     encoded = match value:
         Some(value) => value
         None => return Ok(None)
@@ -379,7 +362,11 @@ def selected_evaluation(
     evaluation = read_evaluation(encoded)?
     if evaluation.profile != profile or evaluation.output != value_key:
         return Err("selected compiler evaluation has mismatched authority")
-    return Ok(Some(evaluation))
+    if let Some(held) = holder.clone():
+        if plan_frames:
+            keys = [evaluation_key, value_key, receipt_record_key(evaluation.receipt_root)]
+            plan_reads.hold_history(selected, held, keys)?
+    return Ok(Some((evaluation, holder)))
 
 
 def select_evaluation(
@@ -396,7 +383,9 @@ def select_evaluation(
     Validate an output, unless the edit's `cutoff` leaves it valid by the snapshot, and share only successful
     selections of the same pinned family read.
     """
-    evaluation, receipt, receipt_bytes = match sized_evaluation_authority(selected, output, profile, plan_reads)?:
+    evaluation, receipt, receipt_bytes, holder = match sized_evaluation_authority(
+        selected, output, profile, plan_reads, true,
+    )?:
         Some(authority) => authority
         None => return Ok(None)
     if let Some(reach) = plan_reach:
@@ -405,10 +394,12 @@ def select_evaluation(
             return Ok(None)
     value_key = evaluation.output
     value_digest = evaluation.value_digest
+    # An evaluation whose slot moved on keeps its frames in the generation that still holds it.
+    source = holder.clone().unwrap_or(selected.clone())
     mut value: bytes = b""
     mut location: Option[Location] = None
     if defer_payload:
-        location = Some(deferred_frame(selected, value_key)?)
+        location = Some(deferred_frame(source, value_key)?)
     elif plan_reads.handles(output):
         value = match plan_reads.value(selected, value_key, "evaluation-value")?:
             Some(found) => found
@@ -416,20 +407,37 @@ def select_evaluation(
     else:
         # The store has just checked the value's frame against the index; the evaluation's value digest was bound to
         # this frame when both were published in one transaction, so the value is hashed once, there.
-        note_graph_demand("evaluation-value", selected, value_key)
-        value = required_value(selected, value_key)?
-    # Outside a transaction, no read is left to another writer.
-    if cutoff.revalidates(value_key) and not witnesses_validate(
+        note_graph_demand("evaluation-value", source, value_key)
+        value = required_value(source, value_key)?
+    # Outside a transaction, no read is left to another writer. A retained evaluation's reverse entries left with it,
+    # so no edit cutoff accounts for its reads: they are always checked in this snapshot.
+    if (holder is not None or cutoff.revalidates(value_key)) and not witnesses_validate(
         selected, evaluation.receipt_root, receipt, selected_witnesses, set(), plan_reads,
     )?:
         return Ok(None)
     # A checked row is already authenticated by this snapshot and the evaluation digest. Its complete
-    # contents have the same digest as the canonical whole-row witness used by the next checker phase.
-    if not defer_payload and output.identity_profile != SOURCE_PROFILE and checked_row_family(output.family) and len(selected_witnesses) < 8192 and len(value_key) <= 4096:
+    # contents have the same digest as the canonical whole-row witness used by the next checker phase. A retained
+    # row is not in this snapshot.
+    if holder is None and not defer_payload and output.identity_profile != SOURCE_PROFILE and checked_row_family(output.family) and len(selected_witnesses) < 8192 and len(value_key) <= 4096:
         if let Ok(request) = checked_row_request(output, len(value)):
             selected_witnesses[value_key] = (request, value_digest)
     return Ok(Some(ReusableEvaluation(value=value, value_digest=value_digest, receipt=receipt,
-        receipt_bytes=receipt_bytes, namespace=evaluation.namespace, location=location)))
+        receipt_root=evaluation.receipt_root, receipt_bytes=receipt_bytes, namespace=evaluation.namespace,
+        location=location, holder=holder)))
+
+
+pub def retained_lowering_value(
+    selected: Snapshot, key: str, role: str, plan_reads: PlanReads,
+) -> Result[Option[bytes], str]:
+    """
+    The bytes of an exact lowering record: the current ones, or those of an evaluation its slot moved on from, from the
+    generation that still holds it. The caller checks them against the digest its witness recorded.
+    """
+    if let Some(found) = plan_reads.value(selected, key, role)?:
+        return Ok(Some(found))
+    if selected_evaluation(selected, key, LOWERING_PROFILE, plan_reads, true)? is None:
+        return Ok(None)
+    return plan_reads.value(selected, key, role)
 
 
 def deferred_frame(selected: Snapshot, key: str) -> Result[Location, str]:
@@ -541,7 +549,9 @@ pub model NamespaceRecord:
     pub value: bytes = b""
     pub value_digest: str = ""
     pub rank_certificate: str
+    pub namespace: int = 0
     pub location: Option[Location] = None
+    pub holder: Option[Snapshot] = None
 
 
 pub model NamespaceRecordSelection:
@@ -577,8 +587,9 @@ pub def select_namespace_records(
     frames.select_locations(selected, ordinary + [evaluation_record_key(profile, output) for output in ordinary])?
     mut completed: Dict[str, Evaluation] = {}
     for output in ordinary:
-        if let Some(evaluation) = selected_evaluation(selected, output, profile, frames)?:
-            completed[output] = evaluation
+        match selected_evaluation(selected, output, profile, frames)?:
+            Some((evaluation, _)) => completed[output] = evaluation
+            None => pass
     frames.select_locations(selected, [receipt_record_key(evaluation.receipt_root) for evaluation in completed.values()])?
     mut records: list[NamespaceRecord] = []
     for output in outputs:
@@ -587,7 +598,7 @@ pub def select_namespace_records(
             match select_evaluation(selected, key, profile, verified, true, cutoff, slots.plan_reach)?:
                 Some(full) =>
                     records.append(NamespaceRecord(key=key, value_digest=full.value_digest, location=full.location,
-                        rank_certificate=full.receipt.preparation.rank_certificate))
+                        rank_certificate=full.receipt.preparation.rank_certificate, namespace=full.namespace, holder=full.holder))
                 None => pass
         else:
             evaluation = match completed.get(output):
@@ -599,11 +610,12 @@ pub def select_namespace_records(
                 Some(found) if not found.tombstone => found
                 _ => return Err("selected compiler evaluation is incomplete")
             records.append(NamespaceRecord(key=key, value_digest=evaluation.value_digest, location=Some(location),
-                rank_certificate=certificate))
+                rank_certificate=certificate, namespace=evaluation.namespace))
     return Ok(records)
 
 pub def reusable_checker_records(
     selected: Snapshot, profile: str, slots: Option[OutputSlots], executable: bool = true, cutoff: EditCutoff = EditCutoff(),
+    invalid_frames: list[str] = [],
 ) -> Result[tuple[list[ReusableRecord], list[ReusableRecord], list[ReusableRecord]], str]:
     """Validate the selected checker families against one pinned snapshot, sharing their exact input reads."""
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
@@ -615,6 +627,7 @@ pub def reusable_checker_records(
         if let Some(selected_slots) = slots:
             mut current = selected_slots.clone()
             current.identity_profile = EXECUTABLE_BODY_PROFILE
+            current.excluded.extend(invalid_frames)
             body_slots = Some(current)
         bodies = select_family_records(selected, "body-ir", profile, body_slots, verified, false, cutoff)?
     return Ok((locals, finals, bodies))
@@ -636,7 +649,8 @@ def select_family_records(
         match select_evaluation(selected, key, profile, verified, defer_payload, cutoff, reach, plan_reads)?:
             Some(reused) =>
                 records.append(ReusableRecord(key=key, value=reused.value, value_digest=reused.value_digest,
-                    receipt=reused.receipt, namespace=reused.namespace, location=reused.location))
+                    receipt=reused.receipt, namespace=reused.namespace, location=reused.location,
+                    holder=reused.holder))
             None => pass
     return Ok(records)
 
@@ -753,7 +767,7 @@ def uncarried_output(
 ) -> Result[Option[str], str]:
     """Use the authenticated index revision to skip a pointer to an exact output already supplied by its module."""
     for output in carried:
-        pointer = Write(key=key, kind=KIND_VALUE, value=encode_pointer(output)?, expect=EXPECT_ANY)
+        pointer = Write.create(key=key, kind=KIND_VALUE, value=encode_pointer(output)?, expect=EXPECT_ANY)
         if store_result(matches_value_frame(pointer, location))?:
             return Ok(None)
     mut pointer: bytes = b""
@@ -838,7 +852,7 @@ pub def select_slot_record(
     match select_evaluation(selected, key, profile, verified, false, cutoff, plan_reads=plan_reads)?:
         Some(reused) =>
             return Ok(Some(ReusableRecord(key=key, value=reused.value, value_digest=reused.value_digest,
-                receipt=reused.receipt, namespace=reused.namespace, location=reused.location)))
+                receipt=reused.receipt, namespace=reused.namespace, location=reused.location, holder=reused.holder)))
         None => return Ok(None)
 
 
@@ -861,118 +875,67 @@ def family_range(family: str, profile: str) -> Result[str, str]:
     return Ok("incan.engine.output/2\t" + profile + "\t" + family + "\t")
 
 
-pub def readers_of(selected: Snapshot, changed: list[RecordKey], profile: str) -> Result[list[RecordKey], str]:
-    """Return the ordered, deduplicated reader outputs of the selected profile."""
-    mut ranges = ReaderRanges()
-    mut readers: Dict[str, RecordKey] = {}
-    for input in ranges.select(selected, changed, [profile])?:
-        for reader in input.readers:
-            readers[encode_record_key(reader.output)?] = reader.output
-    return Ok([readers[key] for key in sorted([item for item in readers.keys()])])
+const RETIRED_PROFILE_PREFIX: str = "incan.engine.retired-profile/1\t"
 
 
-model ReaderRanges:
+pub def is_retired_profile_key(key: str) -> bool:
+    """Whether `key` selects the compiler retirement authority for an origin and producer."""
+    return key.startswith(RETIRED_PROFILE_PREFIX)
+
+
+def retired_profile_shape() -> StoreRow:
+    """Describe the profile through which this origin's producer outputs have been retired."""
+    return StoreRow.define(b"retpro\x00", "incan.engine.retired-profile/1", [("profile", "string")])
+
+
+pub def retire_compiler_versions(
+    selected: Snapshot, mut transaction: Transaction, origin: str, current: str,
+) -> Result[None, str]:
     """
-    Authenticated reverse ranges and output slots for one walk of one pinned view. A slot's edge frames are decoded
-    once, even when the walk reaches different exact contexts in that slot. Nothing is retained across selections.
+    1. Select the last completed retirement of this origin's producer profiles.
+    2. Retire the obsolete output and edge entries when the selected profile changes.
+    3. Carry the profile evidence with the compared transaction, even when it is already current.
     """
-
-    visited: set[str] = set()
-    incoming: Dict[str, Dict[str, list[IncomingEdge]]] = {}
-    outputs: Dict[str, Option[RecordKey]] = {}
-
-    def select(
-        mut self, selected: Snapshot, inputs: list[RecordKey], profiles: list[str],
-    ) -> Result[list[InputReaders], str]:
-        """Resolve each exact input against the cached range for its slot, in the caller's input order."""
-        mut result: list[InputReaders] = []
-        if len(profiles) == 0:
-            return Ok(result)
-        for target in inputs:
-            exact = encode_record_key(target)?
-            if exact in self.visited:
-                continue
-            self.visited.add(exact)
-            slot = record_slot(exact)?
-            if slot not in self.incoming:
-                self.incoming[slot] = read_incoming_range(selected, slot)?
-            if target.context not in self.incoming[slot]:
-                continue
-            readers = select_input_readers(selected, self.incoming[slot][target.context], self.outputs, profiles)?
-            if len(readers) > 0:
-                result.append(InputReaders(input=target, readers=readers))
-        return Ok(result)
-
-
-def read_incoming_range(selected: Snapshot, slot: str) -> Result[Dict[str, list[IncomingEdge]], str]:
-    """Read one reverse range, grouping its authenticated readers by exact target context."""
-    mut edges: Dict[str, list[IncomingEdge]] = {}
-    prefix = "incan.engine.edge-in/3\t" + slot + "\t"
-    for indexed in store_result(keys_with_prefix(selected, prefix))?:
-        note_graph_demand("reverse-edge", selected, indexed)
-        edge = read_incoming(required_value(selected, indexed)?, slot)?
-        if edge.context not in edges:
-            edges[edge.context] = []
-        edges[edge.context].append(edge)
-    return Ok(edges)
-
-
-def select_input_readers(
-    selected: Snapshot, edges: Borrowed[list[IncomingEdge]], mut outputs: Dict[str, Option[RecordKey]],
-    profiles: list[str],
-) -> Result[list[DirectReader], str]:
-    """Resolve prior witnesses of an exact input through each selected profile's current output index."""
-    mut readers: list[DirectReader] = []
-    for edge in edges:
-        if edge.profile not in profiles:
-            continue
-        key = edge.profile + "\t" + edge.reader
-        if key not in outputs:
-            outputs[key] = match current_reader(selected, edge.profile, edge.reader)?:
-                Some(output) => Some(decode_record_key(output)?)
-                None => None
-        if let Some(output) = outputs[key]:
-            readers.append(DirectReader(profile=edge.profile, output=output))
-    return Ok(readers)
-
-
-def index_components(selected: Snapshot, prefix: str) -> Result[list[str], str]:
-    """Seek each immediately nested component once. A tab's byte successor skips the entire component."""
-    mut components: list[str] = []
-    mut lower = prefix.clone()
-    while let Some(key) = store_result(first_stored_key(selected, lower))?:
-        if not key.startswith(prefix):
-            break
-        fields = key[len(prefix):].split("\t")
-        if len(fields) < 2 or fields[0] == "":
-            return Err(f"invalid compiler output index component under {prefix}")
-        components.append(fields[0])
-        lower = prefix + fields[0] + "\n"
-    return Ok(components)
-
-
-pub def retire_compiler_versions(selected: Snapshot, mut transaction: Transaction, origin: str, current: str) -> Result[None, str]:
-    """
-    Remove obsolete output pointers for this producer and source origin before publishing new values.
-    Compiler versions can produce different physical bytes for the same logical output key. The source
-    transaction retires their old indexes and edges atomically. Earlier snapshots still own their values.
-    """
-    if selected.index == "":
-        return Ok(None)
+    # 1. The first activation of a pre-marker view still needs to see every old version.
     parts = current.split("/")
     if len(parts) != 2 or parts[0] == "" or parts[1] == "" or "\t" in current or "\t" in origin:
         return Err(f"invalid compiler version {current} or source origin {origin}")
-    versions = "incan.engine.output/2\t" + parts[0] + "/"
+    producer = parts[0] + "/"
+    key = RETIRED_PROFILE_PREFIX + parts[0] + "\t" + origin
+    shape = retired_profile_shape()
+    note_graph_demand("retired-profile", selected, key)
+    recorded = store_result(get(selected, key))?
+    versions = "incan.engine.output/2\t" + producer
+    # 2. Later transitions read only the departing version's index ranges.
+    if let Some(data) = recorded:
+        fields = store_result(shape.decode(key, data))?
+        match fields[0]:
+            Value.Text(previous) =>
+                if not previous.startswith(producer) or len(previous) == len(producer) or "\t" in previous:
+                    return Err(f"invalid retired compiler profile {previous} for {origin}")
+                if previous != current:
+                    retire_profile(selected, transaction, origin, versions + previous[len(producer):] + "\t")?
+                    stage_put(transaction, key, store_result(shape.encode(key, [Value.Text(current)]))?)
+                else:
+                    stage_put(transaction, key, data)
+            _ => return Err(f"invalid retired compiler profile for {origin}")
+        return Ok(None)
     for version in index_components(selected, versions)?:
-        if version == parts[1]:
-            continue
-        family_root = versions + version + "\t"
-        for family in index_components(selected, family_root)?:
-            identities = family_root + family + "\t"
-            for identity in index_components(selected, identities)?:
-                scoped = identities + identity + "\t" + origin + "\t"
-                for key in store_result(keys_with_prefix(selected, scoped))?:
-                    stage_delete(transaction, key)
+        if version != parts[1]:
+            retire_profile(selected, transaction, origin, versions + version + "\t")?
+    # 3. The marker and the output withdrawals become visible together.
+    stage_put(transaction, key, store_result(shape.encode(key, [Value.Text(current)]))?)
+    return Ok(None)
+
+
+def retire_profile(selected: Snapshot, mut transaction: Transaction, origin: str, output_root: str) -> Result[None, str]:
+    """Withdraw only the selected origin's indexes from one displaced producer profile."""
+    for family in index_components(selected, output_root)?:
+        identities = output_root + family + "\t"
+        for identity in index_components(selected, identities)?:
+            scoped = identities + identity + "\t" + origin + "\t"
+            for key in store_result(keys_with_prefix(selected, scoped))?:
+                stage_delete(transaction, key)
     return Ok(None)
 
 
@@ -1003,21 +966,25 @@ pub def supersede_outputs(
     so the new evaluation writes its edges over the earlier one's, under the same keys, also when the edit replaced
     the records it reads; only the earlier edges it does not write again leave. A family selection and a reader lookup
     then meet one output per slot and one edge per current read instead of one per earlier edit, and neither index
-    grows with edits. The superseded values, evaluations and receipts stay, content named.
+    grows with edits. Each earlier evaluation then leaves the current view with its value and receipt, readable from
+    the generation a retained row names, unless another slot's current evaluation still reads its record
+    (`stage_superseded`).
     """
     if selected.index == "":
         return Ok(None)
     writing, slots, renewed_scopes = output_replacements(transaction.writes)
     mut removed_scope_edges: set[str] = set()
+    mut superseded: list[SupersededOutput] = []
     for slot in sorted([key for key in slots]):
         # An earlier Oven keyed a slot's outputs by their context as well; the slot's own entry replaces them.
         for old in store_result(keys_with_prefix(selected, slot + "\t"))?:
             stage_delete(transaction, old)
-        retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads)?
-    # Both source-binding and executable scope facts stay while the active graph has a reader.
+        if let Some(prior) = retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads)?:
+            superseded.append(prior)
+    # Independently addressed scope and Rust facts stay while the active graph has a reader.
     candidates = set(["\t".join(key.split("\t")[1:6]) for key in removed_scope_edges])
     for slot in sorted([item for item in candidates if item not in renewed_scopes]):
-        readers = store_result(keys_with_prefix(selected, "incan.engine.edge-in/3\t" + slot + "\t"))?
+        readers = store_result(keys_with_prefix(selected, reverse_prefix(slot)))?
         mut retained = false
         for reader in readers:
             if reader not in removed_scope_edges:
@@ -1025,7 +992,8 @@ pub def supersede_outputs(
                 break
         if not retained:
             stage_delete(transaction, slot + "\t")
-    return Ok(None)
+    # Every reverse entry the transaction retires is staged, so a reader that remains is a current one.
+    return stage_superseded(selected, transaction, superseded)
 
 
 pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str, int], set[str], set[str]]:
@@ -1049,9 +1017,12 @@ pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str
 
 
 def is_demanded_scope_edge(key: str) -> bool:
-    """Identify reverse witnesses of independent scope values whose last consumer controls retirement."""
-    return key.startswith("incan.engine.edge-in/3\tscope-name\t") or key.startswith(
-        "incan.engine.edge-in/3\t" + EXECUTABLE_SCOPE_FAMILY + "\t",
+    """Identify independent graph inputs whose last consumer controls retirement."""
+    return (
+        key.startswith("incan.engine.edge-in/3\tscope-name\t")
+        or key.startswith("incan.engine.edge-in/3\t" + EXECUTABLE_SCOPE_FAMILY + "\t")
+        or (key.startswith(RUST_READER_PREFIX) and "\tselected\t" in key)
+        or key.startswith(RUST_DECLARATION_READER_PREFIX)
     )
 
 
@@ -1062,9 +1033,10 @@ def retire_edges(
     writing: Dict[str, int],
     mut removed_scope_edges: set[str],
     plan_reads: PlanReads,
-) -> Result[None, str]:
+) -> Result[Option[SupersededOutput], str]:
     """
-    Remove the incoming entries of an output slot's earlier evaluation that this transaction does not write again.
+    Remove the incoming entries of an output slot's earlier evaluation that this transaction does not write again, and
+    return that evaluation.
 
     The earlier evaluation is the one the selected output index names for `slot`. Its reads are its receipt's
     witnesses, normalized exactly as `prepare_evaluation` normalized them, so its reverse entries are found without a
@@ -1088,16 +1060,9 @@ def retire_edges(
     else:
         note_graph_demand("output-slot", selected, slot)
         prior_pointer = store_result(get(selected, slot))?
-    if let Some(pointer) = prior_pointer:
-        # An authenticated frame can still be bound to another slot or producer: check both, as reuse does.
-        reader = checked_pointer(profile, slot, pointer)?
-        evaluation = match selected_evaluation(selected, reader, profile, plan_reads)?:
-            Some(found) => found
-            None => return Err("a selected output has no evaluation to retire its reads from")
-        receipt = decode_read_receipt_view(evaluation_receipt_frame(selected, evaluation, plan_reads)?)?
-        validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
-        for read in forward_reads(reader, profile, normalized_edges(receipt.witnesses)?):
-            earlier.append(read)
+    superseded = match prior_pointer:
+        Some(pointer) => Some(prior_evaluation_reads(selected, profile, slot, pointer, plan_reads, earlier)?)
+        None => None
     mut retired: set[str] = set()
     for incoming in incoming_keys(earlier)?:
         if incoming not in writing and incoming not in retired:
@@ -1105,7 +1070,27 @@ def retire_edges(
             retired.add(incoming)
             if is_demanded_scope_edge(incoming):
                 removed_scope_edges.add(incoming)
-    return Ok(None)
+    return Ok(superseded)
+
+
+def prior_evaluation_reads(
+    selected: Snapshot, profile: str, slot: str, pointer: bytes, plan_reads: PlanReads,
+    mut earlier: list[OutgoingEdge],
+) -> Result[SupersededOutput, str]:
+    """Add the reads of the evaluation a slot's index names to `earlier`, and name that evaluation's records."""
+    # An authenticated frame can still be bound to another slot or producer: check both, as reuse does.
+    reader = checked_pointer(profile, slot, pointer)?
+    evaluation, _ = match selected_evaluation(selected, reader, profile, plan_reads)?:
+        Some(found) => found
+        None => return Err("a selected output has no evaluation to retire its reads from")
+    receipt = decode_read_receipt_view(evaluation_receipt_frame(selected, evaluation, plan_reads)?)?
+    validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
+    for read in forward_reads(reader, profile, normalized_edges(receipt.witnesses)?):
+        earlier.append(read)
+    return Ok(SupersededOutput(
+        output=reader, profile=profile, evaluation_key=evaluation_record_key(profile, reader),
+        receipt_key=receipt_record_key(evaluation.receipt_root),
+    ))
 
 
 def forward_reads(reader: str, profile: str, edges: list[EdgeFact]) -> list[OutgoingEdge]:
@@ -1155,14 +1140,6 @@ def incoming_keys(edges: list[OutgoingEdge]) -> Result[list[str], str]:
     return Ok(keys)
 
 
-def record_slot(key: str) -> Result[str, str]:
-    """An encoded record key's slot: every field but the evaluated context, which an edit changes."""
-    fields = key.split("\t")
-    if len(fields) != 6:
-        return Err("compiler graph record key is malformed")
-    return Ok("\t".join(fields[:5]))
-
-
 pub def evaluation_record_key(profile: str, output: str) -> str:
     """Return the selected evaluation identity for one output under one exact producer profile."""
     identity = digest(("crumb-evaluation/2\n" + profile + "\n" + output).encode("utf-8"))
@@ -1182,7 +1159,7 @@ pub def output_index_key(profile: str, output: str) -> Result[str, str]:
     Where one profile's current output of a slot is indexed: under the slot, not the output's evaluated context, so the
     next evaluation of the slot writes its entry over the earlier one's. The entry's value is the output's record key.
     """
-    return Ok("incan.engine.output/2\t" + profile + "\t" + record_slot(output)?)
+    return Ok(slot_index_key(profile, record_slot(output)?))
 
 
 pub def evaluation_keys(receipt_key: str, receipt: ReadReceipt) -> Result[list[str], str]:
@@ -1193,23 +1170,6 @@ pub def evaluation_keys(receipt_key: str, receipt: ReadReceipt) -> Result[list[s
     written.append(output_index_key(profile, value_key)?)
     written.extend(incoming_keys(forward_reads(value_key, profile, normalized_edges(receipt.witnesses)?))?)
     return Ok(written)
-
-
-pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
-    """Decode the canonical six-field record key retained verbatim as the output index's value."""
-    fields = encoded.split("\t")
-    if len(fields) != 6:
-        return Err("compiler output index contains a malformed record key")
-    return Ok(
-        RecordKey(
-            family=fields[KEY_FAMILY_FIELD],
-            identity_profile=fields[KEY_IDENTITY_PROFILE_FIELD],
-            origin=fields[KEY_ORIGIN_FIELD],
-            identity=fields[KEY_IDENTITY_FIELD],
-            facet=fields[KEY_FACET_FIELD],
-            context=fields[KEY_CONTEXT_FIELD],
-        ),
-    )
 
 
 def normalized_edges(witnesses: list[ReadWitness]) -> Result[list[EdgeFact], str]:
@@ -1239,52 +1199,20 @@ def edge(kind: str, request: RecordRequest, evidence: str) -> Result[EdgeFact, s
     return Ok(EdgeFact(kind=kind, request=request, evidence=evidence))
 
 
-def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Option[str], str]:
-    """
-    The record an incoming entry's reader names now. The entry names the reading slot, and the output index names the
-    slot's current record; an entry an earlier Oven wrote names the reading record itself.
-    """
-    if len(reader.split("\t")) == 6:
-        return Ok(Some(reader))
-    indexed = "incan.engine.output/2\t" + profile + "\t" + reader
-    note_graph_demand("output-slot", selected, indexed)
-    match store_result(get(selected, indexed))?:
-        Some(output) =>
-            return Ok(Some(read_pointer(output)?))
-        None => return Ok(None)
-
-
-def required_value(selected: Snapshot, key: str) -> Result[bytes, str]:
-    """Read one graph-owned value whose absence makes the selected evaluation incomplete."""
-    match store_result(get(selected, key))?:
-        Some(value) => return Ok(value)
-        None => return Err("selected compiler evaluation is incomplete")
-
-
 def digest(value: bytes) -> str:
     """Return one lowercase content identity."""
     return hexlify(sha256.digest(value))
 
 
-def content_digest(value: bytes) -> str:
-    """The digest an evaluation binds a value or receipt by, counting the bytes hashed."""
-    hashed["bytes"] = hashed.get("bytes", 0) + len(value)
-    return digest(value)
-
-
-# Bytes this process hashed to bind values and receipts to their evaluations, for measuring; nothing is cached by them.
-static hashed: dict[str, int] = {}
-
-
 pub def authenticated_bytes() -> int:
-    """The bytes this process has hashed to bind evaluations to their values and receipts, or to check that binding."""
-    return hashed.get("bytes", 0)
+    """The value bytes actually hashed by this process, shared by evaluations and their staged store owners."""
+    return payload_hash_work()[1]
 
 
 pub def retire_output(mut transaction: Transaction, profile: str, output: RecordKey) -> Result[None, str]:
     """
-    Take one output out of its profile's output index without a successor, so no later request selects it. Its value,
-    evaluation and receipt stay, content named, as a superseded output's do.
+    Take one output out of its profile's output index without a successor, so no later request selects it. The
+    transaction's `supersede_outputs` then moves its value, evaluation and receipt out as a superseded output's.
     """
     stage_delete(transaction, output_index_key(profile, encode_record_key(output)?)?)
     return Ok(None)

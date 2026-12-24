@@ -57,7 +57,7 @@ impl TypeChecker {
             return None;
         }
         self.retain_rust_layout(&path, info);
-        let owner = body_ir::rust_item_identity(&path)?;
+        let owner = self.rust_public_item_identity(&path)?;
         let slot = Self::synthetic_member_identity(&owner, "0", SemanticSourceTargetKind::Field);
         let mut projections = vec![slot.clone()];
         let result = if field == "value" {

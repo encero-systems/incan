@@ -1,7 +1,7 @@
 //! A carrier keeps its lowering position when source enums are appended, and publication folds it into the plan.
 
 use super::support::{block, local, returning};
-use crate::carriers::fold_carrier_positions;
+use crate::carriers::{fold_carrier_positions, fold_native_frame};
 use crate::nominal::{
     NominalKind, NominalReference, ProductNominal, carrier_index, describe_nominals, resolve_nominals, unit_nominals,
 };
@@ -108,8 +108,14 @@ fn publication_folds_each_carrier_after_the_source_enums() -> Result<(), String>
         &span,
     );
     option.carrier = Carrier::Option;
+    let mut placed = function.clone();
+    fold_native_frame(&mut placed, 1)?;
     let plan = Plan::new(vec![tone, option], Vec::new(), vec![function], Vec::new(), span);
     let folded = fold_carrier_positions(plan, 1)?;
+    assert!(
+        placed == *folded.functions[0],
+        "individual placement changed the native frame"
+    );
     assert!(folded.functions[0].return_type == PlanType::Enum(1, "__IncanCarrier0".to_owned()));
     assert!(folded.functions[0].locals[0].ty == PlanType::Enum(1, "__IncanCarrier0".to_owned()));
     assert!(
@@ -126,19 +132,27 @@ fn publication_folds_each_carrier_after_the_source_enums() -> Result<(), String>
 #[test]
 fn publication_keeps_a_trait_type_a_frame_names() -> Result<(), String> {
     let span = source_span("carrier_positions.incn", 1, 1);
-    let readable = PlanType::Trait(CanonicalSymbolId {
-        namespace: SymbolNamespace::OrdinaryLexical,
-        origin: SymbolOrigin::Module(vec!["contracts".to_owned()]),
-        declaration_name: "Readable".to_owned(),
-        kind: DeclarationKind::Trait,
-        scope_discriminant: None,
-        declaration_span: HirSourceSpan {
-            file: "src/contracts.incn".to_owned(),
-            start: 4,
-            end: 12,
-            expansion: None,
-        },
-    });
+    let readable = PlanType::Trait(
+        CanonicalSymbolId {
+            namespace: SymbolNamespace::OrdinaryLexical,
+            origin: SymbolOrigin::Module(vec!["contracts".to_owned()]),
+            declaration_name: "Readable".to_owned(),
+            kind: DeclarationKind::Trait,
+            scope_discriminant: None,
+            declaration_span: HirSourceSpan {
+                file: "src/contracts.incn".to_owned(),
+                start: 4,
+                end: 12,
+                expansion: None,
+            },
+        }
+        .into(),
+    );
+    let retained = readable.clone();
+    let (PlanType::Trait(original), PlanType::Trait(shared)) = (&readable, &retained) else {
+        return Err("missing checked trait carrier".into());
+    };
+    assert!(std::ptr::eq(&**original, &**shared));
     let token = PlanType::TypeToken(vec![readable]);
     let carrier = carrier_index(0);
     let function = Function::new(

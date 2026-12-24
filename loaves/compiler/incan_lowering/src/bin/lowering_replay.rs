@@ -11,12 +11,13 @@
 //! publications are this replay's own, each call of a case reading the products its previous call wrote where the
 //! reference did; it records nothing, and exits 1, when any call's answer differs from the reference.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use incan_lowering::corpus::{
-    Case, Corpus, Outcome, Requirement, Step, produced_initializers, product_differs_only_by_initializers,
-    renamed_initializers, report_differs_only_by_initializers,
+    Case, Corpus, Outcome, Requirement, Step, initializer_names, produced_initializers,
+    product_differs_only_by_initializers, renamed_initializers, report_differs_only_by_initializers,
 };
 use incan_lowering::corpus_recording::{Recording, recordable};
 use incan_lowering::file_access;
@@ -217,6 +218,8 @@ fn inputs(corpus: &Corpus, step: &Step, directories: &StepDirectories) -> Result
         overflow_checks: step.overflow_checks,
         scalar_products,
         scalar_bodies: step.scalar_bodies.clone(),
+        linked_native_crates: Default::default(),
+        open_native_layouts: false,
         member_owners: Default::default(),
         linked_static_exports: Default::default(),
         record_report: step
@@ -284,7 +287,7 @@ fn replay_case(
     scratch: &Path,
     tally: &mut Tally,
     evidence: &Evidence,
-    mut recorded: Option<&mut Case>,
+    recorded: &mut Vec<RecordedStep>,
     differences: &mut Vec<String>,
 ) -> Result<(), String> {
     tally.cases += 1;
@@ -315,7 +318,7 @@ fn replay_case(
     for (index, step) in case.steps.iter().enumerate() {
         tally.steps += 1;
         directories.chained =
-            recorded.is_some() && index > 0 && step.products_before == case.steps[index - 1].products_after;
+            evidence.recording.is_some() && index > 0 && step.products_before == case.steps[index - 1].products_after;
         let (actual, unions) = replay_step(corpus, step, &mut directories, &mut continuation)?;
         if let Some(cursor) = trace.as_mut() {
             report_reuse(corpus, name, index, step, &cursor.take(), evidence.base.as_ref())?;
@@ -323,8 +326,8 @@ fn replay_case(
         // The reference named module static initializers by slot; this lowering names them by module identity.
         let expected_outcome = renamed_outcome(step, &actual, tally);
         let identical = actual == expected_outcome && unions == step.unions;
-        if let (Some(recording), Some(copy)) = (evidence.recording.as_ref(), recorded.as_deref_mut()) {
-            record_step(recording, copy, index, step, &directories)?;
+        if let Some(recording) = &evidence.recording {
+            recorded.push(RecordedStep::read(recording, step, &directories)?);
             if !identical {
                 differences.push(format!("{name} step {index} ({})", step.call));
             }
@@ -502,7 +505,7 @@ fn compare_publication(
     recording: Option<&Recording>,
 ) -> Result<(), String> {
     let digest = hex::encode(Sha256::digest(expected));
-    let Some(captured) = corpus.publication(&digest)? else {
+    let Some(mut captured) = corpus.publication(&digest)? else {
         return Ok(());
     };
     tally.publications += 1;
@@ -531,61 +534,109 @@ fn compare_publication(
             ));
         }
     }
-    files.sort();
+    files.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    captured.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
     if let Some(recording) = recording {
         recording.write_publication(&digest, &files)?;
     }
+    let names = OnceCell::new();
+    let comparison = compare_publication_files(&captured, &files, |name, want, have| {
+        let names = names.get_or_init(|| initializer_names(&plan));
+        !names.is_empty() && report_differs_only_by_initializers(name, want, have, names)
+    });
     tally.publication_files += captured.len();
-    tally.publication_files_identical += captured.iter().filter(|file| files.contains(file)).count();
-    let names = produced_initializers(produced)?;
-    let renamed_only = !names.is_empty()
-        && files.len() == captured.len()
-        && files
-            .iter()
-            .zip(&captured)
-            .all(|((have_name, have), (want_name, want))| {
-                have_name == want_name
-                    && (have == want || report_differs_only_by_initializers(want_name, want, have, &names))
-            });
-    if files == captured {
+    tally.publication_files_identical += comparison.identical;
+    if comparison.identical == captured.len() && files.len() == captured.len() {
         tally.publications_identical += 1;
-    } else if renamed_only {
+    } else if comparison.renamed_only {
         tally.publications_renamed += 1;
     } else {
-        let names = |list: &[(String, Vec<u8>)]| list.iter().map(|(file, _)| file.clone()).collect::<Vec<_>>();
-        let differing: Vec<String> = captured
-            .iter()
-            .filter(|file| !files.contains(file))
-            .map(|(file, _)| file.clone())
-            .collect();
+        let captured: Vec<_> = captured.iter().map(|(name, _)| name.as_str()).collect();
+        let published: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+        let differing = comparison.differing;
         tally.mismatches.push(format!(
-            "{name}: publication differs: captured {:?}, published {:?}, differing {differing:?}",
-            names(&captured),
-            names(&files)
+            "{name}: publication differs: captured {captured:?}, published {published:?}, differing {differing:?}"
         ));
     }
     Ok(())
 }
 
-/// Record one call's outputs in a case's copy: the products it read when its call chains, and the product and report
-/// files it left.
-fn record_step(
-    recording: &Recording,
-    copy: &mut Case,
-    index: usize,
-    step: &Step,
-    directories: &StepDirectories,
-) -> Result<(), String> {
-    if directories.chained {
-        copy.steps[index].products_before = copy.steps[index - 1].products_after.clone();
+/// The result of comparing each captured file with its produced counterpart by name.
+struct PublicationComparison<'a> {
+    identical: usize,
+    renamed_only: bool,
+    differing: Vec<&'a str>,
+}
+
+/// Walk both name-ordered inventories once. The rename comparison is needed only for a paired change that can
+/// still leave the complete publication equivalent.
+fn compare_publication_files<'a>(
+    captured: &'a [(String, Vec<u8>)],
+    produced: &[(String, Vec<u8>)],
+    renamed: impl Fn(&str, &[u8], &[u8]) -> bool,
+) -> PublicationComparison<'a> {
+    let mut comparison = PublicationComparison {
+        identical: 0,
+        renamed_only: captured.len() == produced.len(),
+        differing: Vec::new(),
+    };
+    let mut produced = produced.iter().peekable();
+    for (name, want) in captured {
+        while produced.next_if(|(current, _)| current < name).is_some() {
+            comparison.renamed_only = false;
+        }
+        let Some((_, have)) = produced.next_if(|(current, _)| current == name) else {
+            comparison.renamed_only = false;
+            comparison.differing.push(name);
+            continue;
+        };
+        if want == have {
+            comparison.identical += 1;
+        } else {
+            comparison.differing.push(name);
+            comparison.renamed_only = comparison.renamed_only && renamed(name, want, have);
+        }
     }
-    if step.scalar_products.is_some() {
-        copy.steps[index].products_after = recording.files(&directories.products)?;
+    comparison
+}
+
+/// Output inventory changes observed while replaying a step against its original capture.
+struct RecordedStep {
+    chained: bool,
+    products: Option<Vec<(String, String)>>,
+    report: Option<Vec<(String, String)>>,
+}
+
+impl RecordedStep {
+    /// Record the files the replay actually left for the directories selected by this step.
+    fn read(recording: &Recording, step: &Step, directories: &StepDirectories) -> Result<Self, String> {
+        Ok(Self {
+            chained: directories.chained,
+            products: step
+                .scalar_products
+                .as_ref()
+                .map(|_| recording.files(&directories.products))
+                .transpose()?,
+            report: step
+                .record_report
+                .as_ref()
+                .map(|_| recording.files(&directories.report))
+                .transpose()?,
+        })
     }
-    if step.record_report.is_some() {
-        copy.steps[index].report_after = recording.files(&directories.report)?;
+
+    /// Apply captured differences in order so chained steps name the preceding recorded products.
+    fn apply(self, case: &mut Case, index: usize) {
+        if self.chained {
+            case.steps[index].products_before = case.steps[index - 1].products_after.clone();
+        }
+        if let Some(products) = self.products {
+            case.steps[index].products_after = products;
+        }
+        if let Some(report) = self.report {
+            case.steps[index].report_after = report;
+        }
     }
-    Ok(())
 }
 
 /// Key every ordinary body of each records call as the lowering keys it and check the products the reference left.
@@ -1020,15 +1071,8 @@ fn main() {
         if inspected(&corpus, &path, &name, dump.as_deref(), records_keys, describe, &scratch) {
             continue;
         }
-        let mut copy = if evidence.recording.is_some() {
-            corpus.case(&path).ok()
-        } else {
-            None
-        };
-        if evidence.recording.is_some() && copy.is_none() {
-            differences.push(format!("{name}: case does not decode"));
-        }
-        let result = corpus.case(&path).map_err(String::from).and_then(|case| {
+        let result = corpus.case(&path).map_err(String::from).and_then(|mut case| {
+            let mut observed = Vec::new();
             replay_case(
                 &corpus,
                 &name,
@@ -1036,17 +1080,21 @@ fn main() {
                 &scratch,
                 &mut tally,
                 &evidence,
-                copy.as_mut(),
+                &mut observed,
                 &mut differences,
-            )
+            )?;
+            if evidence.recording.is_some() {
+                for (index, step) in observed.into_iter().enumerate() {
+                    step.apply(&mut case, index);
+                }
+                let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                recorded.push((file, case));
+            }
+            Ok(())
         });
         if let Err(error) = result {
             tally.mismatches.push(format!("{name}: replay failed: {error}"));
             differences.push(format!("{name}: replay failed"));
-        }
-        if let Some(copy) = copy {
-            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            recorded.push((file, copy));
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);

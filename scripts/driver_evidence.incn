@@ -161,7 +161,7 @@ pub def verify_driver_binary(binary: Path) -> Result[None, str]:
 
 
 def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, str]:
-    """Retain the selected executable's scan and verify both of its placed payloads."""
+    """Retain the selected executable's scan and any governed compiler receipt."""
     scan = dependency_scan(binary)
     binary_digest = digest(binary)?
     scan_bytes = io_result(scan.read_bytes())?
@@ -175,6 +175,12 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, st
     make_directory(destination)?
     scan_name = f"{binary.name()}.d"
     io_result(destination.joinpath(scan_name).write_bytes(scan_bytes))?
+    receipt = binary.parent().joinpath(driver_macro_receipt_name(binary.name()))
+    if receipt.is_file():
+        _ = io_result(receipt.copy(destination.joinpath(receipt.name()), true, true))?
+        sdk = binary.parent().joinpath(driver_sdk_receipt_name(binary.name()))
+        if sdk.is_file():
+            _ = io_result(sdk.copy(destination.joinpath(sdk.name()), true, true))?
     return Ok(
         JsonValue.object(
             {
@@ -187,6 +193,16 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, st
             },
         ),
     )
+
+
+pub def driver_macro_receipt_name(binary: str) -> str:
+    """Name the governed compiler receipt published alongside a Rust binary."""
+    return f"{binary}.macro-compiler.json"
+
+
+pub def driver_sdk_receipt_name(binary: str) -> str:
+    """Name the typed SDK evidence of a governed binary compiler."""
+    return f"{binary}.macro-compiler.sdk.crumb"
 
 
 def dependency_scan(binary: Path) -> Path:

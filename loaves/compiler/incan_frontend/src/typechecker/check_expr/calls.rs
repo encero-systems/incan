@@ -8,7 +8,7 @@ use crate::diagnostics::errors::TypeArgumentOrigin;
 use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::substitute_resolved_type;
 use crate::symbols::{
-    CallableParam, FieldInfo, FunctionInfo, FunctionOverloadInfo, ResolvedType, RustItemInfo, SymbolKind, TypeInfo,
+    CallableParam, FunctionInfo, FunctionOverloadInfo, ResolvedType, RustItemInfo, SymbolKind, TypeInfo,
 };
 use crate::typechecker::type_info::{
     CAbiBridgeCall, CAbiOutputSlot, CAbiSpanKind, CBindingRawCall, CBindingSymbol, CBindingType, COutputMode,
@@ -17,7 +17,6 @@ use crate::typechecker::type_info::{
 use crate::typechecker::{CAbiRawCallResult, IdentKind, PendingCAbiOutputSlot, canonical_public_library_type_name};
 use incan_lang::interop::{
     RustFieldInfo, RustFunctionSig, RustItemKind, RustTypeInfo, compiler_owned_function_signature,
-    metadata_free_function_signature,
 };
 use incan_lang::lang::c_abi;
 use incan_lang::lang::derives::{self, DeriveId};
@@ -44,6 +43,7 @@ mod function_overloads;
 mod generic_bounds;
 mod module_calls;
 mod open_values;
+mod restriction;
 mod rust_boundary;
 mod rust_callable_bounds;
 mod rust_layouts;
@@ -90,16 +90,4 @@ impl<'a> DirectCallSite<'a> {
             expected_return_ty: self.expected_return_ty,
         }
     }
-}
-
-/// Return whether the last Rust path segment looks like a type name.
-
-fn rust_path_last_segment_looks_like_type(path: &str) -> bool {
-    path.rsplit("::")
-        .next()
-        .unwrap_or(path)
-        .trim_start_matches("r#")
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_ascii_uppercase())
 }

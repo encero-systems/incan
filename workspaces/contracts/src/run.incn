@@ -11,6 +11,7 @@ pub def invoke(
     project: Path,
     environment: list[str] = [],
     arg0: Option[str] = None,
+    stdin_file: Option[Path] = None,
 ) -> Result[Outcome, str]:
     """Run one command through the pool's capture, deadline and reaping contract, with any declared settings."""
     request = Invocation(
@@ -20,8 +21,27 @@ pub def invoke(
         selector=None,
         environment=environment,
         arg0=arg0,
+        stdin_file=stdin_file,
     )
     return invoke_many([request], 1)[0]
+
+
+pub def stop_bakery(incan: str, project: Path, bakery: Path, home: Path) -> Result[None, str]:
+    """
+    Stop the engine a case's own Bakery started, and the compiler workers of `home`, before the case drops them.
+
+    A case that selects a Bakery of its own starts that Bakery's engine with its first command, and the engine outlives
+    the command. `oven owner stop` ends it by the identity it recorded in the Bakery. `home` is the case's own home, or
+    a private one inside the Bakery that keeps the stop off the caller's workers. A Bakery no command made has nothing
+    to stop.
+    """
+    if not bakery.is_dir():
+        return Ok(None)
+    stopping = [f"INCAN_BAKERY={bakery.0}", f"INCAN_HOME={home.0}"]
+    stop = invoke(incan, ["owner", "stop"], project, stopping, Some("oven"))?
+    if stop.code != Some(0):
+        return Err(f"cannot retire the case's Bakery {bakery.0}: exit {stop.exit_text()}: {stop.stderr}")
+    return Ok(None)
 
 
 pub def invoke_to_file(incan: str, arguments: list[str], project: Path, output: Path) -> Result[Outcome, str]:

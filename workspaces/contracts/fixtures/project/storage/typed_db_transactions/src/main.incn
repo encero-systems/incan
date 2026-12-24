@@ -1,0 +1,412 @@
+# behavior: Interrupted commits recover and bounded writes reclaim layouts once their last reader releases them
+# hosts: macos
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   transaction outcomes agree
+
+from rust::std::env import current_exe
+from rust::std::process import Command
+from rust::std::thread import sleep
+from rust::std::time import Duration as RustDuration
+from std import db
+from std.environ import args
+from std.datetime.runtime import Duration
+from std.fs import Path
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+
+
+pub model Entry:
+    pub value: int
+
+
+def main() -> Result[None, str]:
+    """Run the child publication or verify outcomes and retention in its parent."""
+    arguments = args().map_err((error) => error.message())?
+    if len(arguments) == 4 and arguments[2] == "concurrent":
+        return publish_concurrently(arguments[1], arguments[3])
+    if len(arguments) == 4 and arguments[2].startswith("clock-"):
+        return reopen_clock_case(arguments[1], arguments[3], arguments[2] == "clock-due")
+    if len(arguments) == 3:
+        if arguments[2] == "compact":
+            store = db.open(Path(arguments[1])).acquire().map_err(db_error)?
+            _ = store.compact(16384).map_err(db_error)?
+            return Err("compaction did not stop at its injected boundary")
+        return publish_child(arguments[1], arguments[2])
+    check_interruption("objects-ordered", false)?
+    check_interruption("current-replaced", true)?
+    check_interruption("release-queue-prepared", true)?
+    check_interrupted_compaction()?
+    check_incremental_reclamation()?
+    check_partial_segment()?
+    check_restarted_clock()?
+    check_retention().map_err(db_error)?
+    check_current_only(db.memory()).map_err(db_error)?
+    temporary = db.spooled(0).map_err(db_error)?
+    check_current_only(temporary).map_err(db_error)?
+    println("transaction outcomes agree")
+    return Ok(None)
+
+
+def check_interruption(boundary: str, visible: bool) -> Result[None, str]:
+    """Resolve the saved ticket after the store stops at the selected boundary."""
+    database = db.open(Path(boundary))
+    store = database.acquire().map_err(db_error)?
+    if boundary == "release-queue-prepared":
+        view = store.view("home").map_err(db_error)?
+        view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    mut writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Entry(value=1)).map_err(db_error)?
+    before = database.read().acquire().map_err(db_error)?
+
+    executable = current_exe().map_err((error) => str(error))?
+    mut child = Command.new(executable)
+    child.args([boundary, record.identity()]).env("INCAN_STORE_CRASH_AFTER", boundary)
+    output = child.output().map_err((error) => str(error))?
+    assert output.status.code() == Some(86i32), f"{boundary} did not stop publication"
+
+    saved = Path(boundary + ".ticket").read_text("utf-8", "strict").map_err((error) => error.message())?
+    fields = saved.split("\n")
+    ticket = db.CommitTicket(store=fields[0], transaction=fields[1], base_generation=int(fields[2]))
+    match store.resolve(ticket).map_err(db_error)?:
+        db.CommitOutcome.Committed(generation) =>
+            assert visible and generation > ticket.base_generation
+        db.CommitOutcome.NotCommitted => assert not visible
+        db.CommitOutcome.Unknown => assert false
+    assert present(before.get(family, record).map_err(db_error)?) == 1
+    fresh = database.read().acquire().map_err(db_error)?
+    expected = match visible:
+        true => 2
+        false => 1
+    assert present(fresh.get(family, record).map_err(db_error)?) == expected
+    if boundary == "release-queue-prepared":
+        _ = writer.put(family, record, Entry(value=3)).map_err(db_error)?
+        assert present(before.get(family, record).map_err(db_error)?) == 1
+        assert present(fresh.get(family, record).map_err(db_error)?) == 2
+        assert present(database.read().acquire().map_err(db_error)?.get(family, record).map_err(db_error)?) == 3
+    return Ok(None)
+
+
+def publish_child(root: str, identity: str) -> Result[None, str]:
+    """Persist the ticket before the child attempts publication."""
+    database = db.open(Path(root))
+    selected = database.read().acquire().map_err(db_error)?
+    family = selected.family[Entry]("entries").map_err(db_error)?
+    record = selected.record_id(family, identity).map_err(db_error)?
+    mut pending = database.transaction().acquire().map_err(db_error)?
+    pending.put(family, record, Entry(value=2)).map_err(db_error)?
+    ticket = pending.ticket().map_err(db_error)?
+    Path(root + ".ticket")
+        .write_text(f"{ticket.store}\n{ticket.transaction}\n{ticket.base_generation}", "utf-8", "strict", None)
+        .map_err((error) => error.message())?
+    _ = pending.commit().map_err(db_error)?
+    return Err("publication did not stop at its injected boundary")
+
+
+def check_interrupted_compaction() -> Result[None, str]:
+    """Interrupt physical rewriting before publication while a reader still owns the original selection."""
+    database = db.open(Path("interrupted-compaction"))
+    store = database.acquire().map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    mut writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Entry(value=1)).map_err(db_error)?
+    before = database.read().acquire().map_err(db_error)?
+    _ = writer.put(family, record, Entry(value=2)).map_err(db_error)?
+
+    executable = current_exe().map_err((error) => str(error))?
+    mut child = Command.new(executable)
+    child.args(["interrupted-compaction", "compact"]).env("INCAN_STORE_CRASH_AFTER", "objects-ordered")
+    output = child.output().map_err((error) => str(error))?
+    assert output.status.code() == Some(86i32), "compaction did not reach the injected boundary"
+    fresh = database.read().acquire().map_err(db_error)?
+    assert present(before.get(family, record).map_err(db_error)?) == 1
+    assert present(fresh.get(family, record).map_err(db_error)?) == 2
+    disk_history = store.view("home").map_err(db_error)?.history().map_err(db_error)?
+    match disk_history.policy.expire_after:
+        Some(duration) => assert duration.whole_seconds() == 86400
+        None => return Err("disk history did not have its default expiry")
+    report = store.compact(16384).map_err(db_error)?
+    assert report.peak_working_bytes <= report.working_bytes
+    assert present(fresh.get(family, record).map_err(db_error)?) == 2
+    return Ok(None)
+
+
+def check_incremental_reclamation() -> Result[None, str]:
+    """Bound the physical backlog across ordinary disk writes while a fork and reader pin old pages."""
+    path = Path("incremental-reclamation")
+    database = db.open(path)
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Entry(value=0)).map_err(db_error)?
+    mut first = view.snapshot().map_err(db_error)?
+    fork = store.fork(first, "fork").map_err(db_error)?
+    worker = store.fork(first, "worker").map_err(db_error)?
+    worker.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    assert present(first.get(family, record).map_err(db_error)?) == 0
+    executable = current_exe().map_err((error) => str(error))?
+    mut command = Command.new(executable)
+    command.args([path.0, "concurrent", record.identity()])
+    mut child = command.spawn().map_err((error) => str(error))?
+    wait_for(path.joinpath("worker-ready"))?
+    signal(path.joinpath("worker-go"))?
+    mut work = 0
+    for value in range(1, 49):
+        receipt = writer.put(family, record, Entry(value=value)).map_err(db_error)?
+        assert receipt.reclaimed_steps <= 128
+        work += receipt.reclaimed_steps
+    assert work > 0
+    assert child.wait().map_err((error) => str(error))?.success()
+    assert present(worker.snapshot().map_err(db_error)?.get(family, record).map_err(db_error)?) == 16
+    first.close()
+    assert present(fork.snapshot().map_err(db_error)?.get(family, record).map_err(db_error)?) == 0
+    assert present(view.snapshot().map_err(db_error)?.get(family, record).map_err(db_error)?) == 48
+    for layout in ["segments", "indexes", "snapshots"]:
+        files = path.joinpath(layout).iterdir().map_err((error) => error.message())?
+        assert len(files) < 16, f"{layout} grew with every released revision"
+    return Ok(None)
+
+
+def check_partial_segment() -> Result[None, str]:
+    """Keep more than one write's allowance of live expiry metadata on a segment with a released frame."""
+    path = Path("partial-segment")
+    database = db.open(path)
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    mut staged = database.transaction().acquire().map_err(db_error)?
+    _ = staged.insert(family, Entry(value=1), expire_after=Some(Duration.seconds(0))).map_err(db_error)?
+    mut survivor = staged.insert(family, Entry(value=2), expire_after=Some(Duration.days(7))).map_err(db_error)?
+    for _item in range(144):
+        survivor = staged.insert(family, Entry(value=2), expire_after=Some(Duration.days(7))).map_err(db_error)?
+    _ = staged.commit().map_err(db_error)?
+    original = metadata_segment(path)?
+    changed = writer.insert(family, Entry(value=3)).map_err(db_error)?
+    retained = view.snapshot().map_err(db_error)?
+    assert original.is_file()
+    for edit in range(24):
+        receipt = writer.put(family, changed, Entry(value=edit)).map_err(db_error)?
+        assert receipt.reclaimed_steps <= 128
+    assert not original.is_file(), "released expiry metadata kept the original segment"
+    assert present(retained.get(family, survivor).map_err(db_error)?) == 2
+    # This point update authenticates the surviving reverse schedule entry from the evacuated backing.
+    _ = writer.put(family, survivor, Entry(value=4)).map_err(db_error)?
+    assert present(view.snapshot().map_err(db_error)?.get(family, survivor).map_err(db_error)?) == 4
+    return Ok(None)
+
+
+def metadata_segment(path: Path) -> Result[Path, str]:
+    """Find the only segment large enough to hold the transaction's 292 scheduled metadata frames."""
+    mut selected: Option[Path] = None
+    for candidate in path.joinpath("segments").iterdir().map_err((error) => error.message())?:
+        info = candidate.stat().map_err((error) => error.message())?
+        if info.size().map_err((error) => error.message())? > 16000:
+            assert selected is None, "more than one segment holds the scheduled batch"
+            selected = Some(candidate)
+    match selected:
+        Some(found) => return Ok(found)
+        None => return Err("the scheduled batch did not produce its expected source segment")
+
+
+def check_restarted_clock() -> Result[None, str]:
+    """
+    Age survives process restart, and an unrelated clock origin gives no credit for its reading.
+
+    1. Publish one finite record and retain a superseded view revision.
+    2. Reopen with clock checkpoints from higher and lower tick values on other boots.
+    3. Reopen with proven elapsed age over both limits and publish the record's expiry.
+    """
+    # 1. Both policies leave one hour of allowance at the later publication.
+    path = Path("restart-clock")
+    database = db.open(path)
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    policy = db.HistoryPolicy(expire_after=Some(Duration.hours(1)))
+    view.set_history(policy).map_err(db_error)?
+    family = store.family[Entry]("entries").map_err(db_error)?
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.declare(family).map_err(db_error)?
+    record = writer.insert(family, Entry(value=7), expire_after=Some(Duration.hours(1))).map_err(db_error)?
+    _ = writer.insert(family, Entry(value=8)).map_err(db_error)?
+    # 2. The checkpoint models separate boot origins and shifts on either side of the running clock.
+    checkpoint = path.joinpath("AGE_CLOCK")
+    force_clock(checkpoint, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", 8000000000, 0)?
+    run_clock_child(path, record.identity(), "clock-forward")?
+    force_clock(checkpoint, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 0, 0)?
+    run_clock_child(path, record.identity(), "clock-backward")?
+    # 3. The checkpoint has evidence for a full elapsed day, independent of the new boot's reading.
+    force_clock(checkpoint, "cccccccc-cccc-cccc-cccc-cccccccccccc", 0, 86400)?
+    return run_clock_child(path, record.identity(), "clock-due")
+
+
+def force_clock(path: Path, origin: str, tick_seconds: int, elapsed_seconds: int) -> Result[None, str]:
+    """Write a complete checkpoint in this test's private store, without setting the host clock."""
+    data = f"incan.store.age/1\n{origin} {tick_seconds} 0 {elapsed_seconds} 0\n"
+    digest = hexlify(sha256.digest(data.encode("utf-8")))
+    return path.write_bytes((digest + "\n" + data).encode("utf-8")).map_err((error) => error.message())
+
+
+def run_clock_child(path: Path, record: str, command: str) -> Result[None, str]:
+    """Reopen from a fresh process with its own clock source and descriptor caches."""
+    executable = current_exe().map_err((error) => str(error))?
+    mut child = Command.new(executable)
+    child.args([path.0, command, record])
+    output = child.output().map_err((error) => str(error))?
+    assert output.status.success(), f"retention child {command} exited {output.status:?}"
+    return Ok(None)
+
+
+def reopen_clock_case(path: str, identity: str, due: bool) -> Result[None, str]:
+    """Check both policies against the reopened elapsed-time checkpoint."""
+    database = db.open(Path(path))
+    store = database.acquire().map_err(db_error)?
+    view = store.view("home").map_err(db_error)?
+    before = view.history().map_err(db_error)?
+    selected = view.snapshot().map_err(db_error)?
+    family = selected.family[Entry]("entries").map_err(db_error)?
+    record = selected.record_id(family, identity).map_err(db_error)?
+    if not due:
+        assert before.readable_revisions > 1
+        assert present(selected.get(family, record).map_err(db_error)?) == 7
+        return Ok(None)
+    assert before.readable_revisions == 1
+    writer = database.write().acquire().map_err(db_error)?
+    _ = writer.insert(family, Entry(value=9)).map_err(db_error)?
+    match view.snapshot().map_err(db_error)?.get(family, record).map_err(db_error)?:
+        db.RecordState.Deleted(tombstone) => assert tombstone.expired
+        _ => return Err("proven time did not expire the record")
+    return Ok(None)
+
+
+def publish_concurrently(root: str, identity: str) -> Result[None, str]:
+    """Publish against another view while the parent advances the same store's release queue."""
+    path = Path(root)
+    database = db.open(path)
+    selected = database.read("worker").acquire().map_err(db_error)?
+    family = selected.family[Entry]("entries").map_err(db_error)?
+    record = selected.record_id(family, identity).map_err(db_error)?
+    writer = database.write("worker").acquire().map_err(db_error)?
+    signal(path.joinpath("worker-ready"))?
+    wait_for(path.joinpath("worker-go"))?
+    for value in range(1, 17):
+        receipt = writer.put(family, record, Entry(value=value)).map_err(db_error)?
+        assert receipt.reclaimed_steps <= 128
+    return Ok(None)
+
+
+def wait_for(path: Path) -> Result[None, str]:
+    """Wait only for the test process's rendezvous marker."""
+    for _attempt in range(1200):
+        if path.is_file():
+            return Ok(None)
+        sleep(RustDuration.from_millis(5u64))
+    return Err(f"process did not reach rendezvous {path.0}")
+
+
+def signal(path: Path) -> Result[None, str]:
+    """Notify the peer that its fixture can proceed."""
+    return path.write_bytes(b"ready").map_err((error) => error.message())
+
+
+def check_current_only(database: db.Database) -> Result[None, db.DbError]:
+    """Count readable revisions after many ordinary writes without calling compact."""
+    store = database.acquire()?
+    view = store.view("home")?
+    family = store.family[Entry]("entries")?
+    mut writer = database.write().acquire()?
+    _ = writer.declare(family)?
+    record = writer.insert(family, Entry(value=0))?
+    mut first = view.snapshot()?
+    revision = first.revision()?
+    for value in range(1, 21):
+        _ = writer.put(family, record, Entry(value=value))?
+    history = view.history()?
+    assert history.readable_revisions == 1
+    assert revision in [holder.revision for holder in history.holders]
+    match view.snapshot_at(revision):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => assert false
+    assert present(first.get(family, record)?) == 0
+    assert present(view.snapshot()?.get(family, record)?) == 20
+    first.close()
+    assert revision not in [holder.revision for holder in view.history()?.holders]
+    return Ok(None)
+
+
+def check_retention() -> Result[None, db.DbError]:
+    """Verify conflict, tombstones, default history, precise read evidence and forked selection contents."""
+    database = db.memory()
+    store = database.acquire()?
+    view = store.view("home")?
+    family = store.family[Entry]("entries")?
+    mut writer = database.write().acquire()?
+    _ = writer.declare(family)?
+    record = writer.insert(family, Entry(value=1))?
+    mut old = view.snapshot()?
+    missing = old.record_id(family, "missing")?
+    match old.observe(family, missing)?:
+        db.ReadTrace.Absent(digest) => assert len(digest) > 0
+        _ => assert false
+    match old.observe(family, record)?:
+        db.ReadTrace.Present(revision, value, path) => assert len(revision) > 0 and len(value) > 0 and len(path) > 0
+        _ => assert false
+    earlier = old.revision()?
+    mut competing = view.begin()?
+    competing.put(family, record, Entry(value=3))?
+    mut deleting = view.begin()?
+    deleting.delete(family, record)?
+    match deleting.get(family, record)?:
+        db.RecordState.Deleted(_) => pass
+        _ => assert false
+    receipt = deleting.commit()?
+    match competing.commit():
+        Err(error) => assert error.kind == db.DbFailure.Conflict
+        Ok(_) => assert false
+    match receipt.snapshot().observe(family, record)?:
+        db.ReadTrace.Deleted(revision) => assert len(revision) > 0
+        _ => assert false
+    history = view.history()?
+    match history.policy.expire_after:
+        Some(duration) => assert duration.total_nanoseconds() == 0
+        None => assert false
+    assert history.readable_revisions == 1
+    assert earlier in [holder.revision for holder in history.holders]
+    fork = store.fork(old, "held")?
+    mut same_revision = fork.begin()?
+    same_revision.put(family, record, Entry(value=1))?
+    revision_before = fork.snapshot()?.revision()?
+    compacted = store.compact(16384)?
+    assert compacted.peak_working_bytes <= compacted.working_bytes
+    assert compacted.frames > 0
+    assert earlier in [holder.revision for holder in compacted.holders if holder.view == "home"]
+    _ = same_revision.commit()?
+    assert fork.snapshot()?.revision()? == revision_before
+    assert present(old.get(family, record)?) == 1
+    old.close()
+    assert present(fork.snapshot()?.get(family, record)?) == 1
+    return Ok(None)
+
+
+def present(state: db.RecordState[Entry]) -> int:
+    """Read the present value the caller expects."""
+    match state:
+        db.RecordState.Present(row) => return row.value.value
+        _ =>
+            assert false
+            return 0
+
+
+def db_error(error: db.DbError) -> str:
+    """Render the exact failed operation for the fixture."""
+    return f"{error.operation}: {error.kind.value()} {error.object}"

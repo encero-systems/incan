@@ -114,7 +114,7 @@ impl TypeChecker {
         }
         self.type_info
             .declarations
-            .authored_standard_implementations
+            .checked_standard_implementations
             .extend(implementations);
     }
 
@@ -160,7 +160,7 @@ impl TypeChecker {
                         continue;
                     }
                     if let Some(method) = methods.iter().position(|method| {
-                        Self::method_trait_target_matches(method, origin)
+                        self.method_trait_target_matches(method, origin)
                             && self.method_sigs_compatible(expected, method)
                     }) {
                         filled[method].push(index);
@@ -172,8 +172,12 @@ impl TypeChecker {
                     };
                     taken.sort_unstable();
                     let mut traits: Vec<ImplementedTrait> = Vec::new();
-                    for (origin, arguments, _) in taken.into_iter().map(|index| asked[index]) {
-                        let Some(trait_identity) = self.trait_identity_named(origin) else {
+                    for (origin, arguments, slot) in taken.into_iter().map(|index| asked[index]) {
+                        let callable_owner = slot
+                            .identity
+                            .as_ref()
+                            .and_then(incan_semantics_core::body_ir::callable_slot_owner);
+                        let Some(trait_identity) = callable_owner.or_else(|| self.trait_identity_named(origin)) else {
                             continue;
                         };
                         let arguments = arguments.iter().map(semantic_type_from_resolved).collect();
@@ -242,7 +246,7 @@ impl TypeChecker {
         for overload in overloads {
             let paired = obligations.iter().enumerate().position(|(index, (origin, expected))| {
                 !taken[index]
-                    && Self::method_trait_target_matches(overload, origin)
+                    && self.method_trait_target_matches(overload, origin)
                     && self.method_sigs_compatible(expected, overload)
             });
             if let Some(index) = paired {
@@ -254,7 +258,11 @@ impl TypeChecker {
     }
 
     /// The checked declaration of the trait an obligation names.
-    fn trait_identity_named(&self, name: &str) -> Option<CanonicalSymbolId> {
+    pub(super) fn trait_identity_named(&self, name: &str) -> Option<CanonicalSymbolId> {
+        if name.starts_with("pub::") {
+            let (path, member) = self.resolve_bound_trait_path(name)?;
+            return self.package_trait_declaration(&path, &member);
+        }
         self.symbols
             .lookup(name)
             .and_then(|symbol| self.symbols.identity_of(symbol))

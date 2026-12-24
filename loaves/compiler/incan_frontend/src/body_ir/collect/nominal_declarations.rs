@@ -58,6 +58,7 @@ pub(in crate::body_ir) fn collect_local_enum_declarations(
                         direct_declaration_id: CompilerNodeId::declaration_at(module_identity, variant.span),
                         canonical,
                         name: variant.node.name.clone(),
+                        renamed_from: type_info.declarations.record_renames.get(&variant.span).cloned(),
                         fields,
                     })
                 })
@@ -65,6 +66,8 @@ pub(in crate::body_ir) fn collect_local_enum_declarations(
             Some(bir::EnumDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: type_info.declarations.record_package_identity.clone(),
+                record_identity_absence: type_info.declarations.record_identity_absence,
+                renamed_from: type_info.declarations.record_renames.get(&declaration.span).cloned(),
                 native_item: String::new(),
                 native_type_arguments: Vec::new(),
                 direct_declaration_id: CompilerNodeId::declaration_at(module_identity, declaration.span),
@@ -147,6 +150,7 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 })
                 .collect::<Option<Vec<_>>>()?;
             let validated_constructor = validated_constructor(&declaration.node, &canonical, type_info);
+            let field_types = nominal_field_types(fields, class_layout, &type_parameters, type_info);
             let retained = bir::NominalDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: if matches!(&declaration.node, ast::Declaration::Model(_)) {
@@ -154,7 +158,13 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 } else {
                     None
                 },
+                renamed_from: type_info.declarations.record_renames.get(&declaration.span).cloned(),
                 trait_adoptions: checked_trait_adoptions(name, &type_parameters, type_info),
+                record_identity_absence: if class_layout.is_none() {
+                    type_info.declarations.record_identity_absence
+                } else {
+                    None
+                },
                 native_item: bir::native_nominal_item(&canonical).unwrap_or_default(),
                 class_inheritance: None,
                 native_type_arguments: Vec::new(),
@@ -168,7 +178,7 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 field_aliases: fields.iter().map(|field| field.node.metadata.alias.clone()).collect(),
                 comparison_equality: None,
                 reflection_metadata: if class_layout.is_none() {
-                    collect_field_metadata(name, fields, type_info)
+                    collect_field_metadata(fields, type_info)
                 } else {
                     None
                 },
@@ -183,17 +193,33 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 display_method: checked_display_method(&declaration.node, type_info),
                 derives: nominal_derives(name, class_layout.is_some(), type_info)?,
                 newtype_deserialize: bir::NewtypeDeserialize::Unselected,
+                newtype_predicates: None,
                 newtype_string_conversion: bir::NewtypeStringConversion::Unselected,
-                field_types: nominal_field_types(fields, class_layout, &type_parameters, type_info),
+                field_types,
                 named_type_identities: std::sync::Arc::clone(parameter_types::shared_retained_type_identities(
                     type_info,
                 )),
                 type_parameter_count: type_parameters.len(),
                 type_parameters,
             };
-            retain_inherited_layout(retained, type_info)
+            let mut retained = retain_inherited_layout(retained, type_info)?;
+            retain_callable_view_types(&mut retained, type_info);
+            Some(retained)
         })
         .collect()
+}
+
+/// Carry authored callable views in the checked field types so published Loaves and local users lower the same
+/// layout. The transient callable-slot list remains for physical specialization of generic value binders.
+fn retain_callable_view_types(declaration: &mut bir::NominalDeclaration, type_info: &TypeCheckInfo) {
+    for (field, identity) in declaration.field_types.iter_mut().zip(&declaration.field_identities) {
+        if matches!(field, IncanType::Function { .. }) && type_info.declarations.callable_view_fields.contains(identity)
+        {
+            let signature = std::mem::replace(field, IncanType::Unknown);
+            *field =
+                incan_semantics_core::generic(incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(), vec![signature]);
+        }
+    }
 }
 
 /// Whether each field of the nominal `name` is public, from its checked class layout or its model's checked field
@@ -452,9 +478,8 @@ pub(super) fn checked_trait_adoptions(
 }
 
 /// Retain a newtype's checked carrier as one canonical tuple slot, with declaration-owned placeholders that only
-/// checked concrete uses may specialize. Constrained primitives retain a raw carrier layout while construction sites
-/// retain their validation. Source hooks retain canonical checked ingress, including on generic owners. String
-/// Deserialize hooks retain a separate reconstruction selection.
+/// checked concrete uses may specialize. Primitive predicates are also the final-state contract when there is no
+/// written ingress hook. String Deserialize hooks retain a separate reconstruction selection.
 pub(super) fn collect_plain_newtype(
     span: ast::Span,
     newtype: &ast::NewtypeDecl,
@@ -471,7 +496,19 @@ pub(super) fn collect_plain_newtype(
         return None;
     }
     let underlying = parameter_types::checked_parameter_type(&facts.underlying, type_info, &facts.type_params);
-    let mut derives = facts.automatic_derives.clone();
+    let newtype_predicates = facts.checked_constructor.is_none().then(|| {
+        let float = underlying == IncanType::Primitive(IncanPrimitiveType::Float);
+        facts
+            .constraints
+            .iter()
+            .map(|constraint| super::super::newtype_constraints::checked_predicate(constraint, float))
+            .collect()
+    });
+    let mut derives = type_info
+        .declarations
+        .newtype_automatic_derives
+        .get(&canonical)?
+        .clone();
     if matches!(
         underlying,
         IncanType::Primitive(IncanPrimitiveType::Int | IncanPrimitiveType::Float | IncanPrimitiveType::Bool)
@@ -499,6 +536,8 @@ pub(super) fn collect_plain_newtype(
     Some(bir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: checked_trait_adoptions(&newtype.name, &facts.type_params, type_info),
         native_item: String::new(),
         class_inheritance: None,
@@ -522,6 +561,7 @@ pub(super) fn collect_plain_newtype(
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize,
+        newtype_predicates,
         newtype_string_conversion,
         derives,
         named_type_identities: std::sync::Arc::clone(parameter_types::shared_retained_type_identities(type_info)),
@@ -530,22 +570,15 @@ pub(super) fn collect_plain_newtype(
     })
 }
 
-/// Retain the complete visible field records once, with the same checked visibility and presentation contract as
-/// legacy. Missing checked types make the entire metadata surface unavailable instead of silently omitting a field.
-pub(super) fn collect_field_metadata(
-    name: &str,
+/// Retain each stored model field's checked metadata once. Public reflection selects from these same records via
+/// the checked visibility slots. A missing checked type makes the complete table unavailable.
+fn collect_field_metadata(
     fields: &[ast::Spanned<ast::FieldDecl>],
     facts: &TypeCheckInfo,
 ) -> Option<Vec<bir::FieldMetadata>> {
     fields
         .iter()
         .enumerate()
-        .filter(|(_, field)| {
-            !facts
-                .declarations
-                .model_type_private_fields
-                .contains(&(name.to_owned(), field.node.name.clone()))
-        })
         .map(|(position, field)| {
             let ty = facts.declarations.model_field_types.get(&field.span)?;
             Some(bir::FieldMetadata {

@@ -1,5 +1,6 @@
 //! Bounded public-Crumb row setup shared by the compiler's record models.
 use crate::encoded_descriptions::encoded_descriptions;
+use crate::lowered_inputs::LoweredInput;
 use crate::record_lengths::record_length;
 use internal_models_bindings::{
     AbsentPolicy, Budget, Description, DescriptionMode, KindRegistry, MappedView, Metadata, MetadataEntry, RowRecord,
@@ -75,13 +76,23 @@ pub(crate) fn entry(key: &str, value: Metadata) -> MetadataEntry {
 
 /// Build one complete referenced Crumb model description in declaration order.
 pub fn model_description(selector: &[u8], path: &str, fields: &[ModelField]) -> Description {
+    model_description_with(selector, path, fields, description_field)
+}
+
+/// Describe a model with a checked field projection that supplies its exceptional absence policies.
+pub(crate) fn model_description_with(
+    selector: &[u8],
+    path: &str,
+    fields: &[ModelField],
+    describe: impl FnMut(&ModelField) -> Metadata,
+) -> Description {
     Description {
         metadata: Metadata::Map(vec![
             entry("kind", Metadata::Text("Record".into())),
             entry("nominal", Metadata::Binary(selector.to_vec())),
             entry("path", Metadata::Text(path.to_owned())),
             entry("properties", Metadata::Map(Vec::new())),
-            entry("fields", Metadata::List(fields.iter().map(description_field).collect())),
+            entry("fields", Metadata::List(fields.iter().map(describe).collect())),
         ]),
         mode: DescriptionMode::Reference,
     }
@@ -152,7 +163,8 @@ pub fn encode_rows_within(
 /// Admit one complete envelope and materialize only its bounded logical rows.
 pub fn decode_rows(encoded: &[u8], descriptions: &Vec<Description>, maximum: i64) -> Result<Vec<RowRecord>, String> {
     let mut budget = operation_budget(maximum * 4)?;
-    let rows = admit_rows(encoded, descriptions, maximum, &mut budget)?;
+    // The admitted row set keeps its own descriptions.
+    let rows = admit_rows(encoded, descriptions.clone(), maximum, &mut budget)?;
     materialize_rows(&rows, &mut budget)
 }
 
@@ -165,20 +177,26 @@ fn materialize_rows(rows: &RowSet, budget: &mut Budget) -> Result<Vec<RowRecord>
 
 /// Encode one required field's complete metadata.
 pub fn description_field(field: &ModelField) -> Metadata {
+    description_field_with_absence(field, "required")
+}
+
+/// Describe the field using the format's required or empty-collection absence rule.
+pub(crate) fn description_field_with_absence(field: &ModelField, absent: &str) -> Metadata {
     Metadata::Map(vec![
         entry("id", Metadata::Binary(field.identity.clone())),
         entry("name", Metadata::Text(field.name.clone())),
         entry("type", Metadata::Text(field.storage.clone())),
         entry("canonical", Metadata::Boolean(field.canonical)),
-        entry("absent", Metadata::Text("required".into())),
+        entry("absent", Metadata::Text(absent.into())),
         entry("properties", Metadata::Map(Vec::new())),
     ])
 }
 
-/// Retain the validated logical row view so callers may read a field without decoding its siblings.
+/// Retain the validated logical row view so callers may read a field without decoding its siblings. The row set keeps
+/// `descriptions`.
 pub fn admit_rows(
     encoded: &[u8],
-    descriptions: &Vec<Description>,
+    descriptions: Vec<Description>,
     maximum: i64,
     budget: &mut Budget,
 ) -> Result<RowSet, String> {
@@ -195,10 +213,11 @@ pub fn admit_rows(
     admit_rows_view(&view, descriptions, maximum, budget)
 }
 
-/// Admit a borrowed store range with the same envelope and budget checks as owned input.
+/// Admit a borrowed store range with the same envelope and budget checks as owned input. The row set keeps
+/// `descriptions`.
 pub fn admit_rows_view(
     view: &MappedView,
-    descriptions: &Vec<Description>,
+    descriptions: Vec<Description>,
     maximum: i64,
     budget: &mut Budget,
 ) -> Result<RowSet, String> {
@@ -206,5 +225,6 @@ pub fn admit_rows_view(
         return Err("encoded Crumb rows exceed their byte boundary".into());
     }
     let registry: KindRegistry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
-    read_rows(view, descriptions, &registry, false, budget).map_err(|error| binary_message(&error))
+    let mut held = Some(descriptions);
+    read_rows(view, LoweredInput::lowered(&mut held), &registry, false, budget).map_err(|error| binary_message(&error))
 }

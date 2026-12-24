@@ -1,5 +1,7 @@
 """Settle scalar lowering demand and its plan products in the caller's graph transaction."""
 
+from rust::std::mem import take
+from rust::std::collections import VecDeque
 from pub::incan_mir_plan import LoweringDemands, LoweringEvent, decode_plan_function_record
 from pub::incan_platform.store import Snapshot, Transaction
 from pub::incan_platform.trace import enter_producer, finish_producer
@@ -36,7 +38,7 @@ pub def stage_scalar_lowering(
     cutoff: EditCutoff,
     unit: UnitDescription,
     origin: str,
-    events: list[LoweringEvent],
+    mut events: list[LoweringEvent],
     bodies: Dict[str, LoweringBody],
     rechecked: list[str],
     fallbacks: list[CompiledBodyFallback],
@@ -44,7 +46,7 @@ pub def stage_scalar_lowering(
     covered: Borrowed[CoveredBodyOwners],
     plan_reads: PlanReads,
 ) -> Result[StagedScalarLowering, str]:
-    """Stage scalar suppliers before the entry binding or native interface reads them."""
+    """Consume scalar events in producer order before the entry binding reads their staged suppliers."""
     namespace_files = [namespace.module for namespace in namespaces]
     mut member_inputs: Dict[str, tuple[str, str]] = {}
     for namespace in namespaces:
@@ -55,8 +57,10 @@ pub def stage_scalar_lowering(
     mut demands = LoweringDemands.new()
     mut staged = StagedScalarLowering()
     # Scalar demand and plan suppliers settle before the entry-binding contribution reads main's demand.
-    for event in events:
+    mut pending: VecDeque[LoweringEvent] = VecDeque.from(take(events))
+    while let Some(mut event) = pending.pop_front():
         if event.role == "entry":
+            events.append(event)
             continue
         event_identity = event.identity
         witness = match lowering_event_source(

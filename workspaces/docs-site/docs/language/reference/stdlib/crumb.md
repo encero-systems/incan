@@ -1,10 +1,27 @@
 # std.primitives.crumb reference
 
-This module provides bounded integer and byte framing for Crumb profiles.
+This module provides typed stored-value conversion and bounded integer and byte framing for Crumb profiles.
 
 ```incan
 from std.primitives.crumb import Budget, CrumbError, CrumbFailure, Reader, encode_native_signed, encode_native_unsigned, frame
 ```
+
+## Typed values
+
+`Crumb` is the automatic codec trait for supported stored values. Its conversion methods use an allowance of 67,108,864 bytes, 1,048,576 elements, and 64 active levels of nesting. The standalone functions take one caller-selected `Budget` shared across the operation.
+
+The typed conversion contract excludes the standard secret types `SecretStr` and `SecretBytes`. Checking identifies the field path, including through nested models or `Option`. Secret values are outside the encoded record and its hashes.
+
+| Signature | Result | Contract |
+| --- | --- | --- |
+| `value.crumble()` | `Result[EncodedCrumb, CrumbError]` | Encode the value's checked fields, including private stored fields. |
+| `Model.from_crumb(value: EncodedCrumb)` | `Result[Model, CrumbError]` | Restore the requested model with its compatible declared fields and final validation. |
+| `encode[T with Walk](value: T, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Encode a supported named value within the supplied allowance. |
+| `decode[T with Reconstruct](crumb: EncodedCrumb, budget: Budget)` | `Result[T, CrumbError]` | Restore the declared type within the supplied allowance. |
+| `EncodedCrumb.read(data: bytes, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Retain and admit exactly one canonical envelope from the supplied bytes. |
+| `EncodedCrumb.bytes(self)` | `bytes` | Copy the complete encoded envelope into independent bytes. |
+| `EncodedCrumb.object_hash(self, budget: Budget)` | `Result[str, CrumbError]` | Hash all fields in the written record under `crumb1`. |
+| `EncodedCrumb.canonical_hash(self, budget: Budget)` | `Result[str, CrumbError]` | Hash the canonical projection of the written record under `crumb1`. |
 
 ## Request budget
 
@@ -54,6 +71,8 @@ Successful reads advance the cursor. Every failed read preserves its original cu
 | `CrumbFailure.Nonminimal` | Decimal byte offset | A base-128 value beginning at the reported offset uses redundant groups. |
 | `CrumbFailure.Overflow` | Decimal byte offset | A length beginning at the reported offset exceeds unsigned 64 bits. |
 | `CrumbFailure.Limit` | Resource name | The named request allowance or host payload-length representation cannot accommodate the operation. |
+| `CrumbFailure.MissingModelIdentity` | Package identity requirements | A typed record operation received a shape with an empty closed selector. |
+| `CrumbFailure.ModelIdentityMismatch` | Selector comparison | The requested and written model selectors differ. |
 
 ## Type descriptions and spellings
 
@@ -65,7 +84,7 @@ The child modules `std.primitives.crumb.types`, `.spelling`, `.identity` and `.a
 
 | Variant | Meaning |
 | --- | --- |
-| `Scalar(ScalarKind)` | One admitted scalar kind: `boolean`, signed/unsigned 8/16/32/64/128-bit integers, `fp32`, `fp64`, `string`, `binary`, `secret_string`, `secret_bytes` or `reference`. |
+| `Scalar(ScalarKind)` | One admitted scalar kind: `boolean`, signed/unsigned 8/16/32/64/128-bit integers, `fp32`, `fp64`, `string`, `binary`, `secret_string`, `secret_bytes` or `reference`. Secret scalar cells accept only the `Withheld` value, encoded as one zero byte. |
 | `Decimal(int, int)` | Precision and scale, with positive precision and `0 <= scale <= precision`. |
 | `Container(ContainerKind, list[TypeNode])` | `List`, `Set` and `Option` take one argument, `Map` two, `Tuple` any number and `Union` at least one. |
 | `Nominal(NominalKind, bytes, list[TypeNode])` | `Record` or `Enum`, a six-byte declaration identity, and ordered closed arguments. This is a selector without structural fields. |
@@ -108,7 +127,7 @@ These types and functions live in `.admission`:
 | API | Return type | Contract |
 | --- | --- | --- |
 | `check_written(fields: list[FieldShape], mut budget: Budget)` | `Result[None, AdmissionError]` | Validate the whole written table, including nested tables, exact identity widths, strict stored order, uniqueness, supported types and absence policies. |
-| `plan_adaptation(written: RecordShape, requested: RecordShape, mut budget: Budget)` | `Result[list[FieldPlan], AdmissionError]` | Check matching nominal bindings, validate both shapes, then produce requested fields in declaration order. |
+| `plan_adaptation(written: RecordShape, requested: RecordShape, mut budget: Budget, admitted_nominals: bool = false)` | `Result[list[FieldPlan], AdmissionError]` | Check matching nominal bindings, validate both shapes, then produce requested fields in declaration order. With `admitted_nominals = true`, a matching nominal from an admitted dictionary can defer its fields to a nested reader. |
 
 `RecordShape(nominal: bytes, fields: list[FieldShape])` is an explicit structural view. Its nonempty nominal bytes come from the admitted binding; this helper neither parses nor authenticates that identity. Written fields are strictly identity-ordered; requested fields retain declaration order. All written fields are validated even when the request drops them. Nested nominal fields use `Bound` so unrelated types cannot match through structural similarity.
 
@@ -378,3 +397,7 @@ A failed finite admission returns no partial set or unchecked selection. This su
 | `TypedColumnReader.create(view, supplied, registry, require_sealed, budget) -> Result[TypedColumnReader, CrumbError]` | Admits the descriptions, group directories and every indexed block before exposing a source; another profile is refused with `typed column profile`. |
 | `reader.len() -> int` | The number of roots. |
 | `reader.source(index: int, shape: ShapeInfo) -> Result[TypedCellSource, CrumbError]` | A typed source for the root at `index`. |
+
+`writer.root` and `reader.source` return `MissingModelIdentity` for an empty `shape.identity`. Its detail is `shape.identity_absence` when supplied, with a generic description for handwritten shapes without a cause. Known causes include a standalone script, an unscoped package name, and a missing `registry-id` on a toolchain without a default registry ID. `reader.source` returns `ModelIdentityMismatch` when the selected root's closed selector differs from the requested one. The typed cell writer and source also compare the selector at `begin_model`.
+
+For application-level checks on restored data, see [Authorizing restored records](../../explanation/reflection.md#authorizing-restored-records).

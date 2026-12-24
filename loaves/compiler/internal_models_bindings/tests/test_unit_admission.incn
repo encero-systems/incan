@@ -1,0 +1,32 @@
+"""Exercise the path-bound unit-admission reader through its typed field selectors."""
+
+from loaf.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
+
+
+pub def test_unit_admission_preserves_fields_and_reports_a_path_bound_refusal() -> Result[None, str]:
+    """Read each fact and retain the path and codec operation when an envelope is refused."""
+    path = "fixture.incnlib"
+    expected = PayloadAdmission(
+        identity="unit identity",
+        payload="published bytes",
+        observation="observed bytes",
+        provenance=["source owner"],
+        facts="checked facts",
+        refusal="producer refusal",
+    )
+    bytes = encode_unit_admission(path, expected)?
+    observed = decode_unit_admission(bytes, path)?
+    assert observed.identity == expected.identity
+    assert observed.payload == expected.payload
+    assert observed.observation == expected.observation
+    assert observed.provenance == expected.provenance
+    assert observed.facts == expected.facts
+    assert observed.refusal == expected.refusal
+    assert encode_unit_admission(path, observed)? == bytes
+    assert decode_unit_admission(bytes, "another.incnlib").is_err()
+    match decode_unit_admission(b"invalid", path):
+        Err(message) =>
+            assert message.startswith(path)
+            assert "admit envelope" in message
+        _ => assert false, "unit admission accepted an invalid envelope"
+    return Ok(None)

@@ -7,16 +7,94 @@ and, for a hybrid provider, its own Rust facet. A keyed receipt also carries eac
 
 from std.fs import Path
 from std.json import JsonValue
-from files import parse_json, read
+from error_text import json_result
+from files import json_text, parse_json, read, read_json
 from json_fields import field, required_items, required_text, strings
-from rust_build import BuiltUnit
+from loaf_local_graph import LocalFacet
+from rust_build import BuiltUnit, rust_output
+from rust_caller_plan import CallerPlan
+from rust_caller_receipt import read_caller_artifact
 
 
 # The schema of the receipt a build leaves of the libraries it built.
 const RECEIPT_SCHEMA: str = "incan.rust-units/1"
 
 
-pub def receipt_document(built: Dict[str, BuiltUnit], keyed: bool) -> JsonValue:
+pub def baked_caller_plan(
+    facets: list[LocalFacet], built: Dict[str, BuiltUnit], selected: CallerPlan,
+) -> Option[JsonValue]:
+    """Retain the plan's incoming edges with the authenticated artifacts and source maps they selected."""
+    mut libraries: Dict[str, JsonValue] = {}
+    mut standards: Dict[str, JsonValue] = {}
+    mut retained: Dict[str, JsonValue] = {}
+    for facet in facets:
+        key = facet.key()
+        if key in built:
+            if let Some(carrier) = built[key].caller:
+                libraries[f"{facet.package}@{facet.domain.value()}"] = carrier.document()
+        if let Some(standard) = facet.standard_caller:
+            standards[facet.domain.value()] = standard.artifact.document()
+        direct = direct_native_incan(facet, built, selected)
+        if len(direct.keys()) != 0:
+            retained[key] = JsonValue.object(direct)
+    if len(libraries.keys()) == 0 and len(standards.keys()) == 0 and len(retained.keys()) == 0:
+        return None
+    return Some(JsonValue.object({
+        "uses": selected.users,
+        "libraries": JsonValue.object(libraries),
+        "standard": JsonValue.object(standards),
+        "migration_native_bindings": JsonValue.object(retained),
+    }))
+
+
+def direct_native_incan(facet: LocalFacet, built: Dict[str, BuiltUnit], selected: CallerPlan) -> Dict[str, JsonValue]:
+    """Classify selected native Incan crate bindings retained for migration and artifact inspection."""
+    aliases = selected.users.get(facet.key()).unwrap_or(JsonValue.object({}))
+    mut retained: Dict[str, JsonValue] = {}
+    for edge in facet.local:
+        alias = edge.alias.replace("-", "_")
+        key = edge.key()
+        if aliases.contains_key(alias) or key not in built:
+            continue
+        unit = built[key]
+        if unit.loaf == "" or (unit.native_artifact != "" and alias == unit.native_crate):
+            continue
+        retained[alias] = JsonValue.object({
+            "package": JsonValue.string(unit.loaf),
+            "artifact": JsonValue.string(unit.artifact),
+            "status": JsonValue.string("retained for migration and artifact inspection"),
+        })
+    return retained
+
+
+pub def inspect_caller_plan(arguments: list[str]) -> Result[i32, str]:
+    """Print the most recent successful plan after verifying its selected local and standard artifacts."""
+    if arguments == ["--help"]:
+        println("Usage: oven inspect caller-plan PATH [--profile debug|release]")
+        return Ok(0)
+    if len(arguments) not in [1, 3]:
+        return Err("caller-plan expects a Rust project path and an optional --profile")
+    mut profile = "debug"
+    if len(arguments) == 3:
+        if arguments[1] != "--profile" or arguments[2] not in ["debug", "release"]:
+            return Err("caller-plan profile is debug or release")
+        profile = arguments[2]
+    project = Path(arguments[0])
+    receipt = rust_output(project, profile).joinpath("units.json")
+    document = read_json(receipt)?
+    plan = json_result(document.require("caller_plan"))?
+    for group in ["libraries", "standard"]:
+        bindings = json_result(plan.require(group))?
+        for key in bindings.keys():
+            _ = read_caller_artifact(json_result(bindings.require(key))?)?
+    _ = receipt_units(document, receipt, false)?
+    println(json_text(plan)?)
+    return Ok(0)
+
+
+pub def receipt_document(
+    built: Dict[str, BuiltUnit], keyed: bool, caller_plan: Option[JsonValue] = None,
+) -> JsonValue:
     """The receipt of built libraries: each one's crate, artifact and directory, and with `keyed` its unit key."""
     mut units: list[JsonValue] = []
     for key in sorted([key for key in built.keys()]):
@@ -33,8 +111,13 @@ pub def receipt_document(built: Dict[str, BuiltUnit], keyed: bool) -> JsonValue:
         if built[key].native_artifact != "":
             fields["native_crate"] = JsonValue.string(built[key].native_crate)
             fields["native_artifact"] = JsonValue.string(built[key].native_artifact)
+        if let Some(carrier) = built[key].caller:
+            fields["caller"] = carrier.document()
         units.append(JsonValue.object(fields))
-    return JsonValue.object({"schema": JsonValue.string(RECEIPT_SCHEMA), "units": JsonValue.array(units)})
+    mut receipt = {"schema": JsonValue.string(RECEIPT_SCHEMA), "units": JsonValue.array(units)}
+    if let Some(plan) = caller_plan:
+        receipt["caller_plan"] = plan
+    return JsonValue.object(receipt)
 
 
 pub def read_receipt(path: Path, keyed: bool = false) -> Result[Dict[str, BuiltUnit], str]:
@@ -76,6 +159,9 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
             if item.contains_key("native_artifact"):
                 native_crate = required_text(item, "native_crate")?
                 native_artifact = required_text(item, "native_artifact")?
+            caller = match field(item, "caller", []):
+                Ok(selected) => Some(read_caller_artifact(selected)?)
+                Err(_) => None
             result[key] = BuiltUnit(
                 crate_name=name,
                 artifact=artifact,
@@ -85,5 +171,6 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
                 covered_by=covered_by,
                 native_crate=native_crate,
                 native_artifact=native_artifact,
+                caller=caller,
             )
     return Ok(result)

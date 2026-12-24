@@ -47,12 +47,31 @@ fn an_index_evaluates_the_indexed_value_before_the_index() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A slice evaluates its bounds once and owns its value before a subsequent index projects through it.
 #[test]
 fn a_slice_evaluates_the_value_before_its_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let rendered = run_body(
         "    part = items(\"a-sliced\")[note(\"b-lower\", 0):note(\"c-upper\", 2):note(\"d-step\", 1)]\n    println(len(part))",
     )?;
     assert_in_order(&rendered, &["a-sliced", "b-lower", "c-upper", "d-step"]);
+    let source = format!(
+        "{NOTES}def run() -> None:\n    value = items(\"a-sliced\")[note(\"b-lower\", 0):note(\"c-upper\", 2)][note(\"d-index\", 0)]\n    println(value)\n"
+    );
+    let (_, _, seed) = checked_seed(&source)?;
+    let run = seed
+        .bodies
+        .iter()
+        .find(|body| body.name == "run")
+        .ok_or("missing run body")?;
+    assert!(
+        run.block.stmts.iter().any(|statement| matches!(
+            &statement.kind,
+            super::bir::StatementKind::Assign {
+                rvalue: super::bir::Rvalue::Use(super::bir::Operand::Place(read)), ..
+            } if read.place.projection.last().is_some_and(|step| matches!(step, super::bir::PlaceElem::Slice { .. }))
+        )),
+        "a value-producing slice must be stored before projecting its element: {run:?}"
+    );
     Ok(())
 }
 
@@ -69,5 +88,35 @@ fn an_augmented_index_assignment_evaluates_its_index_once() -> Result<(), Box<dy
         "    mut values = [1, 2]\n    values[note(\"a-index\", 0)] += note(\"b-value\", 10)\n    println(values[0])",
     )?;
     assert_in_order(&rendered, &["a-index", "b-value"]);
+    Ok(())
+}
+
+/// A negative position counts back from the end of the tuple, so it names the same place as the position from the
+/// front, at every depth. A position before the first element is still refused by its written number.
+#[test]
+fn a_negative_tuple_position_names_the_element_from_the_front() -> Result<(), Box<dyn std::error::Error>> {
+    let read = |outer: &str, inner: &str| {
+        run_body(&format!(
+            "    pair = (1, ([2], 3))\n    println(len(pair[{outer}][{inner}]))\n    println(pair[{outer}][1])"
+        ))
+    };
+    let places = |rendered: &str| -> Vec<String> {
+        rendered
+            .match_indices("Index(")
+            .map(|(at, _)| rendered[at..].chars().take(32).collect())
+            .collect()
+    };
+    let front = places(&read("1", "0")?);
+    assert!(front.len() >= 4, "{front:?}");
+    assert_eq!(places(&read("-1", "-2")?), front);
+    let refused = run_body("    pair = (1, 2)\n    println(pair[-3])")
+        .err()
+        .ok_or("a position before the tuple")?;
+    assert!(
+        refused
+            .to_string()
+            .contains("Tuple index -3 is out of bounds for tuple of length 2"),
+        "{refused}"
+    );
     Ok(())
 }

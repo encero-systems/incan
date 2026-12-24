@@ -1,30 +1,43 @@
 //! Source-backed declarations, native bridges and statics, and library layout, enum and argument verification.
 
-use std::collections::BTreeSet;
-
 use super::{
-    CalleeKind, Carrier, Plan, PlanError, PlanType, Sources, TerminatorKind, TyCtxt, ast, callees, declarations, types,
-    union_debug, validation, value_enum_serde,
+    Carrier, Plan, PlanError, PlanType, Sources, TyCtxt, ast, callees, declarations, types, union_debug, validation,
+    value_enum_serde,
 };
+use crate::native_declarations::DeclarationInputs;
+use crate::native_requirements::{NativeRequirements, StaticGuard};
+use crate::plan::Callee;
 use incan_lang::lang::derives::{self, DeriveId};
+use rustc_middle::ty::{self, Ty, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitableExt};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Append source-backed carrier and nominal declarations in their established order. The shared source cache maps
 /// each declaration span before construction; typed failures return to the callback's existing fatal boundary.
 pub(super) fn add_source_backed_declarations(
-    plan: &Plan,
+    plan: &super::PlanReader,
+    requirements: &NativeRequirements,
     sources: &Sources<'_>,
     generator: &ast::attr::AttrIdGenerator,
     krate: &mut ast::Crate,
 ) -> Result<(), PlanError> {
     let span = sources.span(&plan.span)?;
-    krate.items.extend(crate::cloneable_closures::items(plan, span)?);
-    krate.items.extend(crate::formatting::items(plan, span));
-    krate.items.extend(crate::zip_carriers::items(plan, span)?);
-    for output in crate::futures::outputs(plan) {
-        krate.items.push(crate::futures::alias(&output, krate.spans.inner_span));
+    krate.items.extend(crate::cloneable_closures::items(
+        plan,
+        &plan.declarations_for(plan),
+        &requirements.cloned_signatures,
+        span,
+    )?);
+    krate
+        .items
+        .extend(crate::formatting::items(&requirements.formats, span));
+    krate
+        .items
+        .extend(crate::zip_carriers::items(plan, &requirements.zip_shapes, span)?);
+    for output in &requirements.future_outputs {
+        krate.items.push(crate::futures::alias(output, krate.spans.inner_span));
         krate
             .items
-            .push(crate::futures::borrowed_alias(&output, krate.spans.inner_span));
+            .push(crate::futures::borrowed_alias(output, krate.spans.inner_span));
     }
     for value in &plan.enums {
         let span = sources.span(&value.span)?;
@@ -49,27 +62,49 @@ pub(super) fn add_source_backed_declarations(
             krate.items.push(crate::checked_json::forwarding_impl(model, span));
         }
     }
-    krate
-        .items
-        .extend(crate::foreign::items(plan, generator, krate.spans.inner_span)?);
+    krate.items.extend(crate::foreign::items(
+        &requirements.foreign,
+        generator,
+        krate.spans.inner_span,
+    )?);
     Ok(())
 }
 
 /// Keep the declaration order of compiler-owned adapters while propagating their typed preflight refusals.
-pub(super) fn native_bridge_items(plan: &Plan, span: rustc_span::Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let mut items = crate::shared_callables::items(plan, span);
-    items.extend(crate::panic_hooks::items(plan, span)?);
-    items.extend(crate::field_metadata::items(plan, span)?);
-    items.extend(crate::comparison_bridges::items(plan, span)?);
-    items.extend(crate::fallible_bridges::items(plan, span)?);
-    items.extend(crate::fallible_bridges::ordinary_items(plan, span)?);
-    items.extend(crate::callable_bridges::items(plan, span)?);
-    items.extend(crate::native_trait_bridges::items(plan, span)?);
+pub(super) fn native_bridge_items(
+    plan: &Plan,
+    declarations: &DeclarationInputs<'_>,
+    requirements: &NativeRequirements,
+    span: rustc_span::Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    let mut items = crate::shared_callables::items(&requirements.shared_signatures, span);
+    items.extend(crate::panic_hooks::items(
+        declarations,
+        &requirements.panic_signatures,
+        span,
+    )?);
+    items.extend(crate::field_metadata::items(
+        plan,
+        &requirements.field_metadata,
+        &requirements.shape_metadata,
+        span,
+    )?);
+    items.extend(crate::comparison_bridges::items(declarations, span)?);
+    items.extend(crate::fallible_bridges::items(declarations, span)?);
+    items.extend(crate::fallible_bridges::ordinary_items(declarations, span)?);
+    items.extend(crate::callable_bridges::items(declarations, span)?);
+    items.extend(crate::native_trait_bridges::items(declarations, span)?);
+    items.extend(crate::open_traits::items(&plan.open_traits, declarations, span)?);
     Ok(items)
 }
 
 /// Keep computed storage and its accessors in declaration order; rustc retains their ordinary MIR providers.
-pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(super) fn native_static_items(
+    plan: &super::PlanReader,
+    declarations: &DeclarationInputs<'_>,
+    requirements: &NativeRequirements,
+    sources: &Sources<'_>,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
     let static_exports = plan
         .exports
@@ -82,35 +117,47 @@ pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<
                 .flatten()
         })
         .collect();
+    let mut local: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
+    let mut linked = BTreeSet::new();
+    for guard in &requirements.static_guards {
+        match guard {
+            StaticGuard::Local(slot, method) => {
+                local.entry(*slot).or_default().insert(method.as_str());
+            }
+            StaticGuard::Linked(path, method) => {
+                linked.insert((path.as_str(), method.as_str()));
+            }
+        }
+    }
     for cell in &plan.statics {
         let span = sources.span(&cell.span)?;
-        items.extend(crate::statics::cell_items(plan, cell, &static_exports, span)?);
+        items.extend(crate::statics::cell_items(
+            declarations,
+            cell,
+            plan.static_names.cell(cell.slot)?,
+            &static_exports,
+            requirements.static_loads.contains(&cell.slot),
+            local.get(&cell.slot),
+            span,
+        )?);
     }
-    items.extend(crate::statics::linked_method_items(plan, sources.span(&plan.span)?)?);
+    items.extend(crate::statics::linked_method_items(
+        declarations,
+        linked,
+        sources.span(&plan.span)?,
+    )?);
     Ok(items)
 }
 
 /// Reject synthesized nominal clones without a native Clone implementation before rustc constructs their MIR.
 pub(super) fn verify_planned_clone_bounds(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    clone_bounds: &[Callee],
     verification: &mut super::VerifiedExternals,
 ) -> Result<(), PlanError> {
-    let mut verified = BTreeSet::new();
-    for block in plan.functions.iter().flat_map(|function| &function.blocks) {
-        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-            continue;
-        };
-        let owner = match &callee.kind {
-            CalleeKind::CloneEnum(_, name) => (true, name.as_str()),
-            CalleeKind::CloneModel(_, name) => (false, name.as_str()),
-            _ => continue,
-        };
-        // A synthesized clone name selects one native owner in the active Plan. Keep its first refusal.
-        if verified.insert(owner) {
-            let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
-            verification.verify_bounds(tcx, definition, arguments)?;
-        }
+    for callee in clone_bounds {
+        let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
+        verification.verify_bounds(tcx, definition, arguments)?;
     }
     Ok(())
 }
@@ -134,23 +181,14 @@ pub(super) fn has_opaque_return_abi(tcx: TyCtxt<'_>, output: rustc_middle::ty::T
 /// refused, while the layout's other fields stay usable. No refinement is needed when every planned type matches.
 pub(super) fn verify_library_layouts(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    plan: &super::PlanReader,
     verification: &mut super::VerifiedExternals,
 ) -> Result<Option<Plan>, PlanError> {
-    let mut opaque = Vec::new();
-    for (owner, model) in plan.models.iter().enumerate() {
-        if !model.library_item.is_empty() {
-            opaque.extend(
-                verify_library_layout(tcx, model, verification)?
-                    .into_iter()
-                    .map(|slot| (owner, slot)),
-            );
-        }
-    }
+    let opaque = opaque_fields(tcx, &plan.models, verification)?;
     if opaque.is_empty() {
         return Ok(None);
     }
-    let mut refined = plan.clone();
+    let mut refined = (**plan).clone();
     for (owner, slot) in opaque {
         let model = &mut refined.models[owner];
         let index = i64::try_from(slot).map_err(|_| PlanError::Unsupported {
@@ -160,15 +198,38 @@ pub(super) fn verify_library_layouts(
         model.fields[slot].ty = PlanType::Unit;
         model.unavailable_native_fields.push(index);
     }
-    // The unit's entry was checked before the session began; every declaration and body contract is checked again.
-    validation::validate(&refined, true)?;
+    let declarations = plan.declarations_for(&refined);
+    let validation = validation::BodyValidation::prepare(&declarations, true)?;
+    for body in plan.preflight_products() {
+        validation.verify(&declarations, body)?;
+    }
     Ok(Some(refined))
+}
+
+/// Compute declaration refinements without reading or retaining any executable product.
+fn opaque_fields(
+    tcx: TyCtxt<'_>,
+    models: &[crate::plan::ModelDeclaration],
+    verification: &mut super::VerifiedExternals,
+) -> Result<Vec<(usize, usize)>, PlanError> {
+    let mut opaque = Vec::new();
+    for (owner, model) in models.iter().enumerate() {
+        if !model.library_item.is_empty() {
+            opaque.extend(
+                verify_library_layout(tcx, model, verification)?
+                    .into_iter()
+                    .map(|slot| (owner, slot)),
+            );
+        }
+    }
+    Ok(opaque)
 }
 
 /// Check a retained native layout against its crate's metadata at the plan's explicit type arguments, including their
 /// bounds. Fields keep their names in order, and a field marked public must be public in metadata. Return the slots
 /// whose planned type is not the field's instantiated native type, for the caller to make opaque. An opaque carrier
-/// grants no projection; a field-bearing layout requires a native struct after alias instantiation.
+/// grants no projection; a field-bearing layout requires a native struct after alias instantiation. An imported
+/// trait alias is validated with its default static object bound.
 fn verify_library_layout(
     tcx: TyCtxt<'_>,
     model: &crate::plan::ModelDeclaration,
@@ -180,7 +241,7 @@ fn verify_library_layout(
     };
     let def = callees::native_type_item(tcx, &model.library_item)?;
     if tcx.def_kind(def) == rustc_hir::def::DefKind::Trait {
-        types::native_trait_object(tcx, def, &model.library_type_arguments)?;
+        types::native_trait_object(tcx, def, &model.library_type_arguments, tcx.lifetimes.re_static)?;
         return if model.fields.is_empty() {
             Ok(Vec::new())
         } else {
@@ -234,18 +295,43 @@ fn verify_library_layout(
         }
         let native = field.ty(tcx, arguments).skip_normalization();
         let expected = crate::types::native_type(tcx, &planned.ty)?;
-        // An elided lifetime in a published callback has the provider's binder name. Compare the same binder
-        // relationships after anonymization, as for an external function's parameter signature.
-        let matches = if matches!(planned.ty, PlanType::FunctionPointer(_)) {
-            tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected)
-        } else {
-            native == expected
-        };
-        if !matches {
+        if !same_field_layout(tcx, native, expected, &planned.ty) {
             mismatched.push(slot);
         }
     }
     Ok(mismatched)
+}
+
+/// Match a published callable's binders wherever they occur in a field. Direct callable carriers already compare
+/// erased free regions. A containing layout keeps its free region arguments and only anonymizes nested binders.
+fn same_field_layout<'tcx>(tcx: TyCtxt<'tcx>, native: Ty<'tcx>, expected: Ty<'tcx>, planned: &PlanType) -> bool {
+    if native == expected {
+        return true;
+    }
+    if matches!(
+        planned,
+        PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+    ) {
+        return tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected);
+    }
+    native.has_bound_regions()
+        && expected.has_bound_regions()
+        && native.fold_with(&mut LayoutBinders(tcx)) == expected.fold_with(&mut LayoutBinders(tcx))
+}
+
+/// Rename bound variables uniformly through the field's whole type while retaining free region arguments.
+struct LayoutBinders<'tcx>(TyCtxt<'tcx>);
+
+impl<'tcx> TypeFolder<TyCtxt<'tcx>> for LayoutBinders<'tcx> {
+    /// Use the field verifier's interner for rewritten nested types.
+    fn cx(&self) -> TyCtxt<'tcx> {
+        self.0
+    }
+
+    /// Anonymize this binder without changing its region relationships, then visit the binders it contains.
+    fn fold_binder<T: TypeFoldable<TyCtxt<'tcx>>>(&mut self, binder: ty::Binder<'tcx, T>) -> ty::Binder<'tcx, T> {
+        self.0.anonymize_bound_vars(binder).super_fold_with(self)
+    }
 }
 
 /// Check the concrete SDK enum's argument count, bounds, ordered variants and instantiated payload types against
@@ -319,6 +405,9 @@ pub(super) fn enum_items(
     generator: &ast::attr::AttrIdGenerator,
     span: rustc_span::Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    if value.carrier != Carrier::Declared && value.name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX) {
+        return Ok(Vec::new());
+    }
     let value_enum = !value.raw_kind.is_empty();
     let mut item = declarations::enum_declaration(plan, value, span)?;
     if value.carrier == Carrier::Declared && value.library_item.is_empty() {
@@ -343,11 +432,15 @@ pub(super) fn enum_items(
     Ok(items)
 }
 
-/// Give each generic external declared without type arguments its inferred ones, and its calls the matching
-/// instantiated callee, so signature verification and MIR construction see one explicit instantiation.
-pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Result<Option<Plan>, PlanError> {
-    let mut inferred = std::collections::BTreeMap::new();
-    for external in &plan.externals {
+/// Give each generic external declared without type arguments its own inferred ones. Its call keeps the admitted
+/// lookup key and resolves this same refined record for both verification and MIR construction. Return the positions
+/// in declaration order so the reader can preserve the original keys without retaining the old plan.
+pub(super) fn instantiate_generic_externals(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+) -> Result<Option<(Plan, Vec<usize>)>, PlanError> {
+    let mut inferred = Vec::new();
+    for (index, external) in plan.externals.iter().enumerate() {
         if !external.type_arguments.is_empty() {
             continue;
         }
@@ -358,48 +451,25 @@ pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Res
         if callees::arity_admits(tcx, def, 0) {
             continue;
         }
-        inferred.insert(external.path.clone(), callees::inferred_arguments(tcx, def, external)?);
+        inferred.push((index, callees::inferred_arguments(tcx, def, external)?));
     }
     if inferred.is_empty() {
         return Ok(None);
     }
     let mut instantiated = plan.clone();
-    for external in &mut instantiated.externals {
-        if external.type_arguments.is_empty()
-            && let Some(arguments) = inferred.get(&external.path)
-        {
-            external.type_arguments.clone_from(arguments);
-        }
-    }
-    for block in instantiated
-        .functions
-        .iter_mut()
-        .filter(|slot| {
-            slot.blocks.iter().any(|block| {
-                let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-                    return false;
-                };
-                matches!(&callee.kind, CalleeKind::External(path) if inferred.contains_key(path))
-            })
+    let positions = inferred
+        .into_iter()
+        .map(|(index, types)| {
+            instantiated.externals[index].type_arguments = types;
+            index
         })
-        .flat_map(|slot| slot.make_mut().blocks.iter_mut())
-    {
-        let TerminatorKind::Call(callee, ..) = &mut block.terminator.kind else {
-            continue;
-        };
-        let CalleeKind::External(path) = &callee.kind else {
-            continue;
-        };
-        let Some(types) = inferred.get(path) else {
-            continue;
-        };
-        callee.kind = CalleeKind::Instantiated(path.clone(), types.clone());
-    }
-    Ok(Some(instantiated))
+        .collect();
+    Ok(Some((instantiated, positions)))
 }
 
 /// Check every foreign alias's arity and parameter kinds before any native type query can expand an alias.
 /// Bounds follow argument dependency order, so an invalid child cannot surface as a Rust alias diagnostic first.
+/// Imported trait aliases use their default static object bound.
 pub(super) fn verify_library_argument_profiles(
     tcx: TyCtxt<'_>,
     plan: &Plan,
@@ -408,7 +478,7 @@ pub(super) fn verify_library_argument_profiles(
     for model in plan.models.iter().filter(|model| !model.library_item.is_empty()) {
         let def = callees::native_type_item(tcx, &model.library_item)?;
         if tcx.def_kind(def) == rustc_hir::def::DefKind::Trait {
-            types::native_trait_object(tcx, def, &model.library_type_arguments)?;
+            types::native_trait_object(tcx, def, &model.library_type_arguments, tcx.lifetimes.re_static)?;
             continue;
         }
         let generics = tcx.generics_of(def);
@@ -426,7 +496,7 @@ pub(super) fn verify_library_argument_profiles(
             });
         }
     }
-    for index in validation::library_model_order(plan)? {
+    for index in validation::library_model_order(&plan.models, &plan.enums)? {
         let model = &plan.models[index];
         if model.library_item.is_empty() {
             continue;

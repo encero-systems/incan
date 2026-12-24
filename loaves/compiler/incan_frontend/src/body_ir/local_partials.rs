@@ -128,6 +128,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if binding.identity.as_ref() != Some(selected) {
             return Err("partial function differs from its checked declaration".to_owned());
         }
+        // A same-module alias reaches its target's declaration under that declaration's name (RFC 107).
+        let name = if selected.declaration_name != name
+            && incan_semantics_core::canonical_module_identity(selected).as_deref() == Some(self.module_identity)
+        {
+            selected.declaration_name.as_str()
+        } else {
+            name
+        };
         let callable = self
             .type_info
             .declarations
@@ -229,15 +237,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             });
         }
         let mut statements = Vec::new();
-        let result = self.push_call_temp(
-            target.callee,
-            fixed_elements(arguments),
-            result,
-            frame.scope,
-            span,
-            false,
-            &mut statements,
-        );
+        let result = match self.guard_provider_forwarding(target.callee, &params, span) {
+            Ok(callee) => self.push_call_temp(
+                callee,
+                fixed_elements(arguments),
+                result,
+                frame.scope,
+                span,
+                false,
+                &mut statements,
+            ),
+            Err(reason) => self.unsupported_operand(reason, frame.scope, span, &mut statements),
+        };
 
         // ---- Restore enclosing bindings before assigning the completed closure ----
         for (name, previous) in frame.saved.into_iter().rev() {
@@ -401,6 +412,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     .map_or(incan_semantics_core::IncanInputAccess::Inferred, |parameter| {
                         parameter.input_access
                     }),
+                native_vector: false,
                 native_owned: parameter_types::native_collection_parameter(&param.ty, self.type_info),
             };
             super::input_access::apply(&mut projected, self.type_info, owner, index);

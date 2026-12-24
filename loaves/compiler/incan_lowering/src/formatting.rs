@@ -7,8 +7,7 @@ use incan_mir_plan_native::{
     assign as plan_assign, carrier_position, is_carrier_index,
 };
 use incan_semantics_core::body_ir::{
-    Constant as SourceConstant, FormatPart, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
-    Rvalue,
+    Constant as SourceConstant, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, Rvalue,
 };
 
 use crate::checked_values::{clone_nominal_operand, scalar_place};
@@ -21,71 +20,27 @@ use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
     value_type,
 };
+use crate::frame_runtime::ScalarFormatter;
 use crate::list_methods::materialized_receiver;
-use crate::list_values::{element_read, value_operand};
-use crate::lists::{is_list, is_owned_list};
+use crate::list_values::{element_read, list_borrow, value_operand};
+use crate::lists::{is_list, is_mutable_list_reference, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
-use crate::model_values::{debug_model_operand, display_model_place};
-use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
+use crate::model_values::{debug_model, debug_model_operand, display_model_place};
+use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
-use crate::options::{clone_tuple_operand, format_carrier};
+use crate::options::format_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::slice_element;
 use crate::static_observations::{StaticObservation, borrow_observed_place};
-use crate::text_plan::{
-    clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
-};
-use crate::tuples::{display_tuple, flat_tuple_display, tuple_debug_formatted};
+use crate::text_plan::{clone_text, clone_text_reference, owned_borrowed_text, owned_literal, owned_slice_text};
+use crate::tuples::{display_tuple, flat_tuple_display};
 use crate::validation_errors::{display_validation_error, validation_error_reference};
 use crate::value_enum_methods::{select_value_enum_raw, value_enum_raw_type};
 
-/// Lower an f-string, retaining literal boundaries and the checked display or nominal Debug style.
-pub fn lower_format(
-    builder: &mut Builder,
-    destination: Place,
-    retained: &[FormatPart],
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let mut parts = vec![String::new()];
-    let mut values: Vec<Place> = Vec::new();
-    for part in retained {
-        append_format_part(builder, part, &mut parts, &mut values, span)?;
-    }
-    format_parts(builder, destination, &parts, &values, span);
-    Ok(())
-}
-
-/// Add one f-string part: literal text extends the current text run, a value starts a new one.
-///
-/// `parts` always has one more entry than `values`: the text before, between and after the values.
-fn append_format_part(
-    builder: &mut Builder,
-    part: &FormatPart,
-    parts: &mut Vec<String>,
-    values: &mut Vec<Place>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    match part {
-        FormatPart::Literal(text) => {
-            if let Some(last) = parts.last_mut() {
-                last.push_str(text);
-            }
-        }
-        FormatPart::Expr { operand, style } => {
-            let value = match style {
-                FormatStyle::Display => display_operand(builder, operand, span)?,
-                FormatStyle::Debug => debug_operand(builder, operand, span)?,
-                FormatStyle::TypeParameterDisplay => display_value_operand(builder, operand, span, true)?,
-            };
-            values.push(value);
-            parts.push(String::new());
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::fstring_lowering::lower_format;
 
 /// Borrow structural nominal places through their retained Debug implementation before materializing other values.
-fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
+pub(crate) fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
     if let Some(text) = format_static_place(builder, value, FormatStyle::Debug, span)? {
         return Ok(text);
     }
@@ -102,13 +57,14 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
             if structural_debug_type(&ty)
                 && let Some(place) = SharedDisplayPath::local(builder, &read.place, span)?
             {
-                return debug_borrowed_storage(builder, place, &ty, span);
+                return format_borrowed_storage(builder, place, &ty, true, span);
             }
         } else if read.place.global().is_none() {
-            let place = scalar_place(builder, &read.place, span)?;
+            let source = scalar_place(builder, &read.place, span)?;
+            let place = lent_nominal(builder, source, span)?;
             let ty = place_type(&builder.locals, &place);
             match ty {
-                PlanType::Model(..) => return debug_model_operand(builder, value, span),
+                PlanType::Model(..) => return debug_model(builder, place, span),
                 PlanType::Enum(owner, _) => return debug_enum_operand(builder, place, owner, span),
                 PlanType::ValidationError | PlanType::ValidationErrorRef => {
                     let reference = validation_error_reference(builder, place, span)?;
@@ -117,7 +73,9 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 PlanType::StringRef | PlanType::StrRef => {
                     return debug_plan_operand(builder, read_place(place, false, span), span);
                 }
-                _ if structural_debug_type(&ty) => return debug_borrowed_storage(builder, place, &ty, span),
+                _ if structural_debug_type(&ty) || open_parameter(&ty) => {
+                    return format_borrowed_storage(builder, place, &ty, true, span);
+                }
                 _ => {}
             }
         }
@@ -143,6 +101,8 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 | PlanType::String
                 | PlanType::StringRef
                 | PlanType::StrRef
+                | PlanType::StaticText
+                | PlanType::FrozenStr
         )
         || structural_debug_type(&ty)
     {
@@ -151,8 +111,26 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
     Err("unsupported Body IR nonmodel FormatStyle.Debug".into())
 }
 
+/// The model or enum behind a shared reference, such as a lent loop item, so it formats as its owner does. Any other
+/// place is returned as it is.
+fn lent_nominal(builder: &Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, &place);
+    if !matches!(ty, PlanType::ModelRef(..) | PlanType::EnumRef(..)) {
+        return Ok(place);
+    }
+    let (referent, _) = reference_contract(&ty)?;
+    dereferenced_place(&place, referent, span)
+}
+
+/// Keep an open parameter in its original storage while native formatting borrows it.
+fn open_parameter(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Parameter(..))
+        || matches!(ty, PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types)
+            if matches!(types.as_slice(), [PlanType::Parameter(..)]))
+}
+
 /// Containers format through their exact native structural Debug implementations.
-fn structural_debug_type(ty: &PlanType) -> bool {
+pub(crate) fn structural_debug_type(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::List(..)
@@ -175,10 +153,11 @@ fn structural_debug_type(ty: &PlanType) -> bool {
 }
 
 /// Observe a container where it is stored, reborrowing an exclusive view for this one formatting call.
-fn debug_borrowed_storage(
+fn format_borrowed_storage(
     builder: &mut Builder,
     place: Place,
     ty: &PlanType,
+    debug: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let argument = match reference_contract(ty) {
@@ -189,7 +168,7 @@ fn debug_borrowed_storage(
         }
         Err(_) => borrow_observed_place(builder, place, span)?,
     };
-    debug_plan_operand(builder, argument, span)
+    native_format_text(builder, argument, debug, span)
 }
 
 /// Produce an owned `String` holding a value's display text, honoring the value's ownership fact.
@@ -200,7 +179,7 @@ pub fn display_operand(builder: &mut Builder, value: &SourceOperand, span: &Sour
 /// Produce an owned `String` holding a value's display text, honoring the value's ownership fact.
 ///
 /// A value whose checked type is a type parameter displays as generic code displays it (see `display_plan_value`).
-fn display_value_operand(
+pub(crate) fn display_value_operand(
     builder: &mut Builder,
     value: &SourceOperand,
     span: &SourceSpan,
@@ -234,15 +213,17 @@ fn display_value_operand(
             return display_plan_value(builder, item, span, type_parameter);
         }
         let place = scalar_place(builder, &read.place, span)?;
+        let lent = lent_nominal(builder, place.clone(), span)?;
+        if lent != place {
+            return display_observed_value(builder, lent, type_parameter, span);
+        }
         let ty = place_type(&builder.locals, &place);
+        if open_parameter(&ty) {
+            return format_borrowed_storage(builder, place, &ty, false, span);
+        }
         let whole = read.place.projection.is_empty().then_some(read.fact);
         if let Some(text) = display_structured_place(builder, &place, &ty, whole, span)? {
             return Ok(text);
-        }
-        // A lent slice displays a copy of its elements, as a lent vector does.
-        if is_list(&ty) || is_collection(&ty) || slice_element(&ty).is_some() {
-            let operand = value_operand(builder, value, span)?;
-            return display_plan_value(builder, operand, span, type_parameter);
         }
         match &ty {
             PlanType::ScalarMutRef(elements) if matches!(elements.as_slice(), [referent] if numeric_carrier(referent) || *referent == PlanType::Bool) =>
@@ -263,7 +244,7 @@ fn display_value_operand(
     if let SourceOperand::Constant(constant) = value
         && let Some(text) = literal_text(constant)
     {
-        return Ok(owned_literal(builder, text, span));
+        return Ok(owned_literal(builder, text, span)?);
     }
     let operand = value_operand(builder, value, span)?;
     display_plan_value(builder, operand, span, type_parameter)
@@ -332,10 +313,6 @@ fn display_structured_place(
             native_format_text(builder, read_place(source.clone(), false, span), false, span)?
         }
         PlanType::Tuple(_) if flat_tuple_display(ty) => display_tuple(builder, source.clone(), span)?,
-        PlanType::Tuple(_) if whole.is_some() && tuple_debug_formatted(ty) => {
-            let snapshot = clone_tuple_operand(builder, source.clone(), span)?;
-            debug_plan_operand(builder, snapshot, span)?
-        }
         PlanType::FrozenCollection(..)
             if whole.is_some_and(|fact| !matches!(fact, OwnershipFact::Clone | OwnershipFact::Borrow)) =>
         {
@@ -357,17 +334,29 @@ fn display_structured_place(
             let argument = borrow_observed_place(builder, source.clone(), span)?;
             debug_plan_operand(builder, argument, span)?
         }
-        _ if whole.is_none() && (is_list(ty) || is_collection(ty)) => {
-            let argument = if is_owned_list(ty) || is_owned_collection(ty) {
+        _ => {
+            let Some(borrow) = borrowed_collection_display(ty) else {
+                return Ok(None);
+            };
+            let argument = if is_mutable_list_reference(ty) {
+                list_borrow(builder, source.clone(), false, span)?
+            } else if borrow {
                 borrow_observed_place(builder, source.clone(), span)?
             } else {
                 read_place(source.clone(), false, span)
             };
             debug_plan_operand(builder, argument, span)?
         }
-        _ => return Ok(None),
     };
     Ok(Some(text))
+}
+
+/// A list, slice, set or dictionary displays through native Debug on a loan of its storage, whole or projected:
+/// display only reads, so no value is copied or moved. `Some(true)` marks owned or exclusively lent storage, which
+/// needs a new shared loan.
+pub(crate) fn borrowed_collection_display(ty: &PlanType) -> Option<bool> {
+    (is_list(ty) || is_collection(ty) || slice_element(ty).is_some())
+        .then(|| is_owned_list(ty) || is_owned_collection(ty) || is_mutable_list_reference(ty))
 }
 
 /// Retain the enum's selected derived, native, declared-value or intrinsic-carrier display contract.
@@ -398,7 +387,7 @@ fn display_enum_storage(
 }
 
 /// Read literal bytes for text observation without discarding the constant's retained storage identity.
-fn literal_text(value: &SourceConstant) -> Option<&str> {
+pub(crate) fn literal_text(value: &SourceConstant) -> Option<&str> {
     match value {
         SourceConstant::Str(text) | SourceConstant::FrozenStr(text) => Some(text),
         _ => None,
@@ -494,34 +483,12 @@ pub fn display_plan_value(
         PlanType::StringRef => return clone_text_reference(builder, operand, span),
         PlanType::String => return display_string_operand(builder, operand, span),
         PlanType::StringMutRef => return exclusive_text_display(builder, operand, span),
-        PlanType::StrRef => return Ok(owned_slice_text(builder, operand, span)),
+        PlanType::StrRef => return Ok(owned_slice_text(builder, operand, span)?),
         PlanType::StaticText => return native_format_text(builder, operand, false, span),
         _ => {}
     }
-    let name = if has_sized_numeric(&ty) {
-        format!("format_{}", numeric_name(&ty))
-    } else {
-        match ty {
-            PlanType::Decimal => "format_decimal",
-            PlanType::FrozenStr => "format_frozen",
-            PlanType::Int => "format_int",
-            PlanType::Float => "format_float",
-            PlanType::Bool => "format_bool",
-            _ => return Err("unsupported Body IR display type".into()),
-        }
-        .to_string()
-    };
-    let result = temporary(builder, PlanType::String, span);
-    crate::frame::external_call(
-        builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![ty.clone()],
-        PlanType::String,
-        vec![operand],
-        result.clone(),
-        span,
-    );
-    Ok(result)
+    let formatter = ScalarFormatter::for_type(&ty).ok_or("unsupported Body IR display type")?;
+    formatter.emit(builder, operand, span)
 }
 
 /// Format an exclusive String reference through a shared reborrow of its referent.
@@ -537,7 +504,7 @@ fn exclusive_text_display(builder: &mut Builder, operand: Operand, span: &Source
     };
     let shared = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(shared.clone(), RvalueKind::Borrow(referent), span));
-    Ok(owned_borrowed_text(builder, read_place(shared, false, span), span))
+    Ok(owned_borrowed_text(builder, read_place(shared, false, span), span)?)
 }
 
 /// Invoke legacy Debug on an admitted carrier after its read ownership has been materialized.
@@ -553,22 +520,26 @@ pub fn native_format_text(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = value_type(builder, &operand)?;
-    let result = temporary(builder, PlanType::String, span);
-    terminate_call(
+    Ok(emit_native_format(
         builder,
         CalleeKind::FormatValue(ty, debug),
-        vec![operand],
-        result.clone(),
+        operand,
         span,
-    );
-    builder.owned.push(result.local);
-    Ok(result)
+    ))
+}
+
+/// Invoke the chosen trait formatter and retain ownership of its text result.
+fn emit_native_format(builder: &mut Builder, target: CalleeKind, operand: Operand, span: &SourceSpan) -> Place {
+    let text = temporary(builder, PlanType::String, span);
+    terminate_call(builder, target, vec![operand], text.clone(), span);
+    builder.owned.push(text.local);
+    text
 }
 
 /// Materialize checked text literals, retain moved strings and clone copied strings for display.
 fn display_string_operand(builder: &mut Builder, operand: Operand, span: &SourceSpan) -> Result<Place, String> {
     match operand.kind {
-        OperandKind::Literal(Constant::Text(text)) => Ok(owned_literal(builder, &text, span)),
+        OperandKind::Literal(Constant::Text(text)) => Ok(owned_literal(builder, &text, span)?),
         OperandKind::Move(place) => Ok(place),
         OperandKind::Copy(place) => clone_text(builder, place, span),
         _ => Err("unsupported Body IR string display ownership".into()),

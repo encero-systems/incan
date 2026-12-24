@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use incan_lang::interop::capabilities::{RustSizeTrait, rust_size_trait};
 use incan_lang::interop::{RustItemKind, RustThreadSafety, RustTraitBound, rust_auto_trait, rust_thread_safety_key};
 use incan_lang::lang::traits::{self, TraitId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
@@ -9,6 +10,9 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use super::{ResolvedType, SymbolKind, TypeChecker, TypeInfo, rust_record_reads::RustReadMemo};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use quote::ToTokens;
+
+#[cfg(test)]
+mod determinism;
 
 type Query = (ResolvedType, &'static str);
 
@@ -125,7 +129,7 @@ impl<'a> ThreadSafety<'a> {
             (result, reusable)
         });
         let missing = report_missing && result.is_none() && memo.lacks_thread_safety_record();
-        if reusable {
+        if reusable && memo.admitted() {
             self.checker
                 .native_queries
                 .thread_safety
@@ -307,7 +311,8 @@ impl<'a> ThreadSafety<'a> {
         self.prove(&ty, marker)
     }
 
-    /// Source nominals use their checked fields. Native owners use the independently indexed Rust storage record.
+    /// Visit source fields and variants in declaration order. A rejecting component ends the proof, so its native
+    /// observations must not depend on hash-table iteration. Native owners use their indexed Rust storage record.
     fn prove_nominal(
         &mut self,
         ty: &ResolvedType,
@@ -317,9 +322,30 @@ impl<'a> ThreadSafety<'a> {
     ) -> Option<bool> {
         let info = self.checker.lookup_semantic_type_info(name);
         let (parameters, fields): (&[String], Vec<&ResolvedType>) = match info {
-            Some(TypeInfo::Class(info)) => (&info.type_params, info.fields.values().map(|field| &field.ty).collect()),
-            Some(TypeInfo::Model(info)) => (&info.type_params, info.fields.values().map(|field| &field.ty).collect()),
-            Some(TypeInfo::Enum(info)) => (&info.type_params, info.variant_fields.values().flatten().collect()),
+            Some(TypeInfo::Class(info)) => (
+                &info.type_params,
+                info.field_order
+                    .iter()
+                    .filter_map(|name| info.fields.get(name))
+                    .map(|field| &field.ty)
+                    .collect(),
+            ),
+            Some(TypeInfo::Model(info)) => (
+                &info.type_params,
+                info.field_order
+                    .iter()
+                    .filter_map(|name| info.fields.get(name))
+                    .map(|field| &field.ty)
+                    .collect(),
+            ),
+            Some(TypeInfo::Enum(info)) => (
+                &info.type_params,
+                info.variants
+                    .iter()
+                    .filter_map(|name| info.variant_fields.get(name))
+                    .flatten()
+                    .collect(),
+            ),
             Some(TypeInfo::Newtype(info)) if !info.is_rusttype => (&info.type_params, vec![&info.underlying]),
             Some(TypeInfo::Newtype(info))
                 if info
@@ -450,20 +476,8 @@ impl<'a> ThreadSafety<'a> {
         if !bound.type_arguments.is_empty() || !bound.associated_type_bindings.is_empty() {
             return None;
         }
-        match incan_lang::interop::ancestral_rust_path(&bound.path).as_str() {
-            "core::marker::PointeeSized"
-            | "core::marker::MetaSized"
-            | "std::marker::PointeeSized"
-            | "std::marker::MetaSized" => return Some(true),
-            "core::marker::Sized" | "std::marker::Sized" => {
-                return match subject {
-                    ResolvedType::RustPath(path) if path == "str" || path.starts_with("dyn ") => Some(false),
-                    ResolvedType::Generic(name, _) if name == "[]" => Some(false),
-                    ResolvedType::TypeVar(_) | ResolvedType::Unknown | ResolvedType::CallSiteInfer => None,
-                    _ => Some(true),
-                };
-            }
-            _ => {}
+        if let Some(size) = rust_size_trait(&bound.path) {
+            return Self::recorded_impl_size_predicate(subject, size);
         }
         let metadata = self.checker.rust_item_metadata_for_path(&bound.path)?;
         let RustItemKind::Trait(info) = &metadata.kind else {
@@ -475,6 +489,21 @@ impl<'a> ThreadSafety<'a> {
                 candidate.is_unconditional() && self.checker.rust_impl_self_bindings(candidate, subject).is_some()
             })
             .then_some(true)
+    }
+
+    /// Interpret compiler-provided size markers in a retained auto-trait impl. Its instantiated Self can contain
+    /// source carriers that do not have a Rust declaration row, such as a source list behind a native Mutex.
+    /// The checked carrier distinguishes open and unsized shapes here. Rustc validates the resulting native impl.
+    fn recorded_impl_size_predicate(subject: &ResolvedType, size: RustSizeTrait) -> Option<bool> {
+        match size {
+            RustSizeTrait::PointeeSized | RustSizeTrait::MetaSized => Some(true),
+            RustSizeTrait::Sized => match subject {
+                ResolvedType::RustPath(path) if path == "str" || path.starts_with("dyn ") => Some(false),
+                ResolvedType::Generic(name, _) if name == "[]" => Some(false),
+                ResolvedType::TypeVar(_) | ResolvedType::Unknown | ResolvedType::CallSiteInfer => None,
+                _ => Some(true),
+            },
+        }
     }
 
     /// Array implementations share the Rust impl Self relation, including const inference. Inspect their ordinary
@@ -526,7 +555,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use incan_lang::interop::{RustImplementedTrait, RustItemMetadata, RustTraitInfo, RustVisibility};
+    use incan_lang::interop::{RustImplTemplate, RustItemMetadata, RustTraitInfo, RustVisibility};
 
     use super::{ResolvedType, RustItemKind, RustTraitBound, TypeChecker};
     use crate::loaf_index::LoafIndex;
@@ -537,7 +566,7 @@ mod tests {
     fn fixed_array_clone_uses_its_recorded_const_impl() -> Result<(), Box<dyn std::error::Error>> {
         let path = "core::clone::Clone";
         let implementations = vec![
-            RustImplementedTrait {
+            RustImplTemplate {
                 definition: None,
                 predicate_evidence: None,
                 path: path.into(),
@@ -553,8 +582,9 @@ mod tests {
                     associated_type_bindings: Vec::new(),
                 }],
                 associated_type_bindings: Vec::new(),
-            },
-            RustImplementedTrait {
+            }
+            .into(),
+            RustImplTemplate {
                 definition: None,
                 predicate_evidence: None,
                 path: path.into(),
@@ -565,7 +595,8 @@ mod tests {
                 type_arguments: Vec::new(),
                 bounds: Vec::new(),
                 associated_type_bindings: Vec::new(),
-            },
+            }
+            .into(),
         ];
         let item = RustItemMetadata {
             canonical_path: path.into(),

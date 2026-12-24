@@ -1,6 +1,6 @@
 //! Independently stored unit inventories. A module body edit can leave every table's encoded value in place.
 
-use super::codec::{binary_list, read_binary_list, read_export, wire_export};
+use super::codec::{binary_list, export_record_fields, read_binary_list, read_export, wire_export};
 use super::function::{decode_noted_runtime, encode_runtime};
 use super::interface_tables::{
     read_generic_enum, read_generic_model, read_span, read_static, read_text_list, text_list, wire_generic_enum,
@@ -10,15 +10,17 @@ use super::layout::{
     decode_enums, decode_models, decode_zip_carriers, encode_enums, encode_models, encode_zip_carriers,
 };
 use super::wire_schema::UNIT_TABLE_SCHEMA;
-use crate::plan::Plan;
+use crate::plan::{Plan, PlanExport};
 use crate::wire::{
-    Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant, write_wire,
+    GRAPH_RECORD_BYTES, Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant,
+    write_wire_within,
 };
 
 const TABLE: &[u8] = b"mirtbl\0";
 
 macro_rules! unit_tables {
-    ($($table:ident($member:ident, $tag:literal, $name:literal, $storage:literal, $encode:ident, $decode:ident)),+ $(,)?) => {
+    ($($table:ident($member:ident, $tag:literal, $name:literal, $storage:literal, $encode:ident, $decode:ident
+        $(, $agrees:ident)?)),+ $(,)?) => {
         /// The unit facts that change independently of its positioned modules.
         #[derive(Clone, Copy)]
         pub enum UnitTable {
@@ -34,16 +36,35 @@ macro_rules! unit_tables {
                 match self { $(Self::$table => concat!("unit-", $name)),+ }
             }
 
+            /// Transfer this table between publication snapshots without copying its values.
+            pub fn swap(self, left: &mut Plan, right: &mut Plan) {
+                match self { $(Self::$table => std::mem::swap(&mut left.$member, &mut right.$member)),+ }
+            }
+
             /// Compare only the facts owned by this table.
             pub fn agrees(self, plan: &Plan, previous: &Plan) -> bool {
-                match self { $(Self::$table => plan.$member == previous.$member),+ }
+                match self { $(Self::$table => unit_tables!(@agrees plan.$member, previous.$member $(, $agrees)?)),+ }
             }
 
             /// Encode the changed table and restore it into the retained snapshot to check losslessness.
             pub fn encode(self, plan: &Plan, retained: &mut Plan) -> Result<Vec<u8>, String> {
-                let wire = match self { $(Self::$table => alternative($tag, vec![$encode(&plan.$member)?])),+ };
-                let bytes = write_wire(TABLE, &UNIT_TABLE_SCHEMA, wire)
-                    .map_err(|error| format!("{}: {error}", self.name()))?;
+                self.encode_within(plan, retained, GRAPH_RECORD_BYTES)
+            }
+
+            /// Encode under a byte allowance; a refusal names the table, its row count and the sizes the writer met.
+            pub(crate) fn encode_within(
+                self,
+                plan: &Plan,
+                retained: &mut Plan,
+                allowance: i64,
+            ) -> Result<Vec<u8>, String> {
+                let (tag, value) = match self { $(Self::$table => ($tag, $encode(&plan.$member)?)),+ };
+                let rows = match &value {
+                    Wire::List(rows) => rows.len(),
+                    _ => 1,
+                };
+                let bytes = write_wire_within(TABLE, &UNIT_TABLE_SCHEMA, alternative(tag, vec![value]), allowance)
+                    .map_err(|error| format!("{} of {rows} rows: {error}", self.name()))?;
                 self.restore(&bytes, retained)?;
                 if !self.agrees(plan, retained) {
                     return Err(format!("native interface codec changed {}", self.name()));
@@ -75,18 +96,21 @@ macro_rules! unit_tables {
             ]),
         };
     };
+    (@agrees $left:expr, $right:expr) => { $left == $right };
+    (@agrees $left:expr, $right:expr, $compare:ident) => { $compare(&$left, &$right) };
 }
 
 unit_tables! {
     Enums(enums, b"enums_", "enums", "list<binary>", wire_enums, read_enums),
-    Exports(exports, b"export", "exports", "list<tuple<string,string>>", wire_exports, read_exports),
+    Exports(exports, b"export", "exports", "list<tuple<string,string>>", wire_exports, read_exports, exports_agree),
     GenericEnums(generic_enums, b"genenu", "generic-enums",
         "list<tuple<string,list<string>,list<tuple<string,list<enum@67656e747970>>>,list<string>,tuple<string,i64,i64>>>",
         wire_generic_enums, read_generic_enums),
     GenericModels(generic_models, b"genmod", "generic-models",
         "list<tuple<string,string,list<string>,list<tuple<string,enum@67656e747970,boolean>>,list<string>,tuple<string,i64,i64>>>",
         wire_generic_models, read_generic_models),
-    Models(models, b"models", "models", "list<binary>", wire_models, read_models),
+    // Field metadata has a new description. Version this table independently of the other native interface parts.
+    Models(models, b"models", "models-v2", "list<binary>", wire_models, read_models),
     Programs(programs, b"progra", "programs", "list<string>", wire_text, read_unit_text),
     Runtime(externals, b"runtim", "runtime", "list<binary>", wire_runtime, read_runtime),
     Span(span, b"span__", "span", "tuple<string,i64,i64>", wire_unit_span, read_unit_span),
@@ -94,6 +118,13 @@ unit_tables! {
         wire_statics, read_statics),
     Tests(tests, b"tests_", "tests", "list<string>", wire_text, read_unit_text),
     ZipCarriers(zip_carriers, b"zipcar", "zip-carriers", "list<binary>", wire_zip, read_zip),
+}
+
+/// Compare each ordered export by its wire fields so bound and restored tables can share a record.
+fn exports_agree(left: &[PlanExport], right: &[PlanExport]) -> bool {
+    left.iter()
+        .map(export_record_fields)
+        .eq(right.iter().map(export_record_fields))
 }
 
 /// Wire lists of values whose owning codec writes a typed payload for each row.

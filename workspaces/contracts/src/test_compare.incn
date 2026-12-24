@@ -1,7 +1,7 @@
 """Whole-stream and substring expectations see the same project paths, and stderr uses the stdout line matcher."""
 
 from std.fs import Path
-from compare import compare
+from compare import compare, expected_prerequisite_refusal
 from header import parse_header
 from run import Outcome
 
@@ -24,7 +24,7 @@ def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
     project = Path("/example/project")
     source = f"from {project.0}/leaf\n"
     duration = "finished in 0.02s\n"
-    version = "version 0.6.0-dev.15\n"
+    version = "version 0.6.0-dev.16\n"
     outcome = Outcome(stdout=duration, stderr=source + duration + version, code=Some(0))
     assert compare("library", header, outcome, project) == []
 
@@ -62,4 +62,15 @@ def test_stderr_substrings_use_the_substituted_project_path() -> Result[None, st
 
     repeated = Outcome(stdout="", stderr=leaf + root + root, code=Some(0))
     assert compare("behavior", header, repeated, project) == ["stderr contains `at <project>/root` 2 times, not once"]
+    assert not expected_prerequisite_refusal(header, outcome.stderr, project)
+
+    expected_stop = parse_header(
+        "# behavior: a dependency refuses publication\n# expect-exit: 1\n" +
+        "# expect-stderr-contains:\n#   from <project>/leaf\n",
+    )?
+    assert expected_prerequisite_refusal(expected_stop, leaf, project)
+    assert not expected_prerequisite_refusal(expected_stop, root, project)
+
+    exit_only = parse_header("# behavior: a failing program\n# expect-exit: 1\n")?
+    assert not expected_prerequisite_refusal(exit_only, leaf, project)
     return Ok(None)

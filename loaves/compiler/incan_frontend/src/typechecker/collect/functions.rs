@@ -2,21 +2,33 @@
 
 use super::{
     CallableParam, FunctionBindingInfo, FunctionDecl, FunctionInfo, FunctionOverloadInfo, HashMap, ResolvedType,
-    SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, TypeBoundInfo, TypeChecker, TypeParam, errors,
-    overloaded_function_emitted_name,
+    ScopeKind, SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, TypeBoundInfo, TypeChecker, TypeParam,
+    errors, overloaded_function_emitted_name,
 };
+use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
     /// Register a top-level function declaration.
     pub(super) fn collect_function(&mut self, func: &FunctionDecl, span: Span) {
         let existing_module_function_id = self.current_module_function_symbols.get(&func.name).copied();
         let type_params: Vec<String> = func.type_params.iter().map(|tp| tp.name.clone()).collect();
-        let (type_param_bounds, type_param_bound_details) = self.collect_function_type_param_bounds(&func.type_params);
-
-        let route = self.result_route(&func.params, &func.return_type, func.result_source.as_ref());
-        let explicit_borrows = self.signature_keeps_explicit_borrows(&func.params, &route.result, route.source);
-        let params = self.collected_function_params(func, explicit_borrows);
-        let return_type = self.resolve_type_checked(&route.result);
+        let ((type_param_bounds, type_param_bound_details), params, return_type) =
+            self.with_signature_binders(ScopeKind::Function, &func.type_params, |checker| {
+                let bounds = checker.collect_function_type_param_bounds(&func.type_params);
+                let route = checker.result_route(&func.params, &func.return_type, func.result_source.as_ref());
+                let explicit_borrows =
+                    checker.signature_keeps_explicit_borrows(&func.params, &route.result, route.source);
+                let params = checker.collected_function_params(func, explicit_borrows);
+                let return_type = checker.resolve_type_checked(&route.result);
+                (bounds, params, return_type)
+            });
+        let result_dependency = super::callable_results::callable_result_dependency(func, &params, &return_type);
+        if !result_dependency.is_unknown() {
+            self.type_info
+                .declarations
+                .callable_result_dependencies
+                .insert(span, result_dependency);
+        }
         let binding = FunctionBindingInfo {
             is_async: func.is_async(),
             params: params.clone(),
@@ -29,6 +41,7 @@ impl TypeChecker {
         };
         self.record_caller_visible_mut_params(binding.identity.as_ref(), &func.params, &params);
         let mut info = FunctionInfo {
+            result_dependency,
             params,
             return_type,
             is_async: func.is_async(),
@@ -46,7 +59,7 @@ impl TypeChecker {
         if let Some(existing_id) = existing_module_function_id
             && let Some(existing_symbol) = self.symbols.get_mut(existing_id)
         {
-            self.local_function_decls.insert(func.name.clone(), func.clone());
+            self.local_function_decls.insert(func.name.clone(), span);
             self.type_info
                 .declarations
                 .function_bindings
@@ -120,6 +133,7 @@ impl TypeChecker {
                 let ty = self.resolve_type_checked(&annotation);
                 let ty = self.canonical_borrow_type(ty, explicit_borrows);
                 let is_mut = self.def_param_shows_changes_to_caller(&p.node, &ty);
+                let ty = self.callable_value_annotation(ty, &annotation.node, p.node.is_mut);
                 CallableParam::named_with_default(p.node.name.clone(), ty, p.node.kind, p.node.default.is_some())
                     .with_mut(is_mut)
                     .with_surface_type_name(surface_type_name)
@@ -152,7 +166,7 @@ impl TypeChecker {
 
     /// Record a function's declaration and its checked binding, by name and by its declaration span.
     fn record_function_binding(&mut self, func: &FunctionDecl, span: Span, binding: FunctionBindingInfo) {
-        self.local_function_decls.insert(func.name.clone(), func.clone());
+        self.local_function_decls.insert(func.name.clone(), span);
         self.type_info
             .declarations
             .function_bindings
@@ -188,17 +202,26 @@ impl TypeChecker {
                     tp.name.clone(),
                     tp.bounds
                         .iter()
-                        .map(|bound| TypeBoundInfo {
-                            name: self.resolve_generic_bound_name(&bound.name, Span::default()),
-                            source_name: self.trait_bound_source_name(&bound.name),
-                            type_args: bound
-                                .type_args
-                                .iter()
-                                .map(|type_arg| self.resolve_type_checked(type_arg))
-                                .collect(),
-                            module_path: self.trait_bound_module_path(&bound.name),
-                            implementation_type_params: Vec::new(),
-                            inferred: false,
+                        .map(|bound| {
+                            let (module_path, source_name) = match self.project_type_bound_declaration(&bound.name) {
+                                Some((module_path, name)) => (Some(module_path), Some(name)),
+                                None => (
+                                    self.trait_bound_module_path(&bound.name),
+                                    self.trait_bound_source_name(&bound.name),
+                                ),
+                            };
+                            TypeBoundInfo {
+                                name: self.resolve_generic_bound_name(&bound.name, Span::default()),
+                                source_name,
+                                type_args: bound
+                                    .type_args
+                                    .iter()
+                                    .map(|type_arg| self.resolve_type_checked(type_arg))
+                                    .collect(),
+                                module_path,
+                                implementation_type_params: Vec::new(),
+                                inferred: false,
+                            }
                         })
                         .collect(),
                 )
@@ -206,6 +229,25 @@ impl TypeChecker {
             .collect();
 
         (type_param_bounds, type_param_bound_details)
+    }
+
+    /// The declaring module and declaration name of a project model, class, enum or newtype a bound names, so a
+    /// caller can match the bound by declaration through an import rename (#1033).
+    fn project_type_bound_declaration(&self, name: &str) -> Option<(Vec<String>, String)> {
+        let identity = self.named_type_reference_identity(name)?;
+        if !matches!(
+            identity.kind,
+            SemanticSourceTargetKind::Model
+                | SemanticSourceTargetKind::Class
+                | SemanticSourceTargetKind::Enum
+                | SemanticSourceTargetKind::Newtype
+        ) {
+            return None;
+        }
+        match identity.origin {
+            SymbolOrigin::Module(module_path) => Some((module_path, identity.declaration_name)),
+            _ => None,
+        }
     }
 }
 

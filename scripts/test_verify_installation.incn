@@ -1,5 +1,6 @@
 """Verify the installed-verification gate plan and the checks the census carries for the other gates."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env::consts import OS
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
@@ -7,33 +8,46 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.tempfile import TemporaryDirectory
-from oven_tests import PROJECT_RESERVATION_BYTES, selected_builder_bakery
-from release_memory import release_launch_reserve, small_release_host
-from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery
+from oven_test_program import PROJECT_RESERVATION_BYTES, selected_builder_bakery
+from release_memory import guarded_release_memory, release_launch_reserve, small_release_host
+from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, native_generations
 from std.fs import Path
+from release_relocation import audit_relocation
 from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
     Installation,
     LSP_CONTRACT_CASE,
-    audit_relocation,
     builder_environment,
     census_jobs,
     installed_verification_failure,
     oven_jobs,
     oven_test_arguments,
+    record_driver_identity_skip,
     require_lsp_contract,
     verification_gate_width,
     verification_phase_arguments,
     verification_phase_names,
     verification_phase_plans,
+    verification_reader_plans,
 )
-from check_support import io_result, make_directory, repository_root, write
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
-from release_helpers import command_text
+from release_git import command_text
 from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
 const GIB: int = 1073741824
+
+
+def test_driver_identity_records_root_as_not_run() -> Result[None, str]:
+    """Use the text returned by the effective user ID query to exercise both driver identity decisions."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    log = scratch.path().joinpath("identity.log")
+    assert not record_driver_identity_skip(log, "501\n")?
+    assert not log.exists()
+    assert record_driver_identity_skip(log, "0\n")?
+    assert read(log)? == "NOT RUN driver identity: effective user ID 0 can write to a read-only home\n"
+    return Ok(None)
 
 
 def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
@@ -45,7 +59,7 @@ def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
     write(checkout.joinpath("AGENTS.md"), "")?
     write(checkout.joinpath("scripts/check_support.incn"), "")?
 
-    source = repository_root()?.joinpath("scripts/oven_tests.incn")
+    source = repository_from_working_directory()?.joinpath("scripts/oven_test_program.incn")
     binaries = scratch.joinpath("bin")
     _ = command_text(get_or("INCAN", "incan"), ["build", source.0, binaries.0])?
     gate = binaries.joinpath("incan_release_scripts")
@@ -66,7 +80,7 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
         return Ok(None)
     temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path()
-    sysroot = Path(command_text("rustup", ["run", "1.98.0", "rustc", "--print", "sysroot"])?.strip())
+    sysroot = Path(command_text("rustup", ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
     write(toolchain.joinpath("toolchain.json"), "{\"sysroot\":\"sysroot\"}\n")?
     io_result(toolchain.joinpath("sysroot").symlink_to(sysroot))?
     member = darwin_std_member(sysroot.0)?
@@ -75,7 +89,7 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
     match require_rust_std_dispatch(toolchain):
         Ok(_) => return Err("installed verification accepted the stock Darwin Rust standard library")
         Err(reason) => assert "missing Mach-O section __incan_alloc" in reason, reason
-    build_rust_std_dispatch(repository_root()?, toolchain)?
+    build_rust_std_dispatch(repository_from_working_directory()?, toolchain)?
     selected = toolchain.joinpath("installed-rust").joinpath(member)
     make_directory(selected.parent())?
     _ = io_result(asset.copy(selected, true, true))?
@@ -106,7 +120,9 @@ def test_the_language_server_contract_runs_once_inside_the_installed_census() ->
     names = verification_phase_names(2)
     assert "lsp" not in names
     assert "census" in names
-    assert names == ["relocation", "oven", "rust-facets", "driver-integration", "census", "memory"]
+    assert names == [
+        "relocation", "oven", "rust-facets", "driver-integration", "census", "release-script-tests", "memory",
+    ]
     return Ok(None)
 
 
@@ -123,12 +139,8 @@ def test_the_installed_census_must_pass_the_language_server_contract() -> Result
     return Ok(None)
 
 
-def test_installed_tests_reuse_build_units_only_while_the_installation_has_their_natives() -> Result[None, str]:
-    """
-    A unit the build compiled names the native generations of the build home it linked. Installed verification asks
-    the builder's bakery only while the installed toolchain carries every native generation the build home holds;
-    otherwise it asks the installation's own bakery, so no unit naming a generation the installation lacks is reused.
-    """
+def test_extra_builder_natives_do_not_hide_the_build_bakery() -> Result[None, str]:
+    """The build Bakery remains selectable with both shared and unshipped native generations."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     build = root.joinpath("build-home")
@@ -141,9 +153,12 @@ def test_installed_tests_reuse_build_units_only_while_the_installation_has_their
     for generation in ["runtime-a", "std-b", "std-c"]:
         make_directory(carried.joinpath(generation))?
     selected = root.joinpath("release-bakery")
-    assert installed_builder_bakery(selected.0, build, installed, generation_directory)? == selected.0
+    make_directory(selected)?
+    assert native_generations(generation_directory)? == ["runtime-a", "std-b", "std-c"]
     make_directory(built.joinpath("seed-runtime"))?
-    assert installed_builder_bakery(selected.0, build, installed, generation_directory)? == installed.joinpath("bakery").0
+    assert native_generations(built.parent())? == ["runtime-a", "seed-runtime", "std-b"]
+    named = builder_bakery(selected.0, build)
+    assert selected_builder_bakery(named, build.0) == selected.0
     return Ok(None)
 
 
@@ -169,13 +184,18 @@ def test_installed_release_tests_reuse_the_bakery_the_builder_compiled_into() ->
     return Ok(None)
 
 
-def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Result[None, str]:
+def test_installed_gates_share_the_home_until_memory_measurement() -> Result[None, str]:
     """
-    The gates are independent, so memory reservations bound their admission and each phase gets the release's jobs.
+    The build gates share the home. Memory runs alone so retiring workers cannot interrupt another gate's build.
     A failed Census runner reports its original cause beside the complete failed-phase list.
     """
     for jobs in [1, 2, 6]:
-        assert verification_gate_width(jobs) == len(verification_phase_names(jobs))
+        names = verification_phase_names(jobs)
+        assert names[verification_gate_width(jobs):] == ["memory"]
+    plans = verification_phase_plans(1)
+    assert [plan.phase.value() for plan in verification_reader_plans(plans, true)] == [
+        "relocation", "oven", "rust-facets", "release-script-tests", "driver-integration",
+    ]
     assert verification_phase_arguments("census", Path("/run"), 2, 900)[3] == "2"
     temporary = io_result(TemporaryDirectory.try_new())?
     run = temporary.path()
@@ -190,6 +210,10 @@ def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Re
     io_result(cause.write_bytes(mixed_endings.encode("utf-8")))?
     assert installed_verification_failure(run, failures) == aggregate + "\n" + mixed_endings
     assert installed_verification_failure(run, ["oven"]) == "installed verification phase failures: oven"
+    script_log = run.joinpath("phase-release-script-tests.log")
+    assert installed_verification_failure(run, ["release-script-tests"]) == (
+        f"installed verification phase failures: release-script-tests\nRelease-script test phase log: {script_log.0}"
+    )
     phase_log = run.joinpath("phase-census.log")
     fallback = aggregate + f"\nCensus phase log: {phase_log.0}"
     io_result(cause.write_bytes(b"\xff"))?
@@ -245,6 +269,8 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
     assert not small_release_host(0)
     assert release_launch_reserve(15 * GIB) == 10 * GIB
     assert release_launch_reserve(9 * GIB) == 6 * GIB
+    if OS == "macos":
+        assert guarded_release_memory(15 * GIB) == 0
     return Ok(None)
 
 

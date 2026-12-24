@@ -52,8 +52,7 @@ fn sibling_member_reached_through_a_return_type_is_never_minted_at_its_model() -
     Ok(())
 }
 
-/// A member of a nominal of the body's own module that the restore positions do not bind is compiler generated,
-/// such as a string enum's `from_value`; its identity is the nominal's own, and the restore keeps it.
+/// Recover a generated member at its nominal only when the checked call facts identify it as generated.
 #[test]
 fn own_module_generated_member_restores_at_its_nominal() -> Result<(), Box<dyn std::error::Error>> {
     let (program, checker, owner) = fixture("def view() -> int:\n    return 1\n", "view")?;
@@ -84,6 +83,14 @@ fn own_module_generated_member_restores_at_its_nominal() -> Result<(), Box<dyn s
         ..Default::default()
     };
     let mut identities = BTreeMap::new();
+    assert!(restore_identity_context(&positions, &mut local, &mut identities, owner, &mut row.iter()).is_err());
+    assert!(identities.is_empty());
+    assert!(local.references.stable_declaration_contexts.is_empty());
+
+    local
+        .calls
+        .compiler_generated_member_identities
+        .insert(generated.clone(), nominal);
     restore_identity_context(&positions, &mut local, &mut identities, owner, &mut row.iter())?;
     assert_eq!(identities.get(&member_key), Some(&generated));
     Ok(())
@@ -121,8 +128,8 @@ fn physical_inputs_ignore_duplicate_nominal_and_member_bindings() -> Result<(), 
         .render_compact();
     assert_eq!(positions.type_identities.get(&nominal_key), Some(&context.owner));
 
-    positions.identities.remove(&nominal_key);
-    positions.identities.remove(&member_key);
+    positions.identities.by_key.remove(&nominal_key);
+    positions.identities.by_key.remove(&member_key);
     let before = positions
         .physical_inputs_in(checker.type_info(), local, records, None)
         .ok_or("missing witness")?;
@@ -132,6 +139,7 @@ fn physical_inputs_ignore_duplicate_nominal_and_member_bindings() -> Result<(), 
         assert_eq!(duplicate, Some(before), "{key}");
         positions
             .identities
+            .by_key
             .get_mut(&key)
             .ok_or("missing duplicate")?
             .declaration_span
@@ -139,7 +147,57 @@ fn physical_inputs_ignore_duplicate_nominal_and_member_bindings() -> Result<(), 
         let conflict = positions.physical_inputs_in(checker.type_info(), local, records, None);
         assert!(conflict.is_some());
         assert_ne!(conflict, Some(before), "{key}");
-        positions.identities.remove(&key);
+        positions.identities.by_key.remove(&key);
     }
+    Ok(())
+}
+
+/// A signature reflection travels as a typed record beside the positional rows, never as a row, and restores at
+/// its current source expression. A duplicate or an unknown node refuses the restore.
+#[test]
+fn signature_reflections_restore_from_typed_records() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::typechecker::signature_reflection::{CheckedSignatureReflection, ReflectedDocumentation, ReflectedType};
+
+    let (program, checker, owner) = fixture("def view(value: int) -> int:\n    return value\n", "view")?;
+    let mut local = checker
+        .checked_body(owner)
+        .ok_or("missing checked body")?
+        .local
+        .as_ref()
+        .clone();
+    let span = *local
+        .expressions
+        .expr_types
+        .keys()
+        .next()
+        .ok_or("missing checked expression")?;
+    let reflection = CheckedSignatureReflection {
+        parameters: Vec::new(),
+        returns: ReflectedType::Display("int".into()),
+        receiver: None,
+        type_parameters: Vec::new(),
+        name: Some("view".into()),
+        identity: None,
+        doc: ReflectedDocumentation::None,
+        published_read: None,
+    };
+    local.expressions.signature_reflections.insert(span, reflection);
+    let positions = Positions::for_local(&checker, &program, owner, &local)?;
+    let fields = super::local_fields(&positions, &local)?;
+    assert_eq!(fields.reflections.len(), 1);
+    assert!(!fields.rows.iter().any(|row| row[0] == "signature-reflection"));
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    super::restore_reflections(&positions, &mut restored, &fields.reflections)?;
+    assert_eq!(
+        restored.expressions.signature_reflections,
+        local.expressions.signature_reflections
+    );
+    assert!(super::restore_reflections(&positions, &mut restored, &fields.reflections).is_err());
+    let mut unknown = fields.reflections;
+    unknown[0].node.push_str("/missing");
+    assert!(super::restore_reflections(&positions, &mut BodyLocal::default(), &unknown).is_err());
     Ok(())
 }

@@ -24,9 +24,10 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
-            // An omitted field is filled by the provider's published field-default frame, as for a class with private
-            // fields, so a default counts whether or not its value is materializable in the consumer.
-            fields: self.fields_from_manifest(&export.name, &export.fields, true),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
+            fields: self.fields_from_manifest(&export.name, &export.fields),
             field_order: export.fields.iter().map(|field| field.name.clone()).collect(),
             properties: self.properties_from_manifest(&export.name, &export.properties),
             method_overloads,
@@ -48,9 +49,10 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
-            // An omitted field is filled by the provider's published field-default frame whatever the fields'
-            // visibility, so a default counts whether or not its value is materializable in the consumer.
-            fields: self.fields_from_manifest(&export.name, &export.fields, true),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
+            fields: self.fields_from_manifest(&export.name, &export.fields),
             field_defaults: Box::new(
                 export
                     .fields
@@ -236,7 +238,7 @@ impl TypeChecker {
                 .iter()
                 .map(|bound| {
                     (
-                        bound.name.clone(),
+                        self.published_supertrait_key(bound),
                         bound
                             .type_args
                             .iter()
@@ -259,6 +261,32 @@ impl TypeChecker {
                 })
                 .collect(),
         }
+    }
+
+    /// Select a published supertrait through the provider's existing deferred declaration layout.
+    /// Builtin traits keep their registered dispatch spelling. Other traits keep their declaring module so a
+    /// consumer can prove an inherited bound without a lexical import of the supertrait.
+    fn published_supertrait_key(&self, bound: &TypeBoundExport) -> String {
+        let Some(module) = bound.module_path.as_deref().filter(|path| {
+            path.first().is_some_and(|root| {
+                root == crate::typechecker::PUBLIC_LIBRARY_NAMESPACE || root == incan_lang::lang::stdlib::STDLIB_ROOT
+            })
+        }) else {
+            return bound.name.clone();
+        };
+        let name = bound.source_name.as_deref().unwrap_or(&bound.name);
+        let Some(identity) = self.package_trait_declaration(module, name) else {
+            return bound.name.clone();
+        };
+        let incan_semantics_core::SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return bound.name.clone();
+        };
+        if incan_lang::lang::standard_packages::standard_package_namespace_policy(library).is_some()
+            && incan_lang::lang::traits::from_str(&identity.declaration_name).is_some()
+        {
+            return bound.name.clone();
+        }
+        Self::declaration_type_key(library, module_path, &identity.declaration_name)
     }
 
     /// Convert manifest trait adoption metadata, falling back to legacy trait-name-only manifests.
@@ -408,6 +436,9 @@ impl TypeChecker {
                 .collect(),
             value_enum,
             derives: export.derives.clone(),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
+            derive_list_complete: export.derive_list_complete,
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
         }
@@ -433,8 +464,10 @@ impl TypeChecker {
             traits: export.traits.clone(),
             trait_adoptions: Self::trait_adoptions_from_manifest(&export.traits, &export.trait_adoptions),
             derives: export.derives.clone(),
-            rust_builtin_derives: export.rust_builtin_derives.clone(),
+            stored_borrows: export.stored_borrows.clone(),
+            builtin_derives: export.builtin_derives.clone(),
             derive_list_complete: export.derive_list_complete,
+            automatic_derives_listed: export.automatic_derives_listed,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),
@@ -491,12 +524,14 @@ impl TypeChecker {
             .collect()
     }
 
-    /// Convert exported manifest fields into semantic field metadata for imported-library typechecking.
+    /// Convert exported manifest fields into semantic field metadata for imported-library typechecking. An omitted
+    /// field takes its default as an omitted parameter does (see [`Self::params_from_manifest`]): the provider's
+    /// published default frame fills it, so the declared default counts whether or not its value is materializable
+    /// in the consumer.
     pub(in crate::typechecker::collect) fn fields_from_manifest(
         &self,
         owner: &str,
         fields: &[FieldExport],
-        uses_provider_constructor_bridge: bool,
     ) -> std::collections::HashMap<String, FieldInfo> {
         fields
             .iter()
@@ -521,14 +556,7 @@ impl TypeChecker {
                             crate::library_manifest::MemberVisibilityExport::Private
                         ),
                         owner: Some(owner.to_string()),
-                        has_default: if uses_provider_constructor_bridge {
-                            field.has_default
-                        } else {
-                            field
-                                .default
-                                .as_ref()
-                                .is_some_and(ParamDefaultExport::is_materializable)
-                        },
+                        has_default: field.has_default,
                         alias: field.alias.clone(),
                         description: field.description.clone(),
                         made_private: field.made_private.as_ref().map(Into::into),
@@ -610,47 +638,22 @@ impl TypeChecker {
         method: &MethodExport,
         owner: Option<&str>,
     ) -> MethodInfo {
+        let mut type_param_bounds = self.type_param_bounds_from_manifest(&method.type_params);
+        type_param_bounds.extend(self.type_param_bounds_from_manifest(&method.owner_type_param_bounds));
+        let mut type_param_bound_details = self.type_param_bound_details_from_manifest(&method.type_params);
+        type_param_bound_details.extend(self.type_param_bound_details_from_manifest(&method.owner_type_param_bounds));
         MethodInfo {
+            read_decorators: method
+                .read_decorators
+                .iter()
+                .map(crate::library_manifest::MethodReadDecoratorExport::hydrate)
+                .collect(),
             identity: method.canonical.as_ref().and_then(|identity| identity.hydrate()),
             scope: MethodScope::written(method.visibility.into(), true),
             owner: owner.map(str::to_string),
             type_params: method.type_params.iter().map(|tp| tp.name.clone()).collect(),
-            type_param_bounds: method
-                .type_params
-                .iter()
-                .map(|tp| {
-                    (
-                        tp.name.clone(),
-                        tp.bounds.iter().map(|bound| bound.name.clone()).collect(),
-                    )
-                })
-                .collect(),
-            type_param_bound_details: method
-                .type_params
-                .iter()
-                .map(|tp| {
-                    (
-                        tp.name.clone(),
-                        tp.bounds
-                            .iter()
-                            .map(|bound| TypeBoundInfo {
-                                name: bound.name.clone(),
-                                source_name: bound.source_name.clone(),
-                                type_args: bound
-                                    .type_args
-                                    .iter()
-                                    .map(resolved_type_from_manifest_type_ref)
-                                    .collect(),
-                                module_path: bound.module_path.clone(),
-                                implementation_type_params: Self::implementation_type_params_from_manifest(
-                                    &bound.implementation_type_params,
-                                ),
-                                inferred: bound.inferred,
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
+            type_param_bounds,
+            type_param_bound_details,
             trait_target: None,
             receiver: self.receiver_from_manifest(method.receiver.as_ref()),
             params: self.params_from_manifest(&method.params),
@@ -662,7 +665,8 @@ impl TypeChecker {
         }
     }
 
-    /// Convert manifest parameters into checked callable parameters.
+    /// Preserve authored omission flags when importing callable parameters. The provider's executable default frame,
+    /// rather than the metadata expression subset, supplies an omitted value.
     pub(in crate::typechecker::collect) fn params_from_manifest(&self, params: &[ParamExport]) -> Vec<CallableParam> {
         params
             .iter()
@@ -671,10 +675,7 @@ impl TypeChecker {
                     param.name.clone(),
                     resolved_type_from_manifest_type_ref(&param.ty),
                     param_kind_from_manifest(param.kind),
-                    param
-                        .default
-                        .as_ref()
-                        .map_or(param.has_default, ParamDefaultExport::is_materializable),
+                    param.has_default,
                 )
                 .with_mut(param.is_mut)
                 .with_surface_type_name(param.surface_type_name.clone())

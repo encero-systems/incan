@@ -62,6 +62,7 @@ markdown_extensions:
       check_paths: true
       base_path:
         - docs
+        - ../contracts/fixtures
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
@@ -166,6 +167,7 @@ nav:
           - Working with UUIDs: language/how-to/working_with_uuids.md
           - Performance: language/how-to/performance.md
           - Rust interop: language/how-to/rust_interop.md
+          - Call Incan from Rust: language/how-to/rust_caller.md
           - Checked C bindings (experimental): language/how-to/checked_c_bindings.md
           - Rust types (coming from Python): language/how-to/rust_types_for_python_devs.md
       - Reference:
@@ -183,6 +185,7 @@ nav:
           - Glossary: language/reference/glossary.md
           - File I/O reference (Path/File APIs): language/reference/file_io.md
           - Imports and modules: language/reference/imports_and_modules.md
+          - Constants: language/reference/const_declarations.md
           - Static storage: language/reference/static_storage.md
           - Frozen collections: language/reference/frozen_collections.md
           - Numeric semantics: language/reference/numeric_semantics.md
@@ -202,11 +205,14 @@ nav:
               - std.datetime: language/reference/stdlib/datetime.md
               - std.encoding: language/reference/stdlib/encoding.md
               - std.environ: language/reference/stdlib/environ.md
+              - std.db: language/reference/stdlib/db.md
               - std.fs: language/reference/stdlib/fs.md
               - std.graph: language/reference/stdlib/graph.md
               - std.hash: language/reference/stdlib/hash.md
+              - std.http: language/reference/stdlib/http.md
               - std.io: language/reference/stdlib/io.md
               - std.primitives.crumb: language/reference/stdlib/crumb.md
+              - std.process: language/reference/stdlib/process.md
               - std.interop: language/reference/stdlib/interop.md
               - std.json: language/reference/stdlib/json.md
               - std.toml: language/reference/stdlib/toml.md
@@ -219,9 +225,14 @@ nav:
               - std.tempfile: language/reference/stdlib/tempfile.md
               - std.reflection: language/reference/stdlib/reflection.md
               - std.result: language/reference/stdlib/result.md
+              - std.runtime: language/reference/stdlib/runtime.md
               - std.traits.*: language/reference/stdlib/traits.md
               - std.testing: language/reference/stdlib/testing.md
               - std.math: language/reference/stdlib/math.md
+              - std.web: language/reference/stdlib/web.md
+              - std.serde: language/reference/stdlib/serde.md
+              - std.mcp: language/reference/stdlib/mcp.md
+              - std.data: language/reference/stdlib/data.md
           - Stdlib traits:
               - Overview: language/reference/stdlib_traits/index.md
               - Collection protocols: language/reference/stdlib_traits/collection_protocols.md
@@ -254,6 +265,7 @@ nav:
           - Consts: language/explanation/consts.md
           - Generators: language/explanation/generators.md
           - Module static storage: language/explanation/static_storage.md
+          - Database storage and retention: language/explanation/database_storage.md
           - Numeric types: language/explanation/numeric_types.md
           - Date and time model: language/explanation/datetime_model.md
           - What hashing proves: language/explanation/hashing_guarantees.md
@@ -336,6 +348,8 @@ nav:
           - Benchmarks & profiling (repository): contributing/how-to/benchmarks_and_profiling.md
           - Trace compiler invocations: contributing/how-to/trace-compiler-invocations.md
           - Profile native compilation: contributing/how-to/profile-native-compilation.md
+          - Verify compiler defect contracts: contributing/how-to/verify-compiler-defect-contracts.md
+          - Verify foreign-definition identities: contributing/how-to/verify-foreign-definition-identities.md
           - Build and verify a release locally: contributing/how-to/build-a-release-locally.md
           - Oven Alpha benchmark protocol: contributing/how-to/oven_alpha_benchmark.md
           - CI & automation (repository): contributing/how-to/ci_and_automation.md

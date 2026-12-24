@@ -1,0 +1,86 @@
+"""Test executables whose lifetime the runner owns: published to the runner's store and retired with their last test."""
+
+from rust::std::fs import metadata
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, read, write
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+const FIXTURE_MANIFEST: str = """[project]
+name = "runner_fixture"
+version = "0.1.0"
+
+[tool.incan.authority.environments.test]
+allow = ["host.env.read", "host.fs.read", "host.fs.write"]
+"""
+
+const FIXTURE_TEST: str = """from rust::std::env import current_exe
+from rust::std::fs import metadata
+from std.environ import get_or
+from std.fs import Path
+
+
+def test_first() -> Result[None, str]:
+    assert get_or("OVEN_TEST_EXECUTABLES", "") == "", "a test inherited the runner's executable store"
+    segments = Path(get_or("RUNNER_FIXTURE_STORE", "")).joinpath("segments")
+    stored = segments.iterdir().map_err((error) => error.message())?
+    assert len(stored) > 0, "the runner's store holds nothing while the executable runs"
+    program = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    size = metadata(program).map_err((error) => str(error))?.len()
+    marker = Path(get_or("RUNNER_FIXTURE_MARKER", ""))
+    marker.write_text(f"{program}\\n{size}", "utf-8", "strict", None).map_err((error) => error.message())?
+    return Ok(None)
+
+
+def test_second() -> None:
+    assert 2 > 1
+"""
+
+
+pub def test_a_runner_owned_test_executable_is_retired_with_its_last_test() -> Result[None, str]:
+    """
+    Under a runner's executable store, a test executable runs from a view of its stored files, its tests do not
+    inherit the store, and once its last test has ended its view and its payload bytes are gone.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), str(FIXTURE_MANIFEST))?
+    write(root.joinpath("src/lib.incn"), "\"\"\"The fixture Loaf.\"\"\"\n")?
+    write(root.joinpath("src/test_owned.incn"), str(FIXTURE_TEST))?
+    store = root.joinpath("executables")
+    execution = root.joinpath("execution")
+    marker = root.joinpath("program")
+    make_directory(execution)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(binary)
+        .args(["test", "src/test_owned.incn"])
+        .current_dir(root.0)
+        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .env("OVEN_TEST_EXECUTION_ROOT", execution.0)
+        .env("OVEN_TEST_EXECUTABLES", store.0)
+        .env("RUNNER_FIXTURE_STORE", store.0)
+        .env("RUNNER_FIXTURE_MARKER", marker.0)
+        .output()
+        .map_err((error) => str(error))?
+    stdout = result.stdout.decode().map_err((error) => str(error))?
+    report = stdout + result.stderr.decode().map_err((error) => str(error))?
+    assert result.status.success(), report
+    assert "test_owned.incn::test_first PASSED" in report and "test_owned.incn::test_second PASSED" in report, report
+    lines = read(marker)?.split("\n")
+    program = Path(lines[0])
+    assert program.0.startswith(execution.0 + "/"), f"the test ran {program.0}, not a view in the execution root"
+    assert not program.exists(), f"the retired executable's view {program.0} remains"
+    remaining = stored_bytes(store.joinpath("segments"))?
+    assert remaining < int(lines[1]), f"the runner's store still holds {remaining} bytes after its last test"
+    return Ok(None)
+
+
+def stored_bytes(segments: Path) -> Result[int, str]:
+    """The bytes of every segment file the store still holds."""
+    mut total = 0
+    for path in io_result(segments.iterdir())?:
+        total += int(metadata(path.0).map_err((error) => str(error))?.len())
+    return Ok(total)

@@ -1,14 +1,18 @@
 //! Versioned diagnostics, checked signatures and saved builds through Incan's persistent editor overlay.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use super::overlay_transport::{OverlayTransport, Transaction};
+use crate::diagnostics::LineIndex;
 use incan_syntax::ast::Span;
 use incan_syntax::editor_document::{EDITOR_DOCUMENT_SCHEMA, EditorDocument};
 use incan_syntax::editor_loaves::EditorLoaves;
+use serde::Serialize;
+use serde_json::Value;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, Url};
 
 /// The document an overlay request answers with.
@@ -17,22 +21,13 @@ const HOVER_SCHEMA: &str = "incan.overlay-hover/1";
 const LOAVES_SCHEMA: &str = "incan.overlay-loaves/1";
 const GRAPH_SCHEMA: &str = "incan.overlay-graph/1";
 const MODEL_SCHEMA: &str = "incan.overlay-model/1";
-/// Requests of one program share its editor view's overlay root, so this server sends them one at a time; the lock
-/// also owns the persistent Oven, when one is running.
-static REQUESTS: Mutex<Option<OverlayServer>> = Mutex::new(None);
-
-/// One persistent `incan check --overlay-serve` and its request and answer pipes.
-struct OverlayServer {
-    child: Child,
-    requests: ChildStdin,
-    answers: BufReader<ChildStdout>,
-}
-
-impl Drop for OverlayServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+const CALLER_SCHEMA: &str = "incan.overlay-caller/1";
+const DOCUMENTS_SCHEMA: &str = "incan.overlay-documents/1";
+/// The one Oven overlay selected for an editor connection.
+pub(super) struct OverlaySession {
+    profile: Arc<str>,
+    transport: OverlayTransport,
+    documents: Mutex<AcknowledgedDocuments>,
 }
 
 /// What one check of a buffer answered: the document's diagnostics and, when the check reached the document's
@@ -42,21 +37,204 @@ pub(super) struct CheckedAnswer {
     pub(super) document: Option<EditorDocument>,
 }
 
-/// Ask the engine for one document's diagnostics and editor document with `source` as its unsaved buffer.
-pub(super) fn diagnostics(
-    path: &Path,
-    uri: &Url,
-    source: &str,
-    version: i32,
-    profile: &str,
-    open_sources: &HashMap<PathBuf, String>,
-) -> Result<CheckedAnswer, String> {
-    let version = version.max(0);
-    let answer = buffered_answer(path, source, version, profile, Ask::Diagnostics(open_sources))?;
-    Ok(CheckedAnswer {
-        diagnostics: document_diagnostics(path, uri, source, &answer, version)?,
-        document: answered_document(&answer),
-    })
+impl OverlaySession {
+    /// Preserve the user's artifact profile for all requests on this connection.
+    pub(super) fn new(profile: Arc<str>) -> Self {
+        Self {
+            profile,
+            transport: OverlayTransport::default(),
+            documents: Mutex::default(),
+        }
+    }
+
+    /// End the served connection before confirming editor shutdown.
+    pub(super) fn shutdown(&self) -> Result<(), String> {
+        self.transport.shutdown()
+    }
+
+    /// Ask the engine for one document's diagnostics and editor document with `source` as its unsaved buffer.
+    pub(super) fn diagnostics(
+        &self,
+        path: &Path,
+        uri: &Url,
+        source: &str,
+        version: i32,
+        open_sources: &OpenSources,
+    ) -> Result<CheckedAnswer, String> {
+        let version = version.max(0);
+        let answer = self.serve(path, Some(source), version, Ask::Diagnostics(open_sources))?;
+        Ok(CheckedAnswer {
+            diagnostics: document_diagnostics(path, uri, source, &answer, version)?,
+            document: answered_document(&answer),
+        })
+    }
+
+    /// The hits of one navigation ask over the editor view's export of the document with `source` as its buffer: hits
+    /// for a definition, references or prepare ask, and `{item, ranges}` calls for an incoming or outgoing one.
+    pub(super) fn graph(
+        &self,
+        path: &Path,
+        source: &str,
+        version: i32,
+        open_sources: &OpenSources,
+        ask: serde_json::Value,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let version = version.max(0);
+        let answer = self.serve(path, Some(source), version, Ask::Graph(open_sources, ask))?;
+        if let Some(reason) = answer["error"].as_str() {
+            return Err(reason.to_string());
+        }
+        if answer["schema"] != GRAPH_SCHEMA || answer["version"] != i64::from(version) {
+            return Err("overlay graph answer names another schema or document version".into());
+        }
+        Ok(answer["hits"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// The contract model the installed compiler selects at `path` (a project, a source in one, a bundle file or a
+    /// `.incnlib`) by logical name or stable id, under the editor's profile: an `incan.overlay-model/1` answer.
+    pub(super) fn model(&self, path: &Path, name: &str, format: &str) -> Result<serde_json::Value, String> {
+        let answer = self.serve(path, None, 0, Ask::Model { name, format })?;
+        if let Some(reason) = answer["error"].as_str() {
+            return Err(reason.to_string());
+        }
+        if answer["schema"] != MODEL_SCHEMA {
+            return Err("overlay model answer names another schema".into());
+        }
+        Ok(answer)
+    }
+
+    /// Query the persistent Oven for a workspace library's checked caller surface.
+    pub(super) fn caller(&self, path: &Path, library: &str) -> Result<Vec<String>, String> {
+        let answer = self.serve(path, None, 0, Ask::Caller(library))?;
+        if let Some(reason) = answer["error"].as_str() {
+            return Err(reason.to_owned());
+        }
+        if answer["schema"] != CALLER_SCHEMA {
+            return Err("overlay caller answer names another schema".into());
+        }
+        let eligible = answer["eligible"]
+            .as_object()
+            .ok_or("overlay caller answer has no eligible exports")?;
+        Ok(eligible.keys().cloned().collect())
+    }
+
+    /// The Loaf index of the program `path` belongs to, as the compiler reads it from the Loaf artifacts.
+    pub(super) fn loaf_index(&self, path: &Path) -> Result<EditorLoaves, String> {
+        let answer = self.serve(path, None, 0, Ask::Loaves)?;
+        if let Some(reason) = answer["error"].as_str() {
+            return Err(reason.to_string());
+        }
+        if answer["schema"] != LOAVES_SCHEMA {
+            return Err("overlay Loaf answer names another schema".into());
+        }
+        serde_json::from_value(answer["loaves"].clone())
+            .map_err(|error| format!("overlay Loaf answer is malformed: {error}"))
+    }
+
+    /// Ask the same served overlay for the signature at the checked declaration token.
+    pub(super) fn private_function_signature(
+        &self,
+        path: &Path,
+        source: &str,
+        version: i32,
+        span: Span,
+    ) -> Result<Option<String>, String> {
+        let prefix = source.get(..span.start).ok_or("invalid declaration start")?;
+        let token = source.get(span.start..span.end).ok_or("invalid declaration range")?;
+        // The authored overlay reads Unicode scalar columns. The LSP response retains UTF-16 coordinates.
+        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let column = prefix.rsplit('\n').next().map_or(0, |row| row.chars().count()) + 1;
+        let end_column = column + token.chars().count();
+        let answer = self.serve(
+            path,
+            Some(source),
+            version,
+            Ask::Hover {
+                line,
+                column,
+                end_column,
+            },
+        )?;
+        if let Some(reason) = answer["error"].as_str() {
+            return Err(reason.to_string());
+        }
+        if answer["schema"] != HOVER_SCHEMA || answer["version"] != i64::from(version) {
+            return Err("overlay hover answer names another schema or document version".into());
+        }
+        match answer.get("hover") {
+            Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(signature)) => Ok(Some(signature.clone())),
+            _ => Err("overlay hover answer has no signature field".into()),
+        }
+    }
+
+    /// Build the editor's saved bytes. Clients that supply only a path request the current disk source.
+    pub(super) fn saved(&self, path: &Path, text: Option<&str>) -> Result<(), String> {
+        let answered = self.serve(path, text, 0, Ask::Build)?;
+        if let Some(reason) = answered["error"].as_str() {
+            return Err(reason.to_string());
+        }
+        if answered["ok"] != true {
+            return Err("the saved document's build overlay did not build".into());
+        }
+        Ok(())
+    }
+
+    /// Keep publication and the query in one slot so the query sees the document set it names.
+    fn serve(&self, path: &Path, source: Option<&str>, version: i32, ask: Ask<'_>) -> Result<Value, String> {
+        let mut transaction = self.transport.transaction()?;
+        let sources = ask.sources();
+        let mut wire = OverlayRequest {
+            source: path,
+            buffer: None,
+            documents_generation: None,
+            version,
+            ask: ask.wire(path),
+        };
+        if let (Some(sources), Some(source)) = (sources, source) {
+            let sources = view_sources(sources, path, source);
+            return self.serve_view(&mut transaction, &mut wire, &sources);
+        }
+        let staged = source.map(stage_buffer).transpose()?;
+        wire.buffer = Some(staged.as_ref().map_or(path, tempfile::NamedTempFile::path));
+        transaction.answer(&self.profile, encode_request(&wire)?)
+    }
+
+    /// Restore the complete set if the transport replays a request on a newly started Oven.
+    fn serve_view(
+        &self,
+        transaction: &mut Transaction<'_>,
+        wire: &mut OverlayRequest<'_>,
+        sources: &OpenSources,
+    ) -> Result<Value, String> {
+        let mut documents = self
+            .documents
+            .lock()
+            .map_err(|_| "overlay document state is poisoned")?;
+        for retry in [false, true] {
+            let attempt = (|| {
+                if !documents.publish(transaction, &self.profile, sources)? {
+                    return Ok(None);
+                }
+                wire.documents_generation = Some(documents.generation);
+                let answer = transaction.answer(&self.profile, encode_request(wire)?)?;
+                Ok((!documents_missing(&answer)).then_some(answer))
+            })();
+            match attempt {
+                Ok(Some(answer)) => return Ok(answer),
+                Ok(None) if !retry => *documents = AcknowledgedDocuments::default(),
+                Ok(None) => {
+                    *documents = AcknowledgedDocuments::default();
+                    return Err("the overlay did not retain the acknowledged documents".into());
+                }
+                Err(reason) => {
+                    *documents = AcknowledgedDocuments::default();
+                    return Err(reason);
+                }
+            }
+        }
+        Err("the overlay did not settle the document request".into())
+    }
 }
 
 /// The answer's editor document, only when it describes the very bytes the answer's diagnostics were checked from.
@@ -66,129 +244,13 @@ pub(super) fn answered_document(answer: &serde_json::Value) -> Option<EditorDocu
     (document.schema == EDITOR_DOCUMENT_SCHEMA && same_bytes).then_some(document)
 }
 
-/// The hits of one navigation ask over the editor view's export of the document with `source` as its buffer: hits
-/// for a definition, references or prepare ask, and `{item, ranges}` calls for an incoming or outgoing one.
-pub(super) fn graph(
-    path: &Path,
-    source: &str,
-    version: i32,
-    profile: &str,
-    open_sources: &HashMap<PathBuf, String>,
-    ask: serde_json::Value,
-) -> Result<Vec<serde_json::Value>, String> {
-    let version = version.max(0);
-    let answer = buffered_answer(path, source, version, profile, Ask::Graph(open_sources, ask))?;
-    if let Some(reason) = answer["error"].as_str() {
-        return Err(reason.to_string());
-    }
-    if answer["schema"] != GRAPH_SCHEMA || answer["version"] != i64::from(version) {
-        return Err("overlay graph answer names another schema or document version".into());
-    }
-    Ok(answer["hits"].as_array().cloned().unwrap_or_default())
-}
-
-/// The contract model the installed compiler selects at `path` (a project, a source in one, a bundle file or a
-/// `.incnlib`) by logical name or stable id, under the editor's profile: an `incan.overlay-model/1` answer.
-pub(super) fn model(path: &Path, name: &str, format: &str, profile: &str) -> Result<serde_json::Value, String> {
-    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let answer = served_answer(&mut server, path, path, 0, profile, Ask::Model { name, format })?;
-    if let Some(reason) = answer["error"].as_str() {
-        return Err(reason.to_string());
-    }
-    if answer["schema"] != MODEL_SCHEMA {
-        return Err("overlay model answer names another schema".into());
-    }
-    Ok(answer)
-}
-
-/// The Loaf index of the program `path` belongs to, as the compiler reads it from the Loaf artifacts.
-pub(super) fn loaf_index(path: &Path, profile: &str) -> Result<EditorLoaves, String> {
-    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let answer = served_answer(&mut server, path, path, 0, profile, Ask::Loaves)?;
-    if let Some(reason) = answer["error"].as_str() {
-        return Err(reason.to_string());
-    }
-    if answer["schema"] != LOAVES_SCHEMA {
-        return Err("overlay Loaf answer names another schema".into());
-    }
-    serde_json::from_value(answer["loaves"].clone())
-        .map_err(|error| format!("overlay Loaf answer is malformed: {error}"))
-}
-
-/// Ask the same served overlay for the signature at the checked declaration token.
-pub(super) fn private_function_signature(
-    path: &Path,
-    source: &str,
-    version: i32,
-    profile: &str,
-    span: Span,
-) -> Result<Option<String>, String> {
-    let prefix = source.get(..span.start).ok_or("invalid declaration start")?;
-    let token = source.get(span.start..span.end).ok_or("invalid declaration range")?;
-    // The authored overlay reads Unicode scalar columns. The LSP response retains UTF-16 coordinates.
-    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let column = prefix.rsplit('\n').next().map_or(0, |row| row.chars().count()) + 1;
-    let end_column = column + token.chars().count();
-    let answer = buffered_answer(
-        path,
-        source,
-        version,
-        profile,
-        Ask::Hover {
-            line,
-            column,
-            end_column,
-        },
-    )?;
-    if let Some(reason) = answer["error"].as_str() {
-        return Err(reason.to_string());
-    }
-    if answer["schema"] != HOVER_SCHEMA || answer["version"] != i64::from(version) {
-        return Err("overlay hover answer names another schema or document version".into());
-    }
-    match answer.get("hover") {
-        Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(signature)) => Ok(Some(signature.clone())),
-        _ => Err("overlay hover answer has no signature field".into()),
-    }
-}
-
-/// Serve an unsaved buffer under the same lock that serializes the request with its response.
-fn buffered_answer(
-    path: &Path,
-    source: &str,
-    version: i32,
-    profile: &str,
-    ask: Ask<'_>,
-) -> Result<serde_json::Value, String> {
-    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let buffer = buffer_path(path);
-    std::fs::write(&buffer, source)
-        .map_err(|error| format!("cannot write overlay buffer {}: {error}", buffer.display()))?;
-    let answer = served_answer(&mut server, path, &buffer, version, profile, ask);
-    let _ = std::fs::remove_file(&buffer);
-    answer
-}
-
-/// Build the saved document in its editor view, so the project's next build of the same bytes reuses the unit.
-pub(super) fn saved(path: &Path, profile: &str) -> Result<(), String> {
-    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let answered = served_answer(&mut server, path, path, 0, profile, Ask::Build)?;
-    if let Some(reason) = answered["error"].as_str() {
-        return Err(reason.to_string());
-    }
-    if answered["ok"] != true {
-        return Err("the saved document's build overlay did not build".into());
-    }
-    Ok(())
-}
-
 /// What one overlay request asks the engine for.
 enum Ask<'a> {
-    Diagnostics(&'a HashMap<PathBuf, String>),
+    Diagnostics(&'a OpenSources),
     Build,
     Loaves,
-    Graph(&'a HashMap<PathBuf, String>, serde_json::Value),
+    Graph(&'a OpenSources, serde_json::Value),
+    Caller(&'a str),
     Model {
         name: &'a str,
         format: &'a str,
@@ -200,105 +262,194 @@ enum Ask<'a> {
     },
 }
 
-/// One answer from the persistent Oven, starting it when none runs and once more if it stopped answering.
-fn served_answer(
-    server: &mut Option<OverlayServer>,
-    path: &Path,
-    buffer: &Path,
+type OpenSources = HashMap<PathBuf, Arc<str>>;
+
+/// The wire envelope borrows its buffer paths and request fields until serialization.
+#[derive(Serialize)]
+struct OverlayRequest<'a> {
+    source: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buffer: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documents_generation: Option<i64>,
     version: i32,
-    profile: &str,
-    ask: Ask<'_>,
-) -> Result<serde_json::Value, String> {
-    let mut request = serde_json::json!({"source": path, "buffer": buffer, "version": version});
-    match ask {
-        Ask::Diagnostics(open_sources) => {
-            let siblings = open_sources
-                .iter()
-                .filter(|(open, _)| open.as_path() != path)
-                .collect::<HashMap<_, _>>();
-            request["open_buffers"] =
-                serde_json::to_value(siblings).map_err(|error| format!("cannot encode editor buffers: {error}"))?;
-        }
-        Ask::Graph(open_sources, ask) => {
-            let siblings = open_sources
-                .iter()
-                .filter(|(open, _)| open.as_path() != path)
-                .collect::<HashMap<_, _>>();
-            request["open_buffers"] =
-                serde_json::to_value(siblings).map_err(|error| format!("cannot encode editor buffers: {error}"))?;
-            request["graph"] = ask;
-        }
-        Ask::Build => request["build"] = serde_json::json!(true),
-        Ask::Loaves => request["loaves"] = serde_json::json!(true),
-        Ask::Model { name, format } => {
-            request["model"] = serde_json::json!({"path": path, "name": name, "format": format});
-        }
-        Ask::Hover {
-            line,
-            column,
-            end_column,
-        } => {
-            request["hover"] = serde_json::json!([line, column]);
-            request["declaration_end_column"] = serde_json::json!(end_column);
-        }
-    }
-    let request = request.to_string();
-    let mut last = String::new();
-    for _ in 0..2 {
-        if server.is_none() {
-            *server = Some(start_server(profile)?);
-        }
-        let Some(running) = server.as_mut() else {
-            continue;
-        };
-        match exchange(running, &request) {
-            Ok(answer) => return Ok(answer),
-            Err(reason) => {
-                last = reason;
-                *server = None;
-            }
-        }
-    }
-    Err(last)
+    #[serde(flatten)]
+    ask: WireAsk<'a>,
 }
 
-/// Start the adjacent Incan overlay server with the LSP session's artifact profile.
-fn start_server(profile: &str) -> Result<OverlayServer, String> {
-    let mut child = Command::new(oven()?)
-        .arg("check")
-        .arg("--overlay-serve")
-        .arg("--profile")
-        .arg(profile)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("cannot start the overlay server: {error}"))?;
-    let requests = child.stdin.take().ok_or("the overlay server has no request pipe")?;
-    let answers = BufReader::new(child.stdout.take().ok_or("the overlay server has no answer pipe")?);
-    Ok(OverlayServer {
-        child,
-        requests,
-        answers,
-    })
+/// Existing Oven operation fields, kept as one active payload per request.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireAsk<'a> {
+    View {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        graph: Option<Value>,
+    },
+    Build {
+        build: bool,
+    },
+    Loaves {
+        loaves: bool,
+    },
+    Model {
+        model: ModelAsk<'a>,
+    },
+    Caller {
+        caller: &'a str,
+    },
+    Hover {
+        hover: [usize; 2],
+        declaration_end_column: usize,
+    },
 }
 
-/// Send one request line and read its answer line.
-fn exchange(server: &mut OverlayServer, request: &str) -> Result<serde_json::Value, String> {
-    writeln!(server.requests, "{request}").map_err(|error| format!("overlay server request failed: {error}"))?;
-    server
-        .requests
-        .flush()
-        .map_err(|error| format!("overlay server request failed: {error}"))?;
-    let mut line = String::new();
-    let read = server
-        .answers
-        .read_line(&mut line)
-        .map_err(|error| format!("overlay server answer failed: {error}"))?;
-    if read == 0 {
-        return Err("the overlay server stopped".into());
+#[derive(Serialize)]
+struct ModelAsk<'a> {
+    path: &'a Path,
+    name: &'a str,
+    format: &'a str,
+}
+
+impl<'a> Ask<'a> {
+    /// Borrow the complete editor view for diagnostics and navigation.
+    fn sources(&self) -> Option<&'a OpenSources> {
+        match self {
+            Self::Diagnostics(sources) | Self::Graph(sources, _) => Some(sources),
+            _ => None,
+        }
     }
-    serde_json::from_str(&line).map_err(|error| format!("overlay server answered no document ({error})"))
+
+    /// Project the selected operation into the existing Oven request fields.
+    fn wire(self, active: &'a Path) -> WireAsk<'a> {
+        match self {
+            Self::Diagnostics(_) => WireAsk::View { graph: None },
+            Self::Graph(_, graph) => WireAsk::View { graph: Some(graph) },
+            Self::Build => WireAsk::Build { build: true },
+            Self::Loaves => WireAsk::Loaves { loaves: true },
+            Self::Caller(caller) => WireAsk::Caller { caller },
+            Self::Model { name, format } => WireAsk::Model {
+                model: ModelAsk {
+                    path: active,
+                    name,
+                    format,
+                },
+            },
+            Self::Hover {
+                line,
+                column,
+                end_column,
+            } => WireAsk::Hover {
+                hover: [line, column],
+                declaration_end_column: end_column,
+            },
+        }
+    }
+}
+
+/// Use the caller's exact active text if another URI selected a different buffer for the same path.
+fn view_sources<'a>(sources: &'a OpenSources, active: &Path, text: &str) -> Cow<'a, OpenSources> {
+    if sources
+        .get(active)
+        .is_some_and(|source| std::ptr::eq(source.as_ref(), text) || source.as_ref() == text)
+    {
+        return Cow::Borrowed(sources);
+    }
+    let mut selected = sources.clone();
+    selected.insert(active.to_path_buf(), Arc::from(text));
+    Cow::Owned(selected)
+}
+
+/// The full live set is published with base zero. Other publications apply to their acknowledged predecessor.
+#[derive(Serialize)]
+struct DocumentChanges<'a> {
+    documents_base: i64,
+    updates: HashMap<&'a Path, &'a str>,
+    removals: Vec<&'a Path>,
+}
+
+/// The last document set acknowledged by this connection, holding shared text handles.
+#[derive(Default)]
+struct AcknowledgedDocuments {
+    generation: i64,
+    sources: OpenSources,
+}
+
+impl AcknowledgedDocuments {
+    /// Select only changed text and withdrawn paths, using shared handle identity before comparing bytes.
+    fn changes<'a>(&'a self, sources: &'a OpenSources) -> DocumentChanges<'a> {
+        let updates = sources
+            .iter()
+            .filter(|(path, source)| {
+                !self
+                    .sources
+                    .get(*path)
+                    .is_some_and(|last| Arc::ptr_eq(last, source) || last == *source)
+            })
+            .map(|(path, source)| (path.as_path(), source.as_ref()))
+            .collect();
+        let removals = self
+            .sources
+            .keys()
+            .filter(|path| !sources.contains_key(*path))
+            .map(PathBuf::as_path)
+            .collect();
+        DocumentChanges {
+            documents_base: self.generation,
+            updates,
+            removals,
+        }
+    }
+
+    /// Advance the locally held generation only after Oven accepts the complete publication.
+    fn publish(
+        &mut self,
+        transaction: &mut Transaction<'_>,
+        profile: &str,
+        sources: &OpenSources,
+    ) -> Result<bool, String> {
+        let changes = self.changes(sources);
+        if self.generation != 0 && changes.updates.is_empty() && changes.removals.is_empty() {
+            return Ok(true);
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("overlay document generations exhausted")?;
+        let answer = transaction.answer(profile, encode_request(&changes)?)?;
+        if documents_missing(&answer) {
+            return Ok(false);
+        }
+        if answer["schema"] != DOCUMENTS_SCHEMA || answer["generation"] != generation {
+            return Err(format!(
+                "overlay did not acknowledge document generation {generation}: {answer}"
+            ));
+        }
+        self.generation = generation;
+        self.sources = sources.clone();
+        Ok(true)
+    }
+}
+
+/// A fresh or displaced receiver refuses the generation before it can answer a query.
+fn documents_missing(answer: &Value) -> bool {
+    answer["schema"] == DOCUMENTS_SCHEMA && answer["resync"] == true
+}
+
+/// Serialize a wire message while its borrowed paths and buffer text are live.
+fn encode_request(request: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(request).map_err(|error| format!("cannot encode the editor overlay request: {error}"))
+}
+
+/// Stage exactly one source file whose guard releases the path on every return.
+fn stage_buffer(source: &str) -> Result<tempfile::NamedTempFile, String> {
+    let mut buffer = tempfile::Builder::new()
+        .prefix("incan-lsp-overlay-")
+        .tempfile()
+        .map_err(|error| format!("cannot create the overlay buffer: {error}"))?;
+    buffer
+        .write_all(source.as_bytes())
+        .map_err(|error| format!("cannot write overlay buffer {}: {error}", buffer.path().display()))?;
+    Ok(buffer)
 }
 
 /// The answer's diagnostics for `path`, when the answer is for the version asked about.
@@ -315,23 +466,35 @@ fn document_diagnostics(
     if document["schema"] != OVERLAY_SCHEMA || document["version"] != i64::from(version) {
         return Err("overlay answer names another schema or document version".into());
     }
-    let wanted = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut found = Vec::new();
+    let mut matching_paths = HashMap::new();
+    let lines = OnceLock::new();
     for entry in document["diagnostics"].as_array().into_iter().flatten() {
-        let named = PathBuf::from(entry["path"].as_str().unwrap_or_default());
-        if named.canonicalize().unwrap_or(named) != wanted {
+        let Some(named) = entry["path"].as_str().map(Path::new) else {
             continue;
+        };
+        let matching = matching_paths
+            .entry(named)
+            .or_insert_with(|| named == path || named.canonicalize().is_ok_and(|canonical| canonical == path));
+        if *matching {
+            found.push(lsp_diagnostic(entry, path, uri, source, &lines)?);
         }
-        found.push(lsp_diagnostic(entry, &wanted, uri, source)?);
     }
     Ok(found)
 }
 
 /// Present a compiler record against the same source version, or a synthetic answer's document coordinates.
-fn lsp_diagnostic(entry: &serde_json::Value, path: &Path, uri: &Url, source: &str) -> Result<Diagnostic, String> {
+fn lsp_diagnostic(
+    entry: &serde_json::Value,
+    path: &Path,
+    uri: &Url,
+    source: &str,
+    lines: &OnceLock<LineIndex>,
+) -> Result<Diagnostic, String> {
     if let Some(data) = entry.get("data") {
         // The served record already has compiler facts; the host only admits and presents them.
-        return crate::diagnostics::stable_overlay_diagnostic(data, path, uri, source);
+        let lines = lines.get_or_init(|| LineIndex::new(source));
+        return crate::diagnostics::stable_overlay_diagnostic(data, path, uri, source, lines);
     }
     let position = |line: &str, column: &str| {
         Position::new(
@@ -363,18 +526,44 @@ fn lsp_diagnostic(entry: &serde_json::Value, path: &Path, uri: &Url, source: &st
     })
 }
 
-/// The private file that holds one document's unsaved buffer for the request.
-fn buffer_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    std::env::temp_dir().join(format!("incan-lsp-overlay-{}-{name}", std::process::id()))
-}
+#[cfg(test)]
+mod tests {
+    use super::{AcknowledgedDocuments, Arc, OpenSources, Path, PathBuf, encode_request};
 
-/// The Oven installed beside this server.
-fn oven() -> Result<PathBuf, String> {
-    let server = std::env::current_exe().map_err(|error| format!("cannot locate the language server: {error}"))?;
-    let directory = server.parent().ok_or("the language server has no directory")?;
-    Ok(directory.join("incan"))
+    /// A repeat only changes membership or text, while a connection replacement republishes every open document.
+    #[test]
+    fn overlay_documents_publish_only_changed_text_and_removals() -> Result<(), String> {
+        let sources = OpenSources::from([
+            (PathBuf::from("/main.incn"), Arc::from("edited")),
+            (PathBuf::from("/helper.incn"), Arc::from("unchanged")),
+        ]);
+        let previous = AcknowledgedDocuments {
+            generation: 4,
+            sources: OpenSources::from([
+                (PathBuf::from("/main.incn"), Arc::from("original")),
+                (PathBuf::from("/helper.incn"), Arc::from("unchanged")),
+                (PathBuf::from("/closed.incn"), Arc::from("withdrawn")),
+            ]),
+        };
+        let changes = previous.changes(&sources);
+        assert_eq!(changes.updates.len(), 1);
+        assert_eq!(changes.updates.get(Path::new("/main.incn")), Some(&"edited"));
+        assert_eq!(changes.removals, [Path::new("/closed.incn")]);
+
+        let fresh = AcknowledgedDocuments::default();
+        let initial = fresh.changes(&sources);
+        assert_eq!(initial.updates.len(), 2);
+        assert!(initial.removals.is_empty());
+
+        let acknowledged = AcknowledgedDocuments {
+            generation: 5,
+            sources: sources.clone(),
+        };
+        let steady = acknowledged.changes(&sources);
+        assert_eq!(
+            encode_request(&steady)?,
+            r#"{"documents_base":5,"updates":{},"removals":[]}"#
+        );
+        Ok(())
+    }
 }

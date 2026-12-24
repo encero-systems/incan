@@ -1,0 +1,93 @@
+"""Refresh a Rust library's checked graph while preserving its native producer."""
+
+from rust::std::process import id
+from std.fs import Path
+from loaf_local_graph import LocalFacet
+from rust_build import RustBuild, extern_artifacts, invoke_rustc, materialized_arguments, source_scope_arguments
+from rust_freshness import compilation_observations, graph_arguments, inputs_unchanged
+from rust_library_identity import recorded_symbols, rust_library_graph_key, rust_library_producer_key
+from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
+from rust_manifest import RustFacet
+from toolchain import Toolchain
+from unit_freshness import Key, artifact_identity, record, reusable
+from unit_publication import record_payload
+
+
+pub def retain_rust_library_graph(
+    facet: LocalFacet,
+    declared: RustFacet,
+    artifact: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+    native: Key,
+    installed_state: Option[Path] = None,
+) -> Result[list[str], str]:
+    """Keep a current graph or return the graph written by a refresh of a validated native producer.
+
+    1. Reuse a graph from the current driver generation.
+    2. Analyze unchanged native inputs without code generation or dependency-file replacement.
+    3. Require unchanged native outputs, inputs and graph producer before replacing the graph and reporting the write.
+    """
+    # 1. The caller holds the producer state lock across validation and graph publication.
+    directory = artifact.parent()
+    output = installed_state.unwrap_or(directory)
+    name = f"{declared.crate_name}.incngraph"
+    graph = output.joinpath(name)
+    graph_stamp = output.joinpath("library.graph-inputs")
+    selected = rust_library_graph_key(native, toolchain.driver)?
+    if reusable(graph_members(graph), graph_stamp, selected)?:
+        return Ok([])
+    if installed_state.is_some():
+        shipped = directory.joinpath(name)
+        relocated = output.joinpath("installed.graph-inputs")
+        mut stamp = directory.joinpath("library.graph-inputs")
+        if relocated.is_file():
+            stamp = relocated
+        if reusable(graph_members(shipped), stamp, selected)?:
+            return Ok([])
+    # 2. Graph observation stops after analysis; only its pending graph may be written.
+    dependencies = directory.joinpath("library.d")
+    native_output = artifact_identity(artifact)?
+    dependency_output = artifact_identity(dependencies)?
+    observations = compilation_observations(
+        Path(facet.project),
+        dependencies,
+        arguments,
+        extern_artifacts(arguments),
+        toolchain,
+    )?
+    pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.checking.pending")
+    scoped = source_scope_arguments(declared.source_root)
+    inspected = ["--rust-codegraph", pending.0, facet.project] + scoped + [
+        "--sysroot", toolchain.sysroot,
+    ] + graph_arguments(
+        materialized_arguments(arguments, native),
+    )
+    invoke_rustc(
+        toolchain.driver, inspected, environment, declared.library_unstable(), declared.crate_name, Some(toolchain),
+    )?
+    # 3. A new graph cannot vouch for stale source, a changed native artifact or another observer generation.
+    current = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain,
+        Some(recorded_symbols(native.parts)?), declared.source_root, state=installed_state,
+    )?
+    if (
+        current.digest != native.digest
+        or not inputs_unchanged(dependencies, observations, Some(Path(facet.project)), arguments)?
+    ):
+        return Err(f"Rust producer inputs changed while refreshing {declared.crate_name}'s graph")
+    if artifact_identity(artifact)? != native_output or artifact_identity(dependencies)? != dependency_output:
+        return Err(f"Rust producer outputs changed while refreshing {declared.crate_name}'s graph")
+    if rust_library_graph_key(native, toolchain.driver)?.digest != selected.digest:
+        return Err(f"Rust graph producer changed while refreshing {declared.crate_name}")
+    publish_rust_graph(pending, graph)?
+    members = graph_members(graph)
+    if installed_state.is_some():
+        for member in members:
+            record_payload(member, native.digest, native.provenance, native.refusal)?
+    else:
+        record(directory.joinpath("library.oven-inputs"), native, [artifact] + members + [dependencies])?
+    record_graph_observation(graph_stamp, selected, graph)?
+    return Ok([member.0 for member in members])

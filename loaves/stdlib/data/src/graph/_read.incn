@@ -1,11 +1,11 @@
 """Capability-sealed storage-independent graph reads and indexed memory graphs."""
 
-from crate.graph._ids import (
+from rust::std::collections import HashMap
+from loaf.graph._ids import (
     EdgeId,
     GraphError,
     NodeId,
     duplicate_edge,
-    insert_sorted_node,
     missing_edge,
     unknown_edge,
     unknown_node,
@@ -426,13 +426,16 @@ pub trait GraphRead[K, I, F]:
 
 
 model _NodeSlot[T]:
-    """One never-reused node slot and its adjacency accounting."""
+    """One live node, its allocation-order neighbors, and its adjacency accounting."""
 
+    pub id: NodeId
     pub payload: T
-    pub active: bool
+    pub previous_live: int
+    pub next_live: int = -1
     pub outgoing: list[EdgeId]
     pub incoming: list[EdgeId]
-    pub outgoing_by_target: list[EdgeId]
+    # The live edge to each target of a graph without parallel edges, by target handle.
+    pub outgoing_by_target: _SlotIndex = _SlotIndex()
     pub outgoing_live: int
     pub incoming_live: int
     pub outgoing_tombstones: int
@@ -440,19 +443,43 @@ model _NodeSlot[T]:
 
 
 model _EdgeSlot:
-    """One never-reused edge slot."""
+    """One live edge and its endpoints."""
 
+    pub id: EdgeId
     pub from_: NodeId
     pub to: NodeId
-    pub active: bool
+
+
+model _SlotIndex:
+    """Map live handles to their packed positions, or to another handle, independently of the payload type."""
+
+    positions: dict[int, int] = {}
+
+    def bind(mut self, handle: int, index: int) -> None:
+        """Record the position of an inserted or moved entry."""
+        _ = HashMap.insert(self.positions, handle, index)
+
+    def remove(mut self, handle: int) -> None:
+        """Forget an entry that is leaving the live ones."""
+        _ = HashMap.remove(self.positions, handle)
+
+    def find(self, handle: int) -> int:
+        """Return the position, or -1 when the handle is absent."""
+        if let Some(index) = self.positions.get(handle):
+            return index
+        return -1
 
 
 pub model _GraphStore[T]:
-    """Indexed storage with dense id slots and local adjacency lists."""
+    """Packed live node and edge slots and local adjacency lists, all keyed by monotonic handles."""
 
     next_node_id: int = 0
     next_edge_id: int = 0
+    first_live: int = -1
+    last_live: int = -1
+    node_slots: _SlotIndex = _SlotIndex()
     nodes: list[_NodeSlot[T]] = []
+    edge_slots: _SlotIndex = _SlotIndex()
     edges: list[_EdgeSlot] = []
 
     @staticmethod
@@ -464,33 +491,64 @@ pub model _GraphStore[T]:
         """Append one dense node slot and return its never-reused id."""
         id = NodeId(self.next_node_id)
         self.next_node_id += 1
+        if self.last_live < 0:
+            self.first_live = id.to_int()
+        else:
+            tail = self.node_index(NodeId(self.last_live))
+            self.nodes[tail].next_live = id.to_int()
+        self.node_slots.bind(id.to_int(), len(self.nodes))
         self.nodes.append(
             _NodeSlot(
+                id=id,
                 payload=payload,
-                active=true,
+                previous_live=self.last_live,
                 outgoing=[],
                 incoming=[],
-                outgoing_by_target=[],
                 outgoing_live=0,
                 incoming_live=0,
                 outgoing_tombstones=0,
                 incoming_tombstones=0,
             ),
         )
+        self.last_live = id.to_int()
         return id
 
     pub def remove_node(mut self, node: NodeId) -> Result[None, GraphError]:
-        """Tombstone `node` and every incident edge."""
+        """Remove `node` and every incident edge."""
         index = self.node_index(node)
         if index < 0:
             return Err(unknown_node(node))
-        mut incident = self.nodes[index].outgoing.clone()
-        for edge in self.nodes[index].incoming:
-            incident.append(edge)
-        for edge in incident:
+        for edge in self.incident_edges(node):
             self.remove_edge_if_live(edge)
-        self.nodes[index].active = false
+        self.unlink_node(node, index)
         return Ok(None)
+
+    pub def incident_edges(self, node: NodeId) -> list[EdgeId]:
+        """Name the edges a live node's adjacency lists hold; ones that were removed already may still be among them."""
+        index = self.node_index(node)
+        return self.nodes[index].outgoing + self.nodes[index].incoming
+
+    def unlink_node(mut self, node: NodeId, index: int) -> None:
+        """Unlink this node and keep the live slots packed with at most one move."""
+        previous = self.nodes[index].previous_live.clone()
+        following = self.nodes[index].next_live.clone()
+        if previous < 0:
+            self.first_live = following
+        else:
+            slot = self.node_index(NodeId(previous))
+            self.nodes[slot].next_live = following
+        if following < 0:
+            self.last_live = previous
+        else:
+            slot = self.node_index(NodeId(following))
+            self.nodes[slot].previous_live = previous
+        self.node_slots.remove(node.to_int())
+        last = len(self.nodes) - 1
+        if index != last:
+            moved = self.nodes[last].id.to_int()
+            self.nodes.swap(index, last)
+            self.node_slots.bind(moved, index)
+        _ = self.nodes.pop()
 
     pub def contains_node(self, node: NodeId) -> bool:
         """Return whether `node` names a live dense slot."""
@@ -521,9 +579,11 @@ pub model _GraphStore[T]:
             return Err(duplicate_edge(from_, to))
         edge = EdgeId(self.next_edge_id)
         self.next_edge_id += 1
-        self.edges.append(_EdgeSlot(from_=from_, to=to, active=true))
+        self.edge_slots.bind(edge.to_int(), len(self.edges))
+        self.edges.append(_EdgeSlot(id=edge, from_=from_, to=to))
         if not allow_parallel:
-            self.index_simple_edge(from_, edge)
+            source = self.node_index(from_)
+            self.nodes[source].outgoing_by_target.bind(to.to_int(), edge.to_int())
         self.attach_outgoing(from_, edge)
         self.attach_incoming(to, edge)
         return Ok(edge)
@@ -541,7 +601,7 @@ pub model _GraphStore[T]:
         return Err(missing_edge(from_, to))
 
     pub def remove_edge(mut self, edge: EdgeId) -> Result[None, GraphError]:
-        """Tombstone one edge and update both endpoint adjacency lists."""
+        """Remove one edge and update both endpoint adjacency lists."""
         if self.edge_index(edge) < 0:
             return Err(unknown_edge(edge))
         self.remove_edge_if_live(edge)
@@ -575,23 +635,17 @@ pub model _GraphStore[T]:
         """Return one insertion-order page of live scoped node keys without materializing payloads."""
         if budget.is_empty_request():
             return Err(GraphReadError.Resource("page budget must admit at least one record"))
-        position = page_position(scope, revision, cursor, NODE_STREAM, -1)?
+        mut next_position = page_position(scope, revision, cursor, NODE_STREAM, -1)?
+        if cursor.is_none():
+            next_position = self.first_live
         mut values: list[ScopedNodeId] = []
-        mut examined = 0
-        mut tombstones = 0
-        mut next_position = position.clone()
-        while next_position < self.node_slot_count() and not budget.is_full(len(values)):
-            match self.node_at(next_position):
-                Some(node) => values.append(issue_node(scope, node))
-                None => tombstones += 1
-            examined += 1
-            next_position += 1
+        while next_position >= 0 and not budget.is_full(len(values)):
+            values.append(issue_node(scope, NodeId(next_position)))
+            next_position = self.nodes[self.node_index(NodeId(next_position))].next_live
+        count = len(values)
+        continuation = next_token(scope, revision, NODE_STREAM, -1, next_position, self.next_node_id)
         return Ok(
-            NodePage(
-                values=values,
-                next=next_token(scope, revision, NODE_STREAM, -1, next_position, self.node_slot_count()),
-                counters=page_counters(examined, 0, len(values), tombstones, len(values) * 16),
-            ),
+            NodePage(values=values, next=continuation, counters=page_counters(count, 0, count, 0, count * 16)),
         )
 
     pub def read_out_edges(
@@ -711,16 +765,6 @@ pub model _GraphStore[T]:
                 )
             Err(_) => return Err(GraphReadError.UnknownEdge(edge.to_int()))
 
-    pub def node_slot_count(self) -> int:
-        """Return the number of allocated node slots, including tombstones."""
-        return len(self.nodes)
-
-    pub def node_at(self, position: int) -> Option[NodeId]:
-        """Return the live node at one physical position, if present."""
-        if position < 0 or position >= len(self.nodes) or not self.nodes[position].active:
-            return None
-        return Some(NodeId(position))
-
     pub def outgoing_entry_count(self, node: NodeId) -> Result[int, GraphError]:
         """Return the physical outgoing adjacency length for `node`."""
         index = self.node_index(node)
@@ -777,40 +821,37 @@ pub model _GraphStore[T]:
         index = self.node_index(node)
         if index < 0:
             return Err(unknown_node(node))
-        mut found: list[NodeId] = []
+        mut found: set[int] = set()
         for edge in self.nodes[index].outgoing:
             edge_index = self.edge_index(edge)
             if edge_index >= 0:
-                insert_sorted_node(found, self.edges[edge_index].to)
-        return Ok(found)
+                found.add(self.edges[edge_index].to.to_int())
+        return Ok([NodeId(id) for id in sorted([id for id in found])])
 
     pub def predecessors(self, node: NodeId) -> Result[list[NodeId], GraphError]:
         """Return distinct live sources in ascending `NodeId` order."""
         index = self.node_index(node)
         if index < 0:
             return Err(unknown_node(node))
-        mut found: list[NodeId] = []
+        mut found: set[int] = set()
         for edge in self.nodes[index].incoming:
             edge_index = self.edge_index(edge)
             if edge_index >= 0:
-                insert_sorted_node(found, self.edges[edge_index].from_)
-        return Ok(found)
+                found.add(self.edges[edge_index].from_.to_int())
+        return Ok([NodeId(id) for id in sorted([id for id in found])])
 
     pub def active_node_ids(self) -> list[NodeId]:
         """Return live node ids in ascending allocation order."""
         mut ids: list[NodeId] = []
-        for index in range(len(self.nodes)):
-            if self.nodes[index].active:
-                ids.append(NodeId(index))
+        mut index = self.first_live.clone()
+        while index >= 0:
+            ids.append(NodeId(index))
+            index = self.nodes[self.node_index(NodeId(index))].next_live
         return ids
 
     pub def active_edge_ids(self) -> list[EdgeId]:
         """Return live edge ids in ascending allocation order."""
-        mut ids: list[EdgeId] = []
-        for index in range(len(self.edges)):
-            if self.edges[index].active:
-                ids.append(EdgeId(index))
-        return ids
+        return [EdgeId(id) for id in sorted([slot.id.to_int() for slot in self.edges])]
 
     pub def adjacency_physical_count(self, node: NodeId) -> Result[int, GraphError]:
         """Return the number of physical outgoing adjacency entries."""
@@ -835,17 +876,11 @@ pub model _GraphStore[T]:
 
     pub def node_index(self, node: NodeId) -> int:
         """Return the dense live node slot, or `-1`."""
-        index = node.to_int()
-        if index < 0 or index >= len(self.nodes) or not self.nodes[index].active:
-            return -1
-        return index
+        return self.node_slots.find(node.to_int())
 
     pub def edge_index(self, edge: EdgeId) -> int:
         """Return the dense live edge slot, or `-1`."""
-        index = edge.to_int()
-        if index < 0 or index >= len(self.edges) or not self.edges[index].active:
-            return -1
-        return index
+        return self.edge_slots.find(edge.to_int())
 
     def edge_connects(self, edge: EdgeId, from_: NodeId, to: NodeId) -> bool:
         """Return whether one live edge has the requested endpoints."""
@@ -856,73 +891,46 @@ pub model _GraphStore[T]:
         return slot.from_ == from_ and slot.to == to
 
     def simple_edge(self, from_: NodeId, to: NodeId) -> EdgeId:
-        """Find a simple edge by target through the source node's sorted local index."""
+        """Find the live edge to a target through the source node's own index."""
         index = self.node_index(from_)
         if index < 0:
             return EdgeId(-1)
-        mut left = 0
-        mut right = len(self.nodes[index].outgoing_by_target)
-        while left < right:
-            middle = (left + right) // 2
-            candidate = self.nodes[index].outgoing_by_target[middle]
-            target = self.edges[candidate.to_int()].to
-            if target == to:
-                return candidate
-            if target.to_int() < to.to_int():
-                left = middle + 1
-            else:
-                right = middle
-        return EdgeId(-1)
-
-    def index_simple_edge(mut self, from_: NodeId, edge: EdgeId) -> None:
-        """Insert or replace one edge in the source node's target-sorted local index."""
-        index = from_.to_int()
-        target = self.edges[edge.to_int()].to
-        mut left = 0
-        mut right = len(self.nodes[index].outgoing_by_target)
-        while left < right:
-            middle = (left + right) // 2
-            existing = self.nodes[index].outgoing_by_target[middle]
-            existing_target = self.edges[existing.to_int()].to
-            if existing_target == target:
-                self.nodes[index].outgoing_by_target[middle] = edge
-                return
-            if existing_target.to_int() < target.to_int():
-                left = middle + 1
-            else:
-                right = middle
-        self.nodes[index].outgoing_by_target.append(edge)
-        mut position = len(self.nodes[index].outgoing_by_target) - 1
-        while position > left:
-            self.nodes[index].outgoing_by_target.swap(position - 1, position)
-            position -= 1
+        return EdgeId(self.nodes[index].outgoing_by_target.find(to.to_int()))
 
     def attach_outgoing(mut self, node: NodeId, edge: EdgeId) -> None:
         """Append one outgoing adjacency entry."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].outgoing.append(edge)
         self.nodes[index].outgoing_live += 1
 
     def attach_incoming(mut self, node: NodeId, edge: EdgeId) -> None:
         """Append one incoming adjacency entry."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].incoming.append(edge)
         self.nodes[index].incoming_live += 1
 
-    def remove_edge_if_live(mut self, edge: EdgeId) -> None:
-        """Tombstone a live edge once and update endpoint counters."""
+    pub def remove_edge_if_live(mut self, edge: EdgeId) -> None:
+        """Release a live edge's slot with at most one move, then settle what both endpoints keep about it."""
         index = self.edge_index(edge)
         if index < 0:
             return
-        mut stored = self.edges[index].clone()
-        stored.active = false
-        self.edges[index] = stored
-        self.record_outgoing_tombstone(stored.from_)
-        self.record_incoming_tombstone(stored.to)
+        removed = self.edges[index].clone()
+        self.edge_slots.remove(edge.to_int())
+        last = len(self.edges) - 1
+        if index != last:
+            moved = self.edges[last].id.to_int()
+            self.edges.swap(index, last)
+            self.edge_slots.bind(moved, index)
+        _ = self.edges.pop()
+        if self.simple_edge(removed.from_, removed.to) == edge:
+            source = self.node_index(removed.from_)
+            self.nodes[source].outgoing_by_target.remove(removed.to.to_int())
+        self.record_outgoing_tombstone(removed.from_)
+        self.record_incoming_tombstone(removed.to)
 
     def record_outgoing_tombstone(mut self, node: NodeId) -> None:
         """Update outgoing degree and compact when tombstones outnumber live entries."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].outgoing_live -= 1
         self.nodes[index].outgoing_tombstones += 1
         if self.nodes[index].outgoing_tombstones > self.nodes[index].outgoing_live:
@@ -930,7 +938,7 @@ pub model _GraphStore[T]:
 
     def record_incoming_tombstone(mut self, node: NodeId) -> None:
         """Update incoming degree and compact when tombstones outnumber live entries."""
-        index = node.to_int()
+        index = self.node_index(node)
         self.nodes[index].incoming_live -= 1
         self.nodes[index].incoming_tombstones += 1
         if self.nodes[index].incoming_tombstones > self.nodes[index].incoming_live:
@@ -986,7 +994,7 @@ def next_token(
     end: int,
 ) -> Option[GraphPageToken]:
     """Return a continuation only when the physical structural stream has more entries."""
-    if position >= end:
+    if position < 0 or position >= end:
         return None
     return Some(issue_page_token(scope, revision, WHOLE_SELECTION, INSERTION_ORDERING, stream, subject, position))
 
@@ -1014,6 +1022,7 @@ pub model RelationGraph[N, E] with GraphRead[ScopedNodeId, ScopedEdgeId, MemoryG
     """Directed graph with graph-scoped identities and typed node and edge payloads."""
 
     store: _GraphStore[N]
+    # The payload of each live edge, at the position of its slot in the store.
     edge_values: list[E]
     scope_token: _ScopeToken
     revision: int
@@ -1055,6 +1064,8 @@ pub model RelationGraph[N, E] with GraphRead[ScopedNodeId, ScopedEdgeId, MemoryG
     pub def remove_node(mut self, node: ScopedNodeId) -> Result[None, GraphError]:
         """Remove a node and every incoming and outgoing edge."""
         local = self.require_node(node)?
+        for edge in self.store.incident_edges(local):
+            self.release_edge(edge)
         self.store.remove_node(local)?
         self.revision += 1
         return Ok(None)
@@ -1062,9 +1073,20 @@ pub model RelationGraph[N, E] with GraphRead[ScopedNodeId, ScopedEdgeId, MemoryG
     pub def remove_edge(mut self, edge: ScopedEdgeId) -> Result[None, GraphError]:
         """Remove one edge without affecting parallel edges."""
         local = self.require_edge(edge)?
-        self.store.remove_edge(local)?
+        self.release_edge(local)
         self.revision += 1
         return Ok(None)
+
+    def release_edge(mut self, edge: EdgeId) -> None:
+        """Remove an edge that is still live together with its payload, keeping both packed alike."""
+        position = self.store.edge_index(edge)
+        if position < 0:
+            return
+        self.store.remove_edge_if_live(edge)
+        last = len(self.edge_values) - 1
+        if position != last:
+            self.edge_values.swap(position, last)
+        _ = self.edge_values.pop()
 
     pub def replace_node(mut self, node: ScopedNodeId, value: N) -> Result[None, GraphError]:
         """Replace one node payload by identity."""
@@ -1076,7 +1098,7 @@ pub model RelationGraph[N, E] with GraphRead[ScopedNodeId, ScopedEdgeId, MemoryG
     pub def replace_edge(mut self, edge: ScopedEdgeId, value: E) -> Result[None, GraphError]:
         """Replace one edge payload by identity without changing parallel edges."""
         local = self.require_edge(edge)?
-        self.edge_values[local.to_int()] = value
+        self.edge_values[self.store.edge_index(local)] = value
         self.revision += 1
         return Ok(None)
 
@@ -1087,7 +1109,7 @@ pub model RelationGraph[N, E] with GraphRead[ScopedNodeId, ScopedEdgeId, MemoryG
     pub def edge_value(self, edge: ScopedEdgeId) -> Result[E, GraphError]:
         """Return the typed payload stored for one edge identity."""
         local = self.require_edge(edge)?
-        return Ok(self.edge_values[local.to_int()])
+        return Ok(self.edge_values[self.store.edge_index(local)])
 
     pub def contains_edge(self, edge: ScopedEdgeId) -> bool:
         """Return whether `edge` is live in this graph instance."""

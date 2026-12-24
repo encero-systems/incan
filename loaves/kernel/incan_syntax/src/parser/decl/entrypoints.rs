@@ -1,3 +1,6 @@
+/// Contextual declaration head for the inline test module.
+pub(crate) const INLINE_TEST_MODULE_HEAD: &str = "module";
+
 /// Declaration entrypoints and visibility handling.
 impl<'a> Parser<'a> {
     // ========================================================================
@@ -274,7 +277,7 @@ impl<'a> Parser<'a> {
         let name = self.identifier()?;
         self.expect_op(OperatorId::Eq, "Expected '=' in alias declaration")?;
         let explicit_marker = self.match_ident_text("alias");
-        let target = self.import_path()?;
+        let target = self.module_path(false)?;
         if target.segments.is_empty() || target.parent_levels > 0 || target.is_absolute {
             return Err(errors::expected_token_message(
                 "Expected alias target to be a symbol path",
@@ -301,7 +304,7 @@ impl<'a> Parser<'a> {
                 self.current_span(),
             ));
         }
-        let target = self.import_path()?;
+        let target = self.module_path(false)?;
         if target.segments.is_empty() || target.parent_levels > 0 || target.is_absolute {
             return Err(errors::expected_token_message(
                 "Expected partial target to be a qualified name",
@@ -322,7 +325,7 @@ impl<'a> Parser<'a> {
 
     /// Return `true` when the current declaration starts the reserved RFC 018 inline test module.
     fn is_module_tests_header(&self) -> bool {
-        matches!(&self.peek().kind, TokenKind::Ident(name) if name == "module")
+        matches!(&self.peek().kind, TokenKind::Ident(name) if name == INLINE_TEST_MODULE_HEAD)
             && matches!(&self.peek_next().kind, TokenKind::Ident(name) if name == "tests")
             && matches!(
                 self.tokens.get(self.pos + 2).map(|token| &token.kind),

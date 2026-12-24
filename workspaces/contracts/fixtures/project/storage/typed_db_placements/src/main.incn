@@ -1,0 +1,93 @@
+# behavior: Typed transactions survive spill, retained readers keep their rows, and bounded memory refuses excess writes
+# hosts: macos
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   placements agree
+
+from std import db
+from std.data import DataError
+from std.fs import Path
+
+
+pub model Entry:
+    pub text: str
+
+
+def main() -> Result[None, db.DbError]:
+    """Exercise one publication sequence through each placement."""
+    check_placement(db.open(Path("placement.db")), db.Placement.Disk)?
+    check_placement(db.memory(), db.Placement.Memory)?
+    check_placement(db.spooled(16384)?, db.Placement.Spooled)?
+    check_memory_limit()?
+    println("placements agree")
+    return Ok(None)
+
+
+def check_placement(database: db.Database, placement: db.Placement) -> Result[None, db.DbError]:
+    """Keep a snapshot and cursor across an unpublished spill and its eventual commit."""
+    mut store = database.acquire()?
+    assert store.storage() == placement
+    view = store.view("home")?
+    family = store.family[Entry]("entries")?
+    mut writes = view.begin()?
+    writes.declare(family)?
+    record = writes.insert(family, Entry(text="old"))?
+    assert writes.commit()?.placement == placement
+
+    mut retained = view.snapshot()?
+    records = retained.scan(family)?
+    mut cursor = records.records().map_err(cursor_error)?
+    if let Some(usage) = store.spool_usage()?:
+        assert not usage.spilled
+    mut pending = view.begin()?
+    large = "spill".join(["abcdefgh" for _ in range(4096)])
+    pending.put(family, record, Entry(text=large))?
+    if let Some(usage) = store.spool_usage()?:
+        assert usage.spilled
+        assert usage.memory_bytes <= 16384
+        assert usage.temporary_bytes >= len(large)
+    assert_text(pending.get(family, record)?, large)
+    assert_text(view.snapshot()?.get(family, record)?, "old")
+    _ = pending.commit()?
+    assert_text(view.snapshot()?.get(family, record)?, large)
+    store.close()
+    assert_text(retained.get(family, record)?, "old")
+    row = cursor.__next__().map_err(cursor_error)?
+    match row:
+        Some(item) => assert item.text == "old"
+        None => assert false
+    retained.close()
+    return Ok(None)
+
+
+def assert_text(row: db.RecordState[Entry], expected: str) -> None:
+    """Compare the typed text from the chosen selection."""
+    match row:
+        db.RecordState.Present(found) => assert found.value.text == expected
+        _ => assert false
+
+
+def check_memory_limit() -> Result[None, db.DbError]:
+    """A refused write leaves earlier operations in the same transaction usable."""
+    database = db.memory(max_write_bytes=Some(1024))
+    store = database.acquire()?
+    family = store.family[Entry]("entries")?
+    mut pending = database.transaction().acquire()?
+    pending.declare(family)?
+    record = pending.insert(family, Entry(text="small"))?
+    large = "".join(["abcdefgh" for _ in range(4096)])
+    match pending.put(family, record, Entry(text=large)):
+        Err(error) => assert error.kind == db.DbFailure.Resource
+        Ok(_) => assert false
+    assert store.spool_usage()? is None
+    assert_text(pending.get(family, record)?, "small")
+    _ = pending.commit()?
+    assert_text(database.read().acquire()?.get(family, record)?, "small")
+    return Ok(None)
+
+
+def cursor_error(error: DataError) -> db.DbError:
+    """Expose a scan refusal through the fixture's result."""
+    return db.DbError(kind=db.DbFailure.Io, operation="scan", object=error.message())

@@ -4,7 +4,6 @@
 //! lowering keeps only `independent_result_with_layout`, which the last test here covers.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{
     Block, Body, CheckedInputProfile, EnumDeclaration, EnumVariantDeclaration, NominalDeclaration, ScopeId,
@@ -83,8 +82,8 @@ fn source_nominal_lookup_respects_direct_and_legacy_carriers() -> Result<(), Str
         SemanticSourceTargetKind::Model,
         HirSourceSpan::new(0, 10),
     );
-    let mut scope = BTreeMap::new();
-    scope.insert("Payload".to_owned(), source.clone());
+    let mut scope =
+        incan_semantics_core::body_ir::IdentityScope::from(BTreeMap::from([("Payload".to_owned(), source.clone())]));
     assert!(source_nominal_owner(&scope, "Payload"));
     assert!(!source_nominal_owner(&scope, "Optional"));
     let Some(key) = nominal_carrier_key(&source) else {
@@ -97,7 +96,7 @@ fn source_nominal_lookup_respects_direct_and_legacy_carriers() -> Result<(), Str
         SemanticSourceTargetKind::TypeAlias,
         HirSourceSpan::new(11, 20),
     );
-    scope.insert(key.clone(), shadow);
+    scope.make_mut().insert(key.clone(), shadow);
     assert!(!source_nominal_owner(&scope, &key));
     Ok(())
 }
@@ -112,13 +111,15 @@ fn source_identity(name: &str, kind: SemanticSourceTargetKind) -> CanonicalSymbo
 }
 
 /// One exact nongeneric source enum with one payload variant and its own identity map.
-fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
+pub(super) fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
     let canonical = source_identity(name, SemanticSourceTargetKind::Enum);
     let mut identities = BTreeMap::new();
     identities.insert(name.to_owned(), canonical.clone());
     EnumDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         native_item: String::new(),
         direct_declaration_id: CompilerNodeId::declaration_span("std::result_requirements", 0, 10),
         canonical,
@@ -130,10 +131,11 @@ fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
             direct_declaration_id: CompilerNodeId::declaration_span("std::result_requirements", 11, 20),
             canonical: source_identity(&format!("{name}Value"), SemanticSourceTargetKind::Variant),
             name: format!("{name}Value"),
+            renamed_from: None,
             fields,
         }],
         derives: Vec::new(),
-        named_type_identities: Arc::new(identities),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(identities),
     }
 }
 
@@ -223,16 +225,16 @@ fn result_requirements_refuse_ambiguous_or_repointed_declarations() {
         SemanticSourceTargetKind::Enum,
         HirSourceSpan::new(0, 10),
     );
-    foreign.named_type_identities = Arc::new(identities(&[&foreign]));
+    foreign.named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(identities(&[&foreign]));
     let mut repointed = ids.clone();
     repointed.insert("Value".into(), foreign.canonical.clone());
     assert!(!checked(&both, &repointed, &[value.clone(), fault.clone(), foreign]));
     assert!(!checked(&both, &repointed, &[value.clone(), fault.clone()]));
     let mut alias_cycle = value.clone();
     alias_cycle.variants[0].fields = vec![named("Wrong")];
-    let mut alias_scope = alias_cycle.named_type_identities.as_ref().clone();
+    let mut alias_scope = alias_cycle.named_type_identities.to_owned_bindings();
     alias_scope.insert("Wrong".into(), alias_cycle.canonical.clone());
-    alias_cycle.named_type_identities = Arc::new(alias_scope);
+    alias_cycle.named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(alias_scope);
     assert!(!checked(&both, &ids, &[alias_cycle, fault]));
 }
 
@@ -291,12 +293,12 @@ fn result_requirements_refuse_borrowed_payloads() {
 fn mutual_pair(text: &IncanType) -> (EnumDeclaration, EnumDeclaration) {
     let mut left = source_enum("Left", vec![named("Right")]);
     let mut right = source_enum("Right", vec![named("Left"), IncanType::Ref(Box::new(text.clone()))]);
-    let mut left_scope = left.named_type_identities.as_ref().clone();
+    let mut left_scope = left.named_type_identities.to_owned_bindings();
     left_scope.insert("Right".into(), right.canonical.clone());
-    left.named_type_identities = Arc::new(left_scope);
-    let mut right_scope = right.named_type_identities.as_ref().clone();
+    left.named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(left_scope);
+    let mut right_scope = right.named_type_identities.to_owned_bindings();
     right_scope.insert("Left".into(), left.canonical.clone());
-    right.named_type_identities = Arc::new(right_scope);
+    right.named_type_identities = incan_semantics_core::body_ir::IdentityScope::share(right_scope);
     (left, right)
 }
 
@@ -323,7 +325,7 @@ fn required_body(name: &str, ty: IncanType, identities: BTreeMap<String, Canonic
         }),
         explicit_input_bindings: Vec::new(),
         returned_view: None,
-        named_type_identities: Arc::new(identities),
+        named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(identities),
         locals: Vec::new(),
         params: Vec::new(),
         param_locals: Vec::new(),
@@ -331,7 +333,8 @@ fn required_body(name: &str, ty: IncanType, identities: BTreeMap<String, Canonic
         block: Block {
             scope: ScopeId(0),
             stmts: Vec::new(),
-        },
+        }
+        .into(),
         runtime_requirements: Vec::new(),
         panic_facts: Vec::new(),
         is_async: false,

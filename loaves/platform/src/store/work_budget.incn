@@ -1,0 +1,102 @@
+"""Account for retained storage work and temporary decode capacity before creating either."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+
+pub const COLLECTION_WORK_BYTES: int = 268435456
+# The most index pack bytes one collection or inspection keeps admitted across its page reads.
+pub const PAGE_BACKING_BYTES: int = 4194304
+# The most one collection namespace keeps its physical marks in memory before it moves them to scratch storage.
+pub const MARK_MEMORY_BYTES: int = 16777216
+
+
+model Use:
+    """The live and peak working bytes attributed to one operation."""
+
+    live: int = 0
+    peak: int = 0
+
+
+pub model WorkBudget:
+    """A shared operation ceiling for the inventories and scratch it owns."""
+
+    ceiling: int
+    usage: Rc[RefCell[Use]]
+
+    @staticmethod
+    pub def open(ceiling: int) -> Result[WorkBudget, StoreError]:
+        """Require a positive reservation before starting an inventory."""
+        if ceiling <= 0:
+            return Err(failure(
+                StoreFailure.Resource, "working resources",
+                "working byte limit must be positive; supply a positive operation allowance",
+            ))
+        return Ok(WorkBudget(ceiling=ceiling, usage=Rc.new(RefCell.new(Use()))))
+
+    pub def remaining(self) -> int:
+        """Return the available working allowance at the next sequential stage."""
+        seen = self.usage.replace(Use())
+        value = self.ceiling - seen.live
+        _ = self.usage.replace(seen)
+        return value
+
+    pub def peak(self) -> int:
+        """Return the greatest simultaneous charge observed by the operation."""
+        seen = self.usage.replace(Use())
+        value = seen.peak.clone()
+        _ = self.usage.replace(seen)
+        return value
+
+    pub def reserve(self, bytes: int, object: str) -> Result[None, StoreError]:
+        """Charge capacity before allocating it, leaving the budget unchanged on refusal."""
+        mut seen = self.usage.replace(Use())
+        if bytes < 0 or bytes > self.ceiling - seen.live:
+            available = self.ceiling - seen.live
+            _ = self.usage.replace(seen)
+            return Err(failure(
+                StoreFailure.Resource, object,
+                f"working byte limit {self.ceiling} exceeded: requested {bytes}, available {available}"
+                + "; retain the store and report this phase and its object to the maintainer",
+            ))
+        seen.live += bytes
+        seen.peak = max([seen.peak, seen.live])
+        _ = self.usage.replace(seen)
+        return Ok(None)
+
+    pub def release(self, bytes: int) -> Result[None, StoreError]:
+        """Return the capacity of scratch the current phase has finished using."""
+        mut seen = self.usage.replace(Use())
+        if bytes < 0 or bytes > seen.live:
+            _ = self.usage.replace(seen)
+            return Err(failure(StoreFailure.Integrity, "working resources", "unbalanced working reservation"))
+        seen.live -= bytes
+        _ = self.usage.replace(seen)
+        return Ok(None)
+
+
+pub def page_backing_bytes(working_bytes: int) -> int:
+    """
+    The pack bytes an operation with `working_bytes` keeps admitted: an eighth of its allowance, at most
+    `PAGE_BACKING_BYTES`, so a small allowance still leaves most of itself to marking.
+    """
+    return min([PAGE_BACKING_BYTES, max([working_bytes, 0]) // 8])
+
+
+pub def inventory_bytes(name: str) -> int:
+    """Charge one indexed name with space for its hash entry, reference and ordering scratch."""
+    return 256 + len(name) * 8
+
+
+pub def reserve_decode(work: WorkBudget, length: int, object: str) -> Result[int, StoreError]:
+    """Reserve one selected metadata image and its decoder scratch before opening either."""
+    if length < 0 or length > (work.remaining() - 512) // 32:
+        return Err(failure(
+            StoreFailure.Resource, object,
+            f"collection mark decode needs 512 + 32 * {length} bytes; available {work.remaining()}"
+            + "; retain the store and report this phase and its object to the maintainer",
+        ))
+    bytes = 512 + length * 32
+    work.reserve(bytes, object)?
+    return Ok(bytes)
