@@ -67,6 +67,18 @@ fn clone_place(
     if let Some(referent) = clone_referent_type(&ty) {
         return clone_referent(builder, source, referent, destination, span);
     }
+    // A writable alias clones its referent in place: reading through the exclusive reference neither moves nor
+    // copies it, so the alias stays usable for the writes the clone was taken before.
+    if let Some(referent) = crate::mutable_parameters::exclusive_referent(&ty)
+        && source.projection == Projection::Whole
+    {
+        let referent = Place {
+            local: source.local,
+            projection: Projection::Deref(referent),
+            span: span.clone(),
+        };
+        return clone_place(builder, referent, destination, span);
+    }
     if let PlanType::ScalarRef(elements) = &ty
         && elements.len() == 1
     {

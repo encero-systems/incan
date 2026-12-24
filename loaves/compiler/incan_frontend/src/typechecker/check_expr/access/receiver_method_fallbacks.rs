@@ -442,11 +442,9 @@ impl TypeChecker {
         )
     }
 
-    /// Validate receiver mutation and retain the checked binding and builtin member facts before method selection.
+    /// Retain the checked builtin member facts before method selection; what the call does to its receiver is checked
+    /// after selection ([`Self::check_receiver_change`]).
     pub(super) fn check_method_receiver_use(&mut self, call: &MethodCallSite<'_>, base_ty: &ResolvedType) {
-        self.reject_mutating_call_through_immutable_self(call.base, base_ty, call.method, call.span);
-        self.refuse_mutating_call_through_read_only_binding(call.base, base_ty, call.method, call.span);
-        self.record_mutable_receiver_method_call(base_ty, call.method, call.span);
         if let Some(selection) = Self::compiler_builtin_method_selection(base_ty, call.method) {
             self.note_lazy_result_member(selection.operation);
             self.type_info.record_resolved_identity(call.span, selection.identity);

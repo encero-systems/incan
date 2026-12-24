@@ -19,6 +19,7 @@ use crate::symbols::{
     MethodScope, NewtypeInfo, ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, Symbol, SymbolKind,
     TypeBoundInfo, TypeInfo, ValueEnumInfo, VariableInfo, VariantInfo, resolve_type, union_ty,
 };
+use crate::typechecker::derive_contract::HASH_DUNDER;
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{
     collection_name, collection_type_id, generator_ty, is_frozen_bytes, is_frozen_str, is_intlike_for_index,
@@ -97,9 +98,6 @@ mod web_extractors;
 fn surface_accepts_unknown_methods(id: SurfaceTypeId) -> bool {
     surface_types::category(id) != surface_types::SurfaceTypeCategory::Validation
 }
-
-/// The method the stdlib `Hash` trait declares, which no type meeting a `Hash` bound provides (#1822).
-const HASH_DUNDER: &str = "__hash__";
 
 /// The hook `obj[start:end:step]` calls on a user type, which `Sliceable[T]` declares.
 const SLICE_HOOK: &str = "__getslice__";

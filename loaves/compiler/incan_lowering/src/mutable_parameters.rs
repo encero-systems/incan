@@ -7,15 +7,14 @@ use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{Operand as SourceOperand, OwnershipFact};
 
 use crate::carrier_operands::element_operand;
-use crate::checked_values::{clone_nominal_operand, scalar_place};
+use crate::checked_values::scalar_place;
 use crate::element_borrows::indexed_reference_operand;
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, place_type, read_place, retain_invocation_loan, temporary, value_type};
 use crate::lists::parameter_storage_type;
-use crate::options::clone_tuple_operand;
+use crate::options::carrier_payload_value;
 use crate::plan_indices::table_position;
 use crate::text_plan::clone_text;
-use crate::tuples::is_tuple_type;
 
 /// Borrow the checked argument as an exclusive reference of type `reference`.
 ///
@@ -141,23 +140,18 @@ fn checked_source(
     }
 }
 
-/// Clone text, a tuple, a model or an enum into a new owned temporary.
+/// Read an independent parameter temporary through the ordinary Copy/Clone carrier boundary. Copy values still
+/// need a distinct local: rebinding a loop variable's passed copy must not replace its selected element.
 fn copied_value(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &place);
     if ty == PlanType::String {
         return clone_text(builder, place, span);
     }
-    let copy = if is_tuple_type(&ty) {
-        clone_tuple_operand(builder, place, span)?
-    } else {
-        clone_nominal_operand(builder, place, span)?
-    };
-    match copy.kind {
-        OperandKind::Move(copy) => Ok(copy),
-        _ => Err(if is_tuple_type(&ty) {
-            "invalid Body IR cloned tuple argument".into()
-        } else {
-            "invalid Body IR cloned argument".into()
-        }),
+    let copy = carrier_payload_value(builder, place, span)?;
+    if let OperandKind::Move(copy) = copy.kind {
+        return Ok(copy);
     }
+    let output = temporary(builder, ty, span);
+    builder.emit(plan_assign(output.clone(), RvalueKind::Use(copy), span));
+    Ok(output)
 }

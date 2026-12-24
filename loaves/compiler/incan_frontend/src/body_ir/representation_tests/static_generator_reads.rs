@@ -45,20 +45,14 @@ fn static_generator_reads_lend_storage() -> Result<(), Box<dyn std::error::Error
         ] {
             match planned {
                 Ok(plan) => {
-                    let copies = super::static_reads::copies(&plan, "observed")?;
-                    let items = plan
-                        .functions
-                        .iter()
-                        .filter(|frame| frame.name == "observed" || frame.name.contains("observed"))
-                        .try_fold(0, |count, frame| {
-                            super::static_loop_reads::item_copies(&plan, &frame.name).map(|items| count + items)
-                        })?;
-                    eprintln!("static-generator {route}/{name}: source-copy-sites={copies} item-copy-sites={items}");
-                    if items != 0 {
-                        failures.push(format!("{name}: {items} item copies"));
-                    }
-                    if copies != 0 {
-                        failures.push(format!("{name}: {copies} source copies"));
+                    for form in ["observed", "terminal", "header"] {
+                        let (copies, items) = form_copies(&plan, form)?;
+                        if items != 0 {
+                            failures.push(format!("{route}/{name}/{form}: {items} item copies"));
+                        }
+                        if copies != 0 {
+                            failures.push(format!("{route}/{name}/{form}: {copies} source copies"));
+                        }
                     }
                 }
                 Err(error) => failures.push(format!("{route}/{name}: {error}")),
@@ -83,7 +77,6 @@ fn static_generator_reads_lend_storage() -> Result<(), Box<dyn std::error::Error
                     .try_fold(0, |count, frame| {
                         super::static_reads::copies(&plan, &frame.name).map(|copies| count + copies)
                     })?;
-                eprintln!("static-generator {route}/forwarded: source-and-item-copy-sites={copies}");
                 if copies != 0 {
                     failures.push(format!("forwarded: {copies} copies"));
                 }
@@ -94,6 +87,19 @@ fn static_generator_reads_lend_storage() -> Result<(), Box<dyn std::error::Error
     static_lifetime_controls(declarations, &mut failures)?;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+/// The source copies of the function `form` and the item copies of it and of the generator frames lowered from it.
+fn form_copies(plan: &incan_lowering::Plan, form: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let copies = super::static_reads::copies(plan, form)?;
+    let items = plan
+        .functions
+        .iter()
+        .filter(|frame| frame.name == form || frame.name.contains(&format!("_{form}")))
+        .try_fold(0, |count, frame| {
+            super::static_loop_reads::item_copies(plan, &frame.name).map(|items| count + items)
+        })?;
+    Ok((copies, items))
 }
 
 /// Positive controls distinguish eager acquisition, deferred polling, local Callables and early storage release.
@@ -348,5 +354,86 @@ fn ended_reader_storage(body: &str) -> Result<(), Box<dyn std::error::Error>> {
         frame.render_snapshot()
     );
     super::borrowed_plans::lowered(&source)?;
+    Ok(())
+}
+
+/// A live reader holds its static's lock, so it refuses any later lock on another static: directly, through a callee,
+/// in its own deferred work or as a second reader. Uses before creation or after the last use, a leaf scalar and a
+/// builtin zip, which takes both locks together in the global order, stay admitted.
+#[test]
+fn static_generator_reads_take_no_second_static_lock() -> Result<(), Box<dyn std::error::Error>> {
+    let declarations = "static ROWS: list[int] = [1]\nstatic OTHER: list[int] = [2]\nstatic COUNT: int = 3\n\
+        static NAMES: list[str] = [\"a\"]\nstatic LABELS: list[str] = [\"bb\"]\n\
+        def peek() -> int:\n    return len(OTHER)\n";
+    let refused = [
+        (
+            "read",
+            "    values = (row for row in ROWS)\n    count = len(OTHER)\n    println(values.sum() + count)\n",
+        ),
+        (
+            "write",
+            "    values = (row for row in ROWS)\n    OTHER.append(3)\n    println(values.sum())\n",
+        ),
+        (
+            "callee read",
+            "    values = (row for row in ROWS)\n    count = peek()\n    println(values.sum() + count)\n",
+        ),
+        (
+            "deferred read",
+            "    values = (row + len(OTHER) for row in ROWS)\n    println(values.sum())\n",
+        ),
+        (
+            "second reader",
+            "    first = (row for row in ROWS)\n    second = (row for row in OTHER)\n    println(first.sum() + second.sum())\n",
+        ),
+        (
+            "second for clause",
+            "    values = (row + other for row in ROWS for other in OTHER)\n    println(values.sum())\n",
+        ),
+    ];
+    for (name, body) in refused {
+        let source = format!("{declarations}def observed() -> None:\n{body}");
+        let Err(error) = super::borrowed_plans::body_ir_module(&source) else {
+            return Err(format!("{name}: checker accepted a second static lock under a live reader").into());
+        };
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("`OTHER`") && diagnostic.contains("`ROWS`") && diagnostic.contains("deadlock"),
+            "{name}: {diagnostic}"
+        );
+    }
+    let admitted = [
+        (
+            "read before",
+            "    count = len(OTHER)\n    values = (row for row in ROWS)\n    println(values.sum() + count)\n",
+        ),
+        (
+            "write after last use",
+            "    values = (row for row in ROWS)\n    total = values.sum()\n    OTHER.append(total)\n",
+        ),
+        (
+            "leaf scalar",
+            "    values = (row + COUNT for row in ROWS)\n    println(values.sum())\n",
+        ),
+        (
+            "zip",
+            "    values = (len(pair[0]) + len(pair[1]) for pair in zip(NAMES, LABELS))\n    println(values.sum())\n",
+        ),
+    ];
+    for (name, body) in admitted {
+        let source = format!("{declarations}def observed() -> None:\n{body}");
+        if let Err(error) = super::borrowed_plans::lowered(&source) {
+            return Err(format!("{name}: {error}").into());
+        }
+    }
+    Ok(())
+}
+
+/// A generator expression whose later `for` clause reads a list parameter snapshots that list per outer item.
+#[test]
+fn a_nested_generator_clause_snapshots_its_list_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        "def positives(xs: List[int], ys: List[int]) -> Generator[int]:\n    return (x * y for x in xs if x > 0 for y in ys if y > x)\n\ndef main() -> None:\n    println(len(positives([1, 2, -1], [2, 3]).collect()))\n",
+    )?;
     Ok(())
 }

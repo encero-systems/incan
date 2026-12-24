@@ -164,7 +164,7 @@ impl TypeChecker {
         };
         for implementation in owner_templates.chain(trait_templates.iter().filter(matches_trait)) {
             if Self::rust_projection_needs_bounds(implementation, &owner)
-                && !self.rust_impl_may_apply(implementation, &owner)
+                && !self.rust_impl_may_apply_at_depth(implementation, &owner, depth + 1)
             {
                 continue;
             }
@@ -214,7 +214,7 @@ impl TypeChecker {
             }
             candidates.push((implementation, value));
         }
-        self.select_rust_projection(candidates, &owner)
+        self.select_rust_projection(candidates, &owner, depth + 1)
     }
 
     /// Preserve unambiguous associated values and rank applicable competing templates by owner specificity.
@@ -223,6 +223,7 @@ impl TypeChecker {
         &self,
         candidates: Vec<(&RustImplementedTrait, ResolvedType)>,
         owner: &ResolvedType,
+        depth: usize,
     ) -> Option<ResolvedType> {
         let first = &candidates.first()?.1;
         if candidates.iter().all(|(_, value)| value == first) {
@@ -232,7 +233,7 @@ impl TypeChecker {
         let mut specificity = 0;
         let mut ambiguous = false;
         for (implementation, value) in candidates {
-            if !self.rust_impl_may_apply(implementation, owner) {
+            if !self.rust_impl_may_apply_at_depth(implementation, owner, depth + 1) {
                 continue;
             }
             let candidate_specificity = self.rust_projection_specificity(implementation);

@@ -7,6 +7,7 @@ use super::{
     constructors, errors, is_frozen_bytes, is_frozen_str, is_intlike_for_index, is_str_like, numerics, option_ty,
     resolve_type, stdlib,
 };
+use crate::typechecker::receiver_change::ReceiverUse;
 
 impl TypeChecker {
     /// Return the constant a tuple index spells: an integer literal, a negated one, which counts from the end, or
@@ -197,12 +198,13 @@ impl TypeChecker {
             };
         }
 
-        self.checked_index_result(base_ty, index, index_ty, span)
+        self.checked_index_result(base, base_ty, index, index_ty, span)
     }
 
     /// Check the selected language index hook against the receiver's settled key and element types.
     fn checked_index_result(
         &mut self,
+        base: &Spanned<Expr>,
         base_ty: ResolvedType,
         index: &Spanned<Expr>,
         index_ty: ResolvedType,
@@ -231,7 +233,7 @@ impl TypeChecker {
                 Some(CollectionTypeId::Tuple) => self.check_tuple_element_index(&args, index, span),
                 _ => {
                     let receiver_ty = ResolvedType::Generic(name, args);
-                    if let Some(ret) = self.resolve_index_dunder(&receiver_ty, index, &index_ty, span) {
+                    if let Some(ret) = self.resolve_index_dunder(base, &receiver_ty, index, &index_ty, span) {
                         ret
                     } else {
                         self.errors.push(errors::missing_method(
@@ -277,7 +279,7 @@ impl TypeChecker {
             }
             ResolvedType::Tuple(elements) => self.check_tuple_element_index(&elements, index, span),
             ty if self.is_user_operator_receiver(&ty) => {
-                if let Some(ret) = self.resolve_index_dunder(&ty, index, &index_ty, span) {
+                if let Some(ret) = self.resolve_index_dunder(base, &ty, index, &index_ty, span) {
                     ret
                 } else {
                     self.errors
@@ -297,7 +299,16 @@ impl TypeChecker {
     }
 
     /// Report an index whose checked type is not an integer where the receiver is indexed by position.
+    ///
+    /// RFC 164: a `Borrowed[int]` index is read as the `int` it lends, by the rule every borrowed value is read by.
     pub(super) fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
+        if let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = index_ty
+            && self.borrowed_source_value_materializes(index_ty)
+            && is_intlike_for_index(inner)
+        {
+            self.record_read_destination_if_compatible(index.span, index_ty, &ResolvedType::Int);
+            return;
+        }
         if !is_intlike_for_index(index_ty) {
             self.errors.push(errors::index_type_mismatch(
                 "int",
@@ -391,7 +402,7 @@ impl TypeChecker {
                 if self.errors.len() > errors_before {
                     return ResolvedType::Unknown;
                 }
-                self.resolve_slice_dunder(&ty, slice, span).unwrap_or_else(|| {
+                self.resolve_slice_dunder(base, &ty, slice, span).unwrap_or_else(|| {
                     self.errors
                         .push(errors::missing_method(&self.diagnostic_type(&ty), SLICE_HOOK, span));
                     ResolvedType::Unknown
@@ -459,7 +470,8 @@ impl TypeChecker {
     }
 
     /// Resolve `base[start:end:step]` on a user type through its `__getslice__` hook (`Sliceable[T]`), recording the
-    /// operator call for lowering.
+    /// operator call for lowering. A hook declared `mut self` changes `base`, and is checked as a method call's
+    /// receiver is.
     ///
     /// The hook takes each part as an `Option[int]`: `Some` of the written part, `None` for an omitted one. The parts
     /// are checked once as `int` by the caller; the hook is resolved against placeholder `Option[int]` arguments at
@@ -467,6 +479,7 @@ impl TypeChecker {
     /// when the type defines no `__getslice__`.
     pub(super) fn resolve_slice_dunder(
         &mut self,
+        base: &Spanned<Expr>,
         base_ty: &ResolvedType,
         slice: &SliceExpr,
         span: Span,
@@ -496,7 +509,16 @@ impl TypeChecker {
             .map(placeholder)
             .collect::<Vec<_>>();
         let arg_types = vec![option_ty(ResolvedType::Int); args.len()];
-        let ret = self.resolve_operator_dunder(base_ty, SLICE_HOOK, &args, &arg_types, span, None)?;
+        let ret = self.resolve_receiver_operator_dunder(
+            base,
+            base_ty,
+            SLICE_HOOK,
+            ReceiverUse::Slice,
+            &args,
+            &arg_types,
+            span,
+            None,
+        )?;
         self.type_info
             .record_resolved_operator_call(span, SLICE_HOOK, ResolvedOperatorKind::Slice);
         Some(ret)

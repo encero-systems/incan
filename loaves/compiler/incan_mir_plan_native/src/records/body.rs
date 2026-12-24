@@ -9,7 +9,7 @@ use crate::body::{
     Rvalue, RvalueKind, Statement, StatementKind, UnaryOp,
 };
 use crate::nominal::{NominalKind, NominalRemap, remap_type};
-use crate::records::function::{restore_named_binding, store_binding};
+use crate::records::function::{restore_named_binding, restore_runtime_binding, store_binding};
 use crate::records::wire_body_records::{
     StoredConstant, StoredFieldStep, StoredFrozenValue, StoredOperand, StoredPlace, StoredProjection, StoredRead,
     StoredRvalue, StoredSpan, StoredStatement, StoredStatementKind, StoredType,
@@ -388,6 +388,10 @@ fn store_nominal_rvalue(value: &RvalueKind, remap: &mut NominalRemap) -> Result<
         RvalueKind::ClosureObject(place) => StoredRvalue::ClosureObject(store_place(place, remap)?),
         RvalueKind::FunctionItem(callee) => match &callee.kind {
             CalleeKind::Planned(name) => StoredRvalue::PlannedFunctionItem(name.clone(), store_span(&callee.span)),
+            // A registered Loaf item keeps its binding identity; the product's runtime list carries its declaration.
+            CalleeKind::External(path) => {
+                StoredRvalue::ExternalFunctionItem(store_binding(path)?, store_span(&callee.span))
+            }
             _ => return Err("scalar function product requires a planned function item".to_owned()),
         },
         _ => return Err("scalar function products refuse this native operation".to_owned()),
@@ -454,6 +458,11 @@ fn restore_nominal_rvalue(value: &StoredRvalue, remap: &mut NominalRemap) -> Res
         StoredRvalue::ClosureObject(place) => RvalueKind::ClosureObject(restore_place(place, remap)?),
         StoredRvalue::PlannedFunctionItem(name, span) => RvalueKind::FunctionItem(Callee {
             kind: CalleeKind::Planned(name.clone()),
+            span: restore_span(span),
+        }),
+        // Restored only in a unit that links the crate the identity names, as an external call is.
+        StoredRvalue::ExternalFunctionItem(identity, span) => RvalueKind::FunctionItem(Callee {
+            kind: CalleeKind::External(restore_runtime_binding(identity, remap)?),
             span: restore_span(span),
         }),
         _ => return Err("unknown stored native operation".to_owned()),

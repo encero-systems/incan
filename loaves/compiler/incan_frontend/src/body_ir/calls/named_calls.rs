@@ -186,6 +186,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(value) = self.lower_type_field_count(type_args, args, span, scope, out) {
             return Some(value);
         }
+        if let Some(value) = self.lower_checked_enumeration_value(args, span, scope, out) {
+            return Some(value);
+        }
         if let Some(value) = self.lower_checked_length_call(args, span, scope, out) {
             return Some(value);
         }
@@ -490,7 +493,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else {
             storage.clone()
         };
-        let IncanType::Function { params, .. } = local_ty.callable_view_signature() else {
+        // RFC 164: a borrowed Callable is called as the Callable it lends.
+        let lent = match &local_ty {
+            IncanType::Ref(inner) => inner.as_ref(),
+            owned => owned,
+        };
+        let IncanType::Function { params, .. } = lent.callable_view_signature() else {
             return self.unsupported_operand(
                 format!("call to non-callable local `{name}`"),
                 scope,

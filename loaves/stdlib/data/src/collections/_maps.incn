@@ -9,7 +9,16 @@ with the same binary search as `SortedSet`.
 from rust::incan_std_primitives::errors import raise_key_error, raise_value_error
 from rust::incan_std_primitives::collections import list_get
 from rust::std::collections import HashMap
-from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _remove_at, _stable_order
+from rust::std::primitive import usize
+from rust::incan_std_data::collections import find_or_claim, find_or_claim_with, lower_positions_after
+from loaf.collections._values import (
+    _SnapshotIterator,
+    _holds_at,
+    _insert_at,
+    _lower_bound,
+    _remove_at,
+    _stable_order,
+)
 
 
 @derive(Clone)
@@ -25,14 +34,16 @@ pub model _EntryTable[K with (Clone, Eq, Hash), V with Clone]:
     """
     Entries in first-insertion order, one per key, with a hashed index from each key to its entry's position.
 
-    A lookup hashes the key once, in expected O(1) time. Appending an entry stores one copy of its key in the index.
-    Taking an entry out moves each later entry one place toward the front and lowers its indexed position in place,
-    in O(n) time for n entries, copying no key or value.
+    Each lookup, write or removal searches the index once and hashes its key once, in expected O(1) time. A write that
+    finds no entry claims the slot its search found and appends the entry, copying the key once for the index. Taking
+    an entry out moves each later entry one place toward the front and lowers each later position in one pass over the
+    index, in O(n) time for n entries, hashing no other key and copying no key or value.
     """
 
     pub entries: list[_MapEntry[K, V]] = []
-    # The position of each key's entry in `entries`.
-    positions: dict[K, int] = {}
+    # The position of each key's entry in `entries`. A map whose write needs more than `put()` or `position_or_push()`
+    # searches it once through `find_or_claim` and keeps it in step with `entries` itself.
+    pub positions: dict[K, int] = {}
 
     pub def index_of(self, key: K) -> int:
         """Return the position of `key`'s entry, or -1 when `key` is absent."""
@@ -40,18 +51,40 @@ pub model _EntryTable[K with (Clone, Eq, Hash), V with Clone]:
             Some(index) => return index
             None => return -1
 
+    pub def reserve(mut self, count: int) -> None:
+        """Make room for `count` more entries in the list and the index, so that adding them allocates neither again."""
+        self.entries.reserve(count)
+        HashMap.reserve(self.positions, count.saturating_resize[usize]())
+
     pub def push(mut self, key: K, value: V) -> None:
         """Append an entry for `key`, which the table does not hold."""
         self.positions.insert(key.clone(), len(self.entries))
         self.entries.append(_MapEntry(key=key, value=value))
 
-    pub def take_at(mut self, index: int) -> _MapEntry[K, V]:
-        """Remove the entry at `index` and return it, moving each later entry one place toward the front."""
+    pub def put(mut self, key: K, value: V) -> None:
+        """Store `value` for `key`, replacing the value of its entry in place or appending an entry for a new key."""
+        match find_or_claim(self.positions, key, len(self.entries)):
+            Ok(index) => self.entries[index].value = value
+            Err(claimed) => self.entries.append(_MapEntry(key=claimed, value=value))
+
+    pub def position_or_push(mut self, key: K, value: V) -> int:
+        """Return the position of `key`'s entry, or append an entry holding `value` and return -1 when it is absent."""
+        match find_or_claim(self.positions, key, len(self.entries)):
+            Ok(index) => return index
+            Err(claimed) =>
+                self.entries.append(_MapEntry(key=claimed, value=value))
+                return -1
+
+    pub def take(mut self, key: K) -> Option[_MapEntry[K, V]]:
+        """Remove `key`'s entry and return it, or return `None` when `key` is absent."""
+        match HashMap.remove(self.positions, key):
+            Some(position) => return Some(self.close_gap(position))
+            None => return None
+
+    pub def close_gap(mut self, index: int) -> _MapEntry[K, V]:
+        """Remove the entry at `index`, whose key the index no longer holds, and lower each later position by one."""
         removed = _remove_at(self.entries, index)
-        _ = HashMap.remove(self.positions, removed.key)
-        for position in range(index, len(self.entries)):
-            entry: Borrowed[_MapEntry[K, V]] = list_get(self.entries, position)
-            self.positions[entry.key] -= 1
+        lower_positions_after(self.positions, index)
         return removed
 
 
@@ -171,15 +204,10 @@ pub model Counter[T with (Clone, Eq, Hash)]:
         """
         if count < 0:
             return raise_value_error("Counter counts must be non-negative")
-        index = self.index_of(key)
         if count == 0:
-            if index >= 0:
-                _ = self.table.take_at(index)
+            _ = self.table.take(key)
             return
-        if index >= 0:
-            self.table.entries[index].value = count
-        else:
-            self.table.push(key, count)
+        self.table.put(key, count)
 
     pub def increment(mut self, key: T, amount: int = 1) -> None:
         """
@@ -191,16 +219,17 @@ pub model Counter[T with (Clone, Eq, Hash)]:
         """
         if amount < 0:
             return raise_value_error("Counter.increment requires a non-negative amount")
-        index = self.index_of(key)
+        # Adding nothing changes no count and stores no value, so it needs no search.
+        if amount == 0:
+            return
+        index = self.table.position_or_push(key, amount)
         if index >= 0:
             current = self.table.entries[index].value
             self.table.entries[index].value = current + amount
-        elif amount > 0:
-            self.table.push(key, amount)
 
     pub def decrement(mut self, key: T, amount: int = 1) -> None:
         """
-        Decrease a value's count, searching for the value once.
+        Decrease a value's count, searching for the value once, or twice when its count reaches zero.
 
         Args:
             key: Value to decrement.
@@ -212,10 +241,11 @@ pub model Counter[T with (Clone, Eq, Hash)]:
         if index < 0:
             return
         current = self.table.entries[index].value
-        if amount >= current:
-            _ = self.table.take_at(index)
-        else:
+        if amount < current:
             self.table.entries[index].value = current - amount
+        else:
+            # Taking the value out searches the index a second time: a generic body cannot hold the entry it found.
+            _ = self.table.take(key)
 
     pub def subtract_strict(self, other: Counter[T]) -> Result[Counter[T], str]:
         """
@@ -462,12 +492,31 @@ pub model DefaultDict[K with (Clone, Eq, Hash), V with Clone]:
         Returns:
             The stored value for `key`.
         """
+        next = len(self.table.entries)
+        match self.default_factory:
+            Some(factory) =>
+                # The factory runs before the key takes its slot, so a factory that raises leaves the map unchanged.
+                match find_or_claim_with(self.table.positions, key, next, factory):
+                    Ok(index) => return self.table.entries[index].value
+                    Err(claimed) =>
+                        stored_key, value = claimed
+                        self.table.entries.append(_MapEntry(key=stored_key, value=value.clone()))
+                        return value
+            None => pass
+        match self.default_value:
+            # Copying the stored default cannot fail, so the key may take its slot first.
+            Some(default) =>
+                match find_or_claim(self.table.positions, key, next):
+                    Ok(index) => return self.table.entries[index].value
+                    Err(claimed) =>
+                        self.table.entries.append(_MapEntry(key=claimed, value=default))
+                        return default
+            None => pass
+        # With no default, only a present key can be read, and a missing one claims nothing.
         index = self.index_of(key)
-        if index >= 0:
-            return self.table.entries[index].value
-        value: V = self.make_default()
-        self.table.push(key.clone(), value.clone())
-        return value
+        if index < 0:
+            return raise_key_error("DefaultDict key is not present")
+        return self.table.entries[index].value
 
     def __setitem__(mut self, key: K, value: V) -> None:
         """
@@ -502,11 +551,7 @@ pub model DefaultDict[K with (Clone, Eq, Hash), V with Clone]:
             key: Key to write.
             value: Value to store.
         """
-        index = self.index_of(key)
-        if index >= 0:
-            self.table.entries[index].value = value
-        else:
-            self.table.push(key, value)
+        self.table.put(key, value)
 
     pub def keys(self) -> list[K]:
         """
@@ -560,9 +605,9 @@ pub model OrderedDict[K with (Clone, Eq, Hash), V with Clone]:
     Insertion-ordered mapping.
 
     Updating an existing key replaces its value without moving it. Iteration, `keys()`, `values()`, and `items()` follow
-    first insertion order. Keys need equality and hashing, as `dict` keys do, so each lookup or write hashes the key once,
-    in expected O(1) time, and `from_items()` hashes once per pair. Removing a key moves each later key one place, in
-    O(n) time for n keys.
+    first insertion order. Keys need equality and hashing, as `dict` keys do, so each lookup, write or removal searches
+    for the key once and hashes it once, in expected O(1) time, and `from_items()` reserves room once and searches once
+    per pair. Removing a key moves each later key one place, in O(n) time for n keys, without searching for any of them.
     """
 
     # Entries in first-insertion order, one per key.
@@ -590,8 +635,9 @@ pub model OrderedDict[K with (Clone, Eq, Hash), V with Clone]:
             An ordered dict containing the pairs. Later duplicate keys replace earlier values without moving the key.
         """
         mut out = OrderedDict[K, V]()
+        out.table.reserve(len(items))
         for key, value in items:
-            out.set(key, value)
+            out.table.put(key, value)
         return out
 
     def __len__(self) -> int:
@@ -657,11 +703,7 @@ pub model OrderedDict[K with (Clone, Eq, Hash), V with Clone]:
             key: Key to write.
             value: Value to store.
         """
-        index = self.index_of(key)
-        if index >= 0:
-            self.table.entries[index].value = value
-        else:
-            self.table.push(key, value)
+        self.table.put(key, value)
 
     pub def get(self, key: K) -> Option[V]:
         """
@@ -688,12 +730,10 @@ pub model OrderedDict[K with (Clone, Eq, Hash), V with Clone]:
         Returns:
             The removed value.
         """
-        index = self.index_of(key)
-        if index < 0:
-            return raise_key_error("OrderedDict key is not present")
-        # The removed entry is this frame's own, so its value moves out of it.
-        removed = self.table.take_at(index)
-        return removed.value
+        match self.table.take(key):
+            # The removed entry is this frame's own, so its value moves out of it.
+            Some(removed) => return removed.value
+            None => return raise_key_error("OrderedDict key is not present")
 
     pub def keys(self) -> list[K]:
         """

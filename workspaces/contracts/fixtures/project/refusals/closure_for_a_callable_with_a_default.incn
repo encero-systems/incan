@@ -1,0 +1,20 @@
+# behavior: A closure given where a Callable promises a parameter default is refused; the refusal prints the two shapes apart, with the default, and says a closure cannot declare one
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Argument 'render' of 'run' has type mismatch: expected 'Callable[(Str, count: Int = ...) -> Str]', found '(text: Str, count: Int) -> Str'
+#   The Callable type lets a caller omit 'count', and a closure cannot declare a default: pass a function that declares the default, or drop it from the Callable type
+#   Call to 'run_bound' violates generic bound: type parameter 'F' requires 'Callable[(Str, count: Int = ...) -> Str]' but got '(text: Str, count: Int) -> Str'
+
+def run(render: Callable[(str, count: int = ...) -> str]) -> str:
+    return render("a")
+
+
+def run_bound[F with Callable[(str, count: int = ...) -> str]](render: F) -> str:
+    return render("a")
+
+
+def main() -> None:
+    println(run((text, count) => text + str(count)))
+    println(run_bound((text, count) => text + str(count)))

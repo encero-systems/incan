@@ -155,7 +155,7 @@ fn native_result_mismatch(
     let Some(place) = destination else {
         return Ok(None);
     };
-    if !place.projection.is_empty() || builder.local_offset != 0 {
+    if !place.projection.is_empty() {
         return Ok(None);
     }
     let Some(local) = place.local_id() else {

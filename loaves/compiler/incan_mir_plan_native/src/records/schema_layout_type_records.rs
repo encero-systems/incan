@@ -1003,3 +1003,21 @@ pub(crate) const OPEN_TYPE_VARIANTS: &[ShapeVariant] = &[
     OPEN_PARAMETER_VARIANT,
     OPEN_APPLIED_VARIANT,
 ];
+
+/// Canonical member identity of a consuming environment with a retained capture lifetime.
+pub(crate) const BORROWING_CLOSURE_ONCE: &[u8] = b"\x7b\xdc\x23\x68\x0b\x6d";
+/// Add the scoped consuming carrier without changing any earlier row's description.
+pub(crate) const BORROWING_ONCE_TYPE_VARIANTS: &[ShapeVariant] = &[
+    OPEN_TYPE_VARIANTS[0],
+    OPEN_TYPE_VARIANTS[1],
+    OPEN_TYPE_VARIANTS[2],
+    OPEN_TYPE_VARIANTS[3],
+    OPEN_TYPE_VARIANTS[4],
+    OPEN_TYPE_VARIANTS[5],
+    OPEN_TYPE_VARIANTS[6],
+    variant(
+        BORROWING_CLOSURE_ONCE,
+        "BorrowingClosureOnce",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];

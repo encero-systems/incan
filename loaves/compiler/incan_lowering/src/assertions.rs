@@ -2,11 +2,14 @@
 
 use incan_lang::errors::ErrorKind;
 use incan_lang::lang::errors::as_str as runtime_error_name;
-use incan_mir_plan_native::{Carrier, ExternalFunction, PlanType, SourceSpan, TerminatorKind, assign as plan_assign};
-use incan_semantics_core::body_ir::{AssertionKind, Constant as SourceConstant, Operand as SourceOperand, Pattern};
+use incan_mir_plan_native::{CalleeKind, Carrier, ExternalFunction, Operand, PlanType, SourceSpan, TerminatorKind};
+use incan_semantics_core::body_ir::{
+    AssertionKind, BodyIrModule, Constant as SourceConstant, Operand as SourceOperand, Pattern,
+    Statement as SourceStatement, StatementKind as SourceStatementKind,
+};
 
 use crate::checked_values::{scalar_operand, scalar_place};
-use crate::closures::function_assignment;
+use crate::closures::callable_signature;
 use crate::formatting::display_operand;
 use crate::frame::{Builder, place_type, read_place, temporary, value_type};
 use crate::frame_runtime::FrameRuntimeCall;
@@ -51,23 +54,13 @@ const PATTERN_FAILURES: &[(Carrier, i64, [&str; 2])] = &[
     ),
 ];
 
-const ASSERT_RAISES_DEFERRED: &str = "incan_native_runtime::assert_raises_deferred";
-
 /// Declare one exact assertion failure ABI shared by preparation and native emission.
 pub(crate) fn assertion_runtime_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {
-    let parameters = if path == ASSERT_RAISES_DEFERRED {
-        vec![
-            PlanType::FunctionPointer(vec![PlanType::Unit]),
-            PlanType::String,
-            PlanType::String,
-        ]
+    let (_, _, paths) = PATTERN_FAILURES.iter().find(|(_, _, paths)| paths.contains(&path))?;
+    let parameters = if paths[0] == path {
+        Vec::new()
     } else {
-        let (_, _, paths) = PATTERN_FAILURES.iter().find(|(_, _, paths)| paths.contains(&path))?;
-        if paths[0] == path {
-            Vec::new()
-        } else {
-            vec![PlanType::String]
-        }
+        vec![PlanType::String]
     };
     Some(ExternalFunction {
         path: path.into(),
@@ -78,7 +71,7 @@ pub(crate) fn assertion_runtime_declaration(path: &str, span: &SourceSpan) -> Op
     })
 }
 
-/// Branch before materializing failure text, or invoke a retained unit callable inside the unwind boundary.
+/// Branch before materializing failure text, or invoke the retained checked call inside the unwind boundary.
 pub fn lower_assertion(
     builder: &mut Builder,
     kind: &AssertionKind,
@@ -130,9 +123,9 @@ fn lower_failure(builder: &mut Builder, message: Option<&SourceOperand>, span: &
 
 /// Test one `Some`, `None`, `Ok` or `Err` carrier pattern as legacy's inlined std.testing helper does.
 ///
-/// Legacy evaluates an explicit message only on the failing path, while Body IR evaluates it before the assertion, so
-/// only a literal message, which has no effects to reorder, is admitted. A mismatch fails through the same std.testing
-/// helper; a match binds the payload for later statements.
+/// Body IR already branches around computed pattern messages before this consumer, leaving only a literal override
+/// or no override here. A mismatch fails through the standard testing contract; a match binds the payload for later
+/// statements.
 fn lower_pattern_assertion(
     builder: &mut Builder,
     scrutinee: &SourceOperand,
@@ -189,7 +182,28 @@ fn pattern_failure(carrier: &Carrier, slot: i64, with_message: bool) -> Option<&
         .map(|(_, _, paths)| paths[usize::from(with_message)])
 }
 
-/// Reify a checked zero-argument unit function and retain only effect-free literal messages.
+/// Prepare one synchronous zero-input callback without running its body or any argument expression.
+fn raises_callback(
+    builder: &mut Builder,
+    call: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<(Operand, PlanType), String> {
+    let mut block = scalar_operand(builder, call, span)?;
+    let mut signature = callable_signature(&value_type(builder, &block)?)?;
+    if signature.len() != 1 {
+        block = crate::callable_presence_adapters::adapt(builder, block, &[PlanType::Unit], false, span)?
+            .ok_or("invalid Body IR raises callable without zero-argument view")?;
+        signature = vec![PlanType::Unit];
+    }
+    let block = assertion_callback_value(builder, block, signature.clone(), span)?;
+    let returned = signature
+        .pop()
+        .ok_or("invalid Body IR raises callable without a result")?;
+    Ok((block, returned))
+}
+
+/// Invoke the checked expression inside the panic boundary. Helper messages have already followed ordinary
+/// argument evaluation; synthetic language-message frames use the separately ordered failure path below.
 fn lower_raises_assertion(
     builder: &mut Builder,
     call: &SourceOperand,
@@ -197,40 +211,176 @@ fn lower_raises_assertion(
     message: Option<&SourceOperand>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let text = match message {
-        Some(SourceOperand::Constant(SourceConstant::Str(value))) => value.clone(),
-        Some(_) => return Err("unsupported Body IR computed raises Assert message".into()),
-        None => String::new(),
+    let (block, returned) = raises_callback(builder, call, span)?;
+    let block_type = value_type(builder, &block)?;
+    let error = read_place(owned_literal(builder, runtime_error_name(expected), span)?, true, span);
+    let message = if let Some(message) = message {
+        let value = scalar_operand(builder, message, span)?;
+        crate::carrier_operands::element_plan_operand(builder, value, &PlanType::String, span)?
+    } else {
+        read_place(owned_literal(builder, "", span)?, true, span)
     };
-    let operand = scalar_operand(builder, call, span)?;
-    let pointer_type = PlanType::FunctionPointer(vec![PlanType::Unit]);
-    let source_type = value_type(builder, &operand)?;
-    match &source_type {
-        PlanType::FunctionItem(_, signature) | PlanType::FunctionPointer(signature) => {
-            if *signature != [PlanType::Unit] {
-                return Err("unsupported Body IR raises Assert callable outside zero-argument unit functions".into());
-            }
-        }
-        _ => return Err("unsupported Body IR raises Assert without a deferred function".into()),
-    }
-    let context = format!("raises Assert callable in {}", builder.name);
-    let (ty, operation) = function_assignment(&pointer_type, &source_type, operand, true, &context)?;
-    let pointer = temporary(builder, ty, span);
-    builder.emit(plan_assign(pointer.clone(), operation, span));
-    let error_name = owned_literal(builder, runtime_error_name(expected), span)?;
-    let failure_message = owned_literal(builder, &text, span)?;
+    let declaration = ExternalFunction {
+        path: "incan_native_runtime::assert_raises_value".into(),
+        type_arguments: vec![block_type.clone(), returned],
+        parameters: vec![block_type, PlanType::String, PlanType::String],
+        return_type: PlanType::Unit,
+        span: span.clone(),
+    };
     let destination = temporary(builder, PlanType::Unit, span);
-    let failure =
-        assertion_runtime_declaration(ASSERT_RAISES_DEFERRED, span).ok_or("missing Body IR deferred assertion ABI")?;
-    builder.claim_declared(failure, span)?.emit(
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![block, error, message], destination, span)
+}
+
+/// Complete the asserted call and release its environment before creating the failure message's loans. Pairing
+/// borrows the existing adjacent Body IR statements; it adds no persisted fact or copied frame. The failure branch
+/// cannot return, so only the successful branch restores the incoming owner state.
+pub(crate) fn lower_deferred_message(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    assertion: &SourceStatement,
+    message_frame: &SourceStatement,
+    index: usize,
+) -> Result<(), String> {
+    let SourceStatementKind::Assert {
+        kind: AssertionKind::Raises { call, expected_error },
+        message: Some(SourceOperand::Place(message)),
+        ..
+    } = &assertion.kind
+    else {
+        return Err("invalid Body IR deferred raises message consumer".into());
+    };
+    let span = builder
+        .anchor
+        .clone()
+        .unwrap_or_else(|| crate::checked_values::builder_location(builder, &assertion.span));
+    let failure = raises_outcome(builder, call, *expected_error, &span)?;
+    let matched = crate::options::variant_condition(builder, &failure, 0, &span);
+    let failed = builder.new_block(&span);
+    let passed = builder.new_block(&span);
+    let incoming = builder.owned.clone();
+    let failure_local = failure.local;
+    // An absent failure means the expected error was raised; the false target runs only on a mismatch.
+    builder.finish(TerminatorKind::SwitchBool(matched, failed, passed), &span);
+    builder.select(failed);
+    let failure_text = crate::frame::variant_payload_place(&failure, 1, 0, PlanType::String, &span)?;
+    let message_value = evaluate_message_frame(module, builder, message_frame, message, index, &span)?;
+    let finish = ExternalFunction {
+        path: "incan_native_runtime::finish_raises_failure".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::String, PlanType::String],
+        return_type: PlanType::Unit,
+        span: span.clone(),
+    };
+    let output = temporary(builder, PlanType::Unit, &span);
+    crate::frame::forget_owned(builder, failure.local);
+    builder.claim_declared(finish, &span)?.emit(
         builder,
         vec![
-            read_place(pointer, false, span),
-            read_place(error_name, true, span),
-            read_place(failure_message, true, span),
+            read_place(failure_text, true, &span),
+            read_place(message_value, true, &span),
         ],
-        destination,
-        span,
+        output,
+        &span,
     )?;
+    builder.finish(TerminatorKind::Unreachable, &span);
+    builder.select(passed);
+    builder.owned = incoming;
+    crate::frame::drop_owned(builder, failure_local, &span);
     Ok(())
+}
+
+/// Catch one invocation and materialize Some(default failure) only when its category does not match.
+fn raises_outcome(
+    builder: &mut Builder,
+    call: &SourceOperand,
+    expected_error: ErrorKind,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::Place, String> {
+    let (block, returned) = raises_callback(builder, call, span)?;
+    let block_type = value_type(builder, &block)?;
+    let error = read_place(
+        owned_literal(builder, runtime_error_name(expected_error), span)?,
+        true,
+        span,
+    );
+    let result = crate::layout_types::native_source_type(
+        builder.constructors(),
+        builder.nominals(),
+        builder.enums(),
+        &builder.unions,
+        &crate::assertion_messages::failure_type(),
+        &builder.intrinsics,
+        &builder.file,
+    )?;
+    let declaration = ExternalFunction {
+        path: "incan_native_runtime::raises_failure".into(),
+        type_arguments: vec![block_type.clone(), returned],
+        parameters: vec![block_type, PlanType::String],
+        return_type: result.clone(),
+        span: span.clone(),
+    };
+    let failure = temporary(builder, result, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![block, error], failure.clone(), span)?;
+    Ok(failure)
+}
+
+/// Construct and invoke only the failure message's frame, after the asserted callback has released all its captures.
+fn evaluate_message_frame(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    message_frame: &SourceStatement,
+    message: &incan_semantics_core::body_ir::PlaceOperand,
+    index: usize,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::Place, String> {
+    let SourceStatementKind::Assign { place, rvalue } = &message_frame.kind else {
+        return Err("invalid Body IR deferred raises message producer".into());
+    };
+    builder.at_helper_site(crate::helper_sites::HelperSite::Statement(index - 1), |builder| {
+        crate::assignments::lower_assignment(module, builder, place, rvalue, span)
+    })?;
+    let callable = scalar_place(builder, &message.place, span)?;
+    let message_value = temporary(builder, PlanType::String, span);
+    match place_type(&builder.locals, &callable) {
+        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_) => {
+            crate::callable_values::call_closure_once(
+                builder,
+                callable,
+                &[PlanType::String],
+                Vec::new(),
+                message_value.clone(),
+                span,
+            )?;
+        }
+        _ => {
+            let callback = scalar_operand(builder, &SourceOperand::Place(message.clone()), span)?;
+            crate::callable_calls::lower_callable_result(
+                builder,
+                CalleeKind::Value(callback),
+                Vec::new(),
+                message_value.clone(),
+                PlanType::String,
+                span,
+            )?;
+        }
+    }
+    Ok(message_value)
+}
+
+/// Reify a named item once while preserving a closure object's exact scoped or owning representation.
+fn assertion_callback_value(
+    builder: &mut Builder,
+    value: Operand,
+    signature: Vec<PlanType>,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if matches!(value_type(builder, &value)?, PlanType::FunctionItem(..)) {
+        crate::generator_adapters::adapter_callable(builder, value, signature, span)
+    } else {
+        Ok(value)
+    }
 }

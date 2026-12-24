@@ -1,0 +1,52 @@
+# behavior: a partial lends its preset on each call to a target that only reads it, so neither an omitted nor a supplied argument copies the preset; a target that keeps its preset behaves as before: each call copies the preset into the call and copies it again into the kept list (6 per call)
+# expect-stdout:
+#   reads 3 3 3 clones 0
+#   supplied 1 clones 0
+#   keeps 3 3 clones 12
+
+from rust::clone_counter import Token, clones, token
+
+
+model Boxed:
+    token: Token
+    value: int
+
+
+model Holder:
+    items: list[Boxed]
+
+
+def boxed(values: list[int]) -> list[Boxed]:
+    """Build fresh models, so building copies nothing."""
+    mut items: list[Boxed] = []
+    for value in values:
+        items.append(Boxed(token=token(value), value=value))
+    return items
+
+
+def total(items: list[Boxed] = []) -> int:
+    """Only read the list."""
+    mut sum = 0
+    for item in items:
+        sum += item.token.value()
+    return sum
+
+
+def hold(items: list[Boxed] = []) -> Holder:
+    """Keep the list in the result."""
+    return Holder(items=items)
+
+
+def main() -> None:
+    """Print the running copy count after the partial's calls."""
+    reading = partial total(items=boxed([0, 1, 2]))
+    first = reading()
+    second = reading()
+    third = reading()
+    println(f"reads {first} {second} {third} clones {clones()}")
+    supplied = reading(items=boxed([1]))
+    println(f"supplied {supplied} clones {clones()}")
+    keeping = partial hold(items=boxed([0, 1, 2]))
+    held = keeping()
+    again = keeping()
+    println(f"keeps {len(held.items)} {len(again.items)} clones {clones()}")

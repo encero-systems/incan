@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    AggregateKind, Block, Body, CallableTarget, Callee, Constant, LocalDecl, Operand, Rvalue, StatementKind,
+    AggregateKind, Block, Body, CallableParamDefault, CallableTarget, Callee, Constant, LocalDecl, Operand, Rvalue,
+    StatementKind,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::FrameCarrierRead;
@@ -94,7 +95,24 @@ pub(crate) fn visit_carrier_reads<'a, E>(
         constructors,
         constructed: &mut constructed,
     };
-    visit_block(&body.block, &mut frame, visit)
+    visit_block(&body.block, &mut frame, visit)?;
+    // A deferred default lowers in the frame of each call that omits it, but its statements address this body's local
+    // table, so its carriers are this body's demands, as a closure's are.
+    for parameter in &body.params {
+        if let CallableParamDefault::Source(computation) = &parameter.default {
+            let taking = FrameStorage::of_closure(&computation.stmts).taking;
+            let mut default = CarrierFrame {
+                taking: &taking,
+                locals: &body.locals,
+                constructors,
+                constructed: frame.constructed,
+            };
+            for statement in &computation.stmts {
+                visit_statement(&statement.kind, &mut default, visit)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Visit a nested checked block without allocating its carrier demands.
@@ -231,6 +249,23 @@ fn visit_statement<'a, E>(
                     visit_statement(&statement.kind, frame, visit)?;
                 }
             }
+        }
+        StatementKind::Assert {
+            kind: incan_semantics_core::body_ir::AssertionKind::Raises { .. },
+            message: Some(Operand::Place(message)),
+            ..
+        } if message
+            .place
+            .local_id()
+            .and_then(|local| frame.locals.get(local.index()))
+            .is_some_and(|local| {
+                matches!(&local.ty, IncanType::Function { params, return_type } if params.is_empty()
+                && **return_type == IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str))
+            }) =>
+        {
+            visit(CarrierRead::Argument(Cow::Owned(
+                crate::assertion_messages::failure_type(),
+            )))?;
         }
         StatementKind::Race { arms, .. } => {
             for arm in arms {

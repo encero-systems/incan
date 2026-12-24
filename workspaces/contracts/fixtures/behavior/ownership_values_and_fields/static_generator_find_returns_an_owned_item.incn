@@ -1,0 +1,17 @@
+# behavior: find over a generator of a static's lent items returns the found item as an owned value, which stays valid after the static changes
+# expect-stdout:
+#   b
+#   none
+#   3
+
+static NAMES: list[str] = ["a", "b"]
+
+
+def main() -> None:
+    """Find over a lent static source, then write the static while the found item is held."""
+    found = (name for name in NAMES).find((name) => name == "b")
+    missing = NAMES.iter().find((name) => name == "z")
+    NAMES.append("c")
+    println(found.unwrap())
+    println(missing.unwrap_or("none"))
+    println(len(NAMES))

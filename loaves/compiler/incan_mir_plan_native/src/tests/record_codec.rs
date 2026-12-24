@@ -26,6 +26,7 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
     for ty in [
         PlanType::LendingClosure(vec![PlanType::Unit]),
         PlanType::LendingClosureRef(vec![PlanType::Unit]),
+        PlanType::BorrowingClosureOnce(vec![PlanType::Unit]),
     ] {
         function.locals.push(crate::Local { ty, span: span.clone() });
     }
@@ -36,6 +37,7 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
         CalleeKind::CollectGenerator(leaf, 2),
         CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
         CalleeKind::CallLendingClosure(vec![PlanType::Unit]),
+        CalleeKind::CallBorrowingClosureOnce(vec![PlanType::Unit]),
         CalleeKind::CloneModel(4, "Item".into()),
     ] {
         let call = TerminatorKind::Call(

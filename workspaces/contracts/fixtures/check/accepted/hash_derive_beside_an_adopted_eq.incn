@@ -1,0 +1,13 @@
+# behavior: A type that derives Eq and Hash may adopt Eq or Ord: the trait's default __ne__ follows the derived equality, so it hashes as the derive does
+# expect-accepted:
+
+@derive(Eq, Hash)
+model Key with Eq:
+    id: int
+
+
+def main() -> None:
+    mut seen: dict[Key, int] = {}
+    seen[Key(id=1)] = 1
+    seen[Key(id=1)] = 2
+    println(len(seen))

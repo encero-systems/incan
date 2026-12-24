@@ -355,7 +355,8 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
             owned_capture(ty)
                 || matches!(ty, PlanType::FunctionPointer(_))
                 || (closure_value_type(ty) && *ty != PlanType::Unit)
-                || (!consumes_environment && (reference_capture(ty) || exclusive_capture(ty)))
+                || borrowed_capture(ty)
+                || consumes_environment && matches!(ty, PlanType::Generator(..))
         }
     }
 }
@@ -390,6 +391,7 @@ pub fn exclusive_capture(ty: &PlanType) -> bool {
 pub fn borrowed_capture(ty: &PlanType) -> bool {
     reference_capture(ty)
         || exclusive_capture(ty)
+        || matches!(ty, PlanType::BorrowingClosureOnce(_))
         || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))
 }
 
@@ -490,6 +492,7 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::Closure(signature)
         | PlanType::NativeClosure(signature, ..)
         | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosureOnce(signature)
         | PlanType::ClosureRef(signature)
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)

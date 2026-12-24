@@ -647,6 +647,7 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
             function.return_type,
             PlanType::Closure(_)
                 | PlanType::ClosureOnce(_)
+                | PlanType::BorrowingClosureOnce(_)
                 | PlanType::NativeClosure(..)
                 | PlanType::BorrowingClosure(_)
                 | PlanType::ExclusiveClosure(_)
@@ -659,7 +660,10 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
     let TerminatorKind::Call(_, arguments, destination, 1, Unwind::Continue) = &first.terminator.kind else {
         return Err(refused());
     };
-    let consumes_environment = matches!(function.return_type, PlanType::ClosureOnce(_));
+    let consumes_environment = matches!(
+        function.return_type,
+        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+    );
     let TerminatorKind::Call(callee, ..) = &first.terminator.kind else {
         return Err(refused());
     };
@@ -673,7 +677,7 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
     );
     // Exclusive storage can also own stateless or read-only environments. Only shared storage forbids exclusive
     // captures.
-    if (has_exclusive_capture && !exclusive)
+    if (has_exclusive_capture && !exclusive && !consumes_environment)
         || consumes_environment != matches!(callee.kind, CalleeKind::ClosureBodyOnce(..))
         || (consumes_environment && function.parameters.is_empty())
     {

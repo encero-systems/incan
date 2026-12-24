@@ -1,0 +1,20 @@
+# behavior: A `mut` Callable parameter is called through exclusive access, so it is refused where a `Borrowed[Callable[...]]` is expected, at the argument, with what to do
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   error[INCAN-T0117]
+# expect-stderr-contains:
+#   'make' may change its state when called, so it cannot be lent shared to parameter 'make' of 'call_lent', which takes a 'Borrowed[Callable[...]]'
+#   Take the Callable plainly or as 'mut' in 'call_lent', or pass a Callable that does not change its state
+
+def call_lent(make: Borrowed[Callable[() -> int]]) -> int:
+    return make()
+
+
+def outer(mut make: Callable[() -> int]) -> int:
+    return call_lent(make)
+
+
+def main() -> None:
+    println(outer(() => 1))

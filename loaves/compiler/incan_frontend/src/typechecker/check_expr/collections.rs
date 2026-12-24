@@ -299,7 +299,28 @@ impl TypeChecker {
             }
             return;
         }
+        let value_ty = self.runtime_member_type(value_ty);
         self.merge_collection_member_type(member_ty, value_ty, span);
+    }
+
+    /// The type a runtime literal stores for a member of type `ty`: a const's frozen text or bytes, alone or as a
+    /// tuple element, is stored as `str` or `bytes`, the type its declaration spells, so a literal built from consts
+    /// has the type of the same literal built from runtime values. A const initializer keeps its frozen members.
+    pub(in crate::typechecker::check_expr) fn runtime_member_type(&self, ty: ResolvedType) -> ResolvedType {
+        if self.checking_const_initializer {
+            return ty;
+        }
+        match ty {
+            ResolvedType::FrozenStr => ResolvedType::Str,
+            ResolvedType::FrozenBytes => ResolvedType::Bytes,
+            ResolvedType::Tuple(elements) => ResolvedType::Tuple(
+                elements
+                    .into_iter()
+                    .map(|element| self.runtime_member_type(element))
+                    .collect(),
+            ),
+            ty => ty,
+        }
     }
 
     /// Refine holes that originate in an empty collection literal, preserving concrete leaves and source witnesses.
@@ -446,7 +467,14 @@ impl TypeChecker {
     /// Type-check a tuple literal.
     pub(in crate::typechecker::check_expr) fn check_tuple(&mut self, elems: &[Spanned<Expr>]) -> ResolvedType {
         let elem_types: Vec<_> = elems.iter().map(|e| self.check_expr(e)).collect();
-        Self::never_after_operands(&elem_types).unwrap_or(ResolvedType::Tuple(elem_types))
+        Self::never_after_operands(&elem_types).unwrap_or_else(|| {
+            ResolvedType::Tuple(
+                elem_types
+                    .into_iter()
+                    .map(|element| self.runtime_member_type(element))
+                    .collect(),
+            )
+        })
     }
 
     /// Type-check a tuple literal against the tuple type its destination expects.
@@ -636,7 +664,11 @@ impl TypeChecker {
                 if !annotation_reported {
                     self.refuse_unhashable_collection_member(HashedCollectionRole::SetElement, &observed, elem.span);
                 }
-                elem_ty = observed.clone();
+                elem_ty = if expected_elem.is_some() {
+                    observed.clone()
+                } else {
+                    self.runtime_member_type(observed.clone())
+                };
             }
             member_types.push(observed);
         }

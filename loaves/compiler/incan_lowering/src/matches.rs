@@ -670,8 +670,8 @@ fn lower_arm_guard(
     let Some(guard) = &arm.guard else {
         return Ok(consumed);
     };
-    for (index, statement) in arm.guard_stmts.iter().enumerate() {
-        lower_statement(module, builder, statement, index)?;
+    for (index, group) in crate::assertion_messages::statement_groups(&arm.guard_stmts) {
+        lower_statement(module, builder, group, index)?;
         if builder.closed[builder.current] {
             return Err("unsupported Body IR diverging match guard".into());
         }
@@ -934,8 +934,8 @@ fn structural_binding_carrier(ty: &PlanType) -> bool {
 
 /// Borrow the retained arm's statements and stop once its control flow terminates.
 fn lower_enum_arm_body(module: &BodyIrModule, builder: &mut Builder, arm: &MatchArm) -> Result<(), String> {
-    for (index, statement) in arm.body_stmts.iter().enumerate() {
-        lower_statement(module, builder, statement, index)?;
+    for (index, group) in crate::assertion_messages::statement_groups(&arm.body_stmts) {
+        lower_statement(module, builder, group, index)?;
         if builder.closed[builder.current] {
             return Ok(());
         }

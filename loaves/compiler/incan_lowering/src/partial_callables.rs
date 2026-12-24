@@ -1,18 +1,17 @@
 //! Presence inputs for local partials, sharing the stored callable ABI and keeping defaults in the supplier.
 
 use crate::callable_optionals::{optional_input, optional_slot};
-use crate::collections::is_owned_collection;
 use crate::frame::{Builder, forget_owned, read_place, variant_payload_place};
 use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::lists::list_parameter_type;
 use crate::plan_indices::table_position;
-use crate::statements::{is_nominal_type, is_owned_callable, lower_statement};
+use crate::statements::{lower_statement, owns_resources};
 use incan_mir_plan_native::{
     Operand, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
-use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault};
+use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
 
 /// Replace each defaulted source input with the same presence carrier used by erased callable storage.
 pub fn with_presence_inputs(
@@ -67,8 +66,9 @@ pub(crate) fn retain_local_presence(
 }
 
 /// Resolve an omitted input in its existing presence carrier, then bind the selected payload once.
-/// A reusable environment already gives this invocation its own preset snapshot. The omitted branch transfers it;
-/// the supplied branch drops the unused snapshot. Borrowed parameter storage lends the selected carrier payload
+/// A preset the target only borrows is lent by the environment and lent on (`lend_preset`). Otherwise a reusable
+/// environment gives this invocation its own preset snapshot: the omitted branch transfers it and the supplied branch
+/// drops the unused snapshot. Borrowed parameter storage lends the selected carrier payload
 /// until return, while an owning parameter takes it. Source defaults use this same storage and need no fake holder.
 #[allow(clippy::too_many_arguments)]
 pub fn bind_defaulted_parameter(
@@ -91,6 +91,11 @@ pub fn bind_defaulted_parameter(
         CallableParamDefault::PartialPreset { capture } => Some(i64::from(capture.0) + 1 + lifted.local_offset),
         _ => None,
     };
+    if let Some(preset) = preset
+        && lifted.locals[table_position(preset)].ty == PlanType::ScalarRef(vec![payload.clone()])
+    {
+        return lend_preset(lifted, carrier, preset, destination, &ty, payload, span);
+    }
     let supplied = lifted.new_block(span);
     let omitted = lifted.new_block(span);
     let joined = lifted.new_block(span);
@@ -116,7 +121,7 @@ pub fn bind_defaulted_parameter(
     lifted.select(joined);
     lifted.owned = incoming;
     let field = variant_payload_place(&carrier, 1, 0, payload.clone(), span)?;
-    let owned = owns_input(&ty);
+    let owned = owns_resources(&ty);
     let value = if ty == payload {
         if owned {
             forget_owned(lifted, input_slot);
@@ -146,13 +151,55 @@ pub fn bind_defaulted_parameter(
     Ok(())
 }
 
-/// An argument transfers resources only when its carrier owns them; shared views remain copies.
-fn owns_input(ty: &PlanType) -> bool {
-    *ty == PlanType::String
-        || is_nominal_type(ty)
-        || is_owned_collection(ty)
-        || is_owned_callable(ty)
-        || crate::tuples::tuple_has_owners(ty)
+/// Lend the supplied argument, or else the environment's preset, to a parameter the target only borrows. Neither
+/// branch copies: the presence carrier keeps a supplied value until return, and the environment keeps the preset.
+fn lend_preset(
+    lifted: &mut Builder,
+    carrier: incan_mir_plan_native::Place,
+    preset: i64,
+    destination: i64,
+    ty: &PlanType,
+    payload: PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::OwnershipFact::Borrow;
+    let supplied = lifted.new_block(span);
+    let omitted = lifted.new_block(span);
+    let joined = lifted.new_block(span);
+    let condition = crate::options::variant_condition(lifted, &carrier, 1, span);
+    lifted.finish(TerminatorKind::SwitchBool(condition, omitted, supplied), span);
+    let field = variant_payload_place(&carrier, 1, 0, payload, span)?;
+    for (block, source) in [(supplied, field), (omitted, plan_place(preset, span))] {
+        lifted.select(block);
+        let value = crate::explicit_arguments::explicit_place_argument(
+            lifted,
+            source,
+            Borrow,
+            ty,
+            IncanInputAccess::Shared,
+            span,
+        )?;
+        lifted.emit(plan_assign(plan_place(destination, span), RvalueKind::Use(value), span));
+        lifted.finish(TerminatorKind::Goto(joined), span);
+    }
+    lifted.select(joined);
+    Ok(())
+}
+
+/// Whether a partial lends this capture to each call: it is the preset of a parameter the target only borrows, whose
+/// frame storage is a shared loan, and of no other parameter. A preset the target keeps stays a per-call copy.
+pub(crate) fn lends_preset(parameters: &[CallableParam], capture: LocalId, carrier: &PlanType) -> bool {
+    let mut presets = parameters.iter().filter(|parameter| {
+        matches!(parameter.default, CallableParamDefault::PartialPreset { capture: preset } if preset == capture)
+    });
+    let (Some(parameter), None) = (presets.next(), presets.next()) else {
+        return false;
+    };
+    parameter.input_access.is_shared()
+        && !parameter.mutable
+        && !parameter.native_owned
+        && owns_resources(carrier)
+        && list_parameter_type(carrier, false) != *carrier
 }
 
 /// Transfer this invocation's preset snapshot or evaluate a source default into the existing presence carrier.
@@ -166,11 +213,11 @@ fn default_value(
     match &parameter.default {
         CallableParamDefault::PartialPreset { capture } => {
             let source = plan_place(i64::from(capture.0) + 1 + lifted.local_offset, span);
-            Ok(read_place(source, owns_input(ty), span))
+            Ok(read_place(source, owns_resources(ty), span))
         }
         CallableParamDefault::Source(computation) => {
-            for (index, statement) in computation.stmts.iter().enumerate() {
-                lower_statement(module, lifted, statement, index)?;
+            for (index, group) in crate::assertion_messages::statement_groups(&computation.stmts) {
+                lower_statement(module, lifted, group, index)?;
             }
             crate::carrier_operands::boundary_operand(lifted, &computation.result, ty, span)
         }

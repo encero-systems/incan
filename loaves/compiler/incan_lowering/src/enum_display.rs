@@ -8,11 +8,15 @@ use incan_semantics_core::body_ir::Operand as SourceOperand;
 use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_enum_item};
 use crate::element_places::is_element_place;
-use crate::formatting::native_format_text;
+use crate::formatting::{native_format_text, value_enum_owner};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::plan_indices::table_position;
 
-/// Use native Display for foreign layouts and retained derived Display for source enum storage.
+/// Use native Display for a Rust enum and retained derived Display for source enum storage.
+///
+/// A source enum keeps its source Display contract wherever its layout was compiled: one declared in another Loaf has
+/// a library item, but its carrier implements no native Display. A value enum displays its value, which its caller
+/// selects, even when it also derives Display.
 pub fn display_enum_place(
     builder: &mut Builder,
     place: &Place,
@@ -23,11 +27,11 @@ pub fn display_enum_place(
     let Some(declaration) = builder.enums().get(table_position(owner)) else {
         return Ok(None);
     };
-    if !library_enum_item(declaration).is_empty() {
+    if native_enum_declaration(declaration) {
         let argument = enum_reference(builder, place.clone(), owner, name, span);
         return Ok(Some(native_format_text(builder, argument, false, span)?));
     }
-    if !has_derive(&declaration.derives, DeriveId::Display) {
+    if !has_derive(&declaration.derives, DeriveId::Display) || value_enum_owner(builder, owner) >= 0 {
         return Ok(None);
     }
     Ok(Some(borrowed_enum_debug(builder, place.clone(), owner, name, span)?))

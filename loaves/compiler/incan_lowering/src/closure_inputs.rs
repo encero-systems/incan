@@ -6,14 +6,12 @@ use incan_semantics_core::body_ir::Statement;
 use crate::callable_adapters::materialize_input;
 use crate::carrier_operands::copied_native_scalar_referent;
 use crate::closures::exclusive_capture;
-use crate::collections::is_owned_collection;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, read_place, track_rvalue_moves};
 use crate::frame_storage_inputs::FrameStorage;
 use crate::lists::is_exclusive_borrow;
 use crate::plan_indices::table_position;
-use crate::statements::{is_nominal_type, is_owned_callable};
-use crate::tuples::tuple_has_owners;
+use crate::statements::owns_resources;
 
 /// Give each slot that a loop of the closure polls the storage that a function's loop gives it, so a comprehension in a
 /// closure iterates as one in a function does.
@@ -29,16 +27,6 @@ pub(crate) fn lay_out_cursors(lifted: &mut Builder, statements: &[Statement]) ->
         lifted.iteration_locals.insert(local);
     }
     Ok(())
-}
-
-/// Whether a closure's frame owns an input of this storage, and so ends it.
-fn owned_input(storage: &PlanType) -> bool {
-    *storage == PlanType::String
-        || is_nominal_type(storage)
-        || is_owned_collection(storage)
-        || is_owned_callable(storage)
-        || tuple_has_owners(storage)
-        || matches!(storage, PlanType::ZipIterator(..) | PlanType::Generator(..))
 }
 
 /// Bind a closure input in the lifted frame using its exact storage. Callable owners move like other owned values,
@@ -67,7 +55,7 @@ pub(crate) fn bind_closure_input(
         let operation = RvalueKind::Use(value);
         track_rvalue_moves(lifted, &operation);
         lifted.emit(plan_assign(plan_place(destination, span), operation, span));
-        if owned_input(storage) {
+        if owns_resources(storage) {
             lifted.owned.push(destination);
         }
         return Ok(());
@@ -75,7 +63,7 @@ pub(crate) fn bind_closure_input(
     lifted.locals[table_position(destination)].ty = storage.clone();
     // Text and an owned collection, model, enum or carrier input move into the local the body reads, which then owns
     // them; an exclusive borrow moves in too, and every other input is a copy or a shared view.
-    let owned = owned_input(ty);
+    let owned = owns_resources(ty);
     let value = read_place(
         plan_place(argument, span),
         owned || is_exclusive_borrow(ty) || exclusive_capture(ty),

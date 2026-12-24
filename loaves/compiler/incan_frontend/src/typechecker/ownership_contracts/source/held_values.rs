@@ -292,7 +292,7 @@ impl Builder<'_> {
                     .checker
                     .type_info
                     .expr_type(argument.span)
-                    .is_some_and(|ty| self.value_holds_loan(ty))
+                    .is_some_and(|ty| self.storage_holds_loan(ty))
             {
                 destinations.insert(loan.source.clone());
             }
@@ -301,7 +301,7 @@ impl Builder<'_> {
             && loan.writable
             && receiver
                 .and_then(|receiver| self.checker.type_info.expr_type(receiver.span))
-                .is_some_and(|ty| self.value_holds_loan(ty))
+                .is_some_and(|ty| self.storage_holds_loan(ty))
         {
             destinations.insert(loan.source.clone());
         }
@@ -464,6 +464,16 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Whether the storage a writable input lends can keep another input's loan. An explicit borrow is a loan in its
+    /// own right, but a callee writes into its referent, so the referent's type decides: a `BorrowedMut[Cache]`
+    /// whose `Cache` holds no loan receives none.
+    fn storage_holds_loan(&self, ty: &ResolvedType) -> bool {
+        match ty {
+            ResolvedType::Ref(referent) | ResolvedType::RefMut(referent) => self.value_holds_loan(referent),
+            _ => self.value_holds_loan(ty),
+        }
+    }
+
     /// Follow the checked type, including a callable nested in a carrier. Owned scalar values never acquire a loan.
     pub(super) fn value_holds_loan(&self, ty: &ResolvedType) -> bool {
         (self.static_effects.is_some()
@@ -602,6 +612,15 @@ impl Builder<'_> {
                 }
             }
             Expr::ListComp(comp) => held.extend(self.held_value(&comp.expr)?),
+            // A lazy generator stores its iterables and yields values built from them, as a comprehension does.
+            Expr::Generator(generator) => {
+                for clause in &generator.clauses {
+                    if let crate::ast::ComprehensionClause::For { iter, .. } = clause {
+                        held.extend(self.held_value(iter)?);
+                    }
+                }
+                held.extend(self.held_value(&generator.expr)?);
+            }
             Expr::DictComp(comp) => {
                 held.extend(self.held_value(&comp.key)?);
                 held.extend(self.held_value(&comp.value)?);

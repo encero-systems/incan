@@ -1,0 +1,24 @@
+# behavior: a Callable that returns a generator can be called with a string borrowed from a local, and the generator it returns reads that string
+# expect-stdout:
+#   ab
+#   ab
+
+def repeat(text: str) -> Generator[str]:
+    """Yield the text twice."""
+    yield text
+    yield text
+
+
+def joined(make: Callable[(str) -> Generator[str]]) -> str:
+    """Call the Callable with a local's borrow and join what it yields."""
+    local = "a" + "b"
+    mut out = ""
+    for part in make(local):
+        out = part
+    return out
+
+
+def main() -> None:
+    """Call through a named function and through a closure."""
+    println(joined(repeat))
+    println(joined((text) => repeat(text)))

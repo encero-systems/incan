@@ -8,8 +8,9 @@ use super::{
 };
 use crate::ast::Declaration;
 use crate::symbols::{SymbolKind, UNION_TYPE_NAME};
-use crate::typechecker::derive_contract::standard_comparison_signature;
+use crate::typechecker::derive_contract::comparison_supplies_trait;
 use incan_lang::lang::magic_methods::ComparisonDunderId;
+use incan_lang::lang::types::ownership::{self, OwnershipMode};
 
 /// Rust's native tuples provide Eq and Hash through twelve elements.
 pub(super) const NATIVE_TUPLE_HASH_ARITY: usize = 12;
@@ -60,6 +61,22 @@ impl TypeChecker {
             && !assumed.iter().any(|name| name == parameter)
         {
             return self.generic_comparison_support(ty, parameter, derive);
+        }
+        // A borrow needs a retained owner and an anonymous union needs a selected variant. Default supplies neither.
+        if derive == DeriveId::Default
+            && (matches!(ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
+                || matches!(ty, ResolvedType::Generic(name, _) if name == UNION_TYPE_NAME
+                    || matches!(ownership::from_str(name),
+                        Some(OwnershipMode::Borrowed
+                            | OwnershipMode::BorrowedMut | OwnershipMode::Reference))))
+        {
+            return DeriveSupport::Missing(ty.clone());
+        }
+        // A callable signature supplies invocation, never an implicit callable value.
+        if derive == DeriveId::Default
+            && (matches!(ty, ResolvedType::Function(_, _)) || ty.stored_callable_signature().is_some())
+        {
+            return DeriveSupport::Missing(ty.clone());
         }
         // A callable signature grants invocation only; Hash requires an independently declared implementation.
         if derive == DeriveId::Hash
@@ -146,20 +163,24 @@ impl TypeChecker {
                 if numerics::decimal_constructor_from_str(name).is_some() {
                     // Fixed-precision decimals compare by value, including the language's partial ordering.
                     return match derive {
-                        DeriveId::Ord | DeriveId::Default => DeriveSupport::Unknown,
+                        DeriveId::Default => DeriveSupport::Missing(ty.clone()),
+                        DeriveId::Ord => DeriveSupport::Unknown,
                         _ => DeriveSupport::Supported,
                     };
                 }
                 if let Some(collection) = collection_type_id(name) {
                     return self.collection_derive_support(ty, collection, args, derive, assumed, visiting);
                 }
-                // Two values of a union compare as the member that both hold, so a member without equality takes it
-                // from the union.
-                if name == UNION_TYPE_NAME
-                    && derive == DeriveId::PartialEq
-                    && let DeriveSupport::Missing(member) = self.all_derive_support(args, derive, assumed, visiting)
-                {
-                    return DeriveSupport::Missing(member);
+                // Two values of a union compare and hash as the member they hold, so a union has equality, total
+                // equality and a hash only when every member has it. Its carrier derives Eq and Hash only from
+                // members it sees whole, so a type parameter or a Rust type gives the union neither.
+                if name == UNION_TYPE_NAME && matches!(derive, DeriveId::PartialEq | DeriveId::Eq | DeriveId::Hash) {
+                    if derive != DeriveId::PartialEq
+                        && let Some(member) = args.iter().find(|member| self.unhashed_union_member(member).is_some())
+                    {
+                        return DeriveSupport::Missing(member.clone());
+                    }
+                    return self.all_derive_support(args, derive, assumed, visiting);
                 }
                 if let Some(surface_type) = self
                     .surface_type_named(name)
@@ -173,6 +194,7 @@ impl TypeChecker {
                 self.declared_derive_support(ty, name, args, derive, assumed, visiting)
             }
             ResolvedType::RustPath(_) => self.native_derive_support(ty, derive),
+            ResolvedType::TypeToken(_) if derive == DeriveId::Default => DeriveSupport::Supported,
             ResolvedType::Never
             | ResolvedType::Unknown
             | ResolvedType::CallSiteInfer
@@ -215,11 +237,15 @@ impl TypeChecker {
     /// Ask the native Clone relation used by explicit expressions. Copy also accepts its recorded unconditional
     /// implementation or a solved fixed-array template. A similarly named method supplies neither trait.
     pub(super) fn native_derive_support(&self, ty: &ResolvedType, derive: DeriveId) -> DeriveSupport {
-        let paths = derives::rust_ownership_trait_paths(derive);
+        let paths = if derive == DeriveId::Default {
+            incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Default)
+        } else {
+            derives::rust_ownership_trait_paths(derive)
+        };
         if paths.is_empty() {
             return DeriveSupport::Unknown;
         }
-        if derive == DeriveId::Clone {
+        if matches!(derive, DeriveId::Clone | DeriveId::Default) {
             // The paths are spellings of one trait. A spelling without a trait record knows only the type's own
             // implementations, and a recorded spelling considers those too, so it answers for both.
             let recorded = |path: &&&str| {
@@ -496,9 +522,7 @@ impl TypeChecker {
         derive == DeriveId::PartialEq
             && methods
                 .get(magic_methods::comparison_as_str(ComparisonDunderId::Eq))
-                .is_some_and(|method| {
-                    standard_comparison_signature(method, method.owner.as_deref().unwrap_or(owner), type_params)
-                })
+                .is_some_and(|method| comparison_supplies_trait(method, owner, type_params))
     }
 
     /// Decide enum equality conformance from the automatic payload shapes and the authored partial equality hook.
@@ -512,7 +536,7 @@ impl TypeChecker {
         let authored = info
             .methods
             .get(magic_methods::comparison_as_str(ComparisonDunderId::Eq));
-        if authored.is_some_and(|method| !standard_comparison_signature(method, owner, &info.type_params)) {
+        if authored.is_some_and(|method| !comparison_supplies_trait(method, owner, &info.type_params)) {
             return false;
         }
         (authored.is_some() && derive == DeriveId::PartialEq) || Self::enum_payloads_support_equality(info, derive)
@@ -1019,6 +1043,41 @@ pub(in crate::typechecker) mod tests {
         let primitive = |name: &str| ask(&loaves, &ResolvedType::RustPath(name.into())).0;
         assert_eq!(primitive("str"), DeriveSupport::Supported);
         assert_eq!(primitive("char"), DeriveSupport::Unknown);
+        Ok(())
+    }
+
+    /// A union whose member is an imported Rust type has no Eq or Hash, whatever the Rust type implements, and is
+    /// refused as a set element naming that member: its carrier cannot derive through a Rust implementation.
+    #[test]
+    fn a_union_key_refuses_an_imported_rust_member() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::diagnostics::errors::HashedCollectionRole;
+        use crate::symbols::UNION_TYPE_NAME;
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(clone_facts(0)?);
+        for path in ["demo::Handle", "demo::Open"] {
+            let member = ResolvedType::RustPath(path.into());
+            let union = ResolvedType::Generic(UNION_TYPE_NAME.into(), vec![ResolvedType::Int, member.clone()]);
+            for derive in [DeriveId::Eq, DeriveId::Hash] {
+                assert_eq!(
+                    checker.derive_support(&union, derive),
+                    DeriveSupport::Missing(member.clone()),
+                    "{path}"
+                );
+            }
+            checker.refuse_unhashable_collection_member(
+                HashedCollectionRole::SetElement,
+                &union,
+                crate::ast::Span::default(),
+            );
+        }
+        let refusals = checker
+            .errors
+            .iter()
+            .filter(|error| {
+                error.message.contains("is an imported Rust type") && error.message.contains("cannot be a set element")
+            })
+            .count();
+        assert_eq!(refusals, 2, "{:?}", checker.errors);
         Ok(())
     }
 }

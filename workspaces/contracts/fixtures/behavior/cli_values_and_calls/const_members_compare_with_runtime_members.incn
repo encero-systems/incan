@@ -1,0 +1,17 @@
+# behavior: Equality and membership compare const string members with runtime string members in lists, sets and dicts
+# expect-stdout:
+#   true
+#   true
+#   true
+#   true
+const A: str = "a"
+const B: str = "b"
+
+
+def main() -> None:
+    """Compare const-built collections with runtime-built ones."""
+    other = {"a": 1}
+    println([(A, B)] == [("a", "b")])
+    println(("a", "b") in [(A, B)])
+    println(("a", "b") in {(A, B)})
+    println({A: 1} == other)

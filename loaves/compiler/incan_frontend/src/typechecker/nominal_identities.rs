@@ -25,7 +25,8 @@ impl TypeChecker {
     /// Render a call argument mismatch with enough provider qualification to distinguish two declarations.
     ///
     /// Short declaration names normally identify the types, including private names inside composite types.
-    /// When both sides render alike, show their retained provider paths if the paths distinguish them.
+    /// When both sides render alike, show their retained provider paths if the paths distinguish them, and else the
+    /// parameter names, kinds and defaults of a Callable shape, which its types alone do not show.
     pub(super) fn diagnostic_argument_types(
         &self,
         expected: &ResolvedType,
@@ -45,6 +46,19 @@ impl TypeChecker {
             if qualified.0 != qualified.1 {
                 return qualified;
             }
+        }
+        // Two Callable shapes whose types print alike differ in their parameter names, kinds or defaults.
+        let signature = |ty: &'_ ResolvedType| ty.stored_callable_signature().unwrap_or(ty).clone();
+        let (expected_signature, actual_signature) = (signature(expected), signature(actual));
+        if matches!(expected_signature, ResolvedType::Function(..))
+            && matches!(actual_signature, ResolvedType::Function(..))
+            && expected_signature != actual_signature
+            && self.diagnostic_type(&expected_signature) == self.diagnostic_type(&actual_signature)
+        {
+            return (
+                self.diagnostic_callable_argument(expected, true),
+                self.diagnostic_callable_argument(actual, true),
+            );
         }
         names
     }

@@ -22,6 +22,19 @@ impl TypeChecker {
         }
     }
 
+    /// Spell a place expression the way the source reads it (`bag`, `self.items[...]`), or return `None` when it is not
+    /// a place rooted at a name or at `self`. An index is rendered as `[...]`, as in [`Self::self_rooted_place`].
+    pub(in crate::typechecker) fn written_place(expr: &Spanned<Expr>) -> Option<String> {
+        match &expr.node {
+            Expr::Ident(name) => Some(name.clone()),
+            Expr::SelfExpr => Some("self".to_string()),
+            Expr::Paren(inner) => Self::written_place(inner),
+            Expr::Field(base, field) => Self::written_place(base).map(|place| format!("{place}.{field}")),
+            Expr::Index(base, _) => Self::written_place(base).map(|place| format!("{place}[...]")),
+            _ => None,
+        }
+    }
+
     /// Remember the declaration span of a binding declared without `mut`, whose place a field or element write may not
     /// go through (see [`Self::refuse_write_through_read_only_binding`]).
     pub(in crate::typechecker) fn record_read_only_binding(&mut self, is_mutable: bool, declaration_span: Span) {
@@ -100,6 +113,18 @@ impl TypeChecker {
         object: &Spanned<Expr>,
         span: Span,
     ) {
+        self.refuse_change_through_read_only_binding(object, None, span);
+    }
+
+    /// Refuse a change through a binding declared without `mut`, as
+    /// [`Self::refuse_write_through_read_only_binding`] does, made by `hook` when an operator the author wrote calls a
+    /// hook declared `mut self`. A parameter is named as one, with the spelling that declares it mutable.
+    pub(in crate::typechecker) fn refuse_change_through_read_only_binding(
+        &mut self,
+        object: &Spanned<Expr>,
+        hook: Option<errors::HookUse<'_>>,
+        span: Span,
+    ) {
         if self
             .type_info
             .expr_type(object.span)
@@ -129,7 +154,17 @@ impl TypeChecker {
         if !matches!(symbol.kind, SymbolKind::Variable(_)) || !self.read_only_binding_spans.contains(&symbol.span) {
             return;
         }
-        self.errors.push(errors::mutation_without_mut(root, span));
+        let binding = if self
+            .symbols
+            .identity_of(symbol_id)
+            .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter)
+        {
+            errors::ImmutableBinding::Parameter
+        } else {
+            errors::ImmutableBinding::Local
+        };
+        self.errors
+            .push(errors::change_through_immutable_binding(root, binding, hook, span));
     }
 
     /// Refuse a write to `place`, a place rooted at `self`, when the enclosing method takes a plain `self` (#1723).
@@ -390,7 +425,15 @@ impl TypeChecker {
             // Every other receiver left by the refusal above is a type that defines its own element write.
             ty => {
                 if self
-                    .resolve_index_set_dunder(ty, &index_assign.index, &index_ty, &index_assign.value, &value_ty, span)
+                    .resolve_index_set_dunder(
+                        &index_assign.object,
+                        ty,
+                        &index_assign.index,
+                        &index_ty,
+                        &index_assign.value,
+                        &value_ty,
+                        span,
+                    )
                     .is_none()
                 {
                     self.errors

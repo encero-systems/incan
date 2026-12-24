@@ -905,6 +905,19 @@ impl TypeChecker {
             return CallArgumentAdjustment::None;
         }
 
+        // ---- A shared lend of a Callable that changes its state ----
+        // A `mut` Callable is called through exclusive access, which a `Borrowed[Callable[...]]` never gives.
+        if compatible
+            && owned
+            && matches!(expected, ResolvedType::Ref(inner) if matches!(inner.as_ref(), ResolvedType::Function(..)))
+            && actual.stored_callable_requires_mut()
+        {
+            let argument = expression.and_then(Self::written_place_root).unwrap_or("the argument");
+            self.errors
+                .push(errors::mutable_callable_lent_shared(argument, callee, parameter, span));
+            return CallArgumentAdjustment::None;
+        }
+
         // ---- Boundary coercions and refusal ----
         if !compatible
             && !(compatibility == CallArgumentCompatibility::CheckedCIntegerBridge
@@ -919,10 +932,10 @@ impl TypeChecker {
                     CallArgumentAdjustment::None
                 };
             }
-            let (expected, actual) = self.diagnostic_argument_types(expected, actual, expected_display);
-            self.errors.push(errors::call_argument_type_mismatch(
-                callee, parameter, &expected, &actual, span,
-            ));
+            let (expected_text, actual_text) = self.diagnostic_argument_types(expected, actual, expected_display);
+            let error = errors::call_argument_type_mismatch(callee, parameter, &expected_text, &actual_text, span);
+            let error = self.explain_callable_default(error, expected, actual, expression);
+            self.errors.push(error);
         }
         if lends {
             CallArgumentAdjustment::ExclusiveLend
@@ -961,3 +974,7 @@ impl TypeChecker {
             ))
     }
 }
+
+#[cfg(test)]
+#[path = "args_tests.rs"]
+mod tests;

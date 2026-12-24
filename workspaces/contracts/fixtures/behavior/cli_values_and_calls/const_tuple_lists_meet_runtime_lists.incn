@@ -1,0 +1,28 @@
+# behavior: A list of tuples built from const strings extends with, and concatenates with, a list of tuples of runtime strings
+# expect-stdout:
+#   3
+#   a-b x-y
+#   a-b z-w
+const A: str = "a"
+const B: str = "b"
+
+
+def joined(pairs: list[tuple[str, str]]) -> str:
+    """Join each pair with a dash, and the pairs with spaces."""
+    mut out = ""
+    for pair in pairs:
+        left, right = pair
+        if len(out) > 0:
+            out = out + " "
+        out = out + left + "-" + right
+    return out
+
+
+def main() -> None:
+    """Extend one const list and concatenate another with runtime tuples."""
+    mut first = [(A, B)]
+    first.extend([("x", "y")])
+    both = [(A, B)] + [("z", "w")]
+    println(len(first) + len(both) - 1)
+    println(joined(first))
+    println(joined(both))

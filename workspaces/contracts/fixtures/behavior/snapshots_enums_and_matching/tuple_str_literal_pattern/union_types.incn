@@ -1,8 +1,14 @@
-# Former case union_types: union-typed values narrow through isinstance chains, type patterns and None checks, including a final nominal member (RFC 029, #2256)
+# Former case union_types: union-typed values narrow through isinstance chains, type patterns and None checks, including a final nominal member, and two union values are equal when they hold the same member with equal values, also as a field of a model that derives Eq (RFC 029, #2256)
 
 model Count:
     """Carry the nominal alternative of a closed union."""
     value: int
+
+
+@derive(Eq)
+model Choice:
+    """Compare through the derived equality of a union field."""
+    picked: int | str
 
 
 def describe_count(value: str | Count) -> str:
@@ -153,6 +159,16 @@ pub def main() -> None:
     assert measure_set_member({2}) == 1
     assert sized_member(2) == 2
     retain_generator_member((value for value in [1, 2]))
+    assert parse_value(true) == parse_value(true)
+    assert parse_value(true) != parse_value(false)
+    seven: int | str = 7
+    text: int | str = "7"
+    assert seven != text
+    measured: int | float = 2.5
+    again: int | float = 2.5
+    assert measured == again
+    assert Choice(picked=7) == Choice(picked=7)
+    assert Choice(picked=7) != Choice(picked="7")
     println(f"{normalize(parse_value(true))} {normalize(parse_value(false))}")
     println(f"{describe(parse_value(true))} {describe(parse_value(false))}")
     println(f"{label("hello")} {label(None)}")

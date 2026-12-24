@@ -1,0 +1,34 @@
+# behavior: a later for clause of a generator expression reads its list in place for every outer item, so a nested generator over two local lists copies neither list; what remains is one copy per yielded item of each clause and one copy of the outer item per inner call (3 + 6 + 6 = 15, then 3 + 4 + 4 = 11); the lists stay usable afterwards
+# expect-stdout:
+#   pairs 6 total 15 clones 15
+#   filtered 1 clones 26
+#   after 3 2 clones 26
+
+from rust::clone_counter import Token, clones, token
+
+
+model Boxed:
+    token: Token
+    value: int
+
+
+def boxed(values: list[int]) -> list[Boxed]:
+    """Build fresh models, so building copies nothing."""
+    mut items: list[Boxed] = []
+    for value in values:
+        items.append(Boxed(token=token(value), value=value))
+    return items
+
+
+def main() -> None:
+    """Print the running copy count after each nested generator."""
+    outer = boxed([0, 1, 2])
+    inner = boxed([1, 2])
+    sums = (x.value + y.value for x in outer for y in inner).collect()
+    mut total = 0
+    for value in sums:
+        total += value
+    println(f"pairs {len(sums)} total {total} clones {clones()}")
+    filtered = (x.value * y.value for x in outer if x.value > 0 for y in inner if y.value > x.value).collect()
+    println(f"filtered {len(filtered)} clones {clones()}")
+    println(f"after {len(outer)} {len(inner)} clones {clones()}")

@@ -470,6 +470,7 @@ impl TypeChecker {
             self.check_call_args(args);
             return never;
         }
+        let callee_ty = lent_callee(callee_ty);
 
         if callee_ty.stored_callable_requires_mut()
             && !matches!(callee.node, Expr::Field(..) | Expr::Index(..) | Expr::Paren(_))
@@ -643,3 +644,23 @@ impl TypeChecker {
         ))
     }
 }
+
+/// What a call through a callee of a checked type calls: the callee's own value, or, for a `Borrowed[Callable[...]]`
+/// such as a payload matched out of a borrowed `Option`, the Callable it lends (RFC 164). A shared borrow lends only a
+/// Callable that keeps its state when called; any other borrowed value stays the borrow, which is not callable.
+pub(super) fn lent_callee(callee_ty: ResolvedType) -> ResolvedType {
+    match callee_ty {
+        ResolvedType::Ref(inner)
+            if !inner.stored_callable_requires_mut()
+                && (matches!(inner.as_ref(), ResolvedType::Function(..))
+                    || inner.stored_callable_signature().is_some()) =>
+        {
+            *inner
+        }
+        callee_ty => callee_ty,
+    }
+}
+
+#[cfg(test)]
+#[path = "declared_direct_calls_tests.rs"]
+mod tests;

@@ -448,7 +448,8 @@ pub fn is_direct_native_enum(value: &ast::EnumDecl) -> bool {
 
 /// Whether checking selected only derives the native route realizes for a source enum: Rust's builtin derives and
 /// serde's, which a value enum writes through its raw values as legacy does and any other enum derives.
-/// A normal enum's checked Display selection uses Incan's borrowed Debug formatting path, never a Rust derive.
+/// A checked Display selection is never a Rust derive: a normal enum displays through Incan's borrowed Debug formatting
+/// path and a value enum through its raw values.
 ///
 /// The enum predicates admit any bare `@derive(...)`; this checked selection decides which of those reach a plan.
 pub fn has_direct_native_enum_derives(value: &ast::EnumDecl, type_info: &TypeCheckInfo) -> bool {
@@ -458,7 +459,7 @@ pub fn has_direct_native_enum_derives(value: &ast::EnumDecl, type_info: &TypeChe
         .get(&value.name)
         .is_some_and(|names| {
             names.iter().all(|name| {
-                (derives::from_str(name) == Some(DeriveId::Display) && value.value_type.is_none())
+                derives::from_str(name) == Some(DeriveId::Display)
                     || type_info.derivations.native_macro_paths.contains(name)
                     || matches!(
                         derives::from_str(name),
