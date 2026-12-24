@@ -1,6 +1,6 @@
 [project]
 name = "oven"
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 
 [project.scripts]
 main = "src/main.incn"
