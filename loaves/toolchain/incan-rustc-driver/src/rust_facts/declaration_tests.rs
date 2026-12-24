@@ -161,15 +161,21 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
         &source,
         "from rust::std::marker import Send, Sync\nfrom rust::storage_provider import Carrier\n\ntype Shared = rusttype Carrier with Send, Sync\n\ndef main() -> None:\n    println(9)\n",
     )?;
-    let described = serde_json::json!({
-        "schema": "incan.unit/1", "source": source, "project_root": root, "source_root": root,
-        "package": "storage_consumer", "version": "0.1.0", "profile": "release",
-        "declared_features": [], "active_features": [], "loaves": [], "rust_crates": ["storage_provider"],
-        "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [sparse],
-        "graph_rust_witnesses": selected,
-    });
-    let unit = UnitDescription::parse(described.to_string().as_bytes(), &root.join("main.unit.json"))
-        .map_err(|error| error.message)?;
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let described = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: text(&source),
+        project_root: text(root),
+        source_root: text(root),
+        package: "storage_consumer".into(),
+        version: "0.1.0".into(),
+        profile: "release".into(),
+        rust_crates: vec!["storage_provider".into()],
+        rust_abi: vec![text(sparse)],
+        graph_rust_demand: selected.map(text),
+        ..Default::default()
+    };
+    let unit = UnitDescription::from_record(described, &root.join("main.unit")).map_err(|error| error.message)?;
     let rust = RustFactsSetup {
         caches: vec![sparse.to_path_buf()],
         local_headers: None,

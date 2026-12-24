@@ -54,13 +54,24 @@ fn selected_native_loaf_requires_producer_owned_static_storage() -> Result<(), B
         initial: StaticInitializer::Literal(Constant::Int(1)),
     });
     let public = BTreeSet::from([identity]);
-    let unit = serde_json::json!({
-        "schema": "incan.unit/1", "source": dir.join("main.incn"), "project_root": dir, "source_root": dir,
-        "package": "consumer", "version": "0.1.0", "profile": "debug", "declared_features": [],
-        "active_features": [], "loaves": [{"key": "alias", "name": "producer", "dir": dir, "standard": false}],
-        "rust_crates": [], "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [],
-    });
-    let source_consumer = UnitDescription::parse(unit.to_string().as_bytes(), &dir.join("main.unit"))?;
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let unit = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: text(&dir.join("main.incn")),
+        project_root: text(dir),
+        source_root: text(dir),
+        package: "consumer".into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        loaves: vec![internal_models_native::UnitLoafRecord {
+            key: "alias".into(),
+            name: "producer".into(),
+            dir: text(dir),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let source_consumer = UnitDescription::from_record(unit, &dir.join("main.unit"))?;
     let mut native_consumer = source_consumer.clone();
     native_consumer.externs.push(UnitNativeCrate {
         name: "producer".into(),

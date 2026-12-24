@@ -355,6 +355,12 @@ impl CompilationSession {
                 .iter()
                 .map(|binding| (binding.name.as_str(), binding.path.as_path())),
         );
+        loaves.bind_admitted_copies(
+            unit.loaves
+                .iter()
+                .filter(|loaf| loaf.admitted_copy && !loaf.standard)
+                .map(|loaf| loaf.key.as_str()),
+        );
         let loaves = Arc::new(loaves);
         // Prelude names are resolved through the declared owner's named namespace and declaration records.
         // Source-selected conversion and entry contracts perform their own authenticated demands.
@@ -529,7 +535,7 @@ impl CompilationSession {
             "incan_driver::resolve_rust_facts"
         )
         .entered();
-        if let Some(selected) = &self.unit.graph_rust_records {
+        if let Some(selected) = &self.unit.graph_rust_demand {
             let uncovered = self.uncovered_rust_paths(paths)?;
             let decoded =
                 LoafIndex::read_rust_abi_cache(selected).map_err(|error| CliError::failure(error.to_string()))?;

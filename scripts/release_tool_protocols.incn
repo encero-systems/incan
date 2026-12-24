@@ -16,6 +16,7 @@ from check_support import git, read
 pub const PROTOCOL_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models_native/src/checker_records.rs",
     "loaves/compiler/internal_models/src/checked_body_counts.incn",
+    "loaves/compiler/internal_models_native/src/unit_document.rs",
     "workspaces/oven/src/installation_capability.incn",
 ]
 const PREFIX: str = "\"incan."

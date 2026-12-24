@@ -41,7 +41,7 @@ pub def paired_operands(unit: UnitDescription, toolchain: Toolchain, directory: 
     key = unit_key(unit, toolchain)?
     name = crate_name(unit)
     descriptor = match write_unit(
-        unit, name, Some(directory), described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, name, Some(directory), described_by(key), Some(toolchain), compiler=Some(toolchain),
     ):
         Ok(written) => written
         Err(reason) =>

@@ -40,7 +40,7 @@ from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
-from pub::internal_models.unit_document import unit_schema, unit_schema_fields
+from pub::internal_models.unit_document import unit_schema
 from files import read_json
 from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
 pub from home_paths import located
@@ -174,10 +174,14 @@ pub def installed_libraries() -> Result[list[Path], str]:
     return Ok([Path(native.path) for native in parsed_without_admission(directory)?.externs])
 
 
+# Every generation of the typed unit record names itself `incan.compiler-unit/N`.
+const UNIT_RECORD_FAMILY: str = "incan.compiler-unit/"
+
+
 pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
     """
     Select the compiler from the same admitted installation page every ordinary command reads, refusing one that reads
-    a unit schema newer than this Oven's.
+    another generation of the unit record this Oven writes.
     """
     selected = installation(directory)?.toolchain.select()
     require_known_unit_schema(directory, selected.unit_descriptor_schema)?
@@ -186,16 +190,15 @@ pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
 
 pub def require_known_unit_schema(directory: Path, schema: str) -> Result[None, str]:
     """
-    Refuse a compiler that reads a unit schema newer than this Oven's, naming both: this Oven cannot write it, and
-    giving that compiler the JSON description would hide that the two are of different generations. A compiler that
-    names this Oven's schema, an earlier one or none is accepted.
+    Refuse a compiler that reads another generation of the unit record, naming both schemas: this Oven cannot write
+    it. A compiler from before unit records (a field-named schema, or none) is admitted, so commands that compile
+    nothing still serve its home; writing it a unit is refused (`Toolchain.require_unit_records`).
     """
-    if schema == "" or schema in unit_schema_fields():
+    if not schema.startswith(UNIT_RECORD_FAMILY) or schema == unit_schema():
         return Ok(None)
     return Err(
-        f"{directory.0}: its compiler reads the unit schema whose newest field is `{schema}`, newer than this Oven's, "
-        + f"whose newest field is `{unit_schema()}`; an Oven and a compiler of different generations cannot build "
-        + "together, so build Oven with this toolchain",
+        f"{directory.0}: its compiler reads the unit schema `{schema}`, and this Oven writes `{unit_schema()}`; an Oven "
+        + "and a compiler of different generations cannot build together, so build Oven with this toolchain",
     )
 
 

@@ -25,6 +25,21 @@ pub class RowSet:
         """Retain one natively admitted envelope, the descriptions supplied for it, and its shared backing view."""
         return RowSet(native=native, supplied=supplied, backing=backing)
 
+    pub def item(self, view: MappedView, mut budget: Budget) -> Result[RowSet, BinaryError]:
+        """
+        Admit one bare item, as `write_encoded_item` writes it, under this set's descriptions.
+
+        The item reads as a one-record set. It is refused when its root is not one of these descriptions, or when any
+        description its root reaches differs from the one it was written with.
+        """
+        bytes_left, elements_left = budget.codec_allowance()
+        admission = self.native.item_view(view.0, bytes_left, elements_left, budget.depth_allowance())
+        budget.charge_bytes(admission.bytes_charged).map_err((e) => primitive(e, admission.offset))?
+        budget.charge_elements(admission.elements_charged).map_err((e) => primitive(e, admission.offset))?
+        if not admission.admitted():
+            return Err(refusal(admission.category, admission.offset, admission.field, admission.variant, admission.cause))
+        return Ok(RowSet.create(admission, self.supplied, view))
+
     pub def len(self) -> int:
         """Return the admitted record count, which also matched the trailer for a sealed set."""
         return self.native.records

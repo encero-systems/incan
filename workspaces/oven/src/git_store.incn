@@ -206,6 +206,18 @@ pub class GitStore:
         trace(f"git extracted {pin.repository} at {pin.commit} ({digest})")
         return Ok(digest)
 
+    @staticmethod
+    pub def admitted_copy(path: str) -> Result[bool, str]:
+        """Whether `path` lies in a copy of a local Loaf this store admitted, whose record names it."""
+        if f"/{LOCAL}/" not in path:
+            return Ok(false)
+        match GitStore.existing()?:
+            None => return Ok(false)
+            Some(store) =>
+                match store.local_source_root(path):
+                    None => return Ok(false)
+                    Some(copy) => return Ok(store.record_at(local_record(copy))? is not None)
+
     pub def admitted(self, directory: str, digest: str) -> Result[Option[Path], str]:
         """Return the copy for this origin and digest when its immutable admission is present."""
         copy = self.local_generation(directory, digest).joinpath(LOCAL_SOURCE)

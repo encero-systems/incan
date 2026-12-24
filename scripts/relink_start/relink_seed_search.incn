@@ -18,6 +18,11 @@ from std.toml import TomlError, TomlValue
 
 pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
 const PLATFORM_PROJECT: str = "loaves/platform"
+# The source that names the unit record Oven writes, the declaration there that names it, and the prefix every
+# generation of that record's name has.
+pub const UNIT_RECORD_SOURCE: str = "loaves/compiler/internal_models_native/src/unit_document.rs"
+const UNIT_RECORD_DECLARATION: str = "UNIT_RECORD_PROFILE: &str = \""
+const UNIT_RECORD_PREFIX: str = "incan.compiler-unit/"
 
 
 pub trait SeedSourceRules:
@@ -53,13 +58,19 @@ pub def select_seed_source[Rules with SeedSourceRules](
     1. Honor an explicit commit, including for a same-version relink.
     2. Check whether the installed Platform matches the checkout's helper inputs.
     3. When a seed helper is needed, find the nearest ancestor that matches the installed source evidence.
+
+    The helper writes the units the installed compiler reads, so a helper from sources whose unit record is not the
+    one that compiler states is never selected: a compiler from before unit records takes its helper from an ancestor
+    from before them too.
     """
     # 1. An explicit commit has the same authority as a release's --seed-source.
     if explicit != "":
         return bindings.commit(repo, explicit, SEED_SOURCE_OPTION)
     # 2. Rust producer proofs alone cannot identify changes to the helper's Incan Platform bindings.
     toolchain = helper_home.joinpath(bindings.generation(helper_home.0)?)
-    live_helper = not rebuild_native and (previous == "" or previous == candidate)
+    installed_record = installed_unit_record(toolchain)?
+    same_record = source_unit_record(read_optional(repo.joinpath(UNIT_RECORD_SOURCE))?) == installed_record
+    live_helper = same_record and not rebuild_native and (previous == "" or previous == candidate)
     mut authored: list[NativeSourceProof] = []
     match installed_platform_proof(toolchain.joinpath("platform"), bindings)?:
         Some(proof) =>
@@ -74,7 +85,7 @@ pub def select_seed_source[Rules with SeedSourceRules](
                 return Ok("")
     # 3. Match the shipped Platform alongside the native providers that the helper will link.
     proofs = installed_proofs(repo, toolchain, bindings)? + authored
-    match matching_ancestor(repo, previous, candidate, proofs, bindings)?:
+    match matching_ancestor(repo, previous, candidate, proofs, installed_record, bindings)?:
         Some(commit) => return Ok(commit)
         None =>
             sought = ", ".join([f"{proof.crate_name} ({proof.digest})" for proof in proofs])
@@ -188,11 +199,11 @@ pub def manifest_field(text: Borrowed[str], field: Borrowed[str]) -> Result[str,
 
 
 def matching_ancestor[Rules with SeedSourceRules](
-    repo: Path, previous: str, candidate: str, proofs: list[NativeSourceProof], bindings: Rules,
+    repo: Path, previous: str, candidate: str, proofs: list[NativeSourceProof], unit_record: str, bindings: Rules,
 ) -> Result[Option[str], str]:
     """Try HEAD before opening the Git ancestry stream for the nearest remaining candidate."""
     head = git_text(repo, ["rev-parse", "HEAD"])?.strip()
-    mut seen = SourceProofs()
+    mut seen = SourceProofs(unit_record=unit_record)
     match seen.check(repo, head, previous, candidate, proofs, bindings)?:
         ProofState.Matched => return Ok(Some(head))
         ProofState.Cutoff => return Ok(None)
@@ -223,8 +234,26 @@ class SourceProofs:
 
     states: Dict[str, ProofState] = {}
     producers: Dict[str, bool] = {}
+    # The unit record the installed compiler reads; a matching commit's Oven writes the same one.
+    pub unit_record: str = ""
 
     pub def check[Rules with SeedSourceRules](
+        mut self, repo: Path, commit: str, previous: str, candidate: str, proofs: list[NativeSourceProof],
+        bindings: Rules,
+    ) -> Result[ProofState, str]:
+        """
+        Check the version boundary and the commit's native sources, then its unit record: the native state is shared by
+        commits on either side of a unit record change, so a commit whose Oven writes another record is passed over.
+        """
+        outcome = self.native_state(repo, commit, previous, candidate, proofs, bindings)?
+        match outcome:
+            ProofState.Matched =>
+                if commit_unit_record(repo, commit) != self.unit_record:
+                    return Ok(ProofState.Continue)
+            _ => pass
+        return Ok(outcome)
+
+    def native_state[Rules with SeedSourceRules](
         mut self, repo: Path, commit: str, previous: str, candidate: str, proofs: list[NativeSourceProof],
         bindings: Rules,
     ) -> Result[ProofState, str]:
@@ -302,6 +331,46 @@ def wait_for_ancestor[Rules with SeedSourceRules](
                     queue.append(parent)
                     queued.add(parent)
     return Ok(None)
+
+
+pub def installed_unit_record(toolchain: Path) -> Result[str, str]:
+    """
+    The unit record the installed compiler states it reads, or empty for a compiler from before unit records, which
+    states a field-named schema or none.
+    """
+    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+    match manifest.get("unit_descriptor_schema"):
+        Some(value) =>
+            stated = json_result(value.expect_str())?
+            if stated.startswith(UNIT_RECORD_PREFIX):
+                return Ok(stated)
+            return Ok("")
+        None => return Ok("")
+
+
+pub def source_unit_record(text: str) -> str:
+    """
+    The unit record a source of `UNIT_RECORD_SOURCE` declares, or empty for sources from before unit records: those
+    declare none, though they may spell a typed document's model names, which no compiler states.
+    """
+    parts = text.split(UNIT_RECORD_DECLARATION)
+    if len(parts) < 2:
+        return ""
+    return parts[1].split("\"")[0]
+
+
+def commit_unit_record(repo: Path, commit: str) -> str:
+    """The unit record the Oven of `commit` writes; empty where the commit has no unit record source."""
+    match git_text(repo, ["show", f"{commit}:{UNIT_RECORD_SOURCE}"]):
+        Ok(text) => return source_unit_record(text)
+        Err(_) => return ""
+
+
+def read_optional(path: Path) -> Result[str, str]:
+    """A UTF-8 source, or empty when there is none."""
+    if not path.is_file():
+        return Ok("")
+    return read(path)
 
 
 def commit_trees(repo: Path, commit: str, proofs: list[NativeSourceProof]) -> Result[list[str], str]:

@@ -572,7 +572,7 @@ def verify_published_installation(scratch: Path, original: Path) -> Result[None,
             assert pin.directory == fingerprint_page(b"pages") + ":0:128:" + fingerprint_page(b"page")
     assert installed.worker_protocol_crumb
     assert installed.unit_descriptor_crumb
-    assert installed.unit_descriptor_schema == unit_schema() and installed.typed_unit_descriptions()
+    assert installed.unit_descriptor_schema == unit_schema() and installed.require_unit_records().is_ok()
     assert installed.captured_source_checks
     assert installed.compiler_record_export_crumb
     assert installed.checked_body_counts_crumb

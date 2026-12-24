@@ -100,7 +100,7 @@ fn describe_program(root: &Path) -> Result<(PathBuf, Vec<String>), Box<dyn std::
         .ok_or("the program has no installed standard Loaf")?
         .to_string_lossy()
         .into_owned();
-    let unit = root.join("program.unit.json");
+    let unit = root.join("program.unit.comic");
     fs::write(&unit, description)?;
     let bakery = root.join("bakery");
     fs::create_dir(&bakery)?;

@@ -13,6 +13,7 @@ from std.json import JsonValue
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import encode_graph_row
+from pub::internal_models.unit_document import encode_unit_document
 from codegen import DARWIN_UUID_SALT, SOURCE_PREFIX, TOOLCHAIN_PREFIX, native_arguments, native_executable_arguments
 from files import json_text, read_json
 from json_fields import required_text
@@ -224,7 +225,7 @@ pub def open_caller_key(base: Key) -> Result[Key, str]:
 
 pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
     """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
-    return fingerprint([json_text(unit.to_json())?])
+    return fingerprint([hexlify(sha256.digest(encode_unit_document(unit.record())?))])
 
 
 pub def unit_key_and_reach(

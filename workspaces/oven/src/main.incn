@@ -1022,7 +1022,7 @@ def print_description(options: Options) -> None:
 
     1. Options that only a run or build understands are refused (exit 2).
     2. The unit is described against the toolchain (exit 1 when it cannot be).
-    3. The description is printed as JSON (exit 1 when it cannot be encoded).
+    3. The description is printed as the unit record's COMIC text (exit 1 when it cannot be encoded).
     """
     # 1. Options that only a run or build understands are refused with the usage exit status.
     if options.executable:
@@ -1036,10 +1036,10 @@ def print_description(options: Options) -> None:
             if unit.trust_stop != "":
                 mut err = stderr()
                 _ = err.write_all(RustString.from(unit.trust_stop + "\n").into_bytes())
-            # 3. The description is printed as JSON, or ends the command with status 1 when it cannot be encoded.
-            match unit.to_json().to_pretty_json():
-                Err(error) => fail(f"oven describe-unit: {error.message()}", 1)
-                Ok(text) => println(text)
+            # 3. The record's text is printed as the compiler reads it back, or the command ends with status 1 when it
+            #    cannot be encoded or written.
+            if let Err(reason) = unit.print_text():
+                fail(f"oven describe-unit: {reason}", 1)
 
 
 def print_executable(options: Options) -> None:

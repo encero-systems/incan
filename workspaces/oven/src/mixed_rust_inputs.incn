@@ -43,8 +43,8 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
         if key.refusal != "" or not stamp.is_file() or read(stamp)? != key.digest:
             private = scratch_directory()?
             pending = private.path().joinpath("inputs.d")
-            description = descriptor_path(private.path(), "mixed", toolchain.typed_unit_descriptions())
-            publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+            description = descriptor_path(private.path(), "mixed")
+            publish_unit_document(description, unit, Some(toolchain))?
             reads = unit_compiler_reads(unit, toolchain, description)?
             _ = discover(
                 project, private.path(), arguments, environment, false, toolchain, selected.source_root,
