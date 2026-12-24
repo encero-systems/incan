@@ -18,6 +18,7 @@ pub mod directory;
 pub mod environment_names;
 pub mod errors;
 pub mod file;
+pub mod file_mode;
 pub mod file_status;
 pub mod frozen;
 mod image_load;
