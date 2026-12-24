@@ -45,6 +45,8 @@ pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTyp
 pub mod __private {
     #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
     pub use crate::image_load::main_executable_load_bias;
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    pub use crate::image_load::{main_executable_base, main_executable_headers};
     #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     pub use crate::image_load::{main_executable_load_commands, main_executable_mapped_segment, main_executable_slide};
     pub use tokio;
