@@ -15,6 +15,7 @@ pub mod channel;
 pub mod collections;
 pub mod crumb;
 pub mod directory;
+pub mod environment_names;
 pub mod errors;
 pub mod file;
 pub mod file_status;

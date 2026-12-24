@@ -24,7 +24,6 @@ pub use access_checks::access_checks_bypassed;
 #[cfg(windows)]
 pub use detached_process::end_children_with_this_process;
 pub use detached_process::spawn_detached;
-pub use environment_names::{environment_name_key, same_environment_name};
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
@@ -63,7 +62,6 @@ pub use compiler_containment::{
 mod access_checks;
 mod compiler_containment;
 mod detached_process;
-mod environment_names;
 mod filesystem_volume;
 #[cfg(test)]
 mod local_sockets_tests;
