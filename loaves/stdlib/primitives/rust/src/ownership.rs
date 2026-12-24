@@ -175,6 +175,27 @@ mod tests {
         Ok(())
     }
 
+    /// A path longer than Windows takes in its short form works as it does for the standard library's file calls.
+    #[test]
+    fn a_long_path_is_judged_like_a_short_one() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let folder = root.path().join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&folder)?;
+        let name = folder.to_str().ok_or("the folder's name is not Unicode")?;
+        restrict_to_owner(name)?;
+        assert!(only_owner_reaches(name)?);
+
+        let path = folder.join("note");
+        let name = path.to_str().ok_or("the file's name is not Unicode")?;
+        assert!(only_owner_opens(&create_private(name)?)?);
+        assert!(only_owner_reaches(name)?);
+        assert_eq!(
+            path_owner(name)?,
+            path_owner(root.path().to_str().ok_or("not Unicode")?)?
+        );
+        Ok(())
+    }
+
     /// Let everyone read the folder.
     #[cfg(unix)]
     fn open_to_others(folder: &str) -> Result<(), Box<dyn std::error::Error>> {

@@ -28,6 +28,8 @@ const READ_WRITE: u32 = 0xC000_0000;
 const SHARED: u32 = 0x7;
 /// `CREATE_NEW`: a name in use is refused.
 const CREATE_NEW: u32 = 1;
+/// The longest path, its closing zero included, that every call takes without the long form.
+const SHORT_PATH: usize = 248;
 /// The one version of the security text format.
 const TEXT_REVISION: u32 = 1;
 
@@ -150,6 +152,23 @@ fn wide(text: &str) -> io::Result<Vec<u16>> {
     Ok(text.encode_utf16().chain([0]).collect())
 }
 
+/// A path as a call takes it. One that is too long for the short form gets the long one, as the standard library does
+/// for its own calls.
+fn wide_path(path: &str) -> io::Result<Vec<u16>> {
+    let short = wide(path)?;
+    if short.len() <= SHORT_PATH || path.starts_with(r"\\?\") {
+        return Ok(short);
+    }
+    let full = std::path::absolute(path)?;
+    let full = full
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a path is not Unicode"))?;
+    match full.strip_prefix(r"\\") {
+        Some(share) => wide(&format!(r"\\?\UNC\{share}")),
+        None => wide(&format!(r"\\?\{full}")),
+    }
+}
+
 /// Take the zero-ended text a call allocated.
 fn taken(text: *mut u16) -> String {
     let owned = Allocated(text.cast());
@@ -198,7 +217,7 @@ fn account(process: RawHandle, class: u32) -> io::Result<String> {
 
 /// The security of a file or folder: its descriptor, which owns the memory.
 fn security(path: &str, parts: u32) -> io::Result<Allocated> {
-    let name = wide(path)?;
+    let name = wide_path(path)?;
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: the name is zero-ended, the unused outputs may be null, and the descriptor is one writable pointer.
     check_code(unsafe {
@@ -283,7 +302,7 @@ pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
     if present == 0 || access.is_null() {
         return Err(io::Error::other("Windows made no access list"));
     }
-    let name = wide(path)?;
+    let name = wide_path(path)?;
     // SAFETY: the name is zero-ended, and owner and list lie inside the descriptor, which lives for the call.
     check_code(unsafe {
         SetNamedSecurityInfoW(
@@ -308,7 +327,7 @@ pub(super) fn create_private(path: &str) -> io::Result<File> {
         descriptor: descriptor.0,
         inherit: 0,
     };
-    let name = wide(path)?;
+    let name = wide_path(path)?;
     // SAFETY: the name is zero-ended, and the security and its descriptor live for the call.
     let handle = unsafe {
         CreateFileW(
