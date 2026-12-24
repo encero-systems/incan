@@ -30,6 +30,7 @@ pub mod mapping;
 pub mod num;
 pub mod ownership;
 mod positions;
+pub mod program_files;
 pub mod race;
 pub mod reflection;
 pub mod runtime;
