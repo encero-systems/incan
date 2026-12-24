@@ -10,6 +10,10 @@ use std::time::Duration;
 
 /// Create a process whose first thread waits to be resumed.
 const CREATE_SUSPENDED: u32 = 0x4;
+/// `JobObjectExtendedLimitInformation`: the kind of information that [`JobLimits`] is.
+const JOB_EXTENDED_LIMITS: i32 = 9;
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+const JOB_KILL_ON_CLOSE: u32 = 0x2000;
 /// Select the threads of every process for a snapshot; Windows offers no narrower choice.
 const SNAPSHOT_THREADS: u32 = 0x4;
 /// The right to resume a thread.
@@ -39,6 +43,22 @@ struct ThreadEntry {
     flags: u32,
 }
 
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`: what a job limits, as its flags say.
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    process_time: i64,
+    job_time: i64,
+    flags: u32,
+    working_sets: [usize; 2],
+    active_processes: u32,
+    affinity: usize,
+    priority: u32,
+    scheduling: u32,
+    transfers: [u64; 6],
+    memory: [usize; 4],
+}
+
 /// `WSAPOLLFD`: one socket to wait on.
 #[repr(C)]
 struct PollSocket {
@@ -51,6 +71,8 @@ struct PollSocket {
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+    fn SetInformationJobObject(job: RawHandle, class: i32, information: *const c_void, size: u32) -> i32;
+    fn GetCurrentProcess() -> RawHandle;
     fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
     fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
@@ -72,7 +94,7 @@ pub(crate) struct Job(OwnedHandle);
 
 impl Job {
     /// Create an empty, unnamed job that only this handle reaches.
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: null attributes and a null name select the defaults.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
@@ -80,6 +102,38 @@ impl Job {
         }
         // SAFETY: the call returned a new handle that nothing else owns.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(job) }))
+    }
+
+    /// Let the system end every process in the job when the last handle to it closes, also because its holder ended.
+    pub(crate) fn end_with_its_handle(&self) -> io::Result<()> {
+        // All limits but this one stay unset, and zero means unset.
+        let limits = JobLimits {
+            flags: JOB_KILL_ON_CLOSE,
+            ..JobLimits::default()
+        };
+        let size = u32::try_from(size_of::<JobLimits>()).map_err(io::Error::other)?;
+        // SAFETY: the job handle is owned and open, and `limits` is a whole record of the size given.
+        let set = unsafe {
+            SetInformationJobObject(
+                self.0.as_raw_handle(),
+                JOB_EXTENDED_LIMITS,
+                (&raw const limits).cast(),
+                size,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Put the calling process in the job, and with it everything it starts from now on.
+    pub(crate) fn hold_this_process(&self) -> io::Result<()> {
+        // SAFETY: the job handle is owned and open, and the other names this process without being a real handle.
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), GetCurrentProcess()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// End every process in the job with [`KILL_EXIT_CODE`]; a job with no process left is not an error.

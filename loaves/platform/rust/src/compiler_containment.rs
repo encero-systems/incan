@@ -120,6 +120,9 @@ pub struct CompilerPipe {
     child: Child,
     request: ChildStdin,
     response: BufReader<ChildStdout>,
+    /// Holds a relaxed compiler and what it starts, and ends them when it is dropped or this process ends.
+    #[cfg(windows)]
+    job: Option<crate::windows_host::Job>,
 }
 
 impl CompilerPipe {
@@ -135,8 +138,24 @@ impl CompilerPipe {
     }
 
     /// Start one explicitly relaxed request, using the same pipe and no containment claim.
+    #[cfg(not(windows))]
     pub fn relaxed(command: &mut Command) -> io::Result<Self> {
         Self::connect(spawn_piped(command)?)
+    }
+
+    /// Start one explicitly relaxed request, using the same pipe and no containment claim. A job holds the compiler and
+    /// what it starts, so its linker ends with it.
+    #[cfg(windows)]
+    pub fn relaxed(command: &mut Command) -> io::Result<Self> {
+        let command = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (child, job) = crate::windows_host::spawn_in_job(command)?;
+        job.end_with_its_handle()?;
+        let mut compiler = Self::connect(child)?;
+        compiler.job = Some(job);
+        Ok(compiler)
     }
 
     /// Keep ownership of the child in the service that selected its grant.
@@ -153,6 +172,8 @@ impl CompilerPipe {
             child,
             request,
             response: BufReader::new(response),
+            #[cfg(windows)]
+            job: None,
         };
         if compiler.reply()? != "incan.rustc-handoff-worker/1" {
             return Err(io::Error::other("unrecognized compiler handoff worker"));
@@ -198,6 +219,7 @@ impl Drop for CompilerPipe {
 }
 
 /// The request pipe and response streams are the only channels a persistent compiler inherits.
+#[cfg(not(windows))]
 fn spawn_piped(command: &mut Command) -> io::Result<Child> {
     command
         .stdin(Stdio::piped())
@@ -379,6 +401,33 @@ mod tests {
         let pool = std::fs::File::open(&program)?;
         let shared = contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], vec![], &pool, 1).err();
         assert_eq!(shared.map(|error| error.kind()), Some(ErrorKind::Unsupported));
+        Ok(())
+    }
+
+    /// Dropping a relaxed compiler ends the program it started, also when the compiler had ended before it.
+    #[cfg(windows)]
+    #[test]
+    fn a_relaxed_compiler_takes_its_linker_with_it() -> Result<(), Box<dyn std::error::Error>> {
+        let mark = (100_000 + std::process::id()).to_string();
+        let runs = || -> std::io::Result<bool> {
+            let listed = crate::process_arguments()?;
+            Ok(listed.iter().any(|(_, arguments)| arguments.last() == Some(&mark)))
+        };
+        for after in ["rem", "exit"] {
+            let start = if after == "exit" { "start /b " } else { "" };
+            let script = format!("echo incan.rustc-handoff-worker/1& {start}ping -n 30 127.0.0.1 -w {mark}& {after}");
+            let compiler = CompilerPipe::relaxed(Command::new("cmd").args(["/d", "/c", &script]))?;
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !runs()? && std::time::Instant::now() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(runs()?, "{script}");
+            drop(compiler);
+            while runs()? && std::time::Instant::now() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!runs()?, "{script}");
+        }
         Ok(())
     }
 }
