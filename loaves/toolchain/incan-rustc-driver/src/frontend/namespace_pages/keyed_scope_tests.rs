@@ -1,6 +1,6 @@
 //! A keyed namespace page is offered by what the request carries, never by an error turned into absence.
 
-use super::{NamespacePages, SCOPE_SNAPSHOT, names_executable_scopes, read_legacy_namespace};
+use super::{NamespacePages, SCOPE_SNAPSHOT, read_legacy_namespace, reads_through_snapshot};
 use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
 use incan_frontend::typechecker::executable_frames::{ExecutableScopeRecords, encode_graph_executable_namespace};
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
@@ -8,8 +8,10 @@ use internal_models_native::checker_records::{decode_owned_namespace_view, encod
 
 /// A function whose body names a nominal type, so its stored namespace names an executable scope.
 const SCOPED: &str = "class Counter:\n    pub value: int\n\ndef total() -> int:\n    return Counter(value=2).value\n";
-/// A function whose body names no nominal type.
+/// A function whose body names no nominal type: it names no scope, but its declaration is a body item.
 const PLAIN: &str = "def total() -> int:\n    return 2\n";
+/// A module that declares nothing, so its directory names neither a scope nor an item.
+const EMPTY: &str = "\"\"\"Nothing declared.\"\"\"\n";
 const FILE: &str = "lease.incn";
 
 /// Check one source and store its namespace the way the graph route publishes it.
@@ -39,7 +41,7 @@ fn keyed_page(source: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let graph = internal_models::GraphNamespaceValue {
         module: FILE.into(),
         interface: vec![1],
-        body_ir: encode_graph_executable_namespace(FILE, &mut module, &scopes.digests, &scopes.slots)?,
+        body_ir: encode_graph_executable_namespace(FILE, &mut module, &scopes.digests, &scopes.slots)?.directory,
         lowering_inputs: Vec::new(),
         package_roots: Vec::new(),
         call_reads: Vec::new(),
@@ -59,43 +61,43 @@ fn request_with(page: &[u8]) -> Result<tempfile::TempDir, Box<dyn std::error::Er
     Ok(request)
 }
 
-/// The scope directory is read without restoring the body: a scoped namespace names a scope, a plain one none.
+/// The scope and item directories are read without restoring the body: a namespace with a declaration names an item,
+/// and one whose body names a nominal type also a scope; a module that declares nothing names neither.
 #[test]
-fn a_stored_namespace_says_whether_it_names_an_executable_scope() -> Result<(), Box<dyn std::error::Error>> {
-    for (source, expected) in [(SCOPED, true), (PLAIN, false)] {
+fn a_stored_namespace_says_whether_it_reads_through_a_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    for (source, expected) in [(SCOPED, true), (PLAIN, true), (EMPTY, false)] {
         let page = keyed_page(source)?;
         let view = decode_owned_namespace_view(&page).map_err(|why| format!("{why:?}"))?;
-        assert_eq!(
-            names_executable_scopes(&view.body_ir).map_err(|why| format!("{why:?}"))?,
-            expected
-        );
+        let reads = reads_through_snapshot(&view.body_ir).map_err(|why| format!("{why:?}"))?;
+        assert_eq!(reads, expected, "{source}");
     }
     Ok(())
 }
 
-/// Without a snapshot in the request, a keyed page that names a scope is not offered. With a snapshot named, the same
-/// page goes on to admission and its faults surface as before; a page naming no scope is never held back.
+/// Without a snapshot in the request, a keyed page that names a scope or an item is not offered. With a snapshot
+/// named, the same page goes on to admission and its faults surface as before; a page that names neither is never held
+/// back.
 #[test]
-fn a_keyed_page_with_scopes_is_offered_only_to_a_request_that_carries_a_snapshot()
+fn a_keyed_page_with_scopes_or_items_is_offered_only_to_a_request_that_carries_a_snapshot()
 -> Result<(), Box<dyn std::error::Error>> {
     let pages = NamespacePages::default();
-    let scoped = request_with(&keyed_page(SCOPED)?)?;
-    let offered = read_legacy_namespace(&pages, scoped.path(), FILE).map_err(|why| format!("{why:?}"))?;
+    for source in [SCOPED, PLAIN] {
+        let request = request_with(&keyed_page(source)?)?;
+        let offered = read_legacy_namespace(&pages, request.path(), FILE).map_err(|why| format!("{why:?}"))?;
+        assert!(
+            offered.is_none(),
+            "a keyed page was offered to a request without a snapshot: {source}"
+        );
+        std::fs::write(request.path().join(SCOPE_SNAPSHOT), b"not a snapshot")?;
+        assert!(
+            read_legacy_namespace(&pages, request.path(), FILE).is_err(),
+            "a request that names a snapshot must reach admission, not be told the page is absent: {source}"
+        );
+    }
+    let empty = request_with(&keyed_page(EMPTY)?)?;
     assert!(
-        offered.is_none(),
-        "a scoped keyed page was offered to a request without a snapshot"
-    );
-
-    std::fs::write(scoped.path().join(SCOPE_SNAPSHOT), b"not a snapshot")?;
-    assert!(
-        read_legacy_namespace(&pages, scoped.path(), FILE).is_err(),
-        "a request that names a snapshot must reach admission, not be told the page is absent"
-    );
-
-    let plain = request_with(&keyed_page(PLAIN)?)?;
-    assert!(
-        read_legacy_namespace(&pages, plain.path(), FILE).is_err(),
-        "a keyed page naming no scope must reach admission without a snapshot"
+        read_legacy_namespace(&pages, empty.path(), FILE).is_err(),
+        "a keyed page naming neither a scope nor an item must reach admission without a snapshot"
     );
     Ok(())
 }

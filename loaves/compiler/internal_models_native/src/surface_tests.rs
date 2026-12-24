@@ -86,6 +86,7 @@ fn compiled_outputs_carry_every_reference_field() {
             reference_subject: "s".into(),
         }],
         scope_names: vec![],
+        admitted: None,
     };
     let fallback = CompiledBodyFallback {
         module: "m".into(),
@@ -125,12 +126,14 @@ fn compiled_outputs_carry_every_reference_field() {
         local: vec![],
         r#final: vec![],
         body_ir: vec![],
+        item: vec![],
     };
     let fields = GraphBodyFields {
         identity: body.identity,
         local: Default::default(),
         final_fields: Default::default(),
         body_ir: vec![],
+        item: vec![],
     };
     assert!(fields.local.rows.is_empty() && fields.local.reflections.is_empty());
 }

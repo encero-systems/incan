@@ -16,7 +16,6 @@ from rust::std::rc import Rc
 from pub::incan_platform.store import Snapshot
 from pub::internal_models.records import ReadWitness, encode_record_key
 from compiler_body_keys import body_key
-from compiler_body_projection import root
 from compiler_body_values import SelectedBodyRecord
 from compiler_graph_records import EditCutoff
 from compiler_publication_local_receipts import PublicationLocalReceipts
@@ -53,7 +52,7 @@ pub def select_retained_receipts(
     for record in retained:
         if len(record.body_ir) == 0:
             continue
-        local_key = body_key("local", origin, record.identity, "checked", root(record.local)?)
+        local_key = body_key("local", origin, record.identity, "checked", record.local_root)
         local = match receipts.hold_retained(prior, local_key, cutoff)?:
             Some(found) => found
             None => continue

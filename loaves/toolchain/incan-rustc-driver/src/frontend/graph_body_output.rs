@@ -67,6 +67,8 @@ pub(super) struct PendingBodyValue {
     pub(super) local: Vec<u8>,
     pub(super) final_value: Vec<u8>,
     body_ir: Vec<u8>,
+    /// The body item the owner row names, written in its module's item pack.
+    item: Option<Vec<u8>>,
     prepared_body_ir: Option<PreparedExecutableOwner>,
     dependency_reads: Vec<internal_models::CompiledBodyDependencyRead>,
     scope_names: Vec<String>,
@@ -96,6 +98,8 @@ struct PendingNamespaceValue {
     call_reads: Vec<internal_models::SettledCallRead>,
     call_contracts: Option<Vec<internal_models::SettledCallContract>>,
     body_ir: Vec<u8>,
+    /// The namespace's executable items in its directory's order, written as one pack beside the rows.
+    executable_items: Vec<Vec<u8>>,
     executable_scopes: Vec<ExecutableScopeWitness>,
     preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     dependencies: Vec<String>,
@@ -435,6 +439,7 @@ impl GraphBodyOutput {
                 call_reads: Vec::new(),
                 call_contracts: None,
                 body_ir: Vec::new(),
+                executable_items: Vec::new(),
                 executable_scopes: Vec::new(),
                 preparation: None,
                 dependencies: dependencies.to_vec(),
@@ -659,7 +664,7 @@ impl GraphBodyOutput {
                         .and_then(|record| internal_models::checker_fields(&record))
                         .map_err(|error| format!("current checker output refused: {error:?}"))
                 };
-                let mut opened = open_graph_executable_owner(&value.body_ir)?;
+                let mut opened = open_graph_executable_owner(&value.body_ir)?.open(value.item.as_deref())?;
                 if let Some(digest) = opened.scope_digest {
                     let scope = self
                         .scope_values
@@ -801,6 +806,9 @@ impl GraphBodyOutput {
                     index += 1;
                     Ok::<_, String>(position)
                 };
+                for (module, items) in attach::item_packs(&mut self.namespaces, &mut self.values) {
+                    attach::write_item_pack(directory, &module, items)?;
+                }
                 for namespace in self.namespaces {
                     let (namespace, resident) = namespace.encode()?;
                     let suffix = internal_models::compiled_namespace_row_suffix(&namespace.module);
@@ -822,6 +830,7 @@ impl GraphBodyOutput {
                             body_ir: value.body_ir,
                             dependency_reads: value.dependency_reads,
                             scope_names: value.scope_names,
+                            admitted: None,
                         })),
                         &suffix,
                     )?;
@@ -1015,6 +1024,7 @@ pub(super) fn encoded_body_value(
         local,
         final_value,
         body_ir: Vec::new(),
+        item: None,
         prepared_body_ir: None,
         dependency_reads,
         scope_names: Vec::new(),

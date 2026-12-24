@@ -423,7 +423,8 @@ impl NamespacePages {
         scopes: &mut Vec<ExecutableScopeWitness>,
     ) -> Result<BodyIrModule, RecordAdapterFault> {
         scopes.clear();
-        restore_graph_executable_namespace(value, source, |digest| {
+        let items = |addresses: &[_]| self.scope_access.items(source, addresses).map_err(String::from);
+        restore_graph_executable_namespace(value, source, items, |digest| {
             let witness = self.scope_access.resolve_witness(source, digest)?;
             let bindings = Arc::clone(&witness.bindings);
             scopes.push(witness);
@@ -833,9 +834,10 @@ fn namespace_codec_error(error: internal_models::CodecFault) -> RecordAdapterFau
 /// Read a complete namespace offered on its keyed page: a namespace selected by a key alone, or one staged by an Oven
 /// that did not offer store references.
 ///
-/// Executable scopes are read only through the request's snapshot, which Oven stages on the graph route alone. A keyed
-/// page whose body names a scope is therefore not offered to a request that carries no snapshot, and its module is
-/// checked again. A snapshot the request does carry is read as on every other route, and refuses when it cannot be.
+/// Executable scopes and body items are read only through the request's snapshot, which Oven stages on the graph route
+/// alone. A keyed page whose body names a scope or an item is therefore not offered to a request that carries no
+/// snapshot, and its module is checked again. A snapshot the request does carry is read as on every other route, and
+/// refuses when it cannot be.
 fn read_legacy_namespace(
     pages: &NamespacePages,
     root: &Path,
@@ -857,7 +859,7 @@ fn read_legacy_namespace(
             snapshot.display()
         ))
     })?;
-    if !carries_snapshot && names_executable_scopes(&record.body_ir)? {
+    if !carries_snapshot && reads_through_snapshot(&record.body_ir)? {
         tracing::trace!(target: "incan::invocation", phase = "keyed_namespace_needs_scope_snapshot", module = source);
         return Ok(None);
     }
@@ -870,19 +872,25 @@ fn read_legacy_namespace(
 /// The file a request stages its executable scopes in; the scope reader opens the same name.
 const SCOPE_SNAPSHOT: &str = "reopen-snapshot.crumb";
 
-/// Whether a stored executable namespace names any scope, read from its digest directory without restoring its body.
-fn names_executable_scopes(body: &MappedView) -> Result<bool, RecordAdapterFault> {
+/// Whether a stored executable namespace names a scope or an item, which only a snapshot supplies. Its scope and item
+/// directories are read without restoring its body.
+fn reads_through_snapshot(body: &MappedView) -> Result<bool, RecordAdapterFault> {
     let reader = EXECUTABLE_NAMESPACE
         .as_ref()
         .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
-    let fields = internal_models_native::checked_projection_fields(reader, body, &[b"scopes".to_vec()])
-        .map_err(RecordAdapterFault::InvalidField)?;
+    let fields =
+        internal_models_native::checked_projection_fields(reader, body, &[b"scopes".to_vec(), b"items_".to_vec()])
+            .map_err(RecordAdapterFault::InvalidField)?;
+    use internal_models::NamespaceAtom;
+    // A scope directory is one page of digests, or the pages over them; a paged one names more than one scope.
     match fields.as_slice() {
-        [internal_models::NamespaceAtom::Items(digests)] => Ok(digests
-            .iter()
-            .any(|digest| !matches!(digest, internal_models::NamespaceAtom::Missing))),
+        [NamespaceAtom::Fields(scopes), NamespaceAtom::Items(items)] => Ok(!items.is_empty()
+            || scopes.iter().any(|field| match &field.value {
+                NamespaceAtom::Items(entries) => entries.iter().any(|digest| !matches!(digest, NamespaceAtom::Missing)),
+                _ => false,
+            })),
         _ => Err(RecordAdapterFault::InvalidField(
-            "executable namespace scope directory is not a list".into(),
+            "executable namespace scope or item directory is not a list".into(),
         )),
     }
 }

@@ -10,7 +10,7 @@ use incan_frontend::checker_records::{
 };
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_frontend::typechecker::executable_frames::{
-    NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations,
+    ExecutableItemAddress, NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations,
 };
 use incan_lowering::{PlanFrameSource, RecordedLayouts};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
@@ -95,11 +95,16 @@ impl SelectedPlanning {
     fn roster(&self) -> Result<&NamespacePlanRoster, NamespacePlanningError> {
         self.roster
             .get_or_init(|| {
+                let source = self.reference.key.identity.clone();
+                let scopes = Arc::clone(&self.scopes);
                 NamespacePlanRoster::open(
                     self.read()?
                         .declarations()
                         .map_err(NamespacePlanningError::Projection)?,
                     &self.reference.key.identity,
+                    Arc::new(move |addresses: &[ExecutableItemAddress]| {
+                        scopes.items(&source, addresses).map_err(String::from)
+                    }),
                 )
             })
             .as_ref()
@@ -173,7 +178,7 @@ impl SelectedPlanning {
             .get_or_init(|| roster.defaults().map_err(String::from))
             .as_ref()
             .map_err(Clone::clone)?;
-        rows.read(roster.bytes(), frame, slot, &self.reference.key.identity, rebindings)
+        rows.read(frame, slot, &self.reference.key.identity, rebindings)
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.

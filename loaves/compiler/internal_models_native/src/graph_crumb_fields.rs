@@ -239,9 +239,13 @@ pub fn graph_read_budget() -> Result<Budget, String> {
     graph_read_budget_at_depth(128)
 }
 
+/// The logical elements one stored write or admission may hold. It bounds one value against a corrupt record that
+/// would make a reader allocate or walk without end, never a module: a module is stored as one value per declaration.
+pub const GRAPH_OPERATION_ELEMENTS: i64 = 4_194_304;
+
 /// Share the graph byte and element limits with formats that need a different nesting bound.
 pub(crate) fn graph_read_budget_at_depth(depth: i64) -> Result<Budget, String> {
-    create_budget(MAX_GRAPH_RECORD_BYTES * 4, 4_194_304, depth).map_err(|error| crumb_message(&error))
+    create_budget(MAX_GRAPH_RECORD_BYTES * 4, GRAPH_OPERATION_ELEMENTS, depth).map_err(|error| crumb_message(&error))
 }
 
 /// Authenticate the sole dictionary schema before exposing any logical fields. The reference default maximum is

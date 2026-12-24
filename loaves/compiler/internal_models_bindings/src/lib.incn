@@ -12,7 +12,7 @@ pub from std.primitives.crumb.descriptions import Description, DescriptionMode
 pub from std.primitives.crumb.records import RowRecord
 pub from std.primitives.crumb.registrations import KindRegistry
 pub from std.primitives.crumb.row_reader import RowSet, read_rows
-pub from std.primitives.crumb.row_writer import write_encoded_rows, write_rows
+pub from std.primitives.crumb.row_writer import write_encoded_item, write_encoded_rows, write_rows
 pub from std.primitives.crumb.row_values import build_value, refusal, settle
 pub from std.primitives.crumb.types import AbsentPolicy
 pub from std.primitives.crumb.values import IntegerValue, MapEntry, Metadata, MetadataEntry, Value, ValueField
@@ -106,6 +106,11 @@ pub def view_bytes(view: MappedView) -> bytes:
 pub def view_request(view: MappedView, sealed: bool, strict: bool) -> RowRequest:
     """Start a native row request over the view's immutable backing without copying it."""
     return RowRequest.from_view(view.0, sealed, strict)
+
+
+pub def item_view(dictionary: Borrowed[RowAdmission], view: MappedView, bytes: int, elements: int, depth: int) -> RowAdmission:
+    """Admit one bare item over the view's immutable backing, under the dictionary `dictionary` admitted."""
+    return dictionary.item_view(view.0, bytes, elements, depth)
 
 
 pub def row_count(rows: RowSet) -> int:

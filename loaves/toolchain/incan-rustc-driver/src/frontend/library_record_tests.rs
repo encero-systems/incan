@@ -147,6 +147,7 @@ impl Library {
             fs::write(inputs.join(format!("{}.incnfunction", event.key)), event.product)?;
         }
         let mut selected = BTreeMap::new();
+        let mut items = BTreeMap::new();
         for entry in fs::read_dir(self.graph_output(name))? {
             let path = entry?.path();
             let numbered = path
@@ -158,11 +159,14 @@ impl Library {
             if let CompiledBodyOutput::Value(value) = decode_compiled_body_row(&fs::read(&path)?).map_err(unreadable)?
                 && value.module != changed
             {
+                // Oven stages the body item an owner frame names in the owner's page, as it does here.
+                let item = self.staged_item(name, &value.module, &value.body_ir, &mut items)?;
                 let page = GraphBodyValue {
                     identity: value.identity.clone(),
                     local: value.local,
                     r#final: value.r#final,
                     body_ir: value.body_ir,
+                    item,
                 };
                 selected.insert(
                     value.identity,
@@ -178,6 +182,39 @@ impl Library {
     }
 }
 
+impl Library {
+    /// The body item an owner frame names, read from its module's item pack in the compile's output; empty for an
+    /// inline body.
+    fn staged_item(
+        &self,
+        name: &str,
+        module: &str,
+        frame: &[u8],
+        packs: &mut BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    ) -> Result<Vec<u8>, Failure> {
+        let owner = incan_frontend::typechecker::executable_frames::open_graph_executable_owner(frame)
+            .map_err(|error| error.to_string())?;
+        let Some(address) = owner.named_item() else {
+            return Ok(Vec::new());
+        };
+        if !packs.contains_key(module) {
+            let path = self
+                .graph_output(name)
+                .join(internal_models::executable_item_pack_path(&module.to_owned()));
+            let pack = internal_models_native::executable_item_pack::split_executable_item_pack(&fs::read(path)?)?;
+            let items = pack
+                .into_iter()
+                .map(|item| (hex::encode(Sha256::digest(&item)), item))
+                .collect();
+            packs.insert(module.to_owned(), items);
+        }
+        Ok(packs[module]
+            .get(&address.digest)
+            .cloned()
+            .ok_or("the item pack lacks a named body item")?)
+    }
+}
+
 /// Name a record this test could not read or write.
 fn unreadable(fault: internal_models_native::checker_record_models::CodecFault) -> String {
     format!("unusable checked record: {fault:?}")
@@ -189,7 +226,8 @@ fn edited_source(addend: i64) -> String {
 }
 
 /// The whole library is checked and lowered once. After a one-line body edit, a compile given the unchanged owners'
-/// records checks one body and lowers one function.
+/// records checks one body and lowers one function. The records carry no graph snapshot, so the unchanged owners'
+/// bodies are reused with no request: their pages carry the items their frames name.
 #[test]
 fn a_body_edit_checks_and_lowers_only_its_module() -> Result<(), Failure> {
     let library = Library::create()?;

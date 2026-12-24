@@ -1,5 +1,6 @@
 """A warm test run after a library edit: which test modules a stored check serves, and which are checked again."""
 
+from rust::std::fs import remove_dir_all
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -67,6 +68,8 @@ model Steps:
     pub command: list[str]
     pub libraries: list[str]
     pub expected: list[int]
+    # Whether the keyed scope values are collected after the runs, once with the project and twice without it.
+    pub collect: bool = false
 
 
 pub def test_a_test_module_is_served_its_stored_check_across_plain_library_edits() -> Result[None, str]:
@@ -92,21 +95,35 @@ pub def test_a_test_module_is_served_its_stored_check_across_plain_library_edits
     ))
 
 
-pub def test_a_test_module_with_executable_scopes_is_checked_again_after_a_library_edit() -> Result[None, str]:
+pub def test_a_scoped_test_module_is_served_its_stored_check_after_a_library_edit() -> Result[None, str]:
     """
     `src/test_cells.incn` builds a `Box` of a `Cell` through `mid`, which reads `helpers`, so its stored check names
-    executable scopes. After a comment line is appended to `helpers`, the test module is served by its key alone, and
-    that request carries no scope snapshot: the module is checked again and the run passes; it is not refused. Once
-    keyed requests stage their scopes, the second count becomes 0.
+    executable scopes and body items. After a comment line is appended to `helpers`, the test module is served by its
+    key alone, with a snapshot of the scope view its values were staged in: it is not checked again, and the run
+    passes; it is not refused.
     """
+    return run_steps(scoped_steps([1, 0], collect=false))
+
+
+pub def test_keyed_test_scope_values_leave_with_the_namespaces_that_name_them() -> Result[None, str]:
+    """
+    The scope values a keyed test namespace staged stay while its project does. Once the project is gone, the first
+    collection removes them all and the second finds nothing left to keep or remove.
+    """
+    return run_steps(scoped_steps([1], collect=true))
+
+
+def scoped_steps(expected: list[int], collect: bool) -> Steps:
+    """The scoped project, tested once per expected count, the second time after a comment line in `helpers`."""
     library = SCOPED_HELPERS
-    return run_steps(Steps(
+    return Steps(
         manifest=PROGRAM,
         sources=[("src/mid.incn", SCOPED_MIDDLE), ("src/main.incn", SCOPED_MAIN), ("src/test_cells.incn", SCOPED_TEST)],
         command=["test", "src/test_cells.incn"],
-        libraries=[library, f"{library}# a comment after the last declaration\n"],
-        expected=[1, 1],
-    ))
+        libraries=[library, f"{library}# a comment after the last declaration\n"][:len(expected)],
+        expected=expected,
+        collect=collect,
+    )
 
 
 def run_steps(steps: Steps) -> Result[None, str]:
@@ -122,8 +139,10 @@ def run_steps(steps: Steps) -> Result[None, str]:
     write(root.joinpath("loaf.toml"), steps.manifest)?
     for path, text in steps.sources:
         write(root.joinpath(path), text)?
-    outcome = run_libraries(binary, root, store, observations, steps)
+    mut outcome = run_libraries(binary, root, store, observations, steps)
     stopped = stop_example_engine(binary, store)
+    if outcome.is_ok() and steps.collect:
+        outcome = collect_after_the_project(root, store)
     outcome?
     return stopped
 
@@ -157,3 +176,30 @@ def checks_of_the_test_module(observations: Path) -> Result[int, str]:
                 if "test_cells.incn\"" in line:
                     count += 1
     return Ok(count)
+
+
+def collect_after_the_project(root: Path, store: Path) -> Result[None, str]:
+    """Collect once with the project, then twice after it is removed; count the keyed scope values each time."""
+    kept, removed = collected_scopes(root.parent(), store)?
+    assert kept > 0 and removed == 0, f"collection with the project kept {kept} scope values and removed {removed}"
+    remove_dir_all(root.0).map_err((error) => f"cannot remove {root.0}: {error}")?
+    kept, removed = collected_scopes(root.parent(), store)?
+    assert kept == 0 and removed > 0, f"collection without the project kept {kept} scope values and removed {removed}"
+    kept, removed = collected_scopes(root.parent(), store)?
+    assert kept == 0 and removed == 0, f"a second collection kept {kept} scope values and removed {removed}"
+    return Ok(None)
+
+
+def collected_scopes(directory: Path, store: Path) -> Result[tuple[int, int], str]:
+    """Run `oven bakery gc` on the store and read the keyed scope values it kept and removed."""
+    collector = f"{get_or("INCAN_HOME", "")}/bin/oven"
+    ran = Command.new(collector).args(["bakery", "gc", "--keep-days", "0"]).current_dir(directory.0)
+        .env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+    stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
+    stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+    assert ran.status.success(), f"bakery gc: {stdout}{stderr}"
+    for line in stdout.split("\n"):
+        if line.startswith("kept ") and " keyed test scope values and removed " in line:
+            words = line.split(" ")
+            return Ok((int(words[1]), int(words[len(words) - 1])))
+    return Err(f"bakery gc reported no keyed test scope values: {stdout}")

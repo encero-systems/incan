@@ -1,0 +1,26 @@
+"""Where one namespace's executable items travel and are stored, each as its own value."""
+
+# One namespace's pack split into its item rows; each is admitted on its own when it is read.
+pub from rust::internal_models_native import split_executable_item_pack as executable_item_pack
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from records import RecordKey
+from executable_scope import complete_scope_digest
+
+pub const EXECUTABLE_ITEM_FAMILY: str = "executable-item"
+pub const EXECUTABLE_ITEM_DIRECTORY: str = "executable-items"
+# The identity profile of an executable item's record key.
+const EXECUTABLE_ITEM_PROFILE: str = "incan.executable-item/1"
+
+
+pub def executable_item_key(origin: Borrowed[str], module: Borrowed[str], digest: Borrowed[str]) -> Result[RecordKey, str]:
+    """Name an item by owning origin, source module and the digest of its complete bytes."""
+    if origin == "" or module == "" or not complete_scope_digest(digest):
+        return Err(f"invalid executable item authority: origin {origin}, module {module}, digest {digest}")
+    return Ok(RecordKey(family=EXECUTABLE_ITEM_FAMILY, identity_profile=EXECUTABLE_ITEM_PROFILE,
+        origin=origin.clone(), identity=module.clone(), facet=digest.clone(), context=""))
+
+
+pub def executable_item_pack_path(module: Borrowed[str]) -> str:
+    """The file, relative to the compiler output, that carries one namespace's items."""
+    return EXECUTABLE_ITEM_DIRECTORY + "/" + hexlify(sha256.digest(module.encode("utf-8"))) + ".pack"

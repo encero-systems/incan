@@ -297,7 +297,7 @@ fn default_graph_records(
             },
             body,
         )?;
-        let mut frame = open_graph_executable_owner(&encoded)?;
+        let mut frame = open_graph_executable_owner(&encoded.row)?.open(encoded.item.as_deref())?;
         if let Some(digest) = frame.scope_digest {
             frame.frame.body.named_type_identities = open_graph_executable_scope(
                 scopes.values.get(&digest).ok_or("missing scope")?,

@@ -29,7 +29,7 @@ pub def executable_owner(source: str, name: str, identity: str) -> Result[bytes,
     """Encode an empty executable body with the exact provenance the sidecar test supplies."""
     owner = node(b"\x76\x09\x34\x2d\xc4\x66", name)
     supplied = {
-        "source_body": empty_body(name, owner),
+        "source_body": NamespaceAtom.Present([empty_body(name, owner)]),
         "symbol": NamespaceAtom.Text(""),
         "coordinates": NamespaceAtom.Items([]),
         "owner": NamespaceAtom.Text(identity),
@@ -62,7 +62,11 @@ pub def executable_namespace(source: str) -> Result[bytes, str]:
         field(b"\xfa\xa7\xa4\xa5\x77\xc9", empty),
         field(b"\x29\xa7\x11\x63\xaa\x38", empty),
     ])
-    supplied = {"module": module, "scope_digests": empty, "scope_slots": empty, "source": NamespaceAtom.Text(source)}
+    # Oven reads only the directory's scopes and items; the stored form is the compiler's to check.
+    supplied = {
+        "module": module, "form": NamespaceAtom.Unsigned(0), "items": empty, "scope_digests": empty,
+        "scope_slots": empty, "source": NamespaceAtom.Text(source),
+    }
     return encode_executable_namespace_frame(described(executable_namespace_fields(), supplied)?)
 
 
