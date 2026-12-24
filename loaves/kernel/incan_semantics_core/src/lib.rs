@@ -38,6 +38,8 @@ pub mod emitted_symbol;
 pub mod executable_representation;
 mod facts;
 mod hir;
+/// Calls from hand-written Rust into Incan-lowered functions, whatever passing form the compiler chose.
+pub mod lowered_calls;
 pub mod namespace;
 /// Source-file position maps shared by checked publication and native compilation.
 pub mod native_positions;

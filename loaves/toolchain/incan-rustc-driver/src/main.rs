@@ -62,6 +62,7 @@ mod generic_loans;
 mod identity;
 mod library_exports;
 mod library_native_reuse;
+mod lowered_call_check;
 mod model_debug;
 mod model_emit;
 mod native_attributes;

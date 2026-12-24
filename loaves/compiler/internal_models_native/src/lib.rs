@@ -75,6 +75,8 @@ mod library_typed_row;
 pub mod library_vocabulary_facts;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod lowered_inputs;
+/// The call form into Incan-lowered functions, for hand-written Rust that reaches the kernel through this crate.
+pub use incan_semantics_core::{check_lowered_calls, incan_call};
 pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
