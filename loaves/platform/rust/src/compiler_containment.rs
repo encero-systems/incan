@@ -13,27 +13,16 @@ mod macos;
 mod program;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use job_pipe::create_job_pipe;
-use job_pipe::{ChildJobPipe, JobPipe};
+use job_pipe::{ChildJobPipe, JobPipe, create_job_pipe};
 pub use job_pipe::{contained_compiler_with_jobs, open_job_pool};
 pub use program::{ProgramContainment, contained_program};
 
-/// Hosts without descriptor-numbered pipes start no contained compiler, so they hand none a job pipe.
+/// Hosts without descriptor-numbered pipes start no contained compiler, so they open no job pool.
 #[cfg(not(unix))]
 mod job_pipe {
     use std::fs::File;
     use std::io;
     use std::process::{Command, Output};
-
-    pub(super) struct JobPipe;
-
-    pub(super) struct ChildJobPipe;
-
-    impl JobPipe {
-        pub(super) fn child(&self) -> ChildJobPipe {
-            ChildJobPipe
-        }
-    }
 
     /// Refuse: this host has no job pool to open.
     pub fn open_job_pool(_path: &str) -> io::Result<File> {
@@ -218,6 +207,7 @@ fn spawn_piped(command: &mut Command) -> io::Result<Child> {
 }
 
 /// Physical filesystem objects authorized by the coordinator before the child starts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Grant {
     read: Vec<PathBuf>,
     directories: Vec<PathBuf>,
@@ -226,6 +216,23 @@ struct Grant {
     job_pipe: Option<JobPipe>,
 }
 
+/// A grant on a host without a containment: its paths are checked and nothing is kept, because no child starts under
+/// it.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct Grant;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Grant {
+    /// Refuse a grant that names a missing object, as a host with a containment does.
+    fn new(read: Vec<String>, directories: Vec<String>, write: Vec<String>, execute: Vec<String>) -> io::Result<Self> {
+        for paths in [read, directories, write, execute] {
+            canonical_paths(paths)?;
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Grant {
     /// Validate every selected filesystem object before either launcher can spawn the compiler.
     fn new(read: Vec<String>, directories: Vec<String>, write: Vec<String>, execute: Vec<String>) -> io::Result<Self> {
@@ -259,6 +266,7 @@ fn canonical_paths(paths: Vec<String>) -> io::Result<Vec<PathBuf>> {
 }
 
 /// The child's terminal belongs to the PID returned by this spawn, and all streams settle together.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn capture(command: &mut Command) -> io::Result<(u32, Output)> {
     let mut child = command
         .stdin(Stdio::null())
@@ -294,13 +302,10 @@ fn capture(command: &mut Command) -> io::Result<(u32, Output)> {
 /// The standard wait retries an interrupted call, so a failure means the compiler is no longer this process's child
 /// to wait for. When the system says so, the compiler has ended and only its exit status is lost; any other failure
 /// leaves its end unknown, which `end_unknown` recognizes so that nothing it held is handed to another process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ended(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     child.wait().map_err(|error| {
-        #[cfg(unix)]
-        let gone = error.raw_os_error() == Some(libc::ECHILD);
-        #[cfg(not(unix))]
-        let gone = false;
-        if gone {
+        if error.raw_os_error() == Some(libc::ECHILD) {
             io::Error::new(
                 error.kind(),
                 format!("compiler {} ended, but its exit status was lost: {error}", child.id()),
@@ -315,18 +320,22 @@ fn ended(child: &mut Child) -> io::Result<std::process::ExitStatus> {
 }
 
 /// A started compiler whose end could not be observed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 struct EndUnknown(String);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl std::fmt::Display for EndUnknown {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl std::error::Error for EndUnknown {}
 
 /// Whether `error` reports a compiler whose end is unknown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn end_unknown(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<EndUnknown>())
 }
@@ -342,3 +351,34 @@ fn start_error(error: io::Error, context: &str) -> io::Error {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod handover_tests;
+
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+mod tests {
+    use super::{CompilerPipe, contained_compiler, contained_compiler_with_jobs, open_job_pool};
+    use std::io::ErrorKind;
+    use std::process::Command;
+
+    /// Without a containment no compiler starts: every entry refuses as unsupported, and a missing grant path is still
+    /// named first.
+    #[test]
+    fn a_host_without_a_containment_starts_no_compiler() -> std::io::Result<()> {
+        let program = std::env::current_exe()?;
+        let itself = vec![program.to_string_lossy().into_owned()];
+        let mut command = Command::new(&program);
+        let start = |command: &mut Command, read| contained_compiler(command, read, vec![], vec![], itself.clone());
+        let refused = start(&mut command, vec![]).err().map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::Unsupported));
+        let missing = start(&mut command, vec!["no-such-grant-path".into()]).err();
+        assert_eq!(missing.map(|error| error.kind()), Some(ErrorKind::NotFound));
+        let governed = CompilerPipe::governed(&mut command, vec![], vec![], vec![], vec![]).err();
+        assert_eq!(governed.map(|error| error.kind()), Some(ErrorKind::Unsupported));
+        assert_eq!(
+            open_job_pool("pool").err().map(|error| error.kind()),
+            Some(ErrorKind::Unsupported)
+        );
+        let pool = std::fs::File::open(&program)?;
+        let shared = contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], vec![], &pool, 1).err();
+        assert_eq!(shared.map(|error| error.kind()), Some(ErrorKind::Unsupported));
+        Ok(())
+    }
+}
