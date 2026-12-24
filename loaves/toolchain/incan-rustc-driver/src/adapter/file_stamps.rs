@@ -28,7 +28,7 @@ pub(crate) fn file_name(status: &FileStatus) -> String {
 
 /// The file id as the driver's stamps spell it: the id alone, and `<id>+<high>` only where a Windows id has a high
 /// half.
-pub(super) fn file_id(status: &FileStatus) -> String {
+pub(crate) fn file_id(status: &FileStatus) -> String {
     let low = status.file_id.cast_unsigned();
     match status.file_id_high.cast_unsigned() {
         0 => low.to_string(),

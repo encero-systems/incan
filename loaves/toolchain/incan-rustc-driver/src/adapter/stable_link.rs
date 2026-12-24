@@ -22,8 +22,8 @@ mod windows_link_command;
 mod windows_replace;
 
 pub(crate) use completed_objects::{CompletedObject, CompletedObjects, LinkedObject, LinkedObjects, PreviousObject};
-use file_stamps::{file_id, newest_change, owner_only};
-pub(crate) use file_stamps::{file_identity, file_name, open_unfollowed};
+pub(crate) use file_stamps::{file_id, file_identity, file_name, open_unfollowed};
+use file_stamps::{newest_change, owner_only};
 
 /// Private argument through which the adapter supplies its already validated absolute native store.
 /// A governed link can use only the predecessor objects staged by Oven for this request.
