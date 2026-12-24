@@ -140,14 +140,18 @@ fn restriction_resolves_from_the_given_directory() -> Result<(), Box<dyn std::er
             .collect(),
     })?;
     let grant = checked_restriction(&declaration, &["path", "granted"], root.path());
-    let expected = ScopedGrant {
-        capability: identity,
-        scope: vec![ScopeConstraint {
-            dimension: "path".into(),
-            matcher: ScopeMatch::PathWithin(granted.canonicalize()?),
-        }],
+    assert_eq!(grant.capability, identity);
+    let [constraint] = grant.scope.as_slice() else {
+        return Err("the restriction has another scope than its one path".into());
     };
-    assert_eq!(grant, expected);
+    assert_eq!(constraint.dimension, "path");
+    // The scope keeps the physical spelling grants use, which on Windows has no verbatim prefix, so the folder is
+    // compared rather than its text.
+    let ScopeMatch::PathWithin(scope) = &constraint.matcher else {
+        return Err("the path scope is not a folder".into());
+    };
+    assert!(scope.is_absolute());
+    assert_eq!(scope.canonicalize()?, granted.canonicalize()?);
     assert_ne!(crate::directory::program_current_dir()?, root.path().canonicalize()?);
     Ok(())
 }

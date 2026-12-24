@@ -125,8 +125,7 @@ impl LaunchAuthority {
     /// layer, so a host ceiling still bounds it. A launch under a ceiling that does not admit reading and writing the
     /// folder is refused, so that its containment never holds the folder while its own checks refuse it.
     pub fn with_private_directory(&self, directory: &str) -> Result<Self, String> {
-        let physical = Path::new(directory)
-            .canonicalize()
+        let physical = incan_loaf_names::physical(Path::new(directory))
             .map_err(|error| format!("private launch directory {directory}: {error}"))?;
         let mut invocation = self.invocation.clone();
         for declaration in &self.private_folder {
@@ -312,7 +311,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("incan-launch-private-{}", std::process::id()));
         let private = root.join("1.tmp");
         std::fs::create_dir_all(&private)?;
-        let private = private.canonicalize()?;
+        let private = incan_loaf_names::physical(&private)?;
         let outcome = private_folder_decisions(&private, None);
         std::fs::remove_dir_all(&root)?;
         let (inside, beside, unchanged) = outcome?;
@@ -330,12 +329,12 @@ mod tests {
         let private = root.join("run").join("1.tmp");
         std::fs::create_dir_all(&private)?;
         std::fs::create_dir_all(root.join("other"))?;
-        let holder = root.canonicalize()?.to_string_lossy().into_owned();
+        let holder = incan_loaf_names::physical(&root)?.to_string_lossy().into_owned();
         let ceiling = (
             holder.clone(),
             vec!["host.fs.read:path=other".into(), "host.fs.write:path=other".into()],
         );
-        let outcome = private_folder_decisions(&private.canonicalize()?, Some(ceiling));
+        let outcome = private_folder_decisions(&incan_loaf_names::physical(&private)?, Some(ceiling));
         std::fs::remove_dir_all(&root)?;
         let refusal = outcome
             .err()
@@ -355,10 +354,10 @@ mod tests {
         let private = root.join("run").join("1.tmp");
         std::fs::create_dir_all(&private)?;
         let ceiling = (
-            root.canonicalize()?.to_string_lossy().into_owned(),
+            incan_loaf_names::physical(&root)?.to_string_lossy().into_owned(),
             vec!["host.fs.read:path=.".into(), "host.fs.write:path=.".into()],
         );
-        let outcome = private_folder_decisions(&private.canonicalize()?, Some(ceiling));
+        let outcome = private_folder_decisions(&incan_loaf_names::physical(&private)?, Some(ceiling));
         std::fs::remove_dir_all(&root)?;
         let (inside, beside, unchanged) = outcome?;
         assert_eq!(inside, [None, None]);

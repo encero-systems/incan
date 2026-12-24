@@ -1,9 +1,12 @@
 //! Resolved RFC 104 grants and task restrictions.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
+use incan_loaf_names::path_spelling::physical_spelling;
 use serde::{Deserialize, Serialize};
 
 use super::{AuthorityRequest, CanonicalSymbolId};
@@ -23,8 +26,11 @@ impl ScopeMatch {
         match self {
             Self::Exact(expected) => expected == value,
             Self::PathWithin(root) => {
-                let path = Path::new(value);
-                physical_path(root) && physical_path(path) && within(path, root, cfg!(windows))
+                let Some(path) = granted_spelling(value) else {
+                    return false;
+                };
+                let path = Path::new(path.as_ref());
+                physical_path(root) && physical_path(path) && within(path, root, same_name)
             }
         }
     }
@@ -38,9 +44,9 @@ impl ScopeMatch {
                 if !physical_path(left) || !physical_path(right) {
                     return None;
                 }
-                if within(left, right, cfg!(windows)) {
+                if within(left, right, same_name) {
                     Some(self)
-                } else if within(right, left, cfg!(windows)) {
+                } else if within(right, left, same_name) {
                     Some(other)
                 } else {
                     None
@@ -50,21 +56,60 @@ impl ScopeMatch {
     }
 }
 
-/// Whether `path` is `root` or lies below it, comparing whole components. With `ignore_case`, as on Windows, where
-/// file names are compared without case, two components that differ only in case are the same, so a folder spelled
-/// in another case is still within its own grant.
-fn within(path: &Path, root: &Path, ignore_case: bool) -> bool {
-    if !ignore_case {
-        return path.starts_with(root);
-    }
+/// Whether `path` is `root` or lies below it, comparing whole components with `same_name`, the host's rule for two
+/// names of one file.
+fn within(path: &Path, root: &Path, same_name: fn(&OsStr, &OsStr) -> bool) -> bool {
     let mut path = path.components();
     root.components().all(|root| {
-        path.next().is_some_and(|part| {
-            part == root
-                || part.as_os_str().to_string_lossy().to_lowercase()
-                    == root.as_os_str().to_string_lossy().to_lowercase()
-        })
+        path.next()
+            .is_some_and(|part| same_name(part.as_os_str(), root.as_os_str()))
     })
+}
+
+/// Whether two names are one file name on this host: where file names keep case, only equal names are.
+#[cfg(not(windows))]
+fn same_name(left: &OsStr, right: &OsStr) -> bool {
+    left == right
+}
+
+/// Whether two names are one file name on Windows, by the system's own uppercase table, one UTF-16 unit at a time, as
+/// its file systems compare names. Unicode's case rules join more names than that, the Kelvin sign and `k` among them,
+/// so a grant compared by them would also hold another folder. Names that cannot be compared are not the same.
+#[cfg(windows)]
+fn same_name(left: &OsStr, right: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    /// The result of `CompareStringOrdinal` for two equal texts.
+    const CSTR_EQUAL: i32 = 2;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringOrdinal(
+            left: *const u16,
+            left_length: i32,
+            right: *const u16,
+            right_length: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+
+    if left == right {
+        return true;
+    }
+    let left: Vec<u16> = left.encode_wide().collect();
+    let right: Vec<u16> = right.encode_wide().collect();
+    let (Ok(left_length), Ok(right_length)) = (i32::try_from(left.len()), i32::try_from(right.len())) else {
+        return false;
+    };
+    // SAFETY: each pointer is valid for the number of units passed with it; the call keeps neither.
+    let order = unsafe { CompareStringOrdinal(left.as_ptr(), left_length, right.as_ptr(), right_length, 1) };
+    order == CSTR_EQUAL
+}
+
+/// An operation's path in the spelling a grant's folder has: on Windows a resolved path carries the verbatim prefix,
+/// which a grant's folder does not. `None` for a path that only the prefix can name, which lies in no granted folder.
+fn granted_spelling(value: &str) -> Option<Cow<'_, str>> {
+    physical_spelling(value, MAIN_SEPARATOR).ok()
 }
 
 /// Refuse relative paths and unresolved parent components at the decision boundary.
@@ -250,20 +295,104 @@ impl AuthorityRestrictions {
 #[cfg(test)]
 mod tests {
     use super::within;
+    use std::ffi::OsStr;
     use std::path::Path;
 
     /// Where file names are compared without case, a path spelled in another case is within its root, and a sibling
     /// whose name only starts with the root's is not; where case counts, the root's own spelling is required.
     #[test]
     fn a_path_in_another_case_is_within_its_root_where_case_is_ignored() {
+        let ignoring: fn(&OsStr, &OsStr) -> bool = |left, right| left.eq_ignore_ascii_case(right);
+        let keeping: fn(&OsStr, &OsStr) -> bool = |left, right| left == right;
         let root = Path::new("/Data/Reports");
         for path in ["/Data/Reports", "/data/reports/2026.txt", "/DATA/REPORTS/q1"] {
-            assert!(within(Path::new(path), root, true), "{path}");
+            assert!(within(Path::new(path), root, ignoring), "{path}");
         }
         for path in ["/data/reports2/q1", "/data", "/other/reports"] {
-            assert!(!within(Path::new(path), root, true), "{path}");
+            assert!(!within(Path::new(path), root, ignoring), "{path}");
         }
-        assert!(within(Path::new("/Data/Reports/q1"), root, false));
-        assert!(!within(Path::new("/data/reports/q1"), root, false));
+        assert!(within(Path::new("/Data/Reports/q1"), root, keeping));
+        assert!(!within(Path::new("/data/reports/q1"), root, keeping));
+    }
+
+    /// A Windows grant holds its folder in any case and no folder Windows keeps apart from it: each pair of names is
+    /// decided as the file system decides it, by looking one up after creating the other.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_grant_joins_only_the_names_the_file_system_joins() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ScopeMatch, same_name};
+
+        let root = std::env::temp_dir().join(format!("incan-authority-names-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let pairs = [
+            ("k", "K", true),
+            ("\u{e9}", "\u{c9}", true),
+            ("\u{44f}", "\u{42f}", true),
+            ("k", "\u{212a}", false),
+            ("\u{df}", "\u{1e9e}", false),
+            ("\u{3c9}", "\u{2126}", false),
+            ("\u{e5}", "\u{212b}", false),
+        ];
+        let mut found = Vec::new();
+        for (index, (created, asked, _)) in pairs.iter().enumerate() {
+            let folder = root.join(index.to_string());
+            std::fs::create_dir_all(folder.join(created))?;
+            found.push(folder.join(asked).try_exists()?);
+        }
+        std::fs::remove_dir_all(&root)?;
+        for ((created, asked, same), found) in pairs.into_iter().zip(found) {
+            assert_eq!(found, same, "the file system on {created} and {asked}");
+            assert_eq!(
+                same_name(OsStr::new(created), OsStr::new(asked)),
+                same,
+                "{created} {asked}"
+            );
+            let grant = ScopeMatch::PathWithin(format!(r"C:\work\{created}").into());
+            assert_eq!(
+                grant.allows(&format!(r"C:\work\{asked}\file")),
+                same,
+                "{created} {asked}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A Windows grant holds an operation's path in the spelling the system resolves it to, with the verbatim prefix,
+    /// also where the folder's plain spelling is longer than 260 characters; it holds no path beside the folder, none
+    /// that climbs out of it, and none that only the prefix can name.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_grant_holds_the_resolved_spelling_of_its_paths() -> Result<(), Box<dyn std::error::Error>> {
+        use super::ScopeMatch;
+
+        let root = std::env::temp_dir().join(format!("incan-authority-spelling-{}", std::process::id()));
+        for folder in [root.join("granted"), root.join("x".repeat(200)).join("y".repeat(200))] {
+            let verbatim = |path: &Path| std::path::absolute(path).map(|path| format!(r"\\?\{}", path.display()));
+            std::fs::create_dir_all(verbatim(&folder)?)?;
+            std::fs::write(verbatim(&folder.join("file"))?, b"")?;
+            let grant = ScopeMatch::PathWithin(incan_loaf_names::physical(Path::new(&verbatim(&folder)?))?);
+            let resolved = Path::new(&verbatim(&folder.join("file"))?).canonicalize()?;
+            let resolved = resolved.to_str().ok_or("the folder has no text")?;
+            assert!(resolved.starts_with(r"\\?\"), "{resolved}");
+            assert!(grant.allows(resolved), "{resolved}");
+            for refused in [r"\..\other", r"\..\granted2\file", r"\nul", r"\file. "] {
+                let path = format!("{}{refused}", verbatim(&folder)?);
+                assert!(!grant.allows(&path), "{path}");
+            }
+        }
+        std::fs::remove_dir_all(format!(r"\\?\{}", root.display()))?;
+        Ok(())
+    }
+
+    /// Two different names that no Unicode text can spell stay different names.
+    #[cfg(windows)]
+    #[test]
+    fn two_names_without_a_text_are_not_one_name() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let (left, right) = (OsString::from_wide(&[0xD800]), OsString::from_wide(&[0xD801]));
+        assert!(super::same_name(&left, &left));
+        assert!(!super::same_name(&left, &right));
     }
 }
