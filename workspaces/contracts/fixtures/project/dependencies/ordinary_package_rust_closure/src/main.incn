@@ -1,0 +1,13 @@
+# behavior: An ordinary package locks Markdown, caseless comparison, Brotli, and both requested JSON features.
+# cli-commands:
+#   oven lock .
+# fresh-project:
+# expect-stdout:
+#   locked ordinary_package_rust_closure 0.1.0 (lowest)
+# expect-stderr:
+# expect-exit: 0
+
+
+def main() -> None:
+    """Provide the project entry point for the dependency lock contract."""
+    pass
