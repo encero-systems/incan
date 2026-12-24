@@ -29,6 +29,7 @@ use abandonment::Abandonment;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let arguments = crate::owner_scope::without_label(arguments);
     let startup = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::start_worker",
         launch_identity = arguments.get(1).map_or("", String::as_str),
@@ -189,4 +190,32 @@ fn resident_stores() -> Vec<(&'static str, usize, u64)> {
     stores.extend(incan_frontend::loaf_index::retained_inventory());
     stores.extend(incan_lowering::resident_products::resident_inventory());
     stores
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serve;
+
+    /// Why the worker does not start with these arguments. Their paths are relative, which is refused after the count.
+    fn refusal(arguments: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let arguments = arguments
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect::<Vec<_>>();
+        Ok(serve(&arguments).err().ok_or("the worker started")?.to_string())
+    }
+
+    /// The label of the owner's scope is accepted as the last argument and not counted; another one more is refused.
+    #[test]
+    fn the_owner_scope_is_not_one_of_the_worker_s_arguments() -> Result<(), Box<dyn std::error::Error>> {
+        const SCOPE: &str = "--owner-scope=my folder:7/a.lock";
+        let paths = "must be absolute";
+        assert!(refusal(&["socket", "7", "ready", "home"])?.contains(paths));
+        assert!(refusal(&["socket", "7", "ready", "home", SCOPE])?.contains(paths));
+        assert!(refusal(&["socket", "7", "ready", "home", "authority", SCOPE])?.contains(paths));
+        assert!(refusal(&["socket", "7", "ready", SCOPE])?.starts_with("usage: "));
+        assert!(refusal(&["socket", "7", "ready", "home", "authority", "--other=x"])?.starts_with("usage: "));
+        assert!(refusal(&["socket", "7", "ready", "home", "authority", SCOPE, SCOPE])?.starts_with("usage: "));
+        Ok(())
+    }
 }

@@ -82,6 +82,7 @@ mod native_timing;
 mod native_trait_bridges;
 mod open_methods;
 mod open_traits;
+mod owner_scope;
 mod panic_hooks;
 mod plan;
 mod program_entries;

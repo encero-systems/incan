@@ -211,3 +211,37 @@ fn a_handed_off_compile_sees_its_caller_leave() -> Result<(), Box<dyn std::error
     watch.join().map_err(|_| "the watch panicked")?;
     Ok(())
 }
+
+/// The label of the owner's scope is accepted as the hand-off worker's last argument, and is neither one of its two
+/// folders nor a link option.
+#[test]
+fn the_owner_scope_is_not_an_argument_of_the_handoff_worker() -> Result<(), Box<dyn std::error::Error>> {
+    const SCOPE: &str = "--owner-scope=my folder:7/a.lock";
+    let folder = tempfile::tempdir()?;
+    let exchange = folder.path().display().to_string();
+    let missing = folder.path().join("missing").display().to_string();
+    let refusal = |arguments: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let arguments = arguments
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect::<Vec<_>>();
+        let refused = crate::rustc_process::serve_worker(&arguments);
+        Ok(refused.err().ok_or("the worker started")?.to_string())
+    };
+    assert!(refusal(&[&exchange])?.starts_with("usage: "));
+    assert!(refusal(&[&exchange, SCOPE])?.starts_with("usage: "));
+    assert!(!refusal(&[&missing, "sysroot"])?.starts_with("usage: "));
+    assert!(!refusal(&[&missing, "sysroot", SCOPE])?.starts_with("usage: "));
+
+    let given = ["-Clink-arg=x".to_owned(), SCOPE.to_owned()];
+    assert_eq!(crate::owner_scope::without_label(&given), &given[..1]);
+    assert_eq!(crate::owner_scope::without_label(&given[..1]), &given[..1]);
+    for untouched in [
+        [SCOPE, "-Clink-arg=x"],
+        ["-Clink-arg=x", "-Clink-arg=--owner-scope=my folder:"],
+    ] {
+        let untouched = untouched.map(str::to_owned);
+        assert_eq!(crate::owner_scope::without_label(&untouched), &untouched);
+    }
+    Ok(())
+}

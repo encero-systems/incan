@@ -189,7 +189,7 @@ pub(crate) fn caller_pipe_closed(mut caller: impl std::io::Read) -> bool {
 pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, Write, stdin, stdout};
 
-    let [directory, sysroot, options @ ..] = arguments else {
+    let [directory, sysroot, options @ ..] = crate::owner_scope::without_label(arguments) else {
         return Err(
             "usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [--native-session=DIR] [LINK OPTIONS]"
                 .into(),
