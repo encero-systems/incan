@@ -5,7 +5,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path, path_within
 from files import make_directory
 from intake import read_project
 from lock_format import OvenLock, lock_text, published_lock, read_lock, read_lock_text
@@ -83,7 +83,7 @@ def checked_source(project: Path, relative: str) -> Result[Path, str]:
     """Resolve one selected member and refuse symlink or traversal escapes from the project boundary."""
     root = project.resolve().map_err((error) => f"{project.0}: {error.message()}")?
     source = project.joinpath(relative).resolve().map_err((error) => f"{project.0}/{relative}: {error.message()}")?
-    if source.0 != root.0 and not source.0.startswith(root.0 + "/"):
+    if not path_within(source.0, root.0):
         return Err(f"source-Loaf member `{relative}` leaves project {root.0}")
     if not source.is_file():
         return Err(f"source-Loaf member `{relative}` is not a regular file")
@@ -91,12 +91,9 @@ def checked_source(project: Path, relative: str) -> Result[Path, str]:
 
 
 def validate_member(relative: str) -> Result[None, str]:
-    """Admit only canonical forward-slash archive member names."""
-    if relative == "" or relative.startswith("/") or "\\" in relative:
+    """Admit only portable relative archive member names."""
+    if not is_portable_relative_path(relative):
         return Err(f"invalid source-Loaf member `{relative}`")
-    for part in relative.split("/"):
-        if names_no_entry(part):
-            return Err(f"invalid source-Loaf member `{relative}`")
     return Ok(None)
 
 

@@ -1,6 +1,7 @@
 //! Source module import resolution, source roots, and logical module paths.
 
 use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+use incan_loaf_names::{physical, physical_or_unresolved};
 use incan_semantics_core::source_modules::source_module_candidates;
 
 use super::{
@@ -170,13 +171,18 @@ pub fn resolve_source_module_import_probing(
     let can_use_root_import = !path.is_absolute && path.parent_levels == 0;
 
     let primary_base = primary_import_base_dir(base_dir, source_root, path);
-    if let Some(spelling) = parent_import_above_source_root(base_dir, source_root, path, &primary_base) {
-        return SourceModuleImportResolution::OutsideSourceRoot { spelling };
+    match parent_import_above_source_root(base_dir, source_root, path, &primary_base) {
+        Ok(Some(spelling)) => return SourceModuleImportResolution::OutsideSourceRoot { spelling },
+        Ok(None) => {}
+        Err(error) => return unaddressable_import(&error),
     }
-    if let Some(module_ref) =
-        resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, probes)
-    {
-        return classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import);
+    if let Some(found) = resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, probes) {
+        return match found {
+            Ok(module_ref) => {
+                classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import)
+            }
+            Err(error) => unaddressable_import(&error),
+        };
     }
 
     let mut bases = vec![primary_base.clone()];
@@ -185,8 +191,13 @@ pub fn resolve_source_module_import_probing(
         && let Some(root) = identity_root
         && root != primary_base
     {
-        if let Some(module_ref) = resolve_first_source_candidate(&root, Some(&root), &candidates, probes) {
-            return classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import);
+        if let Some(found) = resolve_first_source_candidate(&root, Some(&root), &candidates, probes) {
+            return match found {
+                Ok(module_ref) => {
+                    classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import)
+                }
+                Err(error) => unaddressable_import(&error),
+            };
         }
         bases.push(root);
     }
@@ -195,6 +206,13 @@ pub fn resolve_source_module_import_probing(
         return SourceModuleImportResolution::External;
     }
     SourceModuleImportResolution::Missing(missing_source_module(path, &bases))
+}
+
+/// The resolution of an import whose file Windows cannot address without the verbatim prefix.
+fn unaddressable_import(error: &std::io::Error) -> SourceModuleImportResolution {
+    SourceModuleImportResolution::Unaddressable {
+        message: error.to_string(),
+    }
 }
 
 /// Whether `import` is `import this`, which names the compiler's own Zen module rather than a source file when the
@@ -225,7 +243,10 @@ pub(super) fn missing_source_module(path: &ImportPath, bases: &[PathBuf]) -> Mis
             .then(|| standard_path.join("."));
     let mut module_files: Vec<PathBuf> = Vec::new();
     for base in bases {
-        let base = base.canonicalize().unwrap_or_else(|_| base.clone());
+        // A base Windows cannot address plainly names no file this message could show.
+        let Ok(base) = physical_or_unresolved(base) else {
+            continue;
+        };
         let module = path
             .segments
             .iter()
@@ -255,9 +276,7 @@ pub(super) fn classify_local_source_import(
 ) -> SourceModuleImportResolution {
     if current_source_file.is_some_and(|source_file| {
         source_file == module_ref.file_path
-            || source_file
-                .canonicalize()
-                .is_ok_and(|physical| physical == module_ref.physical_path)
+            || physical(source_file).is_ok_and(|resolved| resolved == module_ref.physical_path)
     }) {
         return SourceModuleImportResolution::SelfImport {
             module_ref,
@@ -300,6 +319,7 @@ pub fn resolve_import_path(base_dir: &Path, import: &ImportDecl) -> Option<PathB
         | SourceModuleImportResolution::Stdlib { .. }
         | SourceModuleImportResolution::Missing(_)
         | SourceModuleImportResolution::OutsideSourceRoot { .. }
+        | SourceModuleImportResolution::Unaddressable { .. }
         | SourceModuleImportResolution::External => None,
     }
 }
@@ -354,15 +374,17 @@ fn parent_import_above_source_root(
     source_root: Option<&Path>,
     path: &ImportPath,
     primary_base: &Path,
-) -> Option<String> {
-    let root = source_root.filter(|_| path.parent_levels > 0 && !path.is_absolute)?;
+) -> std::io::Result<Option<String>> {
+    let Some(root) = source_root.filter(|_| path.parent_levels > 0 && !path.is_absolute) else {
+        return Ok(None);
+    };
     if base_dir.starts_with(root) {
-        return (!primary_base.starts_with(root)).then(|| missing_source_module(path, &[]).spelling);
+        return Ok((!primary_base.starts_with(root)).then(|| missing_source_module(path, &[]).spelling));
     }
-    let canonical = |directory: &Path| directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf());
-    let root = canonical(root);
-    (canonical(base_dir).starts_with(&root) && !canonical(primary_base).starts_with(&root))
-        .then(|| missing_source_module(path, &[]).spelling)
+    let root = physical_or_unresolved(root)?;
+    let inside = physical_or_unresolved(base_dir)?.starts_with(&root);
+    Ok((inside && !physical_or_unresolved(primary_base)?.starts_with(&root))
+        .then(|| missing_source_module(path, &[]).spelling))
 }
 
 /// Infer a source root from conventional project layout when no manifest-driven root is available.
@@ -388,7 +410,7 @@ pub fn resolve_standard_source_module(
     source_root: &Path,
     segments: &[String],
     probes: &mut Vec<PathBuf>,
-) -> Option<SourceModuleRef> {
+) -> Option<std::io::Result<SourceModuleRef>> {
     let mut candidates = vec![segments.to_vec()];
     if !segments.is_empty() && segments != [stdlib::STDLIB_PRELUDE_SEGMENT] {
         let mut prelude = segments.to_vec();
@@ -398,13 +420,14 @@ pub fn resolve_standard_source_module(
     resolve_first_source_candidate(source_root, Some(source_root), &candidates, probes)
 }
 
-/// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`.
+/// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`. Its
+/// file is refused when Windows cannot address it without the verbatim prefix.
 pub(super) fn resolve_first_source_candidate(
     base: &Path,
     identity_root: Option<&Path>,
     candidates: &[Vec<String>],
     probes: &mut Vec<PathBuf>,
-) -> Option<SourceModuleRef> {
+) -> Option<std::io::Result<SourceModuleRef>> {
     for candidate in candidates {
         if candidate.is_empty() {
             continue;
@@ -499,8 +522,8 @@ pub fn logical_module_segments_from_file(base: &Path, module_file: &Path) -> Opt
     let relative = if let Ok(relative) = module_file.strip_prefix(base) {
         relative.to_path_buf()
     } else {
-        let canonical_base = base.canonicalize().ok()?;
-        let canonical_file = module_file.canonicalize().ok()?;
+        let canonical_base = physical(base).ok()?;
+        let canonical_file = physical(module_file).ok()?;
         canonical_file.strip_prefix(&canonical_base).ok()?.to_path_buf()
     };
     let mut segments = Vec::new();

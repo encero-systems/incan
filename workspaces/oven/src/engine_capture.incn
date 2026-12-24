@@ -879,8 +879,7 @@ model Capture:
     def macro_policy_inputs(mut self) -> Result[None, str]:
         """Check external authority before a Rust-bearing request can replay a previous product."""
         _ = self.editable(Path(self.admitted.home).joinpath(USER_CONFIG).0, InputRole.Authority)?
-        if let Some(file) = organization_config():
-            _ = self.editable(file.0, InputRole.Authority)?
+        _ = self.editable(organization_config()?.0, InputRole.Authority)?
         return Ok(None)
 
     def editable(mut self, path: str, role: InputRole) -> Result[Admission, str]:
@@ -1086,6 +1085,7 @@ def stable_across_read(before: FileMetadata, after: FileMetadata) -> bool:
         before.device == after.device
         and before.volume == after.volume
         and before.inode == after.inode
+        and before.inode_high == after.inode_high
         and before.mode == after.mode
     )
     return same_file and before.size == after.size and before.modified_ns == after.modified_ns

@@ -232,7 +232,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
         self.next_body_fact_index += 1;
         format!(
             "{kind}:{}:{}:{index}:{}",
-            module.file_path.to_string_lossy(),
+            incan_loaf_names::portable(&module.file_path),
             span.start,
             sanitize_record_label(label)
         )

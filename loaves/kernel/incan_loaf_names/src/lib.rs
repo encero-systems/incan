@@ -1,4 +1,9 @@
 //! Native and file names for admitted Loaf package identities, shared with Oven through Rust interop.
+//! [`path_spelling`] holds the one physical and the one published spelling of a source path.
+
+pub mod path_spelling;
+
+pub use path_spelling::{UnaddressableName, is_unaddressable, physical, physical_or_unresolved, portable};
 
 /// Derive the native crate name while leaving the semantic package identity unchanged.
 ///

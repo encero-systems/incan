@@ -1,15 +1,13 @@
 """Scoped snapshot reader leases share a stable name while registration is serialized by the lifecycle gate."""
 
-from rust::std::fs import File, OpenOptions, remove_file, symlink_metadata
+from rust::std::fs import File, OpenOptions, TryLockError, remove_file
 from rust::std::io import ErrorKind
 from rust::std::mem import drop, replace
 from rust::std::ops import Drop
-from rust::std::os::fd import AsFd
-from rust::std::os::unix::fs import MetadataExt
-from rust::std::path import absolute
+from rust::std::path import Path as RustPath, absolute
 from rust::std::rc import Rc
 from rust::std::sync import Arc
-from rust::rustix::fs import FlockOperation, flock
+from rust::incan_std_primitives::file_status import FileStatus
 from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
 from std.primitives.locking import LockGuard
 from loaf.store.path import StoreIoError, StorePath as Path
@@ -51,14 +49,14 @@ pub class DiskReader with Drop:
     def retire(self, file: Borrowed[File]) -> None:
         """Retire the verified entry while the registration gate excludes all openers."""
         # End shared interest first. The last departing reader can then retire the registration.
-        if flock(file.as_fd(), FlockOperation.Unlock).is_err():
+        if file.unlock().is_err():
             return
         mut options = OpenOptions.new()
         options.read(true).write(true)
         if let Ok(gate) = options.open(self.gate):
-            if flock(gate.as_fd(), FlockOperation.LockExclusive).is_err():
+            if gate.lock().is_err():
                 return
-            if flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive).is_err():
+            if file.try_lock().is_err():
                 return
             if still_named(file, self.entry).unwrap_or(false):
                 if let Some(record) = self.retire_with:
@@ -144,7 +142,7 @@ pub def lock_entry(path: Path) -> Path:
 
 def absolute_entry(path: Path) -> Result[Path, StoreIoError]:
     """Keep cleanup independent of any working-directory change after registration."""
-    if path.value.startswith("/"):
+    if RustPath.new(path.value).is_absolute():
         return Ok(path)
     label = path.value
     name = absolute(label).map_err((error) => StoreIoError(path=label, detail=str(error)))?
@@ -156,15 +154,15 @@ def shared_reader(entry: str) -> Result[File, str]:
     mut options = OpenOptions.new()
     options.read(true).write(true).create(true).truncate(false)
     file = options.open(entry).map_err((error) => str(error))?
-    flock(file.as_fd(), FlockOperation.LockShared).map_err((error) => str(error))?
+    file.lock_shared().map_err((error) => str(error))?
     return Ok(file)
 
 
 def still_named(file: Borrowed[File], entry: str) -> Result[bool, str]:
     """Verify the pathname still selects this locked descriptor before unlinking it."""
-    opened = file.metadata().map_err((error) => str(error))?
-    match symlink_metadata(entry):
-        Ok(named) => return Ok(opened.dev() == named.dev() and opened.ino() == named.ino())
+    opened = FileStatus.of_file(file).map_err((error) => str(error))?
+    match FileStatus.of_path(RustPath.new(entry), false):
+        Ok(named) => return Ok(opened.same_file(named))
         Err(error) =>
             if error.kind() == ErrorKind.NotFound:
                 return Ok(false)
@@ -181,10 +179,7 @@ def disk_probe(entry: Path) -> Result[ReaderStatus, str]:
                 return Ok(ReaderStatus.Absent)
             return Err(str(error))
         Ok(file) =>
-            match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
-                Ok(_) =>
-                    return Ok(ReaderStatus.Ended(LockGuard(NativeLockGuard.file(file))))
-                Err(error) =>
-                    if error.kind() == ErrorKind.WouldBlock:
-                        return Ok(ReaderStatus.Live)
-                    return Err(str(error))
+            match file.try_lock():
+                Ok(_) => return Ok(ReaderStatus.Ended(LockGuard(NativeLockGuard.file(file))))
+                Err(TryLockError.WouldBlock) => return Ok(ReaderStatus.Live)
+                Err(failure) => return Err(str(failure))

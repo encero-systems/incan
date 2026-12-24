@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use incan_worker_host_bindings::{
@@ -104,7 +104,7 @@ impl ActivationContext {
         }
         if ![&oven, &temporary, &authority]
             .into_iter()
-            .all(|path| path.is_empty() || path.starts_with('/'))
+            .all(|path| path.is_empty() || Path::new(path.as_str()).is_absolute())
         {
             return Err("compiler activation context paths must be absolute".to_owned());
         }
@@ -571,12 +571,15 @@ pub fn start(arguments: &[String], footprint: i64) -> Result<WorkerHost, String>
     if !(4..=5).contains(&arguments.len()) {
         return Err("usage: --resident SOCKET GENERATION READY SOCKET_DIRECTORY [SNAPSHOT_AUTHORITY]".to_owned());
     }
-    if [0, 2, 3].iter().any(|index| !arguments[*index].starts_with('/')) {
+    if [0, 2, 3]
+        .iter()
+        .any(|index| !Path::new(&arguments[*index]).is_absolute())
+    {
         return Err("compiler worker endpoints and home must be absolute".to_owned());
     }
     let mut authority = arguments[3].clone();
     if let Some(selected) = arguments.get(4) {
-        if !selected.starts_with('/') {
+        if !Path::new(selected).is_absolute() {
             return Err("compiler snapshot authority must be absolute".to_owned());
         }
         authority = selected.clone();
@@ -611,7 +614,10 @@ fn retention_selection(ready: &str) -> Result<Option<Selection>, String> {
     };
     let (root, bytes, slot, report): (String, u64, String, String) =
         serde_json::from_slice(&encoded).map_err(|error| format!("compiler worker retention settings: {error}"))?;
-    if !root.starts_with('/') || !slot.starts_with('/') || !report.starts_with('/') {
+    if ![&root, &slot, &report]
+        .iter()
+        .all(|path| Path::new(path.as_str()).is_absolute())
+    {
         return Err("compiler worker retention paths must be absolute".to_owned());
     }
     Ok(Some(Selection {

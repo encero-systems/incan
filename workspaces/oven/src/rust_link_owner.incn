@@ -14,7 +14,7 @@ from std.encoding.hex import hexlify
 from request_environment import get_or
 from std.fs import Path
 from std.hash import sha256
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path
 from observation import file_digest
 from rust_link_records import LinkArgument, LinkRecord
 from pub::incan_platform.error_text import io_result
@@ -196,12 +196,11 @@ def without_dot(relative: str) -> str:
 
 
 def safe_owner_path(relative: str) -> Result[None, str]:
-    """Refuse an owner path with empty, `.` or `..` components or with inventory separators."""
+    """Refuse an owner path that is not `.` or a portable relative path, or that holds an inventory separator."""
     if relative == ".":
         return Ok(None)
-    for part in relative.split("/"):
-        if names_no_entry(part) or not inventory_text(part):
-            return Err(f"{relative}: expected a portable compiler owner path")
+    if not is_portable_relative_path(relative) or not inventory_text(relative):
+        return Err(f"{relative}: expected a portable compiler owner path")
     return Ok(None)
 
 

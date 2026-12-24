@@ -3,14 +3,15 @@
 from rust::serde_json import Error as JsonError, from_str, to_string
 from rust::std::fs import symlink_metadata
 from rust::std::mem import drop
-from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_status import FileStatus
 from std.primitives.fs import Path, open_read, read_chunk
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.durability import sync_ordered
-from loaf.path_components import names_no_entry
+from loaf.path_components import is_portable_relative_path
 from loaf.store import claim, sync_durable
+from loaf.store.backing import disk_observation
 from loaf.store.bytes import append_bytes
 from loaf.store.disk import root as disk_root
 from loaf.store.files import decode_text, file_digest, place_synced
@@ -119,9 +120,8 @@ pub def retained_runtime(
     path = Path(value=generation)
     if path.name() != digest or physical(generation)?.value != generation:
         return Err("retained Rust generation is not in its canonical content-named directory")
-    for part in member.split("/"):
-        if names_no_entry(part):
-            return Err("retained Rust member must be a normalized relative path")
+    if not is_portable_relative_path(member):
+        return Err("retained Rust member must be a normalized relative path")
     root = path.join(member).value
     if physical(root)?.value != root:
         return Err("retained Rust member is not a physical directory within its generation")
@@ -171,10 +171,10 @@ def check_release_runtime(receipt: Borrowed[RetainedRuntimeReceipt]) -> Result[N
 
 pub def root_stamp(root: str) -> Result[str, str]:
     """Observe the physical readonly root separately from its portable content identity."""
-    info = symlink_metadata(RustPath.new(root)).map_err((error) => f"{root}: {error}")?
-    if not info.is_dir() or not info.permissions().readonly():
+    info = FileStatus.of_path(RustPath.new(root), false).map_err((error) => f"{root}: {error}")?
+    if not info.directory or not info.readonly:
         return Err(f"{root}: retained Rust root is not a plain read-only directory")
-    return Ok(f"{info.dev()}:{info.ino()}:{info.size()}:{info.mode()}:{info.mtime()}:{info.mtime_nsec()}:{info.ctime()}:{info.ctime_nsec()}")
+    return Ok(disk_observation(info))
 
 
 model DirectoryMember:

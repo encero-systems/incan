@@ -37,17 +37,18 @@ pub struct SourceModuleRef {
 }
 
 impl SourceModuleRef {
-    /// Retain the selected spelling and its physical file together for later graph consumers.
-    fn new(file_path: PathBuf, path_segments: Vec<String>, in_source_root: bool) -> Self {
-        let physical_path = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+    /// Retain the selected spelling and its physical file together for later graph consumers. A file Windows cannot
+    /// address without the verbatim prefix is refused.
+    fn new(file_path: PathBuf, path_segments: Vec<String>, in_source_root: bool) -> std::io::Result<Self> {
+        let physical_path = incan_loaf_names::physical_or_unresolved(&file_path)?;
         let module_name = path_segments.join("_");
-        Self {
+        Ok(Self {
             file_path,
             physical_path,
             module_name,
             path_segments,
             in_source_root,
-        }
+        })
     }
 }
 
@@ -80,6 +81,10 @@ pub enum SourceModuleImportResolution {
     /// could name. `spelling` is the module path as written (`..leaf`). Source-graph consumers refuse this at the
     /// import.
     OutsideSourceRoot { spelling: String },
+    /// The import names a source file whose path Windows cannot address without the verbatim prefix: a component
+    /// ends in a dot or a space, or is a reserved device name. `message` names the component and why. Source-graph
+    /// consumers refuse this at the import.
+    Unaddressable { message: String },
     /// Import is not a source-backed Incan module: a `rust::`, `pub::` or `python` import, or `import this`.
     External,
 }

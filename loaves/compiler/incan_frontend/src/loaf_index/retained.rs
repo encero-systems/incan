@@ -15,6 +15,7 @@ use crate::rust_abi_cache::RustAbiCache;
 
 use super::manifest_input::{Generation, generation};
 use super::{LoafArtifact, LoafIdentity, LoafIndexError};
+use internal_models_native::FileStatus;
 
 /// The largest reading retained, in bytes of the files it was read from; a larger one is read for each request.
 const MAX_READING_BYTES: u64 = 384 * 1024 * 1024;
@@ -126,10 +127,10 @@ fn observe(paths: &[PathBuf]) -> Option<Inputs> {
     let mut files = Vec::new();
     let mut bytes = 0_u64;
     for path in paths {
-        let state = match fs::metadata(path) {
-            Ok(metadata) => {
-                bytes = bytes.checked_add(metadata.len())?;
-                Some(generation(&metadata)?)
+        let state = match FileStatus::of_path(path, true) {
+            Ok(status) => {
+                bytes = bytes.checked_add(status.size.cast_unsigned())?;
+                Some(generation(status)?)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             // A file whose metadata cannot be read is never retained: the caller reads it afresh, which reports why.

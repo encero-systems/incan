@@ -4,6 +4,7 @@
 //! JSON documents and the typed Crumb packets); the refusal cases repeat `run1/golden/worker-refusals-1.incn` with the
 //! reference's exact outcomes and texts.
 
+use crate::host_absolute;
 use crate::protocol::{
     Admission, CompileRequest, Fault, MISMATCH, Reply, SCHEMA, WorkerCommand, admit, compile_frame, completion,
     encode_ready, encode_reply, handoff, parse_document, read_completion, read_ready, ready, ready_frame, reply_frame,
@@ -180,6 +181,13 @@ fn described(outcome: Admission) -> String {
     }
 }
 
+/// A case's text with each absolute path it names, after a quote or a tab, made absolute on this host.
+fn on_host(text: &str) -> String {
+    let root = host_absolute("/");
+    text.replace("\"/", &format!("\"{root}"))
+        .replace("\t/", &format!("\t{root}"))
+}
+
 /// The version-one schema and `generation` members that open each JSON compile request case.
 fn head(generation: &str) -> String {
     format!("\"schema\":\"incan.compiler-worker/1\",\"generation\":\"{generation}\"")
@@ -284,8 +292,8 @@ fn json_compile_requests_keep_their_admission_and_refusals() {
         assert_eq!(described(admit(&payload, JSON_GEN)), expected, "{label}");
     }
     for (label, tail, expected) in more {
-        let payload = format!("{{{}{tail}}}", head(JSON_GEN)).into_bytes();
-        assert_eq!(described(admit(&payload, JSON_GEN)), expected, "{label}");
+        let payload = format!("{{{}{}}}", head(JSON_GEN), on_host(tail)).into_bytes();
+        assert_eq!(described(admit(&payload, JSON_GEN)), on_host(expected), "{label}");
     }
 }
 
@@ -301,11 +309,13 @@ fn typed_compile_frames_keep_their_admission_and_refusals() -> Result<(), String
         described(admit(b"{}", CW3_GEN)),
         "refused\tCrumb binary truncated at byte 2"
     );
-    let check = strings(&["--check", "/u", "/s"]);
-    let frame = compile_frame(CW3_GEN, &check, "/c", "/o", "/e", false)?;
+    let (unit, sysroot) = (host_absolute("/u"), host_absolute("/s"));
+    let (cwd, stdout, stderr) = (host_absolute("/c"), host_absolute("/o"), host_absolute("/e"));
+    let check = vec!["--check".to_owned(), unit.clone(), sysroot.clone()];
+    let frame = compile_frame(CW3_GEN, &check, &cwd, &stdout, &stderr, false)?;
     assert_eq!(
         described(admit(&frame, CW3_GEN)),
-        "admitted\tfalse\t[\"/u\", \"/s\"]\t/o\t/e\t/c\tfalse"
+        on_host("admitted\tfalse\t[\"/u\", \"/s\"]\t/o\t/e\t/c\tfalse")
     );
     assert_eq!(described(admit(&frame, "cw3-ffffffffffffffff")), "incompatible");
     assert!(matches!(
@@ -320,12 +330,13 @@ fn typed_compile_frames_keep_their_admission_and_refusals() -> Result<(), String
         read_completion(&frame, CW3_GEN).err().as_deref(),
         Some("compiler worker completion protocol mismatch")
     );
-    let relative = compile_frame(CW3_GEN, &strings(&["--check", "u", "/s"]), "c", "/o", "/e", false)?;
+    let relative_unit = vec!["--check".to_owned(), "u".to_owned(), sysroot];
+    let relative = compile_frame(CW3_GEN, &relative_unit, "c", &stdout, &stderr, false)?;
     assert_eq!(
         described(admit(&relative, CW3_GEN)),
         "refused\tcompiler worker unit, output and sysroot paths must be absolute"
     );
-    let directory = compile_frame(CW3_GEN, &check, "c", "/o", "/e", false)?;
+    let directory = compile_frame(CW3_GEN, &check, "c", &stdout, &stderr, false)?;
     assert_eq!(
         described(admit(&directory, CW3_GEN)),
         "refused\tcompiler worker console paths and working directory must be absolute"

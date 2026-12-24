@@ -410,16 +410,26 @@ impl CheckContext<'_> {
         checker
     }
 
-    /// Each module's admitted graph namespace, if the request offers one that belongs to it.
+    /// Each module's admitted graph namespace, if the request offers one that belongs to it. A module path can be
+    /// physical while the project root is spelled as given, so the root is tried in both forms, as a check does; the
+    /// key is the project-relative path with `/` between components.
     fn namespace_records(&self) -> Result<Vec<Option<NamespaceAdmission>>, String> {
+        let project_root = self.unit.project_root.as_path();
+        let physical_root = match incan_loaf_names::physical(project_root) {
+            Ok(root) => Some(root),
+            Err(error) if incan_loaf_names::is_unaddressable(&error) => return Err(error.to_string()),
+            Err(_) => None,
+        };
+        let roots = std::iter::once(project_root)
+            .chain(physical_root.as_deref())
+            .collect::<Vec<_>>();
         self.modules
             .iter()
             .map(|module| {
-                let source = module
-                    .file_path
-                    .strip_prefix(&self.unit.project_root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned());
+                let source = roots
+                    .iter()
+                    .find_map(|root| module.file_path.strip_prefix(root).ok())
+                    .map(incan_loaf_names::portable);
                 let Some(source) = source else { return Ok(None) };
                 let refused = |error| format!("graph namespace `{source}` refused: {error:?}");
                 if !self.offered_loaf_interfaces_current(&source).map_err(refused)? {

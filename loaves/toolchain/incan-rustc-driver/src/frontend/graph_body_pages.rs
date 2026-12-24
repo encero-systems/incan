@@ -193,8 +193,8 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
     > {
         const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
         let path = self.owner_page(identity);
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata,
+        let status = match internal_models_bindings::FileStatus::of_path(&path, true) {
+            Ok(status) => status,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
@@ -202,12 +202,12 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
                 ));
             }
         };
-        if !metadata.is_file() || metadata.len() > MAX_PAGE_BYTES {
+        if !status.regular || status.size.cast_unsigned() > MAX_PAGE_BYTES {
             return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
                 "graph body page is not a bounded regular file".into(),
             ));
         }
-        let generation = crate::native_search::FileGeneration::observe(&metadata);
+        let generation = crate::native_search::FileGeneration::observe(&status);
         if let Some(generation) = generation
             && let Some(record) = decoded_pages::observed(generation, identity)
         {
@@ -215,7 +215,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             return self.bind_executable_scope(record).map(Some);
         }
         let _input = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::read_checker_page",
-            owner = identity, bytes = metadata.len())
+            owner = identity, bytes = status.size)
         .entered();
         let (encoded, generation) = read_checker_page(&path, generation, MAX_PAGE_BYTES)?;
         let digest: [u8; 32] = Sha256::digest(&encoded).into();
@@ -347,23 +347,25 @@ fn read_checker_page(
 {
     use crate::native_search::FileGeneration;
     use incan_frontend::checker_records::RecordAdapterFault;
+    use internal_models_bindings::FileStatus;
     use std::io::Read;
     let read_failed =
         |error| RecordAdapterFault::InvalidField(format!("cannot read graph body page {}: {error}", path.display()));
     let changed = || RecordAdapterFault::InvalidField("graph body page changed during its read".into());
     let mut file = std::fs::File::open(path).map_err(read_failed)?;
-    let metadata = file.metadata().map_err(read_failed)?;
-    if !metadata.is_file() || metadata.len() > limit || FileGeneration::observe(&metadata) != generation {
+    let status = FileStatus::of_file(&file).map_err(read_failed)?;
+    let length = status.size.cast_unsigned();
+    if !status.regular || length > limit || FileGeneration::observe(&status) != generation {
         return Err(changed());
     }
     // The size only reserves capacity; a size past this host's range reserves none and the bounded read still runs.
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or_default());
+    let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or_default());
     file.by_ref()
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(read_failed)?;
-    if recorded_length(bytes.len()) != metadata.len()
-        || FileGeneration::observe(&file.metadata().map_err(read_failed)?) != generation
+    if recorded_length(bytes.len()) != length
+        || FileGeneration::observe(&FileStatus::of_file(&file).map_err(read_failed)?) != generation
     {
         return Err(changed());
     }

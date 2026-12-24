@@ -17,6 +17,7 @@ from manifest_models import ProjectIntent
 from observation import Ledger, load_ledger
 from rust_macro_files import checked_macro_inputs
 from source_archive_codec import TarEntry, checked_paths
+from pub::incan_platform.path_components import path_below
 
 
 pub model LoafSelection:
@@ -164,7 +165,7 @@ pub def loaf_archive_entries(root: Path, files: list[str], manifest: bytes) -> R
     """
     mut entries: list[TarEntry] = []
     for file in files:
-        if not file.startswith(root.0 + "/"):
+        if not path_below(file, root.0):
             return Err(f"{file}: lies outside the Loaf at {root.0}; its source archive holds only the Loaf's own files")
         relative = file[len(root.0) + 1:]
         info = symlink_metadata(file).map_err((error) => f"{root.0}: {relative}: {error}")?

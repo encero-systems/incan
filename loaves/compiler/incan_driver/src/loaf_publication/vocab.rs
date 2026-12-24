@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::error::{CliError, CliResult};
 use crate::unit::UnitDescription;
 use incan_frontend::library_manifest::{VocabDesugarerArtifact, VocabExports, VocabProvenance};
+use incan_loaf_names::physical;
 
 /// The existing registration DTO accompanied by its producer identity and entry module.
 #[derive(Deserialize)]
@@ -94,14 +95,14 @@ pub(super) fn selected_vocabulary_source(unit: &UnitDescription) -> CliResult<Op
     let Some(entry) = &unit.vocab_entry else {
         return Ok(None);
     };
-    let root = unit.project_root.canonicalize().map_err(|error| {
+    let root = physical(&unit.project_root).map_err(|error| {
         CliError::failure(format!(
             "cannot resolve project {}: {error}",
             unit.project_root.display()
         ))
     })?;
     let source = root.join(entry);
-    let source = source.canonicalize().map_err(|error| {
+    let source = physical(&source).map_err(|error| {
         CliError::failure(format!(
             "cannot resolve vocabulary source {}: {error}",
             source.display()

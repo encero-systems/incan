@@ -5,7 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.primitives import decode_utf8
-from pub::incan_platform.path_components import has_unnamed_component
+from pub::incan_platform.path_components import is_portable_relative_path
 from graph_queries import nested, text
 from unit_freshness import fingerprint
 from error_text import json_result
@@ -70,11 +70,7 @@ def coverage_rows(rows: list[JsonValue]) -> Result[Dict[str, CoverageCounts], st
     mut measured: Dict[str, CoverageCounts] = {}
     for row in rows:
         path = text(row, "path")
-        invalid_component = has_unnamed_component(path)
-        drive_qualified = (
-            len(path) >= 2 and path[1:2] == ":" and path[0:1].lower() in "abcdefghijklmnopqrstuvwxyz"
-        )
-        if "\\" in path or invalid_component or drive_qualified:
+        if not is_portable_relative_path(path):
             return Err("coverage path must be canonical and relative to the graph anchor")
         if path in measured:
             return Err("coverage report contains a duplicate file path")

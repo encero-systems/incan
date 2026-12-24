@@ -327,7 +327,7 @@ model GrantInputs:
                     stamp = info.stamp()
                     self.stamps[path.0] = stamp
                     return Ok(stamp)
-                return Ok(f"{info.device}:{info.inode}")
+                return Ok(f"{info.device}:{info.file_id()}")
 
 
 model WorkerSlot:

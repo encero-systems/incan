@@ -47,6 +47,7 @@ from registry_units import RegistryUnits
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import path_within
 
 # The version of the key an export is cached under; changing it discards every cached export.
 const EXPORT_DOMAIN: str = "incan.codegraph.incan/7"
@@ -402,7 +403,7 @@ def portable_description(ready: UnitDescription, project: Path) -> bool:
         match selected.resolve():
             Err(_) => return false
             Ok(canonical) =>
-                if canonical.0 != project.0 and not canonical.0.startswith(project.0 + "/"):
+                if not path_within(canonical.0, project.0):
                     return false
     return true
 
