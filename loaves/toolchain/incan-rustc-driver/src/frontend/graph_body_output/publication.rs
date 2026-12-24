@@ -1,0 +1,70 @@
+//! Complete a library namespace and its physical owners after native preparation, without copying body payloads.
+
+use super::{Arc, BTreeMap, CompilerNodeId, GraphBodyOutput};
+
+impl GraphBodyOutput {
+    /// Encode every projected source owner once, attaching only native proofs requested by physical owners. No
+    /// statement payload is decoded or reprojected, and the invocation's projections are released as they encode.
+    pub(super) fn complete_owner_projections(
+        &mut self,
+        recorded: Option<&incan_lowering::RecordedLayouts>,
+    ) -> Result<(), String> {
+        let owners = self
+            .values
+            .iter()
+            .filter_map(|value| value.prepared_body_ir.as_ref()?.native_reader())
+            .map(|reader| reader.path())
+            .collect();
+        let native = recorded
+            .map(|recorded| recorded.prepared_native_meanings(&owners))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(owner, meaning)| (owner, Arc::new(meaning)))
+            .collect::<BTreeMap<_, _>>();
+        let completes_namespace = self
+            .namespaces
+            .iter()
+            .any(|namespace| namespace.pending_interface.is_some());
+        let mut namespaces = BTreeMap::<
+            &str,
+            BTreeMap<CompilerNodeId, Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
+        >::new();
+        for value in &mut self.values {
+            if let Some(prepared) = value.prepared_body_ir.take() {
+                let meaning = prepared.native_reader().and_then(|reader| native.get(reader.path()));
+                if completes_namespace && let (Some(reader), Some(meaning)) = (prepared.native_reader(), meaning) {
+                    namespaces
+                        .entry(&value.module)
+                        .or_default()
+                        .insert(reader.clone(), Arc::clone(meaning));
+                }
+                let encoded = prepared.encode(meaning.map(Arc::as_ref))?;
+                value.body_ir = encoded.row;
+                value.item = encoded.item;
+            }
+        }
+        for namespace in &mut self.namespaces {
+            let Some(interface) = namespace.pending_interface.take() else {
+                continue;
+            };
+            drop(namespace.interface_owner.take());
+            let mut interface =
+                Arc::try_unwrap(interface).map_err(|_| "library namespace escaped before native publication")?;
+            interface.complete_publication(namespaces.remove(namespace.module.as_str()).unwrap_or_default())?;
+            let published = super::super::namespace_crumb::publish(&interface)?;
+            let (proof, owner) = super::super::namespace_crumb::remember_published(
+                &namespace.module,
+                &published.interface,
+                interface,
+                Vec::new(),
+                true,
+            )?;
+            namespace.interface = published.interface;
+            namespace.semantic_interface = published.semantic_interface;
+            namespace.identity_proof = proof;
+            namespace.interface_owner = Some(owner);
+        }
+        Ok(())
+    }
+}

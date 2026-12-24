@@ -14,6 +14,7 @@ from manifest_fields import RUST_MACRO_INPUTS
 from rust_macro_files import checked_macro_inputs
 from toml_fields import optional_strings, read_manifest
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import path_below
 
 
 pub def declared_macro_inputs(project: Path) -> Result[list[str], str]:
@@ -179,7 +180,7 @@ pub def rust_source_files(project: Path, arguments: list[str]) -> Result[list[st
     for argument in arguments:
         if argument.endswith(".rs") and Path(argument).is_file():
             physical = io_result(Path(argument).resolve())?
-            if not physical.0.startswith(root.0 + "/"):
+            if not path_below(physical.0, root.0):
                 return Err(f"{argument}: Rust source leaves {root.0}")
             roots.add(physical.parent().0)
     mut paths: list[str] = []

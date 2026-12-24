@@ -176,7 +176,7 @@ pub def compile_prepared_unit_completion(
     compiled = crate_name(unit)
     trace_boundary("unit_write_begin")
     path, selected_rust = write_selected_unit(
-        unit, compiled, None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, compiled, None, described_by(key), Some(toolchain), compiler=Some(toolchain),
         test_worker=options.test_worker,
     )?
     trace_boundary("unit_written")
@@ -288,7 +288,7 @@ def prepared_native_arguments(
         discard_file(checker_record_report_path(output_path))
         native += ["--graph-body-output", output_path.0]
         if options.report_directory is None:
-            report = plan_record_report_path(unit, key, toolchain.typed_unit_descriptions())
+            report = plan_record_report_path(unit, key)
             if report.exists():
                 remove_dir_all(report.0).map_err((error) => f"cannot replace plan record report {report.0}: {error}")?
             report.mkdir(true, true).map_err((error) => f"plan record report: cannot {error.message()}")?
@@ -406,7 +406,7 @@ pub def executable_warnings(
     if replay_checked_warnings(store, identity, unit.project_root, unit.source, toolchain.console)?:
         return Ok(None)
     path = write_unit(
-        unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain),
     )?
     return check_for_warnings(unit, toolchain, path, store, key, defer_publication)
 
@@ -425,7 +425,7 @@ pub def check_executable_records(
     if page_count <= 0 or page_count > len(records):
         return Err(f"invalidated owners have no bounded checker page selection: {page_count} pages for {len(records)} records")
     path = write_unit(
-        unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain),
     )?
     name = graph_body_output_path(unit, key).name()
     output = directory.parent().joinpath(name)
@@ -536,7 +536,7 @@ pub def checked_body_counts(report: Path) -> Result[CheckedBodyCounts, str]:
 pub def graph_body_output_path(unit: UnitDescription, key: Key) -> Path:
     """Name the typed executable sidecar using this unit's descriptor key."""
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
-    description = descriptor_path(directory, described_by(key), true)
+    description = descriptor_path(directory, described_by(key))
     return Path(
         description.0 + PROJECT_SOURCE_MODULES_MARKER + executable_graph_output_marker()
         + ".published" + scope_output_suffix(),
@@ -655,10 +655,10 @@ pub def take_completed_plan_events(
     return completed.take_for_report(report)
 
 
-pub def plan_record_report_path(unit: UnitDescription, key: Key, typed: bool) -> Path:
+pub def plan_record_report_path(unit: UnitDescription, key: Key) -> Path:
     """Name the request-local lowering output consumed by proof counters and atomic Bakery publication."""
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
-    description = descriptor_path(directory, described_by(key), typed)
+    description = descriptor_path(directory, described_by(key))
     return Path(f"{description.0}.graph-plan-report")
 
 
@@ -675,16 +675,16 @@ pub def write_unit(
     owner: Option[Path] = None,
     described: str = "",
     rust_reader: Option[Toolchain] = None,
-    typed: bool = false,
+    compiler: Option[Toolchain] = None,
 ) -> Result[Path, str]:
-    """Publish the complete description at its physical path."""
-    path, _ = write_selected_unit(unit, compiled, owner, described, rust_reader, typed)?
+    """Publish the complete description at its physical path, for `compiler` when one is selected."""
+    path, _ = write_selected_unit(unit, compiled, owner, described, rust_reader, compiler)?
     return Ok(path)
 
 
 def write_selected_unit(
     unit: UnitDescription, compiled: str, owner: Option[Path], described: str,
-    rust_reader: Option[Toolchain], typed: bool, test_worker: Option[Rc[TestWorker]] = None,
+    rust_reader: Option[Toolchain], compiler: Option[Toolchain], test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[tuple[Path, str], str]:
     """
     Publish a description, retaining its generation only while the exact description witness remains valid.
@@ -703,7 +703,7 @@ def write_selected_unit(
     mut name = compiled.clone()
     if described != "":
         name = described
-    path = descriptor_path(directory, name, typed)
+    path = descriptor_path(directory, name)
     witness = Path(f"{path.0}.oven-description")
     # 2. The seed finds its index beside the description. Newer compilers read the selected set the unit names.
     mut ready = unit.clone()
@@ -722,7 +722,7 @@ def write_selected_unit(
     if generation != "" and description_current(path, witness, generation):
         return Ok((path, selected_rust))
     # 4. Missing, changed and unwitnessed descriptions are published again.
-    publish_unit_document(path, ready, typed)?
+    publish_unit_document(path, ready, compiler)?
     if generation != "":
         publish(witness, description_witness(generation, artifact_identity(path)?))?
     return Ok((path, selected_rust))

@@ -115,9 +115,20 @@ fn lowered(module: &BodyIrModule, body: &Body) -> Result<LoweredFrame, String> {
 
 /// Lower the instance of `body` that `type_arguments` selects.
 fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType]) -> Result<LoweredFrame, String> {
+    lowered_in(module, body, type_arguments, &[])
+}
+
+/// Lower `body` in a test unit whose session collected `tests` from the fixture's file.
+fn lowered_in(
+    module: &BodyIrModule,
+    body: &Body,
+    type_arguments: &[IncanType],
+    tests: &[String],
+) -> Result<LoweredFrame, String> {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut program = synthetic_program_context(module, constructors);
     program.body_indices = crate::body_index::body_index(module);
+    program.collect_tests("reads.incn", tests);
     let selection = FrameSelection {
         module,
         program: &program,
@@ -191,6 +202,24 @@ fn changing_loop(element: IncanType) -> Body {
         },
     ];
     body
+}
+
+/// A collected test's entry installs the panic hook that reports through the harness's capture; the same body
+/// uncollected installs none, and neither declares a program's direct-writing hook.
+#[test]
+fn a_collected_test_declares_the_capturing_panic_hook() -> Result<(), String> {
+    let module = declarations();
+    let body = function("test_lookup");
+    let program = "incan_native_runtime::initialize_panic_hook";
+    let test = "incan_native_runtime::initialize_test_panic_hook";
+    let ordinary = lowered(&module, &body)?;
+    assert!(!declared(&ordinary).contains(&test));
+    assert_eq!(calls_of(&ordinary.0, test), 0);
+    let collected = lowered_in(&module, &body, &[], &["test_lookup".to_owned()])?;
+    assert!(declared(&collected).contains(&test));
+    assert_eq!(calls_of(&collected.0, test), 1);
+    assert_eq!(calls_of(&collected.0, program), 0);
+    Ok(())
 }
 
 /// A loop that changes its items borrows each one in the caller's list, whatever carrier the list stores.

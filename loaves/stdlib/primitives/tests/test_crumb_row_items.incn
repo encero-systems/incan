@@ -1,0 +1,177 @@
+"""Bare items: one root value, written without an envelope and read under the dictionary its reader holds."""
+
+from loaf.primitives.crumb import Budget
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.row_reader import RowSet, read_rows
+from loaf.primitives.crumb.row_writer import write_item, write_rows
+from loaf.primitives.crumb.types import AbsentPolicy
+from loaf.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from loaf.primitives.views import MappedFile, MappedView
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """`result` with a Crumb failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def binary_result[T](result: Result[T, BinaryError]) -> Result[T, str]:
+    """`result` with a binary failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def described(nominal: bytes, path: str, field: str, storage: str) -> Description:
+    """One record description with a single required canonical field."""
+    member = Metadata.Map(
+        [
+            MetadataEntry(key="id", value=Metadata.Binary(b"field1")),
+            MetadataEntry(key="name", value=Metadata.Text(field)),
+            MetadataEntry(key="type", value=Metadata.Text(storage)),
+            MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+            MetadataEntry(key="absent", value=Metadata.Text("required")),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+        ],
+    )
+    return Description(
+        metadata=Metadata.Map(
+            [
+                MetadataEntry(key="kind", value=Metadata.Text("Record")),
+                MetadataEntry(key="nominal", value=Metadata.Binary(nominal)),
+                MetadataEntry(key="path", value=Metadata.Text(path)),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+                MetadataEntry(key="fields", value=Metadata.List([member])),
+            ],
+        ),
+        mode=DescriptionMode.Inline,
+    )
+
+
+def amount(path: str = "example.Amount") -> Description:
+    """The reached inner record."""
+    return described(b"record\x00", path, "amount", "i8")
+
+
+def wrapper() -> Description:
+    """The item's root, which reaches `amount` through its one field."""
+    return described(b"wrappr\x00", "example.Wrapper", "inner", "record@7265636f7264")
+
+
+def unrelated() -> Description:
+    """A description the root never reaches, whose selector sorts before both others."""
+    return described(b"aaaaaa\x00", "example.Unrelated", "flag", "boolean")
+
+
+def field(value: Value) -> ValueField:
+    """The one required field every test description has."""
+    return ValueField(identity=b"field1", canonical=true, absent=AbsentPolicy.Required, value=value)
+
+
+def wrapped(number: i128) -> RowRecord:
+    """One root value holding one nested record."""
+    inner = Value.Record([field(Value.Integer(IntegerValue.Signed(number)))])
+    return RowRecord(key=b"wrappr\x00", value=Value.Record([field(inner)]))
+
+
+def view(data: bytes) -> Result[MappedView, str]:
+    """A view that owns its bytes."""
+    owner = MappedFile.owned(data)?
+    match owner.view(0, owner.len()):
+        Some(retained) => return Ok(retained)
+        None => return Err("missing test view")
+
+
+def budget() -> Result[Budget, str]:
+    """A generous allowance for one step."""
+    return crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))
+
+
+def dictionary(descriptions: list[Description]) -> Result[RowSet, str]:
+    """An admission of the descriptions alone: an envelope with no rows."""
+    mut allowance = budget()?
+    registry = crumb_result(KindRegistry.create([], allowance))?
+    envelope = crumb_result(write_rows(descriptions, [], registry, false, allowance))?
+    return binary_result(read_rows(view(envelope)?, [], registry, false, allowance))
+
+
+def item(descriptions: list[Description], record: RowRecord) -> Result[bytes, str]:
+    """Write one item under the descriptions."""
+    mut allowance = budget()?
+    registry = crumb_result(KindRegistry.create([], allowance))?
+    return crumb_result(write_item(descriptions, record, registry, allowance))
+
+
+def refusal(rows: RowSet, data: bytes) -> Result[BinaryFailure, str]:
+    """The refusal reading `data` as an item under `rows` gives."""
+    mut allowance = budget()?
+    match rows.item(view(data)?, allowance):
+        Ok(_) => return Err("the item was admitted")
+        Err(error) => return Ok(error.kind)
+
+
+def test_an_item_reads_back_as_the_record_it_was_written_from() -> Result[None, str]:
+    """The item is one record of its root; reading it charges the caller and keeps the dictionary it was read under."""
+    descriptions = [amount(), wrapper()]
+    rows = dictionary(descriptions)?
+    mut allowance = budget()?
+    written = item(descriptions, wrapped(7i128))?
+    read = binary_result(rows.item(view(written)?, allowance))?
+    assert read.len() == 1
+    assert read.key(0) == b"wrappr\x00"
+    record: RowRecord = binary_result(read.read_record(0, allowance))?
+    assert item(descriptions, record)? == written
+    assert not read.is_sealed()
+    return Ok(None)
+
+
+def test_an_item_is_smaller_than_the_envelope_of_the_same_row() -> Result[None, str]:
+    """The item carries no description list, so it is smaller than a one-row envelope by at least the descriptions."""
+    descriptions = [amount(), wrapper()]
+    mut allowance = budget()?
+    registry = crumb_result(KindRegistry.create([], allowance))?
+    envelope = crumb_result(write_rows(descriptions, [wrapped(7i128)], registry, false, allowance))?
+    empty = crumb_result(write_rows(descriptions, [], registry, false, allowance))?
+    bare = item(descriptions, wrapped(7i128))?
+    assert len(bare) < len(envelope) - len(empty) + 64
+    assert len(bare) * 2 < len(envelope)
+    return Ok(None)
+
+
+def test_an_item_does_not_depend_on_descriptions_its_root_does_not_reach() -> Result[None, str]:
+    """
+    A description added to the dictionary moves every slot; the item's bytes stay the same, and the old bytes read
+    the same record under the new dictionary.
+    """
+    old = [amount(), wrapper()]
+    new = [unrelated(), amount(), wrapper()]
+    written = item(old, wrapped(-3i128))?
+    assert item(new, wrapped(-3i128))? == written
+    mut allowance = budget()?
+    read = binary_result(dictionary(new)?.item(view(written)?, allowance))?
+    record: RowRecord = binary_result(read.read_record(0, allowance))?
+    assert item(new, record)? == written
+    return Ok(None)
+
+
+def test_an_item_is_refused_under_a_dictionary_that_describes_what_it_reaches_differently() -> Result[None, str]:
+    """
+    The nested description keeps its selector but changes its content, so the item's bytes would mean something else;
+    the reader refuses them instead of reading them under the new description.
+    """
+    written = item([amount(), wrapper()], wrapped(5i128))?
+    changed = dictionary([amount("example.Renamed"), wrapper()])?
+    assert refusal(changed, written)? == BinaryFailure.DescriptionMismatch
+    return Ok(None)
+
+
+def test_an_item_whose_root_is_not_in_the_dictionary_is_refused() -> Result[None, str]:
+    """A dictionary without the root's description cannot read the item at all."""
+    written = item([amount(), wrapper()], wrapped(5i128))?
+    assert refusal(dictionary([amount()])?, written)? == BinaryFailure.MissingDescription
+    return Ok(None)

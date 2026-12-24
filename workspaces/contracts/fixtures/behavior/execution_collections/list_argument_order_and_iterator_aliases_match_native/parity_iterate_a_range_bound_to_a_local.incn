@@ -1,10 +1,66 @@
 # Former case parity_iterate_a_range_bound_to_a_local: a range bound to a local is iterated (parity corpus case 16)
 
 """A range bound to a local is iterated (parity corpus case 16)."""
+model Calls:
+    count: int
+
+
+def bound(mut calls: Calls) -> int:
+    """Evaluate one range bound before any consumer observes the list."""
+    calls.count += 1
+    return 3
+
+
+def observe_builtin_range() -> None:
+    """Use one materialized list across length, indexing, display and arithmetic observations."""
+    mut calls = Calls(count=0)
+    values = range(bound(calls))
+    assert calls.count == 1
+    assert len(values) == 3 and values[1] == 1 and sum(values) == 3
+    assert len(range(3)) == 3 and range(3)[1] == 1
+    assert str(range(3)) == "[0, 1, 2]"
+    assert values == [0, 1, 2]
+
+
+def walk_a_bound_range_in_a_loop() -> int:
+    """Walk one bound range on every pass of an outer loop; each pass reads all of it."""
+    values = range(3)
+    mut total = 0
+    for _ in range(2):
+        for v in values:
+            total += v
+    return total
+
+
+def walk_a_reassigned_range() -> None:
+    """Index the first range, then loop over the range that replaced it."""
+    mut values = range(3)
+    println(values[0])
+    values = range(4)
+    mut total = 0
+    for v in values:
+        total += v
+    println(total)
+
+
+def generate_from_a_bound_range_in_a_loop() -> int:
+    """Draw a generator expression from one bound range on every pass of an outer loop."""
+    values = range(3)
+    mut total = 0
+    for _ in range(2):
+        tens = (v * 10 for v in values).collect()
+        total += sum(tens)
+    return total
+
+
 pub def main() -> None:
-    """Print `total` after preparing the fixture inputs."""
+    """Print `total` after preparing the fixture inputs, then each bound range read more than once."""
+    observe_builtin_range()
     r = 0..10
     mut total = 0
     for i in r:
         total += i
     println(total)
+    println(walk_a_bound_range_in_a_loop())
+    walk_a_reassigned_range()
+    println(generate_from_a_bound_range_in_a_loop())

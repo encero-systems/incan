@@ -1,0 +1,240 @@
+"""Verify the relink bootstrap takes its native providers from the installed generation's sources on every form."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.native_source_evidence import fingerprint
+from bootstrap_io import io_result, make_directory, write
+from bootstrap_selection import select_bootstrap
+from options import RelinkLocation
+from release_git import command_text, require_commit
+from relink_seed_search import (
+    INSTALLED_SOURCE_FILE, read_installed_source, record_installed_source, recorded_source, installed_source_text,
+)
+
+const INSTALLED_SOURCE: str = "pub fn installed() {}\n"
+const PLATFORM_MANIFEST: str = "[project]\nname = \"incan_platform\"\n\n[rust]\nname = \"incan_platform\"\n"
+# The installed Oven's recorded source identity, and a later Oven source tree's.
+const INSTALLED_OVEN: str = "sha256:installed-oven"
+const LATER_OVEN: str = "sha256:later-oven"
+const PLATFORM_MODULE: str = "pub def platform() -> None:\n    pass\n"
+
+
+def test_an_installation_without_platform_sources_is_refused_by_its_bundle() -> Result[None, str]:
+    """A bundle that ships no Platform sources is too old for the launcher: the refusal names the bundle to install."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    location = fixture_location(temporary.path())
+    installation(location.home, "")?
+    io_result(location.home.joinpath("toolchains/0.1.0/platform").remove_tree())?
+    checkout(location.repo)?
+    commit(location.repo, "installed sources")?
+    match select_bootstrap(location):
+        Ok(_) => assert false, "an installation without Platform sources was selected"
+        Err(reason) =>
+            assert "ships no Platform sources" in reason, reason
+            assert "older than 0.6.0-dev.16" in reason and "install the 0.6.0-dev.16 bundle" in reason, reason
+    return Ok(None)
+
+
+def test_bootstrap_selects_the_installed_sources_of_a_changed_checkout() -> Result[None, str]:
+    """
+    A checkout that changes an installed native crate builds its bootstrap from the commit the installation was built
+    from, and its driver against rebuilt providers, whatever the relink's form. An unchanged checkout selects no commit,
+    searches no history and keeps the installed providers.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    location = fixture_location(temporary.path())
+    installation(location.home, "")?
+    checkout(location.repo)?
+    commit(location.repo, "installed sources")?
+    installed_commit = command_text("git", ["-C", location.repo.0, "rev-parse", "HEAD"])?.strip()
+
+    unchanged = select_bootstrap(location)?
+    assert unchanged.seed == "", f"an unchanged checkout selected {unchanged.seed}"
+    assert not unchanged.rebuild
+
+    fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), "pub fn changed() {}\n")?
+    commit(location.repo, "changed native crate")?
+    changed = select_bootstrap(location)?
+    assert changed.seed == installed_commit, f"the bootstrap selected '{changed.seed}'"
+    assert changed.rebuild, "a checkout that changes an installed native crate kept the installed providers"
+    return Ok(None)
+
+
+def test_seed_search_passes_over_a_later_oven_with_the_installed_native_sources() -> Result[None, str]:
+    """
+    An ancestor whose native sources match the installation but whose Oven sources are later is not the seed: the
+    helper built from it would write records the installed compiler cannot read. The search goes on to the commit
+    with the installed Oven source identity.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    location = fixture_location(temporary.path())
+    installation(location.home, INSTALLED_OVEN)?
+    checkout(location.repo)?
+    oven_identity = location.repo.joinpath("workspaces/oven/identity")
+    fixture_file(oven_identity, INSTALLED_OVEN)?
+    commit(location.repo, "installed sources")?
+    installed_commit = command_text("git", ["-C", location.repo.0, "rev-parse", "HEAD"])?.strip()
+    fixture_file(oven_identity, LATER_OVEN)?
+    commit(location.repo, "later Oven sources")?
+    fixture_file(location.repo.joinpath("scripts/later.incn"), "# later scripts\n")?
+    commit(location.repo, "later scripts, the same Oven sources")?
+    fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), "pub fn changed() {}\n")?
+    commit(location.repo, "changed native crate")?
+
+    selected = select_bootstrap(location)?
+    assert selected.seed == installed_commit, f"the search selected '{selected.seed}', not the installed sources"
+    assert selected.rebuild
+
+    # A history whose only commit has the installed native sources and later Oven sources has no seed. The new version
+    # makes the relink search it; the search refuses, naming what it sought and the way out, never a nearest match.
+    git(location.repo, ["update-ref", "-d", "HEAD"])?
+    fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), INSTALLED_SOURCE)?
+    fixture_file(location.repo.joinpath("scripts/loaf.toml"), '[project]\nname = "scripts"\nversion = "0.2.0"\n')?
+    commit(location.repo, "a history without the installed Oven sources")?
+    match select_bootstrap(location):
+        Ok(found) => assert false, f"a history without the installed Oven sources selected '{found.seed}'"
+        Err(reason) =>
+            assert f"Oven sources ({INSTALLED_OVEN})" in reason, reason
+            assert "SELFBUILD_SEED_SOURCE=<full commit name>" in reason, reason
+    return Ok(None)
+
+
+def test_seed_search_takes_the_commit_the_installation_records() -> Result[None, str]:
+    """
+    An installation that records the commit it was built from is checked at that commit alone: one Oven question, no
+    walk. A recorded commit outside this history, or a home without the record, takes the walk as before.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    location = fixture_location(temporary.path())
+    installation(location.home, INSTALLED_OVEN)?
+    checkout(location.repo)?
+    oven_identity = location.repo.joinpath("workspaces/oven/identity")
+    fixture_file(oven_identity, INSTALLED_OVEN)?
+    commit(location.repo, "installed sources")?
+    installed_commit = command_text("git", ["-C", location.repo.0, "rev-parse", "HEAD"])?.strip()
+    fixture_file(oven_identity, LATER_OVEN)?
+    commit(location.repo, "later Oven sources")?
+    fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), "pub fn changed() {}\n")?
+    commit(location.repo, "changed native crate")?
+    toolchain = location.home.joinpath("toolchains/0.1.0")
+    questions = location.home.joinpath("questions")
+
+    record_installed_source(toolchain, installed_commit)?
+    assert recorded_source(toolchain)? == installed_commit
+    assert select_bootstrap(location)?.seed == installed_commit
+    asked = io_result(questions.read_text("utf-8", "strict"))?
+    assert asked == "named\n", f"the recorded commit took more than one Oven question: {asked}"
+
+    # A record of a commit this history does not hold is passed over, and the walk still finds the installed sources.
+    io_result(questions.unlink())?
+    record_installed_source(toolchain, "0123456789abcdef0123456789abcdef01234567")?
+    assert select_bootstrap(location)?.seed == installed_commit
+    assert len(io_result(questions.read_text("utf-8", "strict"))?.split("\n")) > 2, "the walk named no ancestors"
+
+    # A checkout with changes records no commit, and removes a record it finds.
+    record_installed_source(toolchain, "")?
+    assert not toolchain.joinpath(INSTALLED_SOURCE_FILE).exists()
+    assert recorded_source(toolchain)? == ""
+    return Ok(None)
+
+
+def test_the_installed_source_record_is_one_canonical_typed_record() -> Result[None, str]:
+    """The record reads back the commit it was printed from, and a text that is not its canonical form is refused."""
+    commit_name = "0123456789abcdef0123456789abcdef01234567"
+    text = installed_source_text(commit_name)?
+    assert read_installed_source(text)? == commit_name
+    match read_installed_source(text.replace(commit_name, "")):
+        Ok(found) => assert false, f"an empty commit was read as '{found}'"
+        Err(_) => pass
+    match read_installed_source(text + "\n"):
+        Ok(_) => assert false, "a text that is not the record's canonical form was read"
+        Err(_) => pass
+    return Ok(None)
+
+
+def test_seed_commit_must_be_named_in_full() -> Result[None, str]:
+    """Take a full commit name, say that an abbreviation must be written out, and refuse a name of no commit."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repo = temporary.path()
+    fixture_file(repo.joinpath("loaf.toml"), "# fixture\n")?
+    git(repo, ["init", "-q"])?
+    commit(repo, "fixture")?
+    full = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    assert require_commit(repo, full, "SEED")? == full
+    match require_commit(repo, full[:10], "SEED"):
+        Ok(_) => assert false, "an abbreviated seed commit was taken"
+        Err(reason) => assert reason == f"SEED needs the full name of a commit: {full[:10]} abbreviates {full}", reason
+    match require_commit(repo, "0000000000000000000000000000000000000000", "SEED"):
+        Ok(_) => assert false, "a seed that names no commit was taken"
+        Err(reason) => assert "SEED does not identify a commit in this repository" in reason, reason
+    return Ok(None)
+
+
+def fixture_location(root: Path) -> RelinkLocation:
+    """A checkout and a home under one scratch directory, the home building its own bootstrap."""
+    home = root.joinpath("home")
+    return RelinkLocation(
+        repo=root.joinpath("repo"), home=home, lane=root.joinpath("lane"), builder=home.joinpath("bin/incan"),
+        helper_home=home,
+    )
+
+
+def checkout(repo: Path) -> Result[None, str]:
+    """A Git checkout whose native crate and Platform are the installation's sources."""
+    fixture_file(repo.joinpath("loaf.toml"), "[workspace]\nmembers = []\n")?
+    fixture_file(repo.joinpath("scripts/loaf.toml"), '[project]\nname = "scripts"\nversion = "0.1.0"\n')?
+    fixture_file(
+        repo.joinpath("loaves/kernel/incan_lang/loaf.toml"),
+        '[project]\nname = "incan_lang"\nversion = "0.1.0"\n\n[rust]\nname = "incan_lang"\n',
+    )?
+    fixture_file(repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), INSTALLED_SOURCE)?
+    fixture_file(repo.joinpath("loaves/platform/loaf.toml"), PLATFORM_MANIFEST)?
+    fixture_file(repo.joinpath("loaves/platform/src/platform.incn"), PLATFORM_MODULE)?
+    return git(repo, ["init", "-q"])
+
+
+def installation(home: Path, oven_identity: str) -> Result[None, str]:
+    """
+    An earlier-layout installation with one native producer and shipped Platform sources. With an Oven source
+    identity, its manifest records it and its Oven names a checked-out tree's by that tree's `workspaces/oven/identity`.
+    """
+    toolchain = home.joinpath("toolchains/0.1.0")
+    producer = toolchain.joinpath("native/incan_lang")
+    mut recorded = ""
+    if oven_identity != "":
+        recorded = f', "oven_source_identity": {{"rule": "incan.project.sources/1", "digest": "{oven_identity}"}}'
+        oven = home.joinpath("bin/incan")
+        answer = '{"digest":"%s","rule":"incan.project.sources/1"}'
+        # Each question is counted in the home, so a test can say how many trees the search named.
+        question = "echo named >> \"$INCAN_HOME/questions\"\n"
+        fixture_file(oven, "#!/bin/sh\n" + question + "printf '" + answer + "' \"$(cat workspaces/oven/identity)\"\n")?
+        _ = command_text("chmod", ["755", oven.0])?
+    externs = '"externs": [{"name": "incan_lang", "path": "native/incan_lang/libincan_lang.rlib"}]'
+    fixture_file(toolchain.joinpath("toolchain.json"), f'{{"name": "0.1.0", {externs}{recorded}}}\n')?
+    fixture_file(producer.joinpath("library.d"), "libincan_lang.rlib: src/lib.rs\n")?
+    digest = fingerprint([f"src::lib.rs {hexlify(sha256.digest(INSTALLED_SOURCE.encode("utf-8")))}"])?
+    fixture_file(producer.joinpath("library.portable-inputs"), f"sources {digest}\n")?
+    fixture_file(toolchain.joinpath("platform/loaf.toml"), PLATFORM_MANIFEST)?
+    return fixture_file(toolchain.joinpath("platform/src/platform.incn"), PLATFORM_MODULE)
+
+
+def commit(repo: Path, message: str) -> Result[None, str]:
+    """Commit every fixture file as one history step."""
+    git(repo, ["add", "-A"])?
+    return git(repo, ["commit", "--quiet", "-m", message])
+
+
+def fixture_file(path: Path, contents: str) -> Result[None, str]:
+    """Create one file in the fixture checkout or installation."""
+    make_directory(path.parent())?
+    return write(path, contents)
+
+
+def git(repo: Path, arguments: list[str]) -> Result[None, str]:
+    """Run Git with a fixture-local identity."""
+    _ = command_text(
+        "git", ["-C", repo.0, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"] + arguments,
+    )?
+    return Ok(None)

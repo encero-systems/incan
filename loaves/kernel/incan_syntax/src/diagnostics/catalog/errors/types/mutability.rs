@@ -6,8 +6,54 @@ use super::{CompileError, Span};
 
 /// Report an assignment, compound assignment or in-place write to a variable declared without `mut`.
 pub fn mutation_without_mut(name: &str, span: Span) -> CompileError {
-    CompileError::type_error(format!("Cannot mutate '{}' - variable is immutable", name), span)
-        .with_hint(format!("Declare with 'mut' to allow mutation: mut {} = ...", name))
+    change_through_immutable_binding(name, ImmutableBinding::Local, None, span)
+}
+
+/// The binding a refused change goes through, which decides how the hint spells `mut`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImmutableBinding {
+    /// A local declared without `mut`, which `mut name = ...` declares mutable.
+    Local,
+    /// A parameter declared without `mut`, which `mut name: T` declares mutable.
+    Parameter,
+}
+
+/// An operator or statement the author wrote that calls a hook declared `mut self` on a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookUse<'a> {
+    /// What the author wrote, as a refusal quotes it: `'bag[...]'`, `'len(bag)'`, `the condition 'bag'`.
+    pub written: &'a str,
+    /// The hook it calls, `__getitem__`.
+    pub hook: &'a str,
+}
+
+/// Report a change through `name`, a binding declared without `mut` (#1561): an assignment or a field or element
+/// write, or the use of an operator whose hook is declared `mut self` (`hook`), which says what the author wrote.
+pub fn change_through_immutable_binding(
+    name: &str,
+    binding: ImmutableBinding,
+    hook: Option<HookUse<'_>>,
+    span: Span,
+) -> CompileError {
+    let (what, hint) = match binding {
+        ImmutableBinding::Local => (
+            "variable",
+            format!("Declare with 'mut' to allow mutation: mut {name} = ..."),
+        ),
+        ImmutableBinding::Parameter => (
+            "parameter",
+            format!("Declare the parameter with 'mut' to allow mutation: mut {name}: ..."),
+        ),
+    };
+    let message = match hook {
+        None => format!("Cannot mutate '{name}' - {what} is immutable"),
+        Some(used) => format!(
+            "Cannot mutate '{name}' through {}, which calls {} declared 'mut self' - {what} is immutable",
+            used.written, used.hook
+        ),
+    };
+    CompileError::type_error(message, span)
+        .with_hint(hint)
         .with_note("In Incan, variables are immutable by default for safety")
         .with_note("This prevents accidental modifications and makes code easier to reason about")
 }
@@ -202,6 +248,8 @@ pub enum SelfMutation<'a> {
         /// The method the body calls on the place.
         callee: &'a str,
     },
+    /// The body uses an operator on a place rooted at the receiver whose hook is declared `mut self`, `self.items[0]`.
+    OperatorHook(HookUse<'a>),
 }
 
 /// Report a method that changes the object it is called on while its receiver is a plain `self` (#1723).
@@ -222,6 +270,10 @@ pub fn self_mutation_requires_mut_self(
         SelfMutation::MutatingCall { callee } => {
             format!("Method '{method}' calls '{target}.{callee}()', which changes '{target}', but takes 'self'")
         }
+        SelfMutation::OperatorHook(used) => format!(
+            "Method '{method}' uses {}, which calls {} declared 'mut self' and changes '{target}', but takes 'self'",
+            used.written, used.hook
+        ),
     };
     CompileError::type_error(message, span)
         .with_stable_code("INCAN-T0102")
@@ -283,6 +335,27 @@ pub enum MutParameterChange {
     /// The body that runs is not known at the call (a method reached by trait dispatch, a callable known only by its
     /// type, a declaration whose body the check does not read), and it may change the parameter.
     MayChange,
+}
+
+/// Refuse a Callable that may change its state when called, given where a `Borrowed[Callable[...]]` is expected.
+///
+/// A `mut` Callable parameter needs exclusive access to be called, which a shared borrow never gives; the function
+/// that takes the borrow could not call it. `argument` names the given value, `callee` and `parameter` the declaration.
+/// `INCAN-T0117` is its stable code.
+pub fn mutable_callable_lent_shared(argument: &str, callee: &str, parameter: Option<&str>, span: Span) -> CompileError {
+    let slot = parameter.map_or_else(|| "a parameter".to_string(), |name| format!("parameter '{name}'"));
+    CompileError::type_error(
+        format!(
+            "'{argument}' may change its state when called, so it cannot be lent shared to {slot} of '{callee}', \
+             which takes a 'Borrowed[Callable[...]]'"
+        ),
+        span,
+    )
+    .with_stable_code("INCAN-T0117")
+    .with_hint(format!(
+        "Take the Callable plainly or as 'mut' in '{callee}', or pass a Callable that does not change its state"
+    ))
+    .with_note("A Callable declared 'mut' is called through exclusive access, which a shared borrow never gives")
 }
 
 /// Refuse an argument for a `mut` parameter whose changes reach the caller when the callee changes it and the change

@@ -7,6 +7,7 @@ from std.fs import Path
 from std.json import JsonValue, parse
 from header import Header, lines_of
 from run import Outcome
+from unit_text import DescribedLoaf, DescribedUnit, read_described_unit
 
 # What an expected output line writes for a duration the run prints in seconds, such as the native test harness's
 # `finished in 0.00s`.
@@ -152,34 +153,52 @@ def described(header: Header, outcome: Outcome) -> list[str]:
     mut failures = stderr_and_exit(header, outcome)
     if outcome.code != Some(0) or len(failures) > 0:
         return failures
-    match parse(outcome.stdout):
-        Err(error) => return [f"describe-unit printed no JSON unit description ({error.message()})"]
-        Ok(unit) =>
-            mut dependencies: list[str] = []
-            mut standard: list[str] = []
-            for loaf in json_list(unit, "loaves"):
-                name = json_str(loaf, "name")
-                if json_bool(loaf, "standard"):
-                    standard.append(name)
-                elif not json_bool(loaf, "toolchain_provided"):
-                    dependencies.append(f"{json_str(loaf, "key")} {name}")
-            if header.declares("expect-dependencies"):
-                expected = sorted(header.items("expect-dependencies"))
-                if sorted(dependencies) != expected:
-                    failures.append(
-                        f"dependencies differ\n{block("expected", expected)}\n{block("actual", sorted(dependencies))}",
-                    )
-            for package in header.items("expect-std-packages"):
-                if package not in standard:
-                    failures.append(f"standard package `{package}` is missing; the unit has {listing(sorted(standard))}")
-            if header.declares("expect-active-features"):
-                expected = sorted(header.items("expect-active-features"))
-                features = sorted([json_text(item) for item in json_list(unit, "active_features")])
-                if features != expected:
-                    failures.append(
-                        f"active features differ\n{block("expected", expected)}\n{block("actual", features)}",
-                    )
+    unit = match described_facts(outcome.stdout):
+        Ok(found) => found
+        Err(error) => return [f"describe-unit printed no unit description ({error})"]
+    mut dependencies: list[str] = []
+    mut standard: list[str] = []
+    for loaf in unit.loaves:
+        if loaf.standard:
+            standard.append(loaf.name)
+        elif not loaf.toolchain_provided:
+            dependencies.append(f"{loaf.key} {loaf.name}")
+    if header.declares("expect-dependencies"):
+        expected = sorted(header.items("expect-dependencies"))
+        if sorted(dependencies) != expected:
+            failures.append(
+                f"dependencies differ\n{block("expected", expected)}\n{block("actual", sorted(dependencies))}",
+            )
+    for package in header.items("expect-std-packages"):
+        if package not in standard:
+            failures.append(f"standard package `{package}` is missing; the unit has {listing(sorted(standard))}")
+    if header.declares("expect-active-features"):
+        expected = sorted(header.items("expect-active-features"))
+        features = sorted(unit.active_features)
+        if features != expected:
+            failures.append(f"active features differ\n{block("expected", expected)}\n{block("actual", features)}")
     return failures
+
+
+pub def described_facts(text: str) -> Result[DescribedUnit, str]:
+    """
+    The described unit, from its record's COMIC text, or from the JSON description a toolchain from before unit
+    records prints; the reference census still runs one as its seed.
+    """
+    if not text.strip().startswith("{"):
+        return read_described_unit(text)
+    unit = parse(text).map_err((error) => error.message())?
+    mut loaves: list[DescribedLoaf] = []
+    for loaf in json_list(unit, "loaves"):
+        loaves.append(DescribedLoaf(
+            key=json_str(loaf, "key"), name=json_str(loaf, "name"), standard=json_bool(loaf, "standard"),
+            toolchain_provided=json_bool(loaf, "toolchain_provided"),
+        ))
+    return Ok(DescribedUnit(
+        kind=json_str(unit, "kind"), profile=json_str(unit, "profile"), project_root=json_str(unit, "project_root"),
+        source=json_str(unit, "source"), source_root=json_str(unit, "source_root"), project_library=None,
+        loaves=loaves, active_features=[json_text(item) for item in json_list(unit, "active_features")],
+    ))
 
 
 def json_list(value: JsonValue, key: str) -> list[JsonValue]:

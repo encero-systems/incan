@@ -107,7 +107,8 @@ impl TypeChecker {
         let result = self.check_program_internal(program, preserve_dependency_semantics);
         self.clear_nominal_identity_cache();
         result?;
-        let (_, diagnostics) = super::StoredCallableContracts::settle([self.type_info.stored_callable_evidence()]);
+        let (_, diagnostics) =
+            super::StoredCallableContracts::settle([(self.type_info.stored_callable_evidence(), true)]);
         if diagnostics.is_empty() {
             Ok(())
         } else {
@@ -234,6 +235,7 @@ impl TypeChecker {
         #[cfg(test)]
         self.body_enclosing_observations.clear();
         self.check_work = CheckWork::default();
+        self.type_info.protocols.static_reader_flows.clear();
         self.body_checks.clear();
         self.record_positions.pending.clear();
         self.record_positions.types.clear();
@@ -303,6 +305,7 @@ impl TypeChecker {
         self.mutable_bindings.clear();
         self.static_alias_bindings.clear();
         self.read_only_binding_spans.clear();
+        self.closure_bindings.clear();
         self.closure_depth = 0;
         self.scoped_c_string_view_receivers.clear();
         self.unbound_scoped_c_string_views.clear();
@@ -442,7 +445,7 @@ impl TypeChecker {
         let settled = if self.legacy_body_checking {
             self.legacy_resolve_mut_arguments();
             self.refuse_copying_dict_lookups_of_uncopyable_values();
-            Ok(())
+            Ok(super::ownership_contracts::flow::MutationEffects::default())
         } else {
             self.settle_body_checks(&mut positions)
         };
@@ -455,6 +458,8 @@ impl TypeChecker {
                 CompileError::new(format!("internal compiler error: {fault}"), Span::default())
                     .with_note("this is a defect in the compiler, not an error in the program"),
             );
+        } else if let Ok(effects) = settled {
+            self.validate_static_readers(program, &effects);
         }
     }
 
@@ -536,6 +541,7 @@ impl TypeChecker {
                 .push(CompileError::type_error(error.to_string(), Span::default()));
         }
         self.refuse_untyped_values();
+        self.finish_async_call_uses(0);
         // Split fatal errors from non-fatal diagnostics.
         let all = std::mem::take(&mut self.errors);
         let (fatal, non_fatal): (Vec<_>, Vec<_>) = all

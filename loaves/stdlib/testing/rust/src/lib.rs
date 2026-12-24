@@ -5,6 +5,9 @@
 
 #![deny(clippy::unwrap_used)]
 
+use std::path::PathBuf;
+use std::sync::{Mutex, Once, PoisonError};
+
 pub use incan_lang::lang::testing::{
     RUNNER_ONLY_MARKER_NAMES, TESTING_MARKER_FIXTURE, TESTING_MARKER_MARK, TESTING_MARKER_PARAMETRIZE,
     TESTING_MARKER_RESOURCE, TESTING_MARKER_SERIAL, TESTING_MARKER_SKIP, TESTING_MARKER_SKIPIF, TESTING_MARKER_SLOW,
@@ -151,6 +154,37 @@ pub fn param_case<T>(value: T, _marks: Vec<String>, _id: String) -> T {
     value
 }
 
+/// The directories the built-in `tmp_path` and `tmp_workdir` fixtures made in this process, removed when it exits.
+static FIXTURE_DIRECTORIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FIXTURE_REMOVAL: Once = Once::new();
+
+unsafe extern "C" {
+    /// The C library's exit hook. `std::process::exit` and a return from `main` run it, so it runs when libtest's
+    /// harness ends, whether its tests passed or failed.
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Remove `path`, a directory built-in fixtures made, when the test process exits; registering it again does nothing. A
+/// failed or panicking test is caught by the harness, which still exits through the hook, so its directories go too.
+pub fn remove_at_exit(path: PathBuf) {
+    FIXTURE_REMOVAL.call_once(|| {
+        // SAFETY: the callback is a plain function that captures nothing and does not unwind.
+        let _ = unsafe { atexit(remove_fixture_directories) };
+    });
+    let mut directories = FIXTURE_DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !directories.contains(&path) {
+        directories.push(path);
+    }
+}
+
+/// Remove every directory registered with [`remove_at_exit`]. A directory that is already gone is no failure.
+extern "C" fn remove_fixture_directories() {
+    let directories = std::mem::take(&mut *FIXTURE_DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner));
+    for directory in directories {
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
 /// Environment mutation fixture helper.
 ///
 /// Values changed through this helper are restored when the helper is dropped.
@@ -220,8 +254,8 @@ mod tests {
         RUNNER_ONLY_MARKER_NAMES, TESTING_MARKER_FIXTURE, TESTING_MARKER_MARK, TESTING_MARKER_PARAMETRIZE,
         TESTING_MARKER_RESOURCE, TESTING_MARKER_SERIAL, TESTING_MARKER_SKIP, TESTING_MARKER_SKIPIF,
         TESTING_MARKER_SLOW, TESTING_MARKER_TEST, TESTING_MARKER_TIMEOUT, TESTING_MARKER_XFAIL, TESTING_MARKER_XFAILIF,
-        fail_t, fixture, mark, parametrize, resource, serial, skip, skipif, slow, test,
-        testing_marker_runtime_misuse_message, timeout, xfail, xfailif,
+        fail_t, fixture, mark, parametrize, remove_at_exit, remove_fixture_directories, resource, serial, skip, skipif,
+        slow, test, testing_marker_runtime_misuse_message, timeout, xfail, xfailif,
     };
 
     fn panic_message(payload: &(dyn Any + Send)) -> Option<&str> {
@@ -277,6 +311,20 @@ mod tests {
         assert_marker_runtime_misuse(TESTING_MARKER_PARAMETRIZE, || {
             parametrize("value".to_string(), vec![1]);
         })?;
+        Ok(())
+    }
+
+    /// A built-in fixture's directory, with what a test wrote in it, is gone once the exit hook has run.
+    #[test]
+    fn fixture_directories_are_removed_at_exit() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!("incan-test-{}-removed-at-exit", std::process::id()));
+        std::fs::create_dir_all(directory.join("written"))?;
+        std::fs::write(directory.join("written/file"), "kept until exit")?;
+        remove_at_exit(directory.clone());
+        remove_at_exit(directory.clone());
+        assert!(directory.is_dir());
+        remove_fixture_directories();
+        assert!(!directory.exists(), "{} survived the exit hook", directory.display());
         Ok(())
     }
 

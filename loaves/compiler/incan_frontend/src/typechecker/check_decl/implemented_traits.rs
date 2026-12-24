@@ -11,7 +11,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 use crate::ast::{Declaration, Program};
 use crate::symbols::{MethodInfo, ResolvedType, SymbolKind, TypeBoundInfo, TypeInfo};
 
-use super::super::derive_contract::standard_comparison_signature;
+use super::super::derive_contract::comparison_supplies_trait;
 use super::super::semantic_type_from_resolved;
 use super::{MemberBindingSurface, TypeChecker};
 
@@ -93,7 +93,7 @@ impl TypeChecker {
                     && method.has_body
                     && method.type_params.is_empty()
                     && method.trait_target.is_none()
-                    && (trait_id != TraitId::Eq || standard_comparison_signature(method, name, type_params))
+                    && (trait_id != TraitId::Eq || comparison_supplies_trait(method, name, type_params))
                     && self.method_sigs_compatible(
                         &requirement,
                         &self.concretize_trait_method_requirement(method, &self_ty),

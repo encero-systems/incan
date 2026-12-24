@@ -32,6 +32,8 @@ use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
 
 #[cfg(test)]
+mod program_entry_tests;
+#[cfg(test)]
 mod static_storage_tests;
 
 mod namespace_bodies;
@@ -54,6 +56,10 @@ pub struct CompilationAnalysis {
     namespace_bodies: NamespaceBodies,
     pub(crate) namespace_package_roots: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
+    /// A bounded index into the owned header list; source keys copy once and retire with this analysis. A source has
+    /// at most one header: collection keeps one module per physical file, a module is admitted by a record or by a
+    /// header but never both, and admission refuses a header whose source is not the module's.
+    lowering_namespace_positions: BTreeMap<String, usize>,
 }
 
 impl CompilationAnalysis {
@@ -232,9 +238,9 @@ impl CompilationAnalysis {
         &self,
         source: &str,
     ) -> Option<&dyn incan_frontend::checker_records::GraphNamespaceInterface> {
-        self.lowering_namespaces
-            .iter()
-            .find(|header| header.source == source)
+        self.lowering_namespace_positions
+            .get(source)
+            .and_then(|index| self.lowering_namespaces.get(*index))
             .map(|header| header.interface.as_ref())
     }
 }
@@ -355,6 +361,16 @@ impl CompilationSession {
                 .iter()
                 .map(|binding| (binding.name.as_str(), binding.path.as_path())),
         );
+        loaves.bind_admitted_copies(
+            unit.loaves
+                .iter()
+                .filter(|loaf| loaf.admitted_copy && !loaf.standard)
+                .map(|loaf| loaf.key.as_str()),
+        );
+        loaves.bind_program_entry_library(
+            unit.library_entry_module(&unit.source)
+                .and(unit.project_library.as_deref()),
+        );
         let loaves = Arc::new(loaves);
         // Prelude names are resolved through the declared owner's named namespace and declaration records.
         // Source-selected conversion and entry contracts perform their own authenticated demands.
@@ -432,7 +448,8 @@ impl CompilationSession {
     pub(crate) fn publish_vocabulary_replies(&self, entry: &Path, modules: &[ParsedModule]) {
         // A native attempt collects from the canonical spelling of the unit's source.
         let source = &self.unit.source;
-        let own_entry = entry == source.as_path() || source.canonicalize().is_ok_and(|source| source == entry);
+        let own_entry =
+            entry == source.as_path() || incan_loaf_names::physical(source).is_ok_and(|source| source == entry);
         if self.checked_metadata || !own_entry {
             return;
         }
@@ -529,7 +546,7 @@ impl CompilationSession {
             "incan_driver::resolve_rust_facts"
         )
         .entered();
-        if let Some(selected) = &self.unit.graph_rust_records {
+        if let Some(selected) = &self.unit.graph_rust_demand {
             let uncovered = self.uncovered_rust_paths(paths)?;
             let decoded =
                 LoafIndex::read_rust_abi_cache(selected).map_err(|error| CliError::failure(error.to_string()))?;
@@ -620,6 +637,11 @@ impl CompilationSession {
         checked: TypecheckedModules,
     ) -> CompilationAnalysis {
         let mut lowering_namespaces = checked.lowering_namespaces;
+        let mut lowering_namespace_positions = lowering_namespaces
+            .iter()
+            .enumerate()
+            .map(|(index, header)| (header.source.clone(), index))
+            .collect::<BTreeMap<_, _>>();
         let mut namespace_package_roots = checked.namespace_package_roots;
         let mut type_info_by_path = BTreeMap::new();
         let mut type_info_by_module_path = BTreeMap::new();
@@ -641,6 +663,7 @@ impl CompilationSession {
                     NamespaceBody::selected(header.source.clone(), header.planning.clone()),
                 );
                 namespace_package_roots.extend(header.package_roots.iter().cloned());
+                lowering_namespace_positions.insert(header.source.clone(), lowering_namespaces.len());
                 lowering_namespaces.push(header);
             } else if let Some(body) = namespace_body {
                 namespace_bodies.insert(module.file_path.clone(), NamespaceBody::Ready(Arc::new(body)));
@@ -660,6 +683,7 @@ impl CompilationSession {
                 records: Arc::clone(&self.graph_body_records),
             },
             lowering_namespaces,
+            lowering_namespace_positions,
             namespace_package_roots,
         }
     }

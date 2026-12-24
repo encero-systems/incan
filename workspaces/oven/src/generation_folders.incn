@@ -1,0 +1,83 @@
+"""
+The folder a toolchain's Bakery lives in: the folder of its store generation, inside the resolved Bakery location.
+
+Every resolved location, whether `INCAN_BAKERY`, `[storage] root` or `bakery` in the home, holds one store per
+generation. Generation 4, the generation of every toolchain released before generations had folders, is the location
+itself. A later generation `N` lives in `gN` inside it. Toolchains of generation 4 leave an entry of the store's top
+level that they do not know alone, so two generations share one location and each reads only its own format.
+"""
+
+from std.fs import Path
+from rust::std::io import Write, stderr
+from rust::std::string import String as RustString
+from pub::incan_platform.store import UNSUFFIXED_GENERATION
+
+const FOLDER_PREFIX: str = "g"
+
+
+pub def generation_folder(location: Path, generation: int) -> Path:
+    """The folder of `generation`'s store in the resolved Bakery `location`."""
+    if generation <= UNSUFFIXED_GENERATION:
+        return location
+    return location.joinpath(f"{FOLDER_PREFIX}{generation}")
+
+
+pub def folder_generation(name: str) -> Option[int]:
+    """The generation a top-level entry of a location is the folder of, or none for an entry of the unsuffixed store."""
+    if not name.startswith(FOLDER_PREFIX) or len(name) == len(FOLDER_PREFIX) or len(name) > 10:
+        return None
+    digits = name[len(FOLDER_PREFIX):]
+    if digits.startswith("0"):
+        return None
+    for character in digits:
+        if character not in "0123456789":
+            return None
+    generation = int(digits)
+    if generation <= UNSUFFIXED_GENERATION:
+        return None
+    return Some(generation)
+
+
+pub def present_generations(location: Path) -> Result[list[int], str]:
+    """
+    The generations that have a store in `location`, in ascending order: the unsuffixed generation when the location
+    holds any entry that is not a generation folder, and each generation folder.
+    """
+    mut generations: list[int] = []
+    if not location.is_dir():
+        return Ok(generations)
+    mut unsuffixed = false
+    for entry in location.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        match folder_generation(entry.name()):
+            Some(generation) =>
+                if entry.is_dir() and not entry.is_symlink():
+                    generations.append(generation)
+                else:
+                    unsuffixed = true
+            None => unsuffixed = true
+    if unsuffixed:
+        generations.append(UNSUFFIXED_GENERATION)
+    return Ok(sorted(generations))
+
+
+pub def provision_generation(location: Path, generation: int) -> Result[Option[str], str]:
+    """
+    Create `generation`'s folder in `location` when it is missing. When that creation finds another generation's store
+    in the location, the returned line names both; otherwise there is nothing to say. The unsuffixed generation's
+    folder is the location, which the store creates itself.
+    """
+    folder = generation_folder(location, generation)
+    if generation <= UNSUFFIXED_GENERATION or folder.is_dir():
+        return Ok(None)
+    others = [found for found in present_generations(location)? if found != generation]
+    folder.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    if len(others) == 0:
+        return Ok(None)
+    named = ", ".join([f"generation {found} at {generation_folder(location, found).0}" for found in others])
+    return Ok(Some(f"the Bakery of store generation {generation} starts at {folder.0}; {named} stays as it is"))
+
+
+pub def announce(line: str) -> None:
+    """Write one notice line to standard error; a closed stream cannot be told about, so it is ignored."""
+    mut output = stderr()
+    _ = output.write_all(RustString.from(f"oven: {line}\n").into_bytes())

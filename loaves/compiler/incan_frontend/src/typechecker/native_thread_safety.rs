@@ -559,7 +559,7 @@ mod tests {
 
     use super::{ResolvedType, RustItemKind, RustTraitBound, TypeChecker};
     use crate::loaf_index::LoafIndex;
-    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+    use crate::rust_abi_cache::{NativeFacts, RustAbiCache};
 
     /// A fixed array's recorded Clone implementation binds both its length and its element obligation.
     #[test]
@@ -615,9 +615,10 @@ mod tests {
             }),
         };
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(
-            &BTreeMap::from([(path.into(), item)]),
-        )?)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts(
+            "fixture",
+            &NativeFacts::from(BTreeMap::from([(path.into(), item)])),
+        )?));
         let mut checker = TypeChecker::new();
         checker.set_loaves(Arc::new(loaves));
         assert_eq!(

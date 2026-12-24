@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 mod attach;
 mod generic_members;
+mod publication;
 
 const PROJECT_SOURCE_MODULES_MARKER: &str = ".project-source-modules-v1";
 const PROJECT_SOURCE_MODULES_FILE: &str = "project-source-modules-v1.json";
@@ -66,6 +67,8 @@ pub(super) struct PendingBodyValue {
     pub(super) local: Vec<u8>,
     pub(super) final_value: Vec<u8>,
     body_ir: Vec<u8>,
+    /// The body item the owner row names, written in its module's item pack.
+    item: Option<Vec<u8>>,
     prepared_body_ir: Option<PreparedExecutableOwner>,
     dependency_reads: Vec<internal_models::CompiledBodyDependencyRead>,
     scope_names: Vec<String>,
@@ -86,13 +89,17 @@ struct PendingNamespaceValue {
     warnings: Arc<[incan_frontend::diagnostics::CompileError]>,
     stored_callable_evidence: Arc<incan_frontend::typechecker::StoredCallableEvidence>,
     package_roots: Vec<CanonicalSymbolId>,
-    interface_owner: Arc<dyn GraphNamespaceInterface>,
+    interface_owner: Option<Arc<dyn GraphNamespaceInterface>>,
+    /// A library's checked declaration remains private until its native meanings complete.
+    pending_interface: Option<Arc<incan_frontend::typechecker::CheckedNamespaceInterface>>,
     settled_inputs: Vec<(CompilerNodeId, String)>,
     member_owners: std::collections::BTreeMap<incan_semantics_core::CanonicalSymbolId, String>,
     member_witnesses: Vec<Vec<String>>,
     call_reads: Vec<internal_models::SettledCallRead>,
     call_contracts: Option<Vec<internal_models::SettledCallContract>>,
     body_ir: Vec<u8>,
+    /// The namespace's executable items in its directory's order, written as one pack beside the rows.
+    executable_items: Vec<Vec<u8>>,
     executable_scopes: Vec<ExecutableScopeWitness>,
     preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     dependencies: Vec<String>,
@@ -202,11 +209,13 @@ impl GraphBodyOutput {
         self.path.is_some()
     }
 
-    /// Keep a library's existing source projections until its native frame facts are complete. Module namespace
-    /// publication has earlier planning readers and cannot cross this boundary.
+    /// Keep a library's source owners and namespaces private until their native frame facts are complete.
+    /// Executable namespace publication has earlier planning readers and cannot cross this boundary.
     pub(super) fn for_native_preparation(mut self) -> Result<Self, String> {
-        if !self.namespaces.is_empty() {
-            return Err("native owner publication cannot defer a module namespace".into());
+        for namespace in &self.namespaces {
+            if namespace.pending_interface.is_none() {
+                return Err("native owner publication cannot defer a non-library namespace".into());
+            }
         }
         self.defer_native_output = true;
         Ok(self)
@@ -282,8 +291,26 @@ impl GraphBodyOutput {
         if self.path.is_none() || self.error.is_some() {
             return;
         }
-        let result = self.capture(module, checker, provider, dependencies, package_identity);
+        let result = self.capture(module, checker, provider, dependencies, package_identity, None);
         if let Err(error) = result {
+            self.error = Some(error);
+        }
+    }
+
+    /// Capture the library contribution beside the checked declaration under one namespace identity.
+    pub(super) fn observe_publication(
+        &mut self,
+        module: &ParsedModule,
+        checker: &TypeChecker,
+        provider: Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
+        dependencies: &[String],
+        package_identity: &str,
+        publication: Option<Arc<incan_frontend::library_publication::ModulePublication>>,
+    ) {
+        if self.path.is_none() || self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.capture(module, checker, provider, dependencies, package_identity, publication) {
             self.error = Some(error);
         }
     }
@@ -340,6 +367,7 @@ impl GraphBodyOutput {
         provider: Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         dependencies: &[String],
         package_identity: &str,
+        publication: Option<Arc<incan_frontend::library_publication::ModulePublication>>,
     ) -> Result<(), String> {
         let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
             return Ok(());
@@ -353,23 +381,42 @@ impl GraphBodyOutput {
             };
             closures.insert(module_path.clone(), related);
         }
-        if let Some(provider) = provider
-            && let Some(mut interface) = incan_frontend::typechecker::CheckedNamespaceInterface::from_checked(
-                &module.name,
-                &module.path_segments,
-                &module.ast,
-                checker,
-            )?
+        if !self.library_owner_census
+            && (provider.is_some() || publication.is_some())
+            && let Some(mut interface) =
+                incan_frontend::typechecker::CheckedNamespaceInterface::from_checked_with_publication(
+                    &module.name,
+                    &module.path_segments,
+                    &module.ast,
+                    checker,
+                    publication,
+                )?
         {
-            interface.bind_provider_carriers(provider)?;
-            let published = super::namespace_crumb::publish(&interface)?;
+            if let Some(provider) = provider {
+                interface.bind_provider_carriers(provider)?;
+            }
             let member_owners = interface.lowering_member_owners();
-            let (identity_proof, interface_owner) = super::namespace_crumb::remember_published(
-                &module_path,
-                &published.interface,
-                interface,
-                !self.library_owner_census,
-            )?;
+            let (published_interface, semantic_interface, identity_proof, interface_owner, pending_interface) =
+                if interface.publication().is_some() {
+                    let interface = Arc::new(interface);
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Arc::clone(&interface) as Arc<dyn GraphNamespaceInterface>,
+                        Some(interface),
+                    )
+                } else {
+                    let (published, package_interfaces) = super::namespace_crumb::publish_stored(&interface, checker)?;
+                    let (proof, owner) = super::namespace_crumb::remember_published(
+                        &module_path,
+                        &published.interface,
+                        interface,
+                        package_interfaces,
+                        !self.library_owner_census,
+                    )?;
+                    (published.interface, published.semantic_interface, proof, owner, None)
+                };
             let package_roots = incan_driver::body_ir::checked_package_roots(
                 &[(module.path_segments.as_slice(), checker.type_info())],
                 package_identity,
@@ -378,19 +425,21 @@ impl GraphBodyOutput {
             .collect();
             self.namespaces.push(PendingNamespaceValue {
                 package_roots,
-                interface_owner,
+                interface_owner: Some(interface_owner),
+                pending_interface,
                 settled_inputs: Vec::new(),
                 module: module_path.clone(),
                 identity_proof,
                 warnings: checker.warnings().into(),
                 stored_callable_evidence: Arc::new(checker.type_info().stored_callable_evidence().clone()),
-                interface: published.interface,
-                semantic_interface: published.semantic_interface,
+                interface: published_interface,
+                semantic_interface,
                 member_owners,
                 member_witnesses: Vec::new(),
                 call_reads: Vec::new(),
                 call_contracts: None,
                 body_ir: Vec::new(),
+                executable_items: Vec::new(),
                 executable_scopes: Vec::new(),
                 preparation: None,
                 dependencies: dependencies.to_vec(),
@@ -590,28 +639,6 @@ impl GraphBodyOutput {
         }
     }
 
-    /// Encode every projected source owner once, attaching only native proofs requested by physical owners. No
-    /// statement payload is decoded or reprojected, and the invocation's projections are released as they encode.
-    fn complete_owner_projections(&mut self, recorded: Option<&incan_lowering::RecordedLayouts>) -> Result<(), String> {
-        let owners = self
-            .values
-            .iter()
-            .filter_map(|value| value.prepared_body_ir.as_ref()?.native_reader())
-            .map(|reader| reader.path())
-            .collect();
-        let native = recorded
-            .map(|recorded| recorded.prepared_native_meanings(&owners))
-            .transpose()?
-            .unwrap_or_default();
-        for value in &mut self.values {
-            if let Some(prepared) = value.prepared_body_ir.take() {
-                let meaning = prepared.native_reader().and_then(|reader| native.get(reader.path()));
-                value.body_ir = prepared.encode(meaning)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Keep newly evaluated owners inside this activation. The ordinary physical and settled-call guards are
     /// applied again. No provisional namespace, dependency receipt or partial output is published.
     pub(super) fn completed_owners(
@@ -637,7 +664,7 @@ impl GraphBodyOutput {
                         .and_then(|record| internal_models::checker_fields(&record))
                         .map_err(|error| format!("current checker output refused: {error:?}"))
                 };
-                let mut opened = open_graph_executable_owner(&value.body_ir)?;
+                let mut opened = open_graph_executable_owner(&value.body_ir)?.open(value.item.as_deref())?;
                 if let Some(digest) = opened.scope_digest {
                     let scope = self
                         .scope_values
@@ -779,6 +806,9 @@ impl GraphBodyOutput {
                     index += 1;
                     Ok::<_, String>(position)
                 };
+                for (module, items) in attach::item_packs(&mut self.namespaces, &mut self.values) {
+                    attach::write_item_pack(directory, &module, items)?;
+                }
                 for namespace in self.namespaces {
                     let (namespace, resident) = namespace.encode()?;
                     let suffix = internal_models::compiled_namespace_row_suffix(&namespace.module);
@@ -800,6 +830,7 @@ impl GraphBodyOutput {
                             body_ir: value.body_ir,
                             dependency_reads: value.dependency_reads,
                             scope_names: value.scope_names,
+                            admitted: None,
                         })),
                         &suffix,
                     )?;
@@ -897,7 +928,9 @@ impl PendingNamespaceValue {
                 .collect();
             let header = Arc::new(GraphNamespaceHeader {
                 source: self.module.clone(),
-                interface: self.interface_owner,
+                interface: self
+                    .interface_owner
+                    .ok_or("checked namespace has no declaration owner")?,
                 package_roots: self.package_roots.into(),
                 call_reads,
                 warnings: self.warnings,
@@ -991,6 +1024,7 @@ pub(super) fn encoded_body_value(
         local,
         final_value,
         body_ir: Vec::new(),
+        item: None,
         prepared_body_ir: None,
         dependency_reads,
         scope_names: Vec::new(),
@@ -1125,7 +1159,6 @@ fn dependency_module(module_path: &[String], exact_project_modules: bool) -> Str
     match module_path {
         [] if exact_project_modules => ".".to_owned(),
         [] => "lib".to_owned(),
-        [root] if !exact_project_modules && root == "main" => "lib".to_owned(),
         _ => module_path.join("/"),
     }
 }

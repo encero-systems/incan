@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
-    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, SourceSpan, SpanFile,
-    StaticCell, UnitNominals, carrier_position,
+    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, ListLeaf, PlanType, SourceSpan,
+    SpanFile, StaticCell, UnitNominals, carrier_position, is_carrier_index, list_leaf_type, tuple_element_type,
 };
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DecoratedInitialization};
@@ -13,7 +14,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule, DecoratedInitialization}
 use crate::async_::evaluator_name;
 use crate::checked_values::location;
 use crate::classes::body_module_identity;
-use crate::decls::{library_enum_item, library_item};
+use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::decorator_caches::{BindingFrame, CachedBinding, DecoratorFrame, validate_binding_policy};
 use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
@@ -252,6 +253,7 @@ fn prepare_instance_carriers(
         intrinsics,
         body,
         &request.body,
+        &request.arguments,
         &files[selection.1],
         &program.recorded,
         selection.0.checked_role(),
@@ -638,14 +640,35 @@ impl ExternalBatch<'_> {
         merge_indexed(self.values, self.index, additions)
     }
 
-    /// Take the whole ordered roster when it is replaced by a settled one, with every folded site after the rows, so
-    /// merging the roster again folds them again.
-    pub(crate) fn take(&mut self) -> Vec<ExternalFunction> {
+    /// Take the whole ordered roster when it is replaced by a settled one: each row once, with the call sites folded
+    /// into it, so a decision that keys on the path and the type arguments is taken once per declaration. Merging a
+    /// kept row's sites again folds them again.
+    pub(crate) fn take_rows(&mut self) -> Vec<ExternalRow> {
         let mut index = std::mem::take(self.index);
-        let mut values = std::mem::take(self.values);
-        let folded = index.unfold_all(&values);
-        values.extend(folded);
+        let values = std::mem::take(self.values);
+        let mut folded = index.take_folded();
         values
+            .into_iter()
+            .enumerate()
+            .map(|(position, row)| ExternalRow {
+                row,
+                folded: folded.remove(&position).unwrap_or_default(),
+            })
+            .collect()
+    }
+}
+
+/// One declared row of a roster and the further call sites folded into it.
+pub(crate) struct ExternalRow {
+    pub(crate) row: ExternalFunction,
+    folded: BTreeSet<ExternalCallSite>,
+}
+
+impl ExternalRow {
+    /// The row, then its declaration at each folded call site, in call-site order.
+    pub(crate) fn with_sites(self) -> impl Iterator<Item = ExternalFunction> {
+        let sites = at_sites(self.row.clone(), self.folded);
+        std::iter::once(self.row).chain(sites)
     }
 }
 
@@ -756,16 +779,17 @@ impl ExternalIndex {
         }
     }
 
-    /// Release every folded site as a row of its own, after the rows, each declaration's sites in call-site order.
-    fn unfold_all(&mut self, externals: &[ExternalFunction]) -> Vec<ExternalFunction> {
-        let mut released = Vec::new();
+    /// Take every declaration's folded call sites, keyed by the position of the row they share.
+    fn take_folded(&mut self) -> BTreeMap<usize, BTreeSet<ExternalCallSite>> {
+        let mut folded = BTreeMap::new();
         for declaration in self.declarations.values_mut().flatten() {
-            if let Some(row) = declaration.row {
-                let sites = std::mem::take(&mut declaration.folded);
-                released.extend(at_sites(externals[row].clone(), sites));
+            if let Some(row) = declaration.row
+                && !declaration.folded.is_empty()
+            {
+                folded.insert(row, std::mem::take(&mut declaration.folded));
             }
         }
-        released
+        folded
     }
 }
 
@@ -881,8 +905,7 @@ fn conflicting_external_signatures(retained: &ExternalFunction, external: &Exter
 
 /// Report whether a native main's result is a `Result` with a unit success, which Rust's entry point reports itself.
 ///
-/// The error side must be text or a type an SDK crate owns: legacy's entry point reports an error through its Debug,
-/// which both have.
+/// The error side must be reportable: Rust's entry point reports an error through its Debug.
 pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
     let PlanType::Enum(owner, _) = ty else {
         return false;
@@ -898,21 +921,64 @@ pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDecl
     if failure.len() != 1 || (!success.is_empty() && success.as_slice() != [PlanType::Unit]) {
         return false;
     }
-    entry_error(module, &failure[0])
+    entry_error(module, &failure[0], intrinsics)
 }
 
-/// Report whether an entry result's error is text or an SDK crate's model or enum.
-fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
+/// Whether an entry result's error has the Debug form its report prints. Text, scalars, an SDK crate's model or enum, a
+/// source model or enum that derives Debug, and the collections, tuples, Options, Results and unions of such errors do;
+/// a union's Debug prints the member it holds. A callable, a generator or a borrowed value has none.
+fn entry_error(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
+    let leaf = |leaf: &ListLeaf| entry_error(module, &list_leaf_type(leaf), intrinsics);
     match ty {
-        PlanType::String => true,
-        PlanType::Model(index, _) => module
-            .nominal_declarations
-            .get(table_position(*index))
-            .is_some_and(|declaration| !library_item(declaration).is_empty()),
+        PlanType::Int
+        | PlanType::Float
+        | PlanType::I8
+        | PlanType::I16
+        | PlanType::I32
+        | PlanType::I128
+        | PlanType::ISize
+        | PlanType::USize
+        | PlanType::U8
+        | PlanType::U16
+        | PlanType::U32
+        | PlanType::U64
+        | PlanType::U128
+        | PlanType::F32
+        | PlanType::F64
+        | PlanType::Bool
+        | PlanType::Unit
+        | PlanType::Decimal
+        | PlanType::String
+        | PlanType::ValidationError => true,
+        PlanType::Tuple(elements) => elements
+            .iter()
+            .all(|element| entry_error(module, &tuple_element_type(element), intrinsics)),
+        PlanType::List(element, _) | PlanType::Set(element) => leaf(element),
+        PlanType::Dict(key, value) => leaf(key) && leaf(value),
+        PlanType::Model(index, _) => {
+            module
+                .nominal_declarations
+                .get(table_position(*index))
+                .is_some_and(|declaration| {
+                    !library_item(declaration).is_empty() || has_derive(&declaration.derives, DeriveId::Debug)
+                })
+        }
+        PlanType::Enum(index, _) if is_carrier_index(*index) => intrinsics
+            .get(table_position(carrier_position(*index)))
+            .is_some_and(|declaration| {
+                declaration.variants.iter().all(|variant| {
+                    variant
+                        .fields
+                        .iter()
+                        .all(|field| entry_error(module, field, intrinsics))
+                })
+            }),
         PlanType::Enum(index, _) => module
             .enum_declarations
             .get(table_position(*index))
-            .is_some_and(|declaration| !library_enum_item(declaration).is_empty()),
+            .is_some_and(|declaration| {
+                !library_enum_item(declaration).is_empty() || has_derive(&declaration.derives, DeriveId::Debug)
+            }),
         _ => false,
     }
 }
@@ -971,7 +1037,8 @@ mod tests {
 
     /// Many call sites of one declaration keep one row. Once a site declares another ABI for the same path and type
     /// arguments, every site keeps its own row and const-argument equation, the sites folded earlier included. A
-    /// released suffix and a taken roster return their folded sites, and merging them again folds them again.
+    /// released suffix returns its folded sites, a taken roster returns each row once with the sites folded into it,
+    /// and merging them again folds them again.
     #[test]
     fn one_declaration_keeps_one_row_across_its_call_sites() -> Result<(), String> {
         let at = |line, return_type| ExternalFunction {
@@ -995,7 +1062,10 @@ mod tests {
         };
         batch.merge(released)?;
         assert_eq!(batch.values.len(), 1);
-        let taken = batch.take();
+        let taken = batch.take_rows();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].row, at(1, PlanType::Int));
+        let taken: Vec<_> = taken.into_iter().flat_map(super::ExternalRow::with_sites).collect();
         assert_eq!(taken, sites(1..=50));
         batch.merge(taken)?;
         assert_eq!(batch.values.len(), 1);

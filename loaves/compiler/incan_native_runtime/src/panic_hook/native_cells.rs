@@ -1,6 +1,8 @@
 //! Recognize a live caller cell whose position the executable view already bound.
 
+#[cfg(not(all(target_os = "macos", target_pointer_width = "64")))]
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::{Read, Seek, SeekFrom};
 
 const CELL_BYTES: usize = 24;
@@ -12,53 +14,30 @@ pub(super) fn contains((start, size): (usize, usize), address: usize) -> bool {
         .is_some_and(|offset| offset <= size && CELL_BYTES <= size - offset)
 }
 
-/// Resolve the executable's Mach-O section through the slide of the main image, even when the hook lives in a dylib.
+/// Resolve the executable's mapped Mach-O section through the slide of the main image, even when the hook lives in a
+/// dylib.
 #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
-pub(super) fn live_section(image: &mut File, length: u64) -> Option<(usize, usize)> {
+pub(super) fn live_section(image: &'static [u8]) -> Option<(usize, usize)> {
+    use super::mapped_image::{commands, u32_le, u64_le};
     use incan_std_primitives::__private::main_executable_slide;
 
-    const MH_MAGIC_64: u32 = 0xfeed_facf;
     const SEGMENT_64: u32 = 0x19;
-    const SECTION_BYTES: u64 = 80;
-    let mut header = [0; 32];
-    read_at(image, 0, &mut header)?;
-    if u32_le(&header, 0)? != MH_MAGIC_64 {
-        return None;
-    }
-    let count = u32_le(&header, 16)?;
-    let bytes = u64::from(u32_le(&header, 20)?);
-    if bytes > length.checked_sub(32)? || u64::from(count) > bytes / 8 {
-        return None;
-    }
-    let end = 32 + bytes;
-    let mut cursor = 32;
-    for _ in 0..count {
-        let mut command = [0; 8];
-        read_at(image, cursor, &mut command)?;
-        let size = u64::from(u32_le(&command, 4)?);
-        if size < 8 || size > end.checked_sub(cursor)? {
+    const SECTION_BYTES: usize = 80;
+    for (kind, segment) in commands(image) {
+        if kind != SEGMENT_64 || segment.len() < 72 || segment.get(8..24)? != b"__DATA\0\0\0\0\0\0\0\0\0\0" {
+            continue;
+        }
+        let sections = usize::try_from(u32_le(segment, 64)?).ok()?;
+        if sections.checked_mul(SECTION_BYTES)? != segment.len() - 72 {
             return None;
         }
-        if u32_le(&command, 0)? == SEGMENT_64 && size >= 72 {
-            let mut segment = [0; 72];
-            read_at(image, cursor, &mut segment)?;
-            if segment.get(8..24)? == b"__DATA\0\0\0\0\0\0\0\0\0\0" {
-                let sections = u64::from(u32_le(&segment, 64)?);
-                if sections * SECTION_BYTES != size - 72 {
-                    return None;
-                }
-                for slot in 0..sections {
-                    let mut section = [0; 80];
-                    read_at(image, cursor + 72 + slot * SECTION_BYTES, &mut section)?;
-                    if section.get(..16)? == b"__incan_loc\0\0\0\0\0" {
-                        let base = usize::try_from(u64_le(&section, 32)?).ok()?;
-                        let width = usize::try_from(u64_le(&section, 40)?).ok()?;
-                        return Some((base.checked_add_signed(main_executable_slide())?, width));
-                    }
-                }
+        for section in segment[72..].chunks_exact(SECTION_BYTES) {
+            if section.get(..16)? == b"__incan_loc\0\0\0\0\0" {
+                let base = usize::try_from(u64_le(section, 32)?).ok()?;
+                let width = usize::try_from(u64_le(section, 40)?).ok()?;
+                return Some((base.checked_add_signed(main_executable_slide())?, width));
             }
         }
-        cursor += size;
     }
     None
 }
@@ -120,6 +99,7 @@ pub(super) fn live_section(_: &mut File, _: u64) -> Option<(usize, usize)> {
 }
 
 /// Read exactly one already selected header or section name within the running executable.
+#[cfg(target_os = "linux")]
 fn read_at(image: &mut File, offset: u64, bytes: &mut [u8]) -> Option<()> {
     image.seek(SeekFrom::Start(offset)).ok()?;
     image.read_exact(bytes).ok()
@@ -132,11 +112,13 @@ fn u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
 }
 
 /// Open one exact little-endian 32-bit field from the bounded image header data.
+#[cfg(target_os = "linux")]
 fn u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
 }
 
 /// Open one exact little-endian 64-bit section address or extent.
+#[cfg(target_os = "linux")]
 fn u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
 }

@@ -6,6 +6,10 @@ built from declares. Units an earlier home carried forward, which no Loaf names 
 from std.fs import Path
 from home import standard_packages
 from registry_units import RegistryUnit
+from unit_publication import record_path
+
+# rustc's dependency scan of a compiled unit, written beside its library.
+const DEPENDENCY_SCAN: str = "library.d"
 
 
 pub def shipped_entries(units: list[RegistryUnit], declared: set[str]) -> set[str]:
@@ -49,6 +53,17 @@ pub def ships_search(directory: str, shipped: set[str]) -> bool:
         return true
     digest = parts[1].split("/")[0]
     return f"sha256:{digest}" in shipped
+
+
+pub def ships_member(relative: str, name: str) -> bool:
+    """
+    Whether a packed toolchain ships the file `name` of the staged native directory `relative`. A registry entry ships
+    its library, checked graph and producer proof, but not rustc's dependency scan: the scan names the folders the
+    unit was compiled in, and nothing reads it from an installed entry, which is linked by its library alone.
+    """
+    if not relative.startswith("registry/entries/"):
+        return true
+    return name != DEPENDENCY_SCAN and name != record_path(Path(DEPENDENCY_SCAN)).name()
 
 
 pub def packed_checkout() -> Result[Option[Path], str]:

@@ -3,8 +3,8 @@
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::{ListMethodId, as_str as list_method_name};
 use incan_mir_plan_native::{
-    Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, UnaryOp,
-    assign as plan_assign,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
+    UnaryOp, assign as plan_assign,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -184,6 +184,13 @@ pub fn lower_list_iter(
         .ok_or("unsupported Body IR iter on non-list")?;
     let result = PlanType::Generator(leaf.clone(), depth - 1);
     let output = call_destination(builder, destination, result.clone(), span)?;
+    if let Some(source) = arguments[0].as_one()
+        && crate::static_generator_loans::assign_lent(builder, &output, span, |builder| {
+            crate::static_generator_loans::source(builder, source, output.local, span)
+        })?
+    {
+        return Ok(());
+    }
     if builder.locals[table_position(output.local)].ty != result {
         return Err("unsupported Body IR list iter destination".into());
     }
@@ -258,12 +265,44 @@ pub fn lower_iterator_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    // ---- An owned snapshot cursor keeps its existing remaining elements ----
     let receiver_type = argument_type(builder, arguments, 0, span)?;
+    let (receiver, receiver_type) = if matches!(receiver_type, PlanType::ZipIterator(..)) {
+        let source = argument_value(builder, arguments, 0, span)?;
+        let declaration = crate::generator_expressions::zip_source_declaration(receiver_type, span)?;
+        let ty = declaration.return_type.clone();
+        let cursor = temporary(builder, ty.clone(), span);
+        builder
+            .claim_declared(declaration, span)?
+            .emit_result(builder, vec![source], cursor.clone(), span)?;
+        builder.owned.push(cursor.local);
+        (cursor, ty)
+    } else {
+        (argument_place(builder, arguments, 0, span)?, receiver_type)
+    };
     let Some((leaf, depth)) = generator_shape(&receiver_type) else {
         return Err("unsupported Body IR selected iterator Method".into());
     };
+
+    // ---- Adapters and terminals share one owned cursor ABI ----
     if is_generator_adapter(method) || is_generator_consumer(method) {
-        return lower_generator_member(builder, method, arguments, destination, receiver_type, span);
+        return lower_generator_member(builder, method, arguments, destination, receiver, span);
+    }
+    if method == IteratorMethodId::Iter {
+        if arguments.len() != 1 {
+            return Err("invalid Body IR generator iter arguments".into());
+        }
+        let output = call_destination(builder, destination, receiver_type, span)?;
+        if output != receiver {
+            drop_owned(builder, output.local, span);
+            builder.emit(plan_assign(
+                output.clone(),
+                RvalueKind::Use(read_place(receiver, true, span)),
+                span,
+            ));
+            builder.owned.push(output.local);
+        }
+        return Ok(());
     }
     if method != IteratorMethodId::Collect {
         return Err("unsupported Body IR selected generator Method".into());
@@ -271,7 +310,6 @@ pub fn lower_iterator_method(
     if arguments.len() != 1 {
         return Err("invalid Body IR generator collect arguments".into());
     }
-    let receiver = argument_place(builder, arguments, 0, span)?;
     let output = call_destination(builder, destination, PlanType::List(leaf, depth + 1), span)?;
     drop_owned(builder, output.local, span);
     generator_collect(builder, receiver, output.clone(), span)?;
@@ -687,35 +725,29 @@ pub fn lower_list_builtin(
         return list_length(builder, element, destination, span);
     }
     let ty = argument_type(builder, arguments, 0, span)?;
-    match &ty {
-        PlanType::NativeArray(_, count) => {
-            let output = call_destination(builder, destination, PlanType::Int, span)?;
-            builder.emit(plan_assign(
-                output,
-                RvalueKind::Use(literal(Constant::Int(*count), span)),
-                span,
-            ));
-            return Ok(());
+    // A native array or a tuple has its length in its type; the argument was already evaluated into its place.
+    let fixed = match &ty {
+        PlanType::NativeArray(_, count) => Some(*count),
+        PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
+            Some(i64::try_from(elements.len()).map_err(|_| "tuple arity exceeds int")?)
         }
-        PlanType::FrozenCollection(name, elements) => {
-            let value = borrow_frozen_argument(builder, &arguments[0], span)?;
-            let reference = frozen_reference_type(&ty)?;
-            let output = call_destination(builder, destination, PlanType::Int, span)?;
-            return frozen_length(builder, name, elements.clone(), reference, value, output, span);
-        }
-        PlanType::FrozenCollectionRef(name, elements) => {
-            // A lent frozen parameter is already the reference the runtime reads.
-            let Some(SourceOperand::Place(read)) = arguments[0].as_one() else {
-                return Err("unsupported Body IR frozen reference length".into());
-            };
-            let value = read_place(scalar_place(builder, &read.place, span)?, false, span);
-            let output = call_destination(builder, destination, PlanType::Int, span)?;
-            return frozen_length(builder, name, elements.clone(), ty.clone(), value, output, span);
-        }
-        _ => {}
+        _ => None,
+    };
+    if let Some(count) = fixed {
+        let output = call_destination(builder, destination, PlanType::Int, span)?;
+        builder.emit(plan_assign(
+            output,
+            RvalueKind::Use(literal(Constant::Int(count), span)),
+            span,
+        ));
+        return Ok(());
     }
-    if ty == PlanType::FrozenBytes {
-        return frozen_bytes_length(builder, arguments, destination, span);
+    if matches!(
+        ty,
+        PlanType::FrozenBytes | PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)
+    ) {
+        let output = call_destination(builder, destination, PlanType::Int, span)?;
+        return frozen_value_length(builder, arguments, &ty, output, span);
     }
     if matches!(ty, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
         let helper = crate::strings::CheckedTextHelper::for_operation(incan_semantics_core::body_ir::HelperOp::StrLen)
@@ -765,24 +797,60 @@ pub(crate) fn collection_length_declaration(
     }
 }
 
-/// Measure a frozen byte string through the runtime's frozen-bytes length helper.
-fn frozen_bytes_length(
+/// Measure the exact frozen receiver without copying its payload, shared by len and is_empty.
+fn frozen_value_length(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    ty: &PlanType,
+    output: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    match ty {
+        PlanType::FrozenCollection(name, elements) => {
+            let value = borrow_frozen_argument(builder, &arguments[0], span)?;
+            let reference = frozen_reference_type(ty)?;
+            frozen_length(builder, name, elements.clone(), reference, value, output, span)
+        }
+        PlanType::FrozenCollectionRef(name, elements) => {
+            let Some(SourceOperand::Place(read)) = arguments[0].as_one() else {
+                return Err("unsupported Body IR frozen reference length".into());
+            };
+            let value = read_place(scalar_place(builder, &read.place, span)?, false, span);
+            frozen_length(builder, name, elements.clone(), ty.clone(), value, output, span)
+        }
+        PlanType::FrozenBytes => {
+            let Some(value) = arguments[0].as_one() else {
+                return Err("unsupported Body IR spread FrozenBytes length".into());
+            };
+            let operand = scalar_operand(builder, value, span)?;
+            builder
+                .claim_declared(frozen_bytes_length_declaration(span), span)?
+                .emit(builder, vec![operand], output, span)
+        }
+        _ => Err("invalid Body IR frozen length receiver".into()),
+    }
+}
+
+/// Test a frozen collection's length in place, using the same single observation as len.
+pub(crate) fn lower_frozen_empty(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let Some(value) = arguments[0].as_one() else {
-        return Err("unsupported Body IR spread FrozenBytes length".into());
-    };
-    let operand = scalar_operand(builder, value, span)?;
-    let mut output = temporary(builder, PlanType::Int, span);
-    if let Some(place) = destination {
-        output = scalar_place(builder, place, span)?;
+    if arguments.len() != 1 {
+        return Err("invalid Body IR frozen emptiness arity".into());
     }
-    builder
-        .claim_declared(frozen_bytes_length_declaration(span), span)?
-        .emit(builder, vec![operand], output, span)?;
+    let ty = argument_type(builder, arguments, 0, span)?;
+    let length = temporary(builder, PlanType::Int, span);
+    frozen_value_length(builder, arguments, &ty, length.clone(), span)?;
+    let output = call_destination(builder, destination, PlanType::Bool, span)?;
+    let empty = RvalueKind::Binary(
+        BinaryOp::Equal,
+        read_place(length, false, span),
+        literal(Constant::Int(0), span),
+    );
+    builder.emit(plan_assign(output, empty, span));
     Ok(())
 }
 

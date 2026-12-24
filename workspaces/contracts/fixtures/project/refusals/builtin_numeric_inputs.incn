@@ -1,0 +1,72 @@
+# behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking, wrong arities and undetermined enumeration items
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Type mismatch: expected 'number, bool or str', found 'List[Int]'
+#   Type mismatch: expected 'int range bound', found 'Str'
+#   Builtin `int` accepts positional arguments only
+#   str() expects at most 1 argument(s), got 2
+#   read_file() expects 1 argument(s), got 0
+#   write_file() expects 2 argument(s), got 1
+#   Type mismatch: expected 'value with a length', found 'Option[Int]'
+#   Type mismatch: expected 'value with a length', found '() -> Int'
+#   Type parameter 'item' of 'enumerate' is not determined
+#   --> <project>/src/main.incn:30:16
+#   --> <project>/src/main.incn:35:18
+#   --> <project>/src/main.incn:40:17
+#   --> <project>/src/main.incn:45:12
+#   --> <project>/src/main.incn:50:12
+#   --> <project>/src/main.incn:55:12
+#   --> <project>/src/main.incn:60:16
+#   --> <project>/src/main.incn:65:16
+#   --> <project>/src/main.incn:71:23
+
+"""Keep builtin input failures in checking at the original source expressions."""
+
+
+def unsupported_integer_conversion() -> int:
+    """A collection is not a scalar conversion input."""
+    return int([1])
+
+
+def unsupported_range() -> list[int]:
+    """Range bounds require int values."""
+    return range("3")
+
+
+def unsupported_unpack() -> int:
+    """Numeric builtin arguments are passed directly."""
+    return int(*(1,))
+
+
+def unsupported_text_arity() -> str:
+    """Text conversion has at most one argument."""
+    return str(1, 2)
+
+
+def unsupported_file_read_arity() -> Result[str, str]:
+    """File reads require a path argument."""
+    return read_file()
+
+
+def unsupported_file_write_arity() -> Result[None, str]:
+    """File writes require both a path and text."""
+    return write_file("path")
+
+
+def unsupported_optional_length() -> int:
+    """Unwrap an optional value before measuring a collection payload."""
+    return len(Some(1))
+
+
+def unsupported_callable_length() -> int:
+    """A callable has no collection length."""
+    return len(() => 1)
+
+
+def undetermined_enumeration_items() -> None:
+    """Annotate an empty source binding before enumeration needs its result item type."""
+    values = []
+    pairs = enumerate(values)
+    values.append(1)

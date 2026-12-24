@@ -280,7 +280,7 @@ fn installed_linker() -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// Run exactly the declaration-first native consumer in the process selected by the harness.
 fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let identity = crate::identity::verify_loaded_test_sysroot()?;
-    let unit = UnitDescription::read(&directory.join("unit.json")).map_err(|why| why.message)?;
+    let unit = UnitDescription::read(&directory.join("unit.comic")).map_err(|why| why.message)?;
     let dependencies = crate::frontend::dependencies(&unit, &[])?;
     let (plan, headers, checked) = prepare_frames(directory, "program", &[])?;
     let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
@@ -369,7 +369,7 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     let path = directory.path();
     issue_fixture(path, INITIAL)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
@@ -454,10 +454,13 @@ fn verify_generator_operations() -> Result<(), Box<dyn std::error::Error>> {
                     "incan_native_runtime::count_generator",
                 ],
             ),
-            ("text_any", &["incan_native_runtime::any_text_callable_generator"]),
-            ("set_flat_map", &["incan_native_runtime::flat_map_int_set_generator"]),
-            ("map_models", &["incan_native_runtime::item_callable_step_generator"]),
-            ("__incan_map_step_", &["incan_native_runtime::once_generator"]),
+            ("text_any", &["incan_native_runtime::any_value_generator"]),
+            ("set_flat_map", &["incan_native_runtime::flat_map_value_generator"]),
+            ("map_models", &["incan_std_primitives::iter::Generator::map"]),
+            (
+                "__incan_generator_step_list_zip",
+                &["incan_native_runtime::once_generator"],
+            ),
             ("gen_zip", &["incan_native_runtime::zip_generators"]),
             ("list_zip", &["incan_native_runtime::zip_lists_generator"]),
         ],
@@ -519,7 +522,7 @@ pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(),
     let path = directory.path();
     issue_fixture(path, source)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
@@ -533,7 +536,7 @@ fn failed_program_stderr(source: &str) -> Result<String, Box<dyn std::error::Err
     let path = directory.path();
     issue_fixture(path, source)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = Command::new(path.join(EXECUTABLE)).output()?;
@@ -567,4 +570,148 @@ fn a_failed_assert_names_its_condition() -> Result<(), Box<dyn std::error::Error
         assert!(stderr.starts_with(expected), "{source}\nreported:\n{stderr}");
     }
     Ok(())
+}
+
+/// A `raises` assert with a computed message passes when its call raises the expected error, and reports the computed
+/// message when the call raises another error.
+#[test]
+fn a_raises_assert_with_a_computed_message_follows_its_outcome() -> Result<(), Box<dyn std::error::Error>> {
+    const PARSE: &str = "def parse_number(value: str) -> int:\n    return int(value)\n\n";
+    verify_checked_program(
+        &format!(
+            "{PARSE}def main() -> None:\n    label = \"bad\"\n    \
+             assert parse_number(label) raises ValueError, f\"invalid {{label}}\"\n    println(\"passed\")\n"
+        ),
+        "raises-computed-message",
+    )?;
+    let stderr = failed_program_stderr(&format!(
+        "{PARSE}def main() -> None:\n    label = \"bad\"\n    \
+         assert parse_number(label) raises KeyError, f\"expected a key error for {{label}}\"\n"
+    ))?;
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "AssertionError: expected a key error for bad"),
+        "reported:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// A `mut` parameter of a tuple, sized number or frozen value writes through to its caller, and the caller's later
+/// reads see the write, including a tuple built from the changed value; an int argument stays the caller's own copy.
+#[test]
+fn mutable_copy_arguments_reach_the_caller() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = concat!(
+        "const SECOND: FrozenStr = \"b\"\n",
+        "const SECOND_BYTES: FrozenBytes = b\"b\"\n",
+        "const FIRST_LIST: FrozenList[int] = [1]\n",
+        "const SECOND_LIST: FrozenList[int] = [2]\n\n",
+        "def pair(mut value: tuple[int, int]) -> None:\n    value = (3, 4)\n\n",
+        "def narrow(mut value: i16) -> None:\n    value = 2i16\n\n",
+        "def text(mut value: FrozenStr) -> None:\n    value = SECOND\n\n",
+        "def bytes_value(mut value: FrozenBytes) -> None:\n    value = SECOND_BYTES\n\n",
+        "def frozen(mut value: FrozenList[int]) -> None:\n    value = SECOND_LIST\n\n",
+        "def copied(mut value: int) -> None:\n    value = 2\n\n",
+        "def main() -> None:\n",
+        "    mut tuple_value = (1, 2)\n    pair(tuple_value)\n    assert tuple_value == (3, 4)\n",
+        "    mut small = 1i16\n    narrow(small)\n    doubled = (small, small)\n    assert doubled == (2i16, 2i16)\n",
+        "    mut string: FrozenStr = \"a\"\n    text(string)\n    assert string == SECOND\n",
+        "    mut data: FrozenBytes = b\"a\"\n    bytes_value(data)\n    assert data == SECOND_BYTES\n",
+        "    mut values: FrozenList[int] = FIRST_LIST\n    frozen(values)\n    assert values == SECOND_LIST\n",
+        "    mut original = 1\n    copied(original)\n    assert original == 1\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, PROGRAM)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.comic"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = Command::new(path.join(EXECUTABLE)).output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+/// A function item reaches a Callable bound with keyword defaults: a call that omits a keyword takes the item's own
+/// default, held by value or through a `mut` parameter, and a call that supplies it, or omits one of two, runs too.
+#[test]
+fn a_keyword_default_bound_runs_omitted_and_supplied_keywords() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = concat!(
+        "def omitted[F with Callable[(text: str, /, *, limit: int = ...) -> str]](renderer: F) -> str:\n",
+        "    return renderer(\"hello\")\n\n",
+        "def omitted_mut[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:\n",
+        "    return renderer(\"hello\")\n\n",
+        "def supplied[F with Callable[(text: str, /, *, limit: int = ...) -> str]](renderer: F) -> str:\n",
+        "    return renderer(\"hello\", limit=3)\n\n",
+        "def one_of_two[F with Callable[(text: str, /, *, start: int = ..., limit: int = ...) -> str]](renderer: F) -> str:\n",
+        "    return renderer(\"hello\", limit=3)\n\n",
+        "def cut(text: str, /, *, limit: int = 4) -> str:\n    return text[:limit]\n\n",
+        "def window(text: str, /, *, start: int = 1, limit: int = 5) -> str:\n    return text[start:limit]\n\n",
+        "def main() -> None:\n",
+        "    assert omitted(cut) == \"hell\"\n",
+        "    assert omitted_mut(cut) == \"hell\"\n",
+        "    assert supplied(cut) == \"hel\"\n",
+        "    assert one_of_two(window) == \"el\"\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, PROGRAM)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.comic"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = Command::new(path.join(EXECUTABLE)).output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+/// A closed enum that only an instantiated generic frame names has a layout: `Pick[int]` and `Pick[str]` inside
+/// `wrap`, and `Pick[int]` nested in an Option inside `unwrap_held`. The written-out frame is the guard.
+const GENERIC_FRAME_ENUMS: &str = r#"
+enum Pick[T]:
+    One(T)
+    Two
+
+
+def wrap[T](value: T, other: T) -> T:
+    picked: Pick[T] = Pick.One(value)
+    match picked:
+        Pick.One(found) =>
+            return found
+        Pick.Two =>
+            return other
+
+
+def unwrap_held[T](value: T, other: T) -> T:
+    held: Option[Pick[T]] = Some(Pick.One(value))
+    match held:
+        Some(inner) =>
+            match inner:
+                Pick.One(found) =>
+                    return found
+                Pick.Two =>
+                    return other
+        None =>
+            return other
+
+
+def wrap_int(value: int, other: int) -> int:
+    picked: Pick[int] = Pick.One(value)
+    match picked:
+        Pick.One(found) =>
+            return found
+        Pick.Two =>
+            return other
+
+
+def main() -> None:
+    assert wrap(3, 0) == 3
+    assert wrap("a", "b") == "a"
+    assert unwrap_held(5, 0) == 5
+    assert wrap_int(7, 0) == 7
+"#;
+
+#[test]
+fn a_generic_frame_closes_the_enums_only_it_names() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GENERIC_FRAME_ENUMS, "generic-frame-enums")
 }

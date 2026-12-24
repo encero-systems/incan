@@ -23,6 +23,7 @@
 //!   appear to change. Nested declarations instead carry their stable named owner plus a collision-local ordinal; the
 //!   module-global table position never enters this identity.
 
+pub mod package_path;
 pub mod source_signature;
 
 use serde::{Deserialize, Serialize};

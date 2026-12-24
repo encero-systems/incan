@@ -245,6 +245,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let transfers = self
             .type_info
             .closure_transfers(expr_span)
+            .chain(
+                self.static_storage
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|storage| storage.capture_transfers(hir_span_value)),
+            )
             .collect::<std::collections::BTreeSet<_>>();
         let mut consumes_environment = false;
         for name in &free_names {
@@ -258,9 +264,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             else {
                 continue;
             };
-            if identity.as_ref().is_some_and(|identity| transfers.contains(identity))
-                && let Some(local) = outer_place.local_id()
-            {
+            let takes_capture = identity.as_ref().is_some_and(|identity| transfers.contains(identity));
+            if takes_capture && let Some(local) = outer_place.local_id() {
                 self.moved_out.insert(local);
                 consumes_environment = true;
                 fact = bir::OwnershipFact::Move;
@@ -270,6 +275,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
             let capture_local = self.declare_new_local(name.clone(), outer_ty, closure_scope, hir_span_value);
             self.locals[capture_local.index()].origin = bir::LocalOrigin::Captured;
+            if takes_capture {
+                self.owned_parameters.insert(capture_local);
+            }
             if let Some(identity) = identity {
                 self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
                 self.identity_bindings.insert(identity, capture_local);
@@ -301,12 +309,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
 
         let closure_params = self.lower_closure_callable_params(params, closure_inputs, closure_scope);
-        self.owned_parameters.extend(
-            closure_params
-                .iter()
-                .filter(|parameter| parameter.native_owned)
-                .map(|parameter| parameter.local),
-        );
 
         // ---- Lower the body under the closure's own bindings, then restore the enclosing scope's ----
         let (mut body_stmts, result) =
@@ -370,12 +372,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     )
                 }));
         }
+        let static_storage = checked_owner.and_then(|owner| self.type_info.checked_static_storage(owner));
+        let saved_static_storage = std::mem::replace(&mut self.static_storage, static_storage);
         let saved_input_body = std::mem::replace(&mut self.input_body, checked_body);
         let result = match self.input_body {
             Err(reason) => self.unsupported_operand(reason.into(), closure_scope, hir_span_value, &mut body_stmts),
             Ok(_) => self.lower_expr_to_operand(body_expr, closure_scope, &mut body_stmts),
         };
         self.input_body = saved_input_body;
+        self.static_storage = saved_static_storage;
         self.materialized_range_locals = saved_materialized_range_locals;
         (body_stmts, result)
     }
@@ -465,7 +470,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Retain the checked closure parameter surface after its invocation-frame locals have been declared.
     ///
     /// Defaults lower in the closure scope. Native ownership is selected from the checker's parameter type rather
-    /// than inferred from a later backend representation.
+    /// than inferred from a later backend representation, and owned native inputs enter the closure's drop ledger.
     fn lower_closure_callable_params(
         &mut self,
         params: &[ast::Spanned<ast::Param>],
@@ -491,6 +496,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     .is_some_and(|ty| parameter_types::native_collection_parameter(ty, self.type_info)),
             });
         }
+        self.owned_parameters.extend(
+            parameters
+                .iter()
+                .filter(|parameter| parameter.native_owned)
+                .map(|parameter| parameter.local),
+        );
         parameters
     }
 

@@ -6,8 +6,9 @@ from rust::std::ops import DerefMut
 from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
-from std.json import JsonValue
-from files import json_text
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from pub::internal_models.unit_document import encode_unit_document
 from home import loaf_build_dir, unit_ledger
 from json_fields import array_value, required_items, required_text, string_value
 from graph_queries import text
@@ -19,8 +20,9 @@ from retained_readings import library_publication_reading
 from retained_reading_records import NATIVE_REVISION, PUBLIC_RUST_SURFACE
 from rust_library_item_paths import linked_record_paths
 from toolchain import NativeCrate, Toolchain
-from unit import CheckedInterfaces, CheckedProductRefusal, GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf
-from unit_publication import published_facts
+from unit import CheckedInterfaces, CheckedProductRefusal, UnitDescription, UnitLoaf
+from unit_publication import published_facts, published_identity
+from bakery_views import VIEW_RECORD, read_view
 from unit_sources import SourceGraph
 from unit_freshness import (
     ArtifactIdentities,
@@ -36,8 +38,14 @@ from native_references import NativeAnchors, anchored_reference, closure_referen
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from error_text import json_result
+from pub::incan_platform.path_components import path_within
 
 const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
+# A Bakery binds a library in `libraries/<layout>` beside the view that names its unit, and keeps each payload at
+# `payloads/<first two digits>/<digest>`. Both names are content digests.
+const BAKERY_LAYOUTS: str = "libraries"
+const BAKERY_PAYLOADS: str = "payloads"
+const DIGEST_DIGITS: str = "0123456789abcdef"
 
 
 pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -151,37 +159,40 @@ def semantic_description(
     anchors: NativeAnchors,
     own_signature: bool = false,
 ) -> Result[str, str]:
-    """Normalize native profile policy, authenticated Loaf locations and anchored native paths, keeping other fields."""
-    mut fields = json_result(unit.to_json().expect_object())?
-    fields["profile"] = JsonValue.string("")
+    """
+    Normalize native profile policy, authenticated Loaf locations and anchored native paths, keeping other fields, and
+    name the normalized unit record by the digest of its bytes.
+    """
+    mut normalized = unit.clone()
+    normalized.profile = ""
     # Package features select declarations before checking. Guarded modules witness this selection in their graph.
-    fields["declared_features"] = JsonValue.array([])
-    fields["active_features"] = JsonValue.array([])
-    fields["checked_context"] = JsonValue.null()
-    fields["checked_products"] = JsonValue.null()
-    if GRAPH_RUST_RECORDS in fields:
-        fields[GRAPH_RUST_RECORDS] = JsonValue.null()
+    normalized.declared_features = []
+    normalized.active_features = []
+    normalized.checked_context = None
+    normalized.checked_products = None
+    normalized.graph_rust_cache = ""
     if own_signature:
         mut own_records: list[str] = []
         for native in unit.externs:
             if native.name == unit.own_rust_facade:
                 own_records.extend([path.0 for path in linked_record_paths(native)?])
-        fields["rust_abi"] = JsonValue.array(
-            [JsonValue.string(path) for path in unit.rust_abi if path not in own_records],
+        normalized.rust_abi = [path for path in unit.rust_abi if path not in own_records]
+    normalized.rust_abi = [bakery_spelling(Path(path), locations)? for path in normalized.rust_abi]
+    if let Some(index) = unit.search_index:
+        normalized.search_index = Some(bakery_spelling(Path(index), locations)?)
+    normalized.loaves = [
+        UnitLoaf(
+            key=loaf.key, name=loaf.name, dir=f"loaf:{loaf.name}", standard=loaf.standard,
+            toolchain_provided=loaf.toolchain_provided, source_root=loaf.source_root, admitted_copy=loaf.admitted_copy,
         )
-    mut loaves: list[JsonValue] = []
-    for loaf in unit.loaves:
-        mut item = json_result(loaf.to_json().expect_object())?
-        item["dir"] = JsonValue.string(f"loaf:{loaf.name}")
-        loaves.append(JsonValue.object(item))
-    fields["loaves"] = JsonValue.array(loaves)
-    fields["externs"] = JsonValue.array(
-        [JsonValue.string(binding_identity(item, unit, identities, locations, anchors, own_signature)?)
-         for item in unit.externs],
-    )
-    search = semantic_search(unit, locations, anchors, own_signature)?
-    fields["search"] = JsonValue.array([JsonValue.string(path) for path in search])
-    return json_text(JsonValue.object(fields))
+        for loaf in unit.loaves
+    ]
+    normalized.externs = [
+        NativeCrate(name=item.name, path=binding_identity(item, unit, identities, locations, anchors, own_signature)?)
+        for item in unit.externs
+    ]
+    normalized.search = semantic_search(unit, locations, anchors, own_signature)?
+    return Ok(hexlify(sha256.digest(encode_unit_document(normalized.record())?)))
 
 
 def semantic_search(
@@ -367,6 +378,8 @@ model ResolvedPaths:
     """The physical spelling of each path one selection resolved, by the spelling it was asked for."""
 
     paths: Dict[str, str] = {}
+    # The unit each Bakery library layout the selection names holds, empty for a directory that is no layout.
+    layouts: Dict[str, str] = {}
 
 
 model LoafLocations:
@@ -385,6 +398,11 @@ model LoafLocations:
         mut held = self.resolved.as_ref().borrow_mut()
         return resolved_once(path, held.deref_mut())
 
+    def layout(self, directory: Path) -> Result[Option[str], str]:
+        """The unit the Bakery library layout at `directory` holds, read on its first use in this selection."""
+        mut held = self.resolved.as_ref().borrow_mut()
+        return layout_once(directory, held.deref_mut())
+
 
 def resolved_once(path: Path, mut state: BorrowedMut[ResolvedPaths]) -> Result[Path, str]:
     """Resolve `path` unless this selection already did; a physical spelling also names itself."""
@@ -394,6 +412,33 @@ def resolved_once(path: Path, mut state: BorrowedMut[ResolvedPaths]) -> Result[P
     state.paths[path.0] = selected.0
     state.paths[selected.0] = selected.0
     return Ok(selected)
+
+
+def layout_once(directory: Path, mut state: BorrowedMut[ResolvedPaths]) -> Result[Option[str], str]:
+    """Read the unit of the layout at `directory` unless this selection already did."""
+    if directory.0 not in state.layouts:
+        state.layouts[directory.0] = layout_unit(directory)?
+    unit = state.layouts[directory.0]
+    if unit == "":
+        return Ok(None)
+    return Ok(Some(unit))
+
+
+def layout_unit(directory: Path) -> Result[str, str]:
+    """
+    The unit a Bakery library layout holds, from the view it keeps, or empty when `directory` is no layout. The unit
+    names the layout's content in every Bakery, also where a reused unit names its dependencies' layouts by the names
+    an earlier scheme gave them. An installed layout's view belongs to its pack and keeps the name it was installed
+    under.
+    """
+    if directory.parent().name() != BAKERY_LAYOUTS or not digest_name(directory.name()):
+        return Ok("")
+    match read_view(directory)?:
+        Some(view) => return Ok(f"unit:{view.identity}")
+        None =>
+            if directory.joinpath(VIEW_RECORD).is_file():
+                return Ok(f"installed:{directory.name()}")
+            return Ok("")
 
 
 def resolved_loaves(unit: UnitDescription) -> Result[LoafLocations, str]:
@@ -428,7 +473,41 @@ def binding_identity(
         return Ok(f"own-rust-facet:{native.name}:{unit.own_rust_signature}")
     if native.name not in unit.rust_crates and path.0 in locations.rlibs:
         return Ok(f"loaf:{native.name}:{locations.rlibs[path.0]}")
+    if let Some(member) = bakery_member(path, locations)?:
+        return fingerprint([native.name] + member)
     return fingerprint([native.name, anchored_reference(path.0, anchors), identities.identity(path)?])
+
+
+def bakery_member(path: Path, locations: LoafLocations) -> Result[Option[list[str]], str]:
+    """
+    Name an artifact a Bakery holds by its content, whichever Bakery holds it, so it has one name in every Bakery and in
+    a cold build. A payload is named by its digest. A member of a library layout is named by the unit the layout holds
+    and the unit identity its producer published; the artifact's file generation is only that record's freshness check.
+    """
+    directory = path.parent()
+    name = path.name()
+    if directory.parent().name() == BAKERY_PAYLOADS and digest_name(name) and directory.name() == name[:2]:
+        return Ok(Some([f"payload:{name}"]))
+    if let Some(unit) = locations.layout(directory)?:
+        return Ok(Some([f"layout:{unit}/{name}", published_identity(path)?]))
+    return Ok(None)
+
+
+def bakery_spelling(path: Path, locations: LoafLocations) -> Result[str, str]:
+    """The content name of an artifact a Bakery holds, or its own path for any other artifact."""
+    match bakery_member(path, locations)?:
+        Some(member) => return Ok(" ".join(member))
+        None => return Ok(path.0)
+
+
+def digest_name(name: str) -> bool:
+    """Whether a file name is a SHA-256 digest in lowercase hexadecimal, as Bakery content names are."""
+    if len(name) != 64:
+        return false
+    for character in name:
+        if character not in DIGEST_DIGITS:
+            return false
+    return true
 
 
 def search_identity(path: Path, locations: LoafLocations, anchors: NativeAnchors) -> Result[str, str]:
@@ -436,6 +515,8 @@ def search_identity(path: Path, locations: LoafLocations, anchors: NativeAnchors
     selected = locations.physical(path)?
     if selected.0 in locations.directories:
         return Ok(f"loaf:{locations.directories[selected.0]}")
+    if let Some(unit) = locations.layout(selected)?:
+        return Ok(f"layout:{unit}")
     return Ok(anchored_reference(selected.0, anchors))
 
 
@@ -452,7 +533,10 @@ def native_search_inputs(
     locations: LoafLocations,
     own_signature: bool = false,
 ) -> Result[list[str], str]:
-    """Witness project-selected native search artifacts outside the already-admitted frozen toolchain generation."""
+    """
+    Witness project-selected native search artifacts outside the already-admitted frozen toolchain generation. An
+    artifact a Bakery holds is named by its content, without its location or file generation.
+    """
     mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-native"), "")
     providers = [locations.physical(Path(loaf.dir))?.0 for loaf in unit.loaves]
     mut inputs: list[str] = []
@@ -464,8 +548,9 @@ def native_search_inputs(
                 if native_artifact(file):
                     if own_signature and own_facet_archive(unit, locations, Path(file))?:
                         continue
-                    inputs.append(file)
-                    inputs.append(identities.identity(Path(file))?)
+                    match bakery_member(Path(file), locations)?:
+                        Some(member) => inputs.extend(member)
+                        None => inputs.extend([file, identities.identity(Path(file))?])
     ledger.save()?
     return Ok(inputs)
 
@@ -495,7 +580,7 @@ def installed_toolchain_root(toolchain: Toolchain) -> Result[Path, str]:
 
 def within(path: Path, root: Path) -> bool:
     """Whether an absolute path belongs to one directory tree, with a component boundary."""
-    return path.0 == root.0 or path.0.startswith(root.0 + "/")
+    return path_within(path.0, root.0)
 
 
 def native_artifact(path: str) -> bool:

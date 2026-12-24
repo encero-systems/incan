@@ -2,7 +2,8 @@
 
 from rust::std::io import ErrorKind
 from rust::std::path import Path as RustPath
-from rust::incan_platform_clock import anonymous_input_clock, read_followed_status, volume_scratch
+from rust::incan_platform_clock import anonymous_input_clock, followed_volume, timestamp_ns, volume_scratch
+from rust::incan_std_primitives::file_status import FileStatus
 from rust::rustix::fs import statvfs
 
 
@@ -20,13 +21,20 @@ pub def available_bytes(path: str) -> Result[int, str]:
 pub def followed_status(
     path: str,
     required: bool,
-) -> Result[Option[tuple[tuple[int, int, int, int, int, int], str]], str]:
-    """Return a single status observation, allowing a missing object only when it is optional."""
-    match read_followed_status(path):
+) -> Result[Option[tuple[tuple[int, int, int, int, int, int, int], str]], str]:
+    """
+    Return a single status observation of the followed object, allowing a missing object only when it is optional: the
+    device, the file id, the high half of a Windows file id, the size, the mode and the two times in nanoseconds, with
+    the physical volume the object lives on.
+    """
+    match FileStatus.of_path(RustPath.new(path), true):
         Ok(found) =>
-            stamp, volume = found
-            device, inode, size, mode, modified, changed = stamp
-            return Ok(Some(((int(device), int(inode), int(size), int(mode), int(modified), int(changed)), str(volume))))
+            volume = str(followed_volume(path, found.volume, found.file_id))
+            modified = int(timestamp_ns(found.modified_seconds, found.modified_nanos))
+            changed = int(timestamp_ns(found.changed_seconds, found.changed_nanos))
+            identity = (int(found.volume), int(found.file_id), int(found.file_id_high))
+            device, inode, inode_high = identity
+            return Ok(Some(((device, inode, inode_high, int(found.size), int(found.mode), modified, changed), volume)))
         Err(error) =>
             if not required and error.kind() == ErrorKind.NotFound:
                 return Ok(None)

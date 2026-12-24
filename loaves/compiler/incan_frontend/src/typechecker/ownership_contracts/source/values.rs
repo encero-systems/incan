@@ -12,6 +12,31 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// Transfer each already checked list element or spread through the same owning-value boundary.
+    pub(super) fn consumed_list(
+        &mut self,
+        entries: &[crate::ast::ListEntry],
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let values = entries.iter().map(|entry| match entry {
+            crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,
+        });
+        self.consumed_values(values, incoming)
+    }
+
+    /// Evaluate an aggregate display using its already checked storage type, preserving its retained inputs.
+    pub(super) fn aggregate_storage(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+            span: expression.span,
+            reason: "display has no checked storage type".into(),
+        })?;
+        self.stored_value(expression, ty, incoming)
+    }
+
     /// Use the constructor binding selected for the exact call, including foreign and module-qualified layouts.
     pub(super) fn selected_constructor_fields(
         &self,
@@ -261,8 +286,9 @@ impl Builder<'_> {
         )
     }
 
-    /// Evaluate a checker-selected payload variant as fresh storage. Each payload is fresh, Copy, or an exact
-    /// transferable place; a borrowed place cannot become owned merely by crossing the variant boundary.
+    /// Evaluate a checker-selected payload variant as fresh storage. Each payload is fresh, Copy, an exact
+    /// transferable place, or a place read through a borrow, which the payload receives as a copy (RFC 164). An
+    /// exclusive borrow itself never becomes owned by crossing the variant boundary.
     pub(super) fn variant_construction(
         &mut self,
         arguments: &[CallArg],
@@ -277,7 +303,13 @@ impl Builder<'_> {
                 });
             };
             if !self.fresh_or_copy_field(value) {
-                let Some(place) = self.optional_place(value)? else {
+                // A payload read through a borrow is stored as a copy (RFC 164); the exclusive borrow itself never is.
+                let place = self.optional_place(value)?;
+                let copied = place.as_ref().is_some_and(|place| {
+                    (place.through.is_some() || self.borrowed_inputs.contains(&place.place.root))
+                        && !self.stores_exclusive_borrow(value, place)
+                });
+                let Some(place) = place.filter(|_| !copied) else {
                     let destination = self
                         .checker
                         .type_info
@@ -678,17 +710,26 @@ impl Builder<'_> {
                     incoming = self.expression(value, incoming, false)?;
                     continue;
                 }
-                let borrowed = self
-                    .optional_place(value)?
+                let place = self.optional_place(value)?;
+                let borrowed = place
+                    .as_ref()
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: if borrowed {
-                        super::BORROWED_VALUE_IN_OWNED_FIELD.into()
-                    } else {
-                        "non-Copy constructor field needs checked ownership transfer materialization".into()
-                    },
-                })?;
+                // A value read through a borrow is stored as a copy (RFC 164), as in a list or tuple: a shared borrow
+                // and a place read through an exclusive one alike. The exclusive borrow itself is never
+                // copied.
+                let exclusive = place
+                    .as_ref()
+                    .is_some_and(|path| self.stores_exclusive_borrow(value, path));
+                if !borrowed || exclusive {
+                    self.require_source_profile(Unavailable {
+                        span: value.span,
+                        reason: if borrowed {
+                            super::BORROWED_VALUE_IN_OWNED_FIELD.into()
+                        } else {
+                            "non-Copy constructor field needs checked ownership transfer materialization".into()
+                        },
+                    })?;
+                }
                 let expected = expected.ok_or(Unavailable {
                     span: value.span,
                     reason: "constructor store has no checked field type".into(),
@@ -929,11 +970,13 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(value.span)
                 .is_some_and(|ty| self.checker.type_holds_borrow(ty));
+            // An exclusive borrow itself is no view source: a plain payload never holds it (RFC 164).
             let borrowed_place = self.optional_place(value)?.is_some_and(|path| match &path.place.root {
                 super::Root::Binding(root) => {
-                    self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root)
+                    (self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root))
+                        && !self.stores_exclusive_borrow(value, &path)
                 }
-                super::Root::Temporary { .. } => false,
+                super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => false,
             });
             sources.push(typed_view || borrowed_place);
         }
@@ -963,7 +1006,7 @@ impl Builder<'_> {
                 })
                 .filter(|sources| !sources.is_empty())
                 .unwrap_or_else(|| vec![path.place]),
-            super::Root::Temporary { .. } => vec![path.place],
+            super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => vec![path.place],
         };
         for actual in sources {
             if actual != expected {
@@ -985,6 +1028,7 @@ impl Builder<'_> {
         match &place.root {
             super::Root::Binding(identity) => identity.declaration_name.as_str(),
             super::Root::Temporary { .. } => "temporary value",
+            super::Root::DeferredEnvironment { .. } => "generator environment",
         }
     }
 

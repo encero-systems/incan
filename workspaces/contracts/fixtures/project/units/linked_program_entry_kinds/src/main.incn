@@ -1,0 +1,14 @@
+# behavior: a program whose entry module is a module of its project library runs an async `main` and an integer `main` from that library, as it runs them when it compiles the entry itself
+# cli-commands:
+#   run src/main.incn
+#   run src/count.incn
+# expect-exit: 0
+# expect-stdout:
+#   7
+#   8
+from values import answer
+
+
+async def main() -> None:
+    """Print the library's value from an async entry."""
+    println(answer())

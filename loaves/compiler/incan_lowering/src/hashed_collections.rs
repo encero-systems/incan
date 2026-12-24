@@ -594,33 +594,29 @@ fn collection_insert_method(
     Ok(())
 }
 
-/// The two operations a positioned collection cursor performs on each poll.
+/// The two operations a positioned list cursor performs on each poll.
 pub(crate) enum CollectionPoll {
-    /// Compare the cursor with the checked collection length.
+    /// Compare the cursor with the checked list length.
     Length,
     /// Copy the item at the cursor into its checked carrier.
     Item(PlanType),
 }
 
 impl CollectionPoll {
-    /// Select the runtime operation and complete ABI for the receiver the cursor lends.
+    /// Select the runtime operation and complete ABI for the list the cursor lends. A set or a dictionary has no
+    /// position: its loop walks it.
     fn signature(self, ty: &PlanType) -> Result<(&'static str, Vec<PlanType>, PlanType), String> {
-        let hashed = is_collection(ty);
         let (operation, tail, result) = match self {
-            Self::Length => (if hashed { "length" } else { "length_list" }, None, PlanType::Int),
-            Self::Item(element) => (if hashed { "nth" } else { "get_list" }, Some(PlanType::Int), element),
+            Self::Length => ("length_list", None, PlanType::Int),
+            Self::Item(element) => ("get_list", Some(PlanType::Int), element),
         };
-        let receiver = if hashed {
-            collection_reference(ty, false)
-        } else {
-            let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
-            PlanType::ListRef(leaf, depth)
-        };
+        let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
+        let receiver = PlanType::ListRef(leaf, depth);
         Ok((operation, std::iter::once(receiver).chain(tail).collect(), result))
     }
 }
 
-/// Poll through the runtime ABI already selected by the checked collection's storage.
+/// Poll a list cursor through the runtime ABI already selected by the checked list's storage.
 pub(crate) fn iterable_call(
     builder: &mut Builder,
     ty: &PlanType,
@@ -630,9 +626,6 @@ pub(crate) fn iterable_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let (operation, parameters, result) = operation.signature(ty)?;
-    if is_collection(ty) {
-        return collection_call(builder, ty, operation, parameters, result, operands, destination, span);
-    }
     let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
     list_call(
         builder,

@@ -33,6 +33,38 @@ pub(crate) fn inputs<'tcx>(
     (inputs, loans.bound)
 }
 
+/// Match the runtime's erased generator storage and step inputs after source ownership proves their local loan.
+/// Nested callable binders retain their own independently declared input contracts.
+pub(crate) fn generator_value<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx> {
+    value.fold_with(&mut GeneratorLoans { tcx })
+}
+
+/// Native generator handles require stored item and step captures to satisfy their erased static bound.
+struct GeneratorLoans<'tcx> {
+    tcx: TyCtxt<'tcx>,
+}
+
+impl<'tcx> TypeFolder<TyCtxt<'tcx>> for GeneratorLoans<'tcx> {
+    /// Supply the native interner while preserving the original payload layout.
+    fn cx(&self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+
+    /// A nested callable owns the binders selected from its own checked signature.
+    fn fold_binder<T: TypeFoldable<TyCtxt<'tcx>>>(&mut self, value: ty::Binder<'tcx, T>) -> ty::Binder<'tcx, T> {
+        value
+    }
+
+    /// Erased regions inside this runtime-owned value have the same explicit bound as its AST declaration.
+    fn fold_region(&mut self, region: ty::Region<'tcx>) -> ty::Region<'tcx> {
+        if region.is_erased() {
+            self.tcx.lifetimes.re_static
+        } else {
+            region
+        }
+    }
+}
+
 /// One independently bound input signature; nested callable signatures own separate binders.
 struct InputLoans<'tcx> {
     tcx: TyCtxt<'tcx>,

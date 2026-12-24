@@ -107,6 +107,12 @@ fn lower_selected_assignment(
     if crate::static_loop_loans::initialize(builder, destination, span)? {
         return Ok(());
     }
+    if crate::static_generator_loans::initialize_clause(builder, destination, value, span)? {
+        return Ok(());
+    }
+    if crate::range_values::copy(builder, destination, value, span)? {
+        return Ok(());
+    }
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
     // index or field write.
     let through_reference = matches!(destination.projection.as_slice(), [PlaceElem::Deref]);
@@ -247,6 +253,7 @@ fn lower_local_assignment_at(
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
         binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
+        crate::static_generator_loans::lend_callback(builder, &target, params, false)?;
         let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
@@ -295,10 +302,11 @@ fn lower_local_assignment_at(
                         builder.locals[table_position(local)].ty = PlanType::NativeClosure(signature, send, sync);
                         Ok(())
                     }
-                    PlanType::Closure(signature) => {
-                        move_closure(builder, target, callable, signature, false, span, false)
+                    PlanType::Closure(_) => {
+                        let pointer_storage = builder.function_pointer_locals.contains(&target.local);
+                        assign_callable(builder, target, callable, pointer_storage, span)
                     }
-                    PlanType::ClosureOnce(signature) => {
+                    PlanType::ClosureOnce(signature) | PlanType::BorrowingClosureOnce(signature) => {
                         move_closure(builder, target, callable, signature, true, span, false)
                     }
                     _ => {
@@ -364,6 +372,7 @@ fn assign_stored_value(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    crate::static_generator_loans::propagate(builder, &target, value, span)?;
     match &builder.locals[table_position(target.local)].ty {
         PlanType::ListIntoIter(..) => {
             let Rvalue::Use(SourceOperand::Place(read)) = value else {
@@ -667,6 +676,11 @@ fn element_assignment(
     lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &ty, span)?;
+    // A loop that changes the value of its own key replaces the value its walk lends, with no lookup.
+    if let Some(target) = crate::hashed_walks::walked_target(builder, destination, span)? {
+        write_replacement(builder, target, &ty, argument, span);
+        return Ok(());
+    }
     let last = destination.projection.len() - 1;
     let container_type = element_prefix_type(builder, destination, last)?;
     if let PlaceElem::Index(index) = &destination.projection[last] {

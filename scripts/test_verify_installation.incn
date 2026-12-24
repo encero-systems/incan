@@ -17,6 +17,7 @@ from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
     Installation,
     LSP_CONTRACT_CASE,
+    VerificationPhase,
     builder_environment,
     census_jobs,
     installed_verification_failure,
@@ -24,6 +25,8 @@ from verify_installation import (
     oven_test_arguments,
     record_driver_identity_skip,
     require_lsp_contract,
+    rust_facet_reservation,
+    rust_facets_reservation,
     verification_gate_width,
     verification_phase_arguments,
     verification_phase_names,
@@ -47,6 +50,17 @@ def test_driver_identity_records_root_as_not_run() -> Result[None, str]:
     assert not log.exists()
     assert record_driver_identity_skip(log, "0\n")?
     assert read(log)? == "NOT RUN driver identity: effective user ID 0 can write to a read-only home\n"
+    return Ok(None)
+
+
+def test_the_frontend_facet_reserves_what_its_test_build_was_measured_to_need() -> Result[None, str]:
+    """The frontend's release test build reserves 8 GiB; any other facet 2 GiB; the phase its largest at once."""
+    assert rust_facet_reservation("loaves/compiler/incan_frontend") == 8 * GIB
+    assert rust_facet_reservation("loaves/compiler/incan_lowering") == 2 * GIB
+    assert rust_facets_reservation(1) == 8 * GIB
+    assert rust_facets_reservation(4) == 14 * GIB
+    facets = [plan for plan in verification_phase_plans(4) if plan.phase == VerificationPhase.RustFacets]
+    assert len(facets) == 1 and facets[0].reservation == 14 * GIB
     return Ok(None)
 
 
@@ -90,6 +104,9 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
         Ok(_) => return Err("installed verification accepted the stock Darwin Rust standard library")
         Err(reason) => assert "missing Mach-O section __incan_alloc" in reason, reason
     build_rust_std_dispatch(repository_from_working_directory()?, toolchain)?
+    # The linked archives lie in the toolchain's sysroot; a debug map would name them in the shipped library.
+    linked = RustString.from_utf8_lossy(io_result(asset.read_bytes())?).into_owned()
+    assert toolchain.0 not in linked and sysroot.0 not in linked, "the dispatcher names the build's sysroot"
     selected = toolchain.joinpath("installed-rust").joinpath(member)
     make_directory(selected.parent())?
     _ = io_result(asset.copy(selected, true, true))?
@@ -292,7 +309,9 @@ def test_the_relocation_audit_refuses_text_naming_any_builder_path() -> Result[N
         write(note, f"made in {builder}/loaves/x\n")?
         match audit_relocation(home, builders):
             Ok(_) => return Err(f"installed text naming {builder} passed the relocation audit")
-            Err(message) => assert message == f"installed records name the builder: {builder}", message
+            Err(message) =>
+                assert message.split("\n")[0] == f"installed records name the builder: {builder}", message
+                assert f"share/note.txt: {builder}/loaves/x\n" in message, message
     io_result(note.write_bytes(b"\xff\xfe/build/home/x"))?
     audit_relocation(home, builders)?
     set_permissions(note.0, Permissions.from_mode(0)).map_err((error) => str(error))?

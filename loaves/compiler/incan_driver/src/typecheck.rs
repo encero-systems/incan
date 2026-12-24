@@ -15,6 +15,7 @@ use crate::diagnostics::{
 };
 use crate::modules::{SourceModuleImports, register_module_path_segments};
 use crate::unit::UnitDescription;
+use incan_frontend::checker_records::{NamespaceLoafInterfaces, RecordAdapterFault};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::module::{ExportedSymbol, exported_symbols};
 use incan_frontend::parsed_module::ParsedModule;
@@ -25,9 +26,15 @@ use incan_frontend::typechecker::{
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_semantics_core::SymbolOrigin;
+use loaf_interfaces::{LoadedInterfaces, loaded_loaf_interface};
+use namespace_restore::{restore_namespaces, trace_refused};
 
 #[cfg(test)]
 mod collection_tests;
+mod loaf_interfaces;
+mod namespace_restore;
+#[cfg(test)]
+mod namespace_restore_tests;
 pub(crate) mod receiver_inheritance;
 use receiver_inheritance::SourceReceivers;
 
@@ -124,31 +131,48 @@ pub(crate) fn typecheck_modules(
     if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
         *record = None;
     }
-    let restored = restored_components(&namespace_records, context.cycle_peers);
-    let mut skipped = restored.clone();
-    if let Some(cache) = retained.as_deref() {
+    // A namespace that cannot be restored leaves the reused set and its module is checked again, which can make
+    // another reused namespace read; each round only shrinks the set, so this ends.
+    let (restored, checked_dependencies, last_readers) = loop {
+        let restored = restored_components(&namespace_records, context.cycle_peers);
+        let mut skipped = restored.clone();
         for (index, interface) in products.dependency_interfaces.iter_mut().enumerate() {
+            *interface = None;
             if Some(index) != observed
-                && let Some(entry) = cache.get(index)
+                && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(index))
             {
                 *interface = Some(Arc::clone(&entry.interface));
                 skipped[index] = true;
             }
         }
-    }
-    let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
-    let selected = namespace_records
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| restored[*index] && last_readers[*index].is_some())
-        .filter_map(|(index, row)| {
-            row.as_ref()
-                .map(|admitted| (index, modules[index].file_path.as_path(), admitted.interface()))
-        })
-        .collect::<Vec<_>>();
-    for (index, interface) in restore_dependency_interfaces(&selected, loaves).map_err(typecheck_failure)? {
-        products.dependency_interfaces[index] = Some(interface);
-    }
+        let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
+        let selected = namespace_records
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| restored[*index])
+            .filter_map(|(index, row)| {
+                let admitted = row.as_ref()?;
+                let read = last_readers[index].is_some();
+                (read || package.is_some() || !admitted.header().lowering_inputs.is_empty())
+                    .then(|| (index, modules[index].file_path.as_path(), admitted.interface(), read))
+            })
+            .collect::<Vec<_>>();
+        let mut refused = Vec::new();
+        for (index, outcome) in restore_namespaces(&selected, loaves).map_err(typecheck_failure)? {
+            match outcome {
+                Ok(Some(installed)) => products.dependency_interfaces[index] = Some(installed),
+                Ok(None) => {}
+                Err(reason) => refused.push((index, reason)),
+            }
+        }
+        if refused.is_empty() {
+            break (restored, checked_dependencies, last_readers);
+        }
+        for (index, reason) in refused {
+            trace_refused(&modules[index].file_path, &reason);
+            namespace_records[index] = None;
+        }
+    };
     let interfaces_to_release = interface_release_points(&last_readers, context.cycle_peers);
     for (((idx, module), namespace), dep_indexes) in modules
         .iter()
@@ -162,7 +186,15 @@ pub(crate) fn typecheck_modules(
         if let Some(admitted) = namespace
             && restored[idx]
         {
-            products.admit_namespace(idx, module, admitted);
+            let publication_info = if package.is_some() {
+                admitted
+                    .interface()
+                    .publication_type_info(loaves)
+                    .map_err(typecheck_failure)?
+            } else {
+                None
+            };
+            products.admit_namespace(idx, module, admitted, publication_info.unwrap_or_default());
         } else if Some(idx) != observed
             && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
         {
@@ -383,6 +415,7 @@ impl CheckContext<'_> {
         checker.set_record_package_identity(self.unit.record_package_identity());
         checker.set_record_identity_absence(self.unit.record_identity_absence());
         checker.set_project_library(self.unit.project_library.clone());
+        checker.set_program_entry_module(self.unit.library_entry_module(&module.file_path));
         register_module_path_segments(&mut checker, self.modules);
         checker.set_loaves(Arc::clone(self.loaves));
         checker.set_dependency_interface_preparation_cache(self.dependency_preparations.clone());
@@ -398,18 +431,35 @@ impl CheckContext<'_> {
         checker
     }
 
-    /// Each module's admitted graph namespace, if the request offers one that belongs to it.
+    /// Each module's admitted graph namespace, if the request offers one that belongs to it. A module path can be
+    /// physical while the project root is spelled as given, so the root is tried in both forms, as a check does; the
+    /// key is the project-relative path with `/` between components.
     fn namespace_records(&self) -> Result<Vec<Option<NamespaceAdmission>>, String> {
+        let project_root = self.unit.project_root.as_path();
+        let physical_root = match incan_loaf_names::physical(project_root) {
+            Ok(root) => Some(root),
+            Err(error) if incan_loaf_names::is_unaddressable(&error) => return Err(error.to_string()),
+            Err(_) => None,
+        };
+        let roots = std::iter::once(project_root)
+            .chain(physical_root.as_deref())
+            .collect::<Vec<_>>();
+        let mut interfaces = LoadedInterfaces::default();
         self.modules
             .iter()
             .map(|module| {
-                let source = module
-                    .file_path
-                    .strip_prefix(&self.unit.project_root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned());
+                let source = roots
+                    .iter()
+                    .find_map(|root| module.file_path.strip_prefix(root).ok())
+                    .map(incan_loaf_names::portable);
                 let Some(source) = source else { return Ok(None) };
                 let refused = |error| format!("graph namespace `{source}` refused: {error:?}");
+                if !self
+                    .offered_loaf_interfaces_current(&source, &mut interfaces)
+                    .map_err(refused)?
+                {
+                    return Ok(None);
+                }
                 // An unchanged namespace is admitted by its header when the request offers one; its frame is opened
                 // only for the interfaces a checked module installs, or by a consumer that lowers it.
                 let admitted = match self.graph_body_records.namespace_admission(&source).map_err(refused)? {
@@ -423,6 +473,24 @@ impl CheckContext<'_> {
                 Ok(admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments)))
             })
             .collect()
+    }
+
+    /// Whether every Loaf interface the request names for a namespace it selected by a key alone is the interface this
+    /// unit loaded. A namespace a source graph selected names none, and its receipts witness what it read; a row of
+    /// another model admits nothing. A namespace that fails this is checked, not refused. `interfaces` holds what the
+    /// check already read of each Loaf.
+    fn offered_loaf_interfaces_current(
+        &self,
+        source: &str,
+        interfaces: &mut LoadedInterfaces,
+    ) -> Result<bool, RecordAdapterFault> {
+        Ok(match self.graph_body_records.namespace_loaf_interfaces(source)? {
+            NamespaceLoafInterfaces::NotOffered => true,
+            NamespaceLoafInterfaces::Unreadable => false,
+            NamespaceLoafInterfaces::Named(named) => {
+                interfaces.current(&named, |key| loaded_loaf_interface(self.loaves, key))
+            }
+        })
     }
 
     /// Check one module against its dependencies and record its facts, interface or diagnostics.
@@ -624,7 +692,13 @@ impl CheckProducts {
     }
 
     /// A module restored whole from its admitted namespace: its Body IR and header, or its header alone.
-    fn admit_namespace(&mut self, idx: usize, module: &ParsedModule, admitted: NamespaceAdmission) {
+    fn admit_namespace(
+        &mut self,
+        idx: usize,
+        module: &ParsedModule,
+        admitted: NamespaceAdmission,
+        publication_info: Arc<TypeCheckInfo>,
+    ) {
         self.stored_callable_evidence[idx] = Some(Arc::clone(match &admitted {
             NamespaceAdmission::Header(header) => &header.stored_callable_evidence,
             NamespaceAdmission::Record(record) => &record.header.stored_callable_evidence,
@@ -637,7 +711,7 @@ impl CheckProducts {
                 NamespaceAdmission::Record(record) => &record.header.warnings,
             },
         );
-        self.type_infos.push(Arc::default());
+        self.type_infos.push(publication_info);
         self.source_receivers.push(None);
         match admitted {
             NamespaceAdmission::Record(record) => {
@@ -684,7 +758,13 @@ impl CheckProducts {
             .type_infos
             .iter()
             .zip(&self.stored_callable_evidence)
-            .map(|(info, retained)| retained.as_deref().unwrap_or_else(|| info.stored_callable_evidence()));
+            .zip(modules)
+            .map(|((info, retained), module)| {
+                (
+                    retained.as_deref().unwrap_or_else(|| info.stored_callable_evidence()),
+                    !consumes_stored_callable_guarantees(module),
+                )
+            });
         let (stored_callable_contracts, errors) = StoredCallableContracts::settle(evidence);
         self.diagnostics.extend(errors.into_iter().map(|(index, error)| {
             let module = &modules[index];
@@ -947,77 +1027,30 @@ enum NamespaceAdmission {
 }
 
 impl NamespaceAdmission {
+    /// The admitted header.
+    fn header(&self) -> &incan_frontend::checker_records::GraphNamespaceHeader {
+        match self {
+            Self::Header(header) => header,
+            Self::Record(record) => &record.header,
+        }
+    }
+
     /// The admitted declaration surface.
     fn interface(&self) -> &Arc<dyn incan_frontend::checker_records::GraphNamespaceInterface> {
-        match self {
-            Self::Header(header) => &header.interface,
-            Self::Record(record) => &record.header.interface,
-        }
+        &self.header().interface
     }
 }
 
-type SelectedNamespace<'a> = (
-    usize,
-    &'a Path,
-    &'a Arc<dyn incan_frontend::checker_records::GraphNamespaceInterface>,
-);
-type InstalledNamespace = (usize, Arc<ModuleDependencyInterface>);
-
-/// Materialize only the sealed namespaces a checked module reads, admitting the compiled types they name under the
-/// provider instances `loaves` selects. Disjoint immutable interfaces can be decoded independently. The requesting
-/// checker still installs their tables in source dependency order.
-fn restore_dependency_interfaces(
-    selected: &[SelectedNamespace<'_>],
-    loaves: &LoafIndex,
-) -> Result<Vec<InstalledNamespace>, String> {
-    /// Decode one contiguous batch in dependency order and retain its original module indexes.
-    fn restore(
-        batch: &[SelectedNamespace<'_>],
-        parent: &tracing::Span,
-        loaves: &LoafIndex,
-    ) -> Result<Vec<InstalledNamespace>, String> {
-        batch.iter().map(|&(index, path, interface)| {
-            let _install = tracing::trace_span!(target: "incan::invocation", parent: parent, "incan_driver::restore_dependency_interface", module = %path.display()).entered();
-            Ok((index, interface.installable()?.rebound_to(loaves)))
-        }).collect()
-    }
-
-    const MAX_WORKERS: usize = 4;
-    let parent = tracing::Span::current();
-    if selected.len() < MAX_WORKERS * 2 {
-        return restore(selected, &parent, loaves);
-    }
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let jobs = crate::invocation_inputs::setting("INCAN_JOBS")
-        .and_then(|value| value.into_string().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(MAX_WORKERS);
-    let workers = available.min(jobs).clamp(1, MAX_WORKERS);
-    if workers == 1 {
-        return restore(selected, &parent, loaves);
-    }
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    std::thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        for batch in selected.chunks(selected.len().div_ceil(workers)) {
-            let dispatch = &dispatch;
-            let parent = &parent;
-            let task = std::thread::Builder::new()
-                .name(format!("incan-namespace-{}", batch[0].0))
-                .stack_size(incan_frontend::compiler_stack::compiler_stack_bytes())
-                .spawn_scoped(scope, move || {
-                    tracing::dispatcher::with_default(dispatch, || restore(batch, parent, loaves))
-                })
-                .map_err(|error| format!("could not start dependency interface worker: {error}"))?;
-            tasks.push(task);
-        }
-        let mut interfaces = Vec::with_capacity(selected.len());
-        for task in tasks {
-            match task.join() {
-                Ok(result) => interfaces.extend(result?),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        Ok(interfaces)
-    })
+/// Whether a module only consumes the stored callable guarantees of the modules it is checked with: a module that
+/// declares a module-level `main`, a program's entry, or a test module. It is a consumer in every compilation it is
+/// part of, also when another module imports it, so no program or test changes what the library guarantees.
+fn consumes_stored_callable_guarantees(module: &ParsedModule) -> bool {
+    crate::testing::discovery::is_named_test_file(&module.file_path)
+        || module.ast.declarations.iter().any(|declaration| {
+            matches!(
+                &declaration.node,
+                incan_frontend::ast::Declaration::Function(function)
+                    if function.name == incan_lang::lang::conventions::ENTRYPOINT_NAME
+            )
+        })
 }

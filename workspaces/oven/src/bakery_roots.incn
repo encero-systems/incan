@@ -1,5 +1,6 @@
 """Bakery retention roots and collection: project registrations, what they reach, and what `collect` reclaims."""
 
+from rust::std::env import current_exe
 from rust::std::fs import remove_dir_all
 from store_selection_records import read_binding
 from std.fs import Path
@@ -8,14 +9,16 @@ from bakery_records import (
     staging_root, store_failure,
 )
 from bakery_link_inputs import LinkInputs, collect_link_inputs
+from keyed_test_scopes import KeyedScopes, collect_keyed_scopes
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
-from bakery_views import layout_identity
+from bakery_views import layout_names
 from compiler_evaluation_history import settle_evaluation_history
 from editor_view_owners import retire_unowned_editors
 from engine_proof_lifetime import settle_legacy_proofs
 from files import make_directory
+from home_paths import TOOLCHAIN
 from graph_bindings import retire_graph_bindings, write_graph_bindings
 from native_source_admissions import retire_unreached_admissions
 from observation import trace
@@ -29,13 +32,12 @@ from pub::incan_platform.store.collection import (
     PayloadMarking, PayloadWitnesses, Reclaimed, StoredPayload, collect_selected_records, inspect_payloads,
     payload_frame,
 )
-from pub::incan_platform.store.compaction import compact_bounded
+from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.index import IndexCursor
 from pub::incan_platform.store.pending import stage_remove_binding
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
-from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES
 from pub::incan_platform.store.registrations import RegistrationSlot
 from store_path_conversion import claim as claim_key, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
@@ -48,8 +50,9 @@ pub from bakery_registration import lease_unit, register_root, leased_units
 
 pub model Collected:
     """
-    Unit, root and staging counts, obsolete layout files and their logical bytes removed, the test slots a newer library
-    replaced, the retained segments' bytes and live bytes before any compaction, and the link inputs collected.
+    Unit, root and staging counts, obsolete layout files and their logical bytes removed, the ended claims retired, the
+    test slots a newer library replaced, the retained segments' bytes and live bytes before any compaction, and the
+    link inputs collected.
     """
 
     pub kept: int
@@ -61,6 +64,8 @@ pub model Collected:
     pub bytes_reclaimed: int = 0
     pub payloads_removed: int = 0
     pub payload_bytes_reclaimed: int = 0
+    # Ended claim files unlinked; they are lock names, counted apart from layouts and payloads.
+    pub claims_retired: int = 0
     pub tests_superseded: int = 0
     pub segment_bytes: int = 0
     pub live_segment_bytes: int = 0
@@ -68,6 +73,7 @@ pub model Collected:
     pub compacted_segments: int = 0
     pub compacted_segment_bytes: int = 0
     pub link_inputs: LinkInputs = LinkInputs()
+    pub keyed_scopes: KeyedScopes = KeyedScopes()
 
 
 pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
@@ -76,8 +82,9 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
 
     1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units and
        the link inputs no retained unit reads.
-    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease. When the
-       dead frames in retained segments reach half their live frames, rewrite the live frames and collect again.
+    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease. Settle the
+       evaluation history against the generations that mark expired and publish it once. When the dead frames in
+       retained segments reach half their live frames, rewrite the live frames; after either, collect layouts once.
     3. Clear abandoned staging and report the count retained by expiry.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
@@ -96,6 +103,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         prefixes=[record_key("")] + payload_record_prefixes(),
         known=ownership,
         references=Some((key, value) => payload_references(key, value)),
+        profile=payload_codec_profile(),
     )
     collected = collect_selected_records(store_path(store), marking).map_err(store_failure)?
     mut result = Collected(
@@ -107,12 +115,15 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         bytes_reclaimed=collected.bytes,
         payloads_removed=collected.payloads,
         payload_bytes_reclaimed=collected.payload_bytes,
+        claims_retired=collected.claims,
         tests_superseded=expired.tests_superseded,
         segment_bytes=collected.segment_bytes,
         live_segment_bytes=collected.live_segment_bytes,
         link_inputs=expired.link_inputs,
+        keyed_scopes=expired.keyed_scopes,
     )
-    compact_dead_frames(store, collected, result)?
+    settled = publish_expired_history(store)?
+    compact_dead_frames(store, collected, result, settled)?
     # 3. Staging is cleared only under its producer's free claim.
     staging_cleared, staging_bytes = collect_staging(store)?
     result.staging_cleared = staging_cleared
@@ -120,24 +131,51 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     return Ok(result)
 
 
-def compact_dead_frames(store: Path, collected: Borrowed[Reclaimed], mut result: Collected) -> Result[None, str]:
+def compact_dead_frames(
+    store: Path, collected: Borrowed[Reclaimed], mut result: Collected, settled: bool,
+) -> Result[None, str]:
     """
-    Rewrite the live frames once the dead frames in retained segments reach half the live ones, then remove the
-    replaced segments and index packs. Compaction writes at most two bytes per byte it reclaims, and the dead bytes stay
-    under a third of the segments. Payloads were swept already, so the second collection marks layouts alone.
+    Report the live frames the collection moved out of segments whose dead frames reached half their live ones; its
+    sweep removed those segments. Once `settled` history replaced the marked manifest, collect once more: payloads
+    were swept already, so that collection marks layouts alone.
     """
-    dead = collected.segment_bytes - collected.live_segment_bytes
-    if dead <= 0 or 2 * dead < collected.live_segment_bytes:
+    if collected.relocated_frames > 0:
+        trace(
+            f"bakery {store.0}: moved {collected.relocated_frames} live frames into "
+            + f"{collected.relocated_segments} segments",
+        )
+    result.compacted_frames = collected.relocated_frames
+    result.compacted_segments = collected.relocated_segments
+    result.compacted_segment_bytes = collected.relocated_segment_bytes
+    if not settled:
         return Ok(None)
-    rewritten = compact_bounded(store_path(store), COLLECTION_WORK_BYTES).map_err(store_failure)?
     again = collect_selected_records(store_path(store), PayloadMarking()).map_err(store_failure)?
-    trace(f"bakery {store.0}: compacted {rewritten.frames} frames into {rewritten.segments} segments")
-    result.compacted_frames = rewritten.frames
-    result.compacted_segments = rewritten.segments
-    result.compacted_segment_bytes = again.segment_bytes
     result.layouts_removed += again.files
     result.bytes_reclaimed += again.bytes
+    result.claims_retired += again.claims
     return Ok(None)
+
+
+def publish_expired_history(store: Path) -> Result[bool, str]:
+    """
+    Settle the evaluation history once, against the generations this collection's mark just expired, and publish it in
+    registration order; whether it changed any view. Settled before the mark, a retained row would be judged against
+    the previous mark and leave only in the next collection, which would then reclaim this collection's manifest.
+    """
+    guard = registration_lock(store)?
+    mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))).map_err(store_failure)?
+    current = order.home().map_err(store_failure)?
+    mut transaction = begin(current)
+    histories = settle_evaluation_history(current, transaction)?
+    if len(transaction.writes) == 0 and len(histories) == 0:
+        order.release()
+        return Ok(false)
+    mut transactions = [transaction]
+    transactions.extend(histories)
+    published = order.commit(transactions).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
+    return Ok(true)
 
 
 pub model Expired:
@@ -148,6 +186,7 @@ pub model Expired:
     pub roots: int = 0
     pub tests_superseded: int = 0
     pub link_inputs: LinkInputs = LinkInputs()
+    pub keyed_scopes: KeyedScopes = KeyedScopes()
 
 
 model Registrations:
@@ -241,6 +280,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     # Link inputs leave while the lock keeps new producers out.
     producing = running_producer(store, facts, registrations.leased)?
     link_inputs = collect_link_inputs(store, facts, expired, producing)?
+    keyed_scopes = collect_keyed_scopes(store, facts, expired, producing)?
     mut index = registration_index(store)?
     if len(registrations.orphaned_slots) > 0:
         store_result(index.remove_slots(registrations.orphaned_slots))?
@@ -251,21 +291,23 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
         log.unlink().map_err((error) => f"cannot {error.message()}")?
     counts = Expired(
         kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned),
-        tests_superseded=superseded, link_inputs=link_inputs,
+        tests_superseded=superseded, link_inputs=link_inputs, keyed_scopes=keyed_scopes,
     )
     return Ok((counts, units.ownership))
 
 
 def running_producer(store: Path, facts: Borrowed[dict[str, list[Fact]]], leased: list[str]) -> Result[str, str]:
     """
-    A producer still publishing: one leasing a unit that is not yet a record, or one holding its staging claim. Its
-    link may have written inputs no record names yet.
+    A producer still publishing: one leasing a unit that is not yet a record, or a bake holding the claim its staging
+    reservation names, from before its link until it seals. Its link may have written inputs no record names yet. A
+    native compiler's exchange records no reservation: its worker holds that claim for its whole life, idle or busy, and
+    links only inside a bake that holds its own.
     """
     for identity in leased:
         if identity not in facts:
             return Ok(f"a producer is publishing {identity}")
     for entry in staging_owners(store)?:
-        if claim_is_held(Path(entry.claim))?:
+        if entry.reserved and claim_is_held(Path(entry.claim))?:
             return Ok(f"a producer is staging {entry.path.name()}")
     return Ok("")
 
@@ -273,15 +315,16 @@ def remove_expired_layouts(
     store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]],
 ) -> Result[None, str]:
     """
-    Remove the filename bindings of each expired library, with the authored archive published beside them. Their
-    payloads leave in the same collection, so no binding could still be read.
+    Remove the filename bindings of each expired library, with the authored archive published beside them, under
+    every name a layout of it can have: earlier schemes named the same library otherwise. Their payloads leave in the
+    same collection, so no binding could still be read.
     """
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
     for identity in expired.keys():
         for fact in facts[identity]:
-            layout = layout_identity(fact, false)?
-            if layout_directory(canonical, layout).is_dir():
-                remove_layout(canonical, layout)?
+            for layout in layout_names(fact)?:
+                if layout_directory(canonical, layout).is_dir():
+                    remove_layout(canonical, layout)?
     return Ok(None)
 
 
@@ -297,17 +340,13 @@ def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],
 ) -> Result[None, str]:
     """
-    Tombstone records and their name bindings, the native source admissions no project selection reaches, and the
-    compiler evaluation history no view needs any more, in the publication that selected the expiry candidates.
+    Tombstone records and their name bindings and the native source admissions no project selection reaches, in the
+    publication that selected the expiry candidates. Evaluation history waits for the mark: see `publish_expired_history`.
     """
     mut transaction = begin(current)
     settle_legacy_proofs(current, transaction)?
-    histories = settle_evaluation_history(current, transaction)?
     admissions = retire_unreached_admissions(current)?
-    if (
-        len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0 and admissions is None
-        and len(histories) == 0
-    ):
+    if len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0 and admissions is None:
         order.release()
         return Ok(None)
     for key in stale:
@@ -317,7 +356,6 @@ def remove_expired_records(
     if len(expired) > 0:
         remove_expired_names(current, transaction, expired)?
     mut transactions = [transaction]
-    transactions.extend(histories)
     if let Some(retiring) = admissions:
         transactions.append(retiring)
     published = order.commit(transactions).map_err(store_failure)?
@@ -353,11 +391,18 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
         return Ok([])
     mut units: list[str] = []
     for identity in facts.keys():
-        for fact in facts[identity]:
-            if layout_identity(fact, false)? in layouts:
-                units.append(identity)
-                break
+        if installed_layout(facts[identity], layouts)?:
+            units.append(identity)
     return Ok(units)
+
+
+def installed_layout(variants: Borrowed[list[Fact]], layouts: Borrowed[set[str]]) -> Result[bool, str]:
+    """Whether a layout of any variant of a unit, under any scheme that named one, holds an installed library."""
+    for fact in variants:
+        for name in layout_names(fact)?:
+            if name in layouts:
+                return Ok(true)
+    return Ok(false)
 
 
 def expiring(
@@ -595,6 +640,20 @@ pub def reached_from(roots: list[str], reaches: dict[str, list[str]]) -> dict[st
     return found
 
 
+def payload_codec_profile() -> str:
+    """
+    Name the payload ownership codec of this Oven build for a collection's recorded mark: the toolchain and the running
+    program with its file stamp, so any rebuild or reinstall names another codec. Empty when the program cannot be
+    located, which leaves every payload collection on full marking.
+    """
+    executable = match current_exe():
+        Ok(found) => str(found.to_string_lossy().into_owned())
+        Err(_) => return ""
+    match disk_root(executable).store_file_generation():
+        Ok(Some(stamp)) => return f"oven {TOOLCHAIN} {executable} {stamp}"
+        _ => return ""
+
+
 def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
     """Decode payload ownership at its family's boundary; malformed units abort collection before any unlink."""
     if key.startswith(record_key("")):
@@ -642,6 +701,8 @@ pub model StagingOwner:
 
     pub path: Path
     pub claim: str
+    # Whether a bake reserved the directory; a native compiler's exchange is named by its owner instead.
+    pub reserved: bool
 
 
 pub def ended_staging(store: Path) -> Result[list[Path], str]:
@@ -671,7 +732,7 @@ def staging_owners(store: Path) -> Result[list[StagingOwner], str]:
             continue
         if entry.name() in recorded:
             if recorded[entry.name()] != "":
-                owners.append(StagingOwner(path=entry, claim=recorded[entry.name()]))
+                owners.append(StagingOwner(path=entry, claim=recorded[entry.name()], reserved=true))
             continue
         parts = entry.name().split(".")
         if len(parts) != 2:
@@ -680,7 +741,7 @@ def staging_owners(store: Path) -> Result[list[StagingOwner], str]:
         if digest.startswith("sha256:"):
             digest = digest[7:]
         if canonical_digest(digest):
-            owners.append(StagingOwner(path=entry, claim=claim_file(store, parts[0]).0))
+            owners.append(StagingOwner(path=entry, claim=claim_file(store, parts[0]).0, reserved=false))
     return Ok(owners)
 
 

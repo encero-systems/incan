@@ -13,10 +13,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The test files of the unit this process compiles that were checked with generated case entries
-/// (`crate::test_cases`), by the file name plans give them, each with a written copy of the text it was checked as.
-/// The entries lie past the file's own last line, so their spans resolve only against that copy. The registry is this
-/// process's alone: a plan compiled in another process takes the texts with it ([`checked_texts`]).
-static CHECKED_SOURCES: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+/// (`crate::test_cases`), by the file name plans give them, each with the text it was checked as. The entries lie past
+/// the file's own last line, so their spans resolve only against that text. The registry is this process's alone: a
+/// plan compiled in another process takes the texts with it ([`checked_texts`]).
+static CHECKED_SOURCES: Mutex<BTreeMap<String, CheckedSource>> = Mutex::new(BTreeMap::new());
+
+/// The text a test file was checked as, and the name rustc gives it: the file's stem and a digest of the text under
+/// the temporary directory, so an unchanged text keeps its name and the native unit its reuse. Nothing is written
+/// under that name: the text is registered with rustc's source map from memory.
+#[derive(Clone)]
+struct CheckedSource {
+    name: PathBuf,
+    text: String,
+}
 static CAPTURED_SOURCES: Mutex<Option<CapturedSources>> = Mutex::new(None);
 
 /// How rustc names the Incan text it receives from a checked source capture.
@@ -365,8 +374,8 @@ pub(crate) fn debug_root_span(body: Span, definition: Span) -> Span {
 }
 
 /// Record the texts the unit's files were checked as where they differ from the files, replacing the previous unit's
-/// records, so a file checked as itself resolves against itself. Each copy lives in the temporary directory under its
-/// file's stem and a digest of its text, so an unchanged text reuses its copy.
+/// records, so a file checked as itself resolves against itself. The records live in this process only, so a test run
+/// leaves nothing in the temporary directory.
 pub(crate) fn retain_checked_sources(checked: &[(PathBuf, String)]) -> Result<(), String> {
     retain_checked_source_refs(checked.iter().map(|(file, text)| (file, text)))
 }
@@ -375,7 +384,7 @@ pub(crate) fn retain_checked_sources(checked: &[(PathBuf, String)]) -> Result<()
 pub(crate) fn retain_checked_source_refs<'a>(
     checked: impl IntoIterator<Item = (&'a PathBuf, &'a String)>,
 ) -> Result<(), String> {
-    let mut copies = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     for (file, text) in checked {
         let digest: String = Sha256::digest(text.as_bytes())
             .iter()
@@ -383,38 +392,33 @@ pub(crate) fn retain_checked_source_refs<'a>(
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let stem = file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("test");
-        let copy = incan_driver::invocation_inputs::temporary_root().join(format!("{stem}-{digest}.incn"));
-        if std::fs::read_to_string(&copy).ok().as_deref() != Some(text.as_str()) {
-            std::fs::write(&copy, text)
-                .map_err(|error| format!("cannot write checked test source {}: {error}", copy.display()))?;
-        }
-        copies.insert(file.to_string_lossy().into_owned(), copy);
+        let name = incan_driver::invocation_inputs::temporary_root().join(format!("{stem}-{digest}.incn"));
+        let source = CheckedSource {
+            name,
+            text: text.clone(),
+        };
+        sources.insert(file.to_string_lossy().into_owned(), source);
     }
     *CHECKED_SOURCES
         .lock()
-        .map_err(|_| "checked source registry is poisoned".to_string())? = copies;
+        .map_err(|_| "checked source registry is poisoned".to_string())? = sources;
     Ok(())
 }
 
 /// The recorded files with the texts they were checked as, for a plan that another process compiles: that process
 /// records them again ([`retain_checked_sources`]), so it depends on neither this process nor its temporary directory.
 pub(crate) fn checked_texts() -> Result<Vec<(PathBuf, String)>, String> {
-    let copies = CHECKED_SOURCES
+    let sources = CHECKED_SOURCES
         .lock()
-        .map_err(|_| "checked source registry is poisoned".to_string())?
-        .clone();
-    copies
-        .into_iter()
-        .map(|(file, copy)| {
-            let text = std::fs::read_to_string(&copy)
-                .map_err(|error| format!("cannot read checked test source {}: {error}", copy.display()))?;
-            Ok((PathBuf::from(file), text))
-        })
-        .collect()
+        .map_err(|_| "checked source registry is poisoned".to_string())?;
+    Ok(sources
+        .iter()
+        .map(|(file, source)| (PathBuf::from(file), source.text.clone()))
+        .collect())
 }
 
-/// The written copy a file was checked as, when it was checked with generated entries.
-fn checked_copy(file: &str) -> Option<PathBuf> {
+/// The text a file was checked as and its name, when it was checked with generated entries.
+fn checked_source(file: &str) -> Option<CheckedSource> {
     CHECKED_SOURCES.lock().ok()?.get(file).cloned()
 }
 
@@ -439,24 +443,30 @@ impl<'a> Sources<'a> {
         }
     }
 
-    /// Keep rustc's logical filename and remapping while reading a captured file from its private placement.
+    /// Keep rustc's logical filename and remapping while reading a captured file from its private placement. A test
+    /// file checked with generated entries is registered from its checked text under its checked name.
     fn load(&self, file: &str) -> Result<Arc<SourceFile>, PlanError> {
         let failed = |reason: String| PlanError::Invalid {
             function: file.to_owned(),
             reason,
         };
-        let checked = checked_copy(file);
-        let path = checked.as_deref().unwrap_or_else(|| Path::new(file));
-        if checked.is_none() {
-            let mut capture = CAPTURED_SOURCES
-                .lock()
-                .map_err(|_| failed("captured source registry is poisoned".into()))?;
-            if let Some(capture) = capture.as_mut()
-                && let Some(source) = capture.load(self.map, file, path).map_err(failed)?
-            {
-                return Ok(source);
-            }
+        if let Some(checked) = checked_source(file) {
+            let real = self
+                .map
+                .path_mapping()
+                .to_real_filename(self.map.working_dir(), &checked.name);
+            return Ok(self.map.new_source_file(FileName::Real(real), checked.text));
         }
+        let path = Path::new(file);
+        let mut capture = CAPTURED_SOURCES
+            .lock()
+            .map_err(|_| failed("captured source registry is poisoned".into()))?;
+        if let Some(capture) = capture.as_mut()
+            && let Some(source) = capture.load(self.map, file, path).map_err(failed)?
+        {
+            return Ok(source);
+        }
+        drop(capture);
         let _span = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::load_source_file", input = %path.display()).entered();
         self.map.load_file(path).map_err(|error| failed(error.to_string()))
     }
@@ -514,24 +524,39 @@ impl<'a> Sources<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, checked_copy, checked_texts, retain_checked_sources};
+    use super::{PathBuf, checked_source, checked_texts, retain_checked_sources};
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
-    /// restores a copy with the generated entries.
+    /// restores the text with the generated entries, under the same name, and nothing is written under that name.
+    ///
+    /// The name lies in the process's shared temporary directory, where an earlier toolchain wrote these files, so the
+    /// text carries this run's own mark: the name is one no earlier run can have written.
     #[test]
-    fn checked_texts_restore_the_copy_in_a_process_without_a_record() -> Result<(), String> {
+    fn checked_texts_restore_the_text_in_a_process_without_a_record() -> Result<(), String> {
         let name = "/nowhere/test_handed_off.incn";
-        let text = "def test_one() -> None:\n    pass\n\n\ndef generated_entry() -> None:\n    test_one()\n";
-        retain_checked_sources(&[(PathBuf::from(name), text.to_string())])?;
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let text = format!(
+            "# run {} {run}\ndef test_one() -> None:\n    pass\n\n\ndef generated_entry() -> None:\n    test_one()\n",
+            std::process::id()
+        );
+        retain_checked_sources(&[(PathBuf::from(name), text.clone())])?;
+        let recorded = checked_source(name).ok_or("the checked text was not recorded")?;
         let carried = checked_texts()?;
         retain_checked_sources(&[])?;
-        assert!(checked_copy(name).is_none());
+        assert!(checked_source(name).is_none());
 
         retain_checked_sources(&carried)?;
-        let copy = checked_copy(name).ok_or("the carried text restored no copy")?;
-        let restored =
-            std::fs::read_to_string(&copy).map_err(|error| format!("cannot read {}: {error}", copy.display()))?;
-        assert_eq!(restored, text);
+        let restored = checked_source(name).ok_or("the carried text restored no record")?;
+        assert_eq!(restored.text, text);
+        assert_eq!(restored.name, recorded.name);
+        assert!(
+            !restored.name.exists(),
+            "a checked text was written to {}",
+            restored.name.display()
+        );
         retain_checked_sources(&[])
     }
 }

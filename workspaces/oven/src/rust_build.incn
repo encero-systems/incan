@@ -5,6 +5,7 @@ toolchain's libraries, and rustc invocation.
 
 from rust::std::env::consts import OS
 from request_environment import get_or
+from native_jobs import apply_request_jobs
 from apple_sdk import sdk_link_diagnostic_pending, sdk_paths, selected_sdk, take_sdk_link_diagnostic
 from compiler_facts import admit_fact, fact_identity
 from compiler_worker import show_compiler_warnings
@@ -145,8 +146,9 @@ pub model RustBuild:
     pub substitutes: Dict[str, str] = {}
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
-        Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
-         ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str]) -> Result[PreparedUnitCompletion, str]]
+        Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[Tuple[str, str]],
+         list[str], Toolchain, str, ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str]) ->
+         Result[PreparedUnitCompletion, str]]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
@@ -895,6 +897,8 @@ pub def invoke_rustc(
     for name in sorted([key for key in environment.keys()]):
         value = environment[name]
         command.env(name, value)
+    # The request's rustc processes share its LLVM jobs instead of each assuming every core.
+    apply_request_jobs(command)
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable or dual:
         command.env("RUSTC_BOOTSTRAP", "1")

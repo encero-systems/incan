@@ -1,0 +1,65 @@
+# behavior: a field read through a BorrowedMut input, and a matched payload of an owned local that is read again, are stored as copies: the stored value keeps what it held at the store while the source changes after it; a payload stored at its last use keeps its value too (RFC 129, RFC 164, #4598)
+# expect-stdout:
+#   h g
+#   s
+#   s t
+
+@derive(Clone)
+model Selected:
+    pub home: str
+
+
+@derive(Clone)
+model Capture:
+    pub selected: Selected
+
+
+model Pending:
+    pub capture: Capture
+
+
+@derive(Clone)
+enum Output:
+    Value(Selected)
+    Missing
+
+
+def pick(mut pending: BorrowedMut[Pending]) -> Option[Selected]:
+    return Some(pending.capture.selected)
+
+
+def stored_at_last_use() -> list[Selected]:
+    mut values: list[Selected] = []
+    mut out = Output.Value(Selected(home="h"))
+    match out:
+        Output.Value(mut value) =>
+            value.home = "s"
+            values.append(value)
+        _ => pass
+    return values
+
+
+def read_again() -> str:
+    mut values: list[Selected] = []
+    mut out = Output.Value(Selected(home="h"))
+    match out:
+        Output.Value(mut value) =>
+            value.home = "s"
+            values.append(value)
+        _ => pass
+    mut later = ""
+    match out:
+        Output.Value(mut value) =>
+            value.home = "t"
+            later = value.home
+        _ => pass
+    return f"{values[0].home} {later}"
+
+
+def main() -> None:
+    mut pending = Pending(capture=Capture(selected=Selected(home="h")))
+    picked = pick(pending)
+    pending.capture.selected.home = "g"
+    println(f"{picked.unwrap().home} {pending.capture.selected.home}")
+    println(stored_at_last_use()[0].home)
+    println(read_again())

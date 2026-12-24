@@ -12,12 +12,6 @@ pub(crate) const APPEND_LIST: &str = "append_list";
 /// The runtime entry points selected by checked scalar builtins.
 const SCALAR_BUILTINS: &[(BuiltinFnId, PlanType, PlanType, &str)] = &[
     (
-        BuiltinFnId::Abs,
-        PlanType::Int,
-        PlanType::Int,
-        "incan_native_runtime::absolute_int",
-    ),
-    (
         BuiltinFnId::Bool,
         PlanType::Int,
         PlanType::Bool,

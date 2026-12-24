@@ -14,6 +14,7 @@ fn a_generic_rest_call_packs_its_instantiated_elements() -> Result<(), Box<dyn s
     for source in [
         "def pack(head: int = 2, *tail: int, **named: int) -> int:\n    return head + len(tail) + len(named)\n\ndef total() -> int:\n    return pack() + pack(extra=3) + pack(4, 5, extra=6)\n",
         "def pick(a: int = 2, /, b: int = 3, *, c: int = 4) -> int:\n    return a + b + c\n\ndef total() -> int:\n    return pick() + pick(c=8, b=7)\n",
+        "def acquire_reader(a: int, b: int, value: Option[int] = None) -> int:\n    assert value is None\n    return a + b\n\ndef total() -> int:\n    return acquire_reader(2, 3) + acquire_reader(b=3, a=2)\n",
     ] {
         super::borrowed_plans::lowered(source)?;
     }

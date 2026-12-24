@@ -26,7 +26,7 @@ use crate::continuation_context::{
 use crate::decls::{LayoutFacts, lower_model_declarations, publish_local_layouts};
 use crate::decorator_caches::validate_instance_binding;
 use crate::display_methods::display_functions;
-use crate::enum_instances::{specialize_enums, specialized_enum_layouts};
+use crate::enum_instances::EnumLayouts;
 use crate::enums::lower_enum_declarations;
 use crate::frame_instances::lower_instances;
 use crate::generic_enums::generic_enums;
@@ -297,6 +297,7 @@ pub fn program_context(
         described: Arc::default(),
         recorded: Arc::default(),
         dependency_diagnostics: Arc::default(),
+        collected_tests: Arc::default(),
     })
 }
 
@@ -585,6 +586,7 @@ fn prepared_lowering(
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
+    program.collect_tests(&inputs.files[entry], inputs.tests);
     program.nominal_signatures = Arc::new(nominal_signatures);
     Ok(PreparedLowering {
         entry,
@@ -1083,15 +1085,16 @@ fn specialize_plan_context(
     trace_lowering_footprint(footprint_trace, "retained source templates");
     // A closed enum payload can name a nominal instance no frame uses, and a closed nominal field or method frame can
     // name an enum instance no source frame uses, so enum layouts are discovered before nominal specialization and
-    // installed again from the same joined context afterwards.
+    // selected again from the same joined context afterwards. That second selection moves each layout already closed
+    // instead of closing it again.
     trace_lowering(trace, "discover enum payload dependencies");
-    let enum_layouts = specialized_enum_layouts(context)?;
+    let mut enum_layouts = EnumLayouts::of_module(context)?;
     trace_lowering(trace, "specialize nominals");
     let nominal_instances =
-        specialize_nominals_with_instances(&constructors, context, &enum_layouts, nominal_signatures, recorded)?;
+        specialize_nominals_with_instances(&constructors, context, &mut enum_layouts, nominal_signatures, recorded)?;
     trace_lowering_footprint(footprint_trace, "specialized nominals");
     trace_lowering(trace, "specialize enums");
-    specialize_enums(context)?;
+    enum_layouts.install(context)?;
     trace_lowering_footprint(footprint_trace, "specialized enums");
     Ok((source_context, constructors, nominal_instances, template_references))
 }

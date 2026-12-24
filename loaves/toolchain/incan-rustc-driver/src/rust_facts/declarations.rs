@@ -25,6 +25,7 @@ pub(super) fn project(
     facts: &mut NativeFacts,
     mut definitions: BTreeMap<String, DefId>,
     layouts: HashMap<DefId, Vec<StoredField>>,
+    walks_foreign: bool,
 ) {
     let bound = definitions.values().copied().collect::<HashSet<_>>();
     let exported = definitions
@@ -37,7 +38,7 @@ pub(super) fn project(
                 .map(|_| *def)
         })
         .collect::<HashSet<_>>();
-    let mut set = DeclarationSet::new(tcx, layouts, bound);
+    let mut set = DeclarationSet::new(tcx, layouts, bound, walks_foreign);
     let mut bodies = BTreeMap::new();
     set.collect_signatures(facts, &mut definitions, |hash, def| {
         bodies.insert(hash, (def, exported.contains(&def)));
@@ -86,11 +87,19 @@ struct DeclarationSet<'tcx> {
     layouts: HashMap<DefId, Vec<StoredField>>,
     bound: HashSet<DefId>,
     resolved: HashMap<DefId, NativeDeclaration>,
+    /// Whether definitions of other crates are walked. A crate's own set leaves them to their crates' sets: it names
+    /// them by key only.
+    walks_foreign: bool,
 }
 
 impl<'tcx> DeclarationSet<'tcx> {
     /// Seed the signature walk with the native definitions selected by source lookups.
-    fn new(tcx: TyCtxt<'tcx>, layouts: HashMap<DefId, Vec<StoredField>>, bound: HashSet<DefId>) -> Self {
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        layouts: HashMap<DefId, Vec<StoredField>>,
+        bound: HashSet<DefId>,
+        walks_foreign: bool,
+    ) -> Self {
         Self {
             tcx,
             signatures: bound.iter().map(|&def| (tcx.def_path_hash(def), def)).collect(),
@@ -99,6 +108,7 @@ impl<'tcx> DeclarationSet<'tcx> {
             layouts,
             bound,
             resolved: HashMap::new(),
+            walks_foreign,
         }
     }
 
@@ -119,6 +129,9 @@ impl<'tcx> DeclarationSet<'tcx> {
     ) {
         while let Some((hash, def)) = self.signatures.pop_first() {
             let Some(key) = self.key(def).cloned() else { continue };
+            if !self.walks_foreign && !def.is_local() {
+                continue;
+            }
             let mut references = HashSet::new();
             let fields = self.definition_fields(def, &mut references, facts, bindings, &key);
             if !self.bound.contains(&def) {

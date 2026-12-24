@@ -3,7 +3,9 @@
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from std.primitives.views import MappedView
-from pub::incan_platform.store import Lookup, Snapshot, locate_value, read_frame, read_manifest
+from pub::incan_platform.store import (
+    Lookup, Snapshot, begin_request_reads, end_request_reads, locate_value, read_frame, read_manifest,
+)
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.index import Location, view_digest
 from std.primitives.hex import hexlify
@@ -12,6 +14,7 @@ from graph_crumb_fields import decode_graph_row, encode_graph_row, integer as si
 from records import RecordKey, encode_record_key
 from namespace_references import NamespaceReference
 from executable_scope import ExecutableScopeFault, complete_scope_digest, executable_scope_key
+from executable_items import executable_item_key
 from pub::incan_platform.error_text import store_result
 
 const ROW: bytes = b"reopen\x00"
@@ -56,6 +59,11 @@ pub def executable_snapshot_descriptor(snapshot: Borrowed[Snapshot], origin: Bor
     ])
 
 
+pub def reopen_selection_name() -> str:
+    """The file a request stages its snapshot descriptor in, for readers outside Incan; the one spelling of that name."""
+    return REOPEN_SELECTION
+
+
 pub def reopen_executable_snapshot(bakery: Borrowed[str], encoded: Borrowed[bytes]) -> Result[ExecutableSnapshot, str]:
     """Open the named generation and view after admitting the trusted request descriptor."""
     fields = decode_graph_row(encoded, ROW, description(), 4)?
@@ -79,6 +87,51 @@ pub def select_executable_scope(
     immutable value even after compaction relocates it. Otherwise open and authenticate the selected frame.
     """
     _, key = scope_address(selected, module, digest)?
+    return select_executable_frame(selected, key, digest, retained)
+
+
+pub def select_executable_item(
+    selected: Borrowed[ExecutableSnapshot], module: Borrowed[str], digest: Borrowed[str],
+) -> Result[ExecutableScopeSelection, ExecutableScopeFault]:
+    """
+    Select one executable item of the module by its digest in the pinned snapshot, hashing its bytes at most once.
+
+    The key names the item's digest, Oven checked the item against that digest when it staged it, and the store
+    authenticates the frame under the key. A value whose extent carries its own digest is compared with the name.
+    """
+    key = executable_item_key(selected.origin, module, digest).map_err(
+        (reason) => ExecutableScopeFault.Projection(reason),
+    )?
+    address = encode_record_key(key).map_err((reason) => ExecutableScopeFault.Projection(reason))?
+    location = executable_scope_location(selected, address)?
+    if (location.is_shared() or location.inline_value) and hexlify(location.digest) != digest:
+        return Err(ExecutableScopeFault.Admission("executable item disagrees with the digest that names it"))
+    match store_result(read_frame(selected.graph.root, address, location)):
+        Ok(Lookup.Found(value)) =>
+            return Ok(ExecutableScopeSelection(
+                revision=location.digest, value_digest=digest.clone(), value=Some(value.view),
+            ))
+        Ok(_) => return Err(ExecutableScopeFault.Admission("selected executable item frame is absent"))
+        Err(reason) => return Err(ExecutableScopeFault.Admission(reason))
+
+
+pub def hold_executable_reads() -> None:
+    """
+    Keep the pinned snapshot's segment mappings and authenticated frames while its one reader serves requests, so a
+    segment is mapped once and a frame is authenticated once for the life of the lease.
+    """
+    begin_request_reads()
+
+
+pub def release_executable_reads() -> None:
+    """Release the mappings and frame views the reader held, when its lease ends."""
+    end_request_reads()
+
+
+def select_executable_frame(
+    selected: Borrowed[ExecutableSnapshot], key: Borrowed[str], digest: Borrowed[str], retained: Option[bytes],
+) -> Result[ExecutableScopeSelection, ExecutableScopeFault]:
+    """Open and authenticate one content-addressed frame, or reuse a retained value whose frame is unchanged."""
     location = executable_scope_location(selected, key)?
     if let Some(revision) = retained:
         if revision == location.digest:

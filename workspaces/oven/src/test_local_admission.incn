@@ -4,7 +4,7 @@ files its facets select, as its own build names them, placed in the Bakery's Git
 canonical source archive and pinned by the root's lock.
 """
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from std.fs import Path
 from std.json import JsonValue
 from compiler_graph_records import ReceiptProjectionCache
@@ -179,6 +179,7 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
     Board check 7.2: just before admission the Loaf's digest is absent from the configured Bakery. After it, the same
     bytes are there under that digest, its record names it and each copied file, and the lock pins it. One line says
     what was admitted from where, with its file count, size and digest, and that edits arrive after `oven update NAME`.
+    A path in the copy, and none in the original directory, is known as an admitted copy.
     """
     leaf_root = sandbox.joinpath("leaf")
     leaf(leaf_root, "7")?
@@ -203,6 +204,9 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
             copied = loaf_entries(copy)?
             assert names(copied) == ["LICENSE", "README.md", "loaf.toml", "src/lib.incn"], f"{names(copied)}"
             assert archive_digest(copied)? == digest, "the copy's bytes are not the admitted ones"
+            # A unit reading the Loaf from the copy says so, so a missing module's refusal can name `oven update`.
+            assert GitStore.admitted_copy(copy.joinpath("src").0)?, "the copy's source is not known as a copy"
+            assert not GitStore.admitted_copy(physical.joinpath("src").0)?, "the original directory reads as a copy"
             # The record beside the copy names each copied file's place in the directory it was admitted from.
             record_path = match store.pinned_root(copy.0):
                 Some(pin) => pin[1]

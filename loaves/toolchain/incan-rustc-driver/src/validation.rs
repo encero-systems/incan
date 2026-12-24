@@ -177,6 +177,7 @@ enum Scalar {
     NativeTraitObject(String, bool, bool),
     SharedCallable(Vec<Scalar>),
     ClosureOnce(Vec<Scalar>),
+    BorrowingClosureOnce(Vec<Scalar>),
     ClosureRef(Vec<Scalar>),
     BorrowingClosure(Vec<Scalar>),
     BorrowingClosureRef(Vec<Scalar>),
@@ -378,6 +379,9 @@ fn scalar(ty: &PlanType) -> Scalar {
         }
         PlanType::SharedCallable(signature) => Scalar::SharedCallable(signature.iter().map(scalar).collect()),
         PlanType::ClosureOnce(signature) => Scalar::ClosureOnce(signature.iter().map(scalar).collect()),
+        PlanType::BorrowingClosureOnce(signature) => {
+            Scalar::BorrowingClosureOnce(signature.iter().map(scalar).collect())
+        }
         PlanType::ClosureRef(signature) => Scalar::ClosureRef(signature.iter().map(scalar).collect()),
         PlanType::BorrowingClosure(signature) => Scalar::BorrowingClosure(signature.iter().map(scalar).collect()),
         PlanType::BorrowingClosureRef(signature) => Scalar::BorrowingClosureRef(signature.iter().map(scalar).collect()),
@@ -590,6 +594,11 @@ fn validate_declarations(
         }
     }
     for name in plan.programs {
+        // A linked entry is the compiled item of the project library's own frame; lowering checked its signature
+        // from that frame, and the library compiled its body.
+        if plan.function(name).is_none() && crate::program_entries::linked_entry_path(name).is_some() {
+            continue;
+        }
         let entry = plan
             .function(name)
             .ok_or_else(|| PlanError::UnknownCallee(name.clone()))?;
@@ -605,10 +614,9 @@ fn validate_declarations(
     Ok(())
 }
 
-/// Whether a binary main's result is a standard `Result` with a unit success and a text or SDK-owned error.
+/// Whether a binary main's result is a standard `Result` with a unit success and a reportable error.
 ///
-/// Rust's entry point reports such a result itself, printing an error through its `Debug` and failing the exit code,
-/// which is what legacy's generated main relies on; both admitted error kinds implement `Debug`.
+/// Rust's entry point reports such a result itself, printing an error through its `Debug` and failing the exit code.
 fn entry_result(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
     let PlanType::Enum(index, _) = ty else {
         return false;
@@ -622,14 +630,59 @@ fn entry_result(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
     let unit_success = success.fields.is_empty() || success.fields.as_slice() == [PlanType::Unit];
     declaration.carrier == Carrier::Result
         && unit_success
-        && match failure.fields.as_slice() {
-            [PlanType::String] => true,
-            [PlanType::Model(index, _)] => model(plan, *index).is_some_and(|model| !model.library_item.is_empty()),
-            [PlanType::Enum(index, _)] => {
-                enum_declaration(plan.enums, *index).is_some_and(|value| !value.library_item.is_empty())
-            }
-            _ => false,
+        && matches!(failure.fields.as_slice(), [error] if entry_error(plan, error))
+}
+
+/// Whether an entry's error implements the `Debug` its report prints: text, a scalar, a linked model or enum, a source
+/// model or enum that derives it, or a collection, tuple, Option, Result or union of such errors, whose `Debug` prints
+/// the member it holds. A callable, a generator or a borrowed value has none.
+fn entry_error(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
+    let debug = |derives: &[String]| {
+        derives
+            .iter()
+            .any(|derive| derives::from_str(derive) == Some(DeriveId::Debug))
+    };
+    let leaf = |leaf: &ListLeaf| entry_error(plan, &list_leaf_type(leaf));
+    match ty {
+        PlanType::Int
+        | PlanType::Float
+        | PlanType::I8
+        | PlanType::I16
+        | PlanType::I32
+        | PlanType::I128
+        | PlanType::ISize
+        | PlanType::USize
+        | PlanType::U8
+        | PlanType::U16
+        | PlanType::U32
+        | PlanType::U64
+        | PlanType::U128
+        | PlanType::F32
+        | PlanType::F64
+        | PlanType::Bool
+        | PlanType::Unit
+        | PlanType::Decimal
+        | PlanType::String
+        | PlanType::ValidationError => true,
+        PlanType::Tuple(elements) => elements
+            .iter()
+            .all(|element| entry_error(plan, &tuple_element_type(element))),
+        PlanType::List(element, _) | PlanType::Set(element) => leaf(element),
+        PlanType::Dict(key, value) => leaf(key) && leaf(value),
+        PlanType::Model(index, _) => {
+            model(plan, *index).is_some_and(|model| !model.library_item.is_empty() || debug(&model.derives))
         }
+        PlanType::Enum(index, _) => enum_declaration(plan.enums, *index).is_some_and(|value| {
+            !value.library_item.is_empty()
+                || debug(&value.derives)
+                || ((value.carrier != Carrier::Declared || value.member_debug)
+                    && value
+                        .variants
+                        .iter()
+                        .all(|variant| variant.fields.iter().all(|field| entry_error(plan, field))))
+        }),
+        _ => false,
+    }
 }
 
 /// Only ordinary source identifiers are admitted; paths are built as AST nodes, never parsed as source.

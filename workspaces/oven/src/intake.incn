@@ -6,7 +6,7 @@ authorizing compilation.
 from std.toml import TomlValue
 from std.encoding.hex import hexlify
 from std.fs import Path
-from std.hash import sha256
+from project_files import admitted_lock_file
 from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
@@ -37,6 +37,7 @@ from rust_activation import ActivationPurpose
 from error_text import intake_result, toml_result
 from workspace_inheritance import WorkspaceMembers, root_members
 from overlay_location import OverlayLocation
+from pub::incan_platform.path_components import path_within
 
 
 pub model LocalProject:
@@ -113,7 +114,8 @@ model ManifestStore:
         snapshot = decoded_manifest(raw, manifest.0)?
         current = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
         if current.stamp == observed.stamp:
-            digest = hexlify(sha256.digest(raw))
+            # The snapshot already carries the digest of these exact bytes.
+            digest = hexlify(snapshot.evidence.sha256_digest)
             self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, snapshot=snapshot)
         return Ok(snapshot)
 
@@ -128,8 +130,11 @@ model ManifestStore:
         return None
 
     pub def file_lock(mut self, path: Path) -> Result[Option[OvenLock], str]:
-        """The lock file at `path`, parsed once per file generation, or nothing when there is no file."""
-        if not path.is_file():
+        """
+        The lock file at `path`, parsed once per file generation, or nothing when there is no file. A file whose name
+        differs from the lock's only by case is refused, before a foreground command treats the lock as missing.
+        """
+        if not admitted_lock_file(path)?:
             return Ok(None)
         stamp = observe(path)?.stamp
         if path.0 in self.file_locks:
@@ -319,7 +324,7 @@ model ManifestStore:
                     match root.joinpath(dependency.path).resolve():
                         Err(_) => pass
                         Ok(found) =>
-                            if found.0 != tree and not found.0.startswith(tree + "/"):
+                            if not path_within(found.0, tree):
                                 field = ["dependencies", dependency.alias, "path"]
                                 detail = f"a path dependency of a Loaf fetched from Git stays inside its tree, {tree}"
                                 return Err(edge_refusal(evidence, field, detail))

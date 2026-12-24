@@ -2,9 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use incan_lang::lang::traits::{self, TraitId};
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Carrier, EnumDeclaration, FunctionSlot, Plan, PlanType};
-use incan_semantics_core::body_ir::{Body, BodyIrModule};
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, LoafCallable};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind};
 
 use crate::async_::{async_test_name, evaluator_name_for};
 use crate::body_index::BodyIndex;
@@ -25,6 +27,66 @@ fn selected_program_entries(context: &BodyIrModule, bodies: &BodyIndex) -> Resul
         }
     }
     Ok(entries)
+}
+
+/// The compiled item of each selected entry that this program links from its project library rather than compiles:
+/// the callable the entry's published frame binds. A program with no selected entry, or with one the unit neither
+/// compiles nor links, has no linked entry and is refused as a program without `main`.
+fn linked_program_entries(context: &BodyIrModule) -> Result<Option<Vec<String>>, String> {
+    if context.program_entrypoints.is_empty() {
+        return Ok(None);
+    }
+    let mut entries = Vec::new();
+    for identity in &context.program_entrypoints {
+        let Some(callable) = linked_program_entry(context, identity) else {
+            return Ok(None);
+        };
+        if !callable.parameters.is_empty() || !program_entry_result(&callable.return_type) {
+            return Err(
+                "selected program entry must take no parameters and return unit, an integer or a unit Result".into(),
+            );
+        }
+        entries.push(
+            callable
+                .rust_path()
+                .ok_or("selected linked program entry has no compiled item")?,
+        );
+    }
+    Ok(Some(entries))
+}
+
+/// The linked callable of one selected program entry, when the unit links it from its project library.
+pub(crate) fn linked_program_entry<'a>(
+    context: &'a BodyIrModule,
+    identity: &CanonicalSymbolId,
+) -> Option<&'a LoafCallable> {
+    context
+        .loaf_callables
+        .iter()
+        .find(|callable| &callable.canonical == identity && callable.type_parameters.is_empty())
+}
+
+/// Whether a linked entry's result is one a process entry reports, as for an entry the program compiles: unit, an
+/// integer, or a `Result` with a unit success; an async entry's awaitable of unit or of such a `Result`. The runtime's
+/// linked-entry finish runs the awaitable and reports its value.
+fn program_entry_result(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Generic { base, args } if traits::from_str(base) == Some(TraitId::Awaitable) => {
+            matches!(args.as_slice(), [output] if !is_integer(output) && program_entry_result(output))
+        }
+        IncanType::Primitive(IncanPrimitiveType::Unit) => true,
+        output if is_integer(output) => true,
+        IncanType::Generic { base, args } => {
+            collections::from_str(base) == Some(CollectionTypeId::Result)
+                && matches!(args.as_slice(), [IncanType::Primitive(IncanPrimitiveType::Unit), _])
+        }
+        _ => false,
+    }
+}
+
+/// Whether a result is the integer an integer `main` returns.
+fn is_integer(ty: &IncanType) -> bool {
+    *ty == IncanType::Primitive(IncanPrimitiveType::Int)
 }
 
 /// The few selected source names a complete native Plan needs after releasing its checked context.
@@ -75,7 +137,7 @@ impl<'a> PlanEntries<'a> {
         } else if frames.clone().any(|body| body.name == "main") {
             Err("unsupported Body IR selected main representation".into())
         } else {
-            Ok(None)
+            linked_program_entries(context)
         };
         Ok(Self {
             tests,
@@ -255,4 +317,101 @@ fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
         return false;
     }
     declaration.variants[0].fields == [PlanType::Unit] && declaration.variants[1].fields.len() == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable};
+    use incan_semantics_core::{
+        CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    };
+
+    use incan_lang::lang::traits::{self, TraitId};
+    use incan_lang::lang::types::collections::{self, CollectionTypeId};
+
+    use super::linked_program_entries;
+
+    /// A program whose root selects `entry` and links the callables `linked`.
+    fn program(entry: &CanonicalSymbolId, linked: Vec<LoafCallable>) -> BodyIrModule {
+        let mut module = BodyIrModule::declarations_only("app".into());
+        module.program_entrypoints = vec![entry.clone()];
+        module.loaf_callables = linked;
+        module
+    }
+
+    /// The linked frame of `entry` with `parameters`, returning unit.
+    fn linked(entry: &CanonicalSymbolId, parameters: Vec<IncanType>) -> LoafCallable {
+        returning(entry, parameters, IncanType::Primitive(IncanPrimitiveType::Unit))
+    }
+
+    /// The linked frame of `entry` with `parameters`, returning `return_type`.
+    fn returning(entry: &CanonicalSymbolId, parameters: Vec<IncanType>, return_type: IncanType) -> LoafCallable {
+        LoafCallable {
+            canonical: entry.clone(),
+            item: "incan_loaf_app::entry_symbol".into(),
+            parameters,
+            return_type,
+            type_parameters: Vec::new(),
+            native_type_arguments: Vec::new(),
+            native_callable_parameters: Vec::new(),
+            parameter_defaults: Vec::new(),
+            declaration_frame: None,
+        }
+    }
+
+    /// A selected entry the program links is its compiled library item; one with parameters is refused, and an entry
+    /// the program neither compiles nor links leaves it without a program, refused as one without `main`.
+    #[test]
+    fn a_linked_entry_is_selected_by_its_compiled_item() -> Result<(), String> {
+        let entry = CanonicalSymbolId::module_declaration(
+            vec!["app".into(), "main".into()],
+            "main",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(0, 10),
+        );
+        let selected = linked_program_entries(&program(&entry, vec![linked(&entry, Vec::new())]))?;
+        assert_eq!(selected, Some(vec!["incan_loaf_app::entry_symbol".to_owned()]));
+        let with_parameter = program(
+            &entry,
+            vec![linked(&entry, vec![IncanType::Primitive(IncanPrimitiveType::Int)])],
+        );
+        assert!(linked_program_entries(&with_parameter).is_err());
+        assert_eq!(linked_program_entries(&program(&entry, Vec::new()))?, None);
+        Ok(())
+    }
+
+    /// A linked entry returns what an entry the program compiles may return: unit, an integer or a unit `Result`, and
+    /// an async entry's awaitable of unit or of a unit `Result`. An async integer entry is refused, as when compiled.
+    #[test]
+    fn a_linked_entry_admits_every_compiled_entry_result() {
+        let entry = CanonicalSymbolId::module_declaration(
+            vec!["app".into(), "main".into()],
+            "main",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(0, 10),
+        );
+        let unit = IncanType::Primitive(IncanPrimitiveType::Unit);
+        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
+        let result = IncanType::Generic {
+            base: collections::as_str(CollectionTypeId::Result).into(),
+            args: vec![unit.clone(), IncanType::Primitive(IncanPrimitiveType::Str)],
+        };
+        let awaitable = |output: &IncanType| IncanType::Generic {
+            base: traits::as_str(TraitId::Awaitable).into(),
+            args: vec![output.clone()],
+        };
+        for (output, admitted) in [
+            (unit.clone(), true),
+            (integer.clone(), true),
+            (result.clone(), true),
+            (awaitable(&unit), true),
+            (awaitable(&result), true),
+            (awaitable(&integer), false),
+            (IncanType::Primitive(IncanPrimitiveType::Str), false),
+        ] {
+            let selected =
+                linked_program_entries(&program(&entry, vec![returning(&entry, Vec::new(), output.clone())]));
+            assert_eq!(selected.is_ok(), admitted, "{output:?}");
+        }
+    }
 }

@@ -188,7 +188,7 @@ fn guard_order(plan: &incan_lowering::Plan, name: &str) -> Result<Vec<String>, S
 }
 
 /// Count native selected-element and method-result copying operations, including inside guarded observers.
-fn item_copies(plan: &incan_lowering::Plan, name: &str) -> Result<usize, String> {
+pub(super) fn item_copies(plan: &incan_lowering::Plan, name: &str) -> Result<usize, String> {
     use incan_mir_plan_native::{CalleeKind, TerminatorKind};
     let frame = plan
         .functions
@@ -208,8 +208,6 @@ fn item_copies(plan: &incan_lowering::Plan, name: &str) -> Result<usize, String>
                 if [
                     "get_list",
                     "slice_list_view",
-                    "nth_dict",
-                    "nth_set",
                     "keys_dict",
                     "values_dict",
                     "enumerate_list",

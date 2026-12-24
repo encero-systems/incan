@@ -8,7 +8,7 @@ from std.environ import get_optional
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import names_no_entry, path_below
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store.view_layers import layer_name
 from bakery import bakery
@@ -20,9 +20,8 @@ from engine_overlay import (
     editor_view_name,
     OverlayMirror,
     mirror_into,
-    overlay_entry,
+    overlay_program,
     place_overlay_project,
-    program_root,
     report_diagnostics,
     report_document,
 )
@@ -170,13 +169,12 @@ def answer_overlay(
     # 1. The overlay has the program's logical names, so its unit key is the one a build of these bytes has.
     absolute = Path(request.source).absolute().map_err((error) => f"cannot {error.message()}")?
     text = requested_text(request, documents)?
-    entry = overlay_entry(absolute, Some(text))?
+    program, entry = overlay_program(absolute, Some(text))?
     bound = selected_home_view()?
     project = project_view_name(view_scope(bound)?, entry.0, request.profile, get_optional("OVEN_BODY_REFUSALS"))?
     editor = editor_view_name(project)?
-    program = program_root(absolute)
     document = absolute.0[len(program.0) + 1:]
-    if not entry.0.startswith(program.0 + "/"):
+    if not path_below(entry.0, program.0):
         return Err(f"the program entry {entry.0} lies outside {program.0}")
     owners.include(store, editor)?
     # A hover reads records and the buffer; it needs no mirror and no engine request.

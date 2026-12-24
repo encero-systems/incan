@@ -3,7 +3,7 @@
 use super::{Arc, Callbacks, DriverError, Plan, PlanReader, TyCtxt, late_hir, rustc_queries};
 use crate::identity::DriverIdentity;
 use crate::rust_source_scope::SourceScope;
-use incan_frontend::rust_abi_cache::{RustAbiCache, encode_native_facts};
+use incan_frontend::rust_abi_cache::RustAbiCache;
 use rustc_ast as ast;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, LocalDefId};
@@ -308,6 +308,7 @@ where
 
     /// Run the ordinary native plan observer after both languages pass rustc analysis.
     fn after_analysis(&mut self, compiler: &Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        crate::lowered_call_check::verify(tcx);
         if let Some(output) = &self.graph {
             match crate::rust_codegraph::stage_mixed(tcx, &self.project, output) {
                 Ok(observation) => self.observation = Some(observation),
@@ -345,8 +346,8 @@ where
         let bindings = late_hir::Bindings::new(module, early, models.0, models.1);
         let headers =
             crate::rust_facts::local_headers(tcx, &self.declarations.requests, &bindings.early_definitions())?;
-        let bytes = encode_native_facts(&headers).map_err(|error| error.to_string())?;
-        let headers = RustAbiCache::decode_owned(bytes).map_err(|error| error.to_string())?;
+        let name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
+        let headers = RustAbiCache::from_facts(&name, &headers).map_err(|error| error.to_string())?;
         let finish = self.finish.take().ok_or("the mixed body phase already ran")?;
         let bodies = finish(Arc::new(headers))?;
         let (plan, requirements) =

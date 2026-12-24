@@ -5,7 +5,7 @@ from rust::std::env::consts import OS
 from rust::std::fs import File, FileTimes
 from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
-from codegen import native_arguments, rust_arguments, unit_metadata
+from codegen import native_arguments, remap_arguments, rust_arguments, unit_metadata
 from std.environ import get_or
 from std.fs import Path
 from files import read, read_bytes, read_json, remove
@@ -166,6 +166,21 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
         Path("/output"),
     )
     assert first_toolchain == second_toolchain
+    # A registry unit compiled before the publisher mapped its working folder and sysroot remapped only its staged
+    # source, to `/registry/crates-io/<name>`. Today's invocation maps all three, so the command fact differs, and
+    # with it the entry key: a unit compiled again comes out under a new entry, never under its retired one.
+    staged = Path("/stage/axum")
+    before_mappings = invocation_facts(
+        ["--crate-name", "axum", "--remap-path-prefix", f"{staged.0}=/registry/crates-io/axum"],
+        staged,
+        Path("/output"),
+    )
+    mapped = invocation_facts(
+        ["--crate-name", "axum"] + remap_arguments(staged.0, [], "/sysroot")?,
+        staged,
+        Path("/output"),
+    )
+    assert before_mappings != mapped, f"{before_mappings} and {mapped} name one command"
     scratch = scratch_directory()?
     verify_equal_linked_content(scratch.path().joinpath("equal-content"))?
     setup = rust_crate(scratch.path())?
@@ -892,6 +907,12 @@ def verify_relocated_rust_producer(
     remove(proof)?
     require_installed_refusal(facet, declared, output, moved_request, relocated, "replaced")?
     write(proof, saved)?
+    # A shipped producer carries only its content proof, so a fresh home has no stamp to name a changed input by.
+    remove(directory.joinpath("library.oven-inputs"))?
+    moved_request.native_compiler = "another compiler installed elsewhere"
+    cold = output.parent().joinpath("cold-home-rebuild")
+    require_installed_refusal(facet, declared, cold, moved_request, relocated, "compiler")?
+    moved_request.native_compiler = request.native_compiler
     retained = compile_rust_library(facet, declared, output, moved_request, relocated, [])?
     assert retained.reused and retained.artifact == moved.0
     assert read(moved)? == "one installed library"

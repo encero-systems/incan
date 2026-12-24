@@ -13,6 +13,7 @@ use crate::host::{
     HostSettings, WorkerActivation, WorkerHost, complete, complete_record, footprint_ceiling, hands_rustc_off,
     host_for, lowered_bound, next_activation, next_request,
 };
+use crate::host_absolute;
 use crate::lifecycle::{
     ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, RELEASE_IDLE_MILLIS, Retirement, lifecycle,
 };
@@ -67,25 +68,50 @@ fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<u32>) -> 
     }
 }
 
-const SINKS: &str = "\"cwd\":\"/p\",\"stdout\":\"/p/r.out\",\"stderr\":\"/p/r.err\"";
+/// The working directory and console members of a request, absolute on this host.
+fn sinks() -> String {
+    let (cwd, stdout, stderr) = (
+        host_absolute("/p"),
+        host_absolute("/p/r.out"),
+        host_absolute("/p/r.err"),
+    );
+    format!("\"cwd\":\"{cwd}\",\"stdout\":\"{stdout}\",\"stderr\":\"{stderr}\"")
+}
 
 /// A request document for a formatting run, as Oven sends it.
 fn request_text(generation: &str, command: &str, retire_after: bool) -> String {
-    let arguments = format!("[\"{command}\",\"/p/unit.json\",\"src/main.incn\",\"--check\"]");
+    let unit = host_absolute("/p/unit.json");
+    let arguments = format!("[\"{command}\",\"{unit}\",\"src/main.incn\",\"--check\"]");
     let policy = if retire_after { ",\"retire_after\":true" } else { "" };
-    format!("{{\"schema\":\"{SCHEMA}\",\"generation\":\"{generation}\",\"arguments\":{arguments},{SINKS}{policy}}}")
+    let sinks = sinks();
+    format!("{{\"schema\":\"{SCHEMA}\",\"generation\":\"{generation}\",\"arguments\":{arguments},{sinks}{policy}}}")
 }
 
 /// A request document checking a unit against its sysroot, as Oven sends it.
 fn check_text(generation: &str) -> String {
-    let arguments = "[\"--check\",\"/p/unit.json\",\"/p/sysroot\"]";
-    format!("{{\"schema\":\"{SCHEMA}\",\"generation\":\"{generation}\",\"arguments\":{arguments},{SINKS}}}")
+    let (unit, sysroot) = (host_absolute("/p/unit.json"), host_absolute("/p/sysroot"));
+    let arguments = format!("[\"--check\",\"{unit}\",\"{sysroot}\"]");
+    let sinks = sinks();
+    format!("{{\"schema\":\"{SCHEMA}\",\"generation\":\"{generation}\",\"arguments\":{arguments},{sinks}}}")
 }
 
 /// A request document compiling a unit against its sysroot, as Oven sends it.
 fn unit_text(generation: &str) -> String {
-    let arguments = "[\"--unit\",\"/p/unit.json\",\"unit\",\"/p/out/libunit.rlib\",\"/p/sysroot\"]";
-    format!("{{\"schema\":\"{SCHEMA}\",\"generation\":\"{generation}\",\"arguments\":{arguments},{SINKS}}}")
+    let (unit, library) = (host_absolute("/p/unit.json"), host_absolute("/p/out/libunit.rlib"));
+    let sysroot = host_absolute("/p/sysroot");
+    let arguments = format!("[\"--unit\",\"{unit}\",\"unit\",\"{library}\",\"{sysroot}\"]");
+    let sinks = sinks();
+    format!("{{\"schema\":\"{SCHEMA}\",\"generation\":\"{generation}\",\"arguments\":{arguments},{sinks}}}")
+}
+
+/// The end of a saved unit request's arguments: its sysroot, then where the bodies and plan record products go.
+fn saved_outputs() -> String {
+    let (sysroot, bodies, products) = (
+        host_absolute("/p/sysroot"),
+        host_absolute("/p/bodies"),
+        host_absolute("/p/products"),
+    );
+    format!("\"{sysroot}\",\"--graph-body-output\",\"{bodies}\",\"--plan-record-products\",\"{products}\"]")
 }
 
 /// A caller that sent one framed payload and waits at most five seconds for its reply.
@@ -246,24 +272,37 @@ fn malformed_frames_are_refused_and_the_next_request_is_served() -> Outcome {
     let invalid_policy =
         request_text(GENERATION, "--fmt", false).replace("\"cwd\"", "\"retire_after\":\"yes\",\"cwd\"");
     let mut invalid_lifetime = caller(&socket, &invalid_policy)?;
+    let (unit, sinks) = (host_absolute("/p/unit.json"), sinks());
     let imports = format!(
-        "{{\"schema\":\"{SCHEMA}\",\"generation\":\"{GENERATION}\",\"arguments\":[\"--rust-imports\",\"/p/unit.json\"],{SINKS}}}"
+        "{{\"schema\":\"{SCHEMA}\",\"generation\":\"{GENERATION}\",\"arguments\":[\"--rust-imports\",\"{unit}\"],{sinks}}}"
     );
     let mut import_discovery = caller(&socket, &imports)?;
     let mut valid = caller(&socket, &request_text(GENERATION, "--fmt", false))?;
     let listing = format!(
-        "{{\"schema\":\"{SCHEMA}\",\"generation\":\"{GENERATION}\",\"arguments\":[\"--source-files\",\"src\"],{SINKS}}}"
+        "{{\"schema\":\"{SCHEMA}\",\"generation\":\"{GENERATION}\",\"arguments\":[\"--source-files\",\"src\"],{sinks}}}"
     );
     let mut discovery = caller(&socket, &listing)?;
     let request = served(&mut host)?;
     check_is(&request, WorkerCommand::RustImports)?;
-    assert_eq!(request.arguments, vec!["/p/unit.json"]);
+    assert_eq!(request.arguments, vec![host_absolute("/p/unit.json")]);
     complete(&mut host, &ActivationOutcome::Exited(0), -1, -1);
     assert_eq!(exit_of(&reply(&mut import_discovery)?), 0);
     let request = served(&mut host)?;
     check_is(&request, WorkerCommand::Format)?;
-    assert_eq!(request.arguments, vec!["/p/unit.json", "src/main.incn", "--check"]);
-    assert!(request.cwd == "/p" && request.stdout == "/p/r.out" && request.stderr == "/p/r.err");
+    assert_eq!(
+        request.arguments,
+        vec![
+            host_absolute("/p/unit.json"),
+            "src/main.incn".to_owned(),
+            "--check".to_owned()
+        ]
+    );
+    let console = (
+        host_absolute("/p"),
+        host_absolute("/p/r.out"),
+        host_absolute("/p/r.err"),
+    );
+    assert!((request.cwd.clone(), request.stdout.clone(), request.stderr.clone()) == console);
     for refused in [
         &mut not_a_length,
         &mut over_bound,
@@ -326,7 +365,11 @@ fn editor_check_keeps_the_worker_through_ordinary_idleness() -> Outcome {
         ..Bounds::new(40, 16_777_216, FOOTPRINT_CEILING)
     };
     let mut host = host_for(&configuration)?;
-    let editor = check_text(GENERATION).replace("\"/p/sysroot\"]", "\"/p/sysroot\",\"--retain-checked-modules\"]");
+    let sysroot = host_absolute("/p/sysroot");
+    let editor = check_text(GENERATION).replace(
+        &format!("\"{sysroot}\"]"),
+        &format!("\"{sysroot}\",\"--retain-checked-modules\"]"),
+    );
     let mut initial = caller(&socket, &editor)?;
     check_is(&served(&mut host)?, WorkerCommand::Check)?;
     complete(&mut host, &ActivationOutcome::Exited(0), 1000, -1);
@@ -361,10 +404,7 @@ fn saved_build_keeps_the_worker_through_ordinary_idleness() -> Outcome {
         ..Bounds::new(40, FOOTPRINT_MARGIN, FOOTPRINT_CEILING)
     };
     let mut host = host_for(&configuration)?;
-    let saved = unit_text(GENERATION).replace(
-        "\"/p/sysroot\"]",
-        "\"/p/sysroot\",\"--graph-body-output\",\"/p/bodies\",\"--plan-record-products\",\"/p/products\"]",
-    );
+    let saved = unit_text(GENERATION).replace(&format!("\"{}\"]", host_absolute("/p/sysroot")), &saved_outputs());
     let mut initial = caller(&socket, &saved)?;
     check_is(&served(&mut host)?, WorkerCommand::Unit)?;
     complete(&mut host, &ActivationOutcome::Exited(0), 1000, -1);
@@ -714,10 +754,7 @@ fn a_saved_build_handed_to_rustc_keeps_its_worker_within_the_ceiling() -> Outcom
         ..Bounds::new(40, FOOTPRINT_MARGIN, FOOTPRINT_CEILING)
     };
     let mut host = host_for(&configuration)?;
-    let saved = unit_text(GENERATION).replace(
-        "\"/p/sysroot\"]",
-        "\"/p/sysroot\",\"--graph-body-output\",\"/p/bodies\",\"--plan-record-products\",\"/p/products\"]",
-    );
+    let saved = unit_text(GENERATION).replace(&format!("\"{}\"]", host_absolute("/p/sysroot")), &saved_outputs());
     let mut initial = caller(&socket, &saved)?;
     check_is(&served(&mut host)?, WorkerCommand::Unit)?;
     complete(
@@ -833,13 +870,21 @@ fn current_compiler_and_record_activations_share_typed_socket_frames() -> Outcom
     let mut host = host_for(&configured)?;
     let mut compiling = dial(&socket)?;
     bound_reads(&mut compiling, 5);
-    let arguments = vec!["--check".to_owned(), "/p/unit.json".to_owned(), "/p/sysroot".to_owned()];
-    let compile_request = compile_frame(generation, &arguments, "/p", "/p/out", "/p/err", false)?;
+    let arguments = vec![
+        "--check".to_owned(),
+        host_absolute("/p/unit.json"),
+        host_absolute("/p/sysroot"),
+    ];
+    let (cwd, stdout, stderr) = (host_absolute("/p"), host_absolute("/p/out"), host_absolute("/p/err"));
+    let compile_request = compile_frame(generation, &arguments, &cwd, &stdout, &stderr, false)?;
     assert_eq!(&compile_request[..4], b"CRMB");
     send_frame(&compiling, &compile_request)?;
     let command = served(&mut host)?;
-    assert!(command.cwd == "/p" && command.stdout == "/p/out");
-    assert_eq!(command.arguments, vec!["/p/unit.json", "/p/sysroot"]);
+    assert!(command.cwd == cwd && command.stdout == stdout);
+    assert_eq!(
+        command.arguments,
+        vec![host_absolute("/p/unit.json"), host_absolute("/p/sysroot")]
+    );
     complete(&mut host, &ActivationOutcome::Exited(3), -1, -1);
     let result = receive_frame(&compiling)?;
     assert_eq!(&result[..4], b"CRMB");

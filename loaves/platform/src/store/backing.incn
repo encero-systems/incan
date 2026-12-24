@@ -1,8 +1,8 @@
 """An immutable placement generation observed before authenticating an index extent."""
 
-from rust::std::fs import File, Metadata, metadata
-from rust::std::os::fd import AsRawFd
-from rust::std::os::unix::fs import MetadataExt
+from rust::std::fs import File
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_status import FileStatus
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 from std.primitives.views import MappedFile
 
@@ -35,11 +35,11 @@ pub model StoreBacking:
     @staticmethod
     pub def disk(path: str) -> Result[StoreBacking, str]:
         """Observe a file without opening it, so a request whose pages are all checked already holds no descriptor."""
-        found = metadata(path).map_err((error) => str(error))?
-        if not found.is_file():
+        found = FileStatus.of_path(RustPath.new(path), true).map_err((error) => str(error))?
+        if not found.regular:
             return Err("index backing is not a regular file")
         return Ok(StoreBacking(
-            generation=disk_generation(found), length=int(found.size()), source=BackingSource.Named(path),
+            generation=disk_generation(found), length=found.size, source=BackingSource.Named(path),
         ))
 
     @staticmethod
@@ -62,36 +62,56 @@ pub model StoreBacking:
             BackingSource.Mapped(mapped) => return Ok(mapped)
             BackingSource.Named(path) =>
                 file = File.open(path).map_err((error) => str(error))?
-                found = file.metadata().map_err((error) => str(error))?
-                if not found.is_file():
+                found = FileStatus.of_file(file).map_err((error) => str(error))?
+                if not found.regular:
                     return Err("index backing is not a regular file")
                 self.generation = disk_generation(found)
-                self.length = int(found.size())
-                # The mapping opens the same descriptor again, so it reads the inode that was just observed.
-                descriptor = int(file.as_raw_fd())
-                native = NativeMapping.open(f"/dev/fd/{descriptor}")?
+                self.length = found.size
+                # The mapping maps this descriptor itself, so it reads the inode that was just observed. A second open,
+                # by name or through /dev/fd, could reach another file, and a contained program may not reopen a
+                # descriptor through /dev/fd at all.
+                native = NativeMapping.map_open(file)?
                 mapped = MappedFile(native)
                 self.source = BackingSource.Mapped(mapped)
                 return Ok(mapped)
 
 
-pub def disk_generation(observed: Metadata) -> Option[str]:
+pub def disk_generation(observed: FileStatus) -> Option[str]:
     """Describe inode replacement, writes and metadata changes using one status observation."""
-    if not observed.is_file() or observed.ctime_nsec() == 0:
+    if not observed.regular or observed.changed_nanos == 0:
         return None
     return Some(disk_observation(observed))
 
 
-pub def disk_observation(observed: Metadata) -> str:
+pub def disk_observation(observed: FileStatus) -> str:
     """Compare opened file observations even when the clock is too coarse to reuse a receipt."""
     return disk_generation_stamp(
-        int(observed.dev()), int(observed.ino()), int(observed.size()), int(observed.mode()),
-        observed.mtime(), observed.mtime_nsec(), observed.ctime(), observed.ctime_nsec(),
+        observed.volume, observed.file_id, observed.file_id_high, observed.size, observed.mode,
+        observed.modified_seconds, observed.modified_nanos, observed.changed_seconds, observed.changed_nanos,
     )
 
 
 pub def disk_generation_stamp(
-    device: int, inode: int, size: int, mode: int, modified: int, modified_ns: int, changed: int, changed_ns: int,
+    device: int,
+    inode: int,
+    inode_high: int,
+    size: int,
+    mode: int,
+    modified: int,
+    modified_ns: int,
+    changed: int,
+    changed_ns: int,
 ) -> str:
     """Encode the same disk generation for the descriptor and a producer's authenticated observation."""
-    return f"{device}:{inode}:{size}:{mode}:{modified}:{modified_ns}:{changed}:{changed_ns}"
+    return f"{device}:{file_id_text(inode, inode_high)}:{size}:{mode}:{modified}:{modified_ns}:{changed}:{changed_ns}"
+
+
+pub def file_id_text(file_id: int, file_id_high: int) -> str:
+    """
+    A file id as a stamp records it: the decimal id alone, and only where a 128-bit Windows file id has a nonzero high
+    half, `{file_id}+{file_id_high}`. No other stamp field holds a `+`, so the form cannot be read as another field, and
+    every Unix stamp keeps its bytes.
+    """
+    if file_id_high == 0:
+        return str(file_id)
+    return f"{file_id}+{file_id_high}"

@@ -136,14 +136,9 @@ impl TypeChecker {
                 "vocabulary helper `{namespace}.{name}` is outside the public package"
             )));
         }
-        let path = if module.as_slice() == ["lib"] {
-            vec!["main".into()]
-        } else {
-            module.clone()
-        };
         identity.origin = SymbolOrigin::Package {
             library: package.name.clone(),
-            module_path: path,
+            module_path: module.clone(),
         };
         Ok(identity)
     }

@@ -4,16 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use incan_frontend::body_ir::retained_dependency_call_targets;
 use incan_frontend::checker_records::{
     NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource, NamespaceReceiverDemand,
     NamespaceReceiverRow,
 };
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_frontend::typechecker::executable_frames::{
-    NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations,
+    ExecutableItemAddress, NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations,
 };
-use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
+use incan_lowering::{PlanFrameSource, RecordedLayouts};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_checked_declaration_identity};
@@ -96,11 +95,16 @@ impl SelectedPlanning {
     fn roster(&self) -> Result<&NamespacePlanRoster, NamespacePlanningError> {
         self.roster
             .get_or_init(|| {
+                let source = self.reference.key.identity.clone();
+                let scopes = Arc::clone(&self.scopes);
                 NamespacePlanRoster::open(
                     self.read()?
                         .declarations()
                         .map_err(NamespacePlanningError::Projection)?,
                     &self.reference.key.identity,
+                    Arc::new(move |addresses: &[ExecutableItemAddress]| {
+                        scopes.items(&source, addresses).map_err(String::from)
+                    }),
                 )
             })
             .as_ref()
@@ -174,7 +178,7 @@ impl SelectedPlanning {
             .get_or_init(|| roster.defaults().map_err(String::from))
             .as_ref()
             .map_err(Clone::clone)?;
-        rows.read(roster.bytes(), frame, slot, &self.reference.key.identity, rebindings)
+        rows.read(frame, slot, &self.reference.key.identity, rebindings)
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.
@@ -325,8 +329,8 @@ impl LayoutPages {
     pub(super) fn publish(
         &self,
         source: &str,
-        (ir, text): (&mut BodyIrModule, &str),
-        admitted: &BTreeSet<&CompilerNodeId>,
+        ir: &mut BodyIrModule,
+        frames: Vec<PlanFrameWitness>,
         digest: String,
         mut preparation: NamespacePlanningProjection,
         output: &Path,
@@ -370,9 +374,8 @@ impl LayoutPages {
                 layouts.push(layout);
             }
         }
-        let frames = namespace_plan_frames(ir, text, admitted);
         layouts.sort_unstable_by(|left, right| left.identity.cmp(&right.identity));
-        let call_targets = retained_dependency_call_targets(ir);
+        let call_targets = std::mem::take(&mut preparation.call_targets);
         let nominal_frames = std::mem::take(&mut preparation.nominal_frames);
         let nominal_payload = if nominal_frames.is_empty() {
             Vec::new()

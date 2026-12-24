@@ -79,6 +79,9 @@ model BuildOwner:
     predecessors: list[RecordKey] = []
     local: bytes = b""
     settled: bytes = b""
+    # The semantic roots of `local` and `settled`, read from the decode that admitted each.
+    local_root: str = ""
+    settled_root: str = ""
     refused: bool = false
 
 
@@ -344,8 +347,10 @@ def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, 
             owner.label_edit = parameter_label_edit(prior, checked)
     elif output.family == "local":
         owner.local = value
+        owner.local_root = checked.root
     elif output.family == "final":
         owner.settled = value
+        owner.settled_root = checked.root
     return Ok(owner)
 
 
@@ -411,13 +416,19 @@ pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], too
                             # The earlier producer authenticated both of this closed owner's semantic inputs.
                             # The compiler restores source locations when installing the existing final value.
                             updated.settled = old.final
+                            updated.settled_root = old.final_root
                             result.append(old)
                 elif family == "final":
                     mut frame = b""
+                    mut item = b""
                     for old in select_body_inventory_of(graph, CHECKER_PROFILE, origin, [identity])?:
                         if old.final == updated.settled:
                             frame = old.body_ir
-                    result.append(SelectedBodyRecord(identity=identity, local=updated.local, final=updated.settled, body_ir=frame))
+                            item = old.body_item
+                    result.append(SelectedBodyRecord(
+                        identity=identity, local=updated.local, final=updated.settled, local_root=updated.local_root,
+                        final_root=updated.settled_root, body_ir=frame, body_item=item,
+                    ))
                 owners[identity] = updated
     mut label_inputs: list[RecordKey] = []
     for identity in owners.keys():

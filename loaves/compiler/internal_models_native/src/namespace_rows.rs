@@ -311,7 +311,7 @@ pub struct PreparedNamespaceReader {
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false);
+    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false, true);
     let mut reader = revision_reader(
         &namespace_root(),
         &descriptions,
@@ -321,7 +321,7 @@ static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::
     .with_revision(API_METHOD_DESCRIPTION, decorated_method_description())?
     .with_revision(
         NAMESPACE_INTERFACE_DESCRIPTION,
-        checked_namespace_interface_description(true),
+        checked_namespace_interface_description(true, true),
     )?
     .with_revision(NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, checked_scalar_key_description())?;
     for (slot, description) in callable_result_api_descriptions() {
@@ -349,6 +349,7 @@ fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReade
                 shape.result_dependencies,
                 shape.registries,
                 shape.check_known_scalars,
+                true,
             );
             PreparedWireReader::create(&namespace_root(), &descriptions, "checked namespace")
         })
@@ -513,6 +514,30 @@ pub fn encode_prepared_checked_projection(
     value: &NamespaceAtom,
 ) -> Result<Vec<u8>, String> {
     reader.write(logical(value)?, &mut graph_read_budget_at_depth(EXECUTABLE_DEPTH)?)
+}
+
+/// Write one checked declaration as a bare item of the reader's dictionary, on the allowance of one stored write.
+pub fn encode_prepared_checked_item(
+    reader: &PreparedWireReader,
+    root: &[u8],
+    value: &NamespaceAtom,
+) -> Result<Vec<u8>, String> {
+    reader.write_item(
+        root,
+        logical(value)?,
+        &mut graph_read_budget_at_depth(EXECUTABLE_DEPTH)?,
+    )
+}
+
+/// Admit one bare item of root `root` under the reader's dictionary and restore its logical cells.
+pub fn decode_prepared_checked_item(
+    reader: &PreparedWireReader,
+    root: &[u8],
+    encoded: &[u8],
+) -> Result<NamespaceAtom, String> {
+    let mut budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
+    let row = reader.admit_item(root, encoded, &mut budget)?;
+    decode_admitted_executable(&row)
 }
 
 /// Write a Loaf publication whose fixed dictionary includes all checked callable and API method fields.
@@ -736,94 +761,6 @@ impl IndexedCheckedItems {
     pub fn item_field(&self, position: usize, field: &[u8]) -> Result<NamespaceAtom, String> {
         (self.item_field)(position, field)
     }
-}
-
-/// One authenticated executable namespace whose body list is indexed inside the original Crumb bytes.
-pub struct ExecutableBodyRows {
-    /// Number of original executable frames in this namespace.
-    pub body_count: usize,
-    read_body: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
-    open_sibling: Box<dyn Fn(&[u8]) -> Result<IndexedCheckedItems, String> + Send + Sync>,
-    statics: OnceLock<Result<IndexedCheckedItems, String>>,
-    decorators: OnceLock<Result<IndexedCheckedItems, String>>,
-}
-
-/// The metadata admitted beside the indexed bodies, in the same immutable namespace frame.
-pub struct ExecutableBodyDirectory {
-    /// Source name at the namespace root.
-    pub source: NamespaceAtom,
-    /// Module identity next to the executable list.
-    pub module: NamespaceAtom,
-    /// Digest for each first-use scope slot.
-    pub scopes: NamespaceAtom,
-    /// Scope slot for each body and layout in declaration order.
-    pub slots: NamespaceAtom,
-}
-
-impl ExecutableBodyRows {
-    /// Restore the selected body cell under a new bounded decode allowance.
-    pub fn body(&self, position: usize) -> Result<NamespaceAtom, String> {
-        (self.read_body)(position)
-    }
-
-    /// Select only the initializer field of the named static declaration, preserving its typed alternative.
-    pub fn static_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
-        self.sibling(&self.statics, b"\x96\x95\xe4\x9e\x53\xd4")?
-            .item_field(position, b"\xac\x1b\x5c\x09\x61\xa7")
-    }
-
-    /// Index the published decorated bindings once; the caller reads their fields one at a time.
-    pub fn decorators(&self) -> Result<&IndexedCheckedItems, String> {
-        self.sibling(&self.decorators, b"\x68\xa7\x53\xa7\x1d\x25")
-    }
-
-    /// Index one sibling list of the body list at its first demand.
-    fn sibling<'a>(
-        &self,
-        cached: &'a OnceLock<Result<IndexedCheckedItems, String>>,
-        list: &[u8],
-    ) -> Result<&'a IndexedCheckedItems, String> {
-        cached
-            .get_or_init(|| (self.open_sibling)(list))
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-}
-
-/// Open the exact graph executable namespace schema over an independently authenticated backing.
-pub fn index_executable_body_rows(
-    reader: &PreparedWireReader,
-    view: &MappedView,
-) -> Result<(ExecutableBodyRows, ExecutableBodyDirectory), String> {
-    if view_len(view) > super::plan_wire_rows::MAX_WIRE_BYTES {
-        return Err(format!("{} exceeds its byte limit", reader.name));
-    }
-    let budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
-    let mut request = view_request(view, false, true);
-    reader.supply_dictionary(&mut request);
-    let (bytes, elements) = codec_allowance(&budget);
-    let depth = depth_allowance(&budget);
-    request.allow(bytes, elements, depth);
-    let rows = request
-        .index_record_list(&reader.root, b"bodyir", b"\x29\xa7\x11\x63\xaa\x38")
-        .map_err(indexed_row_error)?;
-    let field = |nested, name: &[u8]| restore_indexed_cell(rows.read_field(nested, name, bytes, elements, depth));
-    let directory = ExecutableBodyDirectory {
-        source: field(false, b"source")?,
-        module: field(true, b"\xbf\x1d\xfa\xc8\xe8\xf0")?,
-        scopes: field(false, b"scopes")?,
-        slots: field(false, b"slots_")?,
-    };
-    let rows = Arc::new(rows);
-    let siblings = Arc::clone(&rows);
-    let bodies = ExecutableBodyRows {
-        body_count: rows.len(),
-        read_body: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
-        open_sibling: Box::new(move |list| indexed_sibling!(siblings, list, bytes, elements, depth)),
-        statics: OnceLock::new(),
-        decorators: OnceLock::new(),
-    };
-    Ok((bodies, directory))
 }
 
 /// Interpret an indexed cell using the same logical cursor as a complete checked namespace.

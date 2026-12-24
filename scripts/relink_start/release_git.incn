@@ -1,1 +1,48 @@
-../release_git.incn
+"""
+The relink launcher's copy of the release scripts' Git source reader.
+
+A copy of `scripts/release_git.incn`. `scripts/check_launcher_copies.incn` refuses it when the text after its imports
+differs from the original's. The relink bootstrap builds the release scripts inside the seed commit's Oven project,
+where a shared Loaf the seed's Oven manifest does not name cannot be admitted, so the two keep one text each.
+"""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+
+# Sources of the native crates the seed installs and its built tools reach by path. Seed selection compares them with
+# the installed generation's proof to name the commit the seed was built from. The seed links an installed crate only
+# into builds of the sources it was built from, so its tools take these from the seed's own commit.
+pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
+    "loaves/kernel/incan_lang",
+    "loaves/kernel/incan_authority",
+    "loaves/platform",
+    "loaves/kernel/incan_crumb_codec",
+]
+
+
+pub def command_text(executable: str, arguments: list[str]) -> Result[str, str]:
+    """Run a small read-only command whose stdout is the result rather than release evidence."""
+    mut command = Command.new(executable)
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => f"cannot run {executable}: {error}")?
+    stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
+    if not output.status.success():
+        stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
+        return Err(f"{executable} failed: {stderr}")
+    return Ok(stdout)
+
+
+pub def require_commit(repository: Path, commit: str, option: str) -> Result[str, str]:
+    """Return `commit` when it is the full name of a commit in `repository`; refuse it under `option` otherwise."""
+    verify = ["-C", repository.0, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"]
+    resolved = match commit == "":
+        true => ""
+        false => command_text("git", verify).unwrap_or("").strip()
+    if resolved == "":
+        return Err(f"{option} does not identify a commit in this repository: {commit}")
+    # A release records the seed by its full name, so an abbreviation is named but not taken.
+    if resolved != commit:
+        return Err(f"{option} needs the full name of a commit: {commit} abbreviates {resolved}")
+    return Ok(commit)

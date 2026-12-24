@@ -1,18 +1,21 @@
 """Record the candidate selected for fixed point and admit its retained inputs after a release refusal."""
 
 from std.fs import Path
-from std.json import JsonValue
-from check_support import json_result, required_items, required_text
+from check_support import read, required_text
 from release_git import command_text
 from release_helpers import host_target, read_json
-from release_receipts import INSTALLED_VERIFICATION_PHASE, RELEASE_RECEIPT
+from release_receipt_record import RELEASE_RECEIPT, read_release_receipt
+from release_receipts import INSTALLED_VERIFICATION_PHASE
 from release_run import ReleasePaths, ReleaseRun
-from release_support import digest, installed_toolchain, same_bytes, write_json
+from release_steps import (
+    FieldValue, names_field, names_of, publish_record, read_fields, require_canonical, text_field, text_of,
+)
+from release_support import digest, installed_toolchain, same_bytes
 from release_verification import FIXED_POINT_SOURCE_TARGETS
 
 
-const CANDIDATE_SCHEMA: str = "incan.release-fixed-point-candidate/1"
-const CANDIDATE_RECORD: str = "fixed-point-candidate.json"
+const CANDIDATE_TYPE: str = "incan.ReleaseFixedPointCandidate"
+const CANDIDATE_RECORD: str = "fixed-point-candidate.comic"
 
 
 pub model FixedPointCandidate:
@@ -23,18 +26,18 @@ pub model FixedPointCandidate:
     pub build_invocation: str
     pub source_targets: list[str]
 
+    def fields(self) -> list[tuple[str, FieldValue]]:
+        """The record's fields in record order."""
+        return [
+            ("source_sha", text_field(self.source_sha)),
+            ("driver", text_field(self.driver.0)),
+            ("build_invocation", text_field(self.build_invocation)),
+            ("source_targets", names_field(self.source_targets)),
+        ]
+
     pub def write(self, output: Path) -> Result[None, str]:
         """Publish the local proof inputs after the bundle is packed."""
-        value = JsonValue.object(
-            {
-                "schema": JsonValue.string(CANDIDATE_SCHEMA),
-                "source_sha": JsonValue.string(self.source_sha),
-                "driver": JsonValue.string(self.driver.0),
-                "build_invocation": JsonValue.string(self.build_invocation),
-                "source_targets": JsonValue.array([JsonValue.string(target) for target in self.source_targets]),
-            },
-        )
-        return write_json(output.joinpath(CANDIDATE_RECORD), value)
+        return publish_record(output.joinpath(CANDIDATE_RECORD), CANDIDATE_TYPE, self.fields())
 
     @staticmethod
     pub def read(output: Path) -> Result[FixedPointCandidate, str]:
@@ -42,25 +45,20 @@ pub model FixedPointCandidate:
         record = output.joinpath(CANDIDATE_RECORD)
         if not record.is_file():
             return Err(f"missing fixed-point candidate record: {record.0}")
-        return decode_candidate(read_json(record)?).map_err((error) => f"{record.0}: {error}")
-
-
-def decode_candidate(value: JsonValue) -> Result[FixedPointCandidate, str]:
-    """Decode the versioned selection and recognize target paths owned by the release."""
-    if required_text(value, "schema")? != CANDIDATE_SCHEMA:
-        return Err("unrecognized fixed-point candidate schema")
-    mut targets: list[str] = []
-    for item in required_items(value, "source_targets")?:
-        target = json_result(item.expect_str())?
-        if target not in FIXED_POINT_SOURCE_TARGETS:
-            return Err(f"unrecognized fixed-point source target: {target}")
-        targets.append(target)
-    return Ok(FixedPointCandidate(
-        source_sha=required_text(value, "source_sha")?,
-        driver=Path(required_text(value, "driver")?),
-        build_invocation=required_text(value, "build_invocation")?,
-        source_targets=targets,
-    ))
+        text = read(record)?
+        fields = read_fields(record, text, CANDIDATE_TYPE)?
+        targets = names_of(record, fields, "source_targets")?
+        for target in targets:
+            if target not in FIXED_POINT_SOURCE_TARGETS:
+                return Err(f"{record.0}: unrecognized fixed-point source target: {target}")
+        selected = FixedPointCandidate(
+            source_sha=text_of(record, fields, "source_sha")?,
+            driver=Path(text_of(record, fields, "driver")?),
+            build_invocation=text_of(record, fields, "build_invocation")?,
+            source_targets=targets,
+        )
+        require_canonical(record, text, CANDIDATE_TYPE, selected.fields())?
+        return Ok(selected)
 
 
 pub def record_fixed_point_candidate(run: ReleaseRun, driver: Path) -> Result[None, str]:
@@ -127,17 +125,15 @@ def require_kept_inputs(paths: ReleasePaths, selected: FixedPointCandidate) -> R
 def require_packed_refusal(paths: ReleasePaths, selected: FixedPointCandidate, oven_sha: str) -> Result[None, str]:
     """Require the original refusal after packing, before the proof could have changed the candidate."""
     receipt = paths.output.joinpath(RELEASE_RECEIPT)
-    value = read_json(receipt)?
-    stopped = required_text(value, "phase")?
+    value = read_release_receipt(receipt)?
     # A recorded selection already proves pack finished. The bundle phase can still refuse during its final reclaim.
-    if required_text(value, "outcome")? != "refused" or stopped not in ["bundle", INSTALLED_VERIFICATION_PHASE]:
+    if value.outcome != "refused" or value.phase not in ["bundle", INSTALLED_VERIFICATION_PHASE]:
         return Err(f"{receipt.0}: expected a refusal after packing and before fixed point")
-    if required_text(value, "source_sha")? != selected.source_sha:
+    if value.source_sha != selected.source_sha:
         return Err(f"{receipt.0}: source SHA differs from {CANDIDATE_RECORD}")
-    if required_text(value, "host")? != host_target()?:
+    if value.host != host_target()?:
         return Err(f"{receipt.0}: host differs from the current host")
-    artifacts = json_result(value.require("sha256"))?
-    if required_text(artifacts, "incan")? != oven_sha:
+    if value.artifact("incan") != oven_sha:
         return Err(f"bundle/incan SHA-256 differs from {receipt.0}")
     invocation = paths.output.joinpath("trace").joinpath(selected.build_invocation)
     if Path(selected.build_invocation).name() != selected.build_invocation or not invocation.is_file():

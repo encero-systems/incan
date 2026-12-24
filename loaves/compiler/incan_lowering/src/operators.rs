@@ -663,6 +663,15 @@ fn external_enum_comparison_kind(
         if intrinsic.carrier != Carrier::Declared && (equality || is_ordering(operator)) {
             return Ok(Some(true));
         }
+        // Two union values are equal when they hold the same member with equal values: the carrier's derived
+        // equality, which it has only when every member compares. A Loaf's alias uses its owner's equality, which
+        // the checker admitted for every member and rustc verifies.
+        if equality {
+            if intrinsic.library_item.is_empty() && !has_derive(&intrinsic.derives, DeriveId::PartialEq) {
+                return Err("union comparison requires equality of every member".into());
+            }
+            return Ok(Some(true));
+        }
         return Ok(None);
     };
     if native_enum_declaration(declaration) {

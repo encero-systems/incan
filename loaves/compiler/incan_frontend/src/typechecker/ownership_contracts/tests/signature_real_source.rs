@@ -206,8 +206,9 @@ fn constructor_records_single_transfer_of_plain_text_parameter() -> Result<(), B
         }],
         false,
     )?;
+    // A borrowed input is stored as a copy (RFC 164).
     let borrowed = accepted.replace("text: str", "text: Borrowed[str]");
-    require_module_diagnostic_at(&borrowed, "INCAN-T0123", "text")?;
+    require_module_bodies(&borrowed, &["collect"])?;
     let reused = accepted.replace(
         "return RowRecord",
         "first = RowRecord(value=text)\n    return RowRecord",
@@ -215,8 +216,8 @@ fn constructor_records_single_transfer_of_plain_text_parameter() -> Result<(), B
     require_module_diagnostic_at(&reused, "INCAN-T0126", "text")
 }
 
-/// A constructor may move an exact imported enum Parameter once. Other imported nominals, borrowed values and field
-/// projections cannot borrow that authority, and reusing the enum remains a graph conflict.
+/// A constructor may move an exact imported enum Parameter once. Other imported nominals and field projections cannot
+/// borrow that authority, a borrowed value is stored as a copy, and reusing the enum remains a graph conflict.
 #[test]
 fn imported_enum_parameter_constructor_move_is_exact_and_single_use() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = "from views import Family\n\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    return Field(family=family)\n";
@@ -225,7 +226,8 @@ fn imported_enum_parameter_constructor_move_is_exact_and_single_use() -> Result<
     let non_enum = "from views import Record\n\nmodel Envelope:\n    record: Record\ndef collect(seed: Owned[int], record: Record) -> Envelope:\n    return Envelope(record=record)\n";
     require_module_diagnostic_at(non_enum, "INCAN-T0123", "record")?;
     let borrowed = "from views import Family\n\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Borrowed[Family]) -> Field:\n    return Field(family=family)\n";
-    require_module_diagnostic_at(borrowed, "INCAN-T0123", "family")?;
+    // A borrowed input is stored as a copy (RFC 164).
+    require_module_bodies(borrowed, &["collect"])?;
     let projected = "from views import Family\n\nmodel Holder:\n    family: Family\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], holder: Owned[Holder]) -> Field:\n    return Field(family=holder.family)\n";
     require_module_diagnostic_at(projected, "INCAN-T0123", "holder.family")?;
 

@@ -22,8 +22,6 @@ from relink import (
     readmit,
     refresh_compiler_home,
     relink_arguments,
-    relink_timing_lines,
-    relink_timings,
     run,
     seed_candidate_toolchain,
     selected_driver_build,
@@ -32,6 +30,7 @@ from relink import (
 )
 from relink_home import require_one_generation
 from relink_test_fixture import MANIFEST_HEAD, executable, manifest_path, write_manifest
+from relink_timing import relink_timing_lines, relink_timings
 from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from relink_test_rust import (
@@ -41,6 +40,8 @@ from release_residents import ReleaseResidents
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
+# The installed producer proof of the fixture's candidate `incan_lang` sources.
+const CANDIDATE_MARKER_DIGEST: str = "a0958b840c52afc8b5f2fcf0b42171106b8f65082cfe173a0e9c8f6987577d39"
 const FIXTURE_OVEN_SOURCE: str = """
 {"rule":"incan.project.sources/1","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
 """
@@ -699,7 +700,7 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
         Err(reason) =>
             assert "the installed toolchain was not built from a commit in this history" in reason, reason
             assert f"incan_lang ({older_digest})" in reason, reason
-            assert "SELFBUILD_SEED_SOURCE=<commit>" in reason, reason
+            assert "SELFBUILD_SEED_SOURCE=<full commit name>" in reason, reason
     assert not requests.exists(), "a refused version step started a child"
     assert installation_state(home)? == refused_state, "a refused lookup changed the installation"
 
@@ -711,7 +712,9 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
         Ok(_) => assert false, "the fixture stops at the helper build"
         Err(reason) => assert "stop at the helper build" in reason, reason
     actual = read(requests)?
-    assert actual == "source\nhelper:seed:installed\n", actual
+    # The search names the Oven sources of the one ancestor that passes the native check, once in the lookup above and
+    # once in the relink, and the relink then asks for this tree's.
+    assert actual == "source\nsource\nsource\nhelper:seed:installed\n", actual
     assert installation_state(home)? == seed_state, "the helper build changed the installation"
     return Ok(None)
 
@@ -732,6 +735,45 @@ def test_same_version_relink_detects_installed_support_source_changes() -> Resul
     assert native_sources_changed(repo, toolchain)?, "different support bytes must select the rebuild"
     write(repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "seed")?
     assert not native_sources_changed(repo, toolchain)?, "matching support bytes must keep the short route"
+    return Ok(None)
+
+
+def test_a_home_whose_compiler_reads_another_unit_record_takes_the_helper_from_before_that_record() -> Result[None, str]:
+    """
+    An ordinary same-version relink of a home whose compiler states another unit record than this tree's Oven writes
+    keeps no live helper and needs no flag: the helper comes from the nearest commit whose native sources match the
+    installation and whose Oven writes the record that compiler reads. When the two agree, the live helper stays.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repo, _ = seeded_repository(root)?
+    # `relink_seed_search.UNIT_RECORD_SOURCE`, the source that names the unit record Oven writes. Before unit records
+    # it spelled a typed document's model names, which name no record a compiler reads.
+    record = repo.joinpath("loaves/compiler/internal_models_native/src/unit_document.rs")
+    make_directory(record.parent())?
+    write(record, "fn model(kind: &str) -> String {\n    format!(\"incan.compiler-unit/2/{kind}\")\n}\n")?
+    _ = fixture_git(repo, ["add", "."])?
+    _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", "typed documents"])?
+    before = fixture_git(repo, ["rev-parse", "HEAD"])?.strip()
+    write(record, "pub const UNIT_RECORD_PROFILE: &str = \"incan.compiler-unit/3\";\n")?
+    _ = fixture_git(repo, ["add", "."])?
+    _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", "unit records"])?
+    home = observed_home(root, true)?
+    # The home's Oven names each candidate's Oven sources, as an installed Oven does.
+    executable(home.joinpath("bin/incan"), home_oven("unadmitted_rust"))?
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    manifest = toolchain.joinpath("toolchain.json")
+    externs = "\"externs\":[{\"name\":\"incan_lang\",\"path\":\"native/lang/libincan_lang.rlib\"}]"
+    write(manifest, read(manifest)?.replace("\"externs\":[]", externs))?
+    producer = toolchain.joinpath("native/lang")
+    make_directory(producer)?
+    write(producer.joinpath("library.d"), "libincan_lang.rlib: relink-marker\n")?
+    write(producer.joinpath("library.portable-inputs"), f"sources {CANDIDATE_MARKER_DIGEST}\n")?
+    # A compiler from before unit records (it states a field-named schema): the commit before the record.
+    assert select_seed_source(repo, home, "", TOOLCHAIN_VERSION)? == before
+    # A compiler that reads this tree's record keeps the live helper.
+    write(manifest, read(manifest)?.replace("\"unadmitted_rust\"", "\"incan.compiler-unit/3\""))?
+    assert select_seed_source(repo, home, "", TOOLCHAIN_VERSION)? == ""
     return Ok(None)
 
 

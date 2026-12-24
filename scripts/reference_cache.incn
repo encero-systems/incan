@@ -13,14 +13,18 @@ reference run takes half of them; and its runner is built debug where the refere
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_reference_cache_storage.storage import (
+    LEGACY_ORIGIN, LOG, ORIGIN, census_reader, lifecycle_gate, origin_file,
+)
 from release_git import command_text
 from release_helpers import read_json
 from release_support import BaselineReport, FAMILIES, check_baseline, complete_census, digest
-from check_support import io_result, json_result, make_directory, read, required_text, write
+from check_support import io_result, make_directory, read, required_text
 
-from reference_cache_storage import LOG, ORIGIN, census_reader, lifecycle_gate
+from release_steps import FieldValue, publish_record, read_fields, require_canonical, text_field, text_of
+
+const ORIGIN_TYPE: str = "incan.ReferenceCensusOrigin"
 
 
 pub model CensusInputs:
@@ -60,13 +64,30 @@ pub model CensusOrigin:
     # `reference` for a release's run of its seed, `installed` for its census of the installed candidate.
     pub census: str
 
-    pub def json(self) -> JsonValue:
-        """The origin as the stored document and the receipt name it."""
-        return JsonValue.object(
-            {"release": JsonValue.string(self.release), "source_sha": JsonValue.string(self.source_sha), "census": JsonValue.string(
-                self.census,
-            )},
+    def fields(self) -> list[tuple[str, FieldValue]]:
+        """The origin's fields in record order."""
+        return [
+            ("release", text_field(self.release)),
+            ("source_sha", text_field(self.source_sha)),
+            ("census", text_field(self.census)),
+        ]
+
+    pub def write(self, path: Path) -> Result[None, str]:
+        """Publish the origin as a typed record, in a cache entry or beside a release's evidence."""
+        return publish_record(path, ORIGIN_TYPE, self.fields())
+
+    @staticmethod
+    pub def read(path: Path) -> Result[CensusOrigin, str]:
+        """Read a typed origin, accepting only its canonical text."""
+        text = read(path)?
+        fields = read_fields(path, text, ORIGIN_TYPE)?
+        origin = CensusOrigin(
+            release=text_of(path, fields, "release")?,
+            source_sha=text_of(path, fields, "source_sha")?,
+            census=text_of(path, fields, "census")?,
         )
+        require_canonical(path, text, ORIGIN_TYPE, origin.fields())?
+        return Ok(origin)
 
     pub def hit_row(self) -> str:
         """The timing row of a reuse, naming the release and commit the census came from."""
@@ -127,12 +148,7 @@ pub def reuse_census(entry: Path, destination: Path) -> Result[Option[CensusOrig
     if hold is None:
         return Ok(None)
     log = entry.joinpath(LOG)
-    document = read_json(entry.joinpath(ORIGIN))?
-    found = CensusOrigin(
-        release=text(document, "release")?,
-        source_sha=text(document, "source_sha")?,
-        census=text(document, "census")?,
-    )
+    found = read_origin(origin_file(entry))?
     _ = io_result(log.copy(destination, true, true))?
     _ = hold
     return Ok(Some(found))
@@ -147,7 +163,7 @@ pub def store_census(entry: Path, census: CensusSnapshot, origin: CensusOrigin) 
     temporary = io_result(TemporaryDirectory.try_new_with(".census.", "", Some(root)))?
     staged = temporary.path()
     _ = io_result(census.log.copy(staged.joinpath(LOG), true, true))?
-    write(staged.joinpath(ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")?
+    origin.write(staged.joinpath(ORIGIN))?
     gate = io_result(lifecycle_gate(root).lock_shared())?
     published = staged.move(entry)
     _ = gate
@@ -159,6 +175,13 @@ pub def store_census(entry: Path, census: CensusSnapshot, origin: CensusOrigin) 
             return Err(f"cannot store the census at {entry.0}: {error.message()}")
 
 
-def text(document: JsonValue, key: str) -> Result[str, str]:
-    """One required string field of a stored origin."""
-    return required_text(document, key)
+def read_origin(path: Path) -> Result[CensusOrigin, str]:
+    """Read an entry's origin: the typed record, or the JSON one of an entry stored before it (`LEGACY_ORIGIN`)."""
+    if path.name() != LEGACY_ORIGIN:
+        return CensusOrigin.read(path)
+    document = read_json(path)?
+    return Ok(CensusOrigin(
+        release=required_text(document, "release")?,
+        source_sha=required_text(document, "source_sha")?,
+        census=required_text(document, "census")?,
+    ))

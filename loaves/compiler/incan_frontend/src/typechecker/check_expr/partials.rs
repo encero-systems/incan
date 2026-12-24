@@ -132,6 +132,7 @@ impl TypeChecker {
         };
 
         self.validate_partial_presets(partial, &projected, &preset_types);
+        self.refuse_borrowed_presets(partial, &projected);
 
         // A local partial retains its complete callable signature. Presets become defaulted, name-overrideable
         // slots; `is_partial_preset` preserves the separate positional rule that starts at the residual arguments.
@@ -598,5 +599,39 @@ impl TypeChecker {
         let constructor_ty = ResolvedType::Function(params, Box::new(return_type));
         self.record_expr_type(target.span, constructor_ty.clone());
         Some((constructor_ty, generic_target))
+    }
+}
+
+impl TypeChecker {
+    /// A preset is held in the partial's presence carrier, which has no layout for a borrowed input; a closure that
+    /// calls the target lends the value instead.
+    fn refuse_borrowed_presets(&mut self, partial: &PartialExpr, projected: &[CallableParam]) {
+        let target = match &partial.target.node {
+            Expr::Ident(name) => name.to_string(),
+            _ => "target".to_string(),
+        };
+        for arg in &partial.args {
+            let Some(param) = projected.iter().find(|param| param.name() == Some(arg.name.as_str())) else {
+                continue;
+            };
+            if !self.type_holds_borrow(&param.ty) && !self.type_holds_native_signature_loan(&param.ty) {
+                continue;
+            }
+            self.errors.push(
+                CompileError::type_error(
+                    format!(
+                        "A partial cannot preset the borrowed parameter `{}` of type '{}'",
+                        arg.name,
+                        self.diagnostic_type(&param.ty)
+                    ),
+                    arg.value.span,
+                )
+                .with_stable_code("INCAN-T0123")
+                .with_hint(format!(
+                    "Write a closure that passes the borrow instead, for example `() => {target}({}={})`.",
+                    arg.name, arg.name
+                )),
+            );
+        }
     }
 }

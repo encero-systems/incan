@@ -6,6 +6,7 @@ from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
 from rust::std::process import Command
 from std.fs import Path
+from pub::incan_platform.resident_processes import OWNER_SCOPE
 from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 
 # The request's scratch directory selection, separate from the resident's own storage.
@@ -30,7 +31,8 @@ const OVEN_INPUTS: FrozenList[str] = [
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
     "COMPILER_PATH", "LIBRARY_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS",
-    "INCAN_C_ABI_CLANG", "INCAN_C_COMPILER", "INCAN_RUST_INCREMENTAL", "INCAN_RUST_SCHEDULER", "OVEN_BODY_REFUSALS",
+    "INCAN_C_ABI_CLANG", "INCAN_C_COMPILER", "INCAN_DEBUG_INFO", "INCAN_RUST_INCREMENTAL", "INCAN_RUST_SCHEDULER",
+    "OVEN_BODY_REFUSALS",
     "OVEN_ENGINE_BINARY", "INCAN_OVEN_LINK_OWNERS", "INCAN_OVEN_LINK_OWNER_SUBSTITUTE", "INCAN_VOCAB_POLICY",
     "INCAN_HOME", "INCAN_BAKERY", "RUSTUP_HOME",
 ]
@@ -116,6 +118,8 @@ pub def oven_environment() -> list[EnvironmentEntry]:
             name = str(selected)
             if let Some(value) = var_os(name):
                 entries.append(EnvironmentEntry(name=name.encode(), value=value.into_vec()))
+    if let Some(scope) = var_os(str(OWNER_SCOPE)):
+        entries.append(EnvironmentEntry(name=OWNER_SCOPE.encode(), value=scope.into_vec()))
     return entries
 
 

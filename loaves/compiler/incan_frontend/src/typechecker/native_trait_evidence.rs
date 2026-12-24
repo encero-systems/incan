@@ -867,7 +867,7 @@ mod tests {
 
     use super::{RustItemKind, RustTraitBound, TypeChecker};
     use crate::loaf_index::LoafIndex;
-    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+    use crate::rust_abi_cache::{NativeFacts, RustAbiCache};
 
     /// Each level needs the level below twice, so proving a subgoal again at every use would take 2^40 steps.
     #[test]
@@ -924,7 +924,10 @@ mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts(
+            "fixture",
+            &NativeFacts::from(items),
+        )?));
         let mut checker = TypeChecker::new();
         checker.set_loaves(Arc::new(loaves));
         let subject = checker.native_rust_signature_type("u8", "");

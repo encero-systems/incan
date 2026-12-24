@@ -4,8 +4,8 @@ use super::{Expr, ResolvedType, RustPathMethodCall, Spanned, TypeChecker};
 use crate::ast::{Literal, Span};
 use crate::loaf_index::LoafIndex;
 use incan_lang::interop::{
-    RustFunctionSig, RustImplTemplate, RustItemKind, RustItemMetadata, RustParam, RustReceiverContract, RustTraitAssoc,
-    RustTraitInfo, RustTypeInfo, RustVisibility,
+    RustAssociatedTypeBinding, RustFunctionSig, RustImplTemplate, RustItemKind, RustItemMetadata, RustParam,
+    RustReceiverContract, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo, RustVisibility,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -104,6 +104,118 @@ fn trait_candidate_preserves_source_payload() -> Result<(), Box<dyn std::error::
     assert_eq!(
         checker.rust_storage_resolved(&receiver, &[]),
         ResolvedType::Ref(Box::new(owner))
+    );
+    qualified_impl_bound_subject_selects_its_concrete_owner()?;
+    Ok(())
+}
+
+/// A bound on an associated output closes through the selected input before its trait census is inspected.
+/// This reduction has no package dependency: `Wrap<Producer>` requires `Producer::Output: Ready`.
+fn qualified_impl_bound_subject_selects_its_concrete_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let implementation = |path: &str, owner: &str| RustImplTemplate {
+        definition: None,
+        path: path.into(),
+        mutable_reference: false,
+        self_type: owner.into(),
+        type_params: Vec::new(),
+        const_params: Vec::new(),
+        type_arguments: Vec::new(),
+        bounds: Vec::new(),
+        predicate_evidence: None,
+        associated_type_bindings: Vec::new(),
+    };
+    let mut output = implementation("demo::HasOutput", "demo::Producer");
+    output.associated_type_bindings.push(RustAssociatedTypeBinding {
+        name: "Output".into(),
+        value_path: "demo::Value".into(),
+    });
+    let mut finish = implementation("demo::Finish", "demo::Wrap<T>");
+    finish.type_params.push("T".into());
+    finish.bounds.push(RustTraitBound {
+        self_type: "<T as demo::HasOutput>::Output".into(),
+        path: "demo::Ready".into(),
+        type_arguments: Vec::new(),
+        associated_type_bindings: Vec::new(),
+    });
+    let trait_info = |items| {
+        RustItemKind::Trait(RustTraitInfo {
+            is_in_prelude: false,
+            is_auto_trait: Some(false),
+            compiler_provided: false,
+            implementation_templates_complete: true,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            items,
+            implementations: Vec::new(),
+            derive_macro: None,
+        })
+    };
+    let ready = RustTraitAssoc::Function {
+        name: "ready".into(),
+        signature: RustFunctionSig {
+            receiver_contract: None,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            params: Vec::new(),
+            return_type: "()".into(),
+            is_async: false,
+            is_unsafe: false,
+        },
+    };
+    let kinds = [
+        ("demo::HasOutput", trait_info(Vec::new())),
+        ("demo::Ready", trait_info(vec![ready])),
+        (
+            "demo::Producer",
+            RustItemKind::Type(RustTypeInfo {
+                implemented_traits: vec![output.into()],
+                ..Default::default()
+            }),
+        ),
+        (
+            "demo::Value",
+            RustItemKind::Type(RustTypeInfo {
+                implemented_traits: vec![implementation("demo::Ready", "demo::Value").into()],
+                ..Default::default()
+            }),
+        ),
+    ];
+    let mut loaves = LoafIndex::default();
+    loaves.add_rust_facts(
+        &BTreeSet::new(),
+        kinds
+            .into_iter()
+            .map(|(path, kind)| {
+                (
+                    path.into(),
+                    RustItemMetadata {
+                        canonical_path: path.into(),
+                        definition_path: None,
+                        visibility: RustVisibility::Public,
+                        kind,
+                    },
+                )
+            })
+            .collect(),
+    );
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::new(loaves));
+    let finish = finish.into();
+    let owner = ResolvedType::Generic(
+        "demo::Wrap".into(),
+        vec![ResolvedType::RustPath("demo::Producer".into())],
+    );
+    assert!(
+        checker.rust_impl_may_apply(&finish, &owner),
+        "qualified bound subject did not close"
+    );
+    let missing = ResolvedType::Generic(
+        "demo::Wrap".into(),
+        vec![ResolvedType::RustPath("demo::Missing".into())],
+    );
+    assert!(
+        !checker.rust_impl_may_apply(&finish, &missing),
+        "unresolved projection granted applicability"
     );
     Ok(())
 }

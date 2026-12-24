@@ -1,0 +1,18 @@
+# behavior: An `int | str` value, whose layout the standard library also publishes, is planned, narrows with isinstance, and compares with == and != through that layout
+# expect-stdout:
+#   1
+#   true
+#   true
+
+def pick(flag: bool) -> int | str:
+    if flag:
+        return 1
+    return "a"
+
+
+def main() -> None:
+    value = pick(True)
+    if isinstance(value, int):
+        println(value)
+    println(value == pick(True))
+    println(value != pick(False))

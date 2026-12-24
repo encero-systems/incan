@@ -24,6 +24,7 @@ from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
 from error_text import json_result
 from target_selection import cross_target
+from pub::incan_platform.path_components import path_below
 
 
 model RegistrationUnit:
@@ -291,7 +292,7 @@ pub def selected_vocabulary_entry(unit: UnitDescription) -> Result[Option[str], 
         Some(declared) =>
             root = Path(unit.project_root).resolve().map_err((error) => f"cannot {error.message()}")?
             entry = root.joinpath(declared).resolve().map_err((error) => f"cannot {error.message()}")?
-            if not entry.0.startswith(root.0 + "/") or not entry.is_file() or not entry.0.endswith(".incn"):
+            if not path_below(entry.0, root.0) or not entry.is_file() or not entry.0.endswith(".incn"):
                 return Err("[vocab] entry must name an Incan module inside the Loaf")
             relative = entry.0[len(root.0) + 1:]
             for part in relative[:-5].split("/"):

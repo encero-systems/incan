@@ -19,7 +19,8 @@ from unit_freshness import Key, fingerprint
 # Version 4 names the linking home: the link writes the home's runtime and carrier directories into the executable's
 # search paths, and the carriers' names derive from that runtime's path, so two homes that share a bakery link two
 # outputs and each is its own unit. Every library below the executable stays shared.
-const LINKAGE_SCHEMA: str = "incan.native-shared-linkage/4"
+# Version 5 links against carriers that keep no debug map, so a carrier's bytes follow from its recipe alone.
+const LINKAGE_SCHEMA: str = "incan.native-shared-linkage/5"
 
 
 pub def development_link(unit: UnitDescription, requested: bool) -> bool:

@@ -1,7 +1,6 @@
 """A project's shared library in the records engine: the Fact an ordinary compile seals, made from selected records."""
 
 from std.fs import Path
-from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_INPUT
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs
@@ -11,10 +10,11 @@ from engine_program_staging import RecordProgramRequest
 from home import dependency_artifact_dir
 from incan_units import Made
 from provider_body_work import ProviderBodyCount, ProviderBodyWork
+from retained_receipt_selection import RetainedCheck
 from unit import UnitDescription
 from unit_compiler import crate_name
 from unit_freshness import Key
-from unit_rust import LibraryRecords, RecordedLibrary, obtain_recorded_library
+from unit_rust import LibraryRecords, obtain_recorded_library
 
 
 pub model LinkedLibrary:
@@ -49,40 +49,16 @@ pub def library_archive(unit: Borrowed[UnitDescription]) -> Path:
     return directory.joinpath(f"lib{crate_name(unit)}.rlib")
 
 
-def obtain_library(
-    request: Borrowed[RecordProgramRequest], archive: Path, key: Key, selected: LibraryRecords,
-    ranked: Option[RankedBuildInputs], plan_reads: PlanReads, recompile: bool, documents: SignatureDocSelection,
-    cold: bool,
-) -> Result[RecordedLibrary, str]:
-    """Obtain the library from the selected records, or, when `cold`, from its sources with no records offered."""
-    if cold:
-        pages = [page.clone() for page in selected.pages if page.key == EXECUTABLE_GRAPH_INPUT]
-        sources = LibraryRecords(pages=pages, products=selected.products, report=selected.report)
-        return obtain_recorded_library(
-            request.store, request.unit, request.toolchain, archive, key, sources, None, PlanReads(), recompile,
-            documents,
-        )
-    return obtain_recorded_library(
-        request.store, request.unit, request.toolchain, archive, key, selected, ranked, plan_reads, recompile,
-        documents,
-    )
-
-
 pub def recorded_library(
     request: Borrowed[RecordProgramRequest], archive: Path, key: Key, pages: list[SelectedBodyPage],
     ranked: Option[RankedBuildInputs], records: Path, plan_report: Path, recompile: bool, plan_reads: PlanReads,
-    documents: SignatureDocSelection, declarations_changed: bool = false,
+    documents: SignatureDocSelection, retained_check: RetainedCheck = RetainedCheck(),
 ) -> Result[Made, str]:
-    """
-    Obtain the request's library through the records route, reported as the engine reports an executable.
-
-    A project library has no module namespaces whose readers an edit could withdraw, so after a change to one of its
-    modules' declarations it is compiled from its sources, as a cold request compiles it, and offered no records. A
-    body edit keeps its records.
-    """
+    """Obtain the request's library through the records route, reported as the engine reports an executable."""
     selected = LibraryRecords(pages=pages, products=records, report=plan_report)
-    obtained = obtain_library(
-        request, archive, key, selected, ranked, plan_reads, recompile, documents, declarations_changed,
+    obtained = obtain_recorded_library(
+        request.store, request.unit, request.toolchain, archive, key, selected, ranked, plan_reads, recompile,
+        documents, retained_check,
     )?
     completion = obtained.completion
     evaluations = match obtained.baked or completion.code != 0:
@@ -93,7 +69,7 @@ pub def recorded_library(
         false => 0
     return Ok(Made(
         code=completion.code, rejection=completion.rejection, launch=archive, evaluations=evaluations,
-        native_bakes=bakes, ranked_methods=obtained.ranked_methods,
+        native_bakes=bakes, sealed_meanwhile=obtained.sealed_meanwhile, ranked_methods=obtained.ranked_methods,
         ranked_rust_witnesses=obtained.ranked_rust_witnesses,
         plan_module_selection_digest=completion.plan_module_selection_digest, fact=completion.library_fact,
         transaction=completion.library_transaction, claim=obtained.claim,

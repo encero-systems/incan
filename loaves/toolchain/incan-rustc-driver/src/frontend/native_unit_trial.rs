@@ -126,6 +126,11 @@ impl CheckedUnit<'_> {
                 program.signature_documentation.as_deref(),
                 Some(&recorded),
             )?;
+            if let (Some(pages), Some(output)) =
+                (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output)
+            {
+                pages.publish_completed_layouts(program, &self.project_root, output, Arc::make_mut(&mut recorded))?;
+            }
         }
         if let Some(pages) = &self.dependencies.namespace_pages {
             for retained in &program.retained_namespaces {
@@ -150,14 +155,20 @@ impl CheckedUnit<'_> {
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         // rustc reuses this unit's MIR from its previous build under the same reports, so the frames' headers join it.
-        // A library compiled without records only reports what it did, and keeps nothing for a next build.
-        let keeps_state = self.kind != UnitKind::Library || self.dependencies.plan_record_products.is_some();
+        // A unit compiled without records only reports what it did, and keeps nothing for a next build.
+        let keeps_state = self.kind != UnitKind::Test && self.dependencies.plan_record_products.is_some();
+        let scope = crate::adapter::OutputScope {
+            crate_name: &arguments[1],
+            kind: self.kind,
+            output: self.output,
+            toolchain: &self.identity.toolchain,
+        };
         let incremental = self
             .dependencies
             .plan_record_report
             .as_deref()
             .filter(|_| self.overflow_checks && keeps_state)
-            .map(|report| crate::adapter::native_state_directory(report, &arguments[1], &self.identity.toolchain))
+            .map(|report| crate::adapter::native_state_directory(report, &scope))
             .transpose()?
             .flatten();
         let staging = prepare_handoff_directory(self.output)?;

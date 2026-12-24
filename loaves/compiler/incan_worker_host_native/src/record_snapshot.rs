@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use incan_worker_host_bindings::{
-    Lookup, Snapshot, StoreError, begin, commit, disk_root, get, lease_token, lookup, owned, pin_lease, put,
-    read_manifest, read_store_identity, store_error_text, store_snapshot, visible_value_length,
+    Lookup, Snapshot, StoreError, begin, commit, disk_root, get, home_view_descriptor, lease_token, lookup, owned,
+    pin_lease, put, read_manifest, read_store_identity, store_error_text, store_snapshot, visible_value_length,
 };
 use internal_models_bindings::Value;
 use internal_models_native::crumb_rows::{ModelField, model_description, required_value};
@@ -464,14 +464,15 @@ pub fn canonical_roots(roots: &[String]) -> Result<Vec<String>, String> {
     Ok(canonical)
 }
 
-/// Resolve one activation digest through `<home>/bakery.view`, reopen its exact view revision and acquire its lease.
+/// Resolve one activation digest through the home's view descriptor of this store generation, `<home>/bakery.view` for
+/// generation 4, reopen its exact view revision and acquire its lease.
 /// The protocol contributes no locator or capability: a missing descriptor, wrong store, profile or revision, or an
 /// expired lease is a compiler fault before any producer read begins.
 pub fn resolve_snapshot(home: &str, digest: &str) -> Result<ResolvedSnapshot, SnapshotFault> {
     if !valid_digest(digest) {
         return Err(fault(SnapshotFaultKind::MissingDescriptor, digest));
     }
-    let binding_path = Path::new(home).join("bakery.view");
+    let binding_path = Path::new(home).join(home_view_descriptor());
     if !binding_path.is_file() {
         return Err(fault(SnapshotFaultKind::MissingBinding, binding_path.to_string_lossy()));
     }
@@ -527,7 +528,7 @@ fn decode_store_view(source: &str) -> Result<StoreView, String> {
 
 /// Refuse a binding without a store identity, an absolute locator or a home view; pass any other through unchanged.
 fn validate_store_view(binding: StoreView) -> Result<StoreView, String> {
-    if binding.store_id.is_empty() || !binding.locator.starts_with('/') || binding.home_view.is_empty() {
+    if binding.store_id.is_empty() || !Path::new(&binding.locator).is_absolute() || binding.home_view.is_empty() {
         return Err("bakery view requires an absolute locator and a home view".to_owned());
     }
     Ok(binding)

@@ -42,9 +42,11 @@
 //! - [`symbols`](super::symbols) – symbol table and scope management
 //! - [`diagnostics`](super::diagnostics) – error types and pretty printing
 
+mod async_call_uses;
 pub(crate) mod body_check;
 mod body_ir_classes;
 mod borrowed_results;
+mod callable_defaults;
 pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
@@ -74,6 +76,7 @@ mod dependency_registry;
 mod derive_contract;
 mod derive_requirements;
 mod diagnostic_values;
+mod generator_inputs;
 mod hash_key_inference;
 mod helpers;
 mod json_member_requirements;
@@ -117,15 +120,19 @@ mod symbol_lookup;
 mod type_aliases;
 mod type_compatibility;
 pub use type_compatibility::TypeCompatibility;
+mod rest_inputs;
 mod type_references;
 mod type_resolution;
-pub(crate) use ownership_contracts::projection::{CheckedInputBody, CheckedInputInvocation, CheckedInputSource};
+pub(crate) use ownership_contracts::projection::{
+    CheckedInputBody, CheckedInputInvocation, CheckedInputSource, CheckedStaticStorage,
+};
 pub(crate) use ownership_contracts::{byte_slice_view, carried_view_binding};
 mod reachability;
 use public_library_types::{LibraryTypeRows, PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
 pub use public_library_types::{
     PublicLibraryTypeIdentity, canonical_public_library_type_name, split_canonical_public_library_type_name,
 };
+mod hashed_loop_changes;
 mod receiver_change;
 mod record_identities;
 mod rename_history;
@@ -189,8 +196,7 @@ use crate::ast::{
 use crate::diagnostics::{CompileError, ErrorKind, errors};
 use crate::loaf_index::LoafIndex;
 use crate::module::{
-    ExportedSymbol, canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
-    exported_symbols, logical_source_import_candidates,
+    ExportedSymbol, canonicalize_source_module_segments, exported_symbols, logical_source_import_candidates,
 };
 use crate::nominal_inventory::{InventoryRevision, NominalInventory};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
@@ -270,6 +276,8 @@ pub struct LoopContext {
     /// Canonical graph place borrowed by direct list iteration, retained only to activate that body's graph once an
     /// overlapping replacement is checked.
     pub(in crate::typechecker) borrowed_iteration: Option<ownership_contracts::flow::Place>,
+    /// The builtin dict or set a statement loop visits, with what its body does with it.
+    pub(in crate::typechecker) hashed_iteration: Option<hashed_loop_changes::HashedIteration>,
 }
 
 /// Resolved target for a source-level `type Alias = Target` declaration.
@@ -479,6 +487,8 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// Direct async call uses settle within their declaration before its body result is retained.
+    async_call_uses: async_call_uses::AsyncCallUses,
     /// Authored modules belonging to the vocabulary producer's public package.
     vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
     /// The invocation being checked while a closure's deferred expression has its own declaration.
@@ -488,6 +498,9 @@ pub struct TypeChecker {
     record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
     project_library: Option<String>,
+    /// The module path of this program's entry, set only while checking that entry in a program unit; it is the
+    /// one module that may import its own `main` from the project library's package-internal section.
+    program_entry_module: Option<Vec<String>>,
     /// Test-only cold baseline bypasses local table extraction while retaining the original semantic operations.
     #[cfg(test)]
     legacy_body_checking: bool,
@@ -627,6 +640,8 @@ pub struct TypeChecker {
     /// declared without `mut`, by `let` or by a first plain assignment, and a parameter not marked `mut`. Loop and
     /// pattern bindings are not recorded; a write through one follows the place it binds.
     read_only_binding_spans: HashSet<crate::ast::Span>,
+    /// Declaration spans of the locals assigned a closure, which a refusal of a Callable default names as closures.
+    closure_bindings: HashSet<crate::ast::Span>,
     /// How many closure bodies enclose the expression being checked.
     closure_depth: usize,
     /// Spans of the expressions being checked as the receiver of `copy_utf8(max_bytes=...)`, the one position a scoped
@@ -681,6 +696,9 @@ pub struct TypeChecker {
     /// The value span and name of the unannotated assignment whose value is being checked, so an undetermined
     /// construction's hint can spell the annotation that fixes it (#2762).
     unannotated_binding_value: Option<(crate::ast::Span, String)>,
+    /// The branch value, a match arm or a `break` value, being checked without a destination of its own. A Result or
+    /// Option constructor written as that whole value leaves its open side to the other branches.
+    branch_value_without_destination: Option<Span>,
     /// Statement-block identities used to scope pending generic-call bindings.
     statement_blocks: StatementBlockState,
     /// Slot identities currently readable in the active control-flow path.

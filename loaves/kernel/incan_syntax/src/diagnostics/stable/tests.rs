@@ -912,6 +912,36 @@ fn capability_requirement_refusals_use_distinct_stable_codes() -> Result<(), Box
     Ok(())
 }
 
+/// A key whose own `__eq__` gives way to derived Eq and Hash names the methods it replaces in the right number.
+#[test]
+fn an_own_equality_remedy_names_one_method_or_both_methods() {
+    let remedy = |authored_hash| {
+        let refusal = errors::collection_member_lacks_hash_derives(
+            errors::HashedCollectionRole::SetElement,
+            "Key",
+            "Key",
+            &["Hash"],
+            errors::HashRemedy::AuthoredEquality {
+                dunder: "__eq__",
+                owner: errors::EqualityOwner::Own,
+                authored_hash,
+            },
+            Span::default(),
+        );
+        refusal.hints().join("\n")
+    };
+    let alone = remedy(false);
+    let both = remedy(true);
+    assert!(
+        alone.contains("replace its __eq__ method with @derive(Eq, Hash)"),
+        "{alone}"
+    );
+    assert!(
+        both.contains("replace its __eq__ and __hash__ methods with @derive(Eq, Hash)"),
+        "{both}"
+    );
+}
+
 #[test]
 fn unreachable_code_warning_projects_as_an_explainable_typecheck_warning() {
     let warning = lints::unreachable_code_after_return(Span::new(20, 40), Span::new(8, 16));

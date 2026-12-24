@@ -101,6 +101,7 @@ fn callback_fact() -> RustItemMetadata {
 /// second body whose fresh check hits the module's existing native layout.
 #[test]
 fn native_construction_calls_published_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    derived_fields_keep_native_defaults()?;
     use crate::checker_records::GraphBodyRecords;
     use crate::declaration_interface::CallableBodyInputs;
     let mut loaves = LoafIndex::default();
@@ -296,7 +297,7 @@ fn default_graph_records(
             },
             body,
         )?;
-        let mut frame = open_graph_executable_owner(&encoded)?;
+        let mut frame = open_graph_executable_owner(&encoded.row)?.open(encoded.item.as_deref())?;
         if let Some(digest) = frame.scope_digest {
             frame.frame.body.named_type_identities = open_graph_executable_scope(
                 scopes.values.get(&digest).ok_or("missing scope")?,
@@ -493,5 +494,101 @@ fn mut_text_local_from_static_text_constant_owns_its_text() -> Result<(), Box<dy
         incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str),
         "{body:?}"
     );
+    Ok(())
+}
+
+/// A source derive delegates a foreign field's default and retains a type token's represented type.
+fn derived_fields_keep_native_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "from rust::demo import Seed\n\n@derive(Default)\nmodel Holder:\n    seed: Seed\n    token: Type[int]\n\ndef build() -> Holder:\n    return Holder.default()\n";
+    let directory = tempfile::tempdir()?;
+    let mut loaves = crate::typechecker::diagnostic_types_tests::published_prelude::published_prelude(
+        "pub trait Default:\n    def default() -> Self: ...\n",
+        "derives.copying",
+        directory.path(),
+    )?;
+    let implementations = ["core::default::Default", "core::clone::Clone", "core::fmt::Debug"]
+        .map(|path| {
+            incan_lang::interop::RustImplTemplate {
+                path: path.into(),
+                self_type: "demo::Seed".into(),
+                definition: None,
+                predicate_evidence: None,
+                mutable_reference: false,
+                type_params: Vec::new(),
+                const_params: Vec::new(),
+                type_arguments: Vec::new(),
+                bounds: Vec::new(),
+                associated_type_bindings: Vec::new(),
+            }
+            .into()
+        })
+        .to_vec();
+    Arc::get_mut(&mut loaves)
+        .ok_or("default fixture lost its unique Loaf index")?
+        .add_rust_facts(
+            &Default::default(),
+            BTreeMap::from([(
+                "demo::Seed".into(),
+                RustItemMetadata {
+                    canonical_path: "demo::Seed".into(),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind: RustItemKind::Type(RustTypeInfo {
+                        implemented_traits: implementations,
+                        ..RustTypeInfo::default()
+                    }),
+                },
+            )]),
+        );
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let facts = checker.into_type_info();
+    let providers = ProviderOperationCatalog::new();
+    let context = BodyIrContext {
+        modules: crate::body_ir::ContextModules::default(),
+        provider_operations: &providers,
+        registry_package: None,
+        library_package: None,
+        include_inline_tests: false,
+        stored_callable_contracts: None,
+    };
+    let module = crate::body_ir::build_body_ir_module(&program, &[], &facts, &context);
+    // The driver places held opaque owners in their native namespace before planning.
+    let mut modules = vec![module];
+    let opaque = bir::held_rust_items(&modules);
+    for declaration in opaque {
+        let owner = bir::native_nominal_module(&declaration.canonical).ok_or("native default has no owner")?;
+        let mut native = bir::BodyIrModule::declarations_only(owner);
+        native.nominal_declarations.push(declaration);
+        modules.push(native);
+    }
+    let inputs = incan_lowering::SourceInputs {
+        sources: std::iter::once(source.to_owned())
+            .chain(std::iter::repeat_n(String::new(), modules.len() - 1))
+            .collect(),
+        files: std::iter::once("app.incn".to_owned())
+            .chain(std::iter::repeat_n(String::new(), modules.len() - 1))
+            .collect(),
+        ..Default::default()
+    };
+    let result = incan_lowering::unit_plan(
+        &modules,
+        &inputs,
+        0,
+        "library",
+        &mut Vec::new(),
+        &mut incan_lowering::PlanAdmissions::default(),
+    )?;
+    let incan_lowering::UnitPlanning::Complete(Some(plan)) = result else {
+        return Err("missing derived native default plan".into());
+    };
+    let rendered = format!("{:?}", plan.functions);
+    assert!(rendered.contains("core::default::Default::default"), "{rendered}");
+    assert!(rendered.contains("TypeToken([Int])"), "{rendered}");
     Ok(())
 }

@@ -275,7 +275,7 @@ mod tests {
     };
     use incan_frontend::typechecker::TypeChecker;
     use incan_frontend::typechecker::executable_frames::{
-        ExecutableScopeRecords, encode_namespace_plan_roster, open_namespace_plan_roster,
+        ExecutableItemAddress, ExecutableScopeRecords, encode_namespace_plan_roster, open_namespace_plan_roster,
     };
     use incan_semantics_core::CanonicalSymbolId;
     use incan_semantics_core::body_ir::{BodyIrModule, native_enum_declaration};
@@ -292,6 +292,8 @@ mod tests {
         reads: AtomicUsize,
         preparation: NamespacePreparationRecord,
         roster: Vec<u8>,
+        /// The roster's items by digest.
+        items: std::collections::HashMap<String, Arc<[u8]>>,
     }
 
     impl NamespacePlanningSource for DeclarationReader {
@@ -306,7 +308,19 @@ mod tests {
             demand: NamespaceDeclarationUse<'_>,
         ) -> Result<BodyIrModule, NamespacePlanningError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            open_namespace_plan_roster(&self.roster, "main.incn", demand, |_, _, _| {
+            let items = self.items.clone();
+            let supply = Arc::new(move |addresses: &[ExecutableItemAddress]| {
+                addresses
+                    .iter()
+                    .map(|address| {
+                        items
+                            .get(&address.digest)
+                            .cloned()
+                            .ok_or_else(|| format!("missing roster item {}", address.digest))
+                    })
+                    .collect()
+            });
+            open_namespace_plan_roster(&self.roster, "main.incn", supply, demand, |_, _, _| {
                 Err(NamespacePlanningError::Projection(
                     "the scalar fixture has no external nominal scope".into(),
                 ))
@@ -389,8 +403,17 @@ mod tests {
         checked.enum_declarations.push(layout);
         let scopes = ExecutableScopeRecords::pack("main.incn", &mut checked)?;
         let roster = encode_namespace_plan_roster("main.incn", &mut checked, &scopes, &[])?;
+        let items = roster
+            .items
+            .iter()
+            .map(|bytes| {
+                use sha2::Digest;
+                (hex::encode(sha2::Sha256::digest(bytes)), Arc::from(bytes.as_slice()))
+            })
+            .collect();
         let declarations = Arc::new(DeclarationReader {
-            roster,
+            roster: roster.directory,
+            items,
             ..DeclarationReader::default()
         });
         let namespace = NamespaceBody::selected("main.incn".into(), Some(declarations.clone()));

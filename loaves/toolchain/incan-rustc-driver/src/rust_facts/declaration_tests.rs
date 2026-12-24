@@ -10,14 +10,15 @@ use incan_driver::check::{CheckOutput, check_unit};
 use incan_driver::session::RustFactsSetup;
 use incan_driver::unit::UnitDescription;
 use incan_frontend::checker_records::GraphBodyRecords;
-use incan_frontend::library_manifest::{LibraryManifest, LibraryRustAbi};
+use incan_frontend::library_manifest::{
+    LibraryManifest, LibraryRustAbi, RustFactSetFiles, prepare_rust_fact_set, write_rust_fact_set,
+};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::rust_abi_cache::rust_signature_row;
-use incan_frontend::rust_abi_cache::{LibraryDeclarationKind, NativeFacts, RustAbiCache, encode_native_facts};
+use incan_frontend::rust_abi_cache::{LibraryDeclarationKind, NativeFacts, NoAdmittedSets, RustAbiCache};
 use incan_frontend::typechecker::TypeChecker;
 use incan_lang::interop::{RustItemKind, rust_thread_safety_key};
 use internal_models_native::library_declaration_rows::library_declaration_semantic_digest;
-use sha2::{Digest, Sha256};
 
 use super::{RustFactsRequest, RustFactsScope, extract};
 
@@ -55,10 +56,18 @@ pub(super) fn compile(
     Ok(output)
 }
 
-/// Get the crate metadata and the read view through the same extractor and codec as the toolchain.
-fn extract_provider(sysroot: &Path, provider: PathBuf, other: Option<PathBuf>) -> TestResult<Vec<u8>> {
+/// Get the crate metadata and its set through the same extractor and writer as the toolchain.
+fn extract_provider(sysroot: &Path, provider: PathBuf, other: Option<PathBuf>) -> TestResult<RustFactSetFiles> {
     let facts = provider_facts(sysroot, provider, other)?;
-    Ok(encode_native_facts(&facts)?)
+    Ok(prepare_rust_fact_set("provider_native", &facts)?)
+}
+
+/// Place a prepared set's files at `marker`, in publication order.
+fn place(marker: &Path, set: &RustFactSetFiles) -> TestResult {
+    for (path, bytes) in RustFactSetFiles::paths(marker).iter().zip(set.contents()) {
+        fs::write(path, bytes)?;
+    }
+    Ok(())
 }
 
 /// Run declaration closure against the artifact built by the fixture.
@@ -107,8 +116,8 @@ fn sparse_public_rust_facts_demand_only_missing_storage() -> TestResult {
         Some(RustItemKind::ThreadSafety(_))
     ));
     complete.declarations.remove(&key);
-    let sparse = root.path().join("sparse.rustabi");
-    fs::write(&sparse, encode_native_facts(&complete)?)?;
+    let sparse = root.path().join("sparse.incnlib");
+    write_rust_fact_set(&sparse, "rust_facts", &complete)?;
     index.admit_rust_abi_cache(&sparse)?;
 
     let missing =
@@ -123,8 +132,8 @@ fn sparse_public_rust_facts_demand_only_missing_storage() -> TestResult {
         !extracted.items.contains_key(path),
         "already admitted public item was extracted again"
     );
-    let admitted = root.path().join("admitted.rustabi");
-    fs::write(&admitted, encode_native_facts(&extracted)?)?;
+    let admitted = root.path().join("admitted.incnlib");
+    write_rust_fact_set(&admitted, "rust_facts", &extracted)?;
     index.admit_rust_abi_cache(&admitted)?;
     assert!(
         crate::rust_record_export::uncovered_storage_paths(&index, &authored, &BTreeSet::new(), &reader.externs)
@@ -161,15 +170,21 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
         &source,
         "from rust::std::marker import Send, Sync\nfrom rust::storage_provider import Carrier\n\ntype Shared = rusttype Carrier with Send, Sync\n\ndef main() -> None:\n    println(9)\n",
     )?;
-    let described = serde_json::json!({
-        "schema": "incan.unit/1", "source": source, "project_root": root, "source_root": root,
-        "package": "storage_consumer", "version": "0.1.0", "profile": "release",
-        "declared_features": [], "active_features": [], "loaves": [], "rust_crates": ["storage_provider"],
-        "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [sparse],
-        "graph_rust_witnesses": selected,
-    });
-    let unit = UnitDescription::parse(described.to_string().as_bytes(), &root.join("main.unit.json"))
-        .map_err(|error| error.message)?;
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let described = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: text(&source),
+        project_root: text(root),
+        source_root: text(root),
+        package: "storage_consumer".into(),
+        version: "0.1.0".into(),
+        profile: "release".into(),
+        rust_crates: vec!["storage_provider".into()],
+        rust_abi: vec![text(sparse)],
+        graph_rust_demand: selected.map(text),
+        ..Default::default()
+    };
+    let unit = UnitDescription::from_record(described, &root.join("main.unit")).map_err(|error| error.message)?;
     let rust = RustFactsSetup {
         caches: vec![sparse.to_path_buf()],
         local_headers: None,
@@ -211,9 +226,13 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         format!("-Ldependency={}", owner.display()),
         input.display().to_string(),
     ])?;
-    let cache = RustAbiCache::open(&output.with_extension("incngraph.rustabi"))?;
+    let cache = RustAbiCache::open(&incan_frontend::rust_abi_cache::graph_fact_set(
+        &output.with_extension("incngraph"),
+    ))?;
     verify_graph_declaration_lookup(&cache, directory, &sysroot, &owner, &output)?;
-    let selected = cache.get_with_origin(PATH)?.ok_or("missing published Rust item")?;
+    let selected = cache
+        .get_with_origin(PATH, &NoAdmittedSets)?
+        .ok_or("missing published Rust item")?;
     let declaration = selected.declaration.ok_or("missing published declaration origin")?;
     let row = rust_signature_row(&declaration, &selected.item)?;
     let digest = hex::encode(library_declaration_semantic_digest(&declaration.definition, row)?);
@@ -273,10 +292,18 @@ fn verify_graph_declaration_lookup(
     owner: &Path,
     output: &Path,
 ) -> TestResult {
-    assert!(cache.get_with_origin("provider_native::Constants::COUNT")?.is_some());
-    assert!(cache.get_with_origin("provider_native::count")?.is_some());
+    assert!(
+        cache
+            .get_with_origin("provider_native::Constants::COUNT", &NoAdmittedSets)?
+            .is_some()
+    );
+    assert!(
+        cache
+            .get_with_origin("provider_native::count", &NoAdmittedSets)?
+            .is_some()
+    );
     let carrier = cache
-        .get_with_origin("provider_native::Carrier")?
+        .get_with_origin("provider_native::Carrier", &NoAdmittedSets)?
         .ok_or("missing published Rust carrier")?;
     assert_eq!(carrier.item.visibility, incan_lang::interop::RustVisibility::Public);
     assert!(carrier.item.definition_path.is_none());
@@ -289,7 +316,7 @@ fn verify_graph_declaration_lookup(
         .find(|item| item.path == "provider_native::LocalEvidence")
         .ok_or("carrier did not retain the blanket implementation")?;
     let evidence = cache
-        .get("provider_native::LocalEvidence")?
+        .get("provider_native::LocalEvidence", &NoAdmittedSets)?
         .ok_or("missing published trait")?;
     let RustItemKind::Trait(evidence) = evidence.kind else {
         return Err("published evidence is not a trait".into());
@@ -300,14 +327,14 @@ fn verify_graph_declaration_lookup(
         "provider_native::Carrier"
     );
     let function = cache
-        .get("provider_native::carrier")?
+        .get("provider_native::carrier", &NoAdmittedSets)?
         .ok_or("missing carrier function")?;
     let incan_lang::interop::RustItemKind::Function(function) = function.kind else {
         return Err("carrier is not a Rust function".into());
     };
     assert_eq!(function.return_type, "provider_native::Carrier");
     let foreign = cache
-        .get("provider_native::foreign")?
+        .get("provider_native::foreign", &NoAdmittedSets)?
         .ok_or("missing foreign carrier function")?;
     let incan_lang::interop::RustItemKind::Function(foreign) = foreign.kind else {
         return Err("foreign carrier is not a Rust function".into());
@@ -315,7 +342,9 @@ fn verify_graph_declaration_lookup(
     assert_eq!(foreign.return_type, "value_owner::Value");
     assert_eq!(foreign.params[0].type_display, "value_owner::Value");
     let path = "provider_native::foreign";
-    let raw = cache.get_with_origin(path)?.ok_or("missing foreign declaration")?;
+    let raw = cache
+        .get_with_origin(path, &NoAdmittedSets)?
+        .ok_or("missing foreign declaration")?;
     check_bound_signatures(directory, sysroot, owner, output, &raw)
 }
 
@@ -340,7 +369,9 @@ fn check_bound_signatures(
         externs.push((name.into(), artifact));
     }
     let mut index = LoafIndex::new([])?;
-    index.admit_rust_abi_cache(&provider.with_extension("incngraph.rustabi"))?;
+    index.admit_rust_abi_cache(&incan_frontend::rust_abi_cache::graph_fact_set(
+        &provider.with_extension("incngraph"),
+    ))?;
     let path = "provider_native::foreign";
     for (bindings, expected) in [
         (vec!["value_owner", "z_bridge"], "value_owner::Value"),
@@ -370,8 +401,10 @@ fn check_bound_signatures(
                 types: BTreeSet::new(),
             },
         )?;
-        let encoded = encode_native_facts(&facts)?;
-        index.add_rust_fact_cache(&BTreeSet::new(), Arc::new(RustAbiCache::decode_owned(encoded)?));
+        index.add_rust_fact_cache(
+            &BTreeSet::new(),
+            Arc::new(RustAbiCache::from_facts("rust_facts", &facts)?),
+        );
         let absent = "provider_native::Missing";
         let selected = index.rust_abi_records([path, absent, path]).collect::<Vec<_>>();
         let [(first_path, Some(first)), (absent_path, None), (last_path, Some(last))] = selected.as_slice() else {
@@ -419,14 +452,18 @@ fn check_published_derive_macro(directory: &Path, sysroot: &Path) -> TestResult 
         "--edition=2024".into(),
         input.display().to_string(),
     ])?;
-    let cache = RustAbiCache::open(&output.with_extension("incngraph.rustabi"))?;
-    let item = cache.get("provider_derive::Demo")?.ok_or("missing published derive")?;
+    let cache = RustAbiCache::open(&incan_frontend::rust_abi_cache::graph_fact_set(
+        &output.with_extension("incngraph"),
+    ))?;
+    let item = cache
+        .get("provider_derive::Demo", &NoAdmittedSets)?
+        .ok_or("missing published derive")?;
     let incan_lang::interop::RustItemKind::Macro(info) = item.kind else {
         return Err("published derive has the wrong Rust item kind".into());
     };
     assert_eq!(info.forms, [incan_lang::interop::RustMacroForm::Derive]);
     let attribute = cache
-        .get_with_origin("provider_derive::annotate")?
+        .get_with_origin("provider_derive::annotate", &NoAdmittedSets)?
         .and_then(|lookup| lookup.declaration)
         .ok_or("missing published attribute declaration")?;
     assert_eq!(attribute.definition.identity, "provider_derive::annotate");
@@ -448,31 +485,36 @@ fn extracted_declarations_preserve_the_winning_rust_crate() -> TestResult {
         REEXPORT,
         &[("other_native".to_owned(), other.clone())],
     )?;
-    let own_bytes = extract_provider(&sysroot, own, None)?;
-    let indexed_bytes = extract_provider(&sysroot, facade.clone(), Some(other.clone()))?;
-    assert_eq!(indexed_bytes, extract_provider(&sysroot, facade, Some(other))?);
+    let own_facts = provider_facts(&sysroot, own, None)?;
+    let indexed_facts = provider_facts(&sysroot, facade.clone(), Some(other.clone()))?;
+    assert_eq!(
+        prepare_rust_fact_set("provider_native", &indexed_facts)?,
+        extract_provider(&sysroot, facade, Some(other))?
+    );
 
     let names = ["provider_native".to_owned()];
     let mut scoped = LoafIndex::new([])?;
-    let incidental = root.path().join("another_library.incngraph.rustabi");
-    fs::write(&incidental, &own_bytes)?;
+    let incidental = incan_frontend::rust_abi_cache::graph_fact_set(&root.path().join("another_library.incngraph"));
+    write_rust_fact_set(&incidental, "another_library", &own_facts)?;
     scoped.admit_rust_abi_cache(&incidental)?;
     scoped.declare_rust_crates(names);
     assert!(scoped.rust_abi_item(PATH).is_none());
-    let published = root.path().join("provider_native.incngraph.rustabi");
-    fs::write(&published, &own_bytes)?;
+    let published = incan_frontend::rust_abi_cache::graph_fact_set(&root.path().join("provider_native.incngraph"));
+    place(&published, &prepare_rust_fact_set("provider_native", &own_facts)?)?;
     scoped.admit_rust_abi_cache(&published)?;
     assert!(scoped.rust_abi_item(PATH).is_some());
 
-    let own = RustAbiCache::decode_owned(own_bytes)?;
-    let selected = own.get_with_origin(PATH)?.ok_or("own item missing")?;
+    let own = RustAbiCache::from_facts("provider_native", &own_facts)?;
+    let selected = own.get_with_origin(PATH, &NoAdmittedSets)?.ok_or("own item missing")?;
     let definition = selected.declaration.ok_or("own item lacks its defining crate")?;
     assert_eq!(definition.defining_library, "provider_native");
     assert_eq!(definition.definition.kind, LibraryDeclarationKind::Function);
     assert!(definition.alias.is_none());
 
-    let facade = RustAbiCache::decode(&indexed_bytes)?;
-    let selected = facade.get_with_origin(PATH)?.ok_or("re-export missing")?;
+    let facade = RustAbiCache::from_facts("provider_native", &indexed_facts)?;
+    let selected = facade
+        .get_with_origin(PATH, &NoAdmittedSets)?
+        .ok_or("re-export missing")?;
     let origin = selected.declaration.ok_or("re-export lacks its defining crate")?;
     assert_eq!(origin.defining_library, "other_native");
     assert_eq!(origin.exporting_library.as_deref(), Some("provider_native"));
@@ -481,7 +523,7 @@ fn extracted_declarations_preserve_the_winning_rust_crate() -> TestResult {
         Some(LibraryDeclarationKind::Alias)
     );
 
-    let mut index = indexed_loaf(root.path(), indexed_bytes, selected.item)?;
+    let mut index = indexed_loaf(root.path(), selected.item, origin.clone())?;
     index.add_rust_abi_cache(Arc::new(own));
     index.declare_rust_crates(["provider_native".to_owned()]);
     assert!(index.rust_abi_item(PATH).is_some());
@@ -492,21 +534,21 @@ fn extracted_declarations_preserve_the_winning_rust_crate() -> TestResult {
 /// Publish an install index with the re-export data the lookup should prefer over the unit's own facet.
 fn indexed_loaf(
     directory: &Path,
-    bytes: Vec<u8>,
     item: incan_lang::interop::RustItemMetadata,
+    declaration: incan_frontend::rust_abi_cache::NativeDeclaration,
 ) -> TestResult<LoafIndex> {
     let mut manifest = LibraryManifest::from_checked_exports("indexed", "1.0.0", &[]);
     let public_paths = BTreeSet::from([item.canonical_path.clone()]);
     let mut abi = LibraryRustAbi::from_items(vec![item]).ok_or("re-export lost the ABI item")?;
     abi.binding_paths = public_paths;
-    abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
+    abi.declarations = std::collections::BTreeMap::from([(PATH.to_owned(), declaration)]);
     manifest.rust_abi = Some(abi);
+    let native = manifest.prepare_native_records()?;
     let record = TypeChecker::new().loaf_install_record("indexed", &manifest);
     let sidecar = manifest.prepare_install_record(&record, true)?;
     let encoded = manifest.publication_header()?;
-    let facts = manifest.prepare_loaf_facts(&encoded, Some(sidecar))?;
+    let facts = manifest.prepare_loaf_publication_facts(&encoded, Some(sidecar), None, None, native)?;
     fs::write(directory.join("indexed.incnlib"), &encoded)?;
-    fs::write(directory.join("indexed.rustabi"), bytes)?;
     fs::write(directory.join("indexed.incnfacts"), facts.receipt)?;
     fs::write(directory.join("indexed.incnrecords"), facts.records)?;
     Ok(LoafIndex::deferred([(
@@ -622,18 +664,19 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
         assert_eq!(row.references, selected.references);
     }
 
-    let cache = RustAbiCache::decode_owned(encode_native_facts(&facts)?)?;
+    let cache = RustAbiCache::from_facts("provider_native", &facts)?;
     for path in ["provider_native::symbol", "provider_native::compile_time_helper"] {
-        if let Some(selected) = cache.get_with_origin(path)? {
-            assert_eq!(
-                selected.item.visibility,
-                incan_lang::interop::RustVisibility::Restricted
-            );
-            assert!(
-                selected.declaration.is_none(),
-                "visibility fence {path} grants declaration access"
-            );
-        }
+        let selected = cache
+            .get_with_origin(path, &NoAdmittedSets)?
+            .ok_or_else(|| format!("the private item {path} is not in the cache, so its fence is not checked"))?;
+        assert_eq!(
+            selected.item.visibility,
+            incan_lang::interop::RustVisibility::Restricted
+        );
+        assert!(
+            selected.declaration.is_none(),
+            "visibility fence {path} grants declaration access"
+        );
     }
     Ok(())
 }

@@ -185,7 +185,7 @@ pub(crate) fn appended(
 mod tests {
     use super::{Arc, CollectionEvalContext, CompilationSession, ConftestCensus};
     use crate::test_unit::TestDraft;
-    use incan_driver::unit::{UNIT_DESCRIPTION_SCHEMA, UnitDescription};
+    use incan_driver::unit::UnitDescription;
     use std::fs;
 
     /// One draft keeps its test and conftest observations while later reads see their edits.
@@ -199,24 +199,17 @@ mod tests {
         let first = tests.join("test_first.incn");
         let second = tests.join("test_second.incn");
         fs::write(&first, "def test_first() -> None:\n    pass\n")?;
-        let unit: UnitDescription = serde_json::from_value(serde_json::json!({
-            "schema": UNIT_DESCRIPTION_SCHEMA,
-            "source": first,
-            "project_root": project.path(),
-            "source_root": tests,
-            "package": "fixture_census",
-            "version": "0.1.0",
-            "profile": "debug",
-            "declared_features": [],
-            "active_features": [],
-            "loaves": [],
-            "rust_crates": [],
-            "contract_models": [],
-            "c_headers": [],
-            "externs": [],
-            "search": [],
-            "rust_abi": [],
-        }))?;
+        let record = internal_models_native::UnitRecord {
+            kind: "program".into(),
+            source: first.to_string_lossy().into_owned(),
+            project_root: project.path().to_string_lossy().into_owned(),
+            source_root: tests.to_string_lossy().into_owned(),
+            package: "fixture_census".into(),
+            version: "0.1.0".into(),
+            profile: "debug".into(),
+            ..Default::default()
+        };
+        let unit = UnitDescription::from_record(record, &project.path().join("main.unit"))?;
         let session = CompilationSession::for_formatting(&unit)?;
         let context = CollectionEvalContext::default();
         let mut census = ConftestCensus::default();

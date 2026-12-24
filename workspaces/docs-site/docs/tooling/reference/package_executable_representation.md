@@ -1,6 +1,8 @@
 # Library artifact sets
 
-A library build publishes `lib<crate>.rlib` (the package name with `-` replaced by `_`), `<package>.incnlib`, `<package>.incnbody` and `<package>.native.json`. When produced, `<package>.rustabi` and, for a library with a vocabulary desugarer, `vocab-worker` join the set. `<package>.incngraph` joins it only for a build with [`--codegraph`](cli_reference.md#oven-build); a library build without the flag removes an earlier one. The artifacts of one set come from one library build.
+A library build publishes `lib<crate>.rlib` (the package name with `-` replaced by `_`), `<package>.incnlib`, `<package>.incnbody`, `<package>.native.json`, and the library's compiler records, `<package>.incnrecords`, with their receipt, `<package>.incnfacts`. The records hold the library's declarations, its Rust declarations among them. `<package>.incnchecked` joins the set when the library has checked bodies, `<package>.authority.json` when it has a host authority catalog, and `vocab-worker` for a library with a vocabulary desugarer. `<package>.incngraph` joins it only for a build with [`--codegraph`](cli_reference.md#oven-build); a library build without the flag removes an earlier one. The artifacts of one set come from one library build.
+
+A Rust crate built for a graph publishes its Rust declarations beside its graph as `<crate>.incngraph.25.incnlib`, `<crate>.incngraph.25.incnrecords` and `<crate>.incngraph.25.incnfacts`, where 25 is the layout of the toolchain's Rust facts; a toolchain reads only sets of its own layout.
 
 A source file named `lib.incn` selects a library build. Active path dependency artifacts reside under `<consumer>/target/incan/loaves/<package>/<profile>/`. Standard-package artifacts reside under `<home>/toolchains/0.6.0-dev.16/loaves/<package>/<profile>/`.
 

@@ -13,7 +13,7 @@ from std.hash import sha256
 from rust::std::str import from_utf8
 from manifest_errors import NO_SDK_SELECTION, IntakeError, IntakeErrorKind
 from loaf_identity import LOAVES_PUB_REGISTRY_ID, STANDARD_SCOPE, crate_name, validate_project_identity, validate_registry_identity
-from standard_manifest import is_standard_manifest
+from standard_manifest import is_standard_manifest, standard_tree_hint
 from toolchain_access import BUILD_SEPARATOR, ToolchainAccess, access_keys, read_access
 from pub::incan_platform.trace import Operation
 from jec import begin, record, text_size
@@ -184,9 +184,13 @@ def intent_from_document(
     allowed(project, list(PROJECT_KEYS), manifest, ["project"])?
     name = required(project, "name", manifest, ["project", "name"])?
     scoped_standard = name.starts_with(STANDARD_SCOPE + "/")
-    validate_project_identity(name, scoped_standard and (standard or is_standard_manifest(manifest))).map_err(
-        (error) => refusal(manifest, ["project", "name"], IntakeErrorKind.Invalid, error),
-    )?
+    granted = scoped_standard and (standard or is_standard_manifest(manifest))
+    if let Err(error) = validate_project_identity(name, granted):
+        if scoped_standard and not granted:
+            # The refusal stays the route for a standard Loaf outside the selected tree; it says how to select it.
+            hinted = f"{error}; {standard_tree_hint(manifest)}"
+            return Err(refusal(manifest, ["project", "name"], IntakeErrorKind.Invalid, hinted))
+        return Err(refusal(manifest, ["project", "name"], IntakeErrorKind.Invalid, error))
     version = required(project, "version", manifest, ["project", "version"])?
     if "requires-incan" in project:
         requirement(project["requires-incan"], manifest, ["project", "requires-incan"])?

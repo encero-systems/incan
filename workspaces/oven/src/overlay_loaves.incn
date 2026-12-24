@@ -14,6 +14,7 @@ from error_text import json_result
 from intake import ManifestReader
 from toolchain import Toolchain
 from unit import describe
+from project_library import checked_purpose
 from unit_compiler import crate_name, run_compiler, write_unit
 from unit_rust import prepare_native, toolchain_for
 
@@ -39,14 +40,14 @@ pub def loaf_signature(document: Path, profile: str, module: str, name: str) -> 
 
 def editor_loaf_read(document: Path, profile: str, selection: list[str]) -> Result[JsonValue, str]:
     """Prepare the unit's dependency selection and ask the driver for the requested editor facts."""
-    unit = describe(document, profile, FeatureRequest(), ManifestReader())?
+    unit = describe(document, profile, FeatureRequest(), ManifestReader(), purpose=checked_purpose(document))?
     toolchain = toolchain_for(unit)?
     if not toolchain.editor_document:
         return Err("the selected toolchain answers no editor Loaf index")
     ready = prepare_native(unit, toolchain, true)?
     if ready.trust_stop != "":
         return Err(ready.trust_stop)
-    description = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
+    description = write_unit(ready, crate_name(ready), compiler=Some(toolchain))?
     if len(selection) == 0:
         return read_answer(toolchain, document, description, Path(f"{description.0}.editor-loaves.json"), selection)
     scratch = io_result(TemporaryDirectory.try_new())?

@@ -414,3 +414,24 @@ pub(crate) const SHAPE_LENDING_TARGET_VARIANTS: &[ShapeVariant] = &[
     SHAPE_TARGET_VARIANTS[8],
     LENDING_TARGET_VARIANTS[8],
 ];
+
+/// Canonical member identity of a call that consumes its environment without a static lifetime grant.
+pub(crate) const CALL_BORROWING_CLOSURE_ONCE: &[u8] = b"\x86\xa2\x8b\x84\xf6\x86";
+/// Keep the latest earlier target descriptions while adding the call-scoped consuming invocation.
+pub(crate) const BORROWING_ONCE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    SHAPE_TARGET_VARIANTS[0],
+    SHAPE_TARGET_VARIANTS[1],
+    SHAPE_TARGET_VARIANTS[2],
+    SHAPE_TARGET_VARIANTS[3],
+    SHAPE_TARGET_VARIANTS[4],
+    SHAPE_TARGET_VARIANTS[5],
+    SHAPE_TARGET_VARIANTS[6],
+    SHAPE_TARGET_VARIANTS[7],
+    SHAPE_TARGET_VARIANTS[8],
+    LENDING_TARGET_VARIANTS[8],
+    variant(
+        CALL_BORROWING_CLOSURE_ONCE,
+        "CallBorrowingClosureOnce",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
+    ),
+];

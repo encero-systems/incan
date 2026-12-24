@@ -1,25 +1,31 @@
 """
-The unit description (`incan.unit/1`, DD-0008): everything the compiler knows about one unit, as Oven describes it.
-The compiler reads no manifest; it reads this. Its fields are the compiler's `incan_driver::unit::UnitDescription`.
+The unit description (DD-0008): everything the compiler knows about one unit, as Oven describes it. The compiler reads
+no manifest; it reads this. `record()` builds the typed unit record (`incan.compiler-unit/4`) the compiler decodes.
 """
 
 from request_environment import get_or
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
+from project_files import MANIFEST_NAME, discover_project_file, project_file
 from std.fs.locking import FileLock
-from std.json import JsonValue
+from pub::internal_models.unit_document import (
+    UnitCoverageRecord, UnitLoafRecord, UnitRecord, encode_unit_document, unit_document_text,
+)
 from bakery_records import FactFile
 from clove_units import CloveUnit, clove_unit
 from c_interop import LinkedArchive, linked_archives
 from c_interop_target import CAbiTargetSelection, select_interop_target, selected_abi_clang
 from features import ActiveGraph, FeatureRequest, resolve_features
 from frozen_inputs import observation as frozen_observation
+from git_store import GitStore
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import LocalIntake, LocalProject, ManifestReader, intake, source_root_of
 from rust_manifest import RustFacet
 from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalFacet, root_purpose
+from rust::std::io import Write, stdout
 from rust::std::rc import Rc
+from rust::std::string import String as RustString
 from compiler_rust_witnesses import RustWitnessValues
 from observation import PassReads, SourceReading
 from preparation_evidence import PreparationEvidence
@@ -32,12 +38,6 @@ from pub::incan_platform.path_components import names_current_directory
 from jec import begin, record
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
-
-pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
-pub const GRAPH_RUST_RECORDS: str = "graph_rust_demand"
-pub const SEED_RUST_WITNESSES: str = "graph_rust_witnesses"
-pub const SEED_GRAPH_RUST_RECORDS: str = "graph_rust_records"
-pub const STANDALONE_SCRIPT: str = "standalone_script"
 
 
 pub model UnitLoaf:
@@ -56,6 +56,9 @@ pub model UnitLoaf:
     pub source_root: Option[str] = None
     # The selected package's registry authority for Oven's checked-reader receipts.
     pub registry_id: Option[str] = None
+    # Whether its source is a copy Oven admitted from a local directory: an edit there reaches the unit only through
+    # `oven update`.
+    pub admitted_copy: bool = false
 
     pub def is_dependency(self) -> bool:
         """Identify a project-authored dependency rather than a standard provider or compiler facade."""
@@ -69,15 +72,17 @@ pub model UnitLoaf:
         """Locate the closure under the publisher's artifact stem."""
         return Path(self.dir).joinpath(f"{artifact_stem(self.name)}.native.json")
 
-    pub def to_json(self) -> JsonValue:
-        """The Loaf as the description spells it."""
-        mut fields = {"key": JsonValue.string(self.key), "name": JsonValue.string(self.name), "dir": JsonValue.string(
-            self.dir,
-        ), "standard": JsonValue.bool(self.standard)}
-        fields["toolchain_provided"] = JsonValue.bool(self.toolchain_provided)
-        if let Some(root) = self.source_root:
-            fields["source_root"] = JsonValue.string(root)
-        return JsonValue.object(fields)
+    pub def record(self) -> UnitLoafRecord:
+        """The Loaf as the description holds it."""
+        return UnitLoafRecord(
+            key=self.key,
+            name=self.name,
+            dir=self.dir,
+            standard=self.standard,
+            toolchain_provided=self.toolchain_provided,
+            source_root=self.source_root,
+            admitted_copy=self.admitted_copy,
+        )
 
 
 pub enum CheckedProductRefusal:
@@ -210,6 +215,9 @@ pub model UnitDescription:
     pub rust_public_records: bool = false
     # An Incan facade can also be imported as Rust. Its artifact is selected after module collection.
     pub rust_fact_facades: list[NativeCrate] = []
+    # The further libraries the resolved graph links beyond `externs`: each local unit built for it and each registry
+    # entry selected for it. Oven finds the sets a selected set forwards to here; it is never serialized.
+    pub linked_crates: list[NativeCrate] = []
     # Oven retains the selected graph in memory; it is not part of the compiler's unit description.
     pub facets: list[LocalFacet] = []
     # The active features only `incan test --feature NAME` adds: testing features that `std.testing.feature(NAME)`
@@ -245,57 +253,75 @@ pub model UnitDescription:
                 return Ok(captured[path.0].text)
         return io_result(path.read_text("utf-8", "strict"))
 
-    pub def to_json(self, typed: bool = true) -> JsonValue:
-        """Project the typed description or the seed compiler's JSON bootstrap fields."""
-        mut fields = {"schema": JsonValue.string(UNIT_DESCRIPTION_SCHEMA), "source": JsonValue.string(self.source), "kind": JsonValue.string(
-            self.kind,
-        ), "program_entries": texts(self.program_entries), "project_root": JsonValue.string(self.project_root), "source_root": JsonValue.string(
-            self.source_root,
-        ), "package": JsonValue.string(self.package), "version": JsonValue.string(self.version), "profile": JsonValue.string(
-            self.profile,
-        ), "declared_features": texts(self.declared_features), "active_features": texts(self.active_features), "loaves": JsonValue.array(
-            [loaf.to_json() for loaf in self.loaves],
-        ), "rust_crates": texts(self.rust_crates), "contract_models": texts(self.contract_models), "c_headers": texts(
-            self.c_headers,
-        ), "vocab": optional_text(self.vocab), "vocab_entry": optional_text(self.vocab_entry), "vocabulary": JsonValue.bool(
-            self.vocabulary,
-        ), "vocab_admissions": texts(self.vocab_admissions), "vocab_policy": JsonValue.string(self.vocab_policy), "vocab_desugarer": JsonValue.bool(
-            self.vocab_desugarer,
-        ), "covered_by": string_map(self.covered_by), "not_prepared_loaves": texts(self.not_prepared_loaves), "trust_stop": JsonValue.string(
-            self.trust_stop,
-        ), "externs": JsonValue.array([item.to_json() for item in self.externs]), "search": texts(self.search), "search_index": optional_text(
-            self.search_index,
-        ), "rust_abi": texts(self.rust_abi)}
-        if let Some(registry) = self.registry_id:
-            fields["registry_id"] = JsonValue.string(registry)
-        if self.standalone_script and typed:
-            fields[STANDALONE_SCRIPT] = JsonValue.bool(true)
-        if len(self.cloves) > 0:
-            fields["cloves"] = JsonValue.array([clove.to_json() for clove in self.cloves])
-        if let Some(target) = self.c_abi_target:
-            fields["c_abi_target"] = target.to_json()
-        if len(self.unadmitted_rust) > 0:
-            fields["rust_admission_refusals"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
-        if self.graph_rust_cache != "":
-            field = match typed:
-                true => GRAPH_RUST_RECORDS
-                false => SEED_GRAPH_RUST_RECORDS
-            fields[field] = JsonValue.string(self.graph_rust_cache)
-        if len(self.test_batch) > 0:
-            fields["test_batch"] = texts(self.test_batch)
-        if let Some(library) = self.project_library:
-            fields["project_library"] = JsonValue.string(library)
-        if len(self.excluded_sources) > 0:
-            fields["excluded_sources"] = texts(self.excluded_sources)
-        if self.program_checks:
-            fields["program_checks"] = JsonValue.bool(true)
-        if self.toolchain_access.declared():
-            fields["toolchain_access"] = self.toolchain_access.to_json()
-        if let Some(context) = self.checked_context:
-            fields["checked_context"] = JsonValue.string(context)
-        if let Some(products) = self.checked_products:
-            fields["checked_products"] = JsonValue.string(products)
-        return JsonValue.object(fields)
+    pub def text(self) -> Result[str, str]:
+        """The unit record as COMIC text, which `oven describe-unit` prints and the compiler also reads."""
+        return unit_document_text(encode_unit_document(self.record())?)
+
+    pub def print_text(self) -> Result[None, str]:
+        """
+        Write the unit record's COMIC text to standard output exactly as printed: it ends in its own newline, and the
+        compiler's reader takes only that canonical text, so no byte is added.
+        """
+        text = self.text()?
+        mut out = stdout()
+        match out.write_all(RustString.from(text).into_bytes()):
+            Ok(_) => return Ok(None)
+            Err(error) => return Err(f"cannot write the unit description: {error}")
+
+    pub def record(self) -> UnitRecord:
+        """The typed unit record the compiler reads; request-local and Oven-only fields stay out of it."""
+        c_abi_target = match self.c_abi_target:
+            Some(target) => Some(target.record())
+            None => None
+        graph_rust_demand = match self.graph_rust_cache:
+            "" => None
+            cache => Some(cache)
+        return UnitRecord(
+            kind=self.kind,
+            source=self.source,
+            program_entries=self.program_entries,
+            test_batch=self.test_batch,
+            project_library=self.project_library,
+            excluded_sources=self.excluded_sources,
+            program_checks=self.program_checks,
+            project_root=self.project_root,
+            source_root=self.source_root,
+            package=self.package,
+            standalone_script=self.standalone_script,
+            registry_id=self.registry_id,
+            version=self.version,
+            profile=self.profile,
+            checked_context=self.checked_context,
+            checked_products=self.checked_products,
+            declared_features=self.declared_features,
+            active_features=self.active_features,
+            loaves=[loaf.record() for loaf in self.loaves],
+            rust_crates=self.rust_crates,
+            contract_models=self.contract_models,
+            c_headers=self.c_headers,
+            cloves=[clove.record() for clove in self.cloves],
+            c_abi_target=c_abi_target,
+            vocab=self.vocab,
+            vocab_entry=self.vocab_entry,
+            vocabulary=self.vocabulary,
+            vocab_admissions=self.vocab_admissions,
+            vocab_policy=self.vocab_policy,
+            vocab_desugarer=self.vocab_desugarer,
+            covered_by=[
+                UnitCoverageRecord(loaf=name, authority=self.covered_by[name]) for name in sorted(
+                    [name for name in self.covered_by.keys()],
+                )
+            ],
+            not_prepared_loaves=self.not_prepared_loaves,
+            rust_admission_refusals=[item.record() for item in self.unadmitted_rust],
+            trust_stop=self.trust_stop,
+            externs=[item.record() for item in self.externs],
+            search=self.search,
+            search_index=self.search_index,
+            rust_abi=self.rust_abi,
+            graph_rust_demand=graph_rust_demand,
+            toolchain_access=self.toolchain_access.record(),
+        )
 
 
 pub def dependency_source_roots(unit: UnitDescription) -> list[Tuple[str, str]]:
@@ -308,26 +334,6 @@ pub def dependency_source_roots(unit: UnitDescription) -> list[Tuple[str, str]]:
                 roots.append((loaf.name, root))
                 seen.append(root)
     return roots
-
-
-def texts(items: list[str]) -> JsonValue:
-    """A JSON array of strings."""
-    return JsonValue.array([JsonValue.string(item) for item in items])
-
-
-def string_map(items: Dict[str, str]) -> JsonValue:
-    """A JSON object whose stable keys name Loaves and whose values name their trust evidence."""
-    mut result: Dict[str, JsonValue] = {}
-    for name in sorted([name for name in items.keys()]):
-        result[name] = JsonValue.string(items[name])
-    return JsonValue.object(result)
-
-
-def optional_text(value: Option[str]) -> JsonValue:
-    """Encode an absent descriptor path as null."""
-    match value:
-        Some(path) => return JsonValue.string(path)
-        None => return JsonValue.null()
 
 
 pub def project_root_of(source: Path) -> Option[Path]:
@@ -346,19 +352,42 @@ pub def project_root_of(source: Path) -> Option[Path]:
     return None
 
 
+pub def command_project(operand: Path, report_retired: bool = false) -> Result[Option[Path], str]:
+    """Select a file or directory operand's project, inspecting each missed manifest before moving up."""
+    if operand.is_dir():
+        return owning_project(operand.joinpath(MANIFEST_NAME), report_retired, list_misses=true)
+    return owning_project(operand, report_retired, list_misses=true)
+
+
 pub def discovered_project(source: Path) -> Result[Option[Path], str]:
+    """Select a source's project with exact spelling, refusing a retired manifest at its point of discovery."""
+    return owning_project(source, report_retired=true, list_misses=false)
+
+
+def owning_project(
+    source: Path, report_retired: bool, list_misses: bool,
+) -> Result[Option[Path], str]:
     """
-    The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml`. A file
-    in a virtual workspace's tree that lies in none of its members belongs to none (`stands_alone`).
+    The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml` when
+    `report_retired` asks for it, else stopping there with none. A file in a virtual workspace's tree that lies in
+    none of its members belongs to none (`stands_alone`). With `list_misses`, a command operand's directory that has
+    no `loaf.toml` is inspected for one named in another case before its parent is considered; internal source
+    selection runs after the command admitted its project and probes the exact name only.
     """
-    for manifest in manifest_candidates(source):
-        if manifest.is_file():
-            if stands_alone(source, manifest.parent()):
+    candidates = manifest_candidates(source)
+    for manifest in candidates:
+        directory = manifest.parent()
+        present = match list_misses:
+            true => discover_project_file(manifest)?
+            false => project_file(manifest)?
+        if present:
+            if stands_alone(source, directory):
                 return Ok(None)
-            return Ok(Some(manifest.parent()))
-        match retired_refusal(manifest.parent()):
-            Some(reason) => return Err(reason)
-            None => pass
+            return Ok(Some(directory))
+        if let Some(reason) = retired_refusal(directory):
+            if report_retired:
+                return Err(reason)
+            return Ok(None)
     return Ok(None)
 
 
@@ -392,13 +421,13 @@ pub def manifest_candidates(source: Path) -> list[Path]:
         Ok(absolute) => directory = absolute.parent()
         Err(_) => pass
     while true:
-        candidates.append(directory.joinpath("loaf.toml"))
+        candidates.append(directory.joinpath(MANIFEST_NAME))
         parent = directory.parent()
         if parent.0 == directory.0:
             return candidates
         if names_current_directory(parent.0):
             if not names_current_directory(directory.0) and not directory.0.startswith("/"):
-                candidates.append(Path("./loaf.toml"))
+                candidates.append(Path(".").joinpath(MANIFEST_NAME))
             return candidates
         directory = parent
     return candidates
@@ -661,7 +690,7 @@ def authored_dependency(
     directory = dependency_artifact_dir(artifact_root, name, profile)
     return Ok(Some(UnitLoaf(
         key=alias, name=name, dir=directory.0, standard=false, source_root=Some(root),
-        registry_id=project.intent.registry_id,
+        registry_id=project.intent.registry_id, admitted_copy=GitStore.admitted_copy(root)?,
     )))
 
 

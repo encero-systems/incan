@@ -16,6 +16,7 @@ from pub::internal_models.namespace_references import (
     namespace_reference_filename,
 )
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, encode_record_key
+from pub::internal_models.executable_items import EXECUTABLE_ITEM_FAMILY
 from pub::incan_mir_plan import LoweringEvent
 from pub::internal_models.namespace_order import NamespaceOrder, decode_namespace_order
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE, NAMESPACE_IDENTITY_PROFILE
@@ -76,7 +77,13 @@ pub model SelectedBodyRecord:
     pub identity: str
     pub local: bytes
     pub final: bytes
+    # The semantic roots of the local and final records: the contexts of the keys they were selected or produced by.
+    pub local_root: str
+    pub final_root: str
     pub body_ir: bytes
+    # The body item the frame names, read from the same snapshot so the owner's page carries it; empty for an inline
+    # body.
+    pub body_item: bytes = b""
     pub semantic_root: str = ""
     pub project_declaration_spans: list[RecordKey] = []
     pub authority: SelectedBodyAuthority = SelectedBodyAuthority()
@@ -307,7 +314,7 @@ pub def select_body_values(
 pub def select_body_inventory(selected: Snapshot, profile: str) -> Result[list[SelectedBodyRecord], str]:
     """Select complete checker pairs with final Body IR while invalidated owners stay on fresh production."""
     locals, finals, bodies = reusable_checker_records(selected, profile, None)?
-    return paired_records(locals, finals, bodies, profile)
+    return paired_records(locals, finals, bodies, profile, snapshot=Some(selected))
 
 
 pub def select_body_inventory_except(
@@ -328,7 +335,7 @@ pub def select_body_inventory_except(
     locals, finals, bodies = reusable_checker_records(
         selected, profile, slots, cutoff=cutoff, invalid_frames=invalid_frames,
     )?
-    return paired_records(locals, finals, bodies, profile, mint_body_ir)
+    return paired_records(locals, finals, bodies, profile, mint_body_ir, snapshot=Some(selected))
 
 
 pub def select_body_inventory_of(
@@ -341,7 +348,7 @@ pub def select_body_inventory_of(
     """Select the complete owners of this project origin that `owners` names, validating no other owner's records."""
     slots = Some(OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(owners)))
     locals, finals, bodies = reusable_checker_records(selected, profile, slots)?
-    return paired_records(locals, finals, bodies, profile, mint_body_ir)
+    return paired_records(locals, finals, bodies, profile, mint_body_ir, snapshot=Some(selected))
 
 
 pub def select_checking_pairs(selected: Snapshot, profile: str, origin: str,
@@ -359,8 +366,12 @@ def paired_records(
     bodies: list[ReusableRecord],
     profile: str,
     allow_checking_pair: bool = false,
+    snapshot: Option[Snapshot] = None,
 ) -> Result[list[SelectedBodyRecord], str]:
-    """Join each admitted local value to its exact final value and the selected executable frame, when requested."""
+    """
+    Join each admitted local value to its exact final value and the selected executable frame, when requested. A frame
+    that names its body item gets the item from `snapshot`, the view the frame was selected from.
+    """
     final_positions = owner_positions(finals)?
     body_positions = owner_positions(bodies)?
     mut selected_records: list[SelectedBodyRecord] = []
@@ -369,11 +380,14 @@ def paired_records(
         if owner not in final_positions:
             continue
         mut frame = b""
+        mut body_item = b""
         mut semantic_root = ""
         mut spans: list[RecordKey] = []
         if owner in body_positions:
             body: Borrowed[ReusableRecord] = bodies[body_positions[owner]]
             frame = read_body_frame(body.key, profile, body.value)?
+            if let Some(view) = snapshot:
+                body_item = staged_body_item(view, body.receipt)?
             semantic_root = body.key.context
             for witness in body.receipt.witnesses:
                 if let ReadWitness.Found(prior, _) = witness:
@@ -407,11 +421,30 @@ def paired_records(
             if len(source_modules) == 1:
                 for module in source_modules:
                     authority.module = module
+            settled: Borrowed[ReusableRecord] = finals[final_positions[owner]]
             selected_records.append(SelectedBodyRecord(identity=local.key.identity, local=local.value,
-                final=finals[final_positions[owner]].value, body_ir=frame, semantic_root=semantic_root,
+                final=settled.value, local_root=local.key.context, final_root=settled.key.context,
+                body_ir=frame, body_item=body_item, semantic_root=semantic_root,
                 project_declaration_spans=spans,
                 authority=authority))
     return Ok(selected_records)
+
+
+def staged_body_item(selected: Snapshot, receipt: Borrowed[ReadReceipt]) -> Result[bytes, str]:
+    """
+    The body item an owner frame read when it was published, from the view it was selected from, so the owner's page
+    carries it and its reader asks for nothing; empty when the frame read none or the view no longer holds it.
+    """
+    for witness in receipt.witnesses:
+        if let ReadWitness.Found(found, _) = witness:
+            if found.request.key.family == EXECUTABLE_ITEM_FAMILY:
+                match store_result(get(selected, encode_record_key(found.request.key)?))?:
+                    Some(item) =>
+                        if hexlify(sha256.digest(item)) == found.request.key.facet:
+                            return Ok(item)
+                    None => pass
+                return Ok(b"")
+    return Ok(b"")
 
 
 pub def encode_body_inventory(records: list[SelectedBodyRecord]) -> Result[list[SelectedBodyPage], str]:
@@ -425,7 +458,10 @@ pub def encode_body_inventory(records: list[SelectedBodyRecord]) -> Result[list[
             )?
         else:
             value = encode_graph_body_values(
-                [GraphBodyValue(identity=record.identity, local=record.local, final=record.final, body_ir=record.body_ir)],
+                [GraphBodyValue(
+                    identity=record.identity, local=record.local, final=record.final, body_ir=record.body_ir,
+                    item=record.body_item,
+                )],
             ).map_err((error) => f"selected body page refused: {error:?}")?
         pages.append(SelectedBodyPage(key=hexlify(sha256.digest(record.identity.encode("utf-8"))), value=value))
     return Ok(pages)

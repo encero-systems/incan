@@ -53,6 +53,7 @@ mod manifest_callables;
 mod manifest_exports;
 mod manifest_types;
 mod module_imports;
+mod package_owner_layouts;
 mod pub_library_symbols;
 mod public_modules;
 mod record_members;
@@ -166,6 +167,8 @@ mod foreign_parent_tests;
 pub(in crate::typechecker) mod lazy_layout_tests;
 #[cfg(test)]
 mod nominal_origin_tests;
+#[cfg(test)]
+mod package_path_tests;
 #[cfg(test)]
 mod rust_reexport_chain_tests;
 #[cfg(test)]

@@ -18,7 +18,7 @@ pub model SupportClosure:
     pub live_manifests: dict[str, str]
 
 
-pub def support_paths(repo: Path, seed: str, shipped_platform: Option[Path]) -> Result[SupportClosure, str]:
+pub def support_paths(repo: Path, seed: str, platform: Path) -> Result[SupportClosure, str]:
     """Read each reachable manifest once and return the paths to archive from that source tree."""
     oven = str(OVEN)
     mut seen: set[str] = {oven}
@@ -27,11 +27,11 @@ pub def support_paths(repo: Path, seed: str, shipped_platform: Option[Path]) -> 
     mut manifests: dict[str, str] = {}
     while len(pending) > 0:
         project = pending.pop()
-        installed = project == PLATFORM and shipped_platform is not None
+        installed = project == PLATFORM
         if project != OVEN and not installed:
             paths.append(project)
         manifest = project + "/loaf.toml"
-        source = support_manifest(repo, seed, project, manifest, shipped_platform)?
+        source = support_manifest(repo, seed, project, manifest, platform)?
         if seed == "" and not installed:
             manifests[manifest] = source
         for path in local_dependencies(source).map_err((error) => f"{manifest}: {error}")?:
@@ -43,12 +43,11 @@ pub def support_paths(repo: Path, seed: str, shipped_platform: Option[Path]) -> 
 
 
 def support_manifest(
-    repo: Path, seed: str, project: str, name: str, shipped_platform: Option[Path],
+    repo: Path, seed: str, project: str, name: str, platform: Path,
 ) -> Result[str, str]:
-    """Read the binding manifest from the exact selected source placement."""
+    """Read the binding manifest from the exact selected source placement: Platform's is the installation's."""
     if project == PLATFORM:
-        if let Some(platform) = shipped_platform:
-            return read_manifest(platform.joinpath("loaf.toml"))
+        return read_manifest(platform.joinpath("loaf.toml"))
     if seed == "":
         return read_manifest(repo.joinpath(name))
     return command_text("git", ["-C", repo.0, "show", f"{seed}:{name}"])

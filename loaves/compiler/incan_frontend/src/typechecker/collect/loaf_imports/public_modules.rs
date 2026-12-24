@@ -7,7 +7,11 @@ use super::{
     checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
     partial_export_from_api, resolved_type_from_manifest_type_ref,
 };
+use super::{ImportItem, LoafImport, errors};
+use crate::library_manifest::PackageInternalExports;
+use crate::library_manifest::package_internal::PROGRAM_ENTRIES_SCHEMA_VERSION;
 use crate::symbols::CapabilityInfo;
+use incan_lang::lang::conventions::ENTRYPOINT_NAME;
 use incan_semantics_core::authority::ScopeValueKind;
 
 impl TypeChecker {
@@ -494,6 +498,68 @@ impl TypeChecker {
         let remapping = self.public_library_canonical_type_remapping(library);
         self.register_pub_library_declarations(library, &remapping);
         remapping.with_spelling(self.pub_library_declaration_scope(library, manifest, owner_module_path))
+    }
+
+    /// Bind a program's own entry `main` from its project library's package-internal section (DD-0007), and return
+    /// whether `import` was that import. It is only when the unit is a program of the library's package, the checked
+    /// module is its entry, the import names that same module and the one item is `main`; every other import, and
+    /// every other unit's import of the same name, takes the ordinary route, which refuses a `main` without `pub`.
+    ///
+    /// A section that lists program entries but none for this module means the module has no `main`: nothing is
+    /// bound, and the program is refused as one without an entry. A library built before it listed program entries
+    /// is refused with the advice to rebuild it.
+    pub(in crate::typechecker::collect) fn collect_program_entry_import(
+        &mut self,
+        import: &LoafImport,
+        items: &[ImportItem],
+        span: Span,
+    ) -> bool {
+        let library = import.key.as_str();
+        let module_path = import.module.as_slice();
+        let [item] = items else {
+            return false;
+        };
+        if item.name != ENTRYPOINT_NAME
+            || self.program_entry_module.as_deref() != Some(module_path)
+            || !PackageInternalExports::opened_by(self.project_library.as_deref(), library)
+        {
+            return false;
+        }
+        let Some(manifest) = self.loaf_manifest_or_refuse(library, span) else {
+            return true;
+        };
+        let section = manifest
+            .package_internal
+            .as_ref()
+            .filter(|section| section.schema_version >= PROGRAM_ENTRIES_SCHEMA_VERSION);
+        let Some(section) = section else {
+            self.errors.push(errors::project_library_lists_no_program_entries(
+                library,
+                module_path,
+                span,
+            ));
+            return true;
+        };
+        let Some(entry) = section.program_entry(module_path) else {
+            return true;
+        };
+        let kind = SymbolKind::Function(
+            self.function_info_from_manifest(&crate::api_metadata::function_export_from_api(&entry.function)),
+        );
+        let mut binding_path = self.loaf_binding_root(library);
+        binding_path.extend(module_path.iter().cloned());
+        binding_path.push(item.name.clone());
+        let member = PublicModuleMember {
+            kind,
+            canonical: entry.identity.hydrate(),
+            source_module_path: module_path.to_vec(),
+            source_name: item.name.clone(),
+            type_alias: None,
+            partial_projection: None,
+        };
+        let local_name = Self::import_item_local_name(item);
+        self.define_pub_module_import_symbol(library, local_name, binding_path, member, span);
+        true
     }
 
     /// Define one declaration imported through a derived public module namespace, retaining provider identity for

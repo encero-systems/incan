@@ -586,25 +586,18 @@ mod plan_record_option_tests {
     use super::{UnitDescription, dependencies};
 
     /// A program unit with no inputs beyond its options.
-    fn probe_unit(root: &std::path::Path) -> Result<UnitDescription, serde_json::Error> {
-        serde_json::from_value(serde_json::json!({
-            "schema": "incan.unit/1",
-            "source": root.join("main.incn"),
-            "project_root": root,
-            "source_root": root,
-            "package": "selection_probe",
-            "version": "0.1.0",
-            "profile": "debug",
-            "declared_features": [],
-            "active_features": [],
-            "loaves": [],
-            "rust_crates": [],
-            "contract_models": [],
-            "c_headers": [],
-            "externs": [],
-            "search": [],
-            "rust_abi": [],
-        }))
+    fn probe_unit(root: &std::path::Path) -> Result<UnitDescription, incan_driver::error::CliError> {
+        let record = internal_models_native::UnitRecord {
+            kind: "program".into(),
+            source: root.join("main.incn").to_string_lossy().into_owned(),
+            project_root: root.to_string_lossy().into_owned(),
+            source_root: root.to_string_lossy().into_owned(),
+            package: "selection_probe".into(),
+            version: "0.1.0".into(),
+            profile: "debug".into(),
+            ..Default::default()
+        };
+        UnitDescription::from_record(record, &root.join("main.unit"))
     }
 
     /// The independent digest is a single canonical capability option on a native report and products request.

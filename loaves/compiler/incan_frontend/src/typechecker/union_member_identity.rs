@@ -67,6 +67,36 @@ fn identity_module_path(identity: &CanonicalSymbolId) -> Option<Vec<String>> {
 }
 
 impl TypeChecker {
+    /// Decimal formats share one erased native carrier. Refuse an anonymous union that would lose their member
+    /// identity instead of silently assigning both formats the same tag; a named enum retains explicit variants.
+    pub(super) fn refuse_ambiguous_decimal_union(&mut self, ty: &ResolvedType, span: crate::ast::Span) {
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            match ty {
+                ResolvedType::Generic(name, args) => {
+                    if name == UNION_TYPE_NAME && decimal_identity_collision(args) {
+                        self.errors.push(crate::diagnostics::CompileError::type_error(
+                            "An anonymous union cannot distinguish multiple decimal precision/scale formats".to_owned(), span,
+                        ).with_hint("Use one decimal format, or a named enum with a separate variant for each decimal format."));
+                    }
+                    pending.extend(args);
+                }
+                ResolvedType::Tuple(items) => pending.extend(items),
+                ResolvedType::Function(parameters, result) => {
+                    pending.extend(parameters.iter().map(|parameter| &parameter.ty));
+                    pending.push(result);
+                }
+                ResolvedType::Ref(inner)
+                | ResolvedType::RefMut(inner)
+                | ResolvedType::TypeToken(inner)
+                | ResolvedType::FrozenList(inner)
+                | ResolvedType::FrozenSet(inner) => pending.push(inner),
+                ResolvedType::FrozenDict(key, value) => pending.extend([key.as_ref(), value.as_ref()]),
+                _ => {}
+            }
+        }
+    }
+
     /// Compare two accepted source type names through their retained declaration identities. Imported aliases and
     /// provider-qualified names may agree; same-spelled declarations from different providers never do.
     pub(in crate::typechecker) fn source_type_names_same_declaration(&self, left: &str, right: &str) -> bool {
@@ -530,5 +560,94 @@ impl TypeChecker {
             .filter(|(_, alias)| alias.type_params.is_empty())
             .map(|(name, alias)| (name.clone(), alias.target.clone()))
             .collect();
+    }
+}
+
+/// Compare only members containing decimals, retaining borrowed semantic types beside one encoded shape per member.
+/// The key erases only decimal format arguments; every other semantic field remains part of its identity.
+fn decimal_identity_collision(members: &[ResolvedType]) -> bool {
+    let mut shapes = std::collections::BTreeMap::new();
+    for member in members {
+        let mut key = String::new();
+        if decimal_erased_shape(member, &mut key)
+            && let Some(previous) = shapes.insert(key, member)
+            && previous != member
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Encode one member in linear output work without copying its type tree. Writing into String cannot fail.
+fn decimal_erased_shape(ty: &ResolvedType, key: &mut String) -> bool {
+    use std::fmt::Write;
+    match ty {
+        ResolvedType::Generic(name, args) => {
+            if incan_lang::lang::types::numerics::decimal_constructor_from_str(name).is_some() {
+                key.push_str(
+                    incan_lang::lang::types::numerics::decimal_constructor_info_for(
+                        incan_lang::lang::types::numerics::DecimalTypeConstructorId::Decimal,
+                    )
+                    .canonical,
+                );
+                return true;
+            }
+            let _ = write!(key, "G{}:{name}[{}:", name.len(), args.len());
+            let mut found = false;
+            for arg in args {
+                found |= decimal_erased_shape(arg, key);
+            }
+            key.push(']');
+            found
+        }
+        ResolvedType::Tuple(items) => {
+            let _ = write!(key, "T[{}:", items.len());
+            let mut found = false;
+            for item in items {
+                found |= decimal_erased_shape(item, key);
+            }
+            key.push(']');
+            found
+        }
+        ResolvedType::Function(parameters, result) => {
+            let _ = write!(key, "F[{}:", parameters.len());
+            let mut found = false;
+            for parameter in parameters {
+                let _ = write!(
+                    key,
+                    "{:?}:{:?}:{}:{}:{}:",
+                    parameter.name,
+                    parameter.kind,
+                    parameter.has_default,
+                    parameter.is_partial_preset,
+                    parameter.is_mut
+                );
+                found |= decimal_erased_shape(&parameter.ty, key);
+            }
+            found |= decimal_erased_shape(result, key);
+            key.push(']');
+            found
+        }
+        ResolvedType::Ref(inner)
+        | ResolvedType::RefMut(inner)
+        | ResolvedType::TypeToken(inner)
+        | ResolvedType::FrozenList(inner)
+        | ResolvedType::FrozenSet(inner) => {
+            let _ = write!(key, "{:?}[", std::mem::discriminant(ty));
+            let found = decimal_erased_shape(inner, key);
+            key.push(']');
+            found
+        }
+        ResolvedType::FrozenDict(left, right) => {
+            key.push_str("FrozenDict[");
+            let found = decimal_erased_shape(left, key) | decimal_erased_shape(right, key);
+            key.push(']');
+            found
+        }
+        _ => {
+            let _ = write!(key, "{ty:?};");
+            false
+        }
     }
 }

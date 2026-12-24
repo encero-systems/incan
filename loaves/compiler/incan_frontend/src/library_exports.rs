@@ -13,7 +13,7 @@ use crate::ast::{
 };
 use crate::decorator_resolution;
 use crate::diagnostics::{CompileError, errors};
-use crate::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
+use crate::module::canonicalize_source_module_segments;
 use crate::ownership_metadata::StoredBorrows;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{
@@ -48,6 +48,7 @@ use members::{
 #[cfg(test)]
 use partials_and_defaults::checked_preset_value;
 use partials_and_defaults::{checked_param_default, checked_partial_export};
+pub(crate) use public_exports::checked_program_entry;
 #[cfg(test)]
 use public_exports::checked_projected_function_export;
 pub use public_exports::{
@@ -235,7 +236,7 @@ impl<'a> DefaultPathContext<'a> {
 /// Return the non-root source module path that should qualify provider-owned default expressions.
 fn non_root_module_path(path: Option<&[String]>) -> Option<&[String]> {
     let path = path?;
-    if matches!(path, [segment] if segment == "main" || segment == "lib") {
+    if matches!(path, [segment] if segment == "lib") {
         None
     } else {
         Some(path)

@@ -13,11 +13,14 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKin
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
 
+use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
+use crate::constructor_fields::ConstructorFields;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::{RecordedLayouts, RecordedNominalFrame};
 use crate::type_parameters::{
     UNBOUND_TYPE_PARAMETER, indexed_associated_type_arguments, instantiated_layout_types, substitute,
 };
+use internal_models_native::namespace_nominal_records::FrameCarrierRead;
 
 mod calls;
 use calls::{GenericCall, visit_nominal_calls};
@@ -38,6 +41,8 @@ pub enum NominalFrame<'a> {
         locals: Vec<IncanType>,
         result: IncanType,
         facts: Option<&'a NominalFrameFacts>,
+        /// Only demanded argument layouts are copied and closed for this exact application.
+        argument_types: Vec<IncanType>,
     },
 }
 
@@ -55,13 +60,22 @@ impl<'a> NominalFrame<'a> {
         role: CheckedBodyRole,
         arguments: &[IncanType],
         recorded: &'a RecordedLayouts,
+        constructors: &ConstructorFields<'a>,
     ) -> Result<Self, String> {
         let (locals, result) = instantiated_layout_types(body, arguments)?;
+        let facts = selected_role(recorded, body, role)?.map(|frame| frame.facts);
+        let source = facts.map_or(Self::Authored(body), |facts| Self::Projected(body, facts));
+        let mut argument_types = Vec::new();
+        source.visit_argument_types(constructors, &mut |ty| {
+            argument_types.push(substitute(ty, &body.type_parameters, arguments)?);
+            Ok(())
+        })?;
         Ok(Self::Instantiated {
             template: body,
             locals,
             result,
-            facts: selected_role(recorded, body, role)?.map(|frame| frame.facts),
+            facts,
+            argument_types,
         })
     }
 
@@ -99,6 +113,35 @@ impl<'a> NominalFrame<'a> {
             Self::Instantiated { locals, .. } => locals.len(),
         };
         (0..count).map(|index| self.local_type(index))
+    }
+
+    /// Visit declaration-owned argument types even when a data-free operand has no local of its own.
+    /// Retained frames lend the same recorded demands instead of reopening executable statements.
+    pub(crate) fn visit_argument_types(
+        &self,
+        constructors: &ConstructorFields<'a>,
+        visit: &mut impl FnMut(&IncanType) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Instantiated { argument_types, .. } => {
+                for ty in argument_types {
+                    visit(ty)?;
+                }
+                Ok(())
+            }
+            Self::Projected(_, facts) => {
+                for read in &facts.demands.carriers {
+                    if let FrameCarrierRead::Argument(ty) = read {
+                        visit(ty)?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Authored(body) => visit_carrier_reads(body, constructors, &mut |read| match read {
+                CarrierRead::Argument(ty) => visit(&ty),
+                _ => Ok(()),
+            }),
+        }
     }
 
     /// Inventory selected member identities without admitting unused protocol defaults.
@@ -356,6 +399,7 @@ pub(crate) fn instantiated_nominal_frames<'a>(
     recorded: &'a RecordedLayouts,
 ) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
+    let fields = ConstructorFields::new(constructors, &module.nominal_declarations);
     let mut pending = ScheduledFrames::default();
     for (body, role) in module.executable_roles() {
         if role == CheckedBodyRole::StaticInitializer || body.type_parameters.is_empty() {
@@ -378,7 +422,7 @@ pub(crate) fn instantiated_nominal_frames<'a>(
         ancestry.push(identity.render_compact());
         for (body, role) in request.roles() {
             // An unresolved owner binder contributes no layout. Every other instantiation failure is refused.
-            match NominalFrame::instantiated(body, role, &request.arguments, recorded) {
+            match NominalFrame::instantiated(body, role, &request.arguments, recorded, &fields) {
                 Ok(frame) => frames.push(frame),
                 Err(error) if owner_dependent(body) && error.starts_with(UNBOUND_TYPE_PARAMETER) => continue,
                 Err(error) => return Err(error),

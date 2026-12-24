@@ -22,6 +22,12 @@ mod storage_ends;
 mod transfers;
 pub(crate) use calls::{CheckedInputInvocation, CheckedInputSource};
 
+/// Storage endpoints and consuming captures from a source-only static-reader proof. This view cannot authorize
+/// argument access, authored ownership modes, snapshots or native signatures.
+pub(crate) struct CheckedStaticStorage<'a> {
+    storage_ends: storage_ends::StorageEnds<'a>,
+}
+
 /// A completed source proof belongs to one exact callable. The view never grants authority to a nested closure,
 /// default evaluator or another declaration that happens to reuse the same source range or display name.
 pub(crate) struct CheckedInputBody<'a> {

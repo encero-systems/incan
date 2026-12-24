@@ -8,6 +8,7 @@ from pub::incan_platform.resident_processes import ENGINE_ROLE, SETTLEMENT_ROLE,
 from pub::incan_platform.resident_processes import process_rows, snapshot_worker_bakery, stop, worker_home
 from pub::incan_platform.toolchain_location import TOOLCHAINS
 from check_support import io_result
+from release_processes import require_release_termination, terminate_release_process_tree
 
 # With their listening sockets withdrawn, compiler workers have ten seconds to exit.
 const POLL_LIMIT: int = 100
@@ -63,6 +64,24 @@ pub model ReleaseResidents:
             failures.append(f"PID {process.pid} {process.command}")
         if len(failures) != 0:
             return Err(f"cannot retire residents of {self.home.0}: {"; ".join(failures)}")
+        return Ok(None)
+
+    pub def end_work(self) -> Result[None, str]:
+        """
+        End the work this phase's Bakery still runs after its clients were stopped: each engine and settlement serving
+        the Bakery is signaled with its whole process tree, by its confirmed identity. A client that timed out leaves
+        its request running in the engine, outside the client's process group, so its custody ends here.
+        """
+        scope = ResidentScope.locate(self, []).map_err((error) => f"cannot locate residents of {self.home.0}: {error}")?
+        mut failures: list[str] = []
+        for process in process_rows()?:
+            if let Some(store) = engine_store(process.command):
+                if store in scope.stores:
+                    termination = terminate_release_process_tree(int(process.pid))
+                    if let Err(message) = require_release_termination(termination, None):
+                        failures.append(f"PID {process.pid}: {message}")
+        if len(failures) != 0:
+            return Err(f"cannot end the engine work of {self.home.0}: {"; ".join(failures)}")
         return Ok(None)
 
 

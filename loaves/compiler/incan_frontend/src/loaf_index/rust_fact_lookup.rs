@@ -1,12 +1,19 @@
 //! Project a Rust fact through the admitted Loaf's shared lookup and cache.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use incan_lang::interop::RustItemMetadata;
 
 use super::{LoafIndex, LoafIndexError, LoafNamespace};
-use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup};
+use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustFactSets, RustTypeAliasLookup, select_set};
+
+/// A unit's admitted sets: the Rust crates it links, each read in the set admitted for it.
+impl RustFactSets for LoafIndex {
+    fn set_of(&self, library: &str) -> Option<&RustAbiCache> {
+        self.admitted_set(library).map(Arc::as_ref)
+    }
+}
 
 impl LoafIndex {
     /// Read an alias through the same memo and lookup order using a caller-owned type projection.
@@ -19,7 +26,7 @@ impl LoafIndex {
             return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
         self.resolve_rust_fact(canonical_path, RustTypeAliasLookup::from_item, |cache, path| {
-            cache.get_type_alias_with_type_projection(path, &select)
+            cache.get_type_alias_with_type_projection(path, &select, self)
         })
     }
 
@@ -90,21 +97,14 @@ impl LoafIndex {
                 continue;
             }
             let cache = &binding.cache;
-            if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                cache
-                    .source_path()
-                    .map_or_else(|| PathBuf::from("toolchain Rust records"), Path::to_path_buf)
-            }) {
+            if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || cache.source_path().to_path_buf())
+            {
                 return Some(item);
             }
         }
         if !self.unadmitted_rust.contains_key(root)
             && let Some(cache) = &self.rust_fact_cache
-            && let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                cache
-                    .source_path()
-                    .map_or_else(|| PathBuf::from("selected Rust records"), Path::to_path_buf)
-            })
+            && let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || cache.source_path().to_path_buf())
         {
             return Some(item);
         }
@@ -115,12 +115,23 @@ impl LoafIndex {
         None
     }
 
+    /// The set this unit admitted for `library`.
+    fn admitted_set(&self, library: &str) -> Option<&Arc<RustAbiCache>> {
+        let sets = self
+            .rust_abi_caches
+            .iter()
+            .map(|binding| (binding.library.as_deref(), &binding.cache));
+        select_set(sets, library)
+    }
+
     /// Admit one projected cache read while retaining a failure for [`Self::validate_demands`].
     pub(super) fn cache_fact<T>(
         &self,
         result: Result<Option<T>, RustAbiCacheError>,
         origin: impl FnOnce() -> PathBuf,
     ) -> Option<T> {
+        // A path into a library the unit did not admit, or one its admitted set does not answer, is `Ok(None)`:
+        // uncovered, not refused. It is extracted where it is used, and the library's other names still read.
         match result {
             Ok(item) => item,
             Err(failure) => {

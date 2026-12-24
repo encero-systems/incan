@@ -5,54 +5,53 @@
 //! source. Each test calls the runtime exactly as a plan does: through the public path and the call-site types.
 
 use crate::{
-    FrozenBytesCarrier, FrozenCarrier, absolute_int, add_newtype_sum, all_int_generator, any_int_generator,
-    any_text_callable_generator, append_list, assert_failure, assert_raises_deferred, batch_generator,
-    begin_unit_module_initialization, bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or,
-    borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_json_result,
-    checked_mul_u8, checked_newtype_result, checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload,
-    clone_dict, clone_list, clone_set, clone_zip, concat_list, concat_text, contains_dict, contains_list, contains_set,
-    contains_text, copy_frozen_bytes, count_generator, count_list, debug_bool, debug_float, debug_int, debug_model,
-    debug_text, debug_unit, debug_value, decimal_from_parts, decode_replacement_policy, default_dict,
-    deserialize_model, display_type_parameter, display_value, empty_dict, empty_generator, empty_list, empty_set,
-    end_unit_module_initialization, ends_text, enumerate_bytes, enumerate_generator, enumerate_list, enumerate_text,
-    equal_decimal, equal_dict, equal_list, equal_model, equal_set, equal_text, extend_dict, extend_list,
-    extend_list_set, extend_set, filter_bool_generator, filter_float_generator, filter_int_generator,
-    find_int_generator, flat_map_int_generator, flat_map_int_generators, flat_map_int_set_generator,
-    flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8, float_step_generator,
-    float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool, format_carrier, format_decimal,
-    format_f32, format_f64, format_float, format_frozen, format_i8, format_int, format_isize, format_u128,
-    format_usize, format_validation_error, freeze_list, frozen_dict_contains, frozen_dict_get, frozen_dict_keys,
-    frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
-    frozen_list_byte_items, frozen_list_items, frozen_list_length, frozen_list_length_ref, frozen_list_text_items,
-    frozen_set_items, frozen_set_length, frozen_set_length_ref, frozen_set_text_items, get_dict, get_list,
-    greater_decimal, greater_equal_decimal, greater_equal_model, greater_equal_text, greater_model, greater_text,
-    index_list, initialize_binding, insert_dict, insert_set, int_callable_step_generator, int_f32, int_f64, int_i16,
-    int_i128, int_isize, int_step_generator, int_u8, int_u64, int_u128, int_usize, invalid_decoder_options,
-    invalid_utf8_error, is_finite_f32, is_finite_f64, is_nan_f32, is_nan_f64, item_callable_step_generator, join_text,
-    keys_dict, length_dict, length_frozen_bytes, length_list, length_set, length_text, less_decimal,
-    less_equal_decimal, less_equal_model, less_equal_text, less_model, less_text, list_generator, lower_text,
-    make_coded_validation_error, make_validation_error, map_bool_generator, map_float_generator, map_int_generator,
-    map_text_callable_generator, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
-    minimum_int, minimum_text, missing_err, missing_ok, missing_some, missing_some_with, negate_i8, negate_i128,
-    negate_isize, not_contains_text, nth_dict, nth_set, once_generator, optional_dict, own_static_bytes, parse_float,
-    parse_int, parse_newtype_int, poll_generator, poll_zip, pop_list, power_f32, power_f64, power_i8, power_i32,
-    power_i64, power_u8, power_u128, py_floor_div_f32, py_floor_div_i8, py_floor_div_i128, py_floor_div_u8, py_mod_f64,
-    py_mod_i8, py_mod_i32, py_mod_i128, race_pair, raise_value_error, range_generator, read_file_text,
-    read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit, read_static_int_set_in_unit,
-    read_static_text_in_unit, read_static_text_int_dict_in_unit, reborrow_list_mut, reduce_int_generator,
-    register_callable_name, remove_list, repeat_list, replace_text, run_async_entry, run_future_entry,
-    run_result_future_entry, saturating_add_u8, saturating_mul_u8, saturating_pow_u8, saturating_sub_u8,
-    serialize_bool, serialize_float, serialize_int, serialize_model, serialize_string, set_generator, set_list,
-    skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text, slice_text_bounds, sorted_float,
-    sorted_list, split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator,
-    strip_text, sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
-    text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width, truth_bool,
-    truth_float, truth_int, truth_list, truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model,
-    unequal_set, unequal_text, unexpected_some, unwrap_err, unwrap_none, upper_text, validate_encoder_label,
-    validate_newtype_constraint, validate_range, values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8,
-    wrapping_sub_u8, write_file_text, write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit,
-    write_static_int_set_in_unit, write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators,
-    zip_lists, zip_lists_generator,
+    FrozenBytesCarrier, FrozenCarrier, absolute_integer, add_newtype_sum, all_int_generator, any_int_generator,
+    any_text_callable_generator, append_list, assert_failure, batch_generator, begin_unit_module_initialization,
+    bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or, borrow_list_mut, borrow_mut_dict,
+    callable_name, chain_generators, checked_add_u8, checked_json_result, checked_mul_u8, checked_newtype_result,
+    checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload, clone_dict, clone_list, clone_set,
+    clone_zip, concat_list, concat_text, contains_dict, contains_list, contains_set, contains_text, copy_frozen_bytes,
+    count_generator, count_list, debug_bool, debug_float, debug_int, debug_model, debug_text, debug_unit, debug_value,
+    decimal_from_parts, decode_replacement_policy, default_dict, deserialize_model, display_type_parameter,
+    display_value, empty_dict, empty_generator, empty_list, empty_set, end_unit_module_initialization, ends_text,
+    enumerate_bytes, enumerate_generator, enumerate_slice, enumerate_text, equal_decimal, equal_dict, equal_list,
+    equal_model, equal_set, equal_text, extend_dict, extend_list, extend_list_set, extend_set, filter_bool_generator,
+    filter_float_generator, filter_int_generator, find_int_generator, flat_map_int_generator, flat_map_int_generators,
+    flat_map_int_set_generator, flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8,
+    float_step_generator, float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool,
+    format_carrier, format_decimal, format_f32, format_f64, format_float, format_frozen, format_i8, format_int,
+    format_isize, format_u128, format_usize, format_validation_error, freeze_list, frozen_dict_contains,
+    frozen_dict_get, frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains,
+    frozen_dict_text_get, frozen_dict_text_keys, frozen_list_byte_items, frozen_list_items, frozen_list_length,
+    frozen_list_length_ref, frozen_list_text_items, frozen_set_items, frozen_set_length, frozen_set_length_ref,
+    frozen_set_text_items, get_dict, get_list, greater_decimal, greater_equal_decimal, greater_equal_model,
+    greater_equal_text, greater_model, greater_text, index_list, initialize_binding, insert_dict, insert_set,
+    int_callable_step_generator, int_f32, int_f64, int_i16, int_i128, int_isize, int_step_generator, int_u8, int_u64,
+    int_u128, int_usize, invalid_decoder_options, invalid_utf8_error, is_finite_f32, is_finite_f64, is_nan_f32,
+    is_nan_f64, item_callable_step_generator, join_text, keys_dict, length_dict, length_frozen_bytes, length_list,
+    length_set, length_text, less_decimal, less_equal_decimal, less_equal_model, less_equal_text, less_model,
+    less_text, list_generator, lower_text, make_coded_validation_error, make_validation_error, map_bool_generator,
+    map_float_generator, map_int_generator, map_text_callable_generator, maximum_bool, maximum_float, maximum_int,
+    maximum_text, minimum_bool, minimum_float, minimum_int, minimum_text, missing_err, missing_ok, missing_some,
+    missing_some_with, negate_i8, negate_i128, negate_isize, not_contains_text, nth_dict, nth_set, once_generator,
+    optional_dict, own_static_bytes, parse_float, parse_int, parse_newtype_int, poll_generator, poll_zip, pop_list,
+    power_f32, power_f64, power_i8, power_i32, power_i64, power_u8, power_u128, py_floor_div_f32, py_floor_div_i8,
+    py_floor_div_i128, py_floor_div_u8, py_mod_f64, py_mod_i8, py_mod_i32, py_mod_i128, race_pair, raise_value_error,
+    range_generator, read_file_text, read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit,
+    read_static_int_set_in_unit, read_static_text_in_unit, read_static_text_int_dict_in_unit, reborrow_list_mut,
+    reduce_int_generator, register_callable_name, remove_list, repeat_list, replace_text, run_async_entry,
+    run_future_entry, run_result_future_entry, saturating_add_u8, saturating_mul_u8, saturating_pow_u8,
+    saturating_sub_u8, serialize_bool, serialize_float, serialize_int, serialize_model, serialize_string,
+    set_generator, set_list, skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text,
+    slice_text_bounds, sorted_float, sorted_list, split_default_text, split_text, split_whitespace_text, starts_text,
+    str_callable_step_generator, strip_text, sum_dict_keys, sum_generator, sum_int_generator, sum_list, sum_range,
+    sum_set, swap_list, take_generator, take_while_int_generator, text_codec_encoding_valid, text_codec_errors_valid,
+    text_items, text_scalar_at, text_scalar_width, truth_bool, truth_float, truth_int, truth_list, truth_text,
+    unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some, unwrap_err,
+    unwrap_none, upper_text, validate_encoder_label, validate_newtype_constraint, validate_range, values_dict,
+    wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8, write_file_text, write_static_bool_in_unit,
+    write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit, write_static_text_in_unit,
+    write_static_text_int_dict_in_unit, zip_generators, zip_lists, zip_lists_generator,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -75,11 +74,12 @@ fn text(value: &str) -> String {
 
 mod scalars {
     use super::{
-        absolute_int, assert_failure, boolean_and, boolean_or, debug_bool, debug_float, debug_int, debug_text,
+        absolute_integer, assert_failure, boolean_and, boolean_or, debug_bool, debug_float, debug_int, debug_text,
         debug_unit, format_bool, format_float, format_int, maximum_bool, maximum_float, maximum_int, maximum_text,
         minimum_bool, minimum_float, minimum_int, minimum_text, panic_message, power_f32, power_f64, power_i8,
-        power_i32, power_i64, power_u8, power_u128, read_file_text, sum_bool, sum_int, text, truth_bool, truth_float,
-        truth_int, truth_list, truth_text, validate_range, write_file_text,
+        power_i32, power_i64, power_u8, power_u128, range_generator, read_file_text, sum_dict_keys, sum_generator,
+        sum_list, sum_range, sum_set, text, truth_bool, truth_float, truth_int, truth_list, truth_text, validate_range,
+        write_file_text,
     };
 
     /// Ints, floats and bools format with the language spelling: integral floats keep `.0`, floats from `1e16` up
@@ -148,19 +148,50 @@ mod scalars {
     /// counts the true items.
     #[test]
     fn absolute_and_sum_keep_their_overflow_errors() {
-        assert_eq!(absolute_int(-7), 7);
-        assert_eq!(absolute_int(7), 7);
+        assert_eq!(absolute_integer(-7_i64), 7);
+        assert_eq!(absolute_integer(7_i64), 7);
         assert_eq!(
-            panic_message(|| absolute_int(i64::MIN)).as_deref(),
+            panic_message(|| absolute_integer(i64::MIN)).as_deref(),
             Some("ValueError: integer overflow in builtin `abs`")
         );
-        assert_eq!(sum_int(&vec![1, 2, 3]), 6);
-        assert_eq!(sum_bool(&vec![true, true, false]), 2);
+        assert_eq!(sum_list::<i64, i64>(&vec![1, 2, 3]), 6);
+        assert_eq!(sum_list::<bool, i64>(&vec![true, true, false]), 2);
         assert_eq!(
-            panic_message(|| sum_int(&vec![i64::MAX, 1])).as_deref(),
+            panic_message(|| sum_list::<i64, i64>(&vec![i64::MAX, 1])).as_deref(),
             Some("ValueError: integer overflow in builtin `sum`")
         );
-        assert_eq!(sum_int(&vec![i64::MIN, -0]), i64::MIN);
+        assert_eq!(sum_list::<i64, i64>(&vec![i64::MIN, -0]), i64::MIN);
+    }
+
+    /// `sum` and `abs` keep each numeric element's own carrier and container order, and exact-width integers raise
+    /// the same overflow ValueErrors as `int`.
+    #[test]
+    fn sum_and_absolute_keep_every_numeric_carrier() {
+        assert_eq!(sum_list::<u8, u8>(&vec![1, 2, 250]), 253);
+        assert_eq!(
+            panic_message(|| sum_list::<u8, u8>(&vec![250, 6])).as_deref(),
+            Some("ValueError: integer overflow in builtin `sum`")
+        );
+        assert_eq!(sum_list::<f32, f32>(&vec![0.5, 0.25]), 0.75_f32);
+        assert_eq!(sum_list::<f64, f64>(&Vec::new()), 0.0);
+        assert_eq!(sum_set::<i16, i16>(&std::collections::HashSet::from([-3, 5])), 2);
+        let keys = std::collections::HashMap::from([(2_u32, "a"), (3_u32, "b")]);
+        assert_eq!(sum_dict_keys::<u32, &str, u32>(&keys), 5);
+        assert_eq!(sum_generator::<i64, i64>(range_generator(0, 4, 1)), 6);
+        assert_eq!(sum_range(0, 4, 1, false), 6);
+        assert_eq!(sum_range(1, 4, 1, true), 10);
+        assert_eq!(sum_range(5, 0, -2, false), 9);
+        assert_eq!(sum_range(i64::MAX, i64::MAX, 1, true), i64::MAX);
+        assert_eq!(
+            panic_message(|| sum_range(i64::MAX - 1, i64::MAX, 1, true)).as_deref(),
+            Some("ValueError: integer overflow in builtin `sum`")
+        );
+        assert_eq!(absolute_integer(-128_i16), 128);
+        assert_eq!(absolute_integer(200_u8), 200);
+        assert_eq!(
+            panic_message(|| absolute_integer(i8::MIN)).as_deref(),
+            Some("ValueError: integer overflow in builtin `abs`")
+        );
     }
 
     /// `min` and `max` read borrowed lists of every scalar carrier, and an empty list raises the empty-sequence
@@ -361,7 +392,7 @@ mod numbers {
 mod texts {
     use super::{
         FrozenBytesCarrier, FrozenCarrier, concat_text, contains_text, copy_frozen_bytes, decode_replacement_policy,
-        ends_text, enumerate_bytes, enumerate_list, enumerate_text, equal_text, format_frozen, greater_equal_text,
+        ends_text, enumerate_bytes, enumerate_slice, enumerate_text, equal_text, format_frozen, greater_equal_text,
         greater_text, invalid_decoder_options, invalid_utf8_error, join_text, length_frozen_bytes, length_text,
         less_equal_text, less_text, lower_text, not_contains_text, panic_message, replace_text, slice_text,
         slice_text_bounds, split_default_text, split_text, split_whitespace_text, starts_text, strip_text, text,
@@ -429,7 +460,7 @@ mod texts {
         assert_eq!(enumerate_text(&text("hé")), vec![(0, text("h")), (1, text("é"))]);
         assert_eq!(enumerate_bytes(&vec![7_u8, 255]), vec![(0, 7), (1, 255)]);
         assert_eq!(
-            enumerate_list(&vec![text("p"), text("q")]),
+            enumerate_slice(&[text("p"), text("q")]),
             vec![(0, text("p")), (1, text("q"))]
         );
     }
@@ -772,7 +803,7 @@ mod statics_and_names {
 
 mod failures {
     use super::{
-        add_newtype_sum, assert_raises_deferred, checked_json_result, checked_newtype_result, checked_sum_result,
+        add_newtype_sum, assert_raises_value, checked_json_result, checked_newtype_result, checked_sum_result,
         clone_carrier_payload, format_carrier, format_validation_error, make_coded_validation_error,
         make_validation_error, missing_err, missing_ok, missing_some, missing_some_with, panic_message,
         parse_newtype_int, raise_value_error, text, unexpected_some, unwrap_err, unwrap_none,
@@ -825,17 +856,38 @@ mod failures {
         }
         /// Return without raising anything.
         fn quiet() {}
-        assert_raises_deferred(value_error, text("ValueError"), String::new());
+        assert_raises_value(value_error, text("ValueError"), String::new());
+        let captured = text("captured");
+        assert_raises_value(
+            || -> i64 { incan_std_primitives::errors::raise_value_error(&captured) },
+            text("ValueError"),
+            String::new(),
+        );
+        assert_eq!(crate::raises_failure(value_error, text("ValueError")), None);
+        let failure = crate::raises_failure(|| 7, text("ValueError"));
         assert_eq!(
-            panic_message(|| assert_raises_deferred(quiet, text("ValueError"), String::new())).as_deref(),
+            failure.as_deref(),
             Some("AssertionError: expected ValueError to be raised")
         );
         assert_eq!(
-            panic_message(|| assert_raises_deferred(value_error, text("KeyError"), String::new())).as_deref(),
+            panic_message(|| {
+                if let Some(failure) = failure {
+                    crate::finish_raises_failure(failure, text("custom"));
+                }
+            })
+            .as_deref(),
+            Some("AssertionError: custom")
+        );
+        assert_eq!(
+            panic_message(|| assert_raises_value(quiet, text("ValueError"), String::new())).as_deref(),
+            Some("AssertionError: expected ValueError to be raised")
+        );
+        assert_eq!(
+            panic_message(|| assert_raises_value(value_error, text("KeyError"), String::new())).as_deref(),
             Some("AssertionError: expected KeyError to be raised, got ValueError: bad")
         );
         assert_eq!(
-            panic_message(|| assert_raises_deferred(quiet, text("KeyError"), text("custom"))).as_deref(),
+            panic_message(|| assert_raises_value(quiet, text("KeyError"), text("custom"))).as_deref(),
             Some("AssertionError: custom")
         );
     }
@@ -1030,6 +1082,7 @@ mod generator_chains {
     /// and a negative take yields nothing.
     #[test]
     fn adapters_keep_their_order_and_limits() {
+        crate::generator_callback_value_tests::assert_adapters();
         assert_eq!(collect(take_generator(ints(vec![1, 2, 3]), 2)), vec![1, 2]);
         assert_eq!(collect(take_generator(ints(vec![1, 2, 3]), -1)), Vec::<i64>::new());
         assert_eq!(collect(skip_generator(ints(vec![1, 2, 3]), 1)), vec![2, 3]);
@@ -1142,6 +1195,7 @@ mod generator_chains {
     /// Generator consumers preserve their source order and visit each assigned slot.
     #[test]
     fn consumers_drain_in_order() {
+        crate::generator_callback_value_tests::assert_consumers();
         assert_eq!(count_generator(ints(vec![1, 2, 3])), 3);
         assert_eq!(sum_int_generator(ints(vec![1, 2, 3])), 6);
         assert_eq!(fold_int_generator(ints(vec![1, 2, 3]), 10, |a, b| a - b), 4);

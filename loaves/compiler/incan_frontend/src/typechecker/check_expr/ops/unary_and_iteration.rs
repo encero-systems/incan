@@ -6,6 +6,7 @@ use super::{
     ResolvedType, Span, Spanned, TypeChecker, UnaryOp, errors, inherit_same_trait_dispatch_module, magic_methods,
     numeric_ty_from_resolved, numerics,
 };
+use crate::typechecker::receiver_change::ReceiverUse;
 use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
 use incan_lang::lang::callables;
 
@@ -73,9 +74,16 @@ impl TypeChecker {
                     ResolvedType::Float
                 } else {
                     let method = "__neg__";
-                    if let Some(ret) =
-                        self.resolve_operator_dunder(&operand_ty, method, &[], &[], span, expected_return_ty)
-                    {
+                    if let Some(ret) = self.resolve_receiver_operator_dunder(
+                        operand,
+                        &operand_ty,
+                        method,
+                        ReceiverUse::Unary(UnaryOp::Neg),
+                        &[],
+                        &[],
+                        span,
+                        expected_return_ty,
+                    ) {
                         self.type_info
                             .record_resolved_operator_call(span, method, ResolvedOperatorKind::Unary);
                         return ret;
@@ -105,9 +113,16 @@ impl TypeChecker {
                     ResolvedType::Int
                 } else {
                     let method = "__invert__";
-                    if let Some(ret) =
-                        self.resolve_operator_dunder(&operand_ty, method, &[], &[], span, expected_return_ty)
-                    {
+                    if let Some(ret) = self.resolve_receiver_operator_dunder(
+                        operand,
+                        &operand_ty,
+                        method,
+                        ReceiverUse::Unary(UnaryOp::Invert),
+                        &[],
+                        &[],
+                        span,
+                        expected_return_ty,
+                    ) {
                         self.type_info
                             .record_resolved_operator_call(span, method, ResolvedOperatorKind::Unary);
                         return ret;
@@ -126,8 +141,11 @@ impl TypeChecker {
     }
 
     /// Resolve a user-defined indexing operation (`base[index]`) through `__getitem__`, if available.
+    ///
+    /// A `__getitem__` declared `mut self` changes `base`, and is checked as a method call's receiver is.
     pub(in crate::typechecker) fn resolve_index_dunder(
         &mut self,
+        base: &Spanned<Expr>,
         base_ty: &ResolvedType,
         index: &Spanned<Expr>,
         index_ty: &ResolvedType,
@@ -136,7 +154,16 @@ impl TypeChecker {
         let method = "__getitem__";
         let args = vec![CallArg::Positional(index.clone())];
         let arg_types = vec![index_ty.clone()];
-        let ret = self.resolve_operator_dunder(base_ty, method, &args, &arg_types, span, None)?;
+        let ret = self.resolve_receiver_operator_dunder(
+            base,
+            base_ty,
+            method,
+            ReceiverUse::Index,
+            &args,
+            &arg_types,
+            span,
+            None,
+        )?;
         self.type_info
             .record_resolved_operator_call(span, method, ResolvedOperatorKind::Index);
         Some(ret)
@@ -175,7 +202,16 @@ impl TypeChecker {
             let method = "__bool__";
             let args: Vec<CallArg> = Vec::new();
             let arg_types: Vec<ResolvedType> = Vec::new();
-            match self.resolve_operator_dunder(cond_ty, method, &args, &arg_types, span, Some(&ResolvedType::Bool)) {
+            match self.resolve_receiver_operator_dunder(
+                condition,
+                cond_ty,
+                method,
+                ReceiverUse::Condition,
+                &args,
+                &arg_types,
+                span,
+                Some(&ResolvedType::Bool),
+            ) {
                 Some(ret) => {
                     if !self.types_compatible(&ret, &ResolvedType::Bool) {
                         self.errors
@@ -236,13 +272,23 @@ impl TypeChecker {
     /// Resolve `len(x)` for a user-defined receiver through `__len__(self) -> int`.
     pub(in crate::typechecker) fn resolve_len_dunder(
         &mut self,
+        receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         span: Span,
     ) -> Option<ResolvedType> {
         let method = "__len__";
         let args: Vec<CallArg> = Vec::new();
         let arg_types: Vec<ResolvedType> = Vec::new();
-        let ret = self.resolve_operator_dunder(receiver_ty, method, &args, &arg_types, span, Some(&ResolvedType::Int));
+        let ret = self.resolve_receiver_operator_dunder(
+            receiver,
+            receiver_ty,
+            method,
+            ReceiverUse::Len,
+            &args,
+            &arg_types,
+            span,
+            Some(&ResolvedType::Int),
+        );
         match ret {
             Some(ret) => {
                 if !self.types_compatible(&ret, &ResolvedType::Int) {
@@ -268,6 +314,7 @@ impl TypeChecker {
     /// Resolve `item in receiver` for a user-defined receiver through `__contains__(self, item) -> bool`.
     pub(in crate::typechecker) fn resolve_contains_dunder(
         &mut self,
+        receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         item: &Spanned<Expr>,
         item_ty: &ResolvedType,
@@ -276,7 +323,16 @@ impl TypeChecker {
         let method = "__contains__";
         let args = vec![CallArg::Positional(item.clone())];
         let arg_types = vec![item_ty.clone()];
-        let ret = self.resolve_operator_dunder(receiver_ty, method, &args, &arg_types, span, Some(&ResolvedType::Bool));
+        let ret = self.resolve_receiver_operator_dunder(
+            receiver,
+            receiver_ty,
+            method,
+            ReceiverUse::Contains,
+            &args,
+            &arg_types,
+            span,
+            Some(&ResolvedType::Bool),
+        );
         match ret {
             Some(ret) => {
                 if !self.types_compatible(&ret, &ResolvedType::Bool) {
@@ -354,17 +410,15 @@ impl TypeChecker {
                 ResolvedOperatorKind::ConsumingCall
             }
             CallableReceiver::Mutable => {
-                self.refuse_write_through_read_only_binding(receiver, span);
+                // A `__call__` declared `mut self` is quoted as the call the author wrote; a mutable callable
+                // bound, which declares no hook, refuses as a plain change of the value.
+                let used = if marker.is_some() {
+                    ReceiverUse::MethodCall
+                } else {
+                    ReceiverUse::Call
+                };
+                self.refuse_receiver_change(receiver, ty, callables::METHOD_NAME, used, span);
                 self.note_mut_param_write(receiver);
-                if let Some(place) = Self::self_rooted_place(receiver) {
-                    self.reject_write_through_immutable_self(
-                        &place,
-                        errors::SelfMutation::MutatingCall {
-                            callee: callables::METHOD_NAME,
-                        },
-                        span,
-                    );
-                }
                 ResolvedOperatorKind::MutableCall
             }
         }
@@ -373,12 +427,17 @@ impl TypeChecker {
     /// Resolve custom `for` iteration through `__iter__(self)` and `iterator.__next__() -> Option[T]`.
     pub(in crate::typechecker) fn resolve_iteration_protocol(
         &mut self,
+        receiver: &Spanned<Expr>,
         receiver_ty: &ResolvedType,
         span: Span,
     ) -> Option<ResolvedType> {
         let iter_method = magic_methods::as_str(MagicMethodId::Iter);
         let next_method = magic_methods::as_str(MagicMethodId::Next);
         let hooks = self.resolve_iteration_protocol_hooks(receiver_ty, span, span)?;
+        self.check_receiver_change(receiver, receiver_ty, iter_method, ReceiverUse::Iteration, span);
+        if self.refuse_unproved_protocol_view(&hooks.body_ir, span) {
+            return None;
+        }
         let iterator_ty = hooks.iterator_type;
         let next_ret = hooks.next_type;
 
@@ -404,6 +463,26 @@ impl TypeChecker {
             },
         );
         Some(item_ty)
+    }
+
+    /// Implicit protocol calls returning a declared source view have no authenticated callable-access graph yet.
+    /// Reject that exact source contract; owned generic items and native hooks keep their existing admission.
+    fn refuse_unproved_protocol_view(&mut self, hooks: &BodyIrIterationHooksInfo, span: Span) -> bool {
+        let needs_source = hooks.iter.iter().chain(std::iter::once(&hooks.next)).any(|hook| {
+            hook.canonical
+                .as_ref()
+                .and_then(|identity| self.type_info.declarations.ownership_contracts.get(identity))
+                .is_some_and(|contract| contract.result_source.is_some())
+        });
+        if !needs_source {
+            return false;
+        }
+        self.errors.push(crate::diagnostics::CompileError::type_error(
+            "Implicit iteration cannot prove this source hook's declared view dependency".to_string(), span,
+        ).with_stable_code("INCAN-T0123")
+            .with_primary_label("this hook returns a view through an implicit iteration call")
+            .with_hint("Return owned cursor and item values from the iteration hooks, or invoke the hooks explicitly so each view's source dependency can be checked."));
+        true
     }
 
     /// Retain polling for an owned source `Iterator[T]` returned by its checked protocol call. This value already
@@ -432,10 +511,11 @@ impl TypeChecker {
         };
         let item = returned.option_inner_type()?.clone();
         let next = selected.filter(|next| next.canonical.is_some() && next.receiver_is_mutable == Some(true))?;
-        self.type_info
-            .protocols
-            .body_ir_iterations
-            .insert(span, BodyIrIterationHooksInfo { iter: None, next });
+        let hooks = BodyIrIterationHooksInfo { iter: None, next };
+        if self.refuse_unproved_protocol_view(&hooks, span) {
+            return None;
+        }
+        self.type_info.protocols.body_ir_iterations.insert(span, hooks);
         Some(item)
     }
 
@@ -450,6 +530,9 @@ impl TypeChecker {
         let iter_method = magic_methods::as_str(MagicMethodId::Iter);
         let next_method = magic_methods::as_str(MagicMethodId::Next);
         let hooks = self.resolve_iteration_protocol_hooks(receiver_ty, receiver_span, protocol_span)?;
+        if self.refuse_unproved_protocol_view(&hooks.body_ir, protocol_span) {
+            return None;
+        }
         let iterator_ty = hooks.iterator_type;
         let next_ret = hooks.next_type;
 

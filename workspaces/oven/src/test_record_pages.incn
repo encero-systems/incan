@@ -5,13 +5,20 @@ from std.primitives.crumb.framing import Reader
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::incan_platform.store import begin, commit, snapshot as store_snapshot
+from pub::incan_platform.store.collection import PayloadMarking, collect_selected_records
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import failure
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.error_text import store_result
 from pub::internal_models.crumb_rows import ModelField, model_description
 from pub::internal_models.graph_crumb_fields import decode_graph_row, items, number, text
 from compiler_plan_values import SelectedPlanFunction, SelectedPlanModule, recorded_plan_selection, stage_plan_selection
+from bakery_records import record_key
 from error_text import crumb_result
 from record_pages import PAGE_ROWS, PageLane, encode_pages, frame_end
+from scratch import scratch_directory
+from sealed_set import payload_record_prefixes
+from store_path_conversion import snapshot, store_path
 
 const ROWS: bytes = b"tstpg1\x00"
 const MEBIBYTE: int = 1048576
@@ -131,4 +138,35 @@ pub def test_a_plan_selection_larger_than_one_page_is_recorded_and_read_back_who
     mut clearing = begin(selected)
     stage_plan_selection(clearing, origin, empty)?
     assert len(recorded_plan_selection(store_result(commit(clearing))?, origin)?) == 0
+    return Ok(None)
+
+
+pub def test_a_collection_marks_a_plan_selection_page_larger_than_its_working_allowance() -> Result[None, str]:
+    """
+    The Bakery's payload marking chooses owning records by key before it decodes a frame, so a later plan-selection page
+    whose one row is larger than the collection's whole working allowance is kept without being decoded.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("bakery")
+    origin = "origin:collection"
+    allowance = 4 * MEBIBYTE
+    mut kept = [kept_module(index) for index in range(PAGE_ROWS)]
+    mut large = kept_module(PAGE_ROWS)
+    symbol = filler(allowance + 1)
+    large.functions = [SelectedPlanFunction(identity="large", symbol=symbol, function="large", key="large")]
+    kept.append(large)
+    mut writing = begin(store_result(snapshot(root))?)
+    stage_plan_selection(writing, origin, kept)?
+    _ = store_result(commit(writing))?
+
+    # The owning families are the Bakery's own; a plan selection is none of them, so its frames are never decoded.
+    marking = PayloadMarking(
+        prefixes=[record_key("")] + payload_record_prefixes(),
+        references=Some((key, _value) => Err(failure(StoreFailure.Integrity, key, "a non-owning frame was decoded"))),
+    )
+    reclaimed = store_result(collect_selected_records(store_path(root), marking, allowance))?
+    assert reclaimed.mark_peak_bytes <= allowance, f"marking peaked at {reclaimed.mark_peak_bytes} bytes"
+    recorded = recorded_plan_selection(store_result(snapshot(root))?, origin)?
+    assert len(recorded) == PAGE_ROWS + 1, f"{len(recorded)} of {PAGE_ROWS + 1} kept slots read back"
+    assert recorded[large.indexed].functions[0].symbol == symbol
     return Ok(None)

@@ -1,0 +1,22 @@
+# behavior: A type that adopts Hash and defines __hash__ without @derive(Hash) is refused as a set element, and the refusal says a set or dict never calls that method
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0114]
+#   and remove its __hash__ method and the 'with Hash' adoption that requires it: a set or dict hashes through the Hash derive and never calls __hash__
+
+from std.derives.comparison import Hash
+
+
+@derive(Eq)
+model Key with Hash:
+    id: int
+
+    def __hash__(self) -> int:
+        return self.id
+
+
+def main() -> None:
+    seen: set[Key] = {Key(id=1), Key(id=1)}
+    println(len(seen))

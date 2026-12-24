@@ -154,8 +154,11 @@ def settled_request(
         produced.graph_conflict_reruns = attempts.reruns
         produced.graph_view_moves = attempts.moves
         produced.graph_view_validations = attempts.validations
-        # 3. Return library builds or failed programs without selecting a native descriptor.
-        if produced.library and produced.code == 0:
+        # 3. Return library builds or failed programs without selecting a native descriptor. A unit another command
+        #    sealed meanwhile is selected on the graph it published, in the next attempt.
+        if produced.sealed_meanwhile:
+            pass
+        elif produced.library and produced.code == 0:
             if let Some(ready) = settled_library(store, admission, pending, run, counters, produced, attempts)?:
                 return Ok(ready)
         else:
@@ -204,11 +207,18 @@ def library_attempts(
     store: Path, mut admission: SnapshotAdmission, mut library: Pending, run: str, console: str,
     mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[LinkedLibrary, str]:
-    """Settle a program's shared library, again while another request changes a record it read."""
+    """
+    Settle a program's shared library, again while another request changes a record it read, or seals the library
+    while this one waits to compile it.
+    """
     mut attempts = GraphAttempts()
     while true:
         mut counters = CaptureCounters()
         mut produced = measured_program(store, admission, library, console, channel, receipts, counters, false)?
+        if produced.sealed_meanwhile:
+            discard_console(console)
+            attempts.reruns += 1
+            continue
         if produced.code != 0:
             return Ok(LinkedLibrary(refused=true))
         linked = LinkedLibrary(

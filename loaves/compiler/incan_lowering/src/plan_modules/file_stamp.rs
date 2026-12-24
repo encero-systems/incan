@@ -1,5 +1,7 @@
 //! Freshness evidence for authenticated segment ranges.
 
+use incan_platform_clock::{opened_volume, timestamp_ns};
+use internal_models_bindings::FileStatus;
 use std::fs::File;
 use std::path::Path;
 
@@ -8,6 +10,7 @@ use std::path::Path;
 pub(super) struct FileStamp {
     device: i64,
     inode: i64,
+    inode_high: i64,
     length: i64,
     mode: i64,
     modified: i64,
@@ -18,16 +21,16 @@ pub(super) struct FileStamp {
 impl FileStamp {
     /// Observe the handle the reader will actually read, even if its pathname has since been replaced.
     pub(super) fn opened(file: &File) -> Option<Self> {
-        let ((device, inode, length, mode, modified, changed), volume) =
-            incan_platform_clock::read_opened_status(file).ok()?;
+        let status = FileStatus::of_file(file).ok()?;
         Some(Self {
-            device,
-            inode,
-            length,
-            mode,
-            modified,
-            changed,
-            volume,
+            device: status.volume,
+            inode: status.file_id,
+            inode_high: status.file_id_high,
+            length: status.size,
+            mode: status.mode,
+            modified: timestamp_ns(status.modified_seconds, status.modified_nanos),
+            changed: timestamp_ns(status.changed_seconds, status.changed_nanos),
+            volume: opened_volume(file, status.volume, status.file_id),
         })
     }
 

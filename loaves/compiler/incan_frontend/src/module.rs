@@ -14,9 +14,8 @@ mod source_imports;
 
 pub use exports::{exported_symbols, exported_type_like_docs};
 pub use source_imports::{
-    canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
-    logical_module_segments_from_file, logical_source_import_candidates, logical_source_path_candidates,
-    resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
+    canonicalize_source_module_segments, logical_module_segments_from_file, logical_source_import_candidates,
+    logical_source_path_candidates, resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
     resolve_source_module_import_from_source_file, resolve_source_module_import_probing,
     resolve_standard_source_module, self_import_diagnostic_message,
 };
@@ -38,17 +37,18 @@ pub struct SourceModuleRef {
 }
 
 impl SourceModuleRef {
-    /// Retain the selected spelling and its physical file together for later graph consumers.
-    fn new(file_path: PathBuf, path_segments: Vec<String>, in_source_root: bool) -> Self {
-        let physical_path = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+    /// Retain the selected spelling and its physical file together for later graph consumers. A file Windows cannot
+    /// address without the verbatim prefix is refused.
+    fn new(file_path: PathBuf, path_segments: Vec<String>, in_source_root: bool) -> std::io::Result<Self> {
+        let physical_path = incan_loaf_names::physical_or_unresolved(&file_path)?;
         let module_name = path_segments.join("_");
-        Self {
+        Ok(Self {
             file_path,
             physical_path,
             module_name,
             path_segments,
             in_source_root,
-        }
+        })
     }
 }
 
@@ -81,6 +81,10 @@ pub enum SourceModuleImportResolution {
     /// could name. `spelling` is the module path as written (`..leaf`). Source-graph consumers refuse this at the
     /// import.
     OutsideSourceRoot { spelling: String },
+    /// The import names a source file whose path Windows cannot address without the verbatim prefix: a component
+    /// ends in a dot or a space, or is a reserved device name. `message` names the component and why. Source-graph
+    /// consumers refuse this at the import.
+    Unaddressable { message: String },
     /// Import is not a source-backed Incan module: a `rust::`, `pub::` or `python` import, or `import this`.
     External,
 }

@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::body_ir::{IdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::ExecutableRepresentationError;
+use incan_semantics_core::stable_identity::package_path::PackageDeclarationPath;
 use incan_semantics_core::{CanonicalSymbolId, TraitTokenIdentity};
+
+use crate::package_paths::PackagePathRefusal;
 
 use crate::numeric_conversions::recorded_length;
 
@@ -56,6 +59,10 @@ pub enum CheckedNamespaceError {
     /// A restored module's executable representation fails its portable admission checks.
     #[error("{0}")]
     Representation(#[from] ExecutableRepresentationError),
+    /// A package identity has no stable path, or a stored path no current declaration: the record is not stored, or
+    /// not restored, and its module is checked.
+    #[error("{0}")]
+    PackagePath(#[from] crate::package_paths::PackagePathRefusal),
 }
 
 impl From<CheckedNamespaceError> for String {
@@ -499,6 +506,8 @@ mod declarations;
 mod executable;
 pub mod executable_frames;
 pub(crate) mod install_projection;
+mod package_rows;
+mod publication;
 pub use atoms::{to_atom, to_cell};
 pub(crate) use declarations::source_span_field_ids;
 #[cfg(test)]
@@ -513,10 +522,16 @@ impl super::CheckedNamespaceInterface {
         codec.write(self.wire_value()?).map_err(CheckedNamespaceError::Codec)
     }
 
-    /// The complete checked value, before selecting its stored or semantic projection.
+    /// The complete checked value, before selecting its stored or semantic projection. Its package identities keep
+    /// their spans, and its package path table is empty.
     pub fn wire_value(&self) -> Result<NamespaceCell, CheckedNamespaceError> {
         self.validate().map_err(CheckedNamespaceError::Invalid)?;
-        Ok(self.project())
+        let mut root = self.project();
+        let NamespaceCell::Record(fields) = &mut root else {
+            return Err(CheckedNamespaceError::Invalid("a namespace root is a record".into()));
+        };
+        fields.push((package_rows::PACKAGE_PATHS, NamespaceCell::List(Vec::new())));
+        Ok(root)
     }
 
     /// Admit the bounded typed Crumb before installing any identities or checked tables in a consumer.
@@ -524,9 +539,54 @@ impl super::CheckedNamespaceInterface {
         Self::from_wire_value(codec.read(bytes).map_err(CheckedNamespaceError::Codec)?)
     }
 
-    /// Validate and hydrate an already decoded compiler-owned Crumb projection.
+    /// Validate and hydrate an already decoded compiler-owned Crumb projection. One that names package declarations by
+    /// path is refused: only a restore that resolves its paths reads it.
     pub fn from_wire_value(root: NamespaceCell) -> Result<Self, CheckedNamespaceError> {
-        let value = restore(root).map_err(CheckedNamespaceError::Restore)?;
+        Self::from_stored_wire_value(root, |_| {
+            Err(PackagePathRefusal::Unreadable(
+                "a namespace naming package declarations by path is restored without Loaves".into(),
+            ))
+        })
+    }
+
+    /// The value a stored record keeps, with the libraries its package path table names: each package identity names a
+    /// row of the table, which `path` fills, in place of its span. The table is written even when empty, since a stored
+    /// frame describes it.
+    pub fn stored_wire_value(
+        &self,
+        path: impl Fn(&CanonicalSymbolId) -> Result<PackageDeclarationPath, PackagePathRefusal>,
+    ) -> Result<(NamespaceCell, BTreeSet<String>), CheckedNamespaceError> {
+        self.validate().map_err(CheckedNamespaceError::Invalid)?;
+        let (mut root, paths) = package_rows::project_with_package_paths(|| self.project(), path)?;
+        let libraries = paths
+            .iter()
+            .filter_map(|path| Some(path.package()?.0.to_owned()))
+            .collect::<BTreeSet<_>>();
+        let NamespaceCell::Record(fields) = &mut root else {
+            return Err(CheckedNamespaceError::Invalid("a namespace root is a record".into()));
+        };
+        fields.push((package_rows::PACKAGE_PATHS, paths.project()));
+        Ok((root, libraries))
+    }
+
+    /// Restore a stored record whose package identities name rows of its package path table, each resolved by
+    /// `resolve` against the library as it is now.
+    pub fn from_stored_wire_value(
+        root: NamespaceCell,
+        resolve: impl Fn(&PackageDeclarationPath) -> Result<CanonicalSymbolId, PackagePathRefusal>,
+    ) -> Result<Self, CheckedNamespaceError> {
+        let NamespaceCell::Record(mut fields) = root else {
+            return Err(CheckedNamespaceError::Restore(
+                "expected namespace model CheckedNamespaceInterface".into(),
+            ));
+        };
+        let paths = match fields.iter().position(|(id, _)| *id == package_rows::PACKAGE_PATHS) {
+            Some(index) => Vec::<PackageDeclarationPath>::restore(fields.swap_remove(index).1)
+                .map_err(CheckedNamespaceError::Restore)?,
+            None => Vec::new(),
+        };
+        let value =
+            package_rows::restore_with_package_paths(&paths, resolve, || restore(NamespaceCell::Record(fields)))?;
         value.validate().map_err(CheckedNamespaceError::Invalid)?;
         Ok(value)
     }

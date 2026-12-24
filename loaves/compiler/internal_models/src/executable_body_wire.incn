@@ -3,18 +3,20 @@
 pub from rust::internal_models_native import NamespaceAtom, PreparedWireReader
 from rust::internal_models_native import (
     CanonicalLayoutSelectors, canonical_layout_selectors, checked_projection_fields,
-    decode_checked_projection, decode_checked_projection_view,
+    decode_checked_projection, decode_checked_projection_view, decode_prepared_checked_item,
     encode_checked_projection, executable_type_descriptions,
 )
 from std.primitives.crumb import Budget
 from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
 from std.primitives.crumb.descriptions import Description, StoredField
 from std.primitives.crumb.encoding_cursor import EncodingCursor
-from std.primitives.crumb.encoding_index import read_index, read_record_index, selected
+from std.primitives.crumb.encoding_index import read_record_index
 from std.primitives.crumb.registrations import KindRegistry
-from std.primitives.crumb.row_projection import project_value, project_view
+from std.primitives.crumb.row_projection import project_value
 from std.primitives.crumb.row_reader import RowSet
 from std.primitives.crumb.values import IntegerValue, Value, ValueField
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedView
 from executable_body_shapes import descriptions as body_descriptions
@@ -26,14 +28,17 @@ from executable_declaration_shapes import (
 )
 from executable_declaration_shapes import descriptions as declaration_descriptions
 from executable_graph_schema import (
-    EXECUTABLE_BODY_FIELD, EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER,
-    executable_namespace_description, executable_owner_description,
+    BINARY_PAGES, DECORATED_BINDINGS_FIELD, DECORATED_BINDINGS_STORAGE, EXECUTABLE_BODY_FIELD, EXECUTABLE_ITEMS_FIELD,
+    EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER, BINDING_PAGES, KEY_PAGES, OPTIONAL_TEXT_PAGES, SLOT_PAGES,
+    EXECUTABLE_OWNER_ITEM_FIELD, executable_item_description, executable_item_kinds, executable_namespace_description,
+    executable_page_descriptions, executable_page_kinds,
+    executable_owner_description,
 )
 from crumb_rows import ModelField, model_description
 from error_text import binary_result, crumb_result
 
 const BODY: bytes = b"\x02\xff\x73\xc4\xb3\x17\x00"
-const PLAN_ROSTER: bytes = b"plnrs8\x00"
+const PLAN_ROSTER: bytes = b"plnrs9\x00"
 const PLAN_DEFAULTS: bytes = b"plndfs\x00"
 pub const EXECUTABLE_GRAPH_INPUT: str = "executable-graph-format"
 pub const EXECUTABLE_GRAPH_FORMAT: bytes = b"incan.graph.checked-executable/1"
@@ -43,6 +48,7 @@ pub const OWNER_HEADER_SOURCE: int = 1
 pub const OWNER_HEADER_NAME: int = 2
 pub const OWNER_HEADER_SYMBOL: int = 3
 pub const OWNER_HEADER_SCOPE: int = 4
+pub const OWNER_HEADER_ITEM: int = 5
 
 
 pub def executable_graph_output_marker() -> str:
@@ -90,6 +96,9 @@ def namespace_shapes() -> list[Description]:
     """Use the same module closure inside its independently authenticated scope directory."""
     mut descriptions = shapes(true)
     descriptions.append(executable_namespace_description())
+    for root, field in executable_item_kinds():
+        descriptions.append(executable_item_description(root, field))
+    descriptions.extend(executable_page_descriptions())
     return descriptions
 
 
@@ -109,8 +118,22 @@ pub def prepare_executable_owner_reader() -> Result[PreparedWireReader, str]:
 
 
 pub def read_executable_owner_header(reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView]) -> Result[list[NamespaceAtom], str]:
-    """Read owner, source, name, symbol and scope from an authenticated view without restoring the body."""
-    return checked_projection_fields(reader, view, [b"ident_", b"source", b"name__", b"canon_", b"scope_"])
+    """Read owner, source, name, symbol, scope and body item from an authenticated view without restoring the body."""
+    fields = [b"ident_", b"source", b"name__", b"canon_", b"scope_", copy_frozen_bytes(EXECUTABLE_OWNER_ITEM_FIELD)]
+    return checked_projection_fields(reader, view, fields)
+
+
+pub def owner_body_item(cell: Borrowed[NamespaceAtom]) -> Result[Option[str], str]:
+    """The digest of the body item an owner names, or none for an owner that holds its body inline."""
+    match cell:
+        NamespaceAtom.Missing => return Ok(None)
+        NamespaceAtom.Present(values) =>
+            if len(values) == 1:
+                if let NamespaceAtom.Binary(digest) = values[0]:
+                    if len(digest) == 32:
+                        return Ok(Some(hexlify(digest)))
+        _ => pass
+    return Err("executable owner names an invalid body item")
 
 
 pub def encode_executable_namespace_frame(value: Borrowed[NamespaceAtom]) -> Result[bytes, str]:
@@ -129,17 +152,25 @@ pub def prepare_executable_namespace_reader() -> Result[PreparedWireReader, str]
 
 
 pub def prepare_namespace_plan_roster_reader() -> Result[PreparedWireReader, str]:
-    """Bind the planner's compact declarations, scope directory and indexed defaults to their checked shapes."""
+    """
+    Bind the planner's roster directory to its checked shapes: the module without its declaration lists, the digest
+    of each declaration and default item, the identities receiver checking looks up, and the scope directory.
+    """
     mut descriptions = shapes(true)
-    descriptions.append(model_description(PLAN_DEFAULTS, "incan.compiler.namespace-plan-defaults/7", [
-        ModelField(identity=b"owners", name="parameters", storage="list<tuple<string,u64>>"),
-        ModelField(identity=b"values", name="computations", storage="list<record@662b734568fa>"),
+    descriptions.extend(executable_page_descriptions())
+    descriptions.append(model_description(PLAN_DEFAULTS, "incan.compiler.namespace-plan-defaults/9", [
+        ModelField(identity=b"owners", name="parameters", storage="record@706764666c74"),
     ]))
-    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/8", [
+    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/11", [
+        ModelField(identity=DECORATED_BINDINGS_FIELD, name="decorated_bindings", storage=DECORATED_BINDINGS_STORAGE),
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
+        ModelField(identity=b"bodyix", name="body_lookup", storage="record@70676b657973"),
+        ModelField(identity=b"callix", name="callable_lookup", storage="record@70676b657973"),
         ModelField(identity=b"deflts", name="defaults", storage="record@706c6e646673"),
-        ModelField(identity=b"scopes", name="scope_digests", storage="list<option<binary>>"),
-        ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),
+        ModelField(identity=b"extnix", name="extension_lookup", storage="record@70676b657973"),
+        ModelField(identity=EXECUTABLE_ITEMS_FIELD, name="items", storage="list<tuple<binary,record@706762696e72>>"),
+        ModelField(identity=b"scopes", name="scope_digests", storage="record@70676f62696e"),
+        ModelField(identity=b"slots_", name="scope_slots", storage="record@70677536345f"),
         ModelField(identity=b"source", name="source", storage="string"),
     ]))
     return PreparedWireReader.create(copy_frozen_bytes(PLAN_ROSTER), descriptions, "namespace planning roster")
@@ -150,9 +181,185 @@ pub def decode_executable_namespace_view(reader: Borrowed[PreparedWireReader], v
     return decode_checked_projection_view(reader, view)
 
 
-pub def read_executable_namespace_scopes(reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView]) -> Result[list[NamespaceAtom], str]:
-    """Read the owning source and the first-use digest directory without materializing executable declarations."""
-    return checked_projection_fields(reader, view, [b"source", b"scopes"])
+pub def executable_item_root(kind: Borrowed[bytes]) -> Result[bytes, str]:
+    """
+    The root of one item kind, named by the identity of the module list it is an entry of.
+
+    Every item is a bare value read under the executable namespace reader's dictionary, which holds each item root.
+    """
+    for root, field in executable_item_kinds():
+        if field.identity == kind:
+            return Ok(root)
+    for root, field, _ in executable_page_kinds():
+        if field.identity == kind:
+            return Ok(root)
+    return Err("unknown executable item kind")
+
+
+pub model ExecutableItemReference:
+    """One entry of a namespace directory: the module list it belongs to and the digest of its item's bytes."""
+
+    pub kind: bytes
+    pub digest: str
+
+
+pub model NamespacePages:
+    """
+    The pages of a namespace directory's lists, as far as the pages supplied reach: the digests of those read, and of
+    those named but not supplied. A reader supplies the missing pages and asks again until none is missing.
+    """
+
+    pub read: list[str] = []
+    pub missing: list[str] = []
+
+
+pub def read_executable_namespace_pages(
+    reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView], pages: Borrowed[Dict[str, bytes]],
+) -> Result[NamespacePages, str]:
+    """
+    Walk the pages of a directory's item, scope, slot and decorated binding lists that `pages` holds, naming each one
+    it lacks. A selected read of the namespace reads the pages of each of them.
+    """
+    fields = [
+        copy_frozen_bytes(EXECUTABLE_ITEMS_FIELD), b"scopes", b"slots_", copy_frozen_bytes(DECORATED_BINDINGS_FIELD),
+    ]
+    cells = checked_projection_fields(reader, view, fields)?
+    mut found = NamespacePages()
+    match cells[0]:
+        NamespaceAtom.Items(lists) =>
+            for list in lists:
+                if let NamespaceAtom.TupleItems(parts) = list:
+                    if len(parts) == 2:
+                        _ = paged_entries(reader, parts[1], copy_frozen_bytes(BINARY_PAGES), pages, found)?
+                        continue
+                return Err("executable namespace has an invalid item list")
+        _ => return Err("executable namespace requires an item directory")
+    _ = paged_entries(reader, cells[1], copy_frozen_bytes(OPTIONAL_TEXT_PAGES), pages, found)?
+    _ = paged_entries(reader, cells[2], copy_frozen_bytes(SLOT_PAGES), pages, found)?
+    if let NamespaceAtom.TupleItems(bindings) = cells[3]:
+        if len(bindings) == 3:
+            _ = paged_entries(reader, bindings[0], copy_frozen_bytes(BINDING_PAGES), pages, found)?
+            _ = paged_entries(reader, bindings[1], copy_frozen_bytes(KEY_PAGES), pages, found)?
+            _ = paged_entries(reader, bindings[2], copy_frozen_bytes(KEY_PAGES), pages, found)?
+            return Ok(found)
+    return Err("executable namespace has invalid decorated binding lists")
+
+
+pub def read_executable_namespace_items(
+    reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView], pages: Borrowed[Dict[str, bytes]],
+) -> Result[list[ExecutableItemReference], str]:
+    """
+    Read a namespace directory's item digests in their stored order, one list per kind, without opening any item.
+    `pages` holds every page of its lists, as `read_executable_namespace_pages` names them.
+    """
+    cells = checked_projection_fields(reader, view, [copy_frozen_bytes(EXECUTABLE_ITEMS_FIELD)])?
+    mut references: list[ExecutableItemReference] = []
+    mut found = NamespacePages()
+    if let NamespaceAtom.Items(lists) = cells[0]:
+        for list in lists:
+            if let NamespaceAtom.TupleItems(parts) = list:
+                if len(parts) == 2:
+                    if let NamespaceAtom.Binary(kind) = parts[0]:
+                        for entry in paged_entries(reader, parts[1], copy_frozen_bytes(BINARY_PAGES), pages, found)?:
+                            if let NamespaceAtom.Binary(digest) = entry:
+                                if len(digest) == 32:
+                                    reference = ExecutableItemReference(kind=kind.clone(), digest=hexlify(digest))
+                                    references.append(reference)
+                                    continue
+                            return Err("executable namespace has an invalid item reference")
+                        continue
+            return Err("executable namespace has an invalid item list")
+        if len(found.missing) > 0:
+            return Err("executable namespace names a list page it was not published with")
+        return Ok(references)
+    return Err("executable namespace requires an item directory")
+
+
+pub def read_executable_namespace_scopes(
+    reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView], pages: Borrowed[Dict[str, bytes]],
+) -> Result[list[NamespaceAtom], str]:
+    """
+    Read the owning source and the first-use digest directory without materializing executable declarations.
+    `pages` holds every page of the scope list, as `read_executable_namespace_pages` names them.
+    """
+    fields = checked_projection_fields(reader, view, [b"source", b"scopes"])?
+    mut found = NamespacePages()
+    scopes = paged_entries(reader, fields[1], copy_frozen_bytes(OPTIONAL_TEXT_PAGES), pages, found)?
+    if len(found.missing) > 0:
+        return Err("executable namespace names a list page it was not published with")
+    return Ok([fields[0].clone(), NamespaceAtom.Items(scopes)])
+
+
+def paged_entries(
+    reader: Borrowed[PreparedWireReader], cell: Borrowed[NamespaceAtom], kind: bytes,
+    pages: Borrowed[Dict[str, bytes]], mut found: NamespacePages,
+) -> Result[list[NamespaceAtom], str]:
+    """
+    The entries of one paged list in their order, reading each page below its directory page from `pages`.
+
+    Every level of a list is either all entries or all references, so the entries come in order level by level. A
+    page `pages` lacks is named in `found.missing` and its entries are left out; each page read is named in
+    `found.read`.
+    """
+    root = executable_item_root(kind.clone())?
+    mut level: list[NamespaceAtom] = [cell.clone()]
+    mut entries: list[NamespaceAtom] = []
+    while len(level) > 0:
+        mut below: list[NamespaceAtom] = []
+        mut leaves = 0
+        for page in level:
+            parts = list_page(page)?
+            if len(parts.references) == 0:
+                leaves += 1
+                entries.extend(parts.entries)
+                continue
+            for digest in parts.references:
+                if digest not in pages:
+                    if digest not in found.missing:
+                        found.missing.append(digest)
+                    continue
+                data = pages[digest].clone()
+                if hexlify(sha256.digest(data)) != digest:
+                    return Err("executable namespace list page differs from its digest")
+                if let NamespaceAtom.Fields(fields) = decode_prepared_checked_item(reader, root, data)?:
+                    if len(fields) == 2:
+                        if digest not in found.read:
+                            found.read.append(digest)
+                        below.append(fields[0].value.clone())
+                        continue
+                return Err("executable namespace has an invalid list page")
+        if leaves != 0 and leaves != len(level):
+            return Err("executable namespace list mixes entries and pages on one level")
+        level = below
+    return Ok(entries)
+
+
+model ListPage:
+    """One page of a list: its entries, or the digests of the pages below it."""
+
+    entries: list[NamespaceAtom]
+    references: list[str]
+
+
+def list_page(cell: Borrowed[NamespaceAtom]) -> Result[ListPage, str]:
+    """Read one page record: its entries and its page references, exactly one of which a page below the top holds."""
+    if let NamespaceAtom.Fields(fields) = cell:
+        if len(fields) == 2:
+            if let NamespaceAtom.Items(entries) = fields[0].value:
+                if let NamespaceAtom.Items(pages) = fields[1].value:
+                    mut references: list[str] = []
+                    for page in pages:
+                        if let NamespaceAtom.TupleItems(parts) = page:
+                            if len(parts) == 3:
+                                if let NamespaceAtom.Binary(digest) = parts[0]:
+                                    if len(digest) == 32:
+                                        references.append(hexlify(digest))
+                                        continue
+                        return Err("executable namespace has an invalid list page reference")
+                    if len(entries) > 0 and len(references) > 0:
+                        return Err("executable namespace list page holds both entries and pages")
+                    return Ok(ListPage(entries=entries, references=references))
+    return Err("executable namespace has an invalid list page")
 
 
 pub model ExecutableLayoutReference:
@@ -168,8 +375,9 @@ pub class ExecutableLayoutReferences:
     """Read the layout's declaration locators independently of a namespace's executable bodies."""
 
     reader: PreparedWireReader
+    nominals: bytes
+    implementations: bytes
     dictionary: Dictionary
-    module_shape: int
     nominal_shape: int
     canonical_selectors: CanonicalLayoutSelectors
 
@@ -179,77 +387,111 @@ pub class ExecutableLayoutReferences:
         mut budget = executable_declaration_budget()?
         registry = crumb_result(KindRegistry.create([], budget))?
         dictionary = crumb_result(admit_dictionary(namespace_shapes(), registry, budget))?
-        module_shape = crumb_result(slot(dictionary, copy_frozen_bytes(BODY_IR_MODULE_SELECTOR), budget))?
         nominal_shape = crumb_result(slot(dictionary, copy_frozen_bytes(NOMINAL_DECLARATION_SELECTOR), budget))?
         return Ok(ExecutableLayoutReferences(
             reader=prepare_executable_namespace_reader()?,
+            nominals=executable_item_root(copy_frozen_bytes(MODULE_NOMINAL_DECLARATIONS))?,
+            implementations=executable_item_root(copy_frozen_bytes(MODULE_TRAIT_IMPLEMENTATIONS))?,
             dictionary=dictionary,
-            module_shape=module_shape,
             nominal_shape=nominal_shape,
             canonical_selectors=canonical_layout_selectors(),
         ))
 
-    pub def read(self, view: MappedView) -> Result[list[ExecutableLayoutReference], str]:
-        """Read the declarations and member slots selected by trait dispatch and inheritance."""
-        mut budget = executable_declaration_budget()?
-        native = self.reader.admit_view(view, budget)?
-        rows = RowSet.create(native, [], view)
-        selected_body = rows.field_view(0, copy_frozen_bytes(EXECUTABLE_BODY_FIELD), budget)
-        body = match binary_result(selected_body)?:
-            Some(body) => body
-            None => return Err("executable namespace has no declaration tables")
-        let fields: Borrowed[list[StoredField]] = self.dictionary.entries[self.module_shape].fields
-        mut cursor = binary_result(EncodingCursor.create(body))?
-        index = binary_result(read_record_index(fields, cursor, budget))?
-        implementations = binary_result(project_value(
-            fields, index, copy_frozen_bytes(MODULE_TRAIT_IMPLEMENTATIONS), self.dictionary, budget,
-        ))?
+    pub def missing_pages(self, view: MappedView, pages: Borrowed[Dict[str, bytes]]) -> Result[list[str], str]:
+        """The digests of the directory's list pages `pages` lacks, as far as the pages it holds reach."""
+        return Ok(read_executable_namespace_pages(self.reader, view, pages)?.missing)
+
+    pub def layout_items(
+        self, view: MappedView, pages: Borrowed[Dict[str, bytes]],
+    ) -> Result[list[ExecutableItemReference], str]:
+        """
+        The namespace's nominal declaration and trait implementation items in their stored order, read from its
+        directory once; `read` opens them. `pages` holds every page of the directory's lists.
+        """
+        mut selected: list[ExecutableItemReference] = []
+        for entry in read_executable_namespace_items(self.reader, view, pages)?:
+            if entry.kind == copy_frozen_bytes(MODULE_TRAIT_IMPLEMENTATIONS) or entry.kind == copy_frozen_bytes(
+                MODULE_NOMINAL_DECLARATIONS,
+            ):
+                selected.append(entry)
+        return Ok(selected)
+
+    pub def read(
+        self, entries: Borrowed[list[ExecutableItemReference]], items: Borrowed[Dict[str, MappedView]],
+    ) -> Result[list[ExecutableLayoutReference], str]:
+        """
+        Read the declarations and member slots selected by trait dispatch and inheritance.
+
+        `entries` are the items `layout_items` named. `items` holds a view of each one's bytes, by digest, already
+        checked against the namespace; an item is admitted from that view, with no copy of its bytes.
+        """
         mut references: list[ExecutableLayoutReference] = []
-        collect_method_slots(references, implementations, self.canonical_selectors)?
-        selected_nominals = project_view(fields, index, copy_frozen_bytes(MODULE_NOMINAL_DECLARATIONS), budget)
-        nominals = match binary_result(selected_nominals)?:
-            Some(cell) => cell
-            None => return Err("executable namespace has no nominal declarations field")
-        self.collect_nominal_references(references, nominals, budget)?
+        for entry in entries:
+            if entry.kind == copy_frozen_bytes(MODULE_TRAIT_IMPLEMENTATIONS):
+                mut budget = executable_declaration_budget()?
+                rows = admitted_item(self.reader, self.implementations, items, entry.digest, budget)?
+                implementation = binary_result(
+                    rows.read_field(0, copy_frozen_bytes(MODULE_TRAIT_IMPLEMENTATIONS), budget),
+                )?
+                collect_method_slots(references, Value.List([implementation]), self.canonical_selectors)?
+        for entry in entries:
+            if entry.kind == copy_frozen_bytes(MODULE_NOMINAL_DECLARATIONS):
+                mut budget = executable_declaration_budget()?
+                rows = admitted_item(self.reader, self.nominals, items, entry.digest, budget)?
+                nominal = match binary_result(
+                    rows.field_view(0, copy_frozen_bytes(MODULE_NOMINAL_DECLARATIONS), budget),
+                )?:
+                    Some(cell) => cell
+                    None => return Err("executable nominal item has no declaration")
+                self.collect_nominal_references(references, nominal, budget)?
         return Ok(references)
 
     def collect_nominal_references(
-        self, mut references: list[ExecutableLayoutReference], cells: MappedView, mut budget: Budget,
+        self, mut references: list[ExecutableLayoutReference], cell: MappedView, mut budget: Budget,
     ) -> Result[None, str]:
-        """Walk only the indexed nominal entries and decode their adoption and inheritance fields."""
-        mut cursor = binary_result(EncodingCursor.create(cells))?
-        count = binary_result(cursor.length(budget))?
-        entries = binary_result(read_index(cursor, count, budget))?
+        """Decode only one nominal declaration's adoption and inheritance fields."""
         let fields: Borrowed[list[StoredField]] = self.dictionary.entries[self.nominal_shape].fields
-        for position in range(count):
-            cell, origin = binary_result(selected(entries, position, budget))?
-            mut nominal = binary_result(EncodingCursor.create(cell, origin))?
-            index = binary_result(read_record_index(fields, nominal, budget))?
-            adoptions = binary_result(project_value(
-                fields, index, copy_frozen_bytes(NOMINAL_TRAIT_ADOPTIONS), self.dictionary, budget,
+        mut nominal = binary_result(EncodingCursor.create(cell))?
+        index = binary_result(read_record_index(fields, nominal, budget))?
+        adoptions = binary_result(project_value(
+            fields, index, copy_frozen_bytes(NOMINAL_TRAIT_ADOPTIONS), self.dictionary, budget,
+        ))?
+        collect_adoptions(references, adoptions, self.canonical_selectors)?
+        inherited = binary_result(project_value(
+            fields, index, copy_frozen_bytes(NOMINAL_CLASS_INHERITANCE), self.dictionary, budget,
+        ))?
+        if let Value.Some(parents) = inherited:
+            parent = declaration_fields(parents[0])?
+            add_layout_reference(
+                references, declaration_field(parent, copy_frozen_bytes(LAYOUT_PARENT))?, "class",
+                self.canonical_selectors,
+            )?
+            collect_method_slots(
+                references, declaration_field(parent, copy_frozen_bytes(LAYOUT_METHODS))?,
+                self.canonical_selectors,
+            )?
+            inherited_fields = binary_result(project_value(
+                fields, index, copy_frozen_bytes(LAYOUT_FIELD_IDENTITIES), self.dictionary, budget,
             ))?
-            collect_adoptions(references, adoptions, self.canonical_selectors)?
-            inherited = binary_result(project_value(
-                fields, index, copy_frozen_bytes(NOMINAL_CLASS_INHERITANCE), self.dictionary, budget,
-            ))?
-            if let Value.Some(parents) = inherited:
-                parent = declaration_fields(parents[0])?
-                add_layout_reference(
-                    references, declaration_field(parent, copy_frozen_bytes(LAYOUT_PARENT))?, "class",
-                    self.canonical_selectors,
-                )?
-                collect_method_slots(
-                    references, declaration_field(parent, copy_frozen_bytes(LAYOUT_METHODS))?,
-                    self.canonical_selectors,
-                )?
-                inherited_fields = binary_result(project_value(
-                    fields, index, copy_frozen_bytes(LAYOUT_FIELD_IDENTITIES), self.dictionary, budget,
-                ))?
-                if let Value.List(canonicals) = inherited_fields:
-                    for canonical in canonicals:
-                        add_layout_reference(references, canonical, "field", self.canonical_selectors)?
+            if let Value.List(canonicals) = inherited_fields:
+                for canonical in canonicals:
+                    add_layout_reference(references, canonical, "field", self.canonical_selectors)?
         return Ok(None)
 
+
+def admitted_item(
+    reader: Borrowed[PreparedWireReader],
+    root: Borrowed[bytes],
+    items: Borrowed[Dict[str, MappedView]],
+    digest: Borrowed[str],
+    mut budget: Budget,
+) -> Result[RowSet, str]:
+    """Admit one item of the namespace under the namespace dictionary, on its own allowance, from its view."""
+    if digest not in items:
+        return Err("executable namespace names an item it was not published with")
+    view = items[digest]
+    native = reader.admit_item_view(root, view, budget)?
+    return Ok(RowSet.create(native, [], view))
 
 def executable_declaration_budget() -> Result[Budget, str]:
     """Bound projection of the retained executable's declaration tables under the same wire envelope limit."""

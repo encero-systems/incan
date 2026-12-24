@@ -85,6 +85,47 @@ impl TypeChecker {
         None
     }
 
+    /// Validate the complete float method input contract before its native declaration is selected.
+    pub(super) fn check_float_method_inputs(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        base_ty: &ResolvedType,
+        arg_types: &[ResolvedType],
+    ) {
+        use incan_lang::lang::types::numerics::NumericTypeId;
+        if !matches!(base_ty, ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32)) {
+            return;
+        }
+        let Some(method) = float_methods::from_str(call.method) else {
+            return;
+        };
+        let expected = match method {
+            float_methods::FloatMethodId::Powi => Some(ResolvedType::Numeric(NumericTypeId::I32)),
+            float_methods::FloatMethodId::Powf => Some(base_ty.clone()),
+            _ => None,
+        };
+        self.refuse_non_positional_builtin_args(call.method, call.args);
+        let count = usize::from(expected.is_some());
+        if call.args.len() != count {
+            self.errors.push(
+                errors::builtin_arity(call.method, count, call.args.len(), call.span)
+                    .with_hint(format!("Pass {count} argument(s) to value.{}(...).", call.method)),
+            );
+        }
+        if let (Some(expected), Some(actual), Some(argument)) = (expected, arg_types.first(), call.args.first())
+            && !self.types_compatible(&expected, actual)
+        {
+            self.errors.push(
+                errors::type_mismatch(
+                    &self.diagnostic_type(&expected),
+                    &self.diagnostic_type(actual),
+                    Self::call_arg_expr(argument).span,
+                )
+                .with_hint("Use an i32 exponent for powi (for example 3i32), or the receiver's float type for powf."),
+            );
+        }
+    }
+
     /// Check text/bytes helpers and retain exact native carrier and codec identities for the executable boundary.
     ///
     /// Encoding yields bytes; decoding can fail and yields `Result[str, ValidationError]`. Frozen and runtime text
@@ -363,6 +404,7 @@ impl TypeChecker {
                 Some(generator_ty(mapped))
             }
             Some(iterator_methods::IteratorMethodId::Filter) => {
+                self.check_retained_predicate_item(&element, call.span);
                 self.validate_generator_filter_arg(&element, call.args, arg_types, call.span);
                 Some(generator_ty(element))
             }

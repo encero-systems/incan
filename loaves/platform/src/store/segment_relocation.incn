@@ -1,0 +1,229 @@
+"""
+Move the live frames out of a segment whose dead frames reach half its live ones, so the collection that repacks the
+index also removes the segment.
+
+A commit writes all of its frames in one segment, and later commits replace or remove most of them, so one live frame
+used to keep a whole segment. The repack census counts the bytes the current views' leaves select in each segment;
+a segment whose remaining bytes reach half of those is chosen. Planning copies each selected frame of a chosen segment
+once into new bounded segments, whatever number of leaves select it, and the rewrite points those leaves at the copies.
+A copy is the same frame under the same digest, so every lookup answers as before. Copying writes at most two bytes
+per byte the removed segment frees, and the dead bytes the current views leave stay under a third of the segments.
+
+The copies are installed before the rewritten pages and the manifest switch that names them: a process stopped
+earlier leaves the previous generation, whose segments are all present, and the next collection removes the copies no
+index names. A store with managed layouts keeps its own per-frame evacuation and chooses no segment here.
+"""
+
+from rust::std::rc import Rc
+from loaf.store import EXPECT_ANY, install_segment, owned
+from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
+from loaf.store.collection_names import CollectionNames
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, natural, stat_failure
+from loaf.store.frame_proofs import read_frame
+from loaf.store.index import Entry, Location, Page
+from loaf.store.path import StorePath as Path
+from loaf.store.relocated_frames import frame_key, segment_path
+from loaf.store.request_reads import Lookup
+from loaf.store.segment_data import DIRECTORY_ROW_BYTES
+from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+
+# Name prefixes in the relocation table: a chosen segment, a segment one of whose frames no batch can hold, and the
+# copy of one frame extent.
+const CHOSEN: str = "chosen\t"
+const PINNED: str = "pinned\t"
+const COPY: str = "copy\t"
+const MAX_IO_BUFFER: int = 1048576
+
+
+model PendingCopy:
+    """One frame read for the segment being written, and the extent it was read from."""
+
+    pub extent: str
+    pub identity: str
+    pub write: Rc[Write]
+
+
+pub class SegmentRelocation:
+    """
+    One repack's segment census, its chosen segments and the copy of each moved frame, in collection names. Only the
+    batch being written is held in memory, within `limit` bytes, before its segment is installed.
+    """
+
+    root: Path
+    staged: Path
+    limit: int
+    enabled: bool
+    usage: CollectionNames
+    moved: CollectionNames
+    pending: list[PendingCopy] = []
+    extents: set[str] = set()
+    buffered: int = 0
+    reading: bool = false
+    chose: bool = false
+    pub frames: int = 0
+    pub segments: int = 0
+    pub segment_bytes: int = 0
+
+    @staticmethod
+    pub def open(root: Path, staged: Path, limit: int, usage: CollectionNames, moved: CollectionNames) -> Self:
+        """Relocate within `limit` bytes per batch; a store with managed layouts relocates nothing."""
+        return SegmentRelocation(
+            root=root, staged=staged, limit=limit, enabled=not root.managed_layouts, usage=usage, moved=moved,
+        )
+
+    pub def count(mut self, page: Borrowed[Page]) -> Result[None, StoreError]:
+        """
+        Add each frame a leaf selects, with its directory row, to its segment's live bytes. A frame two leaves select
+        counts twice, which only overstates what is live. A segment holding a frame no batch can hold is never chosen.
+        """
+        if not self.enabled or page.level != 0:
+            return Ok(None)
+        for entry in page.entries:
+            if let Some(location) = entry.location:
+                if location.is_shared():
+                    continue
+                self.usage.increment(location.segment, location.length + DIRECTORY_ROW_BYTES)?
+                if copy_cost(entry.key, location) > self.batch_limit():
+                    self.moved.add(PINNED + location.segment)?
+        return Ok(None)
+
+    pub def choose(mut self) -> Result[bool, StoreError]:
+        """Choose each counted segment whose dead bytes reach half its live ones."""
+        if not self.enabled:
+            return Ok(false)
+        mut segments = self.usage.cursor()?
+        while let Some(segment) = segments.next()?:
+            if self.moved.contains(PINNED + segment):
+                continue
+            used = self.usage.value(segment)?
+            path = segment_path(self.root, segment)
+            size = path.store_stat().map_err((error) => stat_failure(path, error))?.length
+            dead = size - used
+            if dead > 0 and 2 * dead >= used:
+                self.moved.add(CHOSEN + segment)?
+                self.chose = true
+        return Ok(self.chose)
+
+    pub def moves(self, page: Borrowed[Page]) -> bool:
+        """Whether a leaf selects a frame in a chosen segment."""
+        if not self.chose or page.level != 0:
+            return false
+        for entry in page.entries:
+            if let Some(location) = entry.location:
+                if self.chosen(location):
+                    return true
+        return false
+
+    pub def copy(mut self, page: Borrowed[Page]) -> Result[None, StoreError]:
+        """Copy each frame of a chosen segment that this leaf selects and no earlier leaf copied."""
+        if not self.chose or page.level != 0:
+            return Ok(None)
+        for entry in page.entries:
+            if let Some(location) = entry.location:
+                if self.chosen(location):
+                    self.admit(entry.key, location)?
+        return Ok(None)
+
+    pub def finish(mut self) -> Result[None, StoreError]:
+        """Install the final batch before any page can name its copies."""
+        return self.flush()
+
+    pub def relocated(self, page: Page) -> Result[Page, StoreError]:
+        """The leaf with each frame of a chosen segment located at its installed copy."""
+        mut entries: list[Entry] = []
+        for entry in page.entries:
+            mut next = entry.clone()
+            if let Some(location) = entry.location:
+                if self.chosen(location):
+                    next.location = Some(self.copy_of(entry.key, location)?)
+            entries.append(next)
+        return Ok(Page(level=page.level, entries=entries))
+
+    def chosen(self, location: Location) -> bool:
+        """Whether the location is a framed extent of a chosen segment."""
+        return not location.is_shared() and self.moved.contains(CHOSEN + location.segment)
+
+    def batch_limit(self) -> int:
+        """The bytes one batch may hold beside the segment writer's buffer."""
+        return self.limit - io_buffer(self.limit)
+
+    def admit(mut self, key: str, location: Location) -> Result[None, StoreError]:
+        """Read one frame into the batch, installing the batch first when the frame would not fit beside it."""
+        extent = frame_key(location)
+        if extent in self.extents or self.moved.contains(COPY + extent):
+            return Ok(None)
+        cost = copy_cost(key, location)
+        if cost > self.batch_limit() - self.buffered:
+            self.flush()?
+        if not self.reading:
+            begin_segment_reads()
+            self.reading = true
+        write = match read_frame(self.root, key, location)?:
+            Lookup.Found(value) => Write.create(
+                key=key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY,
+                legacy_digest=not location.inline_value,
+            )
+            Lookup.Deleted => Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)
+            Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "a frame chosen for relocation is gone"))
+        identity = frame_identity(key, location.digest, location.tombstone, location.inline_value)
+        self.pending.append(PendingCopy(extent=extent, identity=identity, write=Rc.new(write)))
+        self.extents.add(extent)
+        self.buffered += cost
+        return Ok(None)
+
+    def flush(mut self) -> Result[None, StoreError]:
+        """Install one segment of copies and bind each copied extent to its new place, then release the batch."""
+        if self.reading:
+            end_segment_reads()
+            self.reading = false
+        if len(self.pending) == 0:
+            return Ok(None)
+        frames = [pending.write.clone() for pending in self.pending]
+        mut data, encoded = encoded_frames(frames)?
+        data.buffer_bytes = io_buffer(self.limit).saturating_resize[usize]()
+        name = install_segment(self.root, self.staged.joinpath("relocated.seg"), data)?
+        mut placed: dict[str, str] = {}
+        for entry in leaf_entries(encoded, name):
+            if let Some(location) = entry.location:
+                identity = frame_identity(entry.key, location.digest, location.tombstone, location.inline_value)
+                placed[identity] = f"{location.offset}:{location.length}"
+        for pending in self.pending:
+            match placed.get(pending.identity):
+                Some(coordinates) => self.moved.bind(COPY + pending.extent, f"{name}:{coordinates}")?
+                None => return Err(failure(
+                    StoreFailure.Integrity, pending.extent, "relocation changed an authenticated frame",
+                ))
+        self.frames += len(self.pending)
+        self.segments += 1
+        self.segment_bytes += data.length
+        self.pending = []
+        self.extents = set()
+        self.buffered = 0
+        return Ok(None)
+
+    def copy_of(self, key: str, location: Location) -> Result[Location, StoreError]:
+        """The installed copy of one chosen extent, under the same digest and length."""
+        extent = frame_key(location)
+        bound = match self.moved.bound(COPY + extent)?:
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Integrity, key, "a frame chosen for relocation was not copied"))
+        parts = bound.split(":")
+        if len(parts) == 3:
+            if let Some(offset) = natural(parts[1]):
+                if natural(parts[2]) == Some(location.length):
+                    mut copied = location.clone()
+                    copied.segment = parts[0]
+                    copied.offset = offset
+                    return Ok(copied)
+        return Err(failure(StoreFailure.Integrity, key, "a relocated frame names a malformed copy"))
+
+
+def copy_cost(key: str, location: Location) -> int:
+    """The batch bytes one copied frame holds: its value, its encoded frame and its directory row, with headroom."""
+    return 4096 + len(key) * 8 + location.length * 4
+
+
+def io_buffer(limit: int) -> int:
+    """The segment writer's buffer for one batch."""
+    return min([limit // 8, MAX_IO_BUFFER])

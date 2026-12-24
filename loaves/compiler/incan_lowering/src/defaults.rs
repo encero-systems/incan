@@ -435,7 +435,6 @@ fn evaluate_computation<'a>(
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
     let incoming = builder.owned.clone();
-    let saved = builder.local_offset;
     // A default owns only its referenced prefix, never the ordinary supplier body's later locals.
     let offset = plan_index(builder.locals.len());
     builder.locals.push(Local {
@@ -443,26 +442,28 @@ fn evaluate_computation<'a>(
         span: span.clone(),
     });
     let required = default_local_count(computation);
-    let mut supplied = 0;
+    let mut checked = Vec::with_capacity(required);
     for local in local_types.into_iter().take(required) {
         let ty = native(builder, local)?;
         builder.locals.push(Local { ty, span: span.clone() });
-        supplied += 1;
+        checked.push(local.clone());
     }
+    let supplied = checked.len();
     if supplied != required {
         return Err(format!(
             "default argument in {} at {}:{}:{} requires {required} checked local slots, but its supplier provides {supplied}; report this compiler error with the default's declaration",
             builder.name, span.file, span.line, span.column,
         ));
     }
-    builder.local_offset = offset;
+    let caller = CallerFrame::enter(builder, offset, checked.into());
+    crate::closure_inputs::lay_out_cursors(builder, &computation.stmts)?;
     // The computation runs for this construction or call, so its statements report that site.
     let anchor = builder.anchor.replace(span.clone());
-    for (index, statement) in computation.stmts.iter().enumerate() {
-        lower_statement(module, builder, statement, index)?;
+    for (index, group) in crate::assertion_messages::statement_groups(&computation.stmts) {
+        lower_statement(module, builder, group, index)?;
         if builder.closed[builder.current] {
             builder.anchor = anchor;
-            builder.local_offset = saved;
+            caller.restore(builder);
             builder.owned = incoming;
             return Ok(unreachable_slot(builder, ty, span));
         }
@@ -484,7 +485,7 @@ fn evaluate_computation<'a>(
             false,
             IncanInputAccess::Inferred,
         )?;
-        builder.local_offset = saved;
+        caller.restore(builder);
         forget_moved_arguments(builder, std::slice::from_ref(&value));
         let owner = temporary(builder, referent, span);
         builder.emit(assign(owner.clone(), RvalueKind::Use(value), span));
@@ -514,14 +515,47 @@ fn evaluate_computation<'a>(
     if !owned && (is_list(ty) || is_collection(ty)) {
         result_owner = borrowed_default_owner(builder, &computation.result, &before, span)?;
     }
-    builder.local_offset = saved;
+    caller.restore(builder);
     let retained = builder.owned.clone();
     for owner in retained.iter().rev() {
-        if !incoming.contains(owner) && *owner != result_owner {
+        if incoming.contains(owner) || *owner == result_owner {
+            continue;
+        }
+        // A lent result, such as a lending closure over the default's closure object, still reads the storage the
+        // computation built: that storage is released after the invocation, not before it.
+        if owned {
             drop_owned(builder, *owner, span);
+        } else {
+            crate::frame::retain_invocation_loan(builder, *owner, &result);
         }
     }
     Ok(result)
+}
+
+/// The caller's local frame while a default's computation lowers in its place.
+///
+/// The computation numbers its own locals from zero, so its local offset and its checked local types move together:
+/// every reader of a checked local type, a closure lifted from the computation included, then reads the default's own
+/// slot.
+struct CallerFrame {
+    offset: i64,
+    checked_local_types: std::sync::Arc<[IncanType]>,
+}
+
+impl CallerFrame {
+    /// Install the default's local offset and checked local types, keeping the caller's to restore.
+    fn enter(builder: &mut Builder, offset: i64, checked_local_types: std::sync::Arc<[IncanType]>) -> Self {
+        Self {
+            offset: std::mem::replace(&mut builder.local_offset, offset),
+            checked_local_types: std::mem::replace(&mut builder.checked_local_types, checked_local_types),
+        }
+    }
+
+    /// Put the caller's local offset and checked local types back once the computation's own reads are lowered.
+    fn restore(self, builder: &mut Builder) {
+        builder.local_offset = self.offset;
+        builder.checked_local_types = self.checked_local_types;
+    }
 }
 
 /// Find the collection a borrowed default argument refers to.

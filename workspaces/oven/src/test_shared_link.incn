@@ -2,17 +2,20 @@
 
 from bakery_registration import Registration
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.hash import file_digest, sha256
-from bakery import find, find_executable_payload
+from bakery import bind_library_fact, claim, find, find_executable_payload, seal, staging
 from compiler_facts import admit_fact
 from compiler_graph_records import ReceiptProjectionCache
 from bakery_records import record_key
+from bakery_views import ViewSelection, read_view, write_view
 from bakery_roots import collect, project_roots, register_root
+from engine_native_results import program_views
 from engine_program_records import STANDALONE_PROGRAM_PREFIX, decode_program
 from files import make_directory, read, write
 from home_paths import bakery, home
@@ -33,6 +36,7 @@ from toolchain_types import NativeCrate
 from unit import UnitDescription
 from unit_transport import CompilerSourceCapture
 from unit_freshness import Key, fingerprint, unit_key
+from view_directory import view_directory
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -227,6 +231,67 @@ pub def test_a_reused_development_executable_is_linked_again_when_a_carrier_it_l
     relinked = linked_unit(store, made)?
     assert relinked.identity == original.identity and relinked.payload != original.payload
     assert restore_program(store, relinked)?
+    return Ok(None)
+
+
+pub def test_a_reused_program_views_again_the_library_its_build_bound_when_target_is_gone() -> Result[None, str]:
+    """
+    A program's build leaves the views of the libraries it links in the project's `target`, where inspection reads
+    the project's own Rust library, so reusing the program puts each lost view back from the Bakery, compiling nothing.
+
+    1. The descriptor names the view of the library the program links from the Bakery, with the unit it selects, and
+       keeps it stored.
+    2. With `target` gone, the restore views the program and its library again; no compiler starts.
+    3. A view that selects another unit, or a unit the Bakery no longer holds, is not restored over: the program is
+       prepared again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("home").joinpath("bakery")
+    carrier = root.joinpath("native-shared").joinpath("libincan_debug_shared_0123456789abcdef.dylib")
+    toolchain = carrier_toolchain(root, carrier)?
+    unit = program_unit(root.joinpath("app"))?
+    target = root.joinpath("app").joinpath("target")
+    output = target.joinpath("incan").joinpath("debug").joinpath("bin").joinpath("app")
+    key = Key(digest="sha256:" + fingerprint(["a program linking a local Rust library"])?, parts=["compiler c"])
+    made = obtain_executable(unit, toolchain, output, key, true, Some(store))?
+    assert read(root.joinpath("attempts"))? == "x"
+    # 1. The library's view, as the build left it, is named with the unit it selects.
+    identity = "sha256:" + fingerprint(["the bound library"])?
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    write(staged.joinpath("libapp_native.rlib"), "library")?
+    fact = seal(store, identity, staged, "rust", "app_native", [], "test")?
+    drop(held)
+    library = target.joinpath("incan").joinpath("rust").joinpath("debug").joinpath("app_native-0123456789abcdef")
+    assert view_directory(store, fact, library)?
+    # A build links the library from the Bakery's binding of the unit its view selects, not from the view.
+    bound = bind_library_fact(store, fact)?
+    mut linked = unit.clone()
+    linked.externs = [NativeCrate(name="app_native", path=bound.joinpath("libapp_native.rlib").0)]
+    mut program = linked_unit(store, made)?
+    program.views = program_views(linked)?
+    assert program.views == [f"{library.0}\t{identity}"]
+    stored = decode_program("project-descriptor", program.encoded("project-descriptor")?)?
+    assert stored == program
+    assert restore_program(store, stored)?
+    # 2. Deleting `target` takes both views with it; the restore puts both back and starts no compiler.
+    io_result(target.remove_tree())?
+    assert restore_program(store, stored)?, "a reused program left the library view its build bound out of target"
+    assert read(library.joinpath("libapp_native.rlib"))? == "library"
+    restored = match read_view(library)?:
+        Some(view) => view.identity
+        None => ""
+    assert restored == identity, "the restored library view selects another unit"
+    assert output.is_file()
+    assert read(root.joinpath("attempts"))? == "x", "restoring a reused program started a compiler"
+    # 3. Another unit's view stays as it is, and a unit missing from the Bakery cannot be viewed again.
+    write_view(library, ViewSelection(identity="sha256:" + fingerprint(["another library"])?))?
+    assert not restore_program(store, stored)?, "a program was restored over a view of another library unit"
+    io_result(library.remove_tree())?
+    mut unbaked = stored.clone()
+    unbaked.views = [f"{library.0}\tsha256:" + fingerprint(["a library the Bakery never held"])?]
+    assert not restore_program(store, unbaked)?, "a program was restored without a library unit to view"
     return Ok(None)
 
 

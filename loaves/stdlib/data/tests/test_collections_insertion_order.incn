@@ -1,7 +1,8 @@
 """Check DefaultDict, OrderedDict and OrderedSet through the public collections facade."""
 
+from rust::incan_std_primitives::errors import raise_value_error
 from rust::std::vec import Vec
-from std.collections import DefaultDict, OrderedDict, OrderedSet
+from std.collections import Counter, DefaultDict, OrderedDict, OrderedSet
 
 
 def empty_list() -> list[str]:
@@ -50,7 +51,7 @@ def test_ordered_dict_hands_back_the_value_it_stored() -> None:
 
 
 def test_default_dict_materializes_each_missing_key_once() -> None:
-    """Indexing a missing key stores its default once; `get()` never stores one."""
+    """Indexing a missing key stores its default once, or nothing when none can be made; `get()` never stores one."""
     mut groups: DefaultDict[str, list[str]] = DefaultDict.with_factory(empty_list)
     assert groups.get("fruit") == None
     assert groups["fruit"] == []
@@ -65,6 +66,22 @@ def test_default_dict_materializes_each_missing_key_once() -> None:
     assert len(counts) == 1
     assert "b" not in counts
     assert missing_without_default() raises KeyError
+    # A factory that raises stores nothing, so the missing key stays missing and the stored key keeps its place.
+    mut failing: DefaultDict[str, list[str]] = DefaultDict.with_factory(no_default)
+    failing.set("fruit", ["apple"])
+    assert read_missing(failing) raises ValueError
+    assert failing.keys() == ["fruit"]
+    assert failing.index_of("fruit") == 0
+
+
+def no_default() -> list[str]:
+    """Fail to supply a value for a missing key."""
+    return raise_value_error("no default")
+
+
+def read_missing(mut groups: DefaultDict[str, list[str]]) -> None:
+    """Index a key the default dict does not hold."""
+    _ = groups["veg"]
 
 
 def missing_without_default() -> None:
@@ -85,3 +102,29 @@ def test_ordered_set_keeps_first_insertion_order() -> None:
     assert values.contains("c")
     assert "z" not in values
     assert len(values) == 3
+
+
+def test_insertion_order_survives_removals_from_every_place() -> None:
+    """Draining from the back, removing from the middle and adding again keep order and positions in step."""
+    mut table: OrderedDict[int, int] = OrderedDict.from_items([(value, value * 10) for value in range(6)])
+    assert table.remove(5) == 50
+    assert table.remove(4) == 40
+    assert table.remove(1) == 10
+    table.set(7, 70)
+    table.set(1, 11)
+    assert table.keys() == [0, 2, 3, 7, 1]
+    assert [table.index_of(key) for key in [0, 2, 3, 7, 1, 4, 5]] == [0, 1, 2, 3, 4, -1, -1]
+    assert table.value_at(-1) == 11
+    mut values = OrderedSet[str].from_iter(["a", "b", "c", "d"])
+    values.remove("d")
+    values.remove("b")
+    values.add("e")
+    values.add("d")
+    assert values.to_list() == ["a", "c", "e", "d"]
+    assert [values.index_of(value) for value in ["a", "c", "e", "d", "b"]] == [0, 1, 2, 3, -1]
+    mut counts = Counter.from_iter(["x", "y", "z", "z"])
+    counts.decrement("z", 2)
+    counts.decrement("x")
+    counts.increment("w")
+    assert counts.items() == [("y", 1), ("w", 1)]
+    assert counts.index_of("w") == 1

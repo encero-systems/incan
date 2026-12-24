@@ -20,10 +20,14 @@ mod decimals;
 mod diverging_errors;
 mod frozen_collections;
 mod frozen_text;
+#[cfg(test)]
+mod generator_callback_value_tests;
+mod generator_callback_values;
 mod generators;
 mod generic_decorators;
 mod initialization_claims;
 mod integer_helpers;
+mod linked_entries;
 mod list_views;
 #[cfg(test)]
 mod list_views_tests;
@@ -31,6 +35,7 @@ mod lists;
 mod loop_views;
 mod model_values;
 mod newtype_hooks;
+mod numeric_builtins;
 mod numerics;
 mod panic_hook;
 mod pattern_assertions;
@@ -38,7 +43,13 @@ mod race;
 mod raises_assertions;
 mod seed_calls;
 mod static_collections;
+mod static_generators;
 mod static_loans;
+pub use static_generators::{
+    static_dict_copied, static_dict_items, static_enumerate_items, static_list_copied, static_list_items,
+    static_set_copied, static_set_items, static_slice_copied, static_slice_items, static_sorted_copied,
+    static_sorted_items, static_text_items, static_values_copied, static_values_items, static_zip_items,
+};
 mod statics;
 mod strings;
 mod text_codecs;
@@ -57,16 +68,16 @@ pub use static_loans::{
 
 pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{
-    absolute_int, boolean_and, boolean_or, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool,
-    minimum_float, minimum_int, minimum_text, power_f32, power_f64, power_i64, read_file_text, sum_bool, sum_int,
-    truth_bool, truth_float, truth_int, truth_list, truth_text, write_file_text,
+    boolean_and, boolean_or, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
+    minimum_int, minimum_text, power_f32, power_f64, power_i64, read_file_text, truth_bool, truth_float, truth_int,
+    truth_list, truth_text, write_file_text,
 };
 pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
 pub use collections::{
-    clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set, extend_dict,
-    extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set,
-    unequal_dict, unequal_set, values_dict,
+    DictEntryWalk, clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set,
+    extend_dict, extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set,
+    next_dict_entry, nth_dict, nth_set, unequal_dict, unequal_set, values_dict, walk_dict_entries,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,
@@ -86,6 +97,12 @@ pub use frozen_collections::{
     frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
 };
 pub use frozen_text::{copy_frozen_bytes, format_frozen, length_frozen_bytes};
+pub use generator_callback_values::{
+    all_value_generator, any_value_generator, filter_lent_generator, filter_value_generator, find_lent_generator,
+    find_static_generator, find_value_generator, flat_map_frozen_list_value_generator,
+    flat_map_frozen_set_value_generator, flat_map_value_generator, fold_value_generator, for_each_value_generator,
+    skip_while_lent_generator, skip_while_value_generator, take_while_lent_generator, take_while_value_generator,
+};
 pub use generators::{
     all_int_generator, any_int_generator, any_text_callable_generator, batch_generator, bool_callable_step_generator,
     bool_step_generator, chain_generators, count_generator, empty_generator, enumerate_generator,
@@ -109,6 +126,7 @@ pub use integer_helpers::{
     checked_add_u8, checked_mul_u8, checked_pow_u8, checked_sub_u8, saturating_add_u8, saturating_mul_u8,
     saturating_pow_u8, saturating_sub_u8, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8,
 };
+pub use linked_entries::{LinkedEntry, finish_linked_entry};
 pub use list_views::{ListSlice, borrow_list_slice, length_list_slice};
 pub use lists::{
     append_list, borrow_list_mut, clear_list, clone_list, concat_list, empty_list, equal_list, extend_list, get_list,
@@ -123,6 +141,10 @@ pub use model_values::{
 pub use newtype_hooks::{
     add_newtype_sum, checked_newtype_field_result, checked_newtype_result, checked_sum_result, parse_newtype_int,
     validate_newtype_constraint,
+};
+pub use numeric_builtins::{
+    BuiltinAbsolute, BuiltinTotal, absolute_integer, sum_dict_keys, sum_frozen_dict_keys, sum_frozen_list,
+    sum_frozen_set, sum_generator, sum_list, sum_range, sum_set,
 };
 pub use numerics::{
     float_f32, float_f64, float_i8, float_i16, float_i32, float_i128, float_isize, float_u8, float_u16, float_u32,
@@ -141,7 +163,7 @@ pub use pattern_assertions::{
     unexpected_some_with, unwrap_err, unwrap_none,
 };
 pub use race::race_pair;
-pub use raises_assertions::assert_raises_deferred;
+pub use raises_assertions::{assert_raises_value, finish_raises_failure, raises_failure};
 pub use seed_calls::{
     borrow_mut_dict, borrow_mut_dict_with_key_text, contains_dict, contains_list, contains_set, count_list,
     default_dict, get_dict, get_dict_with_key_text, index_list, optional_dict, text_items,
@@ -166,8 +188,9 @@ pub use text_codecs::{
     text_codec_errors_valid, validate_encoder_label,
 };
 pub use tuple_iterators::{
-    ZipLists, clone_zip, enumerate_bytes, enumerate_list, enumerate_text, poll_zip, text_scalar_at, text_scalar_width,
-    zip_lists, zip_lists_generator,
+    ZipLists, clone_zip, enumerate_bytes, enumerate_dict, enumerate_frozen_bytes, enumerate_frozen_dict,
+    enumerate_frozen_list, enumerate_frozen_set, enumerate_frozen_text, enumerate_generator_values, enumerate_set,
+    enumerate_slice, enumerate_text, poll_zip, text_scalar_at, text_scalar_width, zip_lists, zip_lists_generator,
 };
 pub use validation_errors::{format_validation_error, make_coded_validation_error, make_validation_error};
 
@@ -223,6 +246,11 @@ pub fn assert_failure(message: String) {
 /// Initialize canonical language panic reporting before executing a native main body.
 pub fn initialize_panic_hook() {
     panic_hook::initialize_panic_hook();
+}
+
+/// Initialize the same reporting before a collected test's body, through the test harness's output capture.
+pub fn initialize_test_panic_hook() {
+    panic_hook::initialize_test_panic_hook();
 }
 
 /// Preserve the tuple element debug spelling of an integer.

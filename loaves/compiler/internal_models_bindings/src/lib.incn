@@ -4,8 +4,8 @@ from rust::std::mem import take
 pub from rust::incan_std_primitives::collections import list_get
 pub from rust::incan_std_primitives::crumb import RowAdmission, RowRead, RowRequest, RowWriteRequest
 pub from rust::incan_std_primitives::errors import json_decode_error_string
+pub from rust::incan_std_primitives::file_status import FileStatus
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
-pub from rust::incan_std_data::json import JsonValue as NativeJsonValue
 pub from pub::incan_platform.store import BindingLookup, Snapshot, lookup_binding, lookup_binding_metadata, lookup_members
 pub from pub::incan_platform.store.failure_kind import StoreFailure
 pub from std.primitives.crumb import Budget
@@ -13,7 +13,7 @@ pub from std.primitives.crumb.descriptions import Description, DescriptionMode
 pub from std.primitives.crumb.records import RowRecord
 pub from std.primitives.crumb.registrations import KindRegistry
 pub from std.primitives.crumb.row_reader import RowSet, read_rows
-pub from std.primitives.crumb.row_writer import write_encoded_rows, write_rows
+pub from std.primitives.crumb.row_writer import write_encoded_item, write_encoded_rows, write_rows
 pub from std.primitives.crumb.row_values import build_value, refusal, settle
 pub from std.primitives.crumb.types import AbsentPolicy
 pub from std.primitives.crumb.values import IntegerValue, MapEntry, Metadata, MetadataEntry, Value, ValueField
@@ -28,9 +28,9 @@ from std.primitives.crumb.encoding_cursor import EncodingCursor
 from std.primitives.crumb.encoding_index import read_index, selected
 pub from std.primitives.crumb.errors import CrumbError
 pub from std.fs import Path
-pub from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
 pub from library_fact_text import render_compiler_facts
+pub from record_text import read_record, render_record
 pub from executable_publication import (
     decode_executable_publication,
     LibraryDesugarer,
@@ -107,6 +107,11 @@ pub def view_bytes(view: MappedView) -> bytes:
 pub def view_request(view: MappedView, sealed: bool, strict: bool) -> RowRequest:
     """Start a native row request over the view's immutable backing without copying it."""
     return RowRequest.from_view(view.0, sealed, strict)
+
+
+pub def item_view(dictionary: Borrowed[RowAdmission], view: MappedView, bytes: int, elements: int, depth: int) -> RowAdmission:
+    """Admit one bare item over the view's immutable backing, under the dictionary `dictionary` admitted."""
+    return dictionary.item_view(view.0, bytes, elements, depth)
 
 
 pub def row_count(rows: RowSet) -> int:
@@ -229,13 +234,3 @@ pub def path_unlink(path: Path) -> Result[None, str]:
 pub def path_suffixed(path: Path, suffix: str) -> Path:
     """The path with text appended to its last component."""
     return Path(path.0 + suffix)
-
-
-pub def json_native(value: JsonValue) -> NativeJsonValue:
-    """The native carrier of a standard JSON value."""
-    return value.0
-
-
-pub def json_value(value: NativeJsonValue) -> JsonValue:
-    """Wrap a native JSON carrier as a standard JSON value."""
-    return JsonValue(value)

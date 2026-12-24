@@ -26,16 +26,18 @@ const AUTHORED: &str = "from provider import helper\n\ndef overlay_wrong_type() 
 fn program(dir: &Path, main: &str, editor: bool) -> Result<UnitDescription, String> {
     fs::write(dir.join("provider.incn"), PROVIDER).map_err(|error| error.to_string())?;
     fs::write(dir.join("main.incn"), main).map_err(|error| error.to_string())?;
-    let mut unit = json!({
-        "schema": "incan.unit/1", "source": dir.join("main.incn"), "project_root": dir, "source_root": dir,
-        "package": "editor_document", "version": "0.1.0", "profile": "debug", "declared_features": [],
-        "active_features": [], "loaves": [], "rust_crates": [], "contract_models": [], "c_headers": [],
-        "externs": [], "search": [], "rust_abi": [],
-    });
-    if editor {
-        unit["checked_context"] = json!("editor-document-test");
-    }
-    UnitDescription::parse(unit.to_string().as_bytes(), &dir.join("main.unit")).map_err(|error| error.message)
+    let unit = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: dir.join("main.incn").to_string_lossy().into_owned(),
+        project_root: dir.to_string_lossy().into_owned(),
+        source_root: dir.to_string_lossy().into_owned(),
+        package: "editor_document".into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        checked_context: editor.then(|| "editor-document-test".to_owned()),
+        ..Default::default()
+    };
+    UnitDescription::from_record(unit, &dir.join("main.unit")).map_err(|error| error.message)
 }
 
 /// The check's JSON report, asking for the document or not, through the editor's retained checks when given.

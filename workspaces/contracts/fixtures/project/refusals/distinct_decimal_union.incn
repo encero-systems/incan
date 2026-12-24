@@ -1,0 +1,23 @@
+# behavior: Anonymous unions refuse decimal formats that share one erased native carrier
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   An anonymous union cannot distinguish multiple decimal precision/scale formats
+#   --> <project>/src/main.incn:14:17
+#   --> <project>/src/main.incn:18:23
+#   --> <project>/src/main.incn:22:24
+
+"""Use a named enum when distinct decimal formats require distinct alternatives."""
+
+
+def keep(value: decimal[5, 2] | decimal[8, 3]) -> None:
+    pass
+
+
+def keep_lists(value: list[decimal[5, 2]] | list[decimal[8, 3]]) -> None:
+    pass
+
+
+def keep_tuples(value: tuple[decimal[5, 2], int] | tuple[decimal[8, 3], int]) -> None:
+    pass

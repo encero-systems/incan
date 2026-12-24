@@ -13,7 +13,8 @@ use crate::mapping::MappedView;
 use super::columns::Budget;
 use super::hash::RowView;
 use super::row_cursor::{Refusal, at};
-use super::rows::{self, Meta, ReadInputs, Rows};
+use super::row_items;
+use super::rows::{self, Meta, ReadInputs, Record, Rows};
 
 /// One immutable envelope already held by the caller.
 #[derive(Clone, Debug)]
@@ -57,6 +58,8 @@ pub struct RowAdmission {
     /// The admitted envelope's bytes and decoded rows, which `semantic_row_set.rs` reads on request.
     pub(super) data: RowData,
     pub(super) rows: Option<Arc<Rows>>,
+    /// The closure digests of the roots items were read under this dictionary with.
+    pub(super) closures: Arc<row_items::Closures>,
 }
 
 impl std::fmt::Debug for RowAdmission {
@@ -75,6 +78,59 @@ impl RowAdmission {
     /// Whether the envelope was admitted.
     pub fn admitted(&self) -> bool {
         self.category.is_empty()
+    }
+
+    /// Admit one bare item, as `RowWriteRequest.write_item` writes it, under this admission's dictionary and the
+    /// given allowance. The result reads as a one-record admission that shares this dictionary.
+    pub fn item(&self, data: Vec<u8>, bytes: i64, elements: i64, depth: i64) -> RowAdmission {
+        self.admit_item(RowData::Owned(Arc::new(data)), (bytes, elements, depth))
+    }
+
+    /// Admit one bare item already anchored in immutable storage, without copying it.
+    pub fn item_view(&self, data: MappedView, bytes: i64, elements: i64, depth: i64) -> RowAdmission {
+        self.admit_item(RowData::Mapped(RowView::new(data)), (bytes, elements, depth))
+    }
+
+    /// Read the item's root under this dictionary, charging only the given allowance.
+    fn admit_item(&self, data: RowData, (bytes, elements, depth): (i64, i64, i64)) -> RowAdmission {
+        let amount = |value: i64| u64::try_from(value).unwrap_or(0);
+        let (bytes, elements) = (amount(bytes), amount(elements));
+        let mut budget = Budget::new(bytes, elements, amount(depth));
+        let result = match &self.rows {
+            Some(dictionary) if self.admitted() => {
+                let mapped = match &data {
+                    RowData::Mapped(view) => Some(view),
+                    RowData::Owned(_) => None,
+                };
+                let closures = &self.closures;
+                row_items::read_item(data.as_ref(), &dictionary.dictionary, closures, mapped, &mut budget).map(|item| {
+                    Rows {
+                        dictionary: Arc::clone(&dictionary.dictionary),
+                        records: vec![Record {
+                            slot: item.slot,
+                            value: item.value,
+                            read_allowance: Some(item.read_allowance),
+                            origin: item.origin,
+                            length: item.length,
+                        }],
+                        sealed: false,
+                        consumed: data.as_ref().len(),
+                    }
+                })
+            }
+            _ => Err(at("missing_description", 0)),
+        };
+        let (bytes_left, elements_left) = budget.left();
+        let mut item = admission(
+            result,
+            &data,
+            bytes - bytes_left,
+            elements - elements_left,
+            budget.cause(),
+        );
+        // The item shares this dictionary, so it shares the closures computed under it.
+        item.closures = Arc::clone(&self.closures);
+        item
     }
 }
 
@@ -208,6 +264,7 @@ fn admission(
         elements_charged: charged(elements),
         data: admitted_bytes,
         rows: None,
+        closures: Arc::default(),
     };
     match result {
         Ok(rows) => {

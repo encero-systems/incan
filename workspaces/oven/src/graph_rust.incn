@@ -34,7 +34,7 @@ from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from loaf_local_graph import LocalFacet
 from observation import PassReads, trace
 from rust_library_items import graph_publication, publish_rust_graph, selected_library_graph
-from rust_library_item_paths import declaration_set, mixed_rust_graph
+from rust_library_item_paths import declaration_set_files, mixed_rust_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
 from rust_build import library_arguments, linking, selected_toolchain, source_scope_arguments
@@ -260,8 +260,9 @@ def baked_mixed_graph(store: Path, fact: Fact, unit: UnitDescription, filename: 
         Some(facet) => facet
         None => return Ok(None)
     name = mixed_rust_graph(Path(filename))
-    if fact_member(fact, declaration_set(name).0) is None:
-        return Ok(None)
+    for member in declaration_set_files(name):
+        if fact_member(fact, member.0) is None:
+            return Ok(None)
     if let Some(graph) = fact_file(store, fact, name.0):
         if let Some(artifact) = fact_member(fact, filename):
             mut proof = receipt_fields(
@@ -283,7 +284,7 @@ def baked_mixed_graph(store: Path, fact: Fact, unit: UnitDescription, filename: 
 def observe_mixed(unit: UnitDescription, toolchain: Toolchain, graph: Path) -> Result[None, str]:
     """Run the mixed driver through analysis without materializing another executable or library."""
     compiled = crate_name(unit)
-    descriptor = write_unit(unit, compiled, rust_reader=Some(toolchain), typed=toolchain.typed_unit_descriptions())?
+    descriptor = write_unit(unit, compiled, rust_reader=Some(toolchain), compiler=Some(toolchain))?
     output = graph.parent().joinpath("analysis")
     arguments = ["--unit", descriptor.0, compiled, output.0, toolchain.sysroot, "--no-codegraph"]
     incan_graph = graph.parent().joinpath(MIXED_INCAN_GRAPH)

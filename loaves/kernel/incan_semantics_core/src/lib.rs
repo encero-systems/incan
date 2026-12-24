@@ -38,6 +38,8 @@ pub mod emitted_symbol;
 pub mod executable_representation;
 mod facts;
 mod hir;
+/// Calls from hand-written Rust into Incan-lowered functions, whatever passing form the compiler chose.
+pub mod lowered_calls;
 pub mod namespace;
 /// Source-file position maps shared by checked publication and native compilation.
 pub mod native_positions;
@@ -66,7 +68,8 @@ pub use facts::{
     SymbolNamespace, SymbolOrigin, canonical_module_identity, module_identity_for_path, package_module_identity,
 };
 pub use hir::{
-    DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, SemanticModuleSnapshot,
+    DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, PACKAGE_PATH_ROW,
+    SemanticModuleSnapshot,
 };
 pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,

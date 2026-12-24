@@ -94,6 +94,33 @@ impl Builder<'_> {
                 reason: "a stored loan requires a retained destination".into(),
             });
         };
+        if self.static_effects.is_some() {
+            let loans = held
+                .loans
+                .iter()
+                .copied()
+                .chain(
+                    held.from
+                        .iter()
+                        .flat_map(|owner| self.graph.dependent_locals.get(owner).into_iter().flatten().copied()),
+                )
+                .filter(|id| {
+                    self.graph.loans.get(id.0).is_some_and(|loan| {
+                        matches!(&loan.source.root, Root::Binding(source)
+                        if source.kind == incan_semantics_core::SemanticSourceTargetKind::Static)
+                    })
+                })
+                .collect::<BTreeSet<_>>();
+            if !loans.is_empty() {
+                return self.escape_retained_result(
+                    super::retained_results::RetainedResult {
+                        incoming,
+                        loans: loans.into_iter().collect(),
+                    },
+                    value.span,
+                );
+            }
+        }
         self.record_held_store(root.clone(), held, replaces, value.span, value.span, incoming)
     }
 
@@ -265,7 +292,7 @@ impl Builder<'_> {
                     .checker
                     .type_info
                     .expr_type(argument.span)
-                    .is_some_and(|ty| self.value_holds_loan(ty))
+                    .is_some_and(|ty| self.storage_holds_loan(ty))
             {
                 destinations.insert(loan.source.clone());
             }
@@ -274,7 +301,7 @@ impl Builder<'_> {
             && loan.writable
             && receiver
                 .and_then(|receiver| self.checker.type_info.expr_type(receiver.span))
-                .is_some_and(|ty| self.value_holds_loan(ty))
+                .is_some_and(|ty| self.storage_holds_loan(ty))
         {
             destinations.insert(loan.source.clone());
         }
@@ -437,9 +464,24 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Whether the storage a writable input lends can keep another input's loan. An explicit borrow is a loan in its
+    /// own right, but a callee writes into its referent, so the referent's type decides: a `BorrowedMut[Cache]`
+    /// whose `Cache` holds no loan receives none.
+    fn storage_holds_loan(&self, ty: &ResolvedType) -> bool {
+        match ty {
+            ResolvedType::Ref(referent) | ResolvedType::RefMut(referent) => self.value_holds_loan(referent),
+            _ => self.value_holds_loan(ty),
+        }
+    }
+
     /// Follow the checked type, including a callable nested in a carrier. Owned scalar values never acquire a loan.
     pub(super) fn value_holds_loan(&self, ty: &ResolvedType) -> bool {
-        self.checker.type_holds_borrow(ty)
+        (self.static_effects.is_some()
+            && (ty.iterator_item_type().is_some()
+                || matches!(ty, ResolvedType::Generic(name, _)
+                    if incan_lang::lang::types::collections::from_str(name)
+                        == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator))))
+            || self.checker.type_holds_borrow(ty)
             || self.checker.type_holds_native_loan(ty)
             || self.checker.type_holds_source_storage_loan(ty)
             || match ty {
@@ -570,6 +612,15 @@ impl Builder<'_> {
                 }
             }
             Expr::ListComp(comp) => held.extend(self.held_value(&comp.expr)?),
+            // A lazy generator stores its iterables and yields values built from them, as a comprehension does.
+            Expr::Generator(generator) => {
+                for clause in &generator.clauses {
+                    if let crate::ast::ComprehensionClause::For { iter, .. } = clause {
+                        held.extend(self.held_value(iter)?);
+                    }
+                }
+                held.extend(self.held_value(&generator.expr)?);
+            }
             Expr::DictComp(comp) => {
                 held.extend(self.held_value(&comp.key)?);
                 held.extend(self.held_value(&comp.value)?);

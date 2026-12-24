@@ -1,0 +1,46 @@
+"""Select the installed source generation the relink bootstrap is built from."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from bootstrap_io import json_result, read, required_text
+from options import RelinkLocation
+from relink_seed_search import SEED_SOURCE_OPTION, manifest_field
+from relink_seed_selection import native_sources_changed, select_seed_source
+from seed_scripts import installed, installed_platform
+
+
+pub model BootstrapSelection:
+    """The commit the bootstrap's native providers come from, and whether the checkout changes the native generation."""
+
+    # Empty when the checkout's providers are the installed generation's sources.
+    pub seed: str
+    pub rebuild: bool
+    # The bootstrap toolchain's shipped Platform sources, which every relative Platform edge binds.
+    pub platform: Path
+
+
+pub def select_bootstrap(location: RelinkLocation) -> Result[BootstrapSelection, str]:
+    """
+    Select the bootstrap's sources the same way on every form. The bootstrap is a tool the installed toolchain builds,
+    and an installed native crate links only into builds of the sources it was built from, so a checkout that changes
+    one takes the bootstrap's providers from the installation's commit; only the driver it builds comes from the
+    checkout. A changed checkout rebuilds the native generation on either form: the whole relink (`standard`) installs
+    it, and the driver-only form builds its driver against it in a private home.
+    """
+    selected = installed(location.home)?
+    bootstrap_home = location.helper_home.clone()
+    toolchain = installed(bootstrap_home)?
+    platform = installed_platform(bootstrap_home)?
+    manifest = json_result(JsonValue.parse(read(selected.joinpath("toolchain.json"))?))?
+    previous = required_text(manifest, "name")?
+    candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
+    changed = previous != candidate or native_sources_changed(location.repo, selected)?
+    # A helper home other than the relinked home builds the bootstrap from its own installation.
+    bootstrap_changed = match toolchain.0 == selected.0:
+        true => changed
+        false => previous != candidate or native_sources_changed(location.repo, toolchain)?
+    seed = select_seed_source(
+        location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, bootstrap_changed,
+    )?
+    return Ok(BootstrapSelection(seed=seed, rebuild=changed, platform=platform))

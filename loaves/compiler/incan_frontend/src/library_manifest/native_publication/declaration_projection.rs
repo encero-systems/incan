@@ -237,13 +237,14 @@ impl Definition<'_> {
         }
     }
 
-    /// Preserve the source binding while naming its definition by key, including cross-library aliases.
+    /// Preserve the source binding while naming its definition by key, including cross-library aliases. A re-export
+    /// that names no exporting library is exported by its definition's own library.
     pub(super) fn alias_row(&self) -> Result<LibraryDeclarationRow, LibraryManifestError> {
         let owner = self
             .declaration
             .exporting_library
             .as_ref()
-            .ok_or_else(|| LibraryManifestError::Invalid("Rust re-export has no exporting library".into()))?;
+            .unwrap_or(&self.declaration.defining_library);
         Ok(LibraryDeclarationRow {
             language: "rust".into(),
             library: owner.clone(),

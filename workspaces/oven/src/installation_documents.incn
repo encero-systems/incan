@@ -110,7 +110,8 @@ def selected(name: str, standard: bool) -> bool:
         or ".so." in name
         or ".incnlib." in name
         or ".incnbody." in name
-        or ".rustabi." in name
+        or ".incnfacts." in name
+        or ".incnrecords." in name
         or name == "vocab-worker.oven-unit"
     )
 

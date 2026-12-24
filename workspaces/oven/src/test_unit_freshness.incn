@@ -7,7 +7,7 @@ from std.environ import get_or
 from std.fs import Path
 from pub::internal_models_bindings import LibraryDesugarer
 from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
-from files import json_text, read, read_bytes, remove
+from files import read, read_bytes, remove
 from retained_readings import recall
 from store_path_conversion import readmit_payload
 from bakery import fact_file, find, forget_verified, seal, staging
@@ -26,21 +26,21 @@ from rust_freshness import compilation_observations, inputs_unchanged, library_k
 from rust_build import linking
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
-from unit import STANDALONE_SCRIPT, UnitDescription, UnitLoaf
+from unit import UnitDescription, UnitLoaf
 from unit_reading import read_unit
 from unit_compiler import crate_name, described_by, graph_body_output_path, plan_record_report_path, write_unit
 from unit_transport import read_unit_document
 from unit_publication import admit_payload, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, fingerprint, staleness
 from freshness_fixtures import Fixture, fixture, make_executable, publish_manifest, reconcile, unit_key, write
-from error_text import json_result
 from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
 
-# The description digest of `ordinary_unit()` before units could declare rustc-internal access, for an Apple target,
-# whose descriptions carry the Darwin UUID salt, and for any other target.
-const ORDINARY_DIGEST: str = "11e94de6d5495e1294faa8119ce1552b76aca18fb52cc3d2c42b2726bc9be470"
-const ORDINARY_DIGEST_UNSALTED: str = "8a2ae9bf5e2ee616f003213004d6c948e1fdbe2322832c9a4eae33e814a427e5"
+# The description digest of `ordinary_unit()`, which declares no rustc-internal access, with the debug profile's native
+# flags as they are (line tables only, the default debug information), for an Apple target, whose descriptions carry
+# the Darwin UUID salt, and for any other target.
+const ORDINARY_DIGEST: str = "d1d4ca0f3ab636f1ed18ee89a586c65d24ae9fbd9f21ed98aacec8a72fa5a8f9"
+const ORDINARY_DIGEST_UNSALTED: str = "8650d0fe223cc498007f8a8791bb8455f3886d286621b0a4ef7bf19d20d8ce21"
 
 
 def ordinary_digest() -> str:
@@ -222,7 +222,7 @@ def verify_descriptor_selection(setup: Fixture) -> Result[None, str]:
     one = write_unit(setup.unit, "app", None, described_by(first))?
     two = write_unit(other, "app", None, described_by(second))?
     assert one.0 != two.0
-    assert setup.unit.source in read(one)? and other.source in read(two)?
+    assert read_unit_document(one)?.source == setup.unit.source and read_unit_document(two)?.source == other.source
     return Ok(None)
 
 
@@ -290,30 +290,24 @@ def ordinary_unit() -> UnitDescription:
 
 
 pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_reports() -> Result[None, str]:
-    """Keep separate witness and report paths for both formats and recover a damaged typed descriptor."""
+    """Keep the record's witness and report paths beside it and recover a damaged record."""
     scratch = scratch_directory()?
     mut unit = ordinary_unit()
     unit.project_root = scratch.path().0
     key = Key(digest="portable", parts=[], descriptor="descriptor")
-    legacy = write_unit(unit, "app", None, described_by(key), typed=false)?
-    typed = write_unit(unit, "app", None, described_by(key), typed=true)?
-    assert legacy.name() == "descriptor.unit.json" and typed.name() == "descriptor.unit.crumb"
-    assert json_result(
-        read_unit_document(legacy)?.dumps(),
-    )? == json_result(
-        read_unit_document(typed)?.dumps(),
-    )?
-    assert Path(typed.0 + ".oven-description").is_file() and Path(legacy.0 + ".oven-description").is_file()
+    typed = write_unit(unit, "app", None, described_by(key))?
+    assert typed.name() == "descriptor.unit.crumb"
+    assert read_unit_document(typed)? == unit.record()
+    assert Path(typed.0 + ".oven-description").is_file()
     mut suffix = ".project-source-modules-v1.executable-crumb.published"
     suffix += ".scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
     assert graph_body_output_path(unit, key).0 == typed.0 + suffix
-    assert plan_record_report_path(unit, key, true).0 == typed.0 + ".graph-plan-report"
-    assert plan_record_report_path(unit, key, false).0 == legacy.0 + ".graph-plan-report"
+    assert plan_record_report_path(unit, key).0 == typed.0 + ".graph-plan-report"
     original = read_bytes(typed)?
     assert original[:4] == b"CRMB"
     io_result(typed.write_bytes(b"CRMBtruncated"))?
     assert read_unit_document(typed).is_err()
-    refreshed = write_unit(unit, "app", None, described_by(key), typed=true)?
+    refreshed = write_unit(unit, "app", None, described_by(key))?
     assert read_bytes(refreshed)? == original
     verify_alternate_entry_body_outputs(scratch.path().joinpath("same_basename"))?
     return Ok(None)
@@ -344,10 +338,12 @@ def verify_declared_access(setup: Fixture) -> Result[None, str]:
     3. A declared sysroot library needs no producer record, because the compiler fingerprint identifies it; the same
        library undeclared refuses the unit's identity.
     """
-    # 1. The digest was recorded from the description of this unit before declarations existed.
+    # 1. The recorded digest names no declaration, so declarations leave an undeclared unit's identity unchanged.
     ordinary = description_digest(ordinary_unit())?
     assert ordinary == ordinary_digest(), f"an ordinary unit's description digest is now {ordinary}"
-    assert "toolchain_access" not in json_text(ordinary_unit().to_json())?, "an ordinary unit names toolchain access"
+    access = ordinary_unit().record().toolchain_access
+    declared = access.unstable_features + access.toolchain_components + access.sysroot_dependencies
+    assert len(declared) == 0, "an ordinary unit names toolchain access"
     # 2. A declaration is identity, and its written order is not.
     first = description_digest(setup.unit)?
     mut seen = [first]
@@ -552,7 +548,8 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
     mut script = "#!/bin/sh\n[ \"$1\" = --resident ] && exit 1\n"
     script += "[ \"$6\" = --certify ] && [ \"$8\" = --library ] || exit 2\n"
     script += f"printf x >> '{attempts.0}'\nmode=$(cat '{source.0}')\n"
-    script += "grep -q toolchain_access \"$2\" 2>/dev/null && exit 0\n"
+    # The unit record holds every field, so the declared feature, not the field, marks a unit that declares access.
+    script += "grep -q rustc_private \"$2\" 2>/dev/null && exit 0\n"
     script += "case \"$mode\" in\nio) printf 'I/O failure' >&2; exit 1;;\nmissing) exit 0;;\nesac\n"
     script += "printf 'incan.compiler-refusal/1\\n' > \"$7\"\n"
     script += "printf '\\377out'; printf 'named refusal\\000tail' >&2\n"
@@ -1086,18 +1083,17 @@ def verify_record_identity() -> Result[None, str]:
     mut unit = ordinary_unit()
     original = description_digest(unit)?
     assert original == ordinary_digest()
-    assert unit.to_json().get("registry_id") is None
-    assert read_unit(unit.to_json())?.registry_id == None
+    assert unit.record().registry_id is None
+    assert read_unit(unit.record()).registry_id == None
     unit.standalone_script = true
     assert description_digest(unit)? != original
-    standalone = decode_unit_document(encode_unit_document(unit.to_json())?)?
-    assert read_unit(standalone)?.standalone_script
-    assert unit.to_json(typed=false).get(STANDALONE_SCRIPT) is None
+    standalone = decode_unit_document(encode_unit_document(unit.record())?)?
+    assert read_unit(standalone).standalone_script
     unit.standalone_script = false
     unit.registry_id = Some("sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0")
     declared = description_digest(unit)?
     assert declared != original
-    assert read_unit(unit.to_json())?.registry_id == unit.registry_id
+    assert read_unit(unit.record()).registry_id == unit.registry_id
     unit.registry_id = Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")
     assert description_digest(unit)? != declared
     unit.package = "scope-a/catalog"

@@ -13,6 +13,7 @@ const OLD_SELECTOR: &[u8] = b"grnmh1\x00";
 const SELECTOR: &[u8] = b"grnmh2\x00";
 const STORAGE_SELECTOR: &[u8] = b"grnmh3\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
+/// The most package roots a header lists. Its lowering witnesses, one per body, are bounded by the record's bytes.
 const MAX_ENTRIES: usize = 4096;
 
 /// One checked namespace's admission facts: its module, the compiler's identity proof (module name and path bound to
@@ -67,7 +68,6 @@ fn validate(value: &NamespaceHeaderValue) -> Result<(), String> {
     if value.module.is_empty()
         || value.identity_proof.is_empty()
         || value.identity_proof.len() > MAX_PROOF_BYTES
-        || value.lowering_inputs.len() > MAX_ENTRIES
         || value.package_roots.len() > MAX_ENTRIES
     {
         return Err("invalid checked namespace header".into());

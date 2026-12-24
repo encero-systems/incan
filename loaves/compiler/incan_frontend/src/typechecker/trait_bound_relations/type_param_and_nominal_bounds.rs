@@ -673,8 +673,6 @@ impl TypeChecker {
                             | ResolvedType::Bool
                             | ResolvedType::Str
                             | ResolvedType::Bytes
-                            | ResolvedType::FrozenStr
-                            | ResolvedType::FrozenBytes
                             | ResolvedType::Unit
                     )
             }

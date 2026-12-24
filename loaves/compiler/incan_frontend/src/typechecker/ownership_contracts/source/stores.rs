@@ -4,6 +4,7 @@ use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::surface::{dict_methods::DictMethodId, list_methods::ListMethodId, set_methods::SetMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::SymbolOrigin;
 
 use super::retained_results::RetainedResult;
@@ -141,6 +142,34 @@ impl Builder<'_> {
     /// Source copyability includes an available Clone contract even when the executable move is cheaper.
     pub(super) fn source_can_copy(&self, ty: &ResolvedType) -> bool {
         self.copy_value(ty) || self.checker.is_clone_type(value_type(ty))
+    }
+
+    /// Whether a stored value is an explicit exclusive borrow itself: a `BorrowedMut[T]` or `Reference[T]` parameter
+    /// or local read whole, not a field or element read through it. Such a parameter is writable and never transfers,
+    /// where a plain `mut` parameter transfers; a local carries its written mode. Only the borrow itself is never
+    /// copied (RFC 164); a writable alias that `mut name = place` declares is read and copied.
+    pub(super) fn stores_exclusive_borrow(&self, mut value: &Spanned<Expr>, path: &Path) -> bool {
+        while let Expr::Paren(inner) = &value.node {
+            value = inner;
+        }
+        let facts = &self.checker.type_info;
+        if let Some(identity) = facts.resolved_identity(value.span)
+            && let Some(mode) = facts.protocols.explicit_local_modes.get(identity)
+            && mode.annotation != identity.declaration_span
+        {
+            return matches!(mode.mode, OwnershipMode::BorrowedMut | OwnershipMode::Reference);
+        }
+        let Root::Binding(identity) = &path.place.root else {
+            return false;
+        };
+        identity.kind == SemanticSourceTargetKind::Parameter
+            && path.place.projection.is_empty()
+            && path.through.is_none()
+            && self
+                .graph
+                .permissions
+                .get(&path.place.root)
+                .is_some_and(|permission| permission.writable && !permission.transferable)
     }
 
     /// Evaluate one argument against its checked storage type. Fresh aggregate values recurse through their
@@ -296,6 +325,13 @@ impl Builder<'_> {
         // A selected `__getitem__` stores its call's result, never the indexed place.
         if self.checker.type_info.selected_index_input_call(value.span).is_some() {
             return self.expression(value, incoming, false);
+        }
+        // An exclusive borrow itself never receives an implicit copy (RFC 164): storing it is a transfer, which its
+        // permission refuses. A value read through it is a read of a caller-visible place and is copied.
+        if let Some(path) = self.optional_place(value)?
+            && self.stores_exclusive_borrow(value, &path)
+        {
+            return self.access_place_expression(value, path, incoming, Access::Move);
         }
         let can_copy = self.source_can_copy(ty);
         let place = self.store_source_place(value, can_copy)?;

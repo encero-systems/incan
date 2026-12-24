@@ -2,6 +2,7 @@
 
 use crate::diagnostics::ErrorKind;
 use crate::symbols::ResolvedType;
+use crate::typechecker::ownership_contracts::flow::MutationEffects;
 
 use super::{
     AnchorFault, AnchoredDiagnostic, Arc, BodyCheckInput, BodyCheckScope, BodyDiagnosticOrder, BodyIrBaselineInputs,
@@ -268,31 +269,20 @@ impl TypeChecker {
 impl TypeChecker {
     /// Close effects from local projections once, finalize each lexical owner, and join its final facts. Recorded
     /// traversal ordinals restore legacy mutation and dictionary diagnostic order independently of completion order.
+    /// Return the settled mutation projection for subsequent static-reader checks without closing it again.
     /// The shared positions bind diagnostics to the checked revision. A
     /// diagnostic that cannot be stored or published stops the settlement with the compiler's own
     /// [`DiagnosticValueFault`], which the caller reports as an internal compiler error.
     pub(in crate::typechecker) fn settle_body_checks(
         &mut self,
         positions: &mut DiagnosticPositions<'_>,
-    ) -> Result<(), DiagnosticValueFault> {
+    ) -> Result<MutationEffects, DiagnosticValueFault> {
         let before = positions.capture_counts();
+
         // ---- Final callee effects ----
         let locals = std::mem::take(&mut self.body_checks);
         self.record_positions.pending.clear();
-        let graphs = locals.iter().flat_map(|input| {
-            let local = input.local();
-            local
-                .protocols
-                .explicit_input_flow
-                .values()
-                .filter_map(|flow| match flow {
-                    super::super::ownership_contracts::InputFlow::Checked { graph, .. }
-                    | super::super::ownership_contracts::InputFlow::Invalid { graph, .. } => Some(graph),
-                    super::super::ownership_contracts::InputFlow::Unavailable(_) => None,
-                })
-                .chain(local.protocols.mutation_flows.values())
-        });
-        let effects = super::super::ownership_contracts::flow::analyze_mutation(graphs);
+        let effects = settled_mutation_effects(&locals);
         #[cfg(test)]
         {
             let mut inputs = self.mutation.clone();
@@ -390,7 +380,7 @@ impl TypeChecker {
         self.check_work.stored_diagnostics += counts.stored - before.stored;
         self.check_work.node_relative_anchors += counts.within - before.within;
         self.check_work.detached_anchors += counts.detached - before.detached;
-        Ok(())
+        Ok(effects)
     }
 }
 
@@ -532,4 +522,22 @@ impl TypeChecker {
                 .collect(),
         }
     }
+}
+
+/// Close the canonical caller-visible mutation graph once and lend its settled projection to each consumer.
+fn settled_mutation_effects(locals: &[BodyCheckInput]) -> MutationEffects {
+    let graphs = locals.iter().flat_map(|input| {
+        let local = input.local();
+        local
+            .protocols
+            .explicit_input_flow
+            .values()
+            .filter_map(|flow| match flow {
+                super::super::ownership_contracts::InputFlow::Checked { graph, .. }
+                | super::super::ownership_contracts::InputFlow::Invalid { graph, .. } => Some(graph),
+                super::super::ownership_contracts::InputFlow::Unavailable(_) => None,
+            })
+            .chain(local.protocols.mutation_flows.values())
+    });
+    super::super::ownership_contracts::flow::analyze_mutation(graphs)
 }

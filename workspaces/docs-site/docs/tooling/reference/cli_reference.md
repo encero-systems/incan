@@ -69,7 +69,7 @@ Without `PATH`, `run`, `check`, `lint` and `build` select the Loaf at or above t
 
 | Option | Value and default | Contract |
 | --- | --- | --- |
-| `--profile NAME` | String, `debug` | Selects the artifact profile. Standard packages must have artifacts for that profile. |
+| `--profile NAME` | String, `debug` | Selects the artifact profile. Standard packages must have artifacts for that profile. In `debug`, every Incan unit keeps line tables: a panic or failing test shows a backtrace with functions, files and lines. `INCAN_DEBUG_INFO=full` selects full debug information instead. |
 | `--features A,B` | Comma-separated names, empty | Adds public root-package features. |
 | `--no-default-features` | Boolean, false | Disables selection of the root package's `default` feature. |
 | `--all-features` | Boolean, false | Selects every declared root-package feature. |
@@ -327,30 +327,40 @@ A library source named `lib.incn` produces an rlib and checked library sidecars.
 
 ## `oven describe-unit`
 
-Writes the selected source's unit description as a JSON object. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
+Writes the selected source's unit description, the typed unit record `incan.compiler-unit/4`, as COMIC text: the record's declarations, then its one value. Oven gives the compiler the same record as Crumb bytes; the compiler also reads this text. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
 
-| Fields | JSON type | Contract |
+Every field is present. An optional field holds `None` when absent.
+
+| Fields | Type | Contract |
 | --- | --- | --- |
-| `schema` | String | `incan.unit/1`. |
 | `source`, `project_root`, `source_root` | Strings | Entry file, owning project directory and authored source directory. |
-| `kind` | String | `program`, `library` or `test`; the default is `program`. |
-| `program_entries` | Array of strings | Additional selected program-entry paths. |
+| `kind` | String | `program`, `library` or `test`. |
+| `program_entries` | List of strings | Additional selected program-entry paths. |
+| `test_batch`, `excluded_sources` | Lists of strings | Further test modules a test unit compiles beside its entry, and the test modules a project's shared library leaves out. |
+| `project_library` | Optional string | The key a test unit binds its project's shared library under. |
+| `program_checks`, `standalone_script` | Booleans | Whether a library is checked as its project's program is, and whether the unit is a standalone script. |
 | `package`, `version`, `profile` | Strings | Package identity, package version and selected artifact profile. |
-| `declared_features`, `active_features` | Arrays of strings | Declared root features and the selected root features. |
-| `loaves` | Array of objects | Each entry has string `key`, `name` and `dir`, Boolean `standard`, and optional string `source_root`. The latter is omitted when authored source is unavailable. |
-| `loaves[].toolchain_provided` | Boolean | Whether the toolchain supplies the facade rather than the project declaring a dependency. Default: `false`. |
-| `rust_crates` | Array of strings | Declared Rust crate aliases. |
-| `contract_models`, `c_headers` | Arrays of strings | Selected model-bundle paths and C header paths. |
-| `vocab`, `vocab_entry` | String or null | Prepared vocabulary registration path and declared vocabulary entry path. |
+| `registry_id` | Optional string | The registry the unit's own package declares. |
+| `checked_context`, `checked_products` | Optional strings | Checked semantic context and private callable-product directory. |
+| `declared_features`, `active_features` | Lists of strings | Declared root features and the selected root features. |
+| `loaves` | List of records | Each entry has string `key`, `name` and `dir`, Boolean `standard` and `toolchain_provided`, and optional string `source_root`, absent when authored source is unavailable. `toolchain_provided` says the toolchain supplies the facade rather than the project declaring a dependency. Boolean `admitted_copy` says the unit reads the Loaf from a copy admitted from a local directory; a missing public module of such a Loaf is refused with `oven update NAME`, which admits the directory's newer files. |
+| `rust_crates` | List of strings | Declared Rust crate aliases. |
+| `contract_models`, `c_headers` | Lists of strings | Selected model-bundle paths and C header paths. |
+| `cloves` | List of records | The Cloves the unit reaches, each with its compiled configurations. |
+| `c_abi_target` | Optional record | The `[[interop.c.targets]]` entry `--interop-target` selects. |
+| `vocab`, `vocab_entry` | Optional strings | Prepared vocabulary registration path and declared vocabulary entry path. |
 | `vocabulary`, `vocab_desugarer` | Booleans | Whether vocabulary is active and whether this unit supplies its desugarer. |
-| `vocab_admissions` | Array of strings | Admitted vocabulary dependency keys. |
-| `covered_by` | Object of strings | Compile-time Loaf package identities mapped to the trust entry, installed-toolchain digest or `explicit-request` that authorized execution. Coverage through a published lock appends `through NAME's published lock`, where `NAME` is the directly covered Loaf whose exact identity, version and source digest pin authorized the selected package. |
-| `not_prepared_loaves` | Array of strings | Selected Loaf identities not prepared under the unattended trust policy. |
-| `trust_stop` | String | Empty when preparation is complete; otherwise the stable `INCAN-T0134` stop also written to standard error. |
+| `vocab_admissions` | List of strings | Admitted vocabulary dependency keys. |
 | `vocab_policy` | String | Vocabulary policy identity. |
-| `externs` | Array of objects | Exact native bindings, each with string `name` and `path`. |
-| `search`, `rust_abi` | Arrays of strings | Additional native search directories and Rust ABI cache paths. |
-| `search_index` | String or null | The toolchain generation's search index path. The default index is `incan.search-index/1` JSON. When `INCAN_DESCRIBE_SEARCH_INDEX=crumb` is set and the selected compiler supports it, the index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. `search` lists directories beyond this index. |
+| `covered_by` | List of records | Each entry has string `loaf`, a compile-time Loaf package identity, and string `authority`, the trust entry, installed-toolchain digest or `explicit-request` that authorized execution. Coverage through a published lock appends `through NAME's published lock`, where `NAME` is the directly covered Loaf whose exact identity, version and source digest pin authorized the selected package. |
+| `not_prepared_loaves` | List of strings | Selected Loaf identities not prepared under the unattended trust policy. |
+| `trust_stop` | String | Empty when preparation is complete; otherwise the stable `INCAN-T0134` stop also written to standard error. |
+| `rust_admission_refusals` | List of records | Local Rust crates whose facts checked metadata may not read, each with `crate`, `reason` (`missing` or `stale`), the `changed` input kinds and the `linked` path to it. |
+| `externs` | List of records | Exact native bindings, each with string `name` and `path`. |
+| `search`, `rust_abi` | Lists of strings | Additional native search directories and Rust ABI cache paths. |
+| `search_index` | Optional string | The toolchain generation's search index path. The default index is `incan.search-index/1` JSON. When `INCAN_DESCRIBE_SEARCH_INDEX=crumb` is set and the selected compiler supports it, the index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. `search` lists directories beyond this index. |
+| `graph_rust_demand` | Optional string | The selected Rust record set the compiler reads. |
+| `toolchain_access` | Record | The rustc-internal access the Loaf declares: lists of strings `unstable_features`, `toolchain_components` and `sysroot_dependencies`. |
 
 ## `incan fmt`
 
@@ -373,11 +383,13 @@ Usable memory is `hw.memsize_usable` on macOS and `MemTotal` on Linux. The deplo
 
 Each workload reserves one CPU token and its last positive peak from a successful run. Without a recorded peak, a native workload reserves 2 GiB and runs exclusively, while a check reserves 256 MiB. Reservations are capped at the engine's working memory and released when the work completes, is refused, or its engine process ends. A build that does not fit waits; a build is always admitted while no other runs. On macOS the engine also reads the kernel's memory pressure: at a warning, new builds may reserve up to half the working memory, and at a critical level, or once the pressure cannot be read, a new build starts only while no other runs. With [`INCAN_ENGINE_TRACE`](#tracing) set, the engine records its budget and the pressure level, each new reason a build waits (`ordering`, `caller-backlog`, `settlement-slots`, `cpu-tokens`, `memory` or `memory-pressure`), and, for each finished build, its reservation beside the peak memory and the CPU time its processes used.
 
+An engine runs its builds in settlement processes, one build at a time in each. A settlement process ends once it has been idle for 30 seconds, which means no build runs in it and no caller holds a result lease from it. Its exit returns the memory it kept, and a later build starts another. `INCAN_ENGINE_SETTLEMENT_IDLE_MILLIS`, read when the engine starts, sets that time in milliseconds, `0` for an end as soon as it is idle; a value that is not a whole number refuses the engine's start.
+
 ## `oven bakery gc`
 
-Removes superseded manifests, index pages and record segments that no current view or live snapshot lease reaches. A leased old snapshot remains readable, including unopened values. Once collection expires an unleased historical view, a later attempt to lease that descriptor fails. Unreferenced unit and sealed-set payloads are removed unless a live preparation guard protects their digest. Staging is removed, with its reservation, only when its producer's claim is free: the claim its [reservation](#storage-admission) names or, for staging without one, the claim of the identity named in the directory, such as a unit or native compiler exchange. Staging whose producer is not known remains retained. A project's registration holds the units its latest successful result of each unit uses, until a newer result of that unit replaces it or the project's directory is removed. A unit record that only a replaced registration or a removed project used leaves the store with the name entries that select it, so its payloads are removed in the same collection. A record that a current registration reaches, directly or through the records it reaches, stays however long ago it was registered; so does a record that no registration has named, such as one the installed toolchain supplied. A unit a running program was started from stays, with what it reaches, until the program and every program it started have exited: `run` leases the unit under `unit-leases/` in the bakery, and the lease ends with the last of those processes, whatever happens to the owner that made the executable. Collection also removes `cache/codegraph-exports` from the home, where earlier versions kept views of graph exports; an export is read through its links under `graphs/` in the bakery. Nothing expires by age: `--keep-days N` accepts one through six decimal digits, from `0` through `999999`, and does not change what collection keeps. Collection applies to the bakery the [storage policy](#storage-policy) selects.
+Removes superseded manifests, index pages and record segments that no current view or live snapshot lease reaches. A leased old snapshot remains readable, including unopened values. Once collection expires an unleased historical view, a later attempt to lease that descriptor fails. Unreferenced unit and sealed-set payloads are removed unless a live preparation guard protects their digest. Staging is removed, with its reservation, only when its producer's claim is free: the claim its [reservation](#storage-admission) names or, for staging without one, the claim of the identity named in the directory, such as a unit or native compiler exchange. Staging whose producer is not known remains retained. A project's registration holds the units its latest successful result of each unit uses, until a newer result of that unit replaces it or the project's directory is removed. A unit record that only a replaced registration or a removed project used leaves the store with the name entries that select it, so its payloads are removed in the same collection. A record that a current registration reaches, directly or through the records it reaches, stays however long ago it was registered; so does a record that no registration has named, such as one the installed toolchain supplied. A unit a running program was started from stays, with what it reaches, until the program and every program it started have exited: `run` leases the unit under `unit-leases/` in the bakery, and the lease ends with the last of those processes, whatever happens to the owner that made the executable. Collection also removes `cache/codegraph-exports` from the home, where earlier versions kept views of graph exports; an export is read through its links under `graphs/` in the bakery. Nothing expires by age: `--keep-days N` accepts one through six decimal digits, from `0` through `999999`, and does not change what collection keeps. Collection applies to the bakery the [storage policy](#storage-policy) selects. In the home's default location, collection then removes the store of each older [store generation](#store-generations) once every toolchain installed in the home is of this toolchain's generation and no engine still serves it, and prints one line for each store it removed or kept for an engine.
 
-Success exits `0` and reports retained and expired unit counts, retired projects, cleared staging directories and their bytes, and removed layout and payload files and their bytes. A corrupt reachable layout or live lease descriptor, an I/O failure, or continuous arrival of new snapshot leases returns nonzero. A deferred collection removes no layout files. Publication waits during collection; reads through registered snapshots remain available.
+Success exits `0` and reports retained and expired unit counts, retired projects, cleared staging directories and their bytes, and removed layout and payload files and their bytes. A collection checks each reachable index page against its digest, except a page the previous collection checked whose pack still has the file stamp recorded then: device, inode, size, mode, and modification and change times. A pack that changed since it was checked is hashed again. Damage found that way or in any other layout the collection reads, a corrupt live lease descriptor, an I/O failure, or continuous arrival of new snapshot leases returns nonzero. A collection does not look for damage on the storage medium that changes no file stamp. A deferred collection removes no layout files. Publication waits during collection; reads through registered snapshots remain available.
 
 Each byte count sums the logical lengths of removed regular files in its category. The counts exclude replacement manifests, filesystem allocation and shared extents.
 
@@ -397,7 +409,7 @@ Binds the home to the bakery its [storage policy](#storage-policy) selects when 
 
 ## `oven bakery status`
 
-Reports where the selected bakery's bytes are and why they remain. Reading the status writes no registration, record, reservation or staging directory. `--format` accepts `text` (default) or `json`; both state the same facts. Success exits `0`; an unreadable store or an invalid [storage policy](#storage-policy) exits `1`.
+Reports where the selected bakery's bytes are and why they remain. Reading the status writes no registration, record, reservation or staging directory. `--format` accepts `text` (default) or `json`; both state the same facts. The text also lists each [store generation](#store-generations) in the bakery's location with its folder and size, and says when that store can be deleted. Success exits `0`; an unreadable store or an invalid [storage policy](#storage-policy) exits `1`.
 
 Byte counts are logical file lengths. A payload that several projects reach counts once in the live total and once in each of those projects' totals. Filesystem allocation and copy-on-write sharing are not measured.
 
@@ -410,7 +422,7 @@ Byte counts are logical file lengths. A payload that several projects reach coun
 | `accounting` | String | The basis of the byte counts. |
 | `policy` | Object | The effective storage policy: `file`, the configuration file that was read or an empty string, and `root`, `min_free_bytes`, `failed_attempt_ttl_seconds` and `history_ttl_seconds`, each an object with its `value` and its `source`, `default` or the file. `root` is the resolved path the configuration selects, also when `INCAN_BAKERY` overrides it. |
 | `admission` | Object | `available_bytes` observed on the bakery's filesystem, `reserve_bytes`, `reserved_bytes` held by live reservations, and `admissible_bytes`, the largest write admitted now, negative inside the reserve. |
-| `total_bytes` | Integer | Logical bytes of the regular files under the bakery directory. |
+| `total_bytes` | Integer | Logical bytes of the regular files of this toolchain's store, without the other store generations in its location. |
 | `units` | Object | `units`, the unit records, and `payload_bytes`, the unique payload bytes they name. |
 | `live` | Object | `projects` whose directory exists, and the `units` and unique `payload_bytes` their registrations reach. |
 | `roots` | Array | One object per registered project, largest first: `project`, `orphaned` (its directory is gone), `registrations`, and the `units` and `payload_bytes` its registrations reach. |
@@ -449,7 +461,7 @@ A bake whose producer released its claim without sealing has ended. Its staging 
 
 ## Storage policy
 
-`config.toml` in the Incan home may hold `[trust]`, `[storage]`, and `[macro-authority]` tables. The read-only organization file is `/Library/Application Support/Incan/config.toml` on macOS and `/etc/incan/config.toml` on Linux. Authority entries from a configuration file inside the consuming project are refused.
+`config.toml` in the Incan home may hold `[trust]`, `[storage]`, and `[macro-authority]` tables. The read-only organization file is `/Library/Application Support/Incan/config.toml` on macOS and `/etc/incan/config.toml` on Linux; on a host with no known location for it, a command that decides external authority is refused and names the host. Authority entries from a configuration file inside the consuming project, in any folder below its root, are refused.
 
 `[macro-authority]` accepts a `mode` string and an `artifacts` array of distinct lowercase `sha256:` digests. The default mode is `governed`. An applicable policy must name every macro artifact in the compiler process. When both files select a mode for that process, their modes must agree. `observe` and `permissive` select uncontained compilation and produce no reusable build result. Build evidence records the selected mode. A governed product carries its compiler containment receipt.
 
@@ -471,6 +483,12 @@ Omitting `[storage]` or one of its keys selects the storage default.
 | `history-ttl` | Duration string | Maximum automatic diagnostic-history window | `"24h"` |
 
 A command uses the bakery that `INCAN_BAKERY` names when it is set and nonempty, then `storage.root`, then `bakery` in the Incan home. `INCAN_BAKERY` applies to that invocation only and never changes `config.toml`. `oven bakery status` reports the bakery directory and which of the three selected it.
+
+### Store generations
+
+The location `INCAN_BAKERY`, `storage.root` or the default selects holds one store per store generation, and a toolchain uses the store of its own generation. Generation 4, the generation of every toolchain released before generations had folders, is the location itself. A later generation `N` is the folder `gN` in the location. Each generation reads only its own store, so toolchains of two generations can use the same location in turn without a manual step: a toolchain of generation 4 leaves an entry of the location it does not know alone. The home's installed facts follow the same rule in `bakery` in the home, and so does the file in the home that binds its view of the store: `bakery.view` for generation 4 and `bakery-gN.view` for a later generation `N`. The command a developer runs that creates its generation's folder while another generation's store is in the location says so in one line on standard error as it finishes. When an engine created the folder, nothing is printed; `oven bakery status` lists the generations. A store whose format its own generation does not know is refused and names the store to remove.
+
+In the home's default location, `oven bakery gc` removes the store of an older generation once every toolchain installed in the home is of the collecting toolchain's generation: one whose installation that generation's catalog records. A store that an engine recorded in its own `engine` directory still serves stays, and the collection says so in one line; a later collection removes it once that engine has ended. A compiler worker or command of a toolchain that was uninstalled while it still ran is not detected; if it reads the store as it is removed, that one build fails and running it again repairs it. An installed toolchain it does not record states no generation it can read and counts as generation 4, which keeps every older store. A store of a newer generation is never removed by an older toolchain. In a location `INCAN_BAKERY` or `storage.root` selects, nothing is removed: `oven bakery status` lists each generation's store and its size, and an older store can be deleted once no toolchain of its generation uses it.
 
 A duration is a nonnegative integer of at most twelve digits followed by `s`, `m`, `h` or `d`, for seconds, minutes, hours or 24-hour days. An unknown key, a value of another type, an empty `root`, a negative reserve or a malformed duration fails the command that reads the policy, naming the file, the key and the accepted form. Without `INCAN_BAKERY`, selecting the bakery reads the policy, so an invalid configuration fails every command that uses the bakery. A zero reserve adds no reserve; a write must still fit in observed free space. A zero `failed-attempt-ttl` makes an ended attempt reclaimable when its end is first observed. Other tables of the file are not part of this policy.
 
@@ -663,8 +681,9 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `INCAN_OVEN_LINK_OWNERS` | Colon-separated compiler owner directories that [`compile-closure`](#oven-compile-closure) may use for a Loaf's link facts. The first owner whose inventory and compiler digest match the record is used; with none, the Loaf is refused. |
 | `INCAN_OVEN_LINK_OWNER_SUBSTITUTE` | One local compiler owner directory used for a link fact whose recorded owner this host cannot provide, such as one recorded with another host's Clang. It must hold the recorded roles; its own inventory, not the recorded one, keys what it compiles. A non-portable override for that host only. |
 | `INCAN_TARGET` | The target a command compiles for, as [`--target`](#targets) sets it; empty or unset selects the build host. |
+| `INCAN_DEBUG_INFO` | Debug information of the `debug` profile's Incan units. Unset or `lines`: line tables, enough for a backtrace with functions, files and lines. `full`: also the types, variables and scopes a debugger uses to show values and step through code. Another value selects `lines`. The value is part of each unit's identity and of what a request selects, so changing it builds the affected units again and never serves one built with the other value; changing it back selects the earlier build again. It does not change `release`, Rust facets or the installed standard Loaves. |
 | `INCAN_TOOLCHAIN_HOST` | The host whose installation a build of host-domain units alone produces, when that is not the build host: such units are compiled to ship with that installation and never run here. Release production only. |
-| `INCAN_BAKERY` | Optional bakery directory for one invocation. It overrides `storage.root` in the home's `config.toml` without changing the file; otherwise the [storage policy](#storage-policy) selects the bakery, `<INCAN_HOME>/bakery` by default. |
+| `INCAN_BAKERY` | Optional bakery directory for one invocation. It overrides `storage.root` in the home's `config.toml` without changing the file; otherwise the [storage policy](#storage-policy) selects the bakery, `<INCAN_HOME>/bakery` by default. The toolchain uses the store of its [generation](#store-generations) in that directory. |
 | `INCAN_SYSROOT` | Explicit local Rust sysroot for installation. Otherwise installation probes Rustup `1.98.0`, then `rustc`. Identity verification is required. |
 | `INCAN_ENGINE_TRACE` | Existing directory, the [tracing](#tracing) channel. |
 

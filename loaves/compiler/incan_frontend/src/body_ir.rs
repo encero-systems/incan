@@ -200,16 +200,33 @@ pub fn settle_shared_reads_with_selected(
     shared_reads::retain_modules_with_selected(modules, context.into(), selected);
 }
 
-/// Settle fresh owners using admitted namespace frames as immutable ABI evidence, including anonymous bodies.
+/// A settlement given another number of restored-namespace flags than the modules it settles.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Body IR settlement received {flags} restored-namespace flags for {modules} modules")]
+pub struct RestoredFlagsMismatch {
+    /// The modules to settle.
+    pub modules: usize,
+    /// The restored-namespace flags given for them.
+    pub flags: usize,
+}
+
+/// Settle fresh owners using admitted namespace frames as immutable ABI evidence, including anonymous bodies. Each
+/// module has one flag in `restored`, which says whether its namespace was restored.
 pub fn settle_shared_reads_with_namespaces(
     modules: &mut [bir::BodyIrModule],
     context: &[bir::BodyIrModule],
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
     type_infos: &[&TypeCheckInfo],
-) {
-    assert_eq!(modules.len(), restored.len());
+) -> Result<(), RestoredFlagsMismatch> {
+    if modules.len() != restored.len() {
+        return Err(RestoredFlagsMismatch {
+            modules: modules.len(),
+            flags: restored.len(),
+        });
+    }
     shared_reads::retain_modules_with_namespaces(modules, context.into(), selected, restored, type_infos);
+    Ok(())
 }
 
 /// Return the canonical owners whose final Body IR was selected from the graph for this checked module.
@@ -372,6 +389,8 @@ struct BodyBuilder<'type_info, 'source> {
     /// A source ownership proof is retained only for this exact callable. Nested evaluators start without it;
     /// invalid or incomplete evidence refuses the body before ordinary lowering can choose repair copies.
     input_body: Result<Option<crate::typechecker::CheckedInputBody<'type_info>>, &'static str>,
+    /// A separate current-revision lifetime view grants storage release without changing the input ABI.
+    static_storage: Option<crate::typechecker::CheckedStaticStorage<'type_info>>,
     /// Canonical whole owners authenticated by complete source-access coverage before branch lowering.
     input_transfer_subjects: std::collections::BTreeSet<CanonicalSymbolId>,
     /// The argument roots checked Rust calls take as native vectors (`vector_views`).
@@ -639,6 +658,7 @@ mod bodies;
 mod derived_clone_copies;
 mod derived_cursors;
 mod enum_types;
+mod enumeration_values;
 mod opaque_returns;
 mod parameter_types;
 mod partial_closures;

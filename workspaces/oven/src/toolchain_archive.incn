@@ -52,7 +52,7 @@ from toolchain_target_pack import target_installation
 from rust_target import decoded
 from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_RELEASE, rust_install_command
 from registry_units import RegistryUnit
-from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
+from registry_shipping import packed_checkout, ships, ships_member, ships_search, shipped_entries
 from archive_graph_refresh import ArchiveGraphRefresh, RefreshedGraph
 from graph_cache import GraphUnit, read_origins_of
 from observation import FileMetadata, file_digest, observe, observed_metadata
@@ -65,7 +65,8 @@ from jec import begin, record
 from installation_check import verify_runtime
 from installation_capability import probe_driver_capability
 from installation_runtime import install_runtime_link, retain_install_runtime
-from toolchain_switch import DECOMPRESSED_ARCHIVE, InstallSwitch, SIGNER_DIRECTORY, install_switch, trust_directory
+from toolchain_switch import InstallSwitch, SIGNER_DIRECTORY, install_switch, trust_directory
+from toolchain_members import admit_archive_member, admit_toolchain_path
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
@@ -86,6 +87,8 @@ const FROM_PROFILE: str = "../../../"
 # The producer record of a native document names the builder's bytes; the archive restates that document, so the
 # record stays behind.
 const RESTATED_RECORD_SUFFIX: str = "native.json.oven-unit"
+# The typed record of the commit an installation was built from, which its builder writes beside the manifest.
+const INSTALLED_SOURCE_RECORD: str = "installed-source.comic"
 pub const PACK_USAGE: str = "incan toolchain pack OUT"
 pub const INSTALL_USAGE: str = "incan toolchain install ARCHIVE"
 pub const VERIFY_USAGE: str = "incan toolchain verify ASSET"
@@ -209,6 +212,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     mut description = portable_description(driver, abi, externs, search)
     if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
         description = replaced(description, DISPATCH_DIGEST, JsonValue.string(dispatch))?
+    stage_installed_source(directory, stage)?
     installed = read_json(directory.joinpath("toolchain.json"))?
     if let Some(value) = installed.get(LIBRARY_SOURCES):
         description = replaced(description, LIBRARY_SOURCES, value)?
@@ -564,7 +568,7 @@ pub class ToolchainStage:
         make_directory(destination)?
         for name in sorted([entry.name() for entry in io_result(source.iterdir())?]):
             entry = source.joinpath(name)
-            if not portable_artifact(entry):
+            if not portable_artifact(entry) or not ships_member(relative, name):
                 continue
             if name == "native.json" or name.endswith(".native.json"):
                 self.native_document(entry, destination.joinpath(name), prefix)?
@@ -685,6 +689,14 @@ def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str],
         return Err(f"{source.0}: expected a regular macOS Rust standard library")
     link_file(source, stage.joinpath(DISPATCH_LIBRARY))?
     return Ok(Some(file_digest(source)?))
+
+
+pub def stage_installed_source(directory: Path, stage: Path) -> Result[None, str]:
+    """Ship the typed record of the commit the installation was built from, where its builder wrote one."""
+    source = directory.joinpath(INSTALLED_SOURCE_RECORD)
+    if source.is_file():
+        link_file(source, stage.joinpath(INSTALLED_SOURCE_RECORD))?
+    return Ok(None)
 
 
 pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
@@ -1177,23 +1189,6 @@ def install_staged(
     return verify_runtime(oven.0, selection.qualification_project())
 
 
-pub def admit_archive_member(path: str) -> Result[None, str]:
-    """Admit only portable members, reserving the locally bound runtime, Oven and verified trust record."""
-    if path.startswith("/"):
-        return Err(f"unsafe toolchain archive member: {path}")
-    mut parts: list[str] = []
-    for part in path.split("/"):
-        if part == "..":
-            return Err(f"unsafe toolchain archive member: {path}")
-        if part != "" and part != ".":
-            parts.append(part)
-    if len(parts) > 0 and parts[0] in ["sysroot", SIGNER_DIRECTORY, DECOMPRESSED_ARCHIVE]:
-        return Err(f"unsafe toolchain archive member: {path}")
-    if len(parts) > 1 and parts[0] == "bin" and parts[1] == "incan":
-        return Err(f"unsafe toolchain archive member: {path}")
-    return Ok(None)
-
-
 def verify_contents(toolchain: Toolchain) -> Result[None, str]:
     """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
     mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
@@ -1213,9 +1208,7 @@ def verify_contents(toolchain: Toolchain) -> Result[None, str]:
 def validate_paths(document: JsonValue) -> Result[None, str]:
     """An installation accepts portable manifest paths only; bootstrap absolute paths belong to packing."""
     for path in manifest_paths(document)?:
-        if path == "":
-            return Err(f"toolchain manifest path is not portable: {path}")
-        admit_archive_member(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
+        admit_toolchain_path(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
     if required_text(document, "sysroot")? != "sysroot":
         return Err("packed toolchain sysroot must name its local `sysroot` link")
     return Ok(None)

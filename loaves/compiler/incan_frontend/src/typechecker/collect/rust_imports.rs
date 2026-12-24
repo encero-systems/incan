@@ -9,6 +9,10 @@ use crate::typechecker::type_info::RustTraitImportInfo;
 use incan_lang::interop::{RustItemKind, RustTraitAssoc, RustVisibility};
 use std::collections::HashSet;
 
+/// Rust paths Incan 0.5 documented and this release removed, as (crate, first module, crate path that replaced it).
+const RETIRED_RUST_PATHS: &[(&str, &str, &str)] =
+    &[("incan_stdlib", "testing", incan_lang::lang::stdlib::facets::TESTING)];
+
 impl TypeChecker {
     /// Collect a Rust crate or crate-path import and attach metadata when available.
     pub(super) fn collect_rust_crate_import(
@@ -18,7 +22,9 @@ impl TypeChecker {
         alias: Option<&Ident>,
         span: Span,
     ) {
-        if self.reject_unsupported_rust_core_alloc(crate_name, span) {
+        if self.reject_retired_rust_path(crate_name, path, span)
+            || self.reject_unsupported_rust_core_alloc(crate_name, span)
+        {
             return;
         }
 
@@ -50,7 +56,8 @@ impl TypeChecker {
         items: &[ImportItem],
         span: Span,
     ) {
-        if self.reject_unavailable_rust_crate(crate_name, span) {
+        if self.reject_retired_rust_path(crate_name, path, span) || self.reject_unavailable_rust_crate(crate_name, span)
+        {
             return;
         }
 
@@ -66,6 +73,26 @@ impl TypeChecker {
             };
             self.define_rust_import_binding(name, info, span);
         }
+    }
+
+    /// Refuse a Rust path an earlier release documented and this release removed, naming the path that replaced it.
+    ///
+    /// The refusal is the same wherever the file is checked, tested or built: no route translates the earlier path.
+    /// Returns `true` when the path is removed and an error was emitted.
+    fn reject_retired_rust_path(&mut self, crate_name: &str, path: &[Ident], span: Span) -> bool {
+        let Some(module) = path.first() else {
+            return false;
+        };
+        let Some((_, _, current)) = RETIRED_RUST_PATHS
+            .iter()
+            .find(|(retired_crate, retired_module, _)| *retired_crate == crate_name && retired_module == module)
+        else {
+            return false;
+        };
+        let retired = format!("{crate_name}::{module}");
+        self.errors
+            .push(errors::retired_rust_import_path(&retired, current, span));
+        true
     }
 
     /// Emit the RFC 005 diagnostic for unsupported `rust::core` / `rust::alloc` imports.
@@ -287,6 +314,9 @@ impl TypeChecker {
 }
 
 #[cfg(test)]
+mod retired_path_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -338,8 +368,7 @@ mod tests {
         displayed: Option<&str>,
     ) -> Result<RustItemInfo, Box<dyn std::error::Error>> {
         use crate::rust_abi_cache::{
-            LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, RustAbiCache,
-            encode_selected_rust_abi_entries,
+            LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
         };
         let item = |path: &str, displayed: Option<&str>| RustItemMetadata {
             canonical_path: path.into(),
@@ -369,9 +398,13 @@ mod tests {
         };
         let items = [(definition, item(definition, None)), (alias, item(alias, displayed))];
         let declarations = BTreeMap::from([(definition.to_owned(), declared), (alias.to_owned(), exported)]);
-        let bytes = encode_selected_rust_abi_entries(items.iter().map(|(path, item)| (*path, item)), &declarations)?;
+        let facts = NativeFacts {
+            items: items.into_iter().map(|(path, item)| (path.to_owned(), item)).collect(),
+            declarations,
+            ..NativeFacts::new()
+        };
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(bytes)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("native", &facts)?));
         let mut checker = TypeChecker::new();
         checker.set_loaves(Arc::new(loaves));
         let metadata = checker.rust_item_metadata_for_path(alias);
@@ -417,7 +450,7 @@ mod tests {
     fn a_renamed_export_this_unit_selects_keeps_its_spelling() -> Result<(), Box<dyn std::error::Error>> {
         use crate::rust_abi_cache::{
             LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
-            RustPublicRoot, RustTypeIdentity, encode_native_facts,
+            RustPublicRoot, RustTypeIdentity,
         };
         let definition = "native::sync::Gate";
         let alias = "native::sync::RawGate";
@@ -466,10 +499,7 @@ mod tests {
         );
         let mut loaves = LoafIndex::default();
         let requested = BTreeSet::from([definition.to_owned(), alias.to_owned()]);
-        loaves.add_rust_fact_cache(
-            &requested,
-            Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?),
-        );
+        loaves.add_rust_fact_cache(&requested, Arc::new(RustAbiCache::from_facts("native", &facts)?));
         loaves.bind_rust_crates([("native", std::path::Path::new("libnative.rlib"))]);
         let mut checker = TypeChecker::new();
         checker.set_loaves(Arc::new(loaves));

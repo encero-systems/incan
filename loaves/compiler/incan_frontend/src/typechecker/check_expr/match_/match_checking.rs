@@ -195,10 +195,7 @@ impl TypeChecker {
 
             match &arm.node.body {
                 MatchBody::Expr(e) => {
-                    let arm_ty = match expected {
-                        Some(expected) => self.check_expr_with_expected(e, Some(expected)),
-                        None => self.check_expr(e),
-                    };
+                    let arm_ty = self.check_branch_value(e, expected);
                     if arm_ty.has_inference_hole() {
                         open_arm_values.push(e);
                     }
@@ -281,7 +278,7 @@ impl TypeChecker {
         let mut refined = first.clone();
         for (observed, _) in &values[index + 1..] {
             if self.types_compatible(observed, &refined) {
-                Self::refine_empty_list_member(&mut refined, observed, &seed.node);
+                Self::refine_empty_collection_member(&mut refined, observed, &seed.node);
             }
         }
         values[index].0 = refined;

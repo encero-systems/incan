@@ -11,7 +11,6 @@ uses those bindings instead of inferring a dependency's identity from an artifac
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
-from rust::std::env import current_exe
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::rc import Rc
 from rust::std::thread import sleep
@@ -32,9 +31,11 @@ from native_references import native_anchors, rust_native_document
 pub from native_references import closure_search, native_search
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import trace
+from native_jobs import WorkerJobs
 from publication import publish
 from request_environment import rust_environment
 from rust_activation import DependencyDomain, TargetConfiguration
+from rust_test_edges import production_facet
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
@@ -51,8 +52,9 @@ from rust_freshness import (
 from rust_graph_refresh import retain_rust_library_graph
 from rust_library_identity import installed_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
-from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
-from rust_portable import portable_reusable, record_portable
+from rust_library_items import graph_members, publish_rust_graph, record_graph_observation, registry_crates
+from registry_units import RegistryUnits
+from rust_portable import portable_reusable, portable_staleness, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import (
     baked_rust, claim_rust, macro_library_evidence, rust_store, rust_unit_name, seal_rust, stored_library, view_prior_evidence,
@@ -97,7 +99,7 @@ from rust_build import (
     selected_toolchain,
 )
 from rust_binaries import compile_binary
-from rust_scheduler import RustUnitSchedule, unit_reservation
+from rust_scheduler import RustUnitSchedule, scheduler_executable, unit_reservation
 from rust_unit_receipts import baked_caller_plan, read_receipt, receipt_document, receipt_units
 from apple_sdk import defer_sdk_link_diagnostic
 from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
@@ -270,8 +272,12 @@ def settle_rust_dependencies(
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reasons: Dict[str, str] = {}
+    jobs = WorkerJobs.for_request()
     while not schedule.done():
-        for position in schedule.admit():
+        admitted = schedule.admit()
+        ready = len([position for position in admitted if blocking_unit(dependencies[position], failed) == ""])
+        share = jobs.admitted(len(active.workers), ready)
+        for position in admitted:
             facet = dependencies[position]
             trace(
                 f"Rust scheduler admitted {facet.key()} reservation={unit_reservation(facet)} active={schedule.active_count()}",
@@ -282,7 +288,7 @@ def settle_rust_dependencies(
                 reasons[facet.key()] = f"{facet.project}: blocked by {blocker}"
                 schedule.finish(position)?
                 continue
-            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory, callers)?
+            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory, callers, share)?
         if schedule.done():
             break
         if schedule.stalled():
@@ -325,6 +331,7 @@ def start_scheduled_unit(
     built: Dict[str, BuiltUnit],
     directory: Path,
     callers: CallerPlan,
+    jobs: WorkerJobs = WorkerJobs(),
 ) -> Result[RunningUnit, str]:
     """Start one internal worker with an atomic receipt of exactly the dependencies already completed."""
     inputs = directory.joinpath(f"{position}.inputs.json")
@@ -336,7 +343,7 @@ def start_scheduled_unit(
     executable = scheduler_executable()?
 
     mut command = Command.new(executable)
-    command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(request.project)
+    command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(jobs.operand()).arg(request.project)
     command.arg("--profile").arg(request.profile)
     if not request.default_features:
         command.arg("--no-default-features")
@@ -350,18 +357,6 @@ def start_scheduled_unit(
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
     child = command.spawn().map_err((error) => f"cannot start scheduled build for {facet.project}: {error}")?
     return Ok(RunningUnit(child=Rc.new(RefCell.new(child)), result=result))
-
-
-def scheduler_executable() -> Result[str, str]:
-    """
-    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
-    program that cannot be located is refused with the cause.
-    """
-    configured = get_or("OVEN_ENGINE_BINARY", "")
-    if configured != "":
-        return Ok(configured)
-    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
-    return Ok(str(found.to_string_lossy().into_owned()))
 
 
 pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: Path) -> Result[RustWorkerReply, str]:
@@ -788,9 +783,10 @@ def installed_rust_library(
     outputs = [artifact] + graph_members(graph) + [dependencies]
     stamp = state.joinpath("library.oven-inputs")
     graph_stamp = state.joinpath("installed.graph-inputs")
-    why = staleness(outputs, installed_stamp(directory, stamp), key)?
+    mut why = staleness(outputs, installed_stamp(directory, stamp), key)?
     if why != "":
         if not portable_reusable(directory, key, outputs, Some(state))?:
+            why = portable_staleness(directory, key, why)?
             source = Path(declared.library)
             if not source.is_file():
                 return Err(
@@ -867,7 +863,8 @@ pub def library_compile_arguments(
         context = fingerprint([unit, declared.package, declared.version])?
         metadata = rust_metadata(profile, context)
     outputs = ["--out-dir", directory.0, "-C", metadata, "-C", f"extra-filename=-{unit}"]
-    linked = linking_with_profile(facet, request, built, search, profile)?
+    # The library is the production unit in a test activation too: a test-only edge is linked by the test program.
+    linked = linking_with_profile(production_facet(facet, request.manifests)?, request, built, search, profile)?
     mut unit_options: list[str] = []
     # A published registry unit is compiled as its authors released it: its lints never fail a consumer's build.
     if request.publisher is not None:
@@ -1205,6 +1202,7 @@ def compile_incan_library(
                 facet.features,
                 artifact.0,
                 selected,
+                linked_libraries(providers, request.registry)?,
                 loaves,
                 dependency_search,
                 toolchain,
@@ -1246,6 +1244,18 @@ def compile_incan_library(
     if let Some(work) = accounting:
         work.record(facet.project, completed.provider_body_count)
     return Ok(library)
+
+
+def linked_libraries(built: Dict[str, BuiltUnit], registry: RegistryUnits) -> Result[list[Tuple[str, str]], str]:
+    """The crates a provider links, by name and artifact: each unit built for its graph, then each registry entry."""
+    mut linked: list[Tuple[str, str]] = []
+    for key in sorted([key for key in built.keys()]):
+        unit = built[key]
+        if unit.artifact != "":
+            linked.append((unit.crate_name, unit.artifact))
+    for native in registry_crates(registry)?:
+        linked.append((native.name, native.path))
+    return Ok(linked)
 
 
 def provider_dependencies(

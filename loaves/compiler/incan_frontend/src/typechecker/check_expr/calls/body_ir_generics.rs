@@ -163,6 +163,9 @@ impl TypeChecker {
             };
             let expected = normalized(&parameter.ty, &names, self);
             let actual = testing_argument.unwrap_or_else(|| self.body_ir_argument_type(expression, actual));
+            if matches!(&actual, ResolvedType::Generic(base, _) if base == "Awaitable") {
+                self.consume_async_call(expression);
+            }
             let view = identity
                 .and_then(|identity| self.type_info.declarations.ownership_contracts.get(identity))
                 .zip(slot)

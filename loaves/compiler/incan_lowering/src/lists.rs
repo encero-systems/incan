@@ -85,8 +85,9 @@ pub fn list_parameter_type(ty: &PlanType, mutable: bool) -> PlanType {
     }
 }
 
-/// A source parameter's frame storage: the collection and iterable references above, and for a `mut` text, model,
-/// enum, tuple or owned callable parameter the exclusive borrow of the caller's value.
+/// A source parameter's frame storage: inferred int, float and bool keep their by-value contract, while other
+/// caller-visible mutable bindings lend their exact scalar, tuple, nominal, callable or collection storage. The
+/// interop boundary selects foreign owned inputs independently before reaching this rule.
 pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
     if is_exclusive_borrow(ty) {
         return ty.clone();
@@ -97,7 +98,18 @@ pub fn parameter_storage_type(ty: &PlanType, mutable: bool) -> PlanType {
             PlanType::Model(owner, name) => return PlanType::ModelMutRef(*owner, name.clone()),
             PlanType::Enum(owner, name) => return PlanType::EnumMutRef(*owner, name.clone()),
             PlanType::Tuple(elements) => return PlanType::TupleMutRef(elements.clone()),
-            PlanType::Closure(_) | PlanType::ExclusiveClosure(_) => return PlanType::ScalarMutRef(vec![ty.clone()]),
+            PlanType::Closure(_)
+            | PlanType::ExclusiveClosure(_)
+            | PlanType::FunctionPointer(_)
+            | PlanType::FrozenStr
+            | PlanType::FrozenBytes
+            | PlanType::FrozenCollection(..)
+            | PlanType::Decimal
+            | PlanType::TypeToken(_)
+            | PlanType::Unit => return PlanType::ScalarMutRef(vec![ty.clone()]),
+            value if crate::numerics::numeric_carrier(value) && !matches!(value, PlanType::Int | PlanType::Float) => {
+                return PlanType::ScalarMutRef(vec![ty.clone()]);
+            }
             _ => {}
         }
     }
@@ -137,5 +149,6 @@ pub fn is_exclusive_borrow(ty: &PlanType) -> bool {
             | PlanType::EnumMutRef(..)
             | PlanType::TupleMutRef(_)
             | PlanType::NativeArrayMutRef(..)
+            | PlanType::ScalarMutRef(_)
     )
 }

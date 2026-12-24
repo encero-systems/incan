@@ -4,8 +4,68 @@
 //! splice in [`__incan_ordinal_map_string_fast_impls!`](crate::__incan_ordinal_map_string_fast_impls) for borrowed
 //! string-key lookup and call the key-encoding helpers below. Both hash with xxh3, which is why they live in this
 //! facet rather than in `incan_std_primitives`: a program that never imports `std.collections` links no hasher.
+//!
+//! [`find_or_claim`] and [`find_or_claim_with`] serve the insertion-ordered collections: one search that finds a key or
+//! claims its slot. Incan code cannot hold a map's entry in a generic body that a consumer instantiates.
 
 pub(crate) mod ordinal_map;
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hash};
+
+/// Find the number `key` holds in the hashed index of an insertion-ordered collection, or claim `next` for it.
+///
+/// One search answers both cases. A present key gives `Ok` with its number and is dropped. An absent key moves into
+/// the index with the number `next`, and `Err` hands back one copy of it for the collection's entry list. The caller
+/// records that entry before anything else reads the index.
+pub fn find_or_claim<K: Eq + Hash + Clone, S: BuildHasher>(
+    index: &mut HashMap<K, i64, S>,
+    key: K,
+    next: i64,
+) -> Result<i64, K> {
+    match index.entry(key) {
+        Entry::Occupied(found) => Ok(*found.get()),
+        Entry::Vacant(vacant) => {
+            let copy = vacant.key().clone();
+            vacant.insert(next);
+            Err(copy)
+        }
+    }
+}
+
+/// Find `key`'s number like [`find_or_claim`], or make its value with `make` and claim `next` for it.
+///
+/// `make` runs only for an absent key, before the key takes its slot, so a `make` that raises leaves the index as it
+/// was. A claimed key gives `Err` with one copy of the key and the value made for it.
+pub fn find_or_claim_with<K: Eq + Hash + Clone, V, S: BuildHasher, F: FnOnce() -> V>(
+    index: &mut HashMap<K, i64, S>,
+    key: K,
+    next: i64,
+    make: F,
+) -> Result<i64, (K, V)> {
+    match index.entry(key) {
+        Entry::Occupied(found) => Ok(*found.get()),
+        Entry::Vacant(vacant) => {
+            let value = make();
+            let copy = vacant.key().clone();
+            vacant.insert(next);
+            Err((copy, value))
+        }
+    }
+}
+
+/// Lower by one every position after `removed` in a key-to-position index.
+///
+/// No module of this tree calls it. A relink compiles the seed toolchain's standard modules against this crate, and
+/// the seed's insertion-ordered collections still import it. Remove it once the seed ships the handle index.
+pub fn lower_positions_after<K, S: BuildHasher>(positions: &mut HashMap<K, i64, S>, removed: i64) {
+    for position in positions.values_mut() {
+        if *position > removed {
+            *position -= 1;
+        }
+    }
+}
 
 /// Compiler-only ordinal-key helpers used by compiled Incan code.
 #[doc(hidden)]

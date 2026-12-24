@@ -1,0 +1,19 @@
+# behavior: Rest packs collect values while named parameters carry explicit input ownership
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   A rest parameter collects values, not the input ownership mode 'Borrowed[Int]'
+#   A rest parameter collects values, not the input ownership mode 'BorrowedMut[Int]'
+#   --> <project>/src/main.incn:14:25
+#   --> <project>/src/main.incn:18:24
+
+"""Use a named borrowed collection when the call must lend its existing storage."""
+
+
+def positional(*values: Borrowed[int]) -> None:
+    pass
+
+
+def keywords(**values: BorrowedMut[int]) -> None:
+    pass

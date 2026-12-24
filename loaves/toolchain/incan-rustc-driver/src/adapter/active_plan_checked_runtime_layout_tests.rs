@@ -242,7 +242,7 @@ fn verify_collection_runtime_calls(
         "incan_native_runtime::repeat_list",
         "incan_native_runtime::register_callable_name",
         "incan_native_runtime::sorted_list",
-        "incan_native_runtime::sum_int",
+        "incan_native_runtime::sum_list",
         "incan_native_runtime::frozen_list_text_items",
         "incan_native_runtime::index_text_cached",
         "incan_native_runtime::slice_text_cached",
@@ -265,7 +265,7 @@ fn verify_collection_runtime_calls(
         "incan_native_runtime::checked_newtype_field_result",
         "incan_native_runtime::parse_int",
         "incan_native_runtime::parse_float",
-        "incan_native_runtime::absolute_int",
+        "incan_native_runtime::absolute_integer",
         "incan_native_runtime::truth_int",
         "incan_native_runtime::truth_float",
         "incan_native_runtime::truth_bool",
@@ -279,7 +279,7 @@ fn verify_collection_runtime_calls(
         "incan_native_runtime::extend_dict",
         "incan_native_runtime::enumerate_text",
         "incan_native_runtime::enumerate_bytes",
-        "incan_native_runtime::enumerate_list",
+        "incan_native_runtime::enumerate_slice",
     ] {
         let expected = placed
             .externals
@@ -576,8 +576,8 @@ fn verify_collection_callback_adapters(
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        17,
-        "expected eight checked evaluator and constructor pairs and one capture-free evaluator"
+        18,
+        "expected eight checked evaluator and constructor pairs and two capture-free evaluators: a callback and the function item lent to a callable"
     );
     for helper in helpers {
         assert!(

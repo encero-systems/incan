@@ -514,6 +514,7 @@ impl TypeChecker {
         }
 
         // Then check the main program
+        self.forget_dependency_type_rows_declared_by(program);
         let _trace = tracing::trace_span!(
             target: "incan::invocation",
             "incan_frontend::check_program",
@@ -626,6 +627,7 @@ impl TypeChecker {
                 self.refresh_dependency_member_symbols(dependencies, false);
             }
         }
+        self.forget_dependency_type_rows_declared_by(program);
         let _trace = tracing::trace_span!(
             target: "incan::invocation",
             "incan_frontend::check_program",
@@ -633,5 +635,21 @@ impl TypeChecker {
         )
         .entered();
         self.check_program_with_dependency_semantics(program)
+    }
+
+    /// Drop the compiled-library type rows that a dependency left under a name this module declares itself.
+    ///
+    /// A dependency module's imports are its own lexical scope, but its interface carries the rows its imports bound
+    /// by their spelling (`Metadata` for `from std.primitives.crumb.values import Metadata`), and every lookup of a
+    /// module-level name reads such a row before the module's own declarations. The module's own `model Metadata` then
+    /// resolved to the dependency's import. Rows under a provider-qualified key never equal a declared name and stay.
+    fn forget_dependency_type_rows_declared_by(&mut self, program: &Program) {
+        for declaration in &program.declarations {
+            if let Some(name) = declaration_name(declaration)
+                && self.public_library_type_identities.contains_key(name)
+            {
+                self.public_library_type_identities.remove(name);
+            }
+        }
     }
 }

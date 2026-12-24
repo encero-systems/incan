@@ -1,15 +1,16 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import File, metadata, read_dir, symlink_metadata
-from rust::std::os::unix::fs import MetadataExt
+from rust::std::fs import File, metadata, read_dir
+from rust::std::io import ErrorKind
 from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_status import FileStatus
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusive, shared
 from std.primitives.fs import open_read, read_chunk
 from loaf.durability import barrier, sync_ordered
-from loaf.store.path import StoreContextRef, StorePath, StorePathOps, directory_entry_bytes, store_context
+from loaf.store.path import StoreContextRef, StoreIoError, StorePath, StorePathOps, directory_entry_bytes, store_context
 from loaf.store.segment_data import SegmentData
 from loaf.store.backing import CapturedPayload, StoreBacking, disk_generation, disk_observation
 
@@ -131,9 +132,12 @@ def _children(_context: StoreContextRef, path: str, maximum: int) -> Result[Opti
     return Ok(Some(values))
 
 
-def _length(_context: StoreContextRef, path: str) -> Result[int, str]:
-    """Return one disk file's length."""
-    return _path(path).length()
+def _length(_context: StoreContextRef, path: str) -> Result[int, StoreIoError]:
+    """Return one disk file's length, or a failure that says whether the metadata read found the file gone."""
+    match metadata(path):
+        Ok(found) => return Ok(int(found.len()))
+        Err(error) =>
+            return Err(StoreIoError(path=path, detail=str(error), missing=error.kind() == ErrorKind.NotFound))
 
 
 def _copy(_context: StoreContextRef, source: str, target: str) -> Result[None, str]:
@@ -150,24 +154,24 @@ def _capture_payload(
     renamed, so nothing is written. Any other file is copied by the filesystem, as a clone where it can, and must
     show one generation before and after. Either way no producer keeps a name for the bytes the store installs.
     """
-    found = symlink_metadata(source).map_err((error) => str(error))?
-    before = metadata(source).map_err((error) => str(error))?
-    if not before.is_file():
+    found = _status(source, false)?
+    before = _status(source, true)?
+    if not before.regular:
         return Err("payload source is not a regular file")
-    size = int(before.len())
+    size = before.size
     if let Some(expected) = length:
         if size != expected:
             return Err("payload source length does not match the admitted extent")
     mut written = 0
     # A link shares its bytes with another name, and a move to another filesystem fails: both are copied instead.
-    exclusively = consumed and found.is_file() and found.nlink() == 1
+    exclusively = consumed and found.regular and found.links == 1
     if exclusively and _path(source).replace(_path(target)).is_ok():
-        if metadata(target).map_err((error) => str(error))?.nlink() != 1:
+        if _status(target, true)?.links != 1:
             return Err("payload source gained another name during capture")
     else:
         _copy(context, source, target)?
         written = size
-        after = metadata(source).map_err((error) => str(error))?
+        after = _status(source, true)?
         if disk_observation(before) != disk_observation(after):
             return Err("payload source changed during capture")
     digest = hexlify(_digest(context, target, "sha256")?)
@@ -225,8 +229,12 @@ def _map_read(_context: StoreContextRef, path: str) -> Result[MappedFile, str]:
 
 def _file_generation(_context: StoreContextRef, path: str) -> Result[Option[str], str]:
     """Observe replacement, writes and permission changes with one status query."""
-    observed = metadata(path).map_err((error) => str(error))?
-    return Ok(disk_generation(observed))
+    return Ok(disk_generation(_status(path, true)?))
+
+
+def _status(path: str, follow: bool) -> Result[FileStatus, str]:
+    """Observe one disk entry, through a symbolic link or of the link itself."""
+    return FileStatus.of_path(RustPath.new(path), follow).map_err((error) => str(error))
 
 
 def _open_backing(_context: StoreContextRef, path: str) -> Result[StoreBacking, str]:

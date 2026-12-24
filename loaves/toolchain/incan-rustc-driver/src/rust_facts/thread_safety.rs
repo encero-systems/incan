@@ -45,6 +45,7 @@ pub(super) fn retain(
     mut pending: HashSet<DefId>,
     definitions: &mut BTreeMap<String, DefId>,
     layouts: &mut HashMap<DefId, Vec<StoredField>>,
+    leaves_foreign: bool,
 ) {
     let markers = [sym::Send, sym::Sync].map(|name| tcx.get_diagnostic_item(name));
     let mut visited = HashSet::new();
@@ -53,6 +54,7 @@ pub(super) fn retain(
         if !matches!(tcx.def_kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union)
             || !visited.insert(def)
             || !has_selected_native_crate(tcx, def)
+            || (leaves_foreign && !def.is_local())
         {
             continue;
         }

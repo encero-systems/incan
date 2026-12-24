@@ -56,14 +56,14 @@ from rust_registry import bind_installed_standard_registry, read_registry_units,
 from rust_manifest import rust_facet
 from mixed_rust_inputs import prepare_mixed_rust
 from rust_freshness import RELAXED_MACRO_REFUSAL
-from rust_library_items import append_linked_record_sets
+from rust_library_items import append_linked_record_sets, registry_crates
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from search_index import search_index
 from target_link import dual_macro_builds, shipped_host_units, with_shipped_externs
 from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
-from standalone_rust import bind_published, standalone_crates
+from standalone_rust import bind_published, standalone_selection
 from unit import CheckedProductRefusal, UnitDescription, UnitLoaf, describe
 from observation import reasoning_traced, trace
 from intake import ManifestReader
@@ -74,6 +74,7 @@ from loaf.unit_compiler import (
     NativeLibraryReuse, PreparedUnitCompletion, UnitCompileOptions, compile_prepared_unit_completion,
 )
 from provider_body_work import ProviderBodyWork
+from retained_receipt_selection import RetainedCheck
 from callable_products import retain_callable_products
 from preparation_evidence import PreparationEvidence
 from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
@@ -96,6 +97,8 @@ from compile_time_trust import MissingTrust, combine as combine_trust, decide, d
 const NATIVE_LIBRARY_INPUTS: str = ".native-library-inputs"
 # Follows a reuse report when the Fact was sealed after this command first looked for it.
 const BUILT_MEANWHILE: str = " (built meanwhile by another command)"
+# Reports a unit another command sealed while a request that compares a changed capture waited for its claim.
+pub const SEALED_MEANWHILE: str = "sealed meanwhile by another command; runs again on the graph it published"
 pub const NATIVE_LIBRARY_CODE_GENERATED: str = "native library code generation: "
 pub const NATIVE_LIBRARY_WORK_UNAVAILABLE: str = "native library work unavailable for "
 
@@ -131,6 +134,7 @@ pub def compile_incan_library(
     features: list[str],
     output: str,
     bindings: list[Tuple[str, str]],
+    linked: list[Tuple[str, str]],
     loaves: list[Tuple[str, str]],
     search: list[str],
     toolchain: Toolchain,
@@ -172,6 +176,9 @@ pub def compile_incan_library(
         else:
             unit = add_extern(unit, native)?
     unit.search = search
+    # Its selected sets may forward to any crate it links, which is every crate its libraries link, not only its own
+    # bindings: the graph's built units and selected registry entries.
+    unit.linked_crates = [NativeCrate(name=name, path=path) for name, path in linked]
     ready = prepare_linked(unit, toolchain)?
     # 3. The ordinary library stamp preserves a current artifact for either language's consumer.
     prepared = with_callable_products(ready, toolchain)
@@ -198,6 +205,7 @@ def rebase_loaves(declared: list[UnitLoaf], providers: list[Tuple[str, str]]) ->
                 toolchain_provided=loaf.toolchain_provided,
                 source_root=loaf.source_root,
                 registry_id=loaf.registry_id,
+                admitted_copy=loaf.admitted_copy,
             ),
         )
     return result
@@ -472,6 +480,8 @@ pub model RecordedLibrary:
 
     pub completion: PreparedUnitCompletion
     pub baked: bool = false
+    # Another command sealed the identity while this request waited for its claim: see `obtain_recorded_library`.
+    pub sealed_meanwhile: bool = false
     pub identity: str
     pub warnings: str = ""
     pub claim: Option[Rc[LockGuard]] = None
@@ -483,6 +493,7 @@ pub model RecordedLibrary:
 pub def obtain_recorded_library(
     store: Path, library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, records: LibraryRecords,
     ranked: Option[RankedBuildInputs], plan_reads: PlanReads, recompile: bool, documents: SignatureDocSelection,
+    retained_check: RetainedCheck = RetainedCheck(),
 ) -> Result[RecordedLibrary, str]:
     """
     Obtain a library through the records route, under the same identity and Fact as an ordinary library compile
@@ -490,7 +501,11 @@ pub def obtain_recorded_library(
 
     1. Register the identity and reuse its sealed Fact, unless the capture changed what the retained records were
        made from (`recompile`).
-    2. Otherwise claim it and compile it with the selected records and the ranked pages of its changed owners.
+    2. Otherwise claim it and compile it with the selected records and the ranked pages of its changed owners, once
+       `retained_check` finds those records current; a stale one compiles nothing, and the caller reads it from the
+       check. A Fact another command sealed while this one waited is reused; with `recompile` this request's capture
+       was compared against a graph that command has since published to, so it compiles nothing and the caller runs
+       it again on that graph (`sealed_meanwhile`).
     3. Prepare the Fact without sealing it: the caller's commit publishes it with the library's records, then views
        it (`view_library`) and commits the registration.
     """
@@ -504,6 +519,7 @@ pub def obtain_recorded_library(
             ))
     # 2. One bake of the identity at a time; a Fact another command sealed meanwhile is reused.
     prior = previous_native_library(store, output.parent(), library, toolchain)?
+    sealed_before = recompile and find(store, identity)? is not None
     held = claim(store, identity)?
     if not recompile:
         if let Some(reused) = reused_library(
@@ -512,6 +528,16 @@ pub def obtain_recorded_library(
             return Ok(RecordedLibrary(
                 completion=reused, identity=identity, warnings=warnings, registration=registration,
             ))
+    elif not sealed_before and find(store, identity)? is not None:
+        trace(f"unit {library.package} library: {SEALED_MEANWHILE}")
+        return Ok(RecordedLibrary(
+            completion=PreparedUnitCompletion(code=0), sealed_meanwhile=true, identity=identity, warnings=warnings,
+            registration=registration,
+        ))
+    if not retained_check.compiles()?:
+        return Ok(RecordedLibrary(
+            completion=PreparedUnitCompletion(code=0), identity=identity, warnings=warnings, registration=registration,
+        ))
     mut pages = records.pages.clone()
     mut methods: Dict[str, list[MethodLookup]] = {}
     mut witnesses = ""
@@ -806,11 +832,12 @@ pub def prepare_native(
         unit = resolve_dependencies(unit, toolchain, provider_body_work)?
     else:
         linked = prepare_linked(unit, toolchain)?
-        natives = standalone_crates(unit, toolchain, Some(linked))?
+        natives, registry = standalone_selection(unit, toolchain, Some(linked))?
         if len(natives) == 0:
             return Ok(linked)
         for native in natives:
             unit = add_rust_root(unit, native)?
+        unit.linked_crates = registry_crates(registry)?
     # 2. No source graph is selected again while the prepared unit is linked.
     return prepare_linked(unit, toolchain)
 
@@ -891,7 +918,7 @@ pub def prepare_linked_inputs(
         for cache in rust_fact_files(unit.rust_abi):
             admit_fact(Path(cache))?
     if supports_rust_records(toolchain):
-        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi, toolchain.driver)?
+        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi, toolchain.driver, unit.linked_crates)?
     return Ok(unit)
 
 
@@ -1058,7 +1085,18 @@ def resolve_dependencies(
             if let Some(own) = built.get(facet.key()):
                 result = add_rust_root(result, NativeCrate(name=own.crate_name, path=own.artifact))?
             result = bind_edges(result, facet, built, registry)?
+    result.linked_crates = linked_crates(built, registry)?
     return Ok(result)
+
+
+pub def linked_crates(built: Dict[str, BuiltUnit], registry: RegistryUnits) -> Result[list[NativeCrate], str]:
+    """The libraries the resolved graph links: each local unit built for it, then each selected registry entry."""
+    mut crates: list[NativeCrate] = []
+    for key in sorted([key for key in built.keys()]):
+        unit = built[key]
+        if unit.artifact != "":
+            crates.append(NativeCrate(name=unit.crate_name, path=unit.artifact))
+    return Ok(crates + registry_crates(registry)?)
 
 
 pub def selected_dependencies(

@@ -9,6 +9,7 @@ with its diagnostics in document coordinates.
 """
 
 from std.fs import Path
+from project_files import LOCK_NAME, MANIFEST_NAME, discover_project_file
 from observation import FileMetadata, ObservationClock, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
@@ -55,37 +56,48 @@ pub def is_editor_view(view: str) -> bool:
     return view.startswith(EDITOR_VIEW_PREFIX)
 
 
-pub def program_root(document: Path) -> Path:
-    """The program an editor's document belongs to: the nearest directory with `loaf.toml`, else its own directory."""
+def editor_project(document: Path) -> Result[Option[Path], str]:
+    """
+    The nearest directory above an editor's document that holds `loaf.toml`, refusing a manifest or lock named in
+    another case on the way, else none: the document stands alone.
+    """
     mut directory = document.parent()
     while directory.0.startswith("/") and directory.0 != "/":
-        if directory.joinpath("loaf.toml").is_file():
-            return directory
+        manifest = directory.joinpath(MANIFEST_NAME)
+        if discover_project_file(manifest)?:
+            _ = discover_project_file(directory.joinpath(LOCK_NAME))?
+            return Ok(Some(directory))
         directory = directory.parent()
-    return document.parent()
+    return Ok(None)
 
 
 pub def overlay_entry(document: Path, text: Option[str] = None) -> Result[Path, str]:
+    """The program entry selected for the editor's document and unsaved content, if supplied."""
+    _program, entry = overlay_program(document, text)?
+    return Ok(entry)
+
+
+pub def overlay_program(document: Path, text: Option[str] = None) -> Result[tuple[Path, Path], str]:
     """
-    The program an overlay of `document` checks: its package's entry; for a manifest-free document, itself when it
-    declares a top-level `main`, else the `main.incn` beside it when there is one, else itself. `text` is the
-    document's unsaved buffer; without one the file is read.
+    The program root and entry an overlay of `document` checks: its package and the package's entry; for a
+    manifest-free document, its directory and itself when it declares a top-level `main`, else the `main.incn` beside
+    it when there is one, else itself. `text` is the document's unsaved buffer; without one the file is read.
     """
-    program = program_root(document)
-    if program.joinpath("loaf.toml").is_file():
-        if let Some(entry) = entry_source(program, ManifestReader())?:
-            return Ok(entry)
-        return Ok(document)
+    if let Some(project) = editor_project(document)?:
+        if let Some(entry) = entry_source(project, ManifestReader())?:
+            return Ok((project, entry))
+        return Ok((project, document))
+    program = document.parent()
     conventional = program.joinpath("main.incn")
     if conventional.0 == document.0 or not conventional.is_file():
-        return Ok(document)
+        return Ok((program, document))
     mut source = ""
     match text:
         Some(buffer) => source = buffer
         None => source = document.read_text("utf-8", "strict").map_err((error) => f"{document.0}: {error.message()}")?
     if declares_main(source):
-        return Ok(document)
-    return Ok(conventional)
+        return Ok((program, document))
+    return Ok((program, conventional))
 
 
 def declares_main(source: str) -> bool:

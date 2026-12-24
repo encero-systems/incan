@@ -1,14 +1,17 @@
 //! Ordered carrier requirements of statements, independent of executable lowering.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    Block, Body, CallableTarget, Callee, Constant, LocalDecl, Operand, Rvalue, StatementKind,
+    AggregateKind, Block, Body, CallableParamDefault, CallableTarget, Callee, Constant, LocalDecl, Operand, Rvalue,
+    StatementKind,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::FrameCarrierRead;
 
+use crate::constructor_fields::ConstructorFields;
 use crate::frame_storage_inputs::FrameStorage;
 use crate::hashed_walks::walked_collection;
 use crate::nominal_frames::closed_arguments;
@@ -17,7 +20,7 @@ use crate::static_matches::pattern_locals;
 /// One borrow into the original statements or their independently published carrier facts.
 pub(crate) enum CarrierRead<'a> {
     Call(&'a CanonicalSymbolId, &'a [IncanType], bool),
-    Argument(&'a IncanType),
+    Argument(Cow<'a, IncanType>),
     Iteration(Option<usize>),
     MatchBinding(usize),
     /// The checked type of this local names the collections that a native hash iterator walks.
@@ -25,11 +28,13 @@ pub(crate) enum CarrierRead<'a> {
 }
 
 /// The frame facts that select an iteration's carrier.
-#[derive(Clone, Copy)]
-struct CarrierFrame<'a> {
+struct CarrierFrame<'a, 'frame> {
     /// Slots whose iterator consumes its list.
-    taking: &'a BTreeSet<i64>,
+    taking: &'frame BTreeSet<i64>,
     locals: &'a [LocalDecl],
+    constructors: &'frame ConstructorFields<'a>,
+    /// One field demand per checked native owner and destination type within this frame.
+    constructed: &'frame mut HashSet<(&'a CanonicalSymbolId, Option<&'a IncanType>)>,
 }
 
 impl CarrierRead<'_> {
@@ -41,7 +46,7 @@ impl CarrierRead<'_> {
                 arguments: arguments.to_vec(),
                 rebindable,
             },
-            Self::Argument(ty) => FrameCarrierRead::Argument(ty.clone()),
+            Self::Argument(ty) => FrameCarrierRead::Argument(ty.into_owned()),
             Self::Iteration(item) => FrameCarrierRead::Iteration(item),
             Self::MatchBinding(local) => FrameCarrierRead::MatchBinding(local),
             Self::StoredWalk(local) => FrameCarrierRead::StoredWalk(local),
@@ -58,7 +63,7 @@ impl<'a> From<&'a FrameCarrierRead> for CarrierRead<'a> {
                 arguments,
                 rebindable,
             } => Self::Call(target, arguments, *rebindable),
-            FrameCarrierRead::Argument(ty) => Self::Argument(ty),
+            FrameCarrierRead::Argument(ty) => Self::Argument(Cow::Borrowed(ty)),
             FrameCarrierRead::Iteration(item) => Self::Iteration(*item),
             FrameCarrierRead::MatchBinding(local) => Self::MatchBinding(*local),
             FrameCarrierRead::StoredWalk(local) => Self::StoredWalk(*local),
@@ -67,9 +72,9 @@ impl<'a> From<&'a FrameCarrierRead> for CarrierRead<'a> {
 }
 
 /// Capture carrier inputs without retaining a second statement tree.
-pub(crate) fn record_carrier_reads(body: &Body) -> Vec<FrameCarrierRead> {
+pub(crate) fn record_carrier_reads<'a>(body: &'a Body, constructors: &ConstructorFields<'a>) -> Vec<FrameCarrierRead> {
     let mut reads = Vec::new();
-    let _: Result<(), Infallible> = visit_carrier_reads(body, &mut |read| {
+    let _: Result<(), Infallible> = visit_carrier_reads(body, constructors, &mut |read| {
         reads.push(read.record());
         Ok(())
     });
@@ -79,20 +84,41 @@ pub(crate) fn record_carrier_reads(body: &Body) -> Vec<FrameCarrierRead> {
 /// Visit each carrier-producing operation in the same order used to assign native layout slots.
 pub(crate) fn visit_carrier_reads<'a, E>(
     body: &'a Body,
+    constructors: &ConstructorFields<'a>,
     visit: &mut impl FnMut(CarrierRead<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     let taking = FrameStorage::taking_slots(body);
-    let frame = CarrierFrame {
+    let mut constructed = HashSet::new();
+    let mut frame = CarrierFrame {
         taking: &taking,
         locals: &body.locals,
+        constructors,
+        constructed: &mut constructed,
     };
-    visit_block(&body.block, frame, visit)
+    visit_block(&body.block, &mut frame, visit)?;
+    // A deferred default lowers in the frame of each call that omits it, but its statements address this body's local
+    // table, so its carriers are this body's demands, as a closure's are.
+    for parameter in &body.params {
+        if let CallableParamDefault::Source(computation) = &parameter.default {
+            let taking = FrameStorage::of_closure(&computation.stmts).taking;
+            let mut default = CarrierFrame {
+                taking: &taking,
+                locals: &body.locals,
+                constructors,
+                constructed: frame.constructed,
+            };
+            for statement in &computation.stmts {
+                visit_statement(&statement.kind, &mut default, visit)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Visit a nested checked block without allocating its carrier demands.
 fn visit_block<'a, E>(
     block: &'a Block,
-    frame: CarrierFrame<'_>,
+    frame: &mut CarrierFrame<'a, '_>,
     visit: &mut impl FnMut(CarrierRead<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     for statement in &block.stmts {
@@ -104,7 +130,7 @@ fn visit_block<'a, E>(
 /// Project the carrier-bearing fields of one checked statement and visit its child blocks.
 fn visit_statement<'a, E>(
     kind: &'a StatementKind,
-    frame: CarrierFrame<'_>,
+    frame: &mut CarrierFrame<'a, '_>,
     visit: &mut impl FnMut(CarrierRead<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     match kind {
@@ -138,7 +164,7 @@ fn visit_statement<'a, E>(
             }
             for argument in args {
                 if let Some(Operand::Constant(Constant::FrozenAggregate(ty, _))) = argument.as_one() {
-                    visit(CarrierRead::Argument(ty))?;
+                    visit(CarrierRead::Argument(Cow::Borrowed(ty)))?;
                 }
             }
         }
@@ -161,18 +187,46 @@ fn visit_statement<'a, E>(
                 }
             }
         }
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Aggregate(AggregateKind::Constructor(target), _),
+        } => {
+            let destination = place
+                .local_id()
+                .and_then(|local| frame.locals.get(local.index()))
+                .map(|local| &local.ty);
+            if let Some(owner) = &target.canonical
+                && frame.constructed.insert((owner, destination))
+            {
+                for ty in frame.constructors.types(target, destination) {
+                    visit(CarrierRead::Argument(ty))?;
+                }
+            }
+        }
         // A closure's loops run in the closure's own frame, but its locals are in the body's table.
         StatementKind::Assign {
-            rvalue: Rvalue::Closure { body, .. },
+            rvalue: Rvalue::Closure { params, body, .. },
             ..
         } => {
+            for parameter in params {
+                if !matches!(
+                    parameter.default,
+                    incan_semantics_core::body_ir::CallableParamDefault::Required
+                ) {
+                    visit(CarrierRead::Argument(Cow::Owned(
+                        crate::callable_optionals::optional_input(parameter.ty.clone()),
+                    )))?;
+                }
+            }
             let taking = FrameStorage::of_closure(&body.stmts).taking;
-            let closure = CarrierFrame {
+            let mut closure = CarrierFrame {
                 taking: &taking,
                 locals: frame.locals,
+                constructors: frame.constructors,
+                constructed: frame.constructed,
             };
             for statement in &body.stmts {
-                visit_statement(&statement.kind, closure, visit)?;
+                visit_statement(&statement.kind, &mut closure, visit)?;
             }
         }
         StatementKind::Assign {
@@ -195,6 +249,23 @@ fn visit_statement<'a, E>(
                     visit_statement(&statement.kind, frame, visit)?;
                 }
             }
+        }
+        StatementKind::Assert {
+            kind: incan_semantics_core::body_ir::AssertionKind::Raises { .. },
+            message: Some(Operand::Place(message)),
+            ..
+        } if message
+            .place
+            .local_id()
+            .and_then(|local| frame.locals.get(local.index()))
+            .is_some_and(|local| {
+                matches!(&local.ty, IncanType::Function { params, return_type } if params.is_empty()
+                && **return_type == IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str))
+            }) =>
+        {
+            visit(CarrierRead::Argument(Cow::Owned(
+                crate::assertion_messages::failure_type(),
+            )))?;
         }
         StatementKind::Race { arms, .. } => {
             for arm in arms {

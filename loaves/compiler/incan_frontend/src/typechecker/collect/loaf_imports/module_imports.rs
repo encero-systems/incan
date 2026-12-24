@@ -143,8 +143,10 @@ impl TypeChecker {
             .into_iter()
             .map(|module_path| module_path.join("."))
             .collect::<Vec<_>>();
-        self.errors
-            .push(errors::pub_library_module_not_found(library, module, &available, span));
+        let copied = self.loaves.admitted_copy_name(library);
+        self.errors.push(errors::pub_library_module_not_found(
+            library, module, &available, copied, span,
+        ));
     }
 
     /// The names `from <module> import …` may bind from one Loaf module, for refusals.
@@ -176,6 +178,9 @@ impl TypeChecker {
         items: &[ImportItem],
         span: Span,
     ) {
+        if self.collect_program_entry_import(import, items, span) {
+            return;
+        }
         // Importing only public namespaces, or only members their records settle, needs those records alone, never the
         // Loaf's whole checked API.
         if self.collect_record_namespace_imports(import, items, span)
@@ -591,6 +596,38 @@ mod tests {
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].stable_code(), Some("INCAN-T0134"));
+        Ok(())
+    }
+
+    /// A module missing from a Loaf the unit reads from an admitted copy names `oven update`, which admits the
+    /// directory's newer files; the same Loaf built in place does not.
+    #[test]
+    fn a_module_missing_from_an_admitted_copy_names_oven_update() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let manifest = crate::library_manifest::LibraryManifest::new("words", "1.0.0");
+        manifest.write_checked_interface(&directory.path().join("words.incnlib"))?;
+        let source = "from pub::words.extra import marker\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut hints = Vec::new();
+        for copied in [true, false] {
+            let entry = crate::loaf_index::LoafIndex::dependency("words", "words", directory.path())?;
+            let mut loaves = crate::loaf_index::LoafIndex::new([entry])?;
+            if copied {
+                loaves.bind_admitted_copies(["words"]);
+            }
+            let mut checker = TypeChecker::new();
+            checker.set_loaves(std::sync::Arc::new(loaves));
+            let errors = checker
+                .check_test_program(&program)
+                .err()
+                .ok_or("expected the missing module")?;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].message, "Public module `pub::words.extra` does not exist");
+            hints.push(errors[0].hints().join("\n"));
+        }
+        assert!(hints[0].contains("run `oven update words`"), "{}", hints[0]);
+        assert!(!hints[1].contains("oven update"), "{}", hints[1]);
         Ok(())
     }
 }

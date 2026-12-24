@@ -17,7 +17,7 @@ use crate::native_search::FileGeneration;
 /// Distinct decoded values and file observations retained by this worker.
 const MAX_DECODED_PAGES: usize = 4096;
 /// Encoded charge for retained pages. A measured 18.7 MiB working set released 63.2 MiB of live heap on macOS.
-/// The admission charge uses encoded length, which is already known when the page arrives.
+/// A page is charged the encoded bytes of what it holds: its row, and the body item it fetched when the row names one.
 const MAX_DECODED_WIRE_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ struct DecodedPages {
     page_order: VecDeque<[u8; 32]>,
     generations: HashMap<FileGeneration, [u8; 32]>,
     generation_order: VecDeque<FileGeneration>,
-    /// The bytes the kept pages were decoded from.
+    /// The bytes the kept pages and the body items they fetched were decoded from.
     bytes: u64,
 }
 
@@ -43,13 +43,9 @@ impl DecodedPages {
     }
 
     /// Admit a digest and its optional file observation, retaining existing values when the digest is already cached.
-    fn keep(
-        &mut self,
-        digest: [u8; 32],
-        record: &DecodedBodyPage,
-        wire_bytes: u64,
-        generation: Option<FileGeneration>,
-    ) {
+    /// The page is charged its row's bytes and the bytes of the body item it holds.
+    fn keep(&mut self, digest: [u8; 32], record: &DecodedBodyPage, row_bytes: u64, generation: Option<FileGeneration>) {
+        let wire_bytes = row_bytes.saturating_add(record.item_bytes);
         if wire_bytes > MAX_DECODED_WIRE_BYTES {
             return;
         }
@@ -99,7 +95,12 @@ impl DecodedPages {
 #[derive(Clone)]
 pub(super) struct DecodedBodyPage {
     pub(super) record: GraphBodyRecord,
+    /// An owner row that names its body item, until the item is opened; the record then holds the body.
+    pub(super) stored: Option<incan_frontend::typechecker::executable_frames::StoredExecutableOwner>,
     pub(super) scope_digest: Option<String>,
+    /// Encoded bytes of the body item fetched for this page, which its record now holds; zero when the page carried
+    /// its body.
+    pub(super) item_bytes: u64,
 }
 
 static DECODED: Mutex<Option<DecodedPages>> = Mutex::new(None);
@@ -124,7 +125,7 @@ pub(super) fn decoded(digest: [u8; 32], identity: &str, generation: Option<FileG
     Some(record)
 }
 
-/// Keep one newly admitted record and the exact file generation that delivered it.
+/// Keep one newly admitted record and the exact file generation that delivered it; `bytes` is the row's length.
 pub(super) fn remember(digest: [u8; 32], generation: Option<FileGeneration>, record: &DecodedBodyPage, bytes: usize) {
     DECODES.fetch_add(1, Ordering::Relaxed);
     let Ok(mut guard) = DECODED.lock() else {
@@ -170,7 +171,9 @@ mod tests {
                 final_value: Default::default(),
                 body_ir: None,
             },
+            stored: None,
             scope_digest: None,
+            item_bytes: 0,
         };
         cache.keep(digest, &page, bytes, None);
         digest
@@ -205,6 +208,41 @@ mod tests {
         assert!(cache.lookup(oldest, "owner-0").is_none());
         assert!(cache.lookup(warm, "owner-1").is_some());
         assert!(cache.lookup(newest, "owner-3").is_some());
+    }
+
+    /// A page that fetched its body item is charged the item too: two small rows whose items fill the bound do not
+    /// both stay, and an item past the bound is not kept at all.
+    #[test]
+    fn a_page_is_charged_the_body_item_it_holds() {
+        let page = |position: usize, item_bytes: u64| {
+            let mut digest = [0; 32];
+            digest[..std::mem::size_of::<usize>()].copy_from_slice(&position.to_be_bytes());
+            let page = DecodedBodyPage {
+                record: GraphBodyRecord {
+                    identity: format!("owner-{position}"),
+                    local: Default::default(),
+                    final_value: Default::default(),
+                    body_ir: None,
+                },
+                stored: None,
+                scope_digest: None,
+                item_bytes,
+            };
+            (digest, page)
+        };
+        let mut cache = DecodedPages::default();
+        let (first, held) = page(0, MAX_DECODED_WIRE_BYTES / 2);
+        cache.keep(first, &held, 10, None);
+        assert_eq!(cache.bytes, MAX_DECODED_WIRE_BYTES / 2 + 10);
+        let (second, held) = page(1, MAX_DECODED_WIRE_BYTES / 2);
+        cache.keep(second, &held, 10, None);
+        assert_eq!(cache.bytes, MAX_DECODED_WIRE_BYTES / 2 + 10);
+        assert!(cache.lookup(first, "owner-0").is_none());
+        assert!(cache.lookup(second, "owner-1").is_some());
+        let (oversized, held) = page(2, MAX_DECODED_WIRE_BYTES);
+        cache.keep(oversized, &held, 10, None);
+        assert!(cache.lookup(oversized, "owner-2").is_none());
+        assert!(cache.lookup(second, "owner-1").is_some());
     }
 
     /// Measure the allocations retained for checked body pages and confirm the whole batch stays warm.

@@ -11,7 +11,8 @@ is selected. Every case runs in its own process and working directory under scra
 `--jobs` command slots (twelve by default); with `--serial-families` the families run in turn, the graph family in a
 worker of its own beside them at one of the slots. The runner prints one line per case (`PASS`, `FAIL` with its
 reasons, or `PEND` with what it waits for), one summary per area and one in total, and exits 1 when a case fails or a
-family cannot be read. A pending case that now holds fails: its `pending:` line is stale.
+family cannot be read. It exits 2 when it cannot read the command line or finish supervising the run.
+A pending case that now holds fails: its `pending:` line is stale.
 """
 
 from rust::std::env import args, current_exe
@@ -20,7 +21,6 @@ from rust::std::process import exit
 from rust::std::time import Instant
 from std.environ import get_or
 from std.fs import Path
-from std.tempfile import TemporaryDirectory
 from compare import compare
 from command_report import begin_commands, end_commands
 from header import Header
@@ -42,6 +42,7 @@ from workers import Background, Invocation, finish_background, invoke_many, star
 from protocols import ProtocolRunner, forwarded_lines, protocol_case, run_protocols
 from protocol_peer import finish_open_peers
 from plan_comparison import PlanLocks, compare_plans
+import owners
 
 # A timeout of this many digits or fewer fits an integer; a job count of this many digits stays under 10,000.
 const TIMEOUT_DIGITS: int = 18
@@ -168,7 +169,7 @@ def main() -> None:
     """
     Read the command line and run the contract families it selects.
 
-    1. A command line that cannot be read prints why and exits 2.
+    1. An unreadable command line or a failed owner join prints why and exits 2.
     2. The cases run in the scratch directory given, or in a temporary one.
     3. The top-level exit code is 1 for a case failure, a family refusal, or a different or refused Plan comparison.
     """
@@ -189,17 +190,16 @@ def main() -> None:
             # A case's independent commands share its runner's jobs.
             set_case_jobs(settings.jobs)
             # 2. The cases run in the scratch directory given, or in a temporary one that goes with the run.
-            match TemporaryDirectory.try_new():
-                Err(error) =>
-                    println(f"cannot create a scratch directory: {error.message()}")
-                    exit(2)
-                Ok(temporary) =>
-                    mut scratch = temporary.path()
-                    if settings.scratch_dir != "":
-                        scratch = Path(settings.scratch_dir)
-                    # 3. Use the status of the completed report.
-                    if not run_all(settings, scratch):
-                        exit(1)
+            if not owners.inherited():
+                match owners.run(arguments[1:], settings.incan):
+                    Err(reason) =>
+                        println(f"REFUSED owner join: {reason}")
+                        exit(2)
+                    Ok(code) => exit(code)
+            scratch = owners.case_scratch(settings.scratch_dir)
+            # 3. Use the status of the completed report.
+            if not run_all(settings, scratch):
+                exit(1)
 
 
 def usage() -> str:

@@ -8,6 +8,7 @@ use super::{
     pow_exponent_kind_from_ast, result_numeric_type,
 };
 use crate::typechecker::helpers::is_none_literal;
+use crate::typechecker::receiver_change::ReceiverUse;
 use incan_lang::{NumericOp, PowExponentKind};
 
 impl TypeChecker {
@@ -369,10 +370,14 @@ impl TypeChecker {
                 self.check_overload_binary((left, left_ty), op, (right, right_ty), span, expected_return_ty)
             }
             BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                    self.allow_body_ir_empty_collection_typed_read(left, &right_ty);
+                    self.allow_body_ir_empty_collection_typed_read(right, &left_ty);
+                }
                 self.check_comparison_binary((left, left_ty), op, (right, right_ty), span)
             }
             BinaryOp::In | BinaryOp::NotIn => {
-                self.check_membership_binary((left, left_ty, probe_is_shared_borrow), op, right_ty, span)
+                self.check_membership_binary((left, left_ty, probe_is_shared_borrow), op, (right, right_ty), span)
             }
             BinaryOp::And | BinaryOp::Or | BinaryOp::Is | BinaryOp::IsNot => ResolvedType::Bool,
         }
@@ -390,14 +395,15 @@ impl TypeChecker {
         let (left, left_ty) = left;
         let (right, right_ty) = right;
         if let Some(result) =
-            self.check_string_concatenation(&left_ty, op, (right, &right_ty), span, expected_return_ty)
+            self.check_string_concatenation((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
         {
             return result;
         }
         if let Some(result) = self.check_list_concatenation(&left_ty, op, &right_ty, span) {
             return result;
         }
-        if let Some(result) = self.check_generic_arithmetic(&left_ty, op, (right, &right_ty), span, expected_return_ty)
+        if let Some(result) =
+            self.check_generic_arithmetic((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
         {
             return result;
         }
@@ -422,9 +428,16 @@ impl TypeChecker {
                 if let Some(method) = binary_operator_dunder(op) {
                     let args = vec![CallArg::Positional(right.clone())];
                     let arg_types = vec![right_ty.clone()];
-                    if let Some(ret) =
-                        self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, expected_return_ty)
-                    {
+                    if let Some(ret) = self.resolve_receiver_operator_dunder(
+                        left,
+                        &left_ty,
+                        method,
+                        ReceiverUse::Binary(op),
+                        &args,
+                        &arg_types,
+                        span,
+                        expected_return_ty,
+                    ) {
                         self.type_info
                             .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                         return ret;
@@ -453,12 +466,13 @@ impl TypeChecker {
     /// Check text addition before numeric fallback, giving a source receiver's declared operator priority on a mix.
     pub(super) fn check_string_concatenation(
         &mut self,
-        left_ty: &ResolvedType,
+        left: (&Spanned<Expr>, &ResolvedType),
         op: BinaryOp,
         right: (&Spanned<Expr>, &ResolvedType),
         span: Span,
         expected: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
+        let (left, left_ty) = left;
         if !matches!(op, BinaryOp::Add) {
             return None;
         }
@@ -476,7 +490,16 @@ impl TypeChecker {
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(result) = self.resolve_operator_dunder(left_ty, method, &args, &arg_types, span, expected) {
+            if let Some(result) = self.resolve_receiver_operator_dunder(
+                left,
+                left_ty,
+                method,
+                ReceiverUse::Binary(op),
+                &args,
+                &arg_types,
+                span,
+                expected,
+            ) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 return Some(result);
@@ -524,19 +547,29 @@ impl TypeChecker {
     /// Unknown operands keep the known generic partner's type; other shapes reach numeric or nominal resolution.
     pub(super) fn check_generic_arithmetic(
         &mut self,
-        left_ty: &ResolvedType,
+        left: (&Spanned<Expr>, &ResolvedType),
         op: BinaryOp,
         right: (&Spanned<Expr>, &ResolvedType),
         span: Span,
         expected: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
+        let (left, left_ty) = left;
         let (right, right_ty) = right;
         if self.is_generic_placeholder_type(left_ty)
             && let Some(method) = binary_operator_dunder(op)
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(result) = self.resolve_operator_dunder(left_ty, method, &args, &arg_types, span, expected) {
+            if let Some(result) = self.resolve_receiver_operator_dunder(
+                left,
+                left_ty,
+                method,
+                ReceiverUse::Binary(op),
+                &args,
+                &arg_types,
+                span,
+                expected,
+            ) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 return Some(result);
@@ -606,7 +639,16 @@ impl TypeChecker {
         };
         let args = vec![CallArg::Positional(right.clone())];
         let arg_types = vec![right_ty.clone()];
-        if let Some(ret) = self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, expected_return_ty) {
+        if let Some(ret) = self.resolve_receiver_operator_dunder(
+            left,
+            &left_ty,
+            method,
+            ReceiverUse::Binary(op),
+            &args,
+            &arg_types,
+            span,
+            expected_return_ty,
+        ) {
             self.type_info
                 .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
             return ret;
@@ -717,7 +759,16 @@ impl TypeChecker {
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(ret) = self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, None) {
+            if let Some(ret) = self.resolve_receiver_operator_dunder(
+                left,
+                &left_ty,
+                method,
+                ReceiverUse::Binary(op),
+                &args,
+                &arg_types,
+                span,
+                None,
+            ) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 ret
@@ -763,10 +814,11 @@ impl TypeChecker {
         &mut self,
         left: (&Spanned<Expr>, ResolvedType, bool),
         op: BinaryOp,
-        right_ty: ResolvedType,
+        right: (&Spanned<Expr>, ResolvedType),
         span: Span,
     ) -> ResolvedType {
         let (left, left_ty, probe_is_shared_borrow) = left;
+        let (right, right_ty) = right;
         let lhs_is_str = is_str_like(&left_ty);
         let rhs_is_str = is_str_like(&right_ty);
 
@@ -852,7 +904,7 @@ impl TypeChecker {
         }
 
         if self.is_user_operator_receiver(&right_ty) {
-            let _ = self.resolve_contains_dunder(&right_ty, left, &left_ty, span);
+            let _ = self.resolve_contains_dunder(right, &right_ty, left, &left_ty, span);
             return ResolvedType::Bool;
         }
 

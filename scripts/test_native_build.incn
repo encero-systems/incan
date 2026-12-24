@@ -1,6 +1,11 @@
 """Verify scheduling and launcher selection for the native tools a release ships."""
 
-from rust::std::process import Command
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -11,13 +16,22 @@ from native_build import (
     NativeContext,
     ShippedToolOverlap,
     StandardProfile,
-    build_standard_packages, standard_build_waves, standard_package_root,
+    build_standard_packages, described_unit, standard_build_waves, standard_package_root,
     shipped_tool_overlap,
     tool_build_plan,
 )
 
+from pub::incan_platform.resident_processes import process_rows
 from release_support import (
-    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReservedStep, Step, described_executable, run_reserved_steps,
+    DEFAULT_STEP_TIMEOUT_SECONDS,
+    STANDARD_PACKAGES,
+    TOOLCHAIN_DIRECTORY,
+    ReservedStep,
+    Step,
+    described_executable,
+    parse_release_options,
+    run_reserved_steps,
+    run_step,
 )
 from release_trace import ReleaseTrace
 from check_support import io_result, json_result, make_directory, read, required_text, write
@@ -68,6 +82,7 @@ case "$2" in
   publish)
     unit=${3##*/}
     unit=${unit%.unit.json}
+    unit=${unit%.unit.crumb}
     if [ "$unit" = compression ] && [ -f "$DEV8_LANE/refuse-publish" ]; then
       echo 'recording helper refused compression publication' >&2
       exit 1
@@ -92,7 +107,8 @@ case "$2" in
     fi
     generation=${admitted%/*}
     if [ "$candidate_description" = 1 ]; then
-      printf '{"unit":{"generation":"%s"},"crate_name":"%s"}\\n' "${generation##*/}" "$2"
+      printf '%s/%s.unit.crumb\\n%s\\n' "${SELFBUILD_LIBRARY_OUTPUT:?}" "$2" "$2"
+      printf 'generation %s\\n' "${generation##*/}" >&2
     else
       printf '{"generation":"%s"}\\n' "${generation##*/}"
     fi
@@ -186,6 +202,9 @@ def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_r
         assert plan.child.environment["INCAN_HOME"] == home, phase
         assert "OVEN_ENGINE_BINARY" in plan.child.environment, f"{phase}: worker launcher is inherited"
         assert plan.child.environment["OVEN_ENGINE_BINARY"] == builder, phase
+        assert plan.child.environment["INCAN_ENGINE_TRACE"] == "evidence", f"{phase}: the engine trace is its evidence"
+        assert plan.child.environment["INCAN_NATIVE_TIMING"] == "1", phase
+        assert "OVEN_TRACE" not in plan.child.environment, f"{phase}: the former trace setting is gone"
         assert release_profile(plan.child.arguments), f"{phase} compiles outside the release profile: {plan.child.arguments}"
     return verify_candidate_release_wave()
 
@@ -342,13 +361,17 @@ def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
         primitives = f"{prefix}std-primitives-release"
         description = evidence.joinpath(f"{primitives}-describe.log")
         text = read(description)?
-        document = json_result(JsonValue.parse(text))?
         mut observed = ""
         if prefix == "candidate-":
-            assert trace_text(document, "crate_name")? == "primitives"
-            unit = json_result(document.require("unit"))?
-            observed = trace_text(unit, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
+            # The candidate's Oven prints the unit record's path, then the crate name; the stand-in names its
+            # generation on standard error, which the log keeps after them.
+            printed = [line for line in text.split("\n") if line != ""]
+            assert len(printed) == 3 and printed[0].endswith("/primitives.unit.crumb"), text
+            assert printed[1] == "primitives" and printed[2].startswith("generation "), text
+            observed = printed[2][len("generation "):]
         else:
+            # The seed's helper predates unit records and prints its JSON description.
+            document = json_result(JsonValue.parse(text))?
             observed = trace_text(document, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
         assert observed == generation, description.0
         for phase in [
@@ -437,4 +460,96 @@ def test_a_program_build_s_executable_is_where_its_builder_says() -> Result[None
         remove_environment=[], directory=Some(physical), log=root.joinpath("helper-test.log"), timeout_seconds=30,
     )
     assert described_executable(tested).is_none()
+    return Ok(None)
+
+
+def test_a_timed_out_step_ends_the_engine_work_it_left_in_its_bakery() -> Result[None, str]:
+    """
+    A step's builds run in its Bakery's engine, outside the step's process group. When the step times out, that work
+    ends with it: alone at once, and beside siblings once they have finished. The default deadline fits the longest
+    release step.
+
+    1. A lone step that times out ends its Bakery's engine.
+    2. A reserved step that times out ends it after its sibling has finished.
+    """
+    assert parse_release_options(["0123456789abcdef0123456789abcdef01234567", "out"])?.timeout_seconds == (
+        DEFAULT_STEP_TIMEOUT_SECONDS
+    )
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = io_result(directory.path().resolve())?
+    home = root.joinpath("home")
+    store = root.joinpath("bakery")
+    make_directory(home.joinpath("bin"))?
+    make_directory(store)?
+    # The home's Oven answers the ordinary owner stop; the engine below stands in for the Bakery's.
+    oven = home.joinpath("bin/incan")
+    write(oven, "#!/bin/sh\nexit 0\n")?
+    set_permissions(oven.0, Permissions.from_mode(493)).map_err((error) => f"{oven.0}: {error}")?
+    engine = root.joinpath("engine")
+    write(engine, "/bin/sleep 60\n")?
+    # 1. Alone.
+    start_engine(engine, store)?
+    assert engine_count(store)? == 1
+    lone = deadline_step("lone-build", root, home, store, 1)
+    match run_step(lone):
+        Ok(code) => return Err(f"a step past its deadline exited {code}")
+        Err(message) => assert "timed out" in message, message
+    assert engine_count(store)? == 0, "the timed-out step left its engine work running"
+    # 2. Beside a sibling that outlives the deadline.
+    start_engine(engine, store)?
+    expired = deadline_step("expired-build", root, home, store, 1)
+    sibling = Step(
+        name="sibling-build", executable="/bin/sh", arguments=["-c", "/bin/sleep 3"], environment={},
+        remove_environment=[], directory=None, log=root.joinpath("sibling.log"), timeout_seconds=30,
+    )
+    failures = run_reserved_steps(
+        [ReservedStep(child=expired, reservation=1), ReservedStep(child=sibling, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    assert len(failures) == 1 and "expired-build timed out" in failures[0], "\n".join(failures)
+    assert engine_count(store)? == 0, "the reserved step's engine work outlived the phase"
+    return Ok(None)
+
+
+def deadline_step(name: str, root: Path, home: Path, store: Path, timeout_seconds: int) -> Step:
+    """A build step in the fixture home and Bakery that outlives its deadline."""
+    return Step(
+        name=name, executable="/bin/sleep", arguments=["30"],
+        environment={"INCAN_HOME": home.0, "INCAN_BAKERY": store.0, "OVEN_ENGINE_BINARY": home.joinpath("bin/incan").0},
+        remove_environment=[], directory=None, log=root.joinpath(f"{name}.log"), timeout_seconds=timeout_seconds,
+    )
+
+
+def start_engine(engine: Path, store: Path) -> Result[None, str]:
+    """Start a detached stand-in engine for the Bakery in a process group of its own, with no parent to reap it."""
+    mut command = Command.new("/bin/sh")
+    command.args(["-c", f"/bin/sh {engine.0} --internal-engine {store.0} 1 2 3 4 5 &"])
+    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
+    status = command.status().map_err((error) => f"cannot start the stand-in engine: {error}")?
+    if not status.success():
+        return Err("the stand-in engine did not start")
+    sleep(Duration.from_millis(200))
+    return Ok(None)
+
+
+def engine_count(store: Path) -> Result[int, str]:
+    """The live stand-in engines serving the Bakery."""
+    marker = f" --internal-engine {store.0} "
+    return Ok(len([row for row in process_rows()? if marker in row.command]))
+
+
+def test_a_standard_description_is_the_published_record_or_a_seed_helper_s_json() -> Result[None, str]:
+    """
+    A helper of the unit-record generation publishes the record in the unit's publication directory and prints its
+    path, which names the unit. A seed helper from before unit records prints its JSON description, which is written
+    beside the staged outputs for the seed's own compiler.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    staged = directory.path()
+    environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0}
+    record = staged.joinpath("incan_primitives.unit.crumb")
+    assert described_unit(record.0 + "\n", environment, "primitives")?.0 == record.0
+    seed = described_unit("{\"kind\": \"library\"}\n", environment, "primitives")?
+    assert seed.0 == staged.joinpath("primitives.unit.json").0, seed.0
+    assert read(seed)? == "{\"kind\": \"library\"}\n"
     return Ok(None)

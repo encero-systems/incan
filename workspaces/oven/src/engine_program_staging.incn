@@ -9,7 +9,7 @@ from bakery_records import Fact
 from compiler_body_fallbacks import plan_module_origins
 from compiler_body_publication import (
     BodyPublicationSelection, CompiledBodyInputs, PreparedCompiledBodies, PreparedSourceInputs,
-    prepare_compiled_bodies, source_origin,
+    prepare_selected_bodies, source_origin,
 )
 from compiler_body_values import (
     ReachedBodyOwners, SelectedBodyPage, encode_body_inventory,
@@ -40,6 +40,8 @@ from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from publication import place
+from compiler_publication_local_receipts import PublicationLocalReceipts
+from retained_receipt_selection import RetainedCheck
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from store_path_conversion import pin_payload
 from toolchain import Toolchain
@@ -83,6 +85,8 @@ pub model SelectedProgramRecords:
     pub plan_selection: Option[str]
     pub interface: SelectedInterface
     pub previous_link: Option[PreviousLinkMember]
+    # The check of the retained records the cutoff trusted, which the bake runs before it compiles.
+    pub retained_check: RetainedCheck = RetainedCheck()
 
     pub def stage_next_plan_selection(self, mut transaction: Transaction) -> Result[None, str]:
         """Publish only a selection whose kept slots differ from the request's pinned inventory."""
@@ -179,6 +183,9 @@ pub def select_program_records(
         selected_bodies.append(authority)
     interface = SelectedInterface.select(graph, origin, ready)?
     selected_bodies.extend(interface.inputs(graph, plan_frames)?)
+    retained_check = RetainedCheck.selected(
+        graph.clone(), origin.clone(), retained_bodies.clone(), reached.cutoff.clone(),
+    )
     return Ok(SelectedProgramRecords(
         origin=origin, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
         body_selection=BodyPublicationSelection(
@@ -188,8 +195,30 @@ pub def select_program_records(
         kept_plans=plan_modules.kept,
         kept_plans_unchanged=plan_modules.kept_unchanged,
         plan_selection=expected_plan_selection,
-        interface=interface, previous_link=previous_link,
+        interface=interface, previous_link=previous_link, retained_check=retained_check,
     ))
+
+
+pub def merge_request_transaction(native: Option[Transaction], source: Transaction) -> Result[Transaction, str]:
+    """Publish the native payload and captured inputs against the graph that authorized their preparation."""
+    match native:
+        None => return Ok(source)
+        Some(value) =>
+            # Bakery prepares its payload after the compiler finishes. Capturing other views can advance the
+            # store's generation in between. Its writes carry their own publication preconditions and share the
+            # request's store and view. Keep the original graph generation for every admitted compiler record.
+            if (
+                value.root.value != source.root.value or value.root.placement != source.root.placement
+                or value.view != source.view or value.base < source.base or value.fork != "" or source.fork != ""
+                or (value.compared is not None and value.compared != source.compared)
+            ):
+                return Err("native and source transactions do not share a compatible request view")
+            mut combined = value.clone()
+            combined.base = source.base
+            combined.compared = source.compared
+            combined.writes.extend(source.writes)
+            combined.payloads.extend(source.payloads)
+            return Ok(combined)
 
 
 pub def read_completed_plan_report(
@@ -246,7 +275,10 @@ pub def stage_program_bodies(
         checker_record_report_path(output).0,
         reading_checker_sidecar,
     )
-    bodies = prepare_compiled_bodies(request_transaction, ready, output, CompiledBodyInputs(
+    mut receipts = match selected.retained_check.take_receipts():
+        Some(read) => read
+        None => PublicationLocalReceipts.open(selected.body_selection.selected, plan_output is not None)
+    bodies = prepare_selected_bodies(request_transaction, ready, output, CompiledBodyInputs(
         plan_output=plan_output, restored=checker_counts.restored, restored_body_ir=checker_counts.restored_body_ir,
         expected_owners=Some(checker_counts.reusable_declarations),
         changed_sources=projected.keys, captured_positions=take(projected.positioned), admission_report=notes,
@@ -256,7 +288,7 @@ pub def stage_program_bodies(
         report_roots=produced.native_bakes == 1 and request.report_lowering, provider_shapes=provider_shapes,
         ranked_methods=take(produced.ranked_methods), ranked_rust_witnesses=take(produced.ranked_rust_witnesses),
         documentation=documents,
-    ), selected.body_selection)?
+    ), selected.body_selection, receipts)?
     return Ok((bodies, checker_counts, plan_module_reuses))
 
 

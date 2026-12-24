@@ -4,16 +4,63 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
+#[cfg(unix)]
+mod job_pipe;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod program;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use job_pipe::create_job_pipe;
+use job_pipe::{ChildJobPipe, JobPipe};
+pub use job_pipe::{contained_compiler_with_jobs, open_job_pool};
 pub use program::{ProgramContainment, contained_program};
 
+/// Hosts without descriptor-numbered pipes start no contained compiler, so they hand none a job pipe.
+#[cfg(not(unix))]
+mod job_pipe {
+    use std::fs::File;
+    use std::io;
+    use std::process::{Command, Output};
+
+    pub(super) struct JobPipe;
+
+    pub(super) struct ChildJobPipe;
+
+    impl JobPipe {
+        pub(super) fn child(&self) -> ChildJobPipe {
+            ChildJobPipe
+        }
+    }
+
+    /// Refuse: this host has no job pool to open.
+    pub fn open_job_pool(_path: &str) -> io::Result<File> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no job pool on this host"))
+    }
+
+    /// Refuse, as `contained_compiler` does on this host.
+    pub fn contained_compiler_with_jobs(
+        _command: &mut Command,
+        _read: Vec<String>,
+        _directories: Vec<String>,
+        _write: Vec<String>,
+        _execute: Vec<String>,
+        _pool: &File,
+        _most: u32,
+    ) -> io::Result<(u32, Output, Vec<String>, u32, u32, String)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no compiler containment mechanism for this host",
+        ))
+    }
+}
+
 /// Start one foreground compiler under an immutable filesystem grant. Its only inherited channels are the
-/// null input and captured output streams. Linux reports pre-exec setup failures through the spawn error pipe.
+/// null input and captured output streams; `contained_compiler_with_jobs` adds a private job pipe. Linux reports
+/// pre-exec setup failures through the spawn error pipe. The command is started once: on Linux it keeps the
+/// containment step it was given.
 pub fn contained_compiler(
     command: &mut Command,
     read: Vec<String>,
@@ -22,13 +69,18 @@ pub fn contained_compiler(
     execute: Vec<String>,
 ) -> io::Result<(u32, Output, Vec<String>)> {
     let grant = Grant::new(read, directories, write, execute)?;
+    run_contained(command, &grant)
+}
+
+/// Dispatch a prepared grant to this host's containment mechanism.
+fn run_contained(command: &mut Command, grant: &Grant) -> io::Result<(u32, Output, Vec<String>)> {
     #[cfg(target_os = "linux")]
     {
-        linux::run(command, &grant)
+        linux::run(command, grant)
     }
     #[cfg(target_os = "macos")]
     {
-        let (pid, output) = macos::run(command, &grant)?;
+        let (pid, output) = macos::run(command, grant)?;
         Ok((pid, output, Vec::new()))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -50,14 +102,18 @@ fn spawn_contained_compiler(
     write: Vec<String>,
     execute: Vec<String>,
 ) -> io::Result<Child> {
-    let grant = Grant::new(read, directories, write, execute)?;
+    spawn_contained(command, &Grant::new(read, directories, write, execute)?)
+}
+
+/// Dispatch a prepared grant to this host's containment mechanism for a persistent compiler.
+fn spawn_contained(command: &mut Command, grant: &Grant) -> io::Result<Child> {
     #[cfg(target_os = "linux")]
     {
-        linux::spawn(command, &grant)
+        linux::spawn(command, grant)
     }
     #[cfg(target_os = "macos")]
     {
-        spawn_piped(&mut macos::prepare_compiler(command, &grant)?)
+        spawn_piped(&mut macos::prepare_compiler(command, grant)?)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -167,6 +223,7 @@ struct Grant {
     directories: Vec<PathBuf>,
     write: Vec<PathBuf>,
     execute: Vec<PathBuf>,
+    job_pipe: Option<JobPipe>,
 }
 
 impl Grant {
@@ -177,7 +234,13 @@ impl Grant {
             directories: canonical_paths(directories)?,
             write: canonical_paths(write)?,
             execute: canonical_paths(execute)?,
+            job_pipe: None,
         })
+    }
+
+    /// What the child creates after its sweep: its private job pipe, if it is handed one.
+    fn child_pipe(&self) -> Option<ChildJobPipe> {
+        self.job_pipe.as_ref().map(JobPipe::child)
     }
 }
 
@@ -197,11 +260,85 @@ fn canonical_paths(paths: Vec<String>) -> io::Result<Vec<PathBuf>> {
 
 /// The child's terminal belongs to the PID returned by this spawn, and all streams settle together.
 fn capture(command: &mut Command) -> io::Result<(u32, Output)> {
-    let child = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let pid = child.id();
-    Ok((pid, child.wait_with_output()?))
+    // A reader that cannot start drops its stream, so the compiler sees a closed pipe instead of a full one.
+    let stderr = child.stderr.take().map(|mut stream| {
+        std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).map(|_| bytes)
+        })
+    });
+    let mut stdout = Vec::new();
+    let read = match child.stdout.take() {
+        Some(mut stream) => stream.read_to_end(&mut stdout).map(|_| ()),
+        None => Ok(()),
+    };
+    let status = ended(&mut child)?;
+    read?;
+    let stderr = match stderr {
+        Some(reader) => reader?
+            .join()
+            .map_err(|_| io::Error::other("the stderr reader panicked"))??,
+        None => Vec::new(),
+    };
+    Ok((pid, Output { status, stdout, stderr }))
 }
+
+/// Wait for `child`, never signaling it: after a failed wait its process id may already name another process.
+///
+/// The standard wait retries an interrupted call, so a failure means the compiler is no longer this process's child
+/// to wait for. When the system says so, the compiler has ended and only its exit status is lost; any other failure
+/// leaves its end unknown, which `end_unknown` recognizes so that nothing it held is handed to another process.
+fn ended(child: &mut Child) -> io::Result<std::process::ExitStatus> {
+    child.wait().map_err(|error| {
+        #[cfg(unix)]
+        let gone = error.raw_os_error() == Some(libc::ECHILD);
+        #[cfg(not(unix))]
+        let gone = false;
+        if gone {
+            io::Error::new(
+                error.kind(),
+                format!("compiler {} ended, but its exit status was lost: {error}", child.id()),
+            )
+        } else {
+            io::Error::other(EndUnknown(format!(
+                "compiler {} may still run: its wait failed ({error})",
+                child.id()
+            )))
+        }
+    })
+}
+
+/// A started compiler whose end could not be observed.
+#[derive(Debug)]
+struct EndUnknown(String);
+
+impl std::fmt::Display for EndUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EndUnknown {}
+
+/// Whether `error` reports a compiler whose end is unknown.
+fn end_unknown(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<EndUnknown>())
+}
+
+/// Add `context` to a start error, keeping an unknown end recognizable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn start_error(error: io::Error, context: &str) -> io::Error {
+    if end_unknown(&error) {
+        return error;
+    }
+    io::Error::new(error.kind(), format!("{context}: {error}"))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod handover_tests;

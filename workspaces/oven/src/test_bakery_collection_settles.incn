@@ -1,0 +1,68 @@
+"""A Bakery collection leaves nothing for the next one: a second collection with no new work reclaims nothing."""
+
+from rust::std::mem import drop
+from bakery import claim
+from bakery_roots import Collected, collect
+from compiler_evaluation_history import RETAINED_PREFIX, SupersededOutput, stage_superseded
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import begin, commit, keys_with_prefix, put
+from scratch import scratch_directory
+from store_path_conversion import snapshot
+
+
+pub def test_a_second_collection_of_a_settled_bakery_reclaims_no_layout() -> Result[None, str]:
+    """The claims a collection takes and retires itself are no layouts, so a collection with no work counts none."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "value", b"kept")))?
+    _ = collect(store, 0)?
+    second = collect(store, 0)?
+    assert_reclaimed_nothing(second)
+    return Ok(None)
+
+
+pub def test_a_collection_reports_the_ended_claims_it_retires() -> Result[None, str]:
+    """A claim a baker took and released is retired by the next collection, which counts it apart from layouts."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "value", b"kept")))?
+    _ = collect(store, 0)?
+    drop(claim(store, "sha256:ended")?)
+    collected = collect(store, 0)?
+    assert collected.claims_retired > 0, "the ended claim was not reported as retired"
+    return Ok(None)
+
+
+pub def test_history_naming_a_generation_the_mark_expires_leaves_in_the_same_collection() -> Result[None, str]:
+    """
+    A superseded evaluation's retained row names the generation that held it. Once no lease holds that generation, the
+    collection that expires it also removes the row, so the next collection publishes nothing and reclaims nothing.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    seeded = store_result(commit(put(begin(store_result(snapshot(store))?), "output", b"first")))?
+    mut moving = begin(seeded)
+    superseded = [
+        SupersededOutput(output="output", profile="profile", evaluation_key="evaluation", receipt_key="receipt"),
+    ]
+    stage_superseded(seeded, moving, superseded)?
+    moved = store_result(commit(moving))?
+    assert len(store_result(keys_with_prefix(moved, RETAINED_PREFIX))?) == 1, "no retained row names the generation"
+    drop(moved)
+    drop(seeded)
+    _ = collect(store, 0)?
+    left = store_result(keys_with_prefix(store_result(snapshot(store))?, RETAINED_PREFIX))?
+    assert len(left) == 0, f"the collection that expired the generation kept {len(left)} rows naming it"
+    second = collect(store, 0)?
+    assert_reclaimed_nothing(second)
+    return Ok(None)
+
+
+def assert_reclaimed_nothing(second: Collected) -> None:
+    """A collection that found no work removed no layout and no payload, and reclaimed no byte of either."""
+    observed = (
+        f"reclaimed {second.layouts_removed} layouts ({second.bytes_reclaimed} bytes) and "
+        + f"{second.payloads_removed} payloads ({second.payload_bytes_reclaimed} bytes)"
+    )
+    assert second.layouts_removed == 0 and second.bytes_reclaimed == 0, observed
+    assert second.payloads_removed == 0 and second.payload_bytes_reclaimed == 0, observed

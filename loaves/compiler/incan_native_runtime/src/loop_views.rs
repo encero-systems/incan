@@ -19,6 +19,14 @@ impl<'a, T> EnumeratedListView<'a, T> {
         let position = normalize_list_index(self.values.len(), index);
         (int_length(position), &self.values[position])
     }
+
+    /// Move this view into a lazy cursor while preserving its original element loans.
+    pub fn into_iter(self) -> impl Iterator<Item = (i64, &'a T)> + 'a {
+        self.values
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (int_length(index), item))
+    }
 }
 
 /// A whole zip pair borrows both independently guarded sources and stops at the shorter one.
@@ -38,6 +46,11 @@ impl<'a, T, U> ZippedListView<'a, T, U> {
         let position = normalize_list_index(self.left.len().min(self.right.len()), index);
         (&self.left[position], &self.right[position])
     }
+
+    /// Move this view into a lazy cursor that stops at the shorter borrowed source.
+    pub fn into_iter(self) -> impl Iterator<Item = (&'a T, &'a U)> + 'a {
+        self.left.iter().zip(self.right)
+    }
 }
 
 /// Sorting retains one pointer per element in sorted order; the original payloads remain in guarded storage.
@@ -46,6 +59,10 @@ pub struct SortedListView<'a, T> {
 }
 
 impl<'a, T> SortedListView<'a, T> {
+    /// Move the sorted pointer order into a lazy cursor without copying a payload.
+    pub fn into_iter(self) -> std::vec::IntoIter<&'a T> {
+        self.values.into_iter()
+    }
     /// The sorted selection's length, without traversing its elements.
     pub fn len(&self) -> i64 {
         int_length(self.values.len())

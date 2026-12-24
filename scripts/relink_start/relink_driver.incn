@@ -1,0 +1,58 @@
+"""Start the stock relink without selecting a native provider from the checkout."""
+
+from rust::std::env import args
+from rust::std::process import Command, exit
+from bootstrap_io import io_result, make_directory, write_stderr
+from bootstrap_selection import select_bootstrap
+from options import relink_location
+from projection import BOOTSTRAP_PACKAGE, prepare_bootstrap
+from seed_scripts import seed_script
+
+
+def main() -> None:
+    """Validate the relink options, then run the seed-built bootstrap with inherited streams."""
+    arguments = [argument for argument in args()]
+    match start(arguments[1:]):
+        Ok(code) => exit(code)
+        Err(reason) =>
+            write_stderr(f"{reason}\n")
+            exit(1)
+
+
+def start(arguments: list[str]) -> Result[i32, str]:
+    """
+    1. Select the same installed source generation for the relink and its first support tool.
+    2. Build their shared executable from the selected providers and current scripts.
+    3. Start the relink. Later support calls use the same executable.
+    """
+    # 1. A bootstrap selects a physical source generation before using any checkout providers.
+    location = relink_location()?
+    if len(arguments) > 0 and arguments[0] == "--seed-scripts":
+        if len(arguments) != 3 or arguments[1] != "check":
+            return Err("--seed-scripts expects check and a release script path")
+        return seed_script(location, "check", arguments[2], [])
+    make_directory(location.lane)?
+    held = io_result(location.lane.joinpath("stock-relink").lock_exclusive())?
+    selection = select_bootstrap(location)?
+    seed = selection.seed
+
+    # 2. The projected workspace binds every platform edge to the installed sources.
+    project = prepare_bootstrap(location, selection.platform, seed)?
+    bootstrap_home = location.helper_home.clone()
+    incan = bootstrap_home.joinpath("bin/incan")
+    mut build = Command.new(incan.0)
+    build.env("INCAN_HOME", bootstrap_home.0).env_remove("INCAN_STDLIB")
+    build.args(["build", project.joinpath("src/main.incn").0, "--profile", "release"])
+    compiled = build.status().map_err((error) => f"cannot build the relink bootstrap: {error}")?
+    if not compiled.success():
+        return Err(f"the relink bootstrap build failed: {compiled}")
+
+    # 3. The same executable dispatches the native helper's existing command line.
+    executable = project.joinpath("target/incan/release/bin").joinpath(BOOTSTRAP_PACKAGE)
+    mut relink = Command.new(executable.0)
+    relink.env("TMPDIR", location.lane.0)
+    relink.args(["--relink-home", location.repo.0, location.lane.0, location.home.0, location.builder.0, seed])
+    relink.arg(str(selection.rebuild)).args(arguments)
+    status = relink.status().map_err((error) => f"cannot start the relink bootstrap: {error}")?
+    _ = held
+    return Ok(status.code().unwrap_or(1))

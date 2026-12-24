@@ -69,6 +69,12 @@ impl TypeChecker {
         self.project_library = library;
     }
 
+    /// Name the module path of the program entry being checked, when this unit is a program and the checked module is
+    /// its entry. Only that module may bind its own `main` from the project library (DD-0007).
+    pub fn set_program_entry_module(&mut self, module: Option<Vec<String>>) {
+        self.program_entry_module = module;
+    }
+
     /// Install the already admitted owning package fact without changing symbol ownership or asking a registry.
     pub fn set_record_package_identity(
         &mut self,

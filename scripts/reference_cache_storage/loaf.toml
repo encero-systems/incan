@@ -1,0 +1,4 @@
+[project]
+name = "incan_reference_cache_storage"
+version = "0.1.0"
+description = "Release reference census entry custody, shared by the release scripts and the maintenance command"

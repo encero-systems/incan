@@ -29,6 +29,25 @@ impl PublishedFactSet {
         Ok((set, marker))
     }
 
+    /// Admit a publication prepared in memory, verified as its published files would be. `label` names it in errors.
+    pub(crate) fn from_prepared(
+        label: &Path,
+        marker: &[u8],
+        facts: super::compiler_records::PreparedLoafFacts,
+    ) -> Result<(Self, LibraryPublicationHeader), LibraryManifestError> {
+        let header = LibraryPublicationHeader::decode(marker)?;
+        let receipt = FactSetReceipt::decode(&facts.receipt).map_err(LibraryManifestError::Invalid)?;
+        if receipt.manifest_digest != format!("{:x}", Sha256::digest(marker)) {
+            return Err(LibraryManifestError::Invalid(format!(
+                "{}: the receipt names another manifest",
+                label.display()
+            )));
+        }
+        archive::PublishedFactSet::open_in_memory(label, facts.records, &receipt)
+            .map(|set| (Self(set), header))
+            .map_err(LibraryManifestError::Invalid)
+    }
+
     /// Open the fact set beside the manifest, for inspection that has no separate publication receipt.
     pub fn open(manifest: &Path) -> Result<Self, LibraryManifestError> {
         archive::PublishedFactSet::open(manifest)

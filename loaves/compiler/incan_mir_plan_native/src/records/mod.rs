@@ -24,7 +24,7 @@ mod schema_layout_type_records;
 mod schema_nominal_identities;
 pub(crate) mod unit_interface;
 mod wire_body_records;
-mod wire_function_records;
+pub(crate) mod wire_function_records;
 mod wire_layout_records;
 mod wire_layout_type_records;
 mod wire_nominal_identities;

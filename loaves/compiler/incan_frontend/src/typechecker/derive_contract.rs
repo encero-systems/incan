@@ -20,6 +20,13 @@
 //! `Display`. The generated program would implement the trait twice, or give the dunder's operator a different
 //! meaning from the derived ones.
 //!
+//! Beside a `Hash` derive, written or through `@rust.derive(...)`, a `__hash__` the type declares, inherits or gets
+//! from the default body of a trait it adopts is refused, since a set or dict hashes through the derive and never
+//! calls it, and so are an `__eq__` and `__ne__` that compare two values of the type, wherever the type gets them:
+//! equal values must hash equally, and the derived hash covers every field while the authored equality need not. An
+//! operator-only `__eq__`, which supplies no `Eq`, stays accepted, and so does a trait's default `__ne__`, which
+//! follows the type's `__eq__`. A trait default whose own derive is written gives way to the derive.
+//!
 //! The automatic `Clone` and `Debug` of a model, class or enum are refused separately (`INCAN-T0113`), and a member
 //! type the relation cannot decide is never refused.
 
@@ -31,11 +38,15 @@ use super::derive_requirements::DeriveSupport;
 use crate::ast::{Decorator, MethodDecl, Receiver, Span, Spanned};
 use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, DerivedMember};
-use crate::symbols::{ClassInfo, MethodInfo, ResolvedType, TypeInfo};
+use crate::symbols::{ClassInfo, MethodInfo, ResolvedType, TypeBoundInfo, TypeInfo};
 use incan_lang::lang::decorators::DecoratorId;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::keywords::{self, KeywordId};
 use incan_lang::lang::magic_methods::{self, ComparisonDunderId, MagicMethodId};
+use incan_lang::lang::traits::TraitId;
+
+#[cfg(test)]
+mod tests;
 
 /// The declaration kinds a derive is written on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +110,161 @@ pub(super) fn comparison_slot_derive(dunder: ComparisonDunderId) -> DeriveId {
     }
 }
 
+/// The method the stdlib `Hash` trait declares. A set or dict hashes a type only through `@derive(Hash)` (or `Hash` in
+/// `@rust.derive(...)`), never through this method, so no type meeting a `Hash` bound provides it.
+pub(in crate::typechecker) const HASH_DUNDER: &str = "__hash__";
+
+/// Where a type gets a method that is refused beside its `Hash` derive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodSource<'a> {
+    /// The declaration itself defines it.
+    Declared,
+    /// A class the type extends defines it.
+    Inherited(&'a str),
+    /// The default body of a trait the type adopts supplies it.
+    TraitDefault(&'a str),
+}
+
+/// The `Hash` derive a declaration carries, as written: its spelling and the decorator it is written in.
+#[derive(Debug, Clone, Copy)]
+struct HashDerive<'a> {
+    spelling: &'a str,
+    decorator: &'static str,
+}
+
+/// One method beside a `Hash` derive: its name, where the type gets it, and whether it supplies the type's equality.
+#[derive(Debug, Clone, Copy)]
+struct BesideHash<'a> {
+    dunder: &'a str,
+    source: MethodSource<'a>,
+    supplies_equality: bool,
+}
+
+/// Refuse a method beside a `Hash` derive that would make hashing disagree with the program as written.
+///
+/// An authored `__hash__` never runs: a set or dict hashes through the derive. An authored `__eq__` or `__ne__` that
+/// supplies the type's equality (`supplies_equality`) can call two values equal that the derive, which hashes every
+/// field, hashes differently, so a dict would keep two equal keys apart; equal values must hash equally, and the hash
+/// cannot be authored. An operator-only one, such as `__eq__` building a query expression, supplies no equality of
+/// the type's values and is left alone. Returns `None` for any other method.
+///
+/// The hint is what the author of the type can do: a method the type declares is removed (with a `with Hash` adoption
+/// that requires it, `adopts_hash`), while one it inherits or gets from a trait stays, so the derive is dropped, or the
+/// base or the adoption changed.
+fn hash_dunder_beside_hash_derive(
+    kind: DerivedKind,
+    owner_name: &str,
+    method: BesideHash<'_>,
+    derive: HashDerive<'_>,
+    adopts_hash: bool,
+    span: Span,
+) -> Option<CompileError> {
+    let BesideHash {
+        dunder,
+        source,
+        supplies_equality,
+    } = method;
+    let owner_kind = kind.keyword();
+    let HashDerive { spelling, decorator } = derive;
+    let gets = match source {
+        MethodSource::Declared => format!("defines {dunder}"),
+        MethodSource::Inherited(ancestor) => format!("inherits {dunder} from '{ancestor}'"),
+        MethodSource::TraitDefault(trait_name) => {
+            format!("gets {dunder} from the default body of trait '{trait_name}'")
+        }
+    };
+    let derives = if decorator == RUST_DERIVE_DECORATOR {
+        format!("derives {spelling} through {decorator}")
+    } else {
+        format!("derives {spelling}")
+    };
+    let drop_derive = format!("drop {spelling} from {decorator}(...) on '{owner_name}'");
+    let kept_elsewhere = match source {
+        MethodSource::Declared => None,
+        MethodSource::Inherited(ancestor) => Some(format!(
+            "{}, or remove {dunder} from '{ancestor}'",
+            capitalized(&drop_derive)
+        )),
+        MethodSource::TraitDefault(trait_name) => Some(format!(
+            "{}, or stop adopting '{trait_name}'",
+            capitalized(&drop_derive)
+        )),
+    };
+    let (message, hint) = if dunder == HASH_DUNDER {
+        let removal = if adopts_hash {
+            "Remove the __hash__ method and the 'with Hash' adoption that requires it"
+        } else {
+            "Remove the __hash__ method"
+        };
+        (
+            format!(
+                "{owner_kind} '{owner_name}' {gets} and {derives}: a set or dict hashes through the Hash derive and \
+                 never calls {dunder}"
+            ),
+            kept_elsewhere
+                .unwrap_or_else(|| format!("{removal}; the Hash derive hashes every field of '{owner_name}'")),
+        )
+    } else if supplies_equality
+        && magic_methods::comparison_from_str(dunder)
+            .is_some_and(|comparison| comparison_slot_derive(comparison) == DeriveId::PartialEq)
+    {
+        (
+            format!(
+                "{owner_kind} '{owner_name}' {gets} and {derives}: equal values must hash equally, and the derived \
+                 Hash hashes every field, which {dunder} need not compare"
+            ),
+            kept_elsewhere.unwrap_or_else(|| {
+                format!(
+                    "Add Eq beside {spelling} in {decorator}(...) and remove the {dunder} method, or {drop_derive} and \
+                     do not use '{owner_name}' as a set element or dict key"
+                )
+            }),
+        )
+    } else {
+        return None;
+    };
+    Some(
+        CompileError::type_error(message, span)
+            .with_stable_code("INCAN-T0001")
+            .with_hint(hint),
+    )
+}
+
+/// The decorator a native derive is written in.
+const RUST_DERIVE_DECORATOR: &str = "@rust.derive";
+
+/// A derive a declaration carries: its spelling, what it names, where it is written and the decorator it is written in.
+#[derive(Debug, Clone, Copy)]
+struct DeriveProvider<'a> {
+    spelling: &'a str,
+    id: DeriveId,
+    span: Span,
+    decorator: &'static str,
+}
+
+/// The derives a declaration carries, written in `@derive(...)` or `@rust.derive(...)`.
+struct DeriveProviders<'a>(Vec<DeriveProvider<'a>>);
+
+impl DeriveProviders<'_> {
+    /// The first derive that is, or implies, `wanted`.
+    fn of(&self, wanted: DeriveId) -> Option<&DeriveProvider<'_>> {
+        self.0.iter().find(|provider| {
+            std::iter::once(provider.id)
+                .chain(derives::implied_derives(provider.id).iter().copied())
+                .any(|provided| provided == wanted)
+        })
+    }
+}
+
+/// `text` with its first letter in upper case, to open a hint.
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
 /// Return the behavior a derive and a custom dunder cannot both supply (#1872).
 fn conflicting_derive(dunder: &str) -> Option<DeriveId> {
     if dunder == magic_methods::as_str(MagicMethodId::Str) {
@@ -159,20 +325,13 @@ impl TypeChecker {
         let (ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)) = ty else {
             return None;
         };
-        let (methods, type_params) = match self.lookup_semantic_type_info(owner)? {
-            TypeInfo::Model(model) => (&model.methods, &model.type_params),
-            TypeInfo::Class(class) => (&class.methods, &class.type_params),
-            TypeInfo::Enum(en) => (&en.methods, &en.type_params),
-            TypeInfo::Newtype(newtype) if !newtype.is_rusttype => (&newtype.methods, &newtype.type_params),
-            TypeInfo::Newtype(_) | TypeInfo::Builtin | TypeInfo::TypeAlias => return None,
-        };
+        let (methods, type_params) = comparison_methods(self.lookup_semantic_type_info(owner)?)?;
         magic_methods::COMPARISON_DUNDERS.iter().find_map(|dunder| {
             if comparison_slot_derive(dunder.id) == DeriveId::PartialOrd && !ordering {
                 return None;
             }
             let method = methods.get(dunder.canonical)?;
-            let declaring_owner = method.owner.as_deref().unwrap_or(owner);
-            (!standard_comparison_signature(method, declaring_owner, type_params)).then_some((dunder.canonical, method))
+            (!comparison_supplies_trait(method, owner, type_params)).then_some((dunder.canonical, method))
         })
     }
 
@@ -268,7 +427,8 @@ impl TypeChecker {
     /// Refuse each declared or inherited comparison dunder beside a derive that provides the same behavior.
     ///
     /// A written derive counts together with what it implies, so `__eq__` beside `@derive(Ord)` is refused; a builtin
-    /// derive spelled in `@rust.derive(...)` counts as written.
+    /// derive spelled in `@rust.derive(...)` counts as written. Beside a `Hash` derive, the methods that would make
+    /// hashing disagree with the program are refused first ([`Self::refuse_beside_hash_derive`]).
     fn refuse_dunders_beside_their_derives(
         &mut self,
         kind: DerivedKind,
@@ -289,41 +449,53 @@ impl TypeChecker {
         let rust_span = decorators_named(decorators, &self.symbols, DecoratorId::RustDerive)
             .next()
             .map_or_else(Span::default, |decorator| decorator.span);
-        let providers = written
-            .iter()
-            .map(|derive| (derive.spelling.as_str(), derive.id, derive.span))
-            .chain(rust_derives.iter().map(|id| (derives::as_str(*id), *id, rust_span)))
-            .collect::<Vec<_>>();
+        let providers = DeriveProviders(
+            written
+                .iter()
+                .map(|derive| DeriveProvider {
+                    spelling: derive.spelling.as_str(),
+                    id: derive.id,
+                    span: derive.span,
+                    decorator: "@derive",
+                })
+                .chain(rust_derives.iter().map(|id| DeriveProvider {
+                    spelling: derives::as_str(*id),
+                    id: *id,
+                    span: rust_span,
+                    decorator: RUST_DERIVE_DECORATOR,
+                }))
+                .collect(),
+        );
         let declared = methods
             .iter()
             .map(|method| (method.node.name.as_str(), None, Some(method.span)));
-        let inherited = magic_methods::COMPARISON_DUNDERS.iter().filter_map(|dunder| {
+        let inherited_names = magic_methods::COMPARISON_DUNDERS
+            .iter()
+            .map(|dunder| dunder.canonical)
+            .chain(std::iter::once(HASH_DUNDER));
+        let inherited = inherited_names.filter_map(|dunder| {
             let TypeInfo::Class(class) = info else { return None };
-            let method = class.methods.get(dunder.canonical)?;
+            let method = class.methods.get(dunder)?;
             if method.alias_of.is_some() {
                 return None;
             }
             let owner = self.inherited_comparison_owner(class, method)?;
-            Some((dunder.canonical, Some(owner), None))
+            Some((dunder, Some(owner), None))
         });
-        let mut conflicts = Vec::new();
-        for (dunder, ancestor, method_span) in declared.chain(inherited) {
-            let Some(conflicting) = conflicting_derive(dunder) else {
+        let gotten = declared.chain(inherited).collect::<Vec<_>>();
+        let (mut conflicts, refused) = self.refuse_beside_hash_derive(kind, name, info, &providers, &gotten);
+        for &(dunder, ancestor, method_span) in &gotten {
+            if refused.contains(dunder) {
                 continue;
-            };
-            let provider = providers.iter().find(|(_, id, _)| {
-                std::iter::once(*id)
-                    .chain(derives::implied_derives(*id).iter().copied())
-                    .any(|provided| provided == conflicting)
-            });
-            if let Some((spelling, _, span)) = provider {
+            }
+            if let Some(provider) = conflicting_derive(dunder).and_then(|conflicting| providers.of(conflicting)) {
                 conflicts.push(errors::dunder_conflicts_with_derive(
                     kind.keyword(),
                     name,
                     dunder,
-                    spelling,
+                    provider.spelling,
                     ancestor,
-                    method_span.unwrap_or(*span),
+                    method_span.unwrap_or(provider.span),
                 ));
             }
         }
@@ -346,9 +518,114 @@ impl TypeChecker {
         }
     }
 
+    /// Refuse each method a type declares, inherits (`gotten`) or gets from a trait's default body beside a `Hash`
+    /// derive that would make hashing disagree with the program ([`hash_dunder_beside_hash_derive`]); returns the
+    /// refusals and the names they cover. A declared or inherited dunder whose own derive is also written is left to
+    /// that conflict, which says what to remove.
+    fn refuse_beside_hash_derive<'a>(
+        &self,
+        kind: DerivedKind,
+        name: &str,
+        info: &TypeInfo,
+        providers: &DeriveProviders<'_>,
+        gotten: &[(&'a str, Option<&str>, Option<Span>)],
+    ) -> (Vec<CompileError>, HashSet<&'a str>) {
+        let mut refusals = Vec::new();
+        let mut refused = HashSet::new();
+        let Some(hash) = providers.of(DeriveId::Hash) else {
+            return (refusals, refused);
+        };
+        let derive = HashDerive {
+            spelling: hash.spelling,
+            decorator: hash.decorator,
+        };
+        let adopts_hash = adopted_traits(info)
+            .iter()
+            .any(|adoption| self.bound_is_builtin_trait(adoption, TraitId::Hash));
+        let supplies_equality = |dunder: &str| {
+            comparison_methods(info)
+                .and_then(|(methods, type_params)| methods.get(dunder).map(|method| (method, type_params)))
+                .is_some_and(|(method, type_params)| comparison_supplies_trait(method, name, type_params))
+        };
+        for &(dunder, ancestor, method_span) in gotten {
+            if conflicting_derive(dunder).is_some_and(|conflicting| providers.of(conflicting).is_some()) {
+                continue;
+            }
+            let method = BesideHash {
+                dunder,
+                source: ancestor.map_or(MethodSource::Declared, MethodSource::Inherited),
+                supplies_equality: supplies_equality(dunder),
+            };
+            let span = method_span.unwrap_or(hash.span);
+            if let Some(error) = hash_dunder_beside_hash_derive(kind, name, method, derive, adopts_hash, span) {
+                refusals.push(error);
+                refused.insert(dunder);
+            }
+        }
+        let gotten_names = gotten.iter().map(|(dunder, _, _)| *dunder).collect::<HashSet<_>>();
+        for (trait_name, dunder, method) in self.trait_default_methods(info, &gotten_names) {
+            if conflicting_derive(dunder).is_some_and(|conflicting| providers.of(conflicting).is_some()) {
+                continue;
+            }
+            let method = BesideHash {
+                dunder,
+                source: MethodSource::TraitDefault(&trait_name),
+                supplies_equality: comparison_supplies_trait(&method, name, &[]),
+            };
+            refusals.extend(hash_dunder_beside_hash_derive(
+                kind,
+                name,
+                method,
+                derive,
+                adopts_hash,
+                hash.span,
+            ));
+        }
+        (refusals, refused)
+    }
+
+    /// The `__eq__` and `__hash__` a type gets from the default body of a trait it adopts (or a supertrait of one),
+    /// named by the adopted trait, other than those it declares or inherits (`gotten`), which take their place. A
+    /// default `__ne__` is not among them: it follows whatever `__eq__` the type has, as the standard `Eq` trait's
+    /// does, so it decides no equality of its own.
+    pub(in crate::typechecker) fn trait_default_methods(
+        &self,
+        info: &TypeInfo,
+        gotten: &HashSet<&str>,
+    ) -> Vec<(String, &'static str, MethodInfo)> {
+        let mut found = Vec::new();
+        for dunder in [magic_methods::comparison_as_str(ComparisonDunderId::Eq), HASH_DUNDER] {
+            if gotten.contains(dunder) {
+                continue;
+            }
+            let supplied = adopted_traits(info).iter().find_map(|adoption| {
+                std::iter::once(adoption.name.clone())
+                    .chain(
+                        self.semantic_supertrait_closure(&adoption.name)
+                            .into_iter()
+                            .map(|(name, _)| name),
+                    )
+                    .find_map(|trait_name| {
+                        let method = self.lookup_semantic_trait_info(&trait_name)?.methods.get(dunder)?;
+                        method
+                            .has_body
+                            .then(|| (Self::type_bound_source_name(adoption).to_owned(), method.clone()))
+                    })
+            });
+            if let Some((trait_name, method)) = supplied {
+                found.push((trait_name, dunder, method));
+            }
+        }
+        found
+    }
+
     /// Name the ancestor whose checked declaration encloses this method. A compiled class can publish its
     /// inherited methods in its own lookup table, but each retains its original declaration identity.
-    fn inherited_comparison_owner<'a>(&'a self, class: &'a ClassInfo, method: &MethodInfo) -> Option<&'a str> {
+    pub(in crate::typechecker) fn inherited_comparison_owner<'a>(
+        &'a self,
+        class: &'a ClassInfo,
+        method: &MethodInfo,
+    ) -> Option<&'a str> {
         let member = method.identity.as_ref()?;
         let mut seen = HashSet::new();
         let mut parent = class.extends.as_deref();
@@ -501,6 +778,13 @@ impl TypeChecker {
                 &missing,
                 member.span,
             );
+            let error = if requirement == DeriveId::Default && matches!(member.member, DerivedMember::Field(_)) {
+                error.with_hint(
+                    "Declare an explicit default on this field, or use a field type that implements Default.",
+                )
+            } else {
+                error
+            };
             self.errors
                 .push(self.explain_operator_only_comparison(error, &holder, requirement));
         }
@@ -606,8 +890,43 @@ impl TypeChecker {
     }
 }
 
+/// The methods and type parameters of a source declaration whose comparison dunders can supply its comparison traits;
+/// `None` for a `rusttype`, a builtin or an alias.
+pub(in crate::typechecker) fn comparison_methods(info: &TypeInfo) -> Option<(&HashMap<String, MethodInfo>, &[String])> {
+    match info {
+        TypeInfo::Model(model) => Some((&model.methods, &model.type_params)),
+        TypeInfo::Class(class) => Some((&class.methods, &class.type_params)),
+        TypeInfo::Enum(en) => Some((&en.methods, &en.type_params)),
+        TypeInfo::Newtype(newtype) if !newtype.is_rusttype => Some((&newtype.methods, &newtype.type_params)),
+        TypeInfo::Newtype(_) | TypeInfo::Builtin | TypeInfo::TypeAlias => None,
+    }
+}
+
+/// The traits a source declaration adopts with `with ...`.
+pub(in crate::typechecker) fn adopted_traits(info: &TypeInfo) -> &[TypeBoundInfo] {
+    match info {
+        TypeInfo::Model(model) => &model.trait_adoptions,
+        TypeInfo::Class(class) => &class.trait_adoptions,
+        TypeInfo::Enum(en) => &en.trait_adoptions,
+        TypeInfo::Newtype(newtype) => &newtype.trait_adoptions,
+        TypeInfo::Builtin | TypeInfo::TypeAlias => &[],
+    }
+}
+
+/// Whether an authored comparison dunder of `owner` supplies its trait (`Eq` for `__eq__` and `__ne__`): it compares
+/// two values of its declaring type. One that does not supplies only its operator. Whether a type provides `Eq` (which
+/// the set-element and dict-key refusal `INCAN-T0114` asks), the explanation of an operator-only method and the
+/// refusal of an equality beside a `Hash` derive all ask this.
+pub(in crate::typechecker) fn comparison_supplies_trait(
+    method: &MethodInfo,
+    owner: &str,
+    type_params: &[String],
+) -> bool {
+    standard_comparison_signature(method, method.owner.as_deref().unwrap_or(owner), type_params)
+}
+
 /// Whether a checked comparison dunder has the shared receiver, owner operand and boolean result of a standard slot.
-pub(super) fn standard_comparison_signature(checked: &MethodInfo, owner: &str, type_params: &[String]) -> bool {
+fn standard_comparison_signature(checked: &MethodInfo, owner: &str, type_params: &[String]) -> bool {
     checked.receiver == Some(Receiver::Immutable)
         && checked.return_type == ResolvedType::Bool
         && matches!(checked.params.as_slice(), [other] if is_owner_type(&other.ty, owner, type_params))

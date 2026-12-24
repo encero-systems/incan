@@ -1,7 +1,7 @@
 """Decode and select the producer's exact bound Rust fact without executing publisher work."""
 
 from std.toml import TomlValue
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path
 from rust_fact_values import RecordedOutFile, fact_digest
 from rust_link_records import LinkRecord, read_links, refuse_tool_out
 from toml_fields import required_string, optional_strings
@@ -171,13 +171,8 @@ def read_environment(values: list[TomlValue]) -> Result[list[FactVariable], str]
 
 
 def portable_out_path(path: str) -> bool:
-    """Whether an out path is `.` or a relative path without empty, `.` or `..` components."""
-    if path == ".":
-        return true
-    for part in path.split("/"):
-        if names_no_entry(part):
-            return false
-    return true
+    """Whether an out path is `.` or a portable relative path."""
+    return path == "." or is_portable_relative_path(path)
 
 
 def items(table: Dict[str, TomlValue], key: str) -> Result[list[TomlValue], str]:

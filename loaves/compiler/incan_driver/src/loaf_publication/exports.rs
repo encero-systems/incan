@@ -23,10 +23,10 @@ pub struct LibraryReexportResolver<'a> {
 
 impl<'a> LibraryReexportResolver<'a> {
     /// Index the checked publication's borrowed exports only while resolving its entrypoint.
-    pub fn new(modules: &'a [(Vec<String>, Vec<CheckedNamedExport>)]) -> Self {
+    pub fn new<E: AsRef<[CheckedNamedExport]>>(modules: &'a [(Vec<String>, E)]) -> Self {
         let module_exports = modules
             .iter()
-            .map(|(path, exports)| (module_key(path), checked_exports_by_name(exports)))
+            .map(|(path, exports)| (module_key(path), checked_exports_by_name(exports.as_ref())))
             .collect();
         Self { module_exports }
     }

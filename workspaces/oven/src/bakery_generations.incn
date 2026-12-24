@@ -1,0 +1,156 @@
+"""
+The stores of every generation in a Bakery location: what each holds, and when a generation's store goes.
+
+1. In the home's default location, collection removes the store of an older generation once every toolchain installed
+   in the home is of this toolchain's generation. A toolchain is of this generation when this generation's catalog
+   records its installation. Any other installed toolchain states no generation this toolchain can read: it counts
+   as the unsuffixed generation and keeps every older generation's store, since this toolchain cannot read another
+   generation's catalog to learn more.
+2. An older store stays while an engine its own `engine` directory records is alive: that engine belongs to a
+   toolchain this generation's catalog does not record, and it may still read the store. Collection says so in one
+   line and removes the store at a later collection, once the engine has ended.
+3. A newer generation's store is never removed here: only a toolchain of that generation or a later one can read it.
+4. In a location `INCAN_BAKERY` or `[storage] root` selects, nothing is removed. Status lists each generation's store
+   and its size and says it can be deleted once no toolchain of that generation uses it.
+"""
+
+from std.fs import Path
+from generation_folders import folder_generation, generation_folder, present_generations
+from pub::incan_platform.store import UNSUFFIXED_GENERATION
+from engine_endpoint import serving_engines
+from home_paths import BakeryLocation
+from storage_admission import byte_text, tree_bytes
+from pub::incan_platform.toolchain_location import TOOLCHAINS
+
+# The source of a location no setting selected: `bakery` in the home.
+const DEFAULT_SOURCE: str = "default"
+
+
+pub model GenerationStore:
+    """One generation's store in a Bakery location and the logical bytes of its files."""
+
+    pub generation: int
+    pub folder: Path
+    pub bytes: int
+
+
+pub def generation_stores(location: Path) -> Result[list[GenerationStore], str]:
+    """Each generation's store in `location`, oldest first, with its logical bytes."""
+    mut stores: list[GenerationStore] = []
+    for generation in present_generations(location)?:
+        folder = generation_folder(location, generation)
+        mut bytes = 0
+        if generation == UNSUFFIXED_GENERATION:
+            for entry in unsuffixed_entries(location)?:
+                bytes += entry_bytes(entry)
+        else:
+            bytes = tree_bytes(folder)
+        stores.append(GenerationStore(generation=generation, folder=folder, bytes=bytes))
+    return Ok(stores)
+
+
+pub def own_store_bytes(location: BakeryLocation) -> Result[int, str]:
+    """The logical bytes of the store `location` selects, without the other generations' stores beside it."""
+    for store in generation_stores(location.resolved())?:
+        if store.generation == location.generation:
+            return Ok(store.bytes)
+    return Ok(0)
+
+
+pub def generation_lines(location: BakeryLocation) -> Result[list[str], str]:
+    """The readable status of each generation's store in the location `location` resolved."""
+    mut lines: list[str] = []
+    for store in generation_stores(location.resolved())?:
+        mut state = "this toolchain's"
+        if store.generation != location.generation:
+            if location.source == DEFAULT_SOURCE and store.generation < location.generation:
+                generation = location.generation
+                state = f"`oven bakery gc` removes it once every toolchain installed here is of generation {generation}"
+            else:
+                state = f"can be deleted once no toolchain of generation {store.generation} uses it"
+        lines.append(f"    generation {store.generation}: {store.folder.0}, {byte_text(store.bytes)}; {state}")
+    return Ok(lines)
+
+
+pub def retire_orphaned_generations(
+    location: BakeryLocation, home: Path, recorded: Callable[(Path) -> Result[bool, str]],
+) -> Result[list[str], str]:
+    """
+    Remove the older generations' stores of the home's default location when every toolchain installed in `home` is
+    of `location`'s generation, which `recorded` answers from this generation's catalog. A store an engine still serves
+    stays. Returns one line for each store removed or kept for an engine.
+    """
+    if location.source != DEFAULT_SOURCE:
+        return Ok([])
+    root = location.resolved()
+    older = [store for store in generation_stores(root)? if store.generation < location.generation]
+    if len(older) == 0:
+        return Ok([])
+    for toolchain in installed_toolchains(home)?:
+        if not recorded(toolchain)?:
+            return Ok([])
+    mut lines: list[str] = []
+    for store in older:
+        serving = serving_engines(store.folder)?
+        if serving > 0:
+            lines.append(
+                f"kept the Bakery of store generation {store.generation} at {store.folder.0}: {serving} engines of "
+                + "a toolchain no longer installed still serve it; the next collection after they end removes it",
+            )
+            continue
+        remove_store(root, store.generation)?
+        lines.append(
+            f"removed the Bakery of store generation {store.generation} at {store.folder.0} "
+            + f"({byte_text(store.bytes)}): no toolchain installed in {home.0} uses it",
+        )
+    return Ok(lines)
+
+
+def installed_toolchains(home: Path) -> Result[list[Path], str]:
+    """Every installation directory in the home, selected or not, as installation admission spells it."""
+    directory = home.joinpath(TOOLCHAINS)
+    mut found: list[Path] = []
+    if not directory.is_dir():
+        return Ok(found)
+    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if entry.is_dir():
+            found.append(directory.joinpath(entry.name()))
+    return Ok(found)
+
+
+def remove_store(location: Path, generation: int) -> Result[None, str]:
+    """Remove one generation's store; the unsuffixed store is each entry of the location but the generation folders."""
+    if generation != UNSUFFIXED_GENERATION:
+        folder = generation_folder(location, generation)
+        return folder.remove_tree().map_err((error) => f"cannot {error.message()}")
+    for entry in unsuffixed_entries(location)?:
+        if entry.is_dir() and not entry.is_symlink():
+            entry.remove_tree().map_err((error) => f"cannot {error.message()}")?
+        else:
+            entry.unlink().map_err((error) => f"cannot {error.message()}")?
+    return Ok(None)
+
+
+def unsuffixed_entries(location: Path) -> Result[list[Path], str]:
+    """The top-level entries of `location` that belong to the unsuffixed store."""
+    mut entries: list[Path] = []
+    if not location.is_dir():
+        return Ok(entries)
+    for entry in location.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if folder_generation(entry.name()) is None or not entry.is_dir() or entry.is_symlink():
+            entries.append(entry)
+    return Ok(entries)
+
+
+def entry_bytes(entry: Path) -> int:
+    """The logical bytes of a top-level entry: a directory's regular files, or a regular file's length."""
+    if entry.is_dir() and not entry.is_symlink():
+        return tree_bytes(entry)
+    if not entry.is_file() or entry.is_symlink():
+        return 0
+    match entry.stat():
+        Ok(info) =>
+            match info.size():
+                Ok(size) => return size
+                Err(_) => return 0
+        Err(_) => return 0

@@ -188,10 +188,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
-    /// Hand a copied read of a nominal that derives `Copy` to a `mut` parameter as a borrow, so it keeps the
-    /// write-through passing every other nominal takes ([`Self::borrow_for_mut_parameter`]); only a scalar argument
-    /// stays a copy. `ty` is the parameter's checked type when the caller has it; otherwise a whole local's declared
-    /// type decides.
+    /// Hand a copied caller-visible value to a `mut` parameter as a borrow. Native storage's Copy capability does
+    /// not decide source rebinding: only int, float and bool keep their local-copy parameter contract. Foreign native
+    /// scalar representations keep their independently selected interop ABI. `ty` is the parameter's checked type when
+    /// the caller has it; otherwise a whole local's declared type decides.
     fn copy_nominal_mut_argument(&self, operand: bir::Operand, ty: Option<&IncanType>) -> bir::Operand {
         let bir::Operand::Place(mut read) = operand else {
             return operand;
@@ -205,9 +205,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .and_then(|local| self.locals.get(local.index()))
             .map(|declaration| &declaration.ty);
         if read.fact == bir::OwnershipFact::Copy
-            && ty
-                .or(declared)
-                .is_some_and(|ty| !ty.abi_v0_facts().ownership.is_trivially_copy() && self.reads_as_copy(ty))
+            && ty.or(declared).is_some_and(|ty| {
+                self.reads_as_copy(ty)
+                    && !matches!(
+                        ty,
+                        IncanType::Primitive(
+                            IncanPrimitiveType::Int | IncanPrimitiveType::Float | IncanPrimitiveType::Bool
+                        ) | IncanType::RustInteropPath(_)
+                            | IncanType::NativePointer { .. }
+                            | IncanType::NativeCChar
+                    )
+            })
         {
             read.fact = bir::OwnershipFact::Borrow;
         }
@@ -217,9 +225,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Rewrite an argument bound to a `mut` parameter (#2022). A `mut` parameter of non-`Copy` type writes through to
     /// the caller, as the emitted route's `&mut T` does, so the argument is borrowed mutably instead of copied or
     /// moved: the caller keeps owning it (an operand that had selected a move is un-moved, so the caller still
-    /// drops it) and sees the callee's changes. A scalar `Copy` argument stays a copy, matching the emitted route's
-    /// by-value `mut` scalar. A temporary owner keeps its move, but a retained indexed alias lends through its
-    /// temporary reference because the caller still owns the indexed value.
+    /// drops it) and sees the callee's changes. Only int, float and bool keep their source-level local-copy contract;
+    /// the other native Copy values have already been selected as caller-visible by the binding boundary. A temporary
+    /// owner keeps its move, but a retained indexed alias lends through its temporary reference because the caller
+    /// still owns the indexed value.
     pub(in crate::body_ir) fn borrow_for_mut_parameter(&mut self, operand: bir::Operand) -> bir::Operand {
         let operand = self.copy_nominal_mut_argument(operand, None);
         let bir::Operand::Place(mut source) = operand else {
@@ -231,7 +240,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .is_some_and(|decl| matches!(decl.origin, bir::LocalOrigin::Temporary))
                 && !self.indexed_alias_sources.contains_key(&local)
         });
-        if is_temporary_owner
+        // A callable built for the call, such as a function item adapted to the parameter, has no owner to move into an
+        // exclusive parameter, so its temporary is lent.
+        let temporary_callable = is_temporary_owner
+            && source.place.projection.is_empty()
+            && source
+                .place
+                .local_id()
+                .and_then(|local| self.locals.get(local.index()))
+                .is_some_and(|decl| matches!(decl.ty, IncanType::Function { .. }));
+        if (is_temporary_owner && !temporary_callable)
             || !matches!(
                 source.fact,
                 bir::OwnershipFact::Move | bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow
@@ -662,7 +680,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// Only ordinary direct fixed calls request declaration order. Spread and rest capture retain their existing
     /// written-order contract, and no missing declaration can acquire an evaluation-policy fact.
-    pub(super) fn bind_declared_args_with_order(
+    pub(in crate::body_ir) fn bind_declared_args_with_order(
         &mut self,
         callee: &str,
         declared: Option<Vec<DeclaredSlot>>,

@@ -1,0 +1,61 @@
+"""
+Refuse a symbolic link in the repository's index.
+
+A checkout on Windows without Developer Mode or elevation gets each tracked symbolic link as a text file holding its
+target, so a source that is a link compiles nowhere there. Shared code has one home and is imported from it; where an
+import cannot serve, `scripts/check_launcher_copies.incn` keeps a checked copy. The one tooling link below is allowed by
+its exact path until it is decided.
+
+Run `incan run scripts/check_tracked_links.incn [-- --root ROOT]`; it exits 1 and names each refused link.
+"""
+
+from rust::std::env import args
+from rust::std::process import exit
+from std.fs import Path
+from check_support import git, repository_root, write_stderr
+
+# Where the root sits in the command line `--root ROOT`, after the program.
+const ROOT_ARGUMENT: int = 2
+# Git's index mode of a symbolic link.
+const LINK_MODE: str = "120000"
+# Tracked links that are tooling, not Incan code, allowed by their exact path.
+const ALLOWED_LINKS: FrozenList[str] = [".claude/skills"]
+
+
+def main() -> None:
+    """Report each refused link, exiting 1 when there is one and 2 when the index cannot be read."""
+    match options().and_then((root) => check(root)):
+        Ok(findings) =>
+            for finding in findings:
+                println(finding)
+            if len(findings) > 0:
+                exit(1)
+            exit(0)
+        Err(message) =>
+            write_stderr(f"tracked link check: {message}\n")
+            exit(2)
+
+
+def options() -> Result[Path, str]:
+    """`--root ROOT`, or the repository this script belongs to."""
+    arguments = [argument for argument in args()]
+    if len(arguments) == 3 and arguments[1] == "--root":
+        return Ok(Path(arguments[ROOT_ARGUMENT]))
+    if len(arguments) != 1:
+        return Err("usage: check_tracked_links.incn [--root ROOT]")
+    return repository_root()
+
+
+pub def check(root: Path) -> Result[list[str], str]:
+    """Every tracked symbolic link outside the allowed paths as `PATH: message`, in index order."""
+    index = git(root, ["ls-files", "--stage", "-z"])?
+    mut findings: list[str] = []
+    for entry in index.split("\u{0}"):
+        # Each entry is `MODE OBJECT STAGE<TAB>PATH`.
+        if entry.startswith(LINK_MODE + " ") and "\t" in entry:
+            path = "\t".join(entry.split("\t")[1:])
+            if path not in ALLOWED_LINKS:
+                findings.append(
+                    f"{path}: a tracked symbolic link; check in the file itself, or import the module from its Loaf",
+                )
+    return Ok(findings)

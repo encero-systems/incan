@@ -42,7 +42,7 @@ impl TypeChecker {
             return Some(result);
         }
         if Self::is_explicit_builtin_namespace_expr(base) {
-            let result = self.check_explicit_builtin_call(method, args, span);
+            let result = self.check_explicit_builtin_call(method, args, span, call.expected_return_ty);
             if let Some(builtin) = incan_lang::lang::builtins::from_str(method)
                 && let Some(identity) = self.symbols.builtin_function_identity(builtin)
             {

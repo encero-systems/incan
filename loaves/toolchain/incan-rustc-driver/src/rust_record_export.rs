@@ -14,14 +14,20 @@ use incan_driver::modules::{
 use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
+use incan_frontend::library_manifest::write_rust_fact_set;
 use incan_frontend::loaf_index::{LoafIndex, RustLookupWitness};
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts, select_rust_type};
+use incan_frontend::rust_abi_cache::{NativeFacts, select_rust_type};
 use incan_lang::interop::metadata::rust_lookup_is_frozen;
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
 use serde::Serialize;
 
 use crate::rust_facts::{RustcFacts, TypeRouteDemand};
+
+/// The marker of an activation's extraction in its directory, beside the set's `.incnfacts` and `.incnrecords`.
+const EXTRACTION_MARKER: &str = "facts.incnlib";
+/// The library an activation's extraction is published under. It holds the facts of the crates it was asked about.
+pub(crate) const EXTRACTION_SET: &str = "rust_facts";
 
 /// The checked activation's compact Rust evidence, separate from its owner rows.
 pub(crate) const RUST_READ_WITNESSES: &str = "rust-read-witnesses.jsonl";
@@ -188,18 +194,17 @@ fn extract(
         paths
             .iter()
             .chain(&uncovered)
-            .chain(&published)
+            .chain(published.iter())
             .chain(native.items.keys())
             .filter(|path| path.split_once("::").is_some_and(|(owner, _)| owner == root))
             .cloned()
             .collect()
     });
-    let payload = directory.join("facts.rustabi");
-    let bytes = tracing::trace_span!(
-        target: "incan::invocation", "rust_record_export::encode_abi", items = native.items.len(),
+    let payload = directory.join(EXTRACTION_MARKER);
+    tracing::trace_span!(
+        target: "incan::invocation", "rust_record_export::write_facts", items = native.items.len(),
     )
-    .in_scope(|| encode_native_facts(&native))?;
-    std::fs::write(&payload, bytes)?;
+    .in_scope(|| write_rust_fact_set(&payload, EXTRACTION_SET, &native))?;
     let decoded = LoafIndex::read_rust_abi_cache(&payload)?;
     Arc::make_mut(index).add_rust_fact_cache(&uncovered, decoded);
     Ok(own)

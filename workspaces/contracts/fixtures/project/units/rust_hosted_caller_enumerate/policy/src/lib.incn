@@ -1,0 +1,16 @@
+"""Generic functions that enumerate a list, a set and a dictionary of the caller's element type."""
+
+
+pub def numbered_items[T](values: list[T]) -> int:
+    """Count the indexed items of a list."""
+    return len(enumerate(values))
+
+
+pub def numbered_members[T](values: set[T]) -> int:
+    """Count the indexed members of a set."""
+    return len(enumerate(values))
+
+
+pub def numbered_keys[K, V](values: dict[K, V]) -> int:
+    """Count the indexed keys of a dictionary, whose values are never copied."""
+    return len(enumerate(values))

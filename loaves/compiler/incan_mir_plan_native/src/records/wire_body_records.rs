@@ -8,6 +8,8 @@ use crate::records::prelude::{
     PlanType, Wire, WireField, WirePositions, alternative, boolean_value, list, number, read_float, read_list,
     read_plan_type, required, text, unit, wire_fields, wire_plan_type, wire_variant,
 };
+use crate::records::schema_body_records::{EXTERNAL_FUNCTION_ITEM, SHAPE_BODY_RECORDS_STORED_RVALUE};
+use crate::wire::revised_alternative;
 
 /// The stored form of `StoredConstant` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]
@@ -321,6 +323,7 @@ pub(crate) enum StoredRvalue {
     PlannedFunctionItem(String, StoredSpan),
     FrozenCollection(StoredType, Vec<StoredFrozenValue>),
     OpenModel(String, Vec<StoredOperand>),
+    ExternalFunctionItem(String, StoredSpan),
 }
 
 /// Project one `StoredRvalue` alternative onto its identity and positional payload.
@@ -402,6 +405,11 @@ pub(crate) fn wire_stored_rvalue(value: &StoredRvalue) -> Result<Wire, String> {
         StoredRvalue::OpenModel(path, operands) => alternative(
             b"j\xb5\xcb\xd4O)",
             vec![Wire::Text(path.clone()), list(operands, wire_stored_operand)?],
+        ),
+        StoredRvalue::ExternalFunctionItem(path, span) => revised_alternative(
+            &SHAPE_BODY_RECORDS_STORED_RVALUE,
+            EXTERNAL_FUNCTION_ITEM,
+            vec![Wire::Text(path.clone()), wire_stored_span(span)?],
         ),
     })
 }
@@ -511,6 +519,9 @@ fn read_stored_rvalue_alternative(
             text(&fields[0].value)?,
             read_list(&fields[1].value, |value| read_stored_operand(value, positions))?,
         ),
+        EXTERNAL_FUNCTION_ITEM if fields.len() == 2 => {
+            StoredRvalue::ExternalFunctionItem(text(&fields[0].value)?, read_stored_span(&fields[1].value, positions)?)
+        }
         _ => return Err("unknown or incomplete StoredRvalue alternative".to_owned()),
     })
 }

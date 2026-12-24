@@ -58,6 +58,7 @@ impl TypeChecker {
         name: &str,
         args: &[CallArg],
         call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         if core_builtins::from_str(name).is_none() {
             self.check_call_args(args);
@@ -66,7 +67,7 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         }
 
-        self.check_builtin_call_inner(name, args, call_span, None, false)
+        self.check_builtin_call_inner(name, args, call_span, expected_return_ty, false)
             .unwrap_or(ResolvedType::Unknown)
     }
 
@@ -197,7 +198,7 @@ impl TypeChecker {
                 return None;
             }
             self.type_info.record_resolved_builtin_call(call_span, bid);
-            return Some(self.check_builtin_core_call(bid, name, args, call_span));
+            return Some(self.check_builtin_core_call(bid, name, args, call_span, expected_return_ty));
         }
 
         let surface_type = surface_type_binding.or_else(|| {
@@ -230,7 +231,10 @@ impl TypeChecker {
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         match cid {
-            ConstructorId::Ok | ConstructorId::Err => self.check_builtin_result_variant(cid, args, expected_return_ty),
+            ConstructorId::Ok | ConstructorId::Err => {
+                let branch_value = self.branch_value_without_destination == Some(call_span);
+                self.check_builtin_result_variant(cid, args, expected_return_ty, branch_value)
+            }
             ConstructorId::Some => self.check_builtin_some_variant(args, call_span, expected_return_ty),
             ConstructorId::None => option_ty(ResolvedType::Unknown),
         }
@@ -242,6 +246,7 @@ impl TypeChecker {
         cid: ConstructorId,
         args: &[CallArg],
         expected_return_ty: Option<&ResolvedType>,
+        branch_value: bool,
     ) -> ResolvedType {
         // The payload is checked against the payload type of the `Result` the destination expects, so an
         // integer literal in `Ok(1)` at a `Result[float, str]` destination takes the float type (#1859).
@@ -267,7 +272,13 @@ impl TypeChecker {
             }
             _ => self.check_call_arg_types(args),
         };
-        let current_result = self.symbols.current_return_type().and_then(|ty| match ty {
+        // A branch value without a destination leaves its open side to the other branches.
+        let enclosing_return = if branch_value {
+            None
+        } else {
+            self.symbols.current_return_type()
+        };
+        let current_result = enclosing_return.and_then(|ty| match ty {
             ResolvedType::Generic(name, args)
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::Result) && args.len() >= 2 =>
             {
@@ -282,7 +293,7 @@ impl TypeChecker {
         let current_err = current_result
             .as_ref()
             .map(|(_, err_ty)| err_ty.clone())
-            .or_else(|| self.current_return_error_type.clone())
+            .or_else(|| self.current_return_error_type.clone().filter(|_| !branch_value))
             .unwrap_or(ResolvedType::Unknown);
         let inferred_arg = arg_types.first().cloned().unwrap_or(ResolvedType::Unknown);
 
@@ -379,7 +390,15 @@ impl TypeChecker {
         name: &str,
         args: &[CallArg],
         call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
+        if let Some(argument) = args.iter().find(|argument| !matches!(argument, CallArg::Positional(_))) {
+            self.check_call_args(args);
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                format!("Builtin `{name}` accepts positional arguments only"), Self::call_arg_expr(argument).span,
+            ).with_hint("Pass each builtin argument directly, for example int(value); use names or unpacking only when calling an authored function."));
+            return ResolvedType::Unknown;
+        }
         match bid {
             BuiltinFnId::IsInstance => self.check_builtin_isinstance(name, args, call_span),
             BuiltinFnId::Print => {
@@ -387,40 +406,75 @@ impl TypeChecker {
                 ResolvedType::Unit
             }
             BuiltinFnId::Len => self.check_builtin_len(name, args, call_span),
-            BuiltinFnId::Sum | BuiltinFnId::Int | BuiltinFnId::Abs => {
-                self.check_call_args(args);
-                ResolvedType::Int
-            }
+            BuiltinFnId::Sum => self.check_builtin_sum(name, args, call_span),
+            BuiltinFnId::Int | BuiltinFnId::Float => self.check_builtin_numeric_conversion(bid, name, args, call_span),
+            BuiltinFnId::Abs => self.check_builtin_absolute(name, args, call_span),
             BuiltinFnId::Min | BuiltinFnId::Max => self.check_builtin_min_max(name, args, call_span),
             BuiltinFnId::Str => {
                 let arg_types = self.check_call_arg_types(args);
+                if args.len() > 1 {
+                    self.errors.push(
+                        errors::builtin_max_arity(name, 1, args.len(), call_span)
+                            .with_hint("Write str() or str(value)."),
+                    );
+                }
                 if let ([arg], [arg_ty]) = (args, arg_types.as_slice()) {
                     self.check_display_operand(errors::DisplayPosition::Str, Self::call_arg_expr(arg), arg_ty);
                 }
                 ResolvedType::Str
             }
-            BuiltinFnId::Float => {
-                self.check_call_args(args);
-                ResolvedType::Float
-            }
             BuiltinFnId::Bool => self.check_builtin_bool(name, args, call_span),
-            BuiltinFnId::Range => {
-                self.check_call_args(args);
-                list_ty(ResolvedType::Int)
-            }
-            BuiltinFnId::Enumerate => self.check_builtin_enumerate(name, args, call_span),
+            BuiltinFnId::Range => self.check_builtin_range(name, args, call_span),
+            BuiltinFnId::Enumerate => self.check_builtin_enumerate(name, args, call_span, expected_return_ty),
             BuiltinFnId::Zip => self.check_builtin_zip(name, args, call_span),
             BuiltinFnId::Sorted => self.check_builtin_sorted(name, args, call_span),
-            BuiltinFnId::ReadFile => {
-                self.check_call_args(args);
-                result_ty(ResolvedType::Str, ResolvedType::Str)
-            }
-            BuiltinFnId::WriteFile => {
-                self.check_call_args(args);
-                result_ty(ResolvedType::Unit, ResolvedType::Str)
+            BuiltinFnId::ReadFile | BuiltinFnId::WriteFile => {
+                self.check_builtin_file_inputs(bid, name, args, call_span)
             }
             BuiltinFnId::JsonStringify => self.check_builtin_json_stringify(name, args, call_span),
         }
+    }
+
+    /// Keep file builtins' fixed arities and Result payloads in the checker before native input borrowing.
+    fn check_builtin_file_inputs(
+        &mut self,
+        builtin: BuiltinFnId,
+        name: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> ResolvedType {
+        let arg_types = self.check_call_arg_types(args);
+        for (argument, actual) in args.iter().zip(&arg_types) {
+            let mut input = actual;
+            while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = input {
+                input = inner;
+            }
+            // An argument that failed to check has its error already, as the numeric builtins leave it.
+            if !matches!(
+                input,
+                ResolvedType::Str | ResolvedType::FrozenStr | ResolvedType::Unknown
+            ) {
+                self.errors.push(
+                    errors::type_mismatch("str", &self.diagnostic_type(actual), Self::call_arg_expr(argument).span)
+                        .with_hint("Pass a string path and, for write_file, string contents."),
+                );
+            }
+        }
+        let writing = builtin == BuiltinFnId::WriteFile;
+        let count = if writing { 2 } else { 1 };
+        if args.len() != count {
+            let hint = if writing {
+                "Write write_file(path, text)."
+            } else {
+                "Write read_file(path)."
+            };
+            self.errors
+                .push(errors::builtin_arity(name, count, args.len(), span).with_hint(hint));
+        }
+        result_ty(
+            if writing { ResolvedType::Unit } else { ResolvedType::Str },
+            ResolvedType::Str,
+        )
     }
 
     /// Record the existing unary builtin arity diagnostic, checking all arguments only on a refusal.
@@ -472,31 +526,37 @@ impl TypeChecker {
             return ResolvedType::Int;
         };
         let arg_ty = self.check_expr(arg_expr);
+        let arg_ty = self.settle_observed_literal(arg_expr, arg_ty);
         // A borrowed receiver is measured by the length hook of the value it borrows, as indexing selects its hook.
         let mut receiver_ty = &arg_ty;
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver_ty {
             receiver_ty = inner.as_ref();
         }
         if self.is_user_operator_receiver(receiver_ty) {
-            let _ = self.resolve_len_dunder(receiver_ty, call_span);
+            let _ = self.resolve_len_dunder(arg_expr, receiver_ty, call_span);
         } else if self.retain_native_length_call(arg_expr, &arg_ty, call_span) {
             self.retain_open_rust_length_use(arg_expr, call_span);
             return ResolvedType::Int;
-        } else if matches!(arg_ty, ResolvedType::Generic(_, _)) {
-            self.defer_open_rust_read(arg_expr, None);
         } else if matches!(
-            arg_ty,
+            receiver_ty,
             ResolvedType::Int
                 | ResolvedType::Float
                 | ResolvedType::Numeric(_)
                 | ResolvedType::Bool
                 | ResolvedType::Unit
-        ) {
-            self.errors.push(errors::type_mismatch(
-                "value with a length",
-                &self.diagnostic_type(&arg_ty),
-                arg_expr.span,
-            ));
+                | ResolvedType::Function(..)
+                | ResolvedType::TypeToken(_)
+        ) || matches!(receiver_ty, ResolvedType::Generic(base, _)
+            if base == crate::symbols::UNION_TYPE_NAME
+                || matches!(collection_type_id(base), Some(CollectionTypeId::Option | CollectionTypeId::Result | CollectionTypeId::Generator)))
+        {
+            self.errors.push(
+                errors::type_mismatch("value with a length", &self.diagnostic_type(&arg_ty), arg_expr.span).with_hint(
+                    "Pass text or a collection to len; unwrap an optional value before measuring its payload.",
+                ),
+            );
+        } else if matches!(arg_ty, ResolvedType::Generic(_, _)) {
+            self.defer_open_rust_read(arg_expr, None);
         }
         ResolvedType::Int
     }
@@ -600,14 +660,25 @@ impl TypeChecker {
     }
 
     /// Infer enumerate's first iterable item and still check extra arguments after an arity diagnostic.
-    fn check_builtin_enumerate(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
+    fn check_builtin_enumerate(
+        &mut self,
+        name: &str,
+        args: &[CallArg],
+        call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
+    ) -> ResolvedType {
         if args.len() != 1 {
             self.errors.push(errors::builtin_arity(name, 1, args.len(), call_span));
         }
         // enumerate(xs) -> list[(int, T)]
         let mut inner_ty = ResolvedType::Unknown;
         if let Some(arg) = args.first() {
-            let iter_ty = self.check_expr(Self::call_arg_expr(arg));
+            let expression = Self::call_arg_expr(arg);
+            let context = self.enumeration_source_context(expression, expected_return_ty);
+            let errors_before = self.errors.len();
+            let iter_ty = self.check_expr_with_expected(expression, context.as_ref());
+            let iter_ty = self.settled_empty_collection_receiver(expression).unwrap_or(iter_ty);
+            let iter_ty = self.settle_observed_literal(expression, iter_ty);
             match &iter_ty {
                 ResolvedType::Generic(name, type_args)
                     if (name == surface_types::as_str(SurfaceTypeId::Vec)
@@ -628,14 +699,58 @@ impl TypeChecker {
                 _ => {
                     // Native iterables expose their item through the same checked protocol as a loop;
                     // leaving it unknown hides the actual enumerable carrier from Body IR admission.
-                    inner_ty = self.infer_iterator_element_type_from_expr(Self::call_arg_expr(arg), &iter_ty);
+                    inner_ty = self.infer_iterator_element_type_from_expr(expression, &iter_ty);
                 }
+            }
+            if self.errors.len() == errors_before && super::super::literal_carriers::literal_type_has_unknown(&inner_ty)
+            {
+                self.errors.push(
+                    errors::type_param_not_determined(name, "item", "the iterable argument", expression.span)
+                        .with_hint(
+                            "Annotate the source collection's element or key type before passing it to enumerate.",
+                        ),
+                );
             }
         }
         for argument in args.iter().skip(1) {
             self.check_expr(Self::call_arg_expr(argument));
         }
         list_ty(ResolvedType::Tuple(vec![ResolvedType::Int, inner_ty]))
+    }
+
+    /// Feed an expected indexed item's type into a literal or unshadowed collection constructor. Ordinary calls
+    /// keep their declared result, and dictionary values continue inferring independently of their enumerated keys.
+    fn enumeration_source_context(
+        &self,
+        expression: &Spanned<Expr>,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let [pair] = Self::matching_collection_constructor_args(expected, CollectionTypeId::List, 1)? else {
+            return None;
+        };
+        let [ResolvedType::Int, item] = pair.tuple_elements()? else {
+            return None;
+        };
+        let collection = match &expression.node {
+            Expr::Paren(inner) => return self.enumeration_source_context(inner, expected),
+            Expr::List(_) => CollectionTypeId::List,
+            Expr::Set(_) => CollectionTypeId::Set,
+            Expr::Dict(_) => CollectionTypeId::Dict,
+            Expr::Call(callee, _, _) => {
+                let Expr::Ident(name) = &callee.node else { return None };
+                if self.has_non_builtin_call_root_binding(name) {
+                    return None;
+                }
+                collection_type_id(name)?
+            }
+            _ => return None,
+        };
+        match collection {
+            CollectionTypeId::List => Some(list_ty(item.clone())),
+            CollectionTypeId::Set => Some(set_ty(item.clone())),
+            CollectionTypeId::Dict => Some(dict_ty(item.clone(), ResolvedType::Unknown)),
+            _ => None,
+        }
     }
 
     /// Retain zip's two checked item types, preserving diagnostics and unknown slots for refused inputs.
@@ -992,6 +1107,86 @@ mod tests {
     use super::TypeChecker;
     use crate::symbols::ResolvedType;
     use crate::typechecker::helpers::{dict_ty, list_ty, set_ty};
+
+    /// Builtin inputs outside the language are refused before lowering, each with its own refusal or alternative.
+    #[test]
+    fn builtin_inputs_are_checked_before_lowering() -> Result<(), Box<dyn std::error::Error>> {
+        const POSITIONAL: &str = "accepts positional arguments only";
+        for (expression, expected) in [
+            ("len(() => 1)", "Pass text or a collection to len"),
+            ("len(None)", "Pass text or a collection to len"),
+            ("len(Some(1))", "Pass text or a collection to len"),
+            ("sum(values=[1])", POSITIONAL),
+            ("sum([\"x\"])", "sum adds int, float"),
+            ("sum([[1]])", "sum adds int, float"),
+            ("int([1])", "Pass a number, a bool or numeric text to int(...)"),
+            ("float([1])", "Pass a number, a bool or numeric text to float(...)"),
+            ("range(1.5)", "a float bound is not part of range"),
+            ("range(\"3\")", "Pass int bounds to range(...)"),
+            ("range(true)", "Write int(flag)"),
+            ("str(1, 2)", "Write str() or str(value)."),
+            ("1.0.sin(1)", "sin"),
+            ("1.0.powi(1.0)", "powi"),
+            ("read_file()", "Write read_file(path)."),
+            ("read_file([1])", "Pass a string path"),
+            ("write_file(1, \"text\")", "Pass a string path"),
+            ("write_file(\"path\")", "Write write_file(path, text)."),
+            ("int(*(1,))", POSITIONAL),
+            ("print(*(1,))", POSITIONAL),
+        ] {
+            let errors = refused(expression)?;
+            assert!(
+                errors.iter().any(|error| error.message.contains(expected)
+                    || error.hints().iter().any(|hint| hint.contains(expected))),
+                "{expression}: expected `{expected}` in {errors:?}"
+            );
+        }
+        for expression in [
+            "sum([1, 2])",
+            "sum([true, false])",
+            "sum([])",
+            "abs(-2)",
+            "int()",
+            "float()",
+            "int(2u8)",
+            "float(2u8)",
+            "int(\"2\")",
+            "float(\"2.5\")",
+            "range(3)",
+            "range(1, 3, 1)",
+        ] {
+            let source = format!("def observe() -> None:\n    value = {expression}\n");
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            TypeChecker::new()
+                .check_test_program(&program)
+                .map_err(|errors| format!("{expression}: {errors:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// The errors that refuse `value = {expression}` in a function.
+    fn refused(expression: &str) -> Result<Vec<crate::diagnostics::CompileError>, Box<dyn std::error::Error>> {
+        let source = format!("def observe() -> None:\n    value = {expression}\n");
+        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        Ok(TypeChecker::new()
+            .check_test_program(&program)
+            .err()
+            .ok_or_else(|| format!("unchecked builtin input accepted: {expression}"))?)
+    }
+
+    /// A file builtin's argument that already failed to check gets no second "expected str" error, as the numeric
+    /// builtins give none.
+    #[test]
+    fn a_file_builtin_adds_no_error_to_an_argument_that_failed() -> Result<(), Box<dyn std::error::Error>> {
+        for expression in ["read_file(missing)", "write_file(\"path\", missing)"] {
+            let errors = refused(expression)?;
+            assert_eq!(errors.len(), 1, "{expression}: {errors:?}");
+            assert!(!errors[0].message.contains("str"), "{expression}: {errors:?}");
+        }
+        Ok(())
+    }
 
     /// A function that counts the items it takes as `parameter`, and a `main` that passes it `constructor`.
     fn counting(parameter: &str, constructor: &str) -> String {

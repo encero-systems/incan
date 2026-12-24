@@ -3,12 +3,13 @@
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 
-use incan_mir_plan_native::PlanType;
+use incan_mir_plan_native::{ListLeaf, PlanType};
 use incan_semantics_core::body_ir::{Body, Operand, OwnershipFact, Rvalue, Statement, StatementKind};
 
 use crate::generators::generator_shape;
 use crate::lists::{is_builtin_iteration, list_parameter_type};
 use crate::pair_generators::observe_pair_slot;
+use crate::range_storage_inputs::{RangeReaders, RangeStorage};
 use crate::tuple_iterators::zip_shape;
 
 /// The local slots whose native storage iteration decides, each one past its local's index.
@@ -20,13 +21,20 @@ pub(crate) struct FrameStorage {
     pub(crate) taking: BTreeSet<i64>,
     /// Slots whose producer or alias lends a generator of pairs.
     pub(crate) pairs: BTreeSet<i64>,
+    /// Builtin ranges stored as their bounds, and the cursors that each start from one.
+    pub(crate) ranges: RangeStorage,
 }
 
 impl FrameStorage {
     /// Read every storage choice of one frame. Nested callables have their own storage.
     pub(crate) fn of(body: &Body) -> Self {
         let mut pairs = BTreeSet::new();
-        let mut storage = Self::cursors(&body.block.stmts, |statement| {
+        let inputs = body
+            .params
+            .iter()
+            .map(|parameter| i64::from(parameter.local.0) + 1)
+            .collect();
+        let mut storage = Self::cursors(&body.block.stmts, &inputs, |statement| {
             observe_pair_slot(body, &statement.kind, &mut pairs);
         });
         storage.pairs = pairs;
@@ -35,17 +43,19 @@ impl FrameStorage {
 
     /// Read the slots that the loops of a closure's own frame poll or take.
     pub(crate) fn of_closure(statements: &[Statement]) -> Self {
-        Self::cursors(statements, |_| {})
+        Self::cursors(statements, &BTreeSet::new(), |_| {})
     }
 
     /// Read only the slots a consuming cursor takes, for a caller that lays out no pair storage.
     pub(crate) fn taking_slots(body: &Body) -> BTreeSet<i64> {
-        Self::cursors(&body.block.stmts, |_| {}).taking
+        Self::cursors(&body.block.stmts, &BTreeSet::new(), |_| {}).taking
     }
 
-    /// Collect each builtin cursor's poll slot, and the moves that initialize one of those slots.
-    fn cursors(statements: &[Statement], mut observe: impl FnMut(&Statement)) -> Self {
+    /// Collect each builtin cursor's poll slot, the moves that initialize one of those slots, and the ranges stored as
+    /// bounds. `inputs` are parameter slots, whose storage the signature decides.
+    fn cursors(statements: &[Statement], inputs: &BTreeSet<i64>, mut observe: impl FnMut(&Statement)) -> Self {
         let mut storage = Self::default();
+        let mut ranges = RangeReaders::default();
         let _: Result<(), Infallible> = visit_frame_statements(statements, &mut |statement| {
             match &statement.kind {
                 StatementKind::IterNext { iterator, protocol, .. } if is_builtin_iteration(protocol) => {
@@ -65,17 +75,26 @@ impl FrameStorage {
                 }
                 _ => {}
             }
+            ranges.observe(statement);
             observe(statement);
             Ok(())
         });
         let Self { polls, taking, .. } = &mut storage;
         taking.retain(|local| polls.contains(local));
+        storage.ranges = ranges.settle(&storage.polls, inputs);
         storage
     }
 
-    /// The storage of the slot that holds a value of type `ty`: the cursor of a loop that takes or polls it, or `ty`
-    /// itself.
+    /// The storage of the slot that holds a value of type `ty`: a stored range's bounds, the cursor of a loop that
+    /// takes or polls it, or `ty` itself.
     pub(crate) fn cursor(&self, slot: i64, ty: PlanType) -> Result<PlanType, String> {
+        if self.ranges.values.contains(&slot) {
+            return Ok(PlanType::RangeValue);
+        }
+        if self.ranges.cursors.contains(&slot) {
+            // Each initialization starts and owns a fresh cursor over the stored bounds.
+            return Ok(PlanType::Generator(ListLeaf::Int, 0));
+        }
         if self.taking.contains(&slot) {
             // A checked move preserves an admitted generator or zip carrier's existing ownership. Only an owned list
             // needs the consuming list cursor representation; borrowed or unsupported carriers cannot supply it.

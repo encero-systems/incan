@@ -13,6 +13,7 @@ from std.json import JsonValue
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import encode_graph_row
+from pub::internal_models.unit_document import encode_unit_document
 from codegen import DARWIN_UUID_SALT, SOURCE_PREFIX, TOOLCHAIN_PREFIX, native_arguments, native_executable_arguments
 from files import json_text, read_json
 from json_fields import required_text
@@ -45,7 +46,7 @@ from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
-from rust_library_item_paths import declaration_set, mixed_rust_graph
+from rust_library_item_paths import declaration_set_files, mixed_rust_graph
 from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
@@ -96,7 +97,7 @@ pub def published_artifact_files(directory: Path, package: str) -> Result[list[P
         files.append(authority)
     graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
     if graph.is_file():
-        files.extend([graph, declaration_set(graph)])
+        files.extend([graph] + declaration_set_files(graph))
     return Ok(files)
 
 
@@ -224,7 +225,7 @@ pub def open_caller_key(base: Key) -> Result[Key, str]:
 
 pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
     """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
-    return fingerprint([json_text(unit.to_json())?])
+    return fingerprint([hexlify(sha256.digest(encode_unit_document(unit.record())?))])
 
 
 pub def unit_key_and_reach(
@@ -924,7 +925,7 @@ def replaced_output(outputs: list[Path], recorded: list[str], first: int) -> Res
     return Ok("")
 
 
-def changed_kinds(recorded: list[str], parts: list[str]) -> str:
+pub def changed_kinds(recorded: list[str], parts: list[str]) -> str:
     """The kinds of input whose digest differs from the recorded one, as a list in words."""
     mut kinds: list[str] = []
     for part in parts:

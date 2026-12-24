@@ -16,11 +16,12 @@ use incan_semantics_core::{
 use crate::callable_optionals::optional_input;
 use crate::closures::semantic_input;
 use crate::compiler_record_adapters::{authored_plan_symbol_id, semantic_key_matches_native};
-use crate::decls::{has_derive, library_enum_item, library_item};
+use crate::decls::{has_derive, library_item};
+use crate::enum_display::native_enum_declaration;
 use crate::enums::enum_type;
 use crate::lists::{exclusive_reference, list_parameter_type};
 use crate::models::{hashed_element, model_type};
-use crate::native_type_identity::{ConstructorIndex, OWNED_CALLABLE_STORAGE, constructor_index};
+use crate::native_type_identity::{ConstructorIndex, constructor_index};
 use crate::numerics::sized_numeric;
 use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::tuple_element;
@@ -153,6 +154,15 @@ pub fn native_source_type(
         IncanType::Ref(inner) => {
             if is_native_str(inner) {
                 return Ok(PlanType::StrRef);
+            }
+            // A shared borrow of a Callable lends the Callable itself, whatever holds it: a function, a closure or a
+            // held Callable is given as the owned callable it is or becomes.
+            if matches!(inner.as_ref(), IncanType::Function { .. }) {
+                let callable = IncanType::Generic {
+                    base: incan_semantics_core::OWNED_CALLABLE_STORAGE.to_string(),
+                    args: vec![inner.as_ref().clone()],
+                };
+                return shared_receiver_type(resolve(&callable, source_file)?);
             }
             return shared_receiver_type(resolve(inner, source_file)?);
         }
@@ -315,11 +325,8 @@ fn generic_source_type(
             return Ok(Some(iterator));
         }
         match resolve(&arguments[0])? {
-            PlanType::Model(owner, name) => return Ok(Some(PlanType::Generator(ListLeaf::Model(owner, name), 0))),
-            PlanType::Tuple(elements) => return Ok(Some(PlanType::Generator(ListLeaf::Tuple(elements), 0))),
-            PlanType::Enum(owner, name) => return Ok(Some(PlanType::Generator(ListLeaf::Enum(owner, name), 0))),
             PlanType::List(leaf, depth) => return Ok(Some(PlanType::Generator(leaf, depth))),
-            _ => {}
+            item => return Ok(Some(PlanType::Generator(collection_leaf(&item)?, 0))),
         }
     }
     if collection_type(base) == Some(CollectionTypeId::Tuple) {
@@ -682,6 +689,32 @@ fn numeric_newtype_iterator(
     None
 }
 
+/// A union key hashes as the member it holds. Its own carrier derives Eq and Hash when every member has them; a Loaf's
+/// alias lists neither and hashes through its owner, which rustc verifies.
+fn union_hashed_leaf(
+    constructors: &ConstructorIndex,
+    nominals: &[NominalDeclaration],
+    enums: &[SourceEnumDeclaration],
+    ty: &IncanType,
+    intrinsics: &[EnumDeclaration],
+) -> Result<ListLeaf, String> {
+    let native = native_source_type(constructors, nominals, enums, &[], ty, intrinsics, "")?;
+    let PlanType::Enum(owner, _) = &native else {
+        return Err(format!("unsupported Body IR union hashed key {ty}"));
+    };
+    let declaration = intrinsics
+        .get(table_position(carrier_position(*owner)))
+        .filter(|_| is_carrier_index(*owner))
+        .ok_or_else(|| format!("unsupported Body IR unretained union hashed key {ty}"))?;
+    let derived = |id: DeriveId| has_derive(&declaration.derives, id);
+    if declaration.library_item.is_empty() && !(derived(DeriveId::Eq) && derived(DeriveId::Hash)) {
+        return Err(format!(
+            "unsupported Body IR union hashed key {ty} without derived Eq and Hash"
+        ));
+    }
+    collection_leaf(&native)
+}
+
 /// Reuse the checked key's native layout and retain the derive evidence required by nominal keys.
 fn hashed_leaf(
     constructors: &ConstructorIndex,
@@ -713,12 +746,16 @@ fn hashed_leaf(
         let native = native_source_type(constructors, nominals, enums, &[], ty, intrinsics, "")?;
         return collection_leaf(&native);
     }
+    if ty.is_union() {
+        return union_hashed_leaf(constructors, nominals, enums, ty, intrinsics);
+    }
     if let Some(found) = enum_type(constructors, enums, ty) {
         return match found {
             PlanType::Enum(index, name) => {
+                // A source enum compiled in another Loaf hashes by the derives its carrier was compiled with.
                 let declaration = &enums[table_position(index)];
-                if !library_enum_item(declaration).is_empty() {
-                    return Err(format!("unsupported Body IR stdlib enum hashed key {name}"));
+                if native_enum_declaration(declaration) {
+                    return Err(format!("unsupported Body IR Rust enum hashed key {name}"));
                 }
                 let derived = |id: DeriveId| has_derive(&declaration.derives, id);
                 if !derived(DeriveId::Eq) || !derived(DeriveId::Hash) {

@@ -1,9 +1,13 @@
-"""Whole-stream and substring expectations see the same project paths, and stderr uses the stdout line matcher."""
+"""
+Whole-stream and substring expectations see the same project paths, and stderr uses the stdout line matcher; a
+described unit reads the same from its record's text and from a seed's JSON.
+"""
 
 from std.fs import Path
-from compare import compare, expected_prerequisite_refusal
+from compare import compare, described_facts, expected_prerequisite_refusal
 from header import parse_header
 from run import Outcome
+from unit_text import SEED_ERA_UNIT_RECORD_TEXT_PATH, model_path, read_described_unit
 
 
 def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
@@ -73,4 +77,77 @@ def test_stderr_substrings_use_the_substituted_project_path() -> Result[None, st
 
     exit_only = parse_header("# behavior: a failing program\n# expect-exit: 1\n")?
     assert not expected_prerequisite_refusal(exit_only, leaf, project)
+    return Ok(None)
+
+
+def test_a_described_unit_reads_the_same_from_its_record_text_and_a_seed_s_json() -> Result[None, str]:
+    """
+    `describe-unit` prints the unit record's COMIC text; a toolchain from before its enums prints v3 text, and a seed
+    from before unit records prints JSON.
+    """
+    kind = model_path("unit_kind")
+    loaf = model_path("unit_loaf")
+    unit = model_path("unit_descriptor")
+    record = (
+        f"{kind} = Enum {{ program, library, test }}\n\n"
+        + f"{loaf} = Record {{ key: string, name: string, standard: boolean, toolchain_provided: boolean }}\n\n"
+        + f"{unit} = Record {{\n    active_features: list<string>\n    kind: {kind}\n    loaves: list<{loaf}>\n"
+        + "    profile: string\n    project_library: string?\n    project_root: string\n    source: string\n"
+        + f"    source_root: string\n}}\n\n{unit} << (\n    active_features=[\"fast\"],\n    kind=program,\n"
+        + "    loaves=[(key=\"db\", name=\"tables\", standard=false, toolchain_provided=false)],\n"
+        + "    profile=\"debug\",\n    project_library=None,\n    project_root=\"/app\",\n"
+        + "    source=\"/app/src/main.incn\",\n    source_root=\"/app/src\",\n)\n"
+    )
+    seed = (
+        "{\"kind\": \"program\", \"profile\": \"debug\", \"project_root\": \"/app\", "
+        + "\"source\": \"/app/src/main.incn\", \"source_root\": \"/app/src\", \"active_features\": [\"fast\"], "
+        + "\"loaves\": [{\"key\": \"db\", \"name\": \"tables\", \"standard\": false, \"toolchain_provided\": false}]}"
+    )
+    # A toolchain built before the enums prints the same record as v3 text, its kind a text.
+    older = (
+        record.replace(model_path(""), f"{SEED_ERA_UNIT_RECORD_TEXT_PATH}.")
+        .replace(f"{SEED_ERA_UNIT_RECORD_TEXT_PATH}.unit_kind = Enum {{ program, library, test }}\n\n", "")
+        .replace(f"kind: {SEED_ERA_UNIT_RECORD_TEXT_PATH}.unit_kind\n", "kind: string\n")
+        .replace("kind=program,", "kind=\"program\",")
+    )
+    for text in [record, older, seed]:
+        described = described_facts(text)?
+        assert described.kind == "program" and described.profile == "debug", described.kind
+        assert described.source == "/app/src/main.incn" and described.source_root == "/app/src"
+        assert described.active_features == ["fast"], ", ".join(described.active_features)
+        assert len(described.loaves) == 1
+        assert described.loaves[0].key == "db" and described.loaves[0].name == "tables"
+        assert not described.loaves[0].standard and not described.loaves[0].toolchain_provided
+    return Ok(None)
+
+
+def test_a_unit_text_the_compiler_would_refuse_is_refused() -> Result[None, str]:
+    """
+    A text of another record version, a root that is not the unit record, a Loaf of another model and a bare text in
+    the optional `project_library` are each refused, as the compiler's decoder refuses them; the record itself reads.
+    """
+    kind = model_path("unit_kind")
+    loaf = model_path("unit_loaf")
+    unit = model_path("unit_descriptor")
+    record = (
+        f"{kind} = Enum {{ program, library, test }}\n\n"
+        + f"{loaf} = Record {{ key: string, name: string, standard: boolean, toolchain_provided: boolean }}\n\n"
+        + f"{unit} = Record {{\n    active_features: list<string>\n    kind: {kind}\n    loaves: list<{loaf}>\n"
+        + "    profile: string\n    project_library: string?\n    project_root: string\n    source: string\n"
+        + f"    source_root: string\n}}\n\n{unit} << (\n    active_features=[],\n    kind=test,\n"
+        + "    loaves=[(key=\"db\", name=\"tables\", standard=false, toolchain_provided=false)],\n"
+        + "    profile=\"debug\",\n    project_library=\"app\",\n    project_root=\"/app\",\n"
+        + "    source=\"/app/tests/test_app.incn\",\n    source_root=\"/app/src\",\n)\n"
+    )
+    read = read_described_unit(record)?
+    assert read.project_library == Some("app"), "the present project library"
+    refused = [
+        ("another version", record.replace(model_path(""), "incan.compiler_unit.v0.")),
+        ("another root", record.replace(unit, "incan.compiler_unit.other.unit_descriptor")),
+        ("another Loaf model", record.replace(loaf, model_path("unit_crate"))),
+        ("a bare text", record.replace("project_library: string?", "project_library: string")),
+        ("a text kind", record.replace(f"kind: {kind}\n", "kind: string\n").replace("kind=test,", "kind=\"test\",")),
+    ]
+    for form, text in refused:
+        assert read_described_unit(text).is_err(), f"{form} was read"
     return Ok(None)

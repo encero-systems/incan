@@ -6,6 +6,9 @@ description = "The contract test families and their table runner"
 [project.scripts]
 main = "src/main.incn"
 
+[dependencies]
+incan_platform = { path = "../../loaves/platform" }
+
 [envs.test.dependencies]
 incan_registry_contract = { path = "../../loaves/toolchain/incan_registry_contract" }
 

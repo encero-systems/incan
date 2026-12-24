@@ -1,0 +1,135 @@
+//! The sources and environments of a generator expression's later `for` clauses.
+//!
+//! A step's environment holds what its calls read. A reusable call receives its own copy of each owned capture, so a
+//! list capture that the step reads only as a later clause's source is lent instead: the step borrows the environment's
+//! list for the call, and the clause's cursor reads it in place. The environment lives in the outer chain's step
+//! callable for the whole chain, and the clause's chain lives inside that same outer chain, so the list outlives its
+//! cursor; the environment never changes it. What a step owns for its own call, its per-call captures, its item and
+//! the locals it assigned, moves into the later clause's chain and environment rather than being copied again, because
+//! the step returns that chain at once.
+
+use incan_mir_plan_native::{Operand, PlanType, SourceSpan, place as plan_place};
+use incan_semantics_core::IncanInputAccess;
+use incan_semantics_core::body_ir::{Block, Operand as SourceOperand, OwnershipFact, StorageAccess};
+
+use crate::frame::{Builder, forget_owned, read_place, temporary};
+use crate::generator_expressions::{source_generator, step_capture_type};
+use crate::generators::generator_shape;
+use crate::lists::{is_owned_list, list_shape};
+use crate::plan_indices::table_position;
+
+/// The input types of a step's captures: a list capture that the step's block reads only as later clauses' sources is
+/// lent to each call, and every other capture keeps its carrier.
+pub(crate) fn step_inputs(block: &Block, captures: &[PlanType], bindings: &[i64]) -> Vec<PlanType> {
+    let clauses = crate::generator_clauses::later_clauses(block);
+    captures
+        .iter()
+        .zip(bindings)
+        .map(|(carrier, &binding)| {
+            let sources = clauses
+                .iter()
+                .filter(|(_, source, _)| names_whole(source, binding))
+                .count();
+            if sources > 0 && is_owned_list(carrier) && reads(block, binding) == sources {
+                PlanType::ScalarRef(vec![carrier.clone()])
+            } else {
+                carrier.clone()
+            }
+        })
+        .collect()
+}
+
+/// Whether a step input is a loan of its own environment's list, which the step's call borrows and does not keep.
+pub(crate) fn environment_loan(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::ScalarRef(referent) if matches!(referent.as_slice(), [list] if is_owned_list(list)))
+}
+
+/// Read a later clause's source: a lent environment list through a borrowed cursor, and a list, set, zip or generator
+/// the call owns by moving it into the clause's cursor.
+pub(crate) fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<Operand, String> {
+    if let Some(cursor) = crate::range_values::clause_source(builder, slot, span)? {
+        return Ok(cursor);
+    }
+    let place = plan_place(slot, span);
+    let ty = builder.locals[table_position(slot)].ty.clone();
+    if environment_loan(&ty) {
+        let PlanType::ScalarRef(referent) = &ty else {
+            return Err("invalid Body IR lent generator clause source".into());
+        };
+        let (leaf, depth) = list_shape(&referent[0]).ok_or("invalid Body IR lent generator clause list")?;
+        let view = PlanType::ListRef(leaf.clone(), depth);
+        let reference = crate::explicit_arguments::explicit_place_argument(
+            builder,
+            place,
+            OwnershipFact::Borrow,
+            &view,
+            IncanInputAccess::Shared,
+            span,
+        )?;
+        let output = temporary(builder, PlanType::Generator(leaf.clone(), depth - 1), span);
+        crate::list_methods::borrowed_list_generator_call(builder, reference, &leaf, depth, &output, span)?;
+        builder.owned.push(output.local);
+        return Ok(read_place(output, true, span));
+    }
+    if let Some((leaf, depth)) = generator_shape(&ty)
+        && ty != PlanType::Generator(leaf, depth)
+    {
+        return Err("unsupported Body IR generator expression later for clause over a borrowed generator".into());
+    }
+    if !matches!(
+        ty,
+        PlanType::Set(_) | PlanType::ZipIterator(..) | PlanType::Generator(..)
+    ) && !is_owned_list(&ty)
+    {
+        return Err(
+            "unsupported Body IR generator expression later for clause source outside lists and generators".into(),
+        );
+    }
+    forget_owned(builder, slot);
+    source_generator(builder, read_place(place, true, span), span)
+}
+
+/// Move a value the call owns into a later clause's environment; a scalar or a loan is copied.
+pub(crate) fn environment_operand(
+    builder: &mut Builder,
+    slot: i64,
+    span: &SourceSpan,
+) -> Result<(Operand, PlanType), String> {
+    let ty = builder.locals[table_position(slot)].ty.clone();
+    if !step_capture_type(&ty) {
+        return Err("unsupported Body IR generator expression clause environment without an owned snapshot".into());
+    }
+    let owned = matches!(ty, PlanType::ZipIterator(..)) || crate::closures::owned_capture(&ty);
+    if owned {
+        forget_owned(builder, slot);
+    }
+    Ok((read_place(plan_place(slot, span), owned, span), ty))
+}
+
+/// Whether a clause source names this whole Body IR local.
+fn names_whole(source: &SourceOperand, binding: i64) -> bool {
+    matches!(source, SourceOperand::Place(read) if read.place.projection.is_empty()
+        && read.place.local_id().is_some_and(|local| i64::from(local.0) == binding))
+}
+
+/// How many operands of the block, its nested blocks included, read this Body IR local; a write to it, or an access
+/// the block cannot state, counts as no bound.
+fn reads(block: &Block, binding: i64) -> usize {
+    let names = |place: &incan_semantics_core::body_ir::Place| {
+        place.local_id().is_some_and(|local| i64::from(local.0) == binding)
+    };
+    let mut count = 0_usize;
+    let _: Result<(), std::convert::Infallible> =
+        crate::frame_storage_inputs::visit_frame_statements(&block.stmts, &mut |statement| {
+            statement.kind.visit_storage_accesses(|access| match access {
+                StorageAccess::Operand(SourceOperand::Place(read), _) if names(&read.place) => {
+                    count = count.saturating_add(1)
+                }
+                StorageAccess::Destination(place) if names(place) => count = usize::MAX,
+                StorageAccess::Unsupported => count = usize::MAX,
+                _ => {}
+            });
+            Ok(())
+        });
+    count
+}

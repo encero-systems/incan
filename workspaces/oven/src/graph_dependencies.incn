@@ -229,7 +229,13 @@ pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Re
             loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
             natives = unit_natives(facet, built, request, loaves, metadata_only=true)?
             inputs = admissions.for_unit(facet, root=true)?
-            selected = inputs.bind(unit)
+            mut selected = inputs.bind(unit)
+            # Its sets may forward to any crate its libraries link, beyond the natives its metadata binds.
+            selected.linked_crates = [
+                NativeCrate(name=built[key].crate_name, path=built[key].artifact)
+                for key in sorted([key for key in built.keys()])
+                if built[key].artifact != ""
+            ]
             ready = prepared_unit(selected, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)?
             return Ok(MetadataUnit(unit=ready, reads_rust_facts=inputs.reads_facts))
     return Err(f"no selected metadata source facet for {unit.package}")
@@ -559,7 +565,10 @@ pub def unit_loaves(
     for edge in facet.local:
         name = rust_facet(edge.project, false, reader)?.package
         if name in interfaces:
-            loaves.append(UnitLoaf(key=edge.alias, name=name, dir=interfaces[name].0, standard=false))
+            loaves.append(UnitLoaf(
+                key=edge.alias, name=name, dir=interfaces[name].0, standard=false,
+                admitted_copy=GitStore.admitted_copy(edge.project)?,
+            ))
     return Ok(loaves)
 
 

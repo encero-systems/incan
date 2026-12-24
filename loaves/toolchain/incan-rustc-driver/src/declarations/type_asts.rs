@@ -321,6 +321,7 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             crate::cloneable_closures::view_ast(callable_object_ast(signature, span, false), span)
         }
         PlanType::ClosureOnce(signature) => boxed_object_ast(callable_object_ast(signature, span, true), span),
+        PlanType::BorrowingClosureOnce(signature) => borrowing_once_closure_ast(signature, None, span).kind,
         PlanType::NativeClosure(signature, send, sync) => {
             boxed_object_ast(native_callable_object_ast(signature, span, "Fn", *send, *sync), span)
         }
@@ -614,12 +615,14 @@ pub(super) fn generator_ty(name: &str, leaf: &ListLeaf, depth: i64, span: Span) 
     } else {
         PlanType::List(leaf.clone(), depth)
     };
+    let mut element = ty(&element, span);
+    crate::signature_lifetimes::erase_generator_lifetimes(&mut element, span);
     let mut path = ast::Path::from_ident(ident("incan_std_primitives", span));
     path.segments.push(ast::PathSegment::from_ident(ident("iter", span)));
     let mut segment = ast::PathSegment::from_ident(ident(name, span));
     segment.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
         span,
-        args: thin_vec![ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty(&element, span)))],
+        args: thin_vec![ast::AngleBracketedArg::Arg(ast::GenericArg::Type(element))],
     })));
     path.segments.push(segment);
     Box::new(ast::Ty {
@@ -695,13 +698,14 @@ pub(super) fn native_callable_object_ast(
     send: bool,
     sync: bool,
 ) -> Box<ast::Ty> {
-    let (inputs, output) = match signature.split_last() {
+    let (mut inputs, mut output) = match signature.split_last() {
         Some((result, parameters)) => (
             parameters.iter().map(|parameter| ty(parameter, span)).collect(),
             ty(result, span),
         ),
         None => (ThinVec::new(), ty(&PlanType::Unit, span)),
     };
+    crate::signature_lifetimes::prepare_generator_callable(signature, &mut inputs, &mut output, span);
     let mut path = ast::Path::from_ident(ident(callable_trait, span));
     path.segments[0].args = Some(Box::new(ast::GenericArgs::Parenthesized(ast::ParenthesizedArgs {
         span,
@@ -815,8 +819,10 @@ pub(super) fn function_pointer_ast(signature: &[PlanType], span: Span) -> ast::T
     let Some((result, parameters)) = signature.split_last() else {
         unreachable!("preflight rejects empty function-pointer signatures");
     };
-    let inputs = parameters.iter().map(|parameter| ty(parameter, span)).collect();
-    crate::ast_build::function_pointer(inputs, return_ty(result, span), span).kind
+    let mut inputs: ThinVec<_> = parameters.iter().map(|parameter| ty(parameter, span)).collect();
+    let mut output = return_ty(result, span);
+    crate::signature_lifetimes::prepare_generator_callable(signature, &mut inputs, &mut output, span);
+    crate::ast_build::function_pointer(inputs, output, span).kind
 }
 
 /// A diverging placeholder satisfies every admitted signature; `mir_built` replaces its body.
@@ -843,6 +849,18 @@ pub(super) fn placeholder(span: Span) -> Box<ast::Block> {
         }],
         id: ast::DUMMY_NODE_ID,
         rules: ast::BlockCheckMode::Default,
+        span,
+        tokens: None,
+    })
+}
+
+/// Name the exact common capture lifetime of a call-scoped FnOnce environment.
+pub(crate) fn borrowing_once_closure_ast(signature: &[PlanType], lifetime: Option<&str>, span: Span) -> Box<ast::Ty> {
+    let mut object = native_callable_object_ast(signature, span, "FnOnce", false, false);
+    apply_callable_lifetime(&mut object, lifetime, span);
+    Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: boxed_object_ast(object, span),
         span,
         tokens: None,
     })

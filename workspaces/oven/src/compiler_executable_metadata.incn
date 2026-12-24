@@ -4,9 +4,11 @@ from std.primitives.views import MappedFile, MappedView
 from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.checker_records import decode_owned_namespace_view
 from pub::internal_models.executable_body_wire import (
-    OWNER_HEADER_IDENTITY, OWNER_HEADER_NAME, OWNER_HEADER_SCOPE, OWNER_HEADER_SOURCE, OWNER_HEADER_SYMBOL,
-    NamespaceAtom, PreparedWireReader, prepare_executable_namespace_reader,
-    read_executable_namespace_scopes, read_executable_owner_header,
+    OWNER_HEADER_IDENTITY, OWNER_HEADER_ITEM, OWNER_HEADER_NAME, OWNER_HEADER_SCOPE, OWNER_HEADER_SOURCE,
+    OWNER_HEADER_SYMBOL, owner_body_item,
+    ExecutableItemReference, NamespaceAtom, PreparedWireReader, prepare_executable_namespace_reader,
+    read_executable_namespace_items, read_executable_namespace_pages, read_executable_namespace_scopes,
+    read_executable_owner_header,
 )
 from pub::internal_models.executable_scope import complete_scope_digest
 
@@ -19,6 +21,8 @@ pub model ExecutableOwnerMetadata:
     pub name: str
     pub symbol: str
     pub scope: Option[str] = None
+    # The digest of the body item the owner names, staged with its module's items.
+    pub item: Option[str] = None
 
 
 pub def executable_view(data: bytes) -> Result[MappedView, str]:
@@ -35,7 +39,7 @@ pub def typed_owner_metadata(reader: Borrowed[PreparedWireReader], data: bytes) 
     return Ok(ExecutableOwnerMetadata(
         identity=metadata_text(fields[OWNER_HEADER_IDENTITY])?, source=metadata_text(fields[OWNER_HEADER_SOURCE])?,
         name=metadata_text(fields[OWNER_HEADER_NAME])?, symbol=metadata_text(fields[OWNER_HEADER_SYMBOL])?,
-        scope=scope_digest(fields[OWNER_HEADER_SCOPE])?,
+        scope=scope_digest(fields[OWNER_HEADER_SCOPE])?, item=owner_body_item(fields[OWNER_HEADER_ITEM])?,
     ))
 
 
@@ -44,30 +48,94 @@ pub def typed_namespace_reader() -> Result[PreparedWireReader, str]:
     return prepare_executable_namespace_reader()
 
 
-pub def compiled_namespace_digests(
+pub model NamespaceReferences:
+    """
+    What a namespace directory names: its first-use scopes, its items in their stored order, and the pages of its
+    lists, each stored beside its items.
+    """
+
+    pub scopes: list[str]
+    pub items: list[ExecutableItemReference]
+    pub pages: list[str] = []
+
+
+pub def compiled_namespace_references(
     reader: Borrowed[PreparedWireReader], namespace: Borrowed[CompiledNamespaceValue],
-) -> Result[list[str], str]:
-    """Read the typed namespace's first-use scope addresses without restoring its declarations."""
+    pages: Borrowed[Dict[str, bytes]],
+) -> Result[NamespaceReferences, str]:
+    """
+    Read the typed namespace's scope and item addresses without restoring its declarations. `pages` holds the
+    module's items by digest, among them every page of the directory's lists.
+    """
     if len(namespace.published_record) == 0:
-        return executable_scope_digests(reader, namespace.module, executable_view(namespace.body_ir)?)
-    return namespace_digests(reader, namespace.module, namespace.published_record)
+        return namespace_references(reader, namespace.module, executable_view(namespace.body_ir)?, pages)
+    selected = decode_owned_namespace_view(namespace.published_record).map_err(
+        (error) => f"published namespace refused: {error:?}",
+    )?
+    if selected.module != namespace.module:
+        return Err("published executable namespace disagrees with its source")
+    return namespace_references(reader, namespace.module, selected.body_ir, pages)
+
+
+pub def published_namespace_directory(
+    reader: Borrowed[PreparedWireReader], record: bytes, pages: Borrowed[Dict[str, bytes]],
+) -> Result[tuple[str, NamespaceReferences], str]:
+    """
+    The module a published namespace envelope belongs to, and the scopes, items and pages it names, without restoring
+    it. `pages` holds every page of its lists, as `missing_namespace_pages` names them.
+    """
+    selected = decode_owned_namespace_view(record).map_err((error) => f"published namespace refused: {error:?}")?
+    module = selected.module.clone()
+    references = namespace_references(reader, selected.module, selected.body_ir, pages)?
+    return Ok((module, references))
+
+
+pub def published_namespace_module(record: bytes) -> Result[str, str]:
+    """The module a published namespace envelope belongs to."""
+    selected = decode_owned_namespace_view(record).map_err((error) => f"published namespace refused: {error:?}")?
+    return Ok(selected.module.clone())
+
+
+pub def missing_namespace_pages(
+    reader: Borrowed[PreparedWireReader], record: bytes, pages: Borrowed[Dict[str, bytes]],
+) -> Result[list[str], str]:
+    """
+    The digests of the pages of a published namespace's lists that `pages` lacks, as far as the pages it holds
+    reach. A reader adds them and asks again until none is missing: one round per level of pages.
+    """
+    selected = decode_owned_namespace_view(record).map_err((error) => f"published namespace refused: {error:?}")?
+    return Ok(read_executable_namespace_pages(reader, selected.body_ir, pages)?.missing)
 
 
 pub def namespace_digests(
-    reader: Borrowed[PreparedWireReader], module: str, record: bytes,
+    reader: Borrowed[PreparedWireReader], module: str, record: bytes, pages: Borrowed[Dict[str, bytes]],
 ) -> Result[list[str], str]:
     """Read typed executable scope addresses from a published namespace envelope."""
     selected = decode_owned_namespace_view(record).map_err((error) => f"published namespace refused: {error:?}")?
     if selected.module != module:
         return Err("published executable namespace disagrees with its source")
-    return executable_scope_digests(reader, module, selected.body_ir)
+    return executable_scope_digests(reader, module, selected.body_ir, pages)
+
+
+def namespace_references(
+    reader: Borrowed[PreparedWireReader], module: str, body: MappedView, pages: Borrowed[Dict[str, bytes]],
+) -> Result[NamespaceReferences, str]:
+    """Read one directory's scope digests, item addresses and list pages."""
+    walked = read_executable_namespace_pages(reader, body, pages)?
+    if len(walked.missing) > 0:
+        return Err(f"executable namespace of {module} names a list page it was not published with")
+    return Ok(NamespaceReferences(
+        scopes=executable_scope_digests(reader, module, body, pages)?,
+        items=read_executable_namespace_items(reader, body, pages)?,
+        pages=walked.read,
+    ))
 
 
 def executable_scope_digests(
-    reader: Borrowed[PreparedWireReader], module: str, body: MappedView,
+    reader: Borrowed[PreparedWireReader], module: str, body: MappedView, pages: Borrowed[Dict[str, bytes]],
 ) -> Result[list[str], str]:
     """Admit one typed executable namespace and read its unique digest directory."""
-    fields = read_executable_namespace_scopes(reader, body)?
+    fields = read_executable_namespace_scopes(reader, body, pages)?
     if metadata_text(fields[0])? != module:
         return Err("executable namespace disagrees with its published source")
     mut digests: list[str] = []

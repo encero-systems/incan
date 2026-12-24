@@ -19,6 +19,7 @@ use crate::symbols::{
     MethodScope, NewtypeInfo, ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, Symbol, SymbolKind,
     TypeBoundInfo, TypeInfo, ValueEnumInfo, VariableInfo, VariantInfo, resolve_type, union_ty,
 };
+use crate::typechecker::derive_contract::HASH_DUNDER;
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{
     collection_name, collection_type_id, generator_ty, is_frozen_bytes, is_frozen_str, is_intlike_for_index,
@@ -97,9 +98,6 @@ mod web_extractors;
 fn surface_accepts_unknown_methods(id: SurfaceTypeId) -> bool {
     surface_types::category(id) != surface_types::SurfaceTypeCategory::Validation
 }
-
-/// The method the stdlib `Hash` trait declares, which no type meeting a `Hash` bound provides (#1822).
-const HASH_DUNDER: &str = "__hash__";
 
 /// The hook `obj[start:end:step]` calls on a user type, which `Sliceable[T]` declares.
 const SLICE_HOOK: &str = "__getslice__";
@@ -709,9 +707,13 @@ impl TypeChecker {
             });
         }
         match base_ty {
-            ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32) => (index == 0
-                && float_methods::from_str(method) == Some(float_methods::FloatMethodId::Powf))
-            .then(|| base_ty.clone()),
+            ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32) if index == 0 => {
+                match float_methods::from_str(method) {
+                    Some(float_methods::FloatMethodId::Powf) => Some(base_ty.clone()),
+                    Some(float_methods::FloatMethodId::Powi) => Some(ResolvedType::Numeric(NumericTypeId::I32)),
+                    _ => None,
+                }
+            }
             ResolvedType::Generic(name, args) => match (collection_type_id(name.as_str()), args.as_slice()) {
                 (Some(CollectionTypeId::List), [element]) => match (list_methods::from_str(method)?, index) {
                     (list_methods::ListMethodId::Append, 0) => Some(element.clone()),

@@ -879,8 +879,7 @@ model Capture:
     def macro_policy_inputs(mut self) -> Result[None, str]:
         """Check external authority before a Rust-bearing request can replay a previous product."""
         _ = self.editable(Path(self.admitted.home).joinpath(USER_CONFIG).0, InputRole.Authority)?
-        if let Some(file) = organization_config():
-            _ = self.editable(file.0, InputRole.Authority)?
+        _ = self.editable(organization_config()?.0, InputRole.Authority)?
         return Ok(None)
 
     def editable(mut self, path: str, role: InputRole) -> Result[Admission, str]:

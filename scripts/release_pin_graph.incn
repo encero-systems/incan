@@ -17,6 +17,7 @@ from check_support import (
 )
 from release_programs import ReleaseProgram
 from release_support import seed_toolchain_directory
+from unit_text import read_described_unit
 
 const GRAPH_EVIDENCE: str = "program-graphs"
 # The fields of the compiler's --source-graph report. Unknown fields require a new reader.
@@ -68,22 +69,6 @@ pub def graph_refusals(placement: Placement) -> list[str]:
         if let Err(reason) = collection.graph:
             rules.append(f"all of {collection.program.project}/ counted for {collection.program.name}, because {reason}")
     return rules
-
-
-pub def program_graph_record(placement: Placement) -> JsonValue:
-    """Record each collected program by name and the changed project paths placed outside its graph."""
-    mut programs: Dict[str, JsonValue] = {}
-    for collection in placement.collections:
-        if let Ok(graph) = collection.graph:
-            program = collection.program
-            programs[program.name] = JsonValue.object(
-                {"entry": JsonValue.string(program.source_path()), "profile": JsonValue.string(program.profile), "read": JsonValue.int(
-                    len(graph.read),
-                ), "probed": JsonValue.int(len(graph.absent)), "outside_graph": JsonValue.array(
-                    [JsonValue.string(path) for path in placement.outside_graph if program.contains(path)],
-                )},
-            )
-    return JsonValue.object(programs)
 
 
 pub def collect_changed_graphs(
@@ -154,9 +139,12 @@ pub def collect_program_graph(
     entry = root.joinpath(program.source_path())
     directory = evidence.joinpath(program.name)
     make_directory(directory)?
-    description = directory.joinpath("unit.json")
     arguments = ["describe-unit", entry.0, "--unattended", "--profile", program.profile]
     unit = toolchain_text(seed_home.joinpath("bin/oven"), arguments, seed_home, root)?
+    # A seed from before unit records prints its JSON description; the seed's own compiler reads either form.
+    mut description = directory.joinpath("unit.comic")
+    if seed_era_description(unit):
+        description = directory.joinpath("unit.json")
     write(description, unit)?
     library = linked_library(unit, project, entry, program.profile)?
 
@@ -212,6 +200,28 @@ pub def linked_library(text: str, project: Path, entry: Path, profile: str) -> R
     """
     Require the described unit to account for the release's exact program and project, and return the source root of
     the shared library it links, if it links one.
+    """
+    if seed_era_description(text):
+        return seed_era_linked_library(text, project, entry, profile)
+    unit = read_described_unit(text)?
+    if unit.kind != "program" or unit.profile != profile:
+        return Err(f"the unit did not describe a program in profile {profile}")
+    if unit.project_root != project.0 or unit.source != entry.0:
+        return Err(f"the unit did not describe {entry.0} in project {project.0}")
+    if unit.project_library is None:
+        return Ok(None)
+    return Ok(Some(Path(unit.source_root)))
+
+
+def seed_era_description(text: str) -> bool:
+    """Whether `text` is the JSON description a seed from before unit records prints."""
+    return text.strip().startswith("{")
+
+
+def seed_era_linked_library(text: str, project: Path, entry: Path, profile: str) -> Result[Option[Path], str]:
+    """
+    `linked_library` for the seed-era JSON description. It goes when the pin names a seed that prints the unit
+    record's text.
     """
     unit = json_result(JsonValue.parse(text))?
     if required_text(unit, "kind")? != "program" or required_text(unit, "profile")? != profile:

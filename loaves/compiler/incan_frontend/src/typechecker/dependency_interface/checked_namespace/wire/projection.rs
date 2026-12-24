@@ -269,14 +269,53 @@ model! { CanonicalIdentitySpanExport {
     end: SPAN_END,
 } }
 
-model! { CanonicalSymbolId {
-    namespace: 0x9359f3bb2efa,
-    origin: 0x181fdd46fc4a,
-    declaration_name: 0xd63bdabe07a6,
-    kind: 0x0b27c158feb3,
-    scope_discriminant: 0xe471ce42545e,
-    declaration_span: 0xbbf073bf62dc,
-} }
+/// The member identities of a canonical identity, in projection order: namespace, origin, declaration name, kind,
+/// scope discriminant and span. A decorated binding's stored application recognizes its original by them.
+pub(super) const CANONICAL_FIELDS: [u64; 6] = [
+    0x9359f3bb2efa,
+    0x181fdd46fc4a,
+    0xd63bdabe07a6,
+    0x0b27c158feb3,
+    0xe471ce42545e,
+    0xbbf073bf62dc,
+];
+
+impl Project for CanonicalSymbolId {
+    /// Project the identity's fields; a package identity inside a stored record's writing scope names its path's row
+    /// in place of its span.
+    fn project(&self) -> Cell {
+        let [namespace, origin, name, kind, scope, span] = CANONICAL_FIELDS;
+        Cell::Record(vec![
+            (namespace, self.namespace.project()),
+            (origin, self.origin.project()),
+            (name, self.declaration_name.project()),
+            (kind, self.kind.project()),
+            (scope, self.scope_discriminant.project()),
+            (span, super::package_rows::stored_span(self).project()),
+        ])
+    }
+
+    /// Restore the identity; one whose span names a package path row becomes the identity that row resolved to.
+    fn restore(value: Cell) -> Result<Self, String> {
+        let Cell::Record(fields) = value else {
+            return Err("expected namespace model CanonicalSymbolId".into());
+        };
+        let [namespace, origin, name, kind, scope, span] = read_fields(fields, CANONICAL_FIELDS)?;
+        let span = restore_span(span)?;
+        let stored = Self {
+            namespace: Project::restore(namespace)?,
+            origin: Project::restore(origin)?,
+            declaration_name: Project::restore(name)?,
+            kind: Project::restore(kind)?,
+            scope_discriminant: Project::restore(scope)?,
+            declaration_span: span,
+        };
+        match super::package_rows::stored_row(&span) {
+            Some(row) => super::package_rows::restored_identity(stored, row),
+            None => Ok(stored),
+        }
+    }
+}
 
 model! { CheckedApiMetadata {
     schema_version: 0x8c08b3c1c990,
@@ -286,6 +325,7 @@ model! { CheckedApiMetadata {
 } }
 
 model_with_empty! { CheckedNamespaceInterface {
+    publication: 0x3f662004cb46,
     schema: 0xdf0ad6e43880,
     module_name: 0x2c9684b961b6,
     module_path: 0x815194995bb8,
@@ -381,11 +421,37 @@ pub(crate) const fn source_span_field_ids() -> [u64; 3] {
     [SPAN_START, SPAN_END, SPAN_EXPANSION]
 }
 
-model! { HirSourceSpan {
-    start: SPAN_START,
-    end: SPAN_END,
-    expansion: SPAN_EXPANSION,
-} }
+impl Project for HirSourceSpan {
+    fn project(&self) -> Cell {
+        Cell::Record(vec![
+            (SPAN_START, self.start.project()),
+            (SPAN_END, self.end.project()),
+            (SPAN_EXPANSION, self.expansion.project()),
+        ])
+    }
+
+    /// Restore a source span; a package path row is not one.
+    fn restore(value: Cell) -> Result<Self, String> {
+        let span = restore_span(value)?;
+        match super::package_rows::stored_row(&span) {
+            Some(_) => Err("a package path row is not a source span".into()),
+            None => Ok(span),
+        }
+    }
+}
+
+/// Restore a stored span's fields, whether it is a source range or a package path row.
+fn restore_span(value: Cell) -> Result<HirSourceSpan, String> {
+    let Cell::Record(fields) = value else {
+        return Err("expected namespace model HirSourceSpan".into());
+    };
+    let [start, end, expansion] = read_fields(fields, [SPAN_START, SPAN_END, SPAN_EXPANSION])?;
+    Ok(HirSourceSpan {
+        start: Project::restore(start)?,
+        end: Project::restore(end)?,
+        expansion: Project::restore(expansion)?,
+    })
+}
 
 model! { ImplementationAssociatedTypeExport {
     name: 0x82a3537ff0db,

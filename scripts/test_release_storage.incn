@@ -1,13 +1,17 @@
 """Verify that release phases reclaim only products with no remaining reader."""
 
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, write
-from release_helpers import reclaim_release_scratch
-from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_projection_scratch
+from release_helpers import host_target, reclaim_release_scratch
+from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, finish_seed, reference_bakery, seed_projection_scratch
 from relink_seed_standard import SEED_STANDARD_SOURCE
-from release_run import release_paths
+from release_run import ReleaseRun, release_paths
 from release_support import check_baseline, parse_release_options
+from release_trace import ReleaseTrace
 from release_verification import fixed_point_before_verification, fixed_point_retirement, packed_build_scratch
 from verify_fixed_point import Artifact, snapshot_generation
 from verify_installation import (
@@ -54,7 +58,10 @@ def test_fixed_point_retains_equal_bytes_once_and_keeps_mismatches() -> Result[N
 
 
 def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> Result[None, str]:
-    """Reclaim shipped-only projects and any build home no remaining phase can read."""
+    """
+    Before a fixed point, reclaim only shipped-only projects. Otherwise packing is the build trees' last reader: the
+    source, lane and home go, except a build Bakery the verifier is handed.
+    """
     temporary = io_result(TemporaryDirectory.try_new())?
     paths = release_paths(temporary.path())
     arguments = [SHA, paths.output.0]
@@ -71,7 +78,7 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     for output in [oven_target, support, lsp_target, built_bakery, verifier_bakery, seed_tools, bridge, seed_standard]:
         make_directory(output)?
         write(output.joinpath("artifact"), "build output")?
-    for evidence in [helper, archive, paths.output.joinpath("receipt.json")]:
+    for evidence in [helper, archive, paths.output.joinpath("receipt.comic")]:
         make_directory(evidence.parent())?
         write(evidence, "retained output")?
 
@@ -90,21 +97,24 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     reclaim_release_scratch(paths.output, "seed-source-projections", projections)?
     assert not seed_tools.exists() and not bridge.exists() and not seed_standard.exists()
     assert paths.source.is_dir()
-    disposable = packed_build_scratch(paths, fixed_point, Some(verifier_bakery.0))
+    disposable = packed_build_scratch(paths, fixed_point, Some(verifier_bakery.0))?
     assert [item.0 for item in disposable] == [lsp_target.0, support.0]
     reclaim_release_scratch(paths.output, "packed-build-scratch", disposable)?
     assert not lsp_target.exists() and not support.exists()
     assert oven_target.is_dir() and built_bakery.is_dir() and helper.is_file()
-    assert archive.is_file() and paths.output.joinpath("receipt.json").is_file()
+    assert archive.is_file() and paths.output.joinpath("receipt.comic").is_file()
 
     ordinary = parse_release_options(arguments)?
     assert not fixed_point_before_verification(ordinary)
-    assert paths.home.0 not in [item.0 for item in packed_build_scratch(paths, ordinary, Some(built_bakery.0))]
-    assert paths.home.0 not in [item.0 for item in packed_build_scratch(paths, ordinary, Some("/caller/bakery"))]
-    ordinary_scratch = packed_build_scratch(paths, ordinary, Some(verifier_bakery.0))
-    assert paths.home.0 in [item.0 for item in ordinary_scratch]
+    reused = [item.0 for item in packed_build_scratch(paths, ordinary, Some(built_bakery.0))?]
+    assert set(reused) == set([paths.lane.0, paths.source.0, compiled_native.0])
+    caller_scratch = [item.0 for item in packed_build_scratch(paths, ordinary, Some("/caller/bakery"))?]
+    assert caller_scratch == [paths.lane.0, paths.source.0, paths.home.0]
+    ordinary_scratch = packed_build_scratch(paths, ordinary, Some(verifier_bakery.0))?
+    assert [item.0 for item in ordinary_scratch] == [paths.lane.0, paths.source.0, paths.home.0]
     reclaim_release_scratch(paths.output, "packed-build-scratch", ordinary_scratch)?
-    assert not paths.home.exists() and verifier_bakery.is_dir() and archive.is_file()
+    assert not paths.home.exists() and not paths.source.exists() and not paths.lane.exists()
+    assert verifier_bakery.is_dir() and archive.is_file()
 
     kept = parse_release_options(arguments + ["--keep-trees"])?
     kept_proof = parse_release_options(arguments + ["--keep-trees", "--prove-fixed-point"])?
@@ -112,9 +122,12 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     adopted_proof = parse_release_options(arguments + ["--verify-installed", "signed", "--prove-fixed-point"])?
     assert not fixed_point_before_verification(kept_proof)
     assert not fixed_point_before_verification(adopted_proof)
-    assert len(packed_build_scratch(paths, kept, None)) == 0
-    assert len(packed_build_scratch(paths, adopted, None)) == 0
-    assert paths.home.0 in [item.0 for item in packed_build_scratch(paths, ordinary, None)]
+    assert len(packed_build_scratch(paths, kept, None)?) == 0
+    assert len(packed_build_scratch(paths, kept_proof, None)?) == 0
+    # An adopted bundle's source was last read by the seed census; its verifier is handed its own home's Bakery.
+    adopted_scratch = packed_build_scratch(paths, adopted, Some(verifier_bakery.0))?
+    assert [item.0 for item in adopted_scratch] == [paths.lane.0, paths.source.0, paths.home.0]
+    assert paths.home.0 in [item.0 for item in packed_build_scratch(paths, ordinary, None)?]
     return Ok(None)
 
 
@@ -227,10 +240,10 @@ def test_passing_census_releases_fixture_work_after_retaining_verdicts() -> Resu
         assert scratch.is_dir()
     passed = leading + f"PASS format/a/a\nPASS {graph}\ntotal: 8 passed, 0 failed, 0 pending\n"
     write(evidence.joinpath("contracts.log"), passed)?
-    write(evidence.joinpath("counts.json"), "{\"passed\":8}\n")?
+    write(evidence.joinpath("counts.comic"), "retained census counts\n")?
     reclaim_census_scratch(installation, check_baseline(baseline, passed)?)?
     assert not scratch.exists()
-    assert evidence.joinpath("contracts.log").is_file() and evidence.joinpath("counts.json").is_file()
+    assert evidence.joinpath("contracts.log").is_file() and evidence.joinpath("counts.comic").is_file()
     return Ok(None)
 
 
@@ -254,4 +267,46 @@ def test_fixed_point_reclaims_the_home_files_beside_a_kept_bakery() -> Result[No
     assert built_bakery.joinpath("artifact").is_file()
     timings = read(paths.output.joinpath("timings.tsv"))?
     assert "bytes/reclaimed/fixed-point-work\t40\n" in timings
+    return Ok(None)
+
+
+def test_the_seed_census_bakes_into_a_store_the_release_retires_at_its_join() -> Result[None, str]:
+    """
+    The seed census bakes into a Bakery below the output, never into the seed home's, and the join retires it with the
+    census scratch while the census log stays for the comparison.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    seed = temporary.path().joinpath("seed")
+    oven = seed.joinpath("bin/incan")
+    for directory in [oven.parent(), reference_bakery(paths.output).joinpath("payloads"), paths.output.joinpath(
+        "reference-contracts-scratch/case",
+    )]:
+        make_directory(directory)?
+    # The fixture's owner stop finds nothing to stop.
+    write(oven, "#!/bin/sh\nexit 0\n")?
+    set_permissions(oven.0, Permissions.from_mode(493)).map_err((error) => f"{oven.0}: {error}")?
+    bakery = reference_bakery(paths.output)
+    assert bakery.parent().0 == paths.output.0
+    write(bakery.joinpath("payloads/unit"), "census bytes")?
+    write(paths.output.joinpath("reference-contracts-scratch/case/log"), "case")?
+    write(paths.output.joinpath("reference-contracts.log"), "total: 1 passed, 0 failed, 0 pending\n")?
+    run = ReleaseRun(
+        root=paths.output,
+        options=parse_release_options([SHA, paths.output.0])?,
+        paths=paths,
+        seed_home=seed,
+        seed_oven=oven,
+        seed_lsp=seed.joinpath("bin/incan-lsp"),
+        target=host_target()?,
+        started=Instant.now(),
+        trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,
+    )
+    finished, reference = finish_seed[int](run, None, Ok(7))?
+    assert finished == 7
+    assert reference is None
+    assert not bakery.exists()
+    assert not paths.output.joinpath("reference-contracts-scratch").exists()
+    assert paths.output.joinpath("reference-contracts.log").is_file()
+    assert not seed.joinpath("bakery").exists()
     return Ok(None)

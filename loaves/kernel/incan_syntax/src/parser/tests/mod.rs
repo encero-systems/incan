@@ -17,6 +17,7 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 mod helpers;
 
 mod expressions;
+mod fstring_interpolations;
 mod fstrings;
 mod functions_decorators_and_bindings;
 mod modules_and_imports;

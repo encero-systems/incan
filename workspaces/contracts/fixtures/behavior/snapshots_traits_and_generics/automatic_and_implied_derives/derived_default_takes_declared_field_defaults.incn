@@ -1,5 +1,7 @@
 # Former case derived_default_takes_declared_field_defaults: Type.default() from @derive(Default) gives each field its declared default and its type's default only to a field that declares none, for a model, a class and a generic model, and T.default() under a Default bound builds the same value
 
+from rust::std::time import Duration
+
 @derive(Default)
 model Settings:
     theme: str = "dark"
@@ -32,6 +34,35 @@ def make[T with Default]() -> T:
     return T.default()
 
 
+const EMPTY_TEXT: FrozenStr = ""
+const EMPTY_BYTES: FrozenBytes = b""
+const EMPTY_LIST: FrozenList[int] = []
+const ONE_SET: FrozenSet[int] = {1}
+const EMPTY_DICT: FrozenDict[str, int] = {}
+
+
+@derive(Default)
+model FrozenDefaults:
+    text: FrozenStr = EMPTY_TEXT
+    raw: FrozenBytes = EMPTY_BYTES
+    values: FrozenList[int] = EMPTY_LIST
+    members: FrozenSet[int] = ONE_SET
+    lookup: FrozenDict[str, int] = EMPTY_DICT
+
+
+def seed() -> int:
+    return 7
+
+
+@derive(Default)
+model OtherDefaults:
+    duration: Duration
+    token: Type[int]
+    amount: decimal[10, 2] = 0.00d
+    callback: Callable[() -> int] = seed
+    choice: int | str = 7
+
+
 pub def main() -> None:
     settings = Settings.default()
     println(settings.theme)
@@ -43,3 +74,17 @@ pub def main() -> None:
     holder: Holder[int] = Holder.default()
     println(holder.size)
     println(Outer.default().inner.x)
+    frozen = FrozenDefaults.default()
+    assert len(frozen.text) == 0
+    assert len(frozen.raw) == 0
+    assert len(frozen.values) == 0
+    assert len(frozen.members) == 1
+    assert len(frozen.lookup) == 0
+    other = OtherDefaults.default()
+    assert other.duration.as_secs() == 0
+    _ = other.token
+    zero: decimal[10, 2] = 0.00d
+    assert other.amount == zero
+    assert other.callback() == 7
+    choice: int | str = 7
+    assert other.choice == choice

@@ -448,7 +448,7 @@ Existing snapshot reads never acquire the writer lock. Snapshot **registration**
 
 All object installation occurs through publication, so GC cannot race with an untracked file being installed by an importer. Active staging directories are excluded from object sweeping. Recovery cleans abandoned staging only after proving its owner dead. A crash after publishing a pruned root but before unlinking leaves reclaimable extra files, not a damaged committed view.
 
-If an index/schema/relationship required for tracing is corrupt, stop that collection or conservatively retain the affected set. Do not infer unreachable from unreadable. On platforms that disallow deleting mapped files, delay unlinking until leases close; mapped-reader deletion behavior is not a substitute for the lease protocol.
+If an index/schema/relationship required for tracing is corrupt, stop that collection or conservatively retain the affected set. Do not infer unreachable from unreadable. A collection finds such damage by hashing each index page it reaches that no earlier collection checked, and each page in a pack whose file stamp changed since it was checked. It does not look for damage on the storage medium that changes no file stamp. On platforms that disallow deleting mapped files, delay unlinking until leases close; mapped-reader deletion behavior is not a substitute for the lease protocol.
 
 ### 7.4 `target/` is a view
 

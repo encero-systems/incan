@@ -3,14 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use incan_frontend::module::{canonicalize_library_declaration_module_path, logical_module_segments_from_file};
+use incan_frontend::module::logical_module_segments_from_file;
+use incan_frontend::registry_metadata::LIBRARY_REGISTRY_ENTRY_MODULE;
+use incan_loaf_names::physical_or_unresolved;
 use incan_semantics_core::source_modules::source_module_candidates;
 
 use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
 use crate::sources::collect_incan_source_files;
 
-use super::is_unselected_package_entrypoint;
+use super::is_unselected_library_root;
 
 /// Build the single validated source set used by checked and unprojected library publication.
 ///
@@ -30,7 +32,7 @@ pub fn library_source_seeds(
     })?;
     source_files.sort();
 
-    let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let entry_path = physical_or_unresolved(path).map_err(refused_seed)?;
     let own_roots = session
         .own_standard_package()
         .map(|policy| policy.namespace_roots.as_slice());
@@ -39,19 +41,21 @@ pub fn library_source_seeds(
         .unit()
         .excluded_sources
         .iter()
-        .map(|source| source.canonicalize().unwrap_or_else(|_| source.clone()))
-        .collect::<BTreeSet<_>>();
+        .map(|source| physical_or_unresolved(source).map_err(refused_seed))
+        .collect::<CliResult<BTreeSet<_>>>()?;
     let mut logical_sources = BTreeMap::<Vec<String>, usize>::new();
-    let mut seeds = vec![(path.to_path_buf(), "main".to_string(), vec!["main".to_string()])];
+    // The library's root is the package's root module, `lib`, whatever file holds it; `main` is an ordinary module.
+    let root = LIBRARY_REGISTRY_ENTRY_MODULE.to_owned();
+    let mut seeds = vec![(path.to_path_buf(), root.clone(), vec![root])];
     for source_file in source_files {
-        let canonical = source_file.canonicalize().unwrap_or_else(|_| source_file.clone());
+        let canonical = physical_or_unresolved(&source_file).map_err(refused_seed)?;
         if canonical == entry_path || excluded.contains(&canonical) {
             continue;
         }
         let Some(path_segments) = logical_module_segments_from_file(&session.source_root, &source_file) else {
             continue;
         };
-        if is_unselected_package_entrypoint(&session.source_root, &source_file, &entry_path) {
+        if is_unselected_library_root(&session.source_root, &source_file, &entry_path).map_err(refused_seed)? {
             continue;
         }
         if own_roots.is_some_and(|roots| path_segments.first().is_none_or(|root| !roots.contains(&root.as_str()))) {
@@ -95,7 +99,7 @@ pub fn library_source_seeds(
             selected_source.display()
         )));
     }
-    let existing = if canonicalize_library_declaration_module_path(&path_segments) == ["lib"] {
+    let existing = if path_segments == [LIBRARY_REGISTRY_ENTRY_MODULE] {
         Some(entry_path.as_path())
     } else {
         logical_sources
@@ -114,7 +118,7 @@ fn prefer_library_source(root: &Path, segments: &[String], existing: &Path, sour
     if segments.is_empty() {
         return Err(duplicate_library_module(existing, source, segments));
     }
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = physical_or_unresolved(root).map_err(refused_seed)?;
     let module = segments.iter().fold(root, |path, segment| path.join(segment));
     let candidates = source_module_candidates(&module);
     let earlier = candidates.iter().position(|candidate| candidate == existing);
@@ -135,6 +139,11 @@ fn duplicate_library_module(existing: &Path, source: &Path, path_segments: &[Str
     ))
 }
 
+/// A library source whose path Windows cannot address plainly is refused, naming the component.
+fn refused_seed(error: std::io::Error) -> CliError {
+    CliError::failure(format!("cannot seed the library: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::prefer_library_source;
@@ -143,7 +152,7 @@ mod tests {
     #[test]
     fn published_library_seeds_follow_import_precedence() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
-        let root = scratch.path().canonicalize()?;
+        let root = incan_loaf_names::physical(scratch.path())?;
         let module = ["helper".to_owned()];
         let direct_short = root.join("helper.incn");
         let direct_long = root.join("helper.incan");

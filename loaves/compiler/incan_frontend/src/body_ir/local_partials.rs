@@ -202,17 +202,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // ---- Construction-time captures and deferred parameters ----
         let span = hir_span(expr_span);
         let mut frame = self.partial_captures(partial, &target, span, scope, out);
-        let callable = self.resolve_ty(expr_span);
-        let declared = if partial.target.span == expr_span
-            && matches!(&callable, IncanType::Function { params, .. } if params.iter().any(|slot| {
-                matches!(slot.input_access, incan_semantics_core::IncanInputAccess::Shared | incan_semantics_core::IncanInputAccess::Owned)
-            })) {
-            self.type_info.expr_type(expr_span).map(|ty| self.checked_type(ty))
-        } else {
-            None
+        // A destination can erase optional slots; construction retains the full checked supplier signature. A decorator
+        // applied to a generic function records its own open signature there, such as `(F) -> F`, so only a signature
+        // closed in this body is taken.
+        let callable = match self.type_info.expr_type(expr_span).map(|ty| self.checked_type(ty)) {
+            Some(checked @ IncanType::Function { .. }) if !self.leaves_type_open(&checked) => checked,
+            _ => self.resolve_ty(expr_span),
         };
-        let (checked_params, result) = match declared.unwrap_or_else(|| callable.clone()) {
-            IncanType::Function { params, return_type } => (params, *return_type),
+        let (checked_params, result) = match &callable {
+            IncanType::Function { params, return_type } => (params.clone(), return_type.as_ref().clone()),
             _ => (Vec::new(), target.result.clone()),
         };
         let params = self.partial_parameters(&target, &checked_params, &mut frame, span);

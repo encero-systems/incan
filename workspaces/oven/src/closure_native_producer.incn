@@ -2,7 +2,6 @@
 
 from std.fs import Path
 from closure_compile import HOST_UNIT_PROFILE, NativeClosureContext, PreparedUnit, RealizedUnit
-from closure_installed import resolve_bootstrap_installed, verify_bootstrap_payload
 from closure_realization import CompiledRustFacet, realize_compiled_units
 from compile_time_trust import decide
 from files import make_directory
@@ -46,10 +45,7 @@ pub def compile_native_units(
     trust = decide(facets, context.work.0, false, reader)?
     if len(trust.missing) > 0:
         return Err(trust.stop())
-    mut registry = RegistryUnits(units=[], search=[])
-    if let Some(boundary) = context.borrowed:
-        verify_bootstrap_payload(boundary)?
-        registry = resolve_bootstrap_installed(boundary, facets)?
+    registry = RegistryUnits(units=[], search=[])
     rustc = rust_compiler(context.toolchain)
     request = prepared_build(
         RustBuild(
@@ -81,9 +77,7 @@ pub def compile_native_units(
             None => compile_facet(selected, output, request, built, context.configuration, prepare_archives)?
         built[facet.key()] = result.library
         results[facet.key()] = result
-    if let Some(boundary) = context.borrowed:
-        verify_bootstrap_payload(boundary)?
-    return realize_compiled_units(units, results, rust_store()?, rustc, published_crate_identity, context.borrowed)
+    return realize_compiled_units(units, results, rust_store()?, rustc, published_crate_identity)
 
 
 def prepare_facet(unit: PreparedUnit, work: Path) -> Result[PreparedNativeFacet, str]:

@@ -1,0 +1,7 @@
+[project]
+name = "entry_module_without_main_is_no_program"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+values = "src/values.incn"

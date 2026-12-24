@@ -1,0 +1,18 @@
+# behavior: a plain owned field receives a copy of a shared borrowed input, as a list or tuple element does; the input stays the caller's (RFC 164).
+# expect-stdout:
+#   a
+#   a
+
+model Tag:
+    pub name: str
+
+
+def make(name: Borrowed[str]) -> Owned[Tag]:
+    return Tag(name=name)
+
+
+def main() -> None:
+    name = "a"
+    tag = make(name)
+    print(name)
+    print(tag.name)

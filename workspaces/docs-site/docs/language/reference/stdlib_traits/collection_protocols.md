@@ -45,6 +45,10 @@ A type supports a protocol's syntax by defining the protocol's hook methods; ado
 | `.skip_while(f)` | `Iterator[T]` | Drops items while `f(item)` returns `true`, then yields the rest. |
 | `.batch(size)` | `Iterator[list[T]]` | Yields adjacent batches and keeps a final non-empty partial batch. The literal `0` as `size` is refused (`INCAN-T0001`); any other `size` that is not greater than zero raises `ValueError` when the batch iterator is first polled. |
 
+The builtin `enumerate(source)`, also spelled `std.builtins.enumerate(source)`, accepts one positional iterable and returns `list[tuple[int, T]]`. Indices start at zero. A list or set yields its elements, a dictionary yields its keys, text yields Unicode scalar strings, and bytes yield integers. Frozen collections retain their stored order. A generator is drained in place; a custom iterable calls its initializer once and polls until exhaustion. The builtin collects eagerly; the `.enumerate()` method in the table returns a lazy iterator.
+
+An empty literal may take its item type from an annotated result. An undetermined binding needs an element or key annotation (`INCAN-T0001`). Implicit iteration through a source hook that declares a borrowed result dependency is refused (`INCAN-T0123`). Such hooks must return owned cursor and item values, or be called explicitly under their ordinary view-dependency contracts.
+
 The builtin `zip(left, right)`, also spelled `std.builtins.zip(left, right)`, pairs two lists, frozen lists or `Iterator[T]` values. It returns the same lazy `Iterator[tuple[T, U]]` as `left.iter().zip(right.iter())` and stops as soon as either input is exhausted. Neither form builds a list.
 
 ```incan

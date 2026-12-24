@@ -17,7 +17,9 @@ from pub::internal_models import (
     encode_graph_namespace_value,
     namespace_admission_records,
 )
-from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.checker_records import (
+    CHECKER_PROFILE, CanonicalField, CheckedFamily, admitted_fields, admitted_root, decode_owned_record,
+)
 from pub::internal_models.namespace_references import namespace_interface_key
 from pub::internal_models.records import (
     ReadScope,
@@ -68,7 +70,6 @@ from compiler_body_projection import (
     add_namespace_read,
     dependency_projection_refusal,
     namespace_dependency_reads,
-    root,
     source_projection,
 )
 from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
@@ -81,6 +82,7 @@ from compiler_lowering_settlement import require_plan_refusal, settle_reported_l
 from compiler_plan_entry import stage_entry_plan
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
 from stale_retention import StaleKind, StaleRetention
+from retained_receipt_selection import retained_declaration_families
 from selected_provider_call_shapes import (
     ProviderCallShapeSelection, namespace_provider_bindings,
 )
@@ -220,12 +222,23 @@ pub def prepare_compiled_bodies(
     mut inputs: CompiledBodyInputs = CompiledBodyInputs(),
     selection: BodyPublicationSelection = BodyPublicationSelection(),
 ) -> Result[PreparedCompiledBodies, str]:
+    """Stage one successful compiler sidecar whose retained owners' receipts selection did not read beforehand."""
+    mut receipts = PublicationLocalReceipts.open(selection.selected, inputs.plan_output is not None)
+    return prepare_selected_bodies(transaction, unit, output, inputs, selection, receipts)
+
+
+pub def prepare_selected_bodies(
+    transaction: Transaction, unit: UnitDescription, output: Path,
+    mut inputs: CompiledBodyInputs, selection: BodyPublicationSelection, mut local_receipts: PublicationLocalReceipts,
+) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
 
     `retained` are the records the engine selected for the compiler; `restored` names the owners the compiler reports
     it restored. Only an owner in both was reused: a selected record the compiler refused was checked afresh, and an
     owner the compiler names whose record the engine did not select was checked afresh too.
+    `local_receipts` hold the retained owners' local receipts and declaration inputs that selection read before the
+    compile; the publication reads none of them from the graph again.
 
     1. Authenticate the bounded sidecar through the shared checker codec.
     2. Stage each source projection and declaration value before any body receipt reads them.
@@ -248,10 +261,9 @@ pub def prepare_compiled_bodies(
     if len(authenticated.reuse.owners) > 0 or len(authenticated.reuse.namespaces) > 0:
         staged.source.bind_selected(selection.selected, inputs.cutoff)
     order = authenticated.order
-    executable, local_receipts = stage_compiled_scope_and_namespaces(
+    executable = stage_compiled_scope_and_namespaces(
         staged, unit, authenticated, origin, selection.selected, selection.retained, inputs.cutoff,
-        inputs.plan_output is not None,
-        inputs.provider_shapes, inputs.documentation,
+        inputs.provider_shapes, inputs.documentation, local_receipts,
     )?
     # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
@@ -343,7 +355,7 @@ def prepare_publication_sources(
     staging_sources = begin_work()
     mut staged = stage_compiled_body_sources(
         transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
-        inputs.compiler, take(inputs.captured_sources), selected,
+        inputs.compiler, take(inputs.captured_sources), selected, authenticated.scopes,
     )?
     if unit.graph_rust_selection != "":
         observed = read_rust_witnesses(inputs.ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
@@ -364,9 +376,9 @@ def stage_compiled_scope_and_namespaces(
     mut staged: BorrowedMut[StagedCompiledBodySources], unit: Borrowed[UnitDescription],
     authenticated: Borrowed[AuthenticatedCompiledBodies],
     origin: str, selected: Option[Snapshot], retained: list[SelectedBodyRecord],
-    cutoff: EditCutoff, has_plan: bool, provider_shapes: Borrowed[ProviderCallShapeSelection],
-    documentation: SignatureDocSelection,
-) -> Result[tuple[ExecutableCallInputs, PublicationLocalReceipts], str]:
+    cutoff: EditCutoff, provider_shapes: Borrowed[ProviderCallShapeSelection],
+    documentation: SignatureDocSelection, mut local_receipts: BorrowedMut[PublicationLocalReceipts],
+) -> Result[ExecutableCallInputs, str]:
     """Stage scope, namespace order and namespaces in the same transaction as their dependent bodies."""
     staging_scope = begin_work()
     stage_executable_scopes(staged.transaction, staged.source, authenticated.scopes)
@@ -387,7 +399,6 @@ def stage_compiled_scope_and_namespaces(
             stage_put(staged.transaction, "incan.compiler.namespace-order\t" + position.evidence, position.certificate)
             staged_certificates.add(position.evidence)
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
-    mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     rechecked_modules = set([namespace.module for namespace in authenticated.outputs.namespaces])
     namespace_retained = [
         record for record in retained
@@ -415,15 +426,15 @@ def stage_compiled_scope_and_namespaces(
         order, executable, dependencies.modules, authenticated.layouts, authenticated.scopes,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-namespace-staging", staging_namespaces)
-    return Ok((executable, local_receipts))
+    return Ok(executable)
 
 
 def bound_rust_inputs(
-    mut prepared: Transaction, mut source: PreparedBodyRecordSource, fields: bytes, identity: str, origin: str,
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, fields: list[CanonicalField], origin: str,
 ) -> Result[list[RecordKey], str]:
     """Validate absent slots against this request's selected facts and keep the exact checked keys."""
     mut keys: list[RecordKey] = []
-    for key, absent in checked_rust_slots(fields, identity, origin)?:
+    for key, absent in checked_rust_slots(fields, origin):
         source.bind_rust_read(prepared, key, absent)?
         keys.append(key)
     return Ok(keys)
@@ -435,8 +446,8 @@ def stage_namespace_rust_reads(
 ) -> Result[None, str]:
     """A whole-namespace restore also restores each contained owner's checked Rust inputs."""
     for value in authenticated.outputs.values:
-        mut reads = bound_rust_inputs(prepared, source, value.declaration, value.identity, origin)?
-        reads.extend(bound_rust_inputs(prepared, source, value.final, value.identity, origin)?)
+        mut reads = bound_rust_inputs(prepared, source, admitted_fields(value, CheckedFamily.Declaration)?, origin)?
+        reads.extend(bound_rust_inputs(prepared, source, admitted_fields(value, CheckedFamily.Final)?, origin)?)
         for key in reads:
             add_namespace_read(dependencies, value.module, key)
         source.remember_rust_reads(value.identity, reads)
@@ -444,7 +455,8 @@ def stage_namespace_rust_reads(
     for record in retained:
         if record.identity not in authenticated.restored_owners or len(record.body_ir) == 0:
             continue
-        reads = bound_rust_inputs(prepared, source, record.final, record.identity, origin)?
+        settled = decode_owned_record(record.final, CHECKER_PROFILE, record.identity).map_err((error) => f"{error:?}")?
+        reads = bound_rust_inputs(prepared, source, settled.fields, origin)?
         if len(reads) > 0:
             owner = typed_owner_metadata(reader, record.body_ir)?
             for key in reads:
@@ -530,7 +542,7 @@ def stage_compiled_namespaces(
     return Ok(None)
 
 
-def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
+pub def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
     """Use the published record or seal the same typed executable payload with its checked namespace fields."""
     if len(namespace.published_record) > 0:
         return Ok(namespace.published_record)
@@ -650,6 +662,7 @@ def stage_compiled_body_sources(
     compiler: str,
     mut captured_sources: Dict[str, SourceProjection],
     selected: Option[Snapshot],
+    items: Borrowed[ExecutableScopeInputs],
 ) -> Result[StagedCompiledBodySources, str]:
     """
     Stage the source, dependency and declaration records that authenticate compiler output rows, and the
@@ -683,11 +696,12 @@ def stage_compiled_body_sources(
     staging_declarations = begin_work()
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     declaration_spans = stage_compiled_dependency_sources(
-        prepared, source, projections, outputs, editable_packages, origin, project_sources,
+        prepared, source, projections, outputs, editable_packages, origin, project_sources, items,
     )?
     for value in outputs.values:
+        declaration_root = admitted_root(value, CheckedFamily.Declaration)?
         declaration_key = encode_record_key(
-            body_key("declaration", origin, value.identity, value.name, root(value.declaration)?),
+            body_key("declaration", origin, value.identity, value.name, declaration_root),
         )?
         stage_put(prepared, declaration_key, value.declaration)
         source.add(declaration_key, value.declaration)
@@ -769,6 +783,7 @@ def stage_compiled_dependency_sources(
     editable_packages: list[str],
     origin: str,
     project_sources: Borrowed[Dict[str, str]],
+    items: Borrowed[ExecutableScopeInputs],
 ) -> Result[ProjectDeclarationSpans, str]:
     """
     Stage the exact editable-package or same-project declaration records each compiled owner reports reading, and the
@@ -810,7 +825,7 @@ def stage_compiled_dependency_sources(
                         )?
                 None =>
                     spans.read(prepared, source, projections, project_sources, dependency, fallback.module, None)?
-    spans.read_layout_references(prepared, source, projections, project_sources, outputs.namespaces)?
+    spans.read_layout_references(prepared, source, projections, project_sources, outputs.namespaces, items, origin)?
     return Ok(spans.spans)
 
 
@@ -896,6 +911,7 @@ def lowering_witnesses(
     if len(retained) == 0:
         return Ok(Ok(witnesses))
     reader = prepare_executable_owner_reader()?
+    families = retained_declaration_families()
     for record in retained:
         if record.identity in witnessed:
             continue
@@ -909,12 +925,13 @@ def lowering_witnesses(
             header = carried_owners[record.identity]
             if decoded.source != header.module or decoded.name != header.name:
                 return Err("carried lowering metadata differs from its selected owner")
-            witnesses.append(retained_lowering_witness(record, decoded, orders.fresh(decoded.source)))
+            final_root = record.authority.keys[2].context
+            witnesses.append(retained_lowering_witness(record, decoded, final_root, orders.fresh(decoded.source)))
             body_roots.retained(record.authority.keys[2], decoded.name, decoded.source, decoded.symbol)
             witnessed.add(record.identity)
             continue
 
-        key = body_key("body-ir", origin, record.identity, "checked", root(record.final)?)
+        key = body_key("body-ir", origin, record.identity, "checked", record.final_root)
         prior = match selected:
             None => return Err("retained Body IR has no selected graph")
             Some(value) => value
@@ -930,7 +947,7 @@ def lowering_witnesses(
             continue
         position = orders.retained(prior, decoded.source, body)?
         source.add(encode_record_key(key)?, body.value)
-        local_key = body_key("local", origin, record.identity, "checked", root(record.local)?)
+        local_key = body_key("local", origin, record.identity, "checked", record.local_root)
         local = match local_receipts.for_lowering(prior, local_key, cutoff)?:
             None => return Err("retained lowering owner has no witnessed checker inputs")
             Some(value) => value
@@ -945,22 +962,11 @@ def lowering_witnesses(
                             return Err("retained lowering owner has no currently selected provider call shape")
                         signatures.append(input)
                         continue
-                    if input.family in [
-                        "declaration",
-                        "declaration-slot",
-                        "declaration-signature",
-                        "module-feature-selection",
-                        "declaration-index",
-                        "owner-census",
-                        "scope-name",
-                        # Only an editable dependency's declaration is a checked owner's span read.
-                        "owner-span",
-                        SourceFamily.PublishedDocumentation.value(),
-                    ]:
+                    if input.family in families:
                         encoded = encode_record_key(input)?
                         # The selected receipt names this read. Under the cutoff it is the first read of the frame.
                         note_graph_witness_demand(prior, local.root, ordinal, encoded)
-                        value = match store_result(get(prior, encoded))?:
+                        value = match local_receipts.input(prior, encoded)?:
                             None =>
                                 return Ok(Err(
                                     StaleRetention(kind=StaleKind.AbsentInput, owner=record.identity, detail=encoded),
@@ -980,19 +986,22 @@ def lowering_witnesses(
             for feature in projections[decoded.source].feature_inputs:
                 if feature.key not in signatures:
                     return Err("retained lowering owner has no witnessed feature selection")
-        witnesses.append(retained_lowering_witness(record, decoded, position, signatures))
+        witnesses.append(retained_lowering_witness(record, decoded, key.context, position, signatures))
         witnessed.add(record.identity)
         body_roots.retained(key, decoded.name, decoded.source, decoded.symbol)
     return Ok(Ok(witnesses))
 
 
 def retained_lowering_witness(
-    record: Borrowed[SelectedBodyRecord], metadata: Borrowed[ExecutableOwnerMetadata], position: LoweringOrder,
-    signatures: list[RecordKey] = [],
+    record: Borrowed[SelectedBodyRecord], metadata: Borrowed[ExecutableOwnerMetadata], final_root: str,
+    position: LoweringOrder, signatures: list[RecordKey] = [],
 ) -> LoweringBody:
-    """Keep one selected owner's report metadata; only an emitted scalar needs its authenticated signature reads."""
+    """
+    Keep one selected owner's report metadata; only an emitted scalar needs its authenticated signature reads. The
+    final root is the context of the owner's selected Body IR key, which its final record's root names.
+    """
     return LoweringBody(identity=record.identity, symbol=metadata.symbol, module=metadata.source,
-        order=position, final=record.final, retained=true, signature_reads=signatures)
+        order=position, final_root=final_root, retained=true, signature_reads=signatures)
 
 
 def retained_sources_current(

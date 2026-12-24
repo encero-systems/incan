@@ -436,6 +436,7 @@ pub(super) fn display_place(place: &super::flow::Place) -> String {
     let mut value = match &place.root {
         Root::Binding(identity) => identity.declaration_name.clone(),
         Root::Temporary { .. } => "temporary".into(),
+        Root::DeferredEnvironment { .. } => "generator environment".into(),
     };
     for projection in &place.projection {
         match projection {
@@ -472,7 +473,10 @@ fn permission_origin(error: CompileError, graph: &Graph, facts: &TypeCheckInfo, 
             match access {
                 Access::Read => "Preserve the source's declared access permission",
                 Access::Write | Access::Replace => "Writing requires a writable owner or a writable exclusive borrow",
-                Access::Move => "A borrowed place does not grant ownership transfer",
+                Access::Move => {
+                    "A borrowed place does not grant ownership transfer: write `.clone()` to store a copy, or store a \
+                     returned view where the store should keep the borrow"
+                }
             }
             .into(),
         ),
@@ -484,7 +488,7 @@ fn permission_origin(error: CompileError, graph: &Graph, facts: &TypeCheckInfo, 
             Root::Binding(identity) => {
                 error.with_related_declaration(identity.clone(), "access is granted by this declaration")
             }
-            Root::Temporary { expression, .. } => {
+            Root::Temporary { expression, .. } | Root::DeferredEnvironment { expression, .. } => {
                 error.with_related_span(*expression, "temporary storage is created here")
             }
         },

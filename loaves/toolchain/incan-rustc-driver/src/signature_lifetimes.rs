@@ -159,7 +159,8 @@ pub(crate) fn model_lifetime_generics(count: usize, span: Span) -> ast::Generics
     }
 }
 
-/// Bind only source-proven generic loans; synthesized outer parameter borrows keep independent elision.
+/// Bind source-proven generic loans and the runtime's local erased-generator loans. Synthesized outer parameter
+/// borrows keep independent elision unless the generator ABI explicitly retains the whole slot.
 pub(crate) fn apply(
     function: &CallableDeclaration<'_>,
     declaration: &mut ast::FnDecl,
@@ -222,6 +223,10 @@ fn apply_type(
     span: Span,
     names: &mut BTreeSet<String>,
 ) -> Result<(), &'static str> {
+    if loans == [incan_mir_plan_native::plan::STATIC_SIGNATURE_LIFETIME] {
+        erase_generator_lifetimes(ty, span);
+        return Ok(());
+    }
     if !loans.iter().any(|name| !name.is_empty()) {
         return Ok(());
     }
@@ -249,6 +254,37 @@ fn apply_type(
         }
     });
     Ok(())
+}
+
+/// Match the runtime's `S: 'static`, `T: 'static` erased step ABI for both pointers and boxed Callables. Source
+/// ownership remains responsible for keeping each lent item inside its retained reader's complete local lifetime.
+pub(crate) fn prepare_generator_callable(
+    signature: &[PlanType],
+    inputs: &mut [Box<ast::Ty>],
+    output: &mut ast::Ty,
+    span: Span,
+) {
+    if !matches!(signature.last(), Some(PlanType::Generator(..))) {
+        return;
+    }
+    for input in inputs {
+        erase_generator_lifetimes(input, span);
+    }
+    erase_generator_lifetimes(output, span);
+}
+
+/// Spell the existing erased runtime loan explicitly, rather than letting Rust's return elision tie a generator's
+/// stored item to a new call-local borrow. Independently bound function inputs keep their own lifetimes.
+pub(crate) fn erase_generator_lifetimes(ty: &mut ast::Ty, span: Span) {
+    visit_references(ty, true, &mut |lifetime| {
+        *lifetime = Some(ast::Lifetime {
+            id: ast::DUMMY_NODE_ID,
+            ident: Ident::new(
+                Symbol::intern(incan_mir_plan_native::plan::STATIC_SIGNATURE_LIFETIME),
+                span,
+            ),
+        });
+    });
 }
 
 /// Traverse reference-bearing type arguments without entering independently bound function-pointer signatures.
@@ -301,5 +337,47 @@ fn visit_references(ty: &mut ast::Ty, model_field: bool, visit: &mut impl FnMut(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_type, prepare_generator_callable, visit_references};
+    use crate::plan::{ListLeaf, PlanType};
+    use std::collections::BTreeSet;
+
+    /// Generator callbacks share the runtime's erased item regions; ordinary borrowed callbacks keep elision.
+    #[test]
+    fn generator_callbacks_keep_erased_item_regions() -> Result<(), String> {
+        rustc_span::create_default_session_globals_then(|| {
+            let span = rustc_span::DUMMY_SP;
+            let result = PlanType::Generator(ListLeaf::Reference(vec![PlanType::StringRef]), 0);
+            let signature = [PlanType::StringRef, result.clone()];
+            let mut inputs = [crate::declarations::ty(&PlanType::StringRef, span)];
+            let mut output = crate::declarations::ty(&result, span);
+            prepare_generator_callable(&signature, &mut inputs, &mut output, span);
+            let mut labels = Vec::new();
+            for ty in [&mut inputs[0], &mut output] {
+                visit_references(ty, false, &mut |lifetime| {
+                    labels.push(lifetime.as_ref().map(|value| value.ident.name.to_string()));
+                });
+            }
+            assert_eq!(labels, vec![Some("'static".into()), Some("'static".into())]);
+            let mut names = BTreeSet::new();
+            apply_type(
+                &mut inputs[0],
+                &[incan_mir_plan_native::plan::STATIC_SIGNATURE_LIFETIME.into()],
+                true,
+                false,
+                span,
+                &mut names,
+            )?;
+            assert!(names.is_empty(), "the erased region is not a new lifetime parameter");
+            let mut ordinary = [crate::declarations::ty(&PlanType::StringRef, span)];
+            let mut owned = crate::declarations::ty(&PlanType::Int, span);
+            prepare_generator_callable(&[PlanType::StringRef, PlanType::Int], &mut ordinary, &mut owned, span);
+            assert!(matches!(ordinary[0].kind, rustc_ast::TyKind::Ref(None, _)));
+            Ok(())
+        })
     }
 }

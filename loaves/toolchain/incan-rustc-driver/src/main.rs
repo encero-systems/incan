@@ -62,6 +62,7 @@ mod generic_loans;
 mod identity;
 mod library_exports;
 mod library_native_reuse;
+mod lowered_call_check;
 mod model_debug;
 mod model_emit;
 mod native_attributes;
@@ -133,7 +134,7 @@ use incan_driver::unit::UnitDescription;
 /// The receipt `--check --certify PATH` writes when unchanged inputs reproduce the check's exact report.
 const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
-const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
+const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH [--watch-caller] | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
                      --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [--captured-sources DIRECTORY] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --codegraph-store-rows GRAPH | --read-codegraph-store-rows INPUT ROOT FIELDS_JSON [legacy] | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
@@ -540,7 +541,7 @@ pub(crate) fn format(arguments: &[String]) -> Result<i32, Box<dyn std::error::Er
 
 /// Select the requested publication of a single rustc extraction.
 enum RustFactsOutput {
-    /// A keyed cache for a native fact request.
+    /// One fact set for a native fact request, published at the output's `.incnlib`.
     Cache,
     /// One compiled library record set per defining crate.
     LibraryRecords,
@@ -586,9 +587,12 @@ fn rust_facts_output(arguments: &[String], mode: RustFactsOutput) -> Result<(), 
     let started = timed.then(std::time::Instant::now);
     let write = match published {
         None => {
-            let encoded = incan_frontend::rust_abi_cache::encode_native_facts(&facts)?;
             let write = timed.then(std::time::Instant::now);
-            std::fs::write(output, encoded)?;
+            incan_frontend::library_manifest::write_rust_fact_set(
+                Path::new(output),
+                crate::rust_record_export::EXTRACTION_SET,
+                &facts,
+            )?;
             write
         }
         Some(crates) => {

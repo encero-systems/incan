@@ -968,10 +968,8 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
     let equality = "core::cmp::PartialEq";
     let predicates = match operation {
         "get_list" | "slice_list" | "slice_list_view" | "clone_list" | "extend_list" | "concat_list"
-        | "repeat_list" | "enumerate_list" | "zip_lists" | "clone_zip" | "poll_zip" | "clone_dict" => {
-            (true, &[clone_bound][..])
-        }
-        "clone_set" | "keys_dict" | "nth_dict" | "nth_set" => (false, &[clone_bound][..]),
+        | "repeat_list" | "zip_lists" | "clone_zip" | "poll_zip" | "clone_dict" => (true, &[clone_bound][..]),
+        "clone_set" | "keys_dict" => (false, &[clone_bound][..]),
         "equal_list" | "unequal_list" | "list_contains" | "list_count" | "list_index" => (false, &[equality][..]),
         "sorted_list" => (false, &[clone_bound, "core::cmp::Ord"][..]),
         _ => (false, &[][..]),
@@ -1010,6 +1008,9 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
             }
         }
         _ => {}
+    }
+    if crate::enumeration::COPIED_ITEM_ENTRIES.contains(&operation) {
+        retain(key, clone_bound);
     }
     if matches!(operation, "values_dict" | "extend_dict") {
         retain(key, "core::fmt::Display");
@@ -1083,3 +1084,7 @@ fn retain_bound(parameters: &mut [OpenParameter], layouts: &OpenLayouts, ty: &Pl
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "open_callables/runtime_predicate_tests.rs"]
+mod runtime_predicate_tests;

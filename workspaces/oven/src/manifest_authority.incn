@@ -1,5 +1,6 @@
 """Read launch-only policy without adding its mode or grant values to the compilation request."""
 
+from rust::incan_authority import AuthorityMode
 from std.toml import TomlValue
 from manifest_errors import IntakeError, IntakeErrorKind
 from manifest_fields import allowed, refusal, required, table, text
@@ -44,7 +45,7 @@ def layer(values: dict[str, TomlValue], manifest: str, field: list[str]) -> Resu
     mut mode: Option[str] = None
     if "mode" in values:
         selected = required(values, "mode", manifest, field + ["mode"])?
-        if selected not in ["observe", "permissive", "governed"]:
+        if AuthorityMode.from_name(selected).is_none():
             return Err(refusal(manifest, field + ["mode"], IntakeErrorKind.Invalid, "unknown authority mode"))
         mode = Some(selected)
     mut grants: list[str] = []

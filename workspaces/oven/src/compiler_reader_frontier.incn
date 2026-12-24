@@ -6,7 +6,7 @@ from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, get
 from pub::internal_models import DemandPage, decode_demand_page, decode_namespace_order, encode_demand_page
 from pub::internal_models.overload_members import LOOKUP_FILE, MethodLookup, read_method_lookups
-from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record, record_root
+from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record
 from pub::internal_models.records import ReadWitness, RecordKey
 from compiler_body_keys import body_key
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER, compiled_rust_witnesses
@@ -177,11 +177,9 @@ pub model ReaderFrontier:
         if products.declaration_digest != reader.declaration_digest:
             changed.append(reader.declaration)
         if current.local != old.local:
-            context = record_root(old.local).map_err((_) => "invalid prior local checker record")?
-            changed.append(body_key("local", origin, old.identity, "checked", context))
+            changed.append(body_key("local", origin, old.identity, "checked", old.local_root))
         if current.final != old.final:
-            context = record_root(old.final).map_err((_) => "invalid prior final checker record")?
-            changed.append(body_key("final", origin, old.identity, "checked", context))
+            changed.append(body_key("final", origin, old.identity, "checked", old.final_root))
         return self.enqueue(graph, old.identity, changed)
 
 
@@ -202,7 +200,7 @@ pub def evaluate_reader(
     selected = [page for page in pages if page.key != module_page and page.key != "native-link-predecessor.json"]
     write_selected_records(inputs, unit, selected)?
     description = write_unit(
-        unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain),
     )?
     attempt = enter_producer("oven", "reader", demand.identity, reader.module)
     arguments = [
@@ -227,9 +225,14 @@ pub def evaluate_reader(
     if checked_declaration.family != CheckedFamily.Declaration or checked_local.family != CheckedFamily.Local or checked_final.family != CheckedFamily.Final:
         return Err("ranked reader returned a different record family")
     mut frame = b""
+    mut item = b""
     if final == reader.prior.final:
         frame = reader.prior.body_ir
-    body = SelectedBodyRecord(identity=demand.identity, local=local, final=final, body_ir=frame)
+        item = reader.prior.body_item
+    body = SelectedBodyRecord(
+        identity=demand.identity, local=local, final=final, local_root=checked_local.root,
+        final_root=checked_final.root, body_ir=frame, body_item=item,
+    )
     mut methods: list[MethodLookup] = []
     inventory = directory.joinpath(LOOKUP_FILE)
     if inventory.is_file():

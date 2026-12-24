@@ -142,7 +142,7 @@ Other keys are refused. `rust-dependencies` is refused with the `[envs.NAME.depe
 
 An environment resolves through its overlay chain: the project, then `dev` unless the environment is `dev` or `detached`, then the chain of each environment it `extends`, in order, then the environment itself. An environment appears in a chain once. A cycle is refused with ``environment `NAME` extends itself through A -> B -> NAME``, and an environment that is neither standard nor declared with ``environment `NAME` is not configured``. A later layer replaces `cwd` and adds or replaces each variable, script and dependency entry by name. Every `requires-incan` along the chain, the project's included, applies.
 
-`incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. Ordinary builds do not select that overlay, and a dependency's own test environment does not propagate to consumers.
+`incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. `incan check` of a test module (`test_*.incn`, `*_test.incn` or `conftest.incn`), and an editor's check of one, selects the same environment, so it reports what `incan test` reports for that file. Ordinary builds, and checks of other modules, do not select that overlay, and a dependency's own test environment does not propagate to consumers.
 
 ## `[incan]`
 
@@ -281,7 +281,7 @@ A Loaf with a `[c]` table carries a C facet and is a Clove. Every path is relati
 | `[[c.compile]]` | At least one entry. | Compile units. |
 | `[c.configurations.NAME]` | Tables. | Named configurations. |
 
-Each `[[c.compile]]` entry accepts `sources` (required: files, or globs whose `*`, `?` and `[...]` match file names in one directory), `target` (an exact triple or a `cfg(...)` predicate; the entry applies only where it holds), `include` and `defines` (a table of C identifiers to string values). A source is C (`.c`), assembly (`.S`, `.s`) or C++ (`.cc`, `.cpp`, `.cxx`) behind a C interface.
+Each `[[c.compile]]` entry accepts `sources` (required: files, or globs whose `*`, `?` and `[...]` match file names in one directory; a glob follows the path rules below, except that it may hold `*` and `?`, and each file it matches must itself be a portable path), `target` (an exact triple or a `cfg(...)` predicate; the entry applies only where it holds), `include` and `defines` (a table of C identifiers to string values). A source is C (`.c`), assembly (`.S`, `.s`) or C++ (`.cc`, `.cpp`, `.cxx`) behind a C interface.
 
 A configuration accepts `extends` (one other configuration), `sources` and `defines`. It compiles the compile entries' sources and the sources and definitions of its `extends` chain and its own. Without `[c.configurations]`, the facet has one configuration, `default`, with no definitions.
 
@@ -289,7 +289,7 @@ An `oven build`, `run`, `test` or `check` of a unit that reaches a Clove (its ow
 
 A Clove compiles only with the host compiler, which `INCAN_C_COMPILER=host` selects: Xcode's Clang and `libtool` on macOS, `cc`, `c++` and `ar` elsewhere. The unit records the host compiler's identity and is not publishable.
 
-- Refused: a missing `library`, `public-headers` or `[[c.compile]]` entry; a `library` that is not a C identifier; a declared `[c.configurations]` without `default`; an `extends` that names no configuration or forms a cycle; a definition that redefines one inherited through `extends`; a source of another file kind; an absolute path, a path naming an environment variable, or a path that leaves the Loaf root; a glob that matches nothing or spans directories; compiler flags (`flags`, `cflags` and other keys); a build without `INCAN_C_COMPILER=host`; and a compile that reads a file outside the Loaf root.
+- Refused: a missing `library`, `public-headers` or `[[c.compile]]` entry; a `library` that is not a C identifier; a declared `[c.configurations]` without `default`; an `extends` that names no configuration or forms a cycle; a definition that redefines one inherited through `extends`; a source of another file kind; an absolute path, a path naming an environment variable, or a path that is not a portable relative path inside the Loaf (it leaves the Loaf root, holds a `\`, a `:`, one of `<`, `>`, `"`, `|`, `?`, `*` or a control character, has an empty, `.` or `..` component or one that ends in a dot or a space, or names a Windows device such as `NUL`), refused the same way on every host; a glob that matches nothing, spans directories, or matches a file whose name is not such a path; compiler flags (`flags`, `cflags` and other keys); a build without `INCAN_C_COMPILER=host`; and a compile that reads a file outside the Loaf root.
 
 ## Related contracts
 

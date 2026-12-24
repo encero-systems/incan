@@ -712,3 +712,36 @@ fn import_path_activates_namespace(import_path: &[String], namespace: &str) -> b
     let trimmed = namespace.trim();
     !trimmed.is_empty() && (trimmed == imported || trimmed.starts_with(&format!("{imported}.")))
 }
+
+#[cfg(test)]
+mod path_segment_tests {
+    use std::ffi::OsStr;
+
+    use super::path_segment_eq;
+
+    /// Windows paths ignore ASCII case, so any spelling of `src` names the source folder; another name does not.
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_segments_ignore_ascii_case() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        assert!(path_segment_eq("src", OsStr::new("src")));
+        assert!(path_segment_eq("src", OsStr::new("SRC")));
+        assert!(path_segment_eq("src", OsStr::new("Src")));
+        assert!(!path_segment_eq("src", OsStr::new("source")));
+        assert!(!path_segment_eq("src", OsStr::new("src ")));
+        // A lone surrogate is not text, so it never equals an expected spelling.
+        assert!(!path_segment_eq("src", &OsString::from_wide(&[0x73, 0xD800, 0x63])));
+    }
+
+    /// Other hosts compare path segments exactly.
+    #[cfg(not(windows))]
+    #[test]
+    fn path_segments_compare_exactly() {
+        assert!(path_segment_eq("src", OsStr::new("src")));
+        assert!(!path_segment_eq("src", OsStr::new("SRC")));
+        assert!(!path_segment_eq("src", OsStr::new("Src")));
+        assert!(!path_segment_eq("src", OsStr::new("source")));
+    }
+}

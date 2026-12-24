@@ -295,7 +295,10 @@ impl TypeChecker {
                 span,
             ));
         }
-        if !matches!(actual, ResolvedType::Function(_, _)) {
+        if !matches!(
+            actual.stored_callable_signature().unwrap_or(actual),
+            ResolvedType::Function(_, _)
+        ) {
             self.errors.push(errors::missing_method(
                 &self.diagnostic_type(&actual),
                 &format!("__call__ for {method} callback"),
@@ -311,7 +314,7 @@ impl TypeChecker {
         param_ty: ResolvedType,
         span: Span,
     ) -> ResolvedType {
-        let ResolvedType::Function(params, ret) = actual else {
+        let ResolvedType::Function(_, ret) = actual.stored_callable_signature().unwrap_or(actual) else {
             if !matches!(actual, ResolvedType::Unknown) {
                 let expected = Self::iterator_callback_ty(vec![param_ty], ResolvedType::Unknown);
                 self.errors.push(errors::type_mismatch(
@@ -322,8 +325,8 @@ impl TypeChecker {
             }
             return ResolvedType::Unknown;
         };
-        if params.len() != 1 || !self.types_compatible(&params[0].ty, &param_ty) {
-            let expected = Self::iterator_callback_ty(vec![param_ty], (**ret).clone());
+        let expected = Self::iterator_callback_ty(vec![param_ty], (**ret).clone());
+        if !self.types_compatible(actual, &expected) {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected),
                 &self.diagnostic_type(&actual),
@@ -409,6 +412,7 @@ impl TypeChecker {
                 Some(Self::iterator_protocol_ty(mapped))
             }
             IteratorMethodId::Filter | IteratorMethodId::TakeWhile | IteratorMethodId::SkipWhile => {
+                self.check_retained_predicate_item(&iterator_elem, span);
                 if self.validate_iterator_method_arity(method, 1, args.len(), span) {
                     self.validate_iterator_callback_return(
                         method,
@@ -575,6 +579,7 @@ impl TypeChecker {
                 Some(ResolvedType::Bool)
             }
             IteratorMethodId::Find => {
+                self.check_retained_predicate_item(&iterator_elem, span);
                 if self.validate_iterator_method_arity(method, 1, args.len(), span) {
                     self.validate_iterator_callback_return(
                         method,
@@ -591,6 +596,7 @@ impl TypeChecker {
                     return Some(ResolvedType::Unknown);
                 }
                 let acc_ty = arg_types.first().cloned().unwrap_or(ResolvedType::Unknown);
+                self.check_fold_accumulator(&acc_ty, span);
                 self.validate_iterator_callback_return(
                     method,
                     arg_types.get(1).unwrap_or(&ResolvedType::Unknown),

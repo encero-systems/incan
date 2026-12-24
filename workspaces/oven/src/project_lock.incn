@@ -1,6 +1,7 @@
 """Resolve, compare and atomically publish the one oven.lock owned by a root project."""
 
 from std.fs import Path
+from project_files import admitted_lock_file
 from std.json import JsonValue
 from c_interop import parse_c_targets
 from cli_help import refused_option
@@ -58,7 +59,7 @@ from store_path_conversion import ClientStoreAdmission
 from target_selection import cross_target
 from rust_target import target_configuration
 from toolchain import Toolchain, load_toolchain, rust_compiler
-from unit import discovered_project
+from unit import command_project
 from unit_freshness import compiler_fingerprint
 from error_text import intake_result
 
@@ -230,11 +231,13 @@ pub def ensure_project_lock_with_admission(
         None => return Ok(None)
         Some(root) =>
             # 1. An edit to a source changes nothing a lock is resolved from.
+            # A lock whose name differs only by case is refused here, before a settled answer could skip the lock.
+            has_lock = admitted_lock_file(lock_path(root))?
             toolchain = load_toolchain()?
             identity = compiler_fingerprint(toolchain)?
             mut question = settled_question(toolchain, identity, profile, request, substitutes, locked)?
             mut lock = ""
-            if lock_path(root).is_file():
+            if has_lock:
                 lock = content_identity(lock_path(root))?
                 if standard_source_root(root)?:
                     question += "\ninstalled-standard-registry"
@@ -373,9 +376,7 @@ def remember_settled(root: Path, question: str, reader: ManifestReader, lock: st
 
 pub def root_project(path: Path) -> Result[Option[Path], str]:
     """Resolve only the command's root project; dependency roots are never consulted for their own locks."""
-    if path.is_dir() and path.joinpath("loaf.toml").is_file():
-        return Ok(Some(path.resolve().map_err((error) => f"cannot {error.message()}")?))
-    match discovered_project(path)?:
+    match command_project(path, report_retired=true)?:
         None => return Ok(None)
         Some(root) => return Ok(Some(root.resolve().map_err((error) => f"cannot {error.message()}")?))
 

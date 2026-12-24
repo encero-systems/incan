@@ -5,8 +5,11 @@ from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from driver_units_record import (
+    DRIVER_UNITS_RECORD, DriverQualification, DriverUnits, RetainedBinary, RetainedLibraryUnit,
+)
 from release_helpers import manifest_string, read_json
-from release_support import append_bytes, digest, tree_bytes, tree_digest, write_json
+from release_support import append_bytes, digest, tree_bytes, tree_digest
 from check_support import io_result, json_result, make_directory, read, required_text
 
 
@@ -19,21 +22,6 @@ pub model DriverEvidence:
     pub bytes: int
     pub manifest_member: str
     pub manifest_sha256: str
-
-    pub def receipt_reference(self) -> JsonValue:
-        """Name the retained diagnostic manifest by its release-relative path and content digest."""
-        return JsonValue.object(
-            {"manifest": JsonValue.string(self.manifest_member), "sha256": JsonValue.string(self.manifest_sha256)},
-        )
-
-pub model DriverQualification:
-    """The exact compiler, complete sysroot and selected SDK identities that qualify driver evidence."""
-
-    pub identity: str
-    pub compiler: str
-    pub sysroot: str
-    pub sdk: str
-
 
 pub def driver_qualification(compiler: Path, sysroot: Path, sdk_settings: Path) -> Result[DriverQualification, str]:
     """Identify the compiler executable, complete sysroot tree and selected SDK settings by content."""
@@ -84,12 +72,12 @@ pub def retain_driver_evidence(
     3. Retain the placed driver and linker scans and their selected producer identities when recorded.
     """
     qualification = driver_qualification(compiler, sysroot, sdk_settings)?
-    manifest_member = f"driver-units/{qualification.identity}/manifest.json"
+    manifest_member = f"driver-units/{qualification.identity}/{DRIVER_UNITS_RECORD}"
     manifest = output.joinpath(manifest_member)
     directory = manifest.parent()
     make_directory(directory)?
 
-    mut units: list[JsonValue] = []
+    mut units: list[RetainedLibraryUnit] = []
     for candidate in sorted([entry.0 for entry in io_result(target.iterdir())?]):
         source = Path(candidate)
         if source.is_dir() and source.joinpath("library.d").is_file():
@@ -99,14 +87,7 @@ pub def retain_driver_evidence(
 
     binary = retain_binary_evidence(executable, directory)?
     linker = retain_binary_evidence(companion, directory)?
-    write_json(
-        manifest,
-        JsonValue.object(
-            {"schema": JsonValue.string("incan.release-driver-units/1"), "qualification": qualification_json(
-                qualification,
-            ), "units": JsonValue.array(units), "binary": binary, "companion": linker},
-        ),
-    )?
+    DriverUnits(qualification=qualification, units=units, binary=binary, companion=linker).write(manifest)?
     bytes = tree_bytes(directory)?
     return Ok(
         DriverEvidence(
@@ -116,7 +97,7 @@ pub def retain_driver_evidence(
     )
 
 
-def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
+def retain_library_unit(source: Path, evidence: Path) -> Result[RetainedLibraryUnit, str]:
     """Copy one complete library scan and native proof, and retain its published native producer identity."""
     dependencies = source.joinpath("library.d")
     portable = source.joinpath("library.portable-inputs")
@@ -140,17 +121,15 @@ def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
     make_directory(destination)?
     _ = io_result(dependencies.copy(destination.joinpath("library.d"), true, true))?
     _ = io_result(portable.copy(destination.joinpath("library.portable-inputs"), true, true))?
-    return Ok(
-        JsonValue.object(
-            {"unit": JsonValue.string(name), "native_identity": JsonValue.string(native_identity), "published_identity": JsonValue.string(
-                published_identity,
-            ), "dependency_scan": JsonValue.string(f"{name}/library.d"), "portable_proof": JsonValue.string(
-                f"{name}/library.portable-inputs",
-            ), "dependency_sha256": JsonValue.string(digest(dependencies)?), "portable_sha256": JsonValue.string(
-                digest(portable)?,
-            )},
-        ),
-    )
+    return Ok(RetainedLibraryUnit(
+        unit=name,
+        native_identity=native_identity,
+        published_identity=published_identity,
+        dependency_scan=f"{name}/library.d",
+        portable_proof=f"{name}/library.portable-inputs",
+        dependency_sha256=digest(dependencies)?,
+        portable_sha256=digest(portable)?,
+    ))
 
 
 pub def verify_driver_binary(binary: Path) -> Result[None, str]:
@@ -160,17 +139,17 @@ pub def verify_driver_binary(binary: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, str]:
+def retain_binary_evidence(binary: Path, evidence: Path) -> Result[RetainedBinary, str]:
     """Retain the selected executable's scan and any governed compiler receipt."""
     scan = dependency_scan(binary)
     binary_digest = digest(binary)?
     scan_bytes = io_result(scan.read_bytes())?
     scan_digest = hexlify(sha256.digest(scan_bytes))
-    mut identity = JsonValue.null()
-    mut refusal = JsonValue.string("builder did not record a binary unit identity")
+    mut identity = ""
+    mut refusal = "builder did not record a binary unit identity"
     if let Some(selected) = driver_binary_unit(binary, scan, binary_digest, scan_digest)?:
-        identity = JsonValue.string(selected)
-        refusal = JsonValue.null()
+        identity = selected
+        refusal = ""
     destination = evidence.joinpath("binary")
     make_directory(destination)?
     scan_name = f"{binary.name()}.d"
@@ -181,18 +160,14 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, st
         sdk = binary.parent().joinpath(driver_sdk_receipt_name(binary.name()))
         if sdk.is_file():
             _ = io_result(sdk.copy(destination.joinpath(sdk.name()), true, true))?
-    return Ok(
-        JsonValue.object(
-            {
-                "unit": JsonValue.string(binary.name()),
-                "unit_identity": identity,
-                "identity_refusal": refusal,
-                "executable_sha256": JsonValue.string(binary_digest),
-                "dependency_scan": JsonValue.string(f"binary/{scan_name}"),
-                "dependency_sha256": JsonValue.string(scan_digest),
-            },
-        ),
-    )
+    return Ok(RetainedBinary(
+        unit=binary.name(),
+        unit_identity=identity,
+        identity_refusal=refusal,
+        executable_sha256=binary_digest,
+        dependency_scan=f"binary/{scan_name}",
+        dependency_sha256=scan_digest,
+    ))
 
 
 pub def driver_macro_receipt_name(binary: str) -> str:
@@ -247,17 +222,6 @@ def recorded_binary_unit(record: Path, expected_digest: str) -> Result[str, str]
     identity = required_text(document, "unit")?
     require_identity(identity, record)?
     return Ok(identity)
-
-
-def qualification_json(qualification: DriverQualification) -> JsonValue:
-    """Encode one path-independent driver evidence qualification."""
-    return JsonValue.object(
-        {"identity": JsonValue.string(qualification.identity), "compiler_sha256": JsonValue.string(
-            qualification.compiler,
-        ), "sysroot_tree_sha256": JsonValue.string(qualification.sysroot), "sdk_settings_sha256": JsonValue.string(
-            qualification.sdk,
-        )},
-    )
 
 
 def qualified_identity(compiler: str, sysroot: str, sdk: str) -> Result[str, str]:

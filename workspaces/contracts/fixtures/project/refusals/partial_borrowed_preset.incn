@@ -1,0 +1,19 @@
+# behavior: A local partial refuses a preset of a borrowed parameter and names the closure that lends the value instead
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   A partial cannot preset the borrowed parameter `value` of type 'Borrowed[Int]'
+#   Write a closure that passes the borrow instead, for example `() => read_partial_loan(value=value)`.
+#   --> <project>/src/main.incn:18:44
+
+
+def read_partial_loan(value: Borrowed[int]) -> int:
+    """Read an explicitly borrowed input."""
+    return int(value)
+
+
+def invoke_loan_partial(value: Borrowed[int]) -> int:
+    """A preset is held by the partial; a borrowed input has no preset layout."""
+    held = partial read_partial_loan(value=value)
+    return held()

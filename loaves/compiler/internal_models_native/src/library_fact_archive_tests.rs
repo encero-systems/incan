@@ -4,7 +4,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{CompilerRecord, INDEX_LENGTH_BYTES, RecordFamily, decode_directory, encode};
+use super::{CompilerRecord, INDEX_LENGTH_BYTES, PublishedFactSet, RecordFamily, decode_directory, encode};
 use crate::library_documentation::{LibraryDocumentation, encode_library_documentation};
 use crate::library_metadata::{LibraryMetadata, encode_library_metadata};
 use crate::shared_signature_extents::SIGNATURE_EXTENTS_FILE;
@@ -142,4 +142,134 @@ fn documentation_slots_follow_the_admitted_directory() -> Result<(), String> {
     assert_eq!(directory.documentation.get(&digest(b"repeat")), Some(&None));
     assert_eq!(directory.documentation.get(&digest(b"unrelated")), None);
     Ok(())
+}
+
+/// A fact set reopened by one process at the same file generation keeps its directory digest without hashing it;
+/// another path, a rewrite in place and a replacement are each hashed again.
+#[test]
+fn a_reopened_fact_set_hashes_its_directory_once_per_file_generation() -> Result<(), String> {
+    let root = std::env::temp_dir().join(format!("fact-directory-digests-{}", std::process::id()));
+    std::fs::create_dir_all(&root).map_err(|why| why.to_string())?;
+    let result = reopened_directories(&root);
+    std::fs::remove_dir_all(&root).map_err(|why| why.to_string())?;
+    result
+}
+
+/// Each case first records a digest that no hash gives, so a reopen that returns it shows that nothing was hashed.
+fn reopened_directories(root: &Path) -> Result<(), String> {
+    let manifest = root.join("first.incnlib");
+    let records = manifest.with_extension(super::FACT_SET_EXTENSION);
+    std::fs::write(&records, fact_set_bytes("first")?).map_err(|why| why.to_string())?;
+    let first = PublishedFactSet::open(&manifest)?.directory_digest;
+    let marker = "0".repeat(64);
+
+    // The same generation: the recorded digest is returned.
+    mark(&records, &marker)?;
+    assert_eq!(PublishedFactSet::open(&manifest)?.directory_digest, marker);
+
+    // Another path with the same bytes has a digest of its own.
+    let second = root.join("second.incnlib");
+    std::fs::copy(&records, second.with_extension(super::FACT_SET_EXTENSION)).map_err(|why| why.to_string())?;
+    assert_eq!(PublishedFactSet::open(&second)?.directory_digest, first);
+
+    // A rewrite in place is another generation.
+    mark(&records, &marker)?;
+    std::fs::write(&records, fact_set_bytes("rewritten")?).map_err(|why| why.to_string())?;
+    let rewritten = PublishedFactSet::open(&manifest)?.directory_digest;
+    assert!(rewritten != marker && rewritten != first);
+
+    // A replacement with the same bytes is another generation too.
+    mark(&records, &marker)?;
+    let staged = root.join("staged.incnrecords");
+    std::fs::copy(&records, &staged).map_err(|why| why.to_string())?;
+    std::fs::rename(&staged, &records).map_err(|why| why.to_string())?;
+    assert_eq!(PublishedFactSet::open(&manifest)?.directory_digest, rewritten);
+    Ok(())
+}
+
+/// Record `digest` for the fact set's current generation and directory offset, as a first open would.
+fn mark(records: &Path, digest: &str) -> Result<(), String> {
+    let bytes = std::fs::read(records).map_err(|why| why.to_string())?;
+    let end = bytes.len() - usize::try_from(INDEX_LENGTH_BYTES).map_err(|why| why.to_string())?;
+    let length = u64::from_le_bytes(bytes[end..].try_into().map_err(|_| "bad footer")?);
+    let start = u64::try_from(end).map_err(|why| why.to_string())? - length;
+    let file = std::fs::File::open(records).map_err(|why| why.to_string())?;
+    let stamp = super::directories::FileStamp::observe(&file).map_err(|why| why.to_string())?;
+    super::directories::record(records, stamp, start, digest);
+    Ok(())
+}
+
+/// One fact set holding a single metadata record named `name`.
+fn fact_set_bytes(name: &str) -> Result<Vec<u8>, String> {
+    let record = CompilerRecord {
+        family: RecordFamily::Metadata,
+        index: 0,
+        name: name.to_owned(),
+        value: encode_library_metadata(LibraryMetadata {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            incan_version: "test".to_owned(),
+            manifest_format: 1,
+            manifest_digest: "digest".to_owned(),
+            vocabulary: false,
+            provider_operations: false,
+            native_unions: false,
+            rust_paths: Default::default(),
+            rust_abi_cache_declared: false,
+            rust_abi_cache_digest: None,
+        })?,
+    };
+    Ok(encode(vec![record])?.0)
+}
+
+/// A Rust fact set's typed crate table passes the archive beside the fact-value supplements of its ordinal: every
+/// record the archive returns is the bytes written, so the table still leads with its description digest and reads
+/// back as the table.
+#[test]
+fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
+    use crate::library_fact_families::{REACHABLE_DECLARATION_ORDINAL, record_address};
+    use crate::rust_fact_sets::{
+        CRATE_TABLE_RECORD, RustCrateTable, RustSetCrate, encode_crate_table, published_rust_crates,
+        write_crate_table_fixture,
+    };
+
+    let root = std::env::temp_dir().join(format!("fact-crate-table-{}", std::process::id()));
+    std::fs::create_dir_all(&root).map_err(|why| why.to_string())?;
+    let table = RustCrateTable {
+        held: vec![RustSetCrate::new("facade", "000000000000000c")],
+        linked: vec![RustSetCrate::new("core", "0000000000000001")],
+    };
+    let result = (|| -> Result<(), String> {
+        let records = vec![
+            CompilerRecord {
+                family: RecordFamily::ContractMetadata,
+                index: REACHABLE_DECLARATION_ORDINAL,
+                name: CRATE_TABLE_RECORD.into(),
+                value: encode_crate_table(&table)?,
+            },
+            CompilerRecord {
+                family: RecordFamily::ContractMetadata,
+                index: REACHABLE_DECLARATION_ORDINAL,
+                name: "native-paths/4".into(),
+                value: crate::library_fact_values::encode(&["native", "binding"])?,
+            },
+        ];
+        let manifest = root.join("mixed.incnlib");
+        let (bytes, _) = encode(records.clone())?;
+        std::fs::write(manifest.with_extension(super::FACT_SET_EXTENSION), bytes).map_err(|why| why.to_string())?;
+        let mut set = PublishedFactSet::open(&manifest)?;
+        for record in &records {
+            let key = record_address(record.family, record.index, &record.name);
+            let read = set.read(&key).map_err(|why| why.to_string())?;
+            assert_eq!(read.as_deref(), Some(record.value.as_slice()), "{}", record.name);
+        }
+
+        let marker = root.join("table.incnlib");
+        let marker = marker.to_str().ok_or("temporary path is not text")?;
+        write_crate_table_fixture(marker, table.clone())?;
+        assert_eq!(published_rust_crates(marker)?, table);
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).map_err(|why| why.to_string())?;
+    result
 }

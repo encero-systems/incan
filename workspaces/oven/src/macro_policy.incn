@@ -35,14 +35,12 @@ model MacroSelection:
 
 pub def macro_authority(artifacts: list[str], project: Path) -> Result[MacroAuthority, str]:
     """Select authority from the organization and user configuration paths already owned by Oven."""
-    return read_macro_authority(user_config()?, organization_config(), artifacts, project)
+    return read_macro_authority(user_config()?, Some(organization_config()?), artifacts, project)
 
 
 pub def macro_cache_policy(project: Path) -> Result[tuple[list[str], bool], str]:
     """Bind early cache admission to the external policy before lowering can name the process's exact macro set."""
-    mut files = [user_config()?]
-    if let Some(organization) = organization_config():
-        files = [organization] + files
+    files = [organization_config()?, user_config()?]
     mut identities: list[str] = []
     mut relaxed = false
     for file in files:

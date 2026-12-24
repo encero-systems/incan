@@ -508,3 +508,96 @@ fn an_edited_generic_body_lowers_only_its_instances() -> TestResult<()> {
     );
     Ok(())
 }
+
+/// A callable that passes a registered Loaf function by name publishes its product like any other callable, so a build
+/// without stored headers restores it instead of lowering it again. A function whose inputs the callable type takes as
+/// they are is stored as the item itself; one whose published frame lends its input goes through a forwarding frame.
+#[test]
+fn a_callable_passing_a_loaf_function_by_name_is_published() -> TestResult<()> {
+    let direct = concat!(
+        "from std.primitives.crumb.scalar_cells import valid_integer_width\n\n",
+        "def apply(check: Callable[(int) -> bool], width: int) -> bool:\n    return check(width)\n\n",
+        "pub def shown(width: int) -> bool:\n    return apply(valid_integer_width, width)\n",
+    );
+    let lending = concat!(
+        "from std.primitives.hex import hexlify\n\n",
+        "def apply(encode: Callable[(bytes) -> str], data: bytes) -> str:\n    return encode(data)\n\n",
+        "pub def shown(data: bytes) -> str:\n    return apply(hexlify, data)\n",
+    );
+    for source in [direct, lending] {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path();
+        std::fs::create_dir_all(state.join("reports"))?;
+        let first = Build::declare_in(state, source, "library", check_linked_library(source)?, None)?;
+        assert_eq!(first.declared_from, ["Callable apply", "Callable shown"]);
+        first.claim_all()?;
+        assert_eq!(
+            published(state)?,
+            2,
+            "a callable passing a Loaf function by name was not published: {source}"
+        );
+        assert_eq!(retain_products(state)?, 2);
+        std::fs::remove_dir_all(state.join("reports"))?;
+        std::fs::create_dir_all(state.join("reports"))?;
+        let again = Build::declare_in(state, source, "library", check_linked_library(source)?, None)?;
+        assert!(again.declared_from.is_empty(), "{:?}", again.declared_from);
+        let (_, reads) = again.claim_all()?;
+        assert!(reads.is_empty(), "a published product lowered again: {reads:?}");
+    }
+    Ok(())
+}
+
+/// Check a library as its unit does before lowering: resolve the Loaf declarations its checked references name, settle
+/// its shared reads against their published frames, and register their compiled callables in the unit's module.
+///
+/// The plain fixture check stops at the unit's own bodies. A Loaf function passed by name then reaches lowering with
+/// neither a retained body nor a registered callable, and with an input access no published frame settled, which no
+/// unit gives it.
+fn check_linked_library(source: &str) -> TestResult<BodyIrModule> {
+    use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
+
+    let owner = vec!["lease".to_owned()];
+    let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let parsed = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let loaves = crate::adapter::fixture_prelude::selected()?;
+    let mut checker = incan_frontend::typechecker::TypeChecker::new();
+    checker.set_loaves(loaves.clone());
+    checker.set_current_module_path(Some(owner.clone()));
+    checker.set_current_package_identity(Some("proof".to_owned()));
+    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    let requested = incan_driver::body_ir::checked_package_roots(&[(owner.as_slice(), checker.type_info())], "proof");
+    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations(
+        &loaves,
+        &requested,
+        &std::collections::BTreeSet::new(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let dependencies = resolved.modules;
+    if dependencies.iter().any(|linked| !linked.bodies.is_empty()) {
+        return Err("a linked dependency body would need its own module in this fixture".into());
+    }
+    let providers = ProviderOperationCatalog::new();
+    let mut module = build_body_ir_module(
+        &parsed,
+        &owner,
+        checker.type_info(),
+        &BodyIrContext {
+            modules: ContextModules::new(&dependencies, &[]),
+            provider_operations: &providers,
+            registry_package: None,
+            library_package: Some("proof"),
+            include_inline_tests: false,
+            stored_callable_contracts: None,
+        },
+    );
+    module.string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
+        [&parsed],
+        &loaves,
+        &std::collections::BTreeSet::new(),
+    )
+    .ok_or("unsupported fixture string conversion contract identity")?;
+    for linked in dependencies {
+        module.loaf_callables.extend(linked.loaf_callables);
+    }
+    Ok(module)
+}

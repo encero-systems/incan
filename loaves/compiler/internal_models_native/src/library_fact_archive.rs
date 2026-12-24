@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -39,6 +39,12 @@ use transport::encode_transport;
 
 #[path = "library_fact_archive_receipt.rs"]
 mod receipt;
+
+#[path = "library_fact_archive_directories.rs"]
+mod directories;
+#[path = "library_fact_archive_source.rs"]
+mod source;
+use source::{RecordSource, read_directory, read_payload, read_range};
 
 pub use receipt::{FactSetReceipt, published_archive_semantic_facts};
 
@@ -229,6 +235,10 @@ struct SharedSchema {
     surface_roster: bool,
     shared_implementations: bool,
     contract: bool,
+    /// Whether the family holds the Rust fact sets' crate table, which `at` selects by its ordinal and name.
+    crate_table: bool,
+    /// A record stored as its own bytes: its payload is the whole record and its prefix is empty.
+    whole: bool,
 }
 
 /// Selected archive slots grouped by family and source spelling digest.
@@ -379,6 +389,8 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
                         surface_roster: true,
                         shared_implementations: false,
                         contract: other == RecordFamily::ContractMetadata && profile.typed_contract(),
+                        crate_table: other == RecordFamily::ContractMetadata,
+                        whole: false,
                     });
                 }
                 let (digest, selector) = library_fact_value_schema()?;
@@ -390,6 +402,8 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
                     surface_roster: true,
                     shared_implementations: false,
                     contract: false,
+                    crate_table: other == RecordFamily::ContractMetadata,
+                    whole: false,
                 });
             };
             (
@@ -407,6 +421,8 @@ fn shared_schema(family: RecordFamily, profile: DirectoryProfile) -> Result<Shar
         surface_roster: false,
         shared_implementations: family == RecordFamily::TraitImplementation && profile.shared_implementations(),
         contract: false,
+        crate_table: false,
+        whole: false,
     })
 }
 
@@ -463,8 +479,18 @@ pub fn surface_schema_roster() -> Result<&'static [u8], String> {
 }
 
 impl SharedSchema {
-    /// Preserve the independent schemas of native supplement records that predate the authored contract model.
-    fn at(self, ordinal: u64) -> Result<Self, String> {
+    /// Preserve the independent schemas of native supplement records that predate the authored contract model, and
+    /// store the Rust fact sets' crate table, a typed model that leads with its own description digest, whole.
+    fn at(self, ordinal: u64, name: &[u8; 32]) -> Result<Self, String> {
+        if self.crate_table
+            && ordinal == REACHABLE_DECLARATION_ORDINAL as u64
+            && name == crate::rust_fact_sets::crate_table_name()
+        {
+            return Ok(Self {
+                whole: true,
+                ..Self::default()
+            });
+        }
         if !self.contract || ordinal == 0 {
             return Ok(self);
         }
@@ -515,6 +541,9 @@ impl SharedSchema {
 
     /// Omit the external hash and repeated Crumb reference envelope only when the original header matches exactly.
     fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
+        if self.whole {
+            return Some(bytes);
+        }
         let framed = if self.external_hash {
             bytes.strip_prefix(self.digest)?
         } else {
@@ -535,6 +564,9 @@ impl SharedSchema {
 
     /// Rebuild the exact original outer hash and one-description Crumb reference header in a bounded stack buffer.
     fn prefix(self, payload_len: u64, buffer: &mut [u8; MAX_PREFIX]) -> Option<&[u8]> {
+        if self.whole {
+            return buffer.get(..0);
+        }
         let size = payload_len.checked_add(u64::try_from(self.description_len()).ok()?)?;
         let mut cursor = io::Cursor::new(buffer.as_mut_slice());
         if self.external_hash {
@@ -583,7 +615,7 @@ pub fn split_address(key: &str) -> Result<(&str, u64, [u8; 32]), String> {
 /// One selected immutable Loaf publication with its ordered record addresses.
 #[derive(Debug)]
 pub struct PublishedFactSet {
-    file: File,
+    file: RecordSource,
     entries: Vec<PublishedEntry>,
     documentation: DocumentationSlots,
     identities: Vec<String>,
@@ -727,25 +759,50 @@ impl PublishedFactSet {
         Self::open_directory(manifest, None).map(|(set, _, _)| set)
     }
 
+    /// Admit a publication held in memory: `records` are its fact set and `receipt` the receipt that names it. The set
+    /// is verified as a published file is, against the same receipt; `label` names it in errors only.
+    pub fn open_in_memory(label: &Path, records: Vec<u8>, receipt: &FactSetReceipt) -> Result<Self, String> {
+        let size = records.len() as u64;
+        let mut source = RecordSource::Memory(io::Cursor::new(records));
+        let (start, bytes, footer) = read_directory(&mut source, size, label)?;
+        let directory_digest = format!("{:x}", Sha256::digest(&bytes));
+        let (set, _, _) = Self::admit(source, label, start, bytes, footer, directory_digest, Some(receipt))?;
+        receipt.require_directory(label, &set)?;
+        Ok(set)
+    }
+
     /// Read and validate the bounded directory tail once so export can include those same bytes in its transport hash.
     fn open_directory(manifest: &Path, receipt: Option<&FactSetReceipt>) -> Result<(Self, Vec<u8>, [u8; 8]), String> {
         let path = manifest.with_extension(FACT_SET_EXTENSION);
         let read = |source: io::Error| invalid(&path, &source.to_string());
         let mut file = File::open(&path).map_err(read)?;
+        let before = directories::FileStamp::observe(&file).map_err(read)?;
         let size = file.metadata().map_err(read)?.len();
-        let end = size
-            .checked_sub(INDEX_LENGTH_BYTES)
-            .ok_or_else(|| invalid(&path, "missing index"))?;
-        file.seek(SeekFrom::Start(end)).map_err(read)?;
-        let mut footer = [0; 8];
-        file.read_exact(&mut footer).map_err(read)?;
-        let length = u64::from_le_bytes(footer);
-        let start = end
-            .checked_sub(length)
-            .filter(|_| length <= MAX_INDEX_BYTES)
-            .ok_or_else(|| invalid(&path, "invalid index extent"))?;
-        let bytes = read_range(&mut file, start, length, &[]).map_err(read)?;
-        let directory_digest = format!("{:x}", Sha256::digest(&bytes));
+        let (start, bytes, footer) = read_directory(&mut file, size, &path)?;
+        let after = directories::FileStamp::observe(&file).map_err(read)?;
+        let directory_digest = directories::directory_digest(&path, before, after, start, &bytes);
+        Self::admit(
+            RecordSource::File(file),
+            &path,
+            start,
+            bytes,
+            footer,
+            directory_digest,
+            receipt,
+        )
+    }
+
+    /// Decode a directory read from `source` and keep the source for the reads it selects.
+    fn admit(
+        file: RecordSource,
+        path: &Path,
+        start: u64,
+        bytes: Vec<u8>,
+        footer: [u8; 8],
+        directory_digest: String,
+        receipt: Option<&FactSetReceipt>,
+    ) -> Result<(Self, Vec<u8>, [u8; 8]), String> {
+        let length = bytes.len() as u64;
         let Directory {
             entries,
             documentation,
@@ -754,10 +811,10 @@ impl PublishedFactSet {
         } = decode_directory(
             &bytes,
             start,
-            &path,
+            path,
             receipt.map(|receipt| receipt.signature_atlas.as_str()),
         )
-        .map_err(|error| invalid(&path, &error))?;
+        .map_err(|error| invalid(path, &error))?;
         let set = Self {
             file,
             entries,
@@ -863,7 +920,7 @@ impl PublishedFactSet {
 
 impl PublishedEntry {
     /// Match the exact fetched bytes against the admitted directory before any reader interprets the value.
-    fn read(&self, file: &mut File, identities: &[String], signatures: &SignatureCells) -> io::Result<Vec<u8>> {
+    fn read(&self, file: &mut RecordSource, identities: &[String], signatures: &SignatureCells) -> io::Result<Vec<u8>> {
         self.decode(identities, signatures, |prefix| {
             read_range(file, self.start, self.length, prefix)
         })
@@ -1044,7 +1101,7 @@ fn decode_directory(bytes: &[u8], end: u64, archive: &Path, locator: Option<&str
         checked.push(PublishedEntry {
             key,
             digest,
-            schema: schemas[slot].at(index)?,
+            schema: schemas[slot].at(index, &name)?,
             start,
             length,
         });
@@ -1109,24 +1166,6 @@ fn read_schemas<'a>(
         data = remaining;
     }
     Ok((schemas, data))
-}
-
-/// Read a validated byte range, placing it directly after its shared prefix in the logical row's buffer.
-fn read_range(file: &mut File, start: u64, length: u64, prefix: &[u8]) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(start))?;
-    read_payload(file, length, prefix)
-}
-
-/// Read the next physical payload, preserving any reconstructed prefix outside the transport bytes.
-fn read_payload(file: &mut File, length: u64, prefix: &[u8]) -> io::Result<Vec<u8>> {
-    let length = usize::try_from(length).map_err(io::Error::other)?;
-    let length = length
-        .checked_add(prefix.len())
-        .ok_or_else(|| io::Error::other("record size overflow"))?;
-    let mut bytes = vec![0; length];
-    bytes[..prefix.len()].copy_from_slice(prefix);
-    file.read_exact(&mut bytes[prefix.len()..])?;
-    Ok(bytes)
 }
 
 /// Represent lengths independently of the compiling host's pointer width.

@@ -6,9 +6,8 @@ use super::{
     CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, ClassDecl, ClassInfo, DefaultPathContext, EnumDecl,
     FunctionDecl, FunctionInfo, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo, ResolvedType, SemanticSourceTargetKind,
     Span, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeAliasDecl, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam,
-    VariableInfo, canonicalize_library_declaration_module_path, checked_param_default, map_fields,
-    map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, sorted_vec,
-    substitute_resolved_type, type_param_subst_map,
+    VariableInfo, checked_param_default, map_fields, map_method_overloads_with_defaults, map_methods_with_defaults,
+    map_public_properties, sorted_vec, substitute_resolved_type, type_param_subst_map,
 };
 
 /// Build checked export metadata for a function or callable-valued decorated function binding.
@@ -433,12 +432,6 @@ pub(super) fn checked_trait_adoption_closure(
 
     for adoption in adoptions {
         let mut direct = map_type_bound_infos(std::slice::from_ref(adoption));
-        if let Some(bound) = direct.first_mut() {
-            bound.module_path = bound
-                .module_path
-                .take()
-                .map(|path| canonicalize_library_declaration_module_path(&path));
-        }
         let Some(trait_info) = checker.lookup_trait_adoption_info(adoption) else {
             checked.extend(direct);
             continue;
@@ -460,9 +453,7 @@ pub(super) fn checked_trait_adoption_closure(
         for (name, type_args) in checker.semantic_supertrait_closure(&adoption.name) {
             let source_name = checker.trait_bound_source_name(&name);
             let implied = CheckedTypeBound {
-                module_path: checker
-                    .trait_bound_module_path(&name)
-                    .map(|path| canonicalize_library_declaration_module_path(&path)),
+                module_path: checker.trait_bound_module_path(&name),
                 source_name,
                 type_args: type_args
                     .iter()

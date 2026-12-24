@@ -28,6 +28,9 @@ from release_support import (
 
 pub const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
 pub const SEED_TOOL_SOURCE: str = "seed-tool-source"
+# The census's own Bakery. The seed's Oven bakes the runner and every case into it, not into the caller's seed home,
+# and the release retires it with the census scratch once the census has joined.
+pub const REFERENCE_BAKERY: str = "reference-bakery"
 
 
 pub model ReferenceWorker:
@@ -57,6 +60,7 @@ pub def finish_seed[T](run: ReleaseRun, worker: Option[ReferenceWorker], outcome
     """
     mut residents = ReleaseResidents.build(run.seed_oven, run.seed_home)
     scratch = run.paths.output.joinpath("reference-contracts-scratch")
+    bakery = reference_bakery(run.paths.output)
     residents.scratch = Some(scratch)
     # 1. The reference census is the only seed-home client that could still submit work.
     result: Result[tuple[T, Option[BaselineReport]], str] = match (worker, outcome):
@@ -64,14 +68,27 @@ pub def finish_seed[T](run: ReleaseRun, worker: Option[ReferenceWorker], outcome
         (Some(child), Err(message)) => Err(cancelled_reference(child.child, message))
         (None, Ok(value)) => Ok((value, None))
         (None, Err(message)) => Err(message)
-    # 2. A successful handoff requires both the census and retirement.
+    # 2. A successful handoff requires both the census and retirement. The census's engines serve its own Bakery.
+    mut census_bakeries: list[Path] = []
+    if bakery.is_dir():
+        census_bakeries.append(bakery)
     retirement = run.trace.begin("seed-resident-retirement")?
-    stopped = run.trace.finish_result(retirement, residents.retire())
+    stopped = run.trace.finish_result(retirement, residents.retire(census_bakeries))
+    # 3. Nothing reads the census Bakery or scratch after the join, refused or not; the comparison reads the log.
+    mut reclaimed: Result[None, str] = Ok(None)
+    if stopped.is_ok():
+        cleanup = run.trace.begin("reference-scratch")?
+        reclaimed = run.trace.finish_result(
+            cleanup, reclaim_release_scratch(run.paths.output, "reference-scratch", [scratch, bakery]),
+        )
     finished = traced_result(result, stopped)?
-    # 3. The later comparison reads the census log at the output root.
-    cleanup = run.trace.begin("reference-scratch")?
-    run.trace.finish_result(cleanup, reclaim_release_scratch(run.paths.output, "reference-scratch", [scratch]))?
+    reclaimed?
     return Ok(finished)
+
+
+pub def reference_bakery(output: Path) -> Path:
+    """The release-owned Bakery of the seed census, retired once the census has joined."""
+    return output.joinpath(REFERENCE_BAKERY)
 
 
 def joined_reference[T](run: ReleaseRun, worker: ReferenceWorker, value: T) -> Result[tuple[T, Option[BaselineReport]], str]:
@@ -98,6 +115,9 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
     entry = io_result(census_entry(reference_cache(run), inputs).absolute())?
     write(run.paths.output.joinpath("reference-timings.tsv"), "")?
     executable = current_exe().map_err((error) => f"cannot locate the seed-built release command: {error}")?
+    # The census bakes into a Bakery the release owns and retires, never into the caller's seed home.
+    mut census_environment = environment.clone()
+    census_environment["INCAN_BAKERY"] = reference_bakery(run.paths.output).0
     mut worker = release_step(
         run,
         "reference-worker",
@@ -113,7 +133,7 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
             run.options.verified_bundle == "",
         ),
         run.paths.source,
-        environment,
+        census_environment,
         20,
     )
     worker.link_trace_child = true

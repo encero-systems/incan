@@ -1,0 +1,22 @@
+# behavior: A union whose members all hash, a decimal among them, is a set element and a dict key, and equal values hold one place
+# expect-stdout:
+#   2
+#   3
+#   2
+#   7
+
+def main() -> None:
+    first: int | str = 1
+    second: int | str = "a"
+    items: set[int | str] = {first, second, first}
+    println(len(items))
+    mut table: dict[int | str, int] = {}
+    table[second] = 3
+    println(table["a"])
+    whole: int | decimal[5, 2] = 2
+    price: int | decimal[5, 2] = 19.99d
+    amounts: set[int | decimal[5, 2]] = {whole, price, price}
+    println(len(amounts))
+    mut counts: dict[int | decimal[5, 2], int] = {}
+    counts[price] = 7
+    println(counts[price])

@@ -1,0 +1,114 @@
+"""
+Which loader entries of an installed ELF or Mach-O file keep the installation relocatable.
+
+An entry passes when it names:
+
+- a library by name alone (`DT_NEEDED`, `DT_SONAME`), which the loader looks up in the search paths;
+- an absolute path in the system's own libraries, which every host of the format has;
+- `@rpath/NAME`, which the loader resolves through the search paths, each of which is checked on its own;
+- a path relative to the file itself (`$ORIGIN`, `@loader_path`, and `@executable_path` in a main executable) that
+  stays inside the installation.
+
+Any other absolute path is a folder of the build host or of no host at all. Any other relative path resolves from the
+working directory, or, for `@executable_path` in a library, from whichever program loads it.
+"""
+
+from relocation_load_entries import BinaryFormat, LoadEntries, LoadEntry, LoadEntryKind
+
+# The system's own library folders for each format: what a host provides, not what a build leaves behind.
+const MACH_O_SYSTEM_FOLDERS: FrozenList[str] = ["/usr/lib/", "/System/Library/"]
+const ELF_SYSTEM_FOLDERS: FrozenList[str] = [
+    "/lib/",
+    "/lib32/",
+    "/lib64/",
+    "/libx32/",
+    "/usr/lib/",
+    "/usr/lib32/",
+    "/usr/lib64/",
+    "/usr/libx32/",
+]
+
+
+pub def entry_refusals(file: str, entries: LoadEntries) -> list[str]:
+    """One refusal per entry of the file at `file` (relative to the installation) that ties it to a host folder."""
+    folder = file.split("/")[:-1]
+    mut refusals: list[str] = []
+    for entry in entries.entries:
+        for value in entry_paths(entry):
+            match path_refusal(entry.kind, value, folder, entries):
+                Some(reason) => refusals.append(f"{file}: {entry.kind.value()} {value} {reason}")
+                None => pass
+    return refusals
+
+
+def entry_paths(entry: LoadEntry) -> list[str]:
+    """The paths one entry names: search paths are lists, and the loader environment holds `NAME=LIST`."""
+    match entry.kind:
+        LoadEntryKind.ElfRpath => return entry.value.split(":")
+        LoadEntryKind.Runpath => return entry.value.split(":")
+        LoadEntryKind.DyldEnvironment =>
+            parts = entry.value.split("=")
+            if len(parts) < 2:
+                return [entry.value]
+            return "=".join(parts[1:]).split(":")
+        _ => return [entry.value]
+
+
+def path_refusal(kind: LoadEntryKind, value: str, folder: list[str], entries: LoadEntries) -> Option[str]:
+    """Why one path of an entry ties the file to a host folder, or `None` when it keeps the file relocatable."""
+    if value.startswith("/"):
+        if system_folder(value, entries.format):
+            return None
+        return Some("names an absolute path outside the system's libraries")
+    if entries.format == BinaryFormat.Elf:
+        return elf_relative_refusal(kind, value, folder)
+    return mach_o_relative_refusal(value, folder, entries.executable)
+
+
+def elf_relative_refusal(kind: LoadEntryKind, value: str, folder: list[str]) -> Option[str]:
+    """ELF: a bare library name passes, `$ORIGIN` resolves from the file, anything else from the working folder."""
+    if (kind == LoadEntryKind.Needed or kind == LoadEntryKind.Soname) and "/" not in value:
+        return None
+    for origin in ["$ORIGIN", "${ORIGIN}"]:
+        if value == origin or value.startswith(origin + "/"):
+            return inside(folder, value[len(origin):])
+    return Some("resolves from the working folder")
+
+
+def mach_o_relative_refusal(value: str, folder: list[str], executable: bool) -> Option[str]:
+    """Mach-O: `@rpath` defers to the search paths, `@loader_path` resolves from the file, the rest does not move."""
+    if value.startswith("@rpath/"):
+        return inside([], value[len("@rpath"):])
+    if value == "@loader_path" or value.startswith("@loader_path/"):
+        return inside(folder, value[len("@loader_path"):])
+    if value == "@executable_path" or value.startswith("@executable_path/"):
+        if not executable:
+            return Some("resolves from whichever program loads this library")
+        return inside(folder, value[len("@executable_path"):])
+    return Some("resolves from the working folder")
+
+
+def inside(folder: list[str], rest: str) -> Option[str]:
+    """`None` when `rest`, read from `folder`, stays inside the installation; why not otherwise."""
+    mut parts = folder.clone()
+    for part in rest.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            if len(parts) == 0:
+                return Some("leaves the installation")
+            parts = parts[:-1]
+        else:
+            parts.append(part)
+    return None
+
+
+def system_folder(path: str, format: BinaryFormat) -> bool:
+    """Whether an absolute path lies in the system's own libraries of the file's format."""
+    folders = match format:
+        BinaryFormat.MachO => MACH_O_SYSTEM_FOLDERS
+        BinaryFormat.Elf => ELF_SYSTEM_FOLDERS
+    for prefix in folders:
+        if path.startswith(prefix):
+            return true
+    return false

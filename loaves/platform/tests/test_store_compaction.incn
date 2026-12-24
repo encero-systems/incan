@@ -46,18 +46,64 @@ pub def test_compaction_cuts_segments_by_working_bytes() -> Result[None, str]:
 
 
 pub def test_collection_measures_the_live_bytes_of_retained_segments() -> Result[None, str]:
-    """Collection reports each retained segment's file bytes and the frame bytes current views still reach in it."""
+    """
+    Collection reports each retained segment's file bytes and the frame bytes current views still reach in it, and
+    leaves a segment in place while its dead frames stay under half its live ones.
+    """
     scratch = io_result(TemporaryDirectory.try_new())?
     store = disk_root(scratch.path().0)
     large = "".join(list.repeat("x", 4096)).encode("utf-8")
-    _ = store_result(commit(put(put(begin(store_result(snapshot(store))?), "a", large), "b", large)))?
+    mut writing = begin(store_result(snapshot(store))?)
+    for key in ["a", "b", "d", "e"]:
+        writing = put(writing, key, large)
+    _ = store_result(commit(writing))?
     _ = store_result(commit(put(begin(store_result(snapshot(store))?), "c", b"z")))?
     first = store_result(collect_layouts(store))?
     _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "a")))?
     second = store_result(collect_layouts(store))?
     # Only each segment's fixed header is outside its frames and their directory rows.
     assert first.live_segment_bytes > 8192 and first.segment_bytes - first.live_segment_bytes < 64
-    # The deleted frame stays in the segment the other frame keeps, so only its bytes become dead.
+    # The deleted frame stays in the segment the other three keep, so only its bytes become dead.
     dead = second.segment_bytes - second.live_segment_bytes
-    assert dead >= 4096 and second.live_segment_bytes > 4096, "the deleted frame was not counted as dead"
+    assert dead >= 4096 and second.live_segment_bytes > 12288, "the deleted frame was not counted as dead"
+    assert second.relocated_frames == 0, f"a segment a quarter dead had {second.relocated_frames} frames moved"
+    return Ok(None)
+
+
+pub def test_collection_moves_the_live_frames_out_of_a_mostly_dead_segment() -> Result[None, str]:
+    """
+    A segment whose dead frames reach half its live ones has its live frames moved to a new segment by the
+    collection's repack, and that collection's sweep removes it; a fully live segment keeps its place, every value
+    reads back as written, and the next collection of the unchanged store moves nothing.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    mut writing = begin(store_result(snapshot(store))?)
+    for key in ["a", "b", "c", "d"]:
+        writing = put(writing, key, large)
+    _ = store_result(commit(writing))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "e", large)))?
+    mut deleting = begin(store_result(snapshot(store))?)
+    for key in ["a", "b", "c"]:
+        deleting = delete(deleting, key)
+    _ = store_result(commit(deleting))?
+
+    first = store_result(collect_layouts(store))?
+    observed = (
+        f"moved {first.relocated_frames} frames into {first.relocated_segments} segments; segments hold "
+        + f"{first.segment_bytes} bytes, {first.live_segment_bytes} live"
+    )
+    assert first.relocated_frames == 1 and first.relocated_segments == 1, observed
+    assert first.relocated_segment_bytes < 4096 + 256, observed
+    # Only each segment's fixed header is outside its frames and their directory rows.
+    assert first.segment_bytes - first.live_segment_bytes < 64, observed
+    current = store_result(snapshot(store))?
+    for key in ["a", "b", "c"]:
+        assert store_result(get(current, key))? == None, f"{key} came back after its removal"
+    for key in ["d", "e"]:
+        assert store_result(get(current, key))? == Some(large), f"{key} was lost when its segment was relocated"
+
+    second = store_result(collect_layouts(store))?
+    assert second.relocated_frames == 0 and second.files == 0, f"the next collection moved {second.relocated_frames}"
     return Ok(None)

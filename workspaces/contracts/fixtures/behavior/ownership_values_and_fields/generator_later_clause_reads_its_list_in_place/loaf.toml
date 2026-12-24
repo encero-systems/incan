@@ -1,0 +1,9 @@
+[project]
+name = "generator_later_clause_reads_its_list_in_place"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+clone_counter = { loaf = "clone_counter", path = "../../../.shared/clone_counter" }

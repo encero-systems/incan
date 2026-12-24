@@ -1,0 +1,261 @@
+"""A warm test run after a library edit: which test modules a stored check serves, and which are checked again."""
+
+from rust::std::fs import remove_dir_all
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from pub::internal_models.executable_scope import executable_scope_key
+from pub::internal_models.records import encode_record_key
+from compiler_executable_scopes import ExecutableScopeInputs, ExecutableScopePayload
+from files import make_directory, write
+from keyed_test_scopes import stage_keyed_scopes
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+
+const LIBRARY: str = "[project]\nname = \"cells\"\nversion = \"1.0.0\"\n"
+const PROGRAM: str = "[project]\nname = \"cells\"\nversion = \"1.0.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+
+const PLAIN_TEST: str = """from helpers import lookup
+
+
+def test_lookup() -> None:
+    assert lookup([1, 2], 1) == 2
+"""
+
+const SCOPED_HELPERS: str = """\"\"\"Helpers.\"\"\"
+
+
+pub model Cell:
+    pub value: int
+
+
+pub def read(cell: Cell) -> int:
+    return cell.value
+"""
+
+const SCOPED_MIDDLE: str = """from helpers import Cell, read
+
+
+pub model Box:
+    pub cell: Cell
+
+
+pub def open(box: Box) -> int:
+    return read(box.cell)
+"""
+
+const SCOPED_MAIN: str = """from mid import Box, open
+from helpers import Cell
+
+
+def main() -> None:
+    println(str(open(Box(cell=Cell(value=1)))))
+"""
+
+const SCOPED_TEST: str = """from mid import Box, open
+from helpers import Cell
+
+
+def test_open() -> Result[None, str]:
+    if open(Box(cell=Cell(value=2))) != 2:
+        return Err("open")
+    return Ok(None)
+"""
+
+const GENERIC_TEST: str = """from helpers import pick
+
+
+def test_pick() -> Result[None, str]:
+    if pick(5) != 1:
+        return Err("pick returned another value")
+    return Ok(None)
+"""
+
+
+model Steps:
+    """One project, the test command, and the `src/helpers.incn` text of each run with its expected test checks."""
+
+    pub manifest: str
+    pub sources: list[tuple[str, str]]
+    pub command: list[str]
+    pub libraries: list[str]
+    pub expected: list[int]
+    # Whether the keyed scope values are collected after the runs, once with the project and twice without it.
+    pub collect: bool = false
+    # Whether each run's tests pass; every run passes when this is empty.
+    pub passes: list[bool] = []
+
+
+pub def test_a_test_module_is_served_its_stored_check_across_plain_library_edits() -> Result[None, str]:
+    """
+    The test module calls `helpers.lookup` and names no type of its own. Three edits follow a cold `oven test`, each in
+    the same Bakery: a body that changes the extent of `lookup`, one that keeps it, and a comment line inside the body.
+    The library's interface stays the same, so each warm run passes with the test module's stored check: it is checked
+    once, on the cold run, and never again.
+    """
+    header = "\"\"\"Helpers.\"\"\"\n\n\npub def lookup(values: list[int], index: int) -> int:\n"
+    bodies = [
+        "    return values[index]\n",
+        "    return values[index + 0]\n",
+        "    return values[index - 0]\n",
+        "    # the same element\n    return values[index - 0]\n",
+    ]
+    return run_steps(Steps(
+        manifest=LIBRARY,
+        sources=[("tests/test_cells.incn", PLAIN_TEST)],
+        command=["test"],
+        libraries=[f"{header}{body}" for body in bodies],
+        expected=[1, 0, 0, 0],
+    ))
+
+
+pub def test_a_scoped_test_module_is_served_its_stored_check_after_a_library_edit() -> Result[None, str]:
+    """
+    `src/test_cells.incn` builds a `Box` of a `Cell` through `mid`, which reads `helpers`, so its stored check names
+    executable scopes and body items. After a comment line is appended to `helpers`, the test module is served by its
+    key alone, with a snapshot of the scope view its values were staged in: it is not checked again, and the run
+    passes; it is not refused.
+    """
+    return run_steps(scoped_steps([1, 0], collect=false))
+
+
+pub def test_keyed_test_scope_values_leave_with_the_namespaces_that_name_them() -> Result[None, str]:
+    """
+    The scope values a keyed test namespace staged stay while its project does. Once the project is gone, the first
+    collection removes them all and the second finds nothing left to keep or remove.
+    """
+    return run_steps(scoped_steps([1], collect=true))
+
+
+pub def test_a_body_edit_of_a_library_generic_is_observed_by_a_warm_test_run() -> Result[None, str]:
+    """
+    `src/test_cells.incn` calls the library generic `helpers.pick`, whose instance the test module's compile makes from
+    the library's body. A cold run passes; then only the value `pick` returns changes, and the warm run must observe it:
+    the test fails, and is not served a stored check made from the old body. What keys this: the library's published
+    declaration record of an observable body, a generic's, carries that body's digest (`authored_record` in the
+    frontend's `library_manifest/compiler_records.rs`), and the semantic facts digest the namespace key names covers
+    that record, so the edit checks the test module again.
+    """
+    header = "\"\"\"Helpers.\"\"\"\n\n\npub def pick[T](value: T) -> int:\n"
+    return run_steps(Steps(
+        manifest=PROGRAM,
+        sources=[("src/main.incn", "def main() -> None:\n    pass\n"), ("src/test_cells.incn", GENERIC_TEST)],
+        command=["test", "src/test_cells.incn"],
+        libraries=[f"{header}    return 1\n", f"{header}    return 2\n"],
+        expected=[1, 1],
+        passes=[true, false],
+    ))
+
+
+pub def test_a_scope_value_the_view_holds_is_not_staged_again() -> Result[None, str]:
+    """Staging the same namespaces twice writes their one value once: the second stage finds it in the view."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    digest = "".join(list.repeat("a", 64))
+    key = executable_scope_key("origin", "src/test_cells.incn", digest)?
+    address = encode_record_key(key)?
+    scopes = ExecutableScopeInputs(
+        namespaces={"src/test_cells.incn": [key]},
+        values={address: ExecutableScopePayload(digest=digest, value=b"scope")},
+    )
+    modules = ["src/test_cells.incn"]
+    first = stage_keyed_scopes(store, "origin", modules, scopes)?
+    second = stage_keyed_scopes(store, "origin", modules, scopes)?
+    assert first == 1 and second == 0, f"staged {first} values, then {second} of the same namespaces"
+    return Ok(None)
+
+
+def scoped_steps(expected: list[int], collect: bool) -> Steps:
+    """The scoped project, tested once per expected count, the second time after a comment line in `helpers`."""
+    library = SCOPED_HELPERS
+    return Steps(
+        manifest=PROGRAM,
+        sources=[("src/mid.incn", SCOPED_MIDDLE), ("src/main.incn", SCOPED_MAIN), ("src/test_cells.incn", SCOPED_TEST)],
+        command=["test", "src/test_cells.incn"],
+        libraries=[library, f"{library}# a comment after the last declaration\n"][:len(expected)],
+        expected=expected,
+        collect=collect,
+    )
+
+
+def run_steps(steps: Steps) -> Result[None, str]:
+    """Run the test command once per library text in one Bakery; count the checks of the test module on each run."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("cells")
+    store = scratch.path().joinpath("bakery")
+    observations = scratch.path().joinpath("observations")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("tests"))?
+    make_directory(observations)?
+    write(root.joinpath("loaf.toml"), steps.manifest)?
+    for path, text in steps.sources:
+        write(root.joinpath(path), text)?
+    mut outcome = run_libraries(binary, root, store, observations, steps)
+    stopped = stop_example_engine(binary, store)
+    if outcome.is_ok() and steps.collect:
+        outcome = collect_after_the_project(root, store)
+    outcome?
+    return stopped
+
+
+def run_libraries(binary: str, root: Path, store: Path, observations: Path, steps: Steps) -> Result[None, str]:
+    """Write each library text, test, and compare the test module's new checks with the expected count."""
+    mut before = 0
+    for step, library in enumerate(steps.libraries):
+        write(root.joinpath("src/helpers.incn"), library)?
+        ran = Command.new(binary).args(steps.command).current_dir(root.0).env("INCAN_BAKERY", store.0)
+            .env("INCAN_ENGINE_TRACE", observations.0).output().map_err((error) => str(error))?
+        stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
+        stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+        assert "refused" not in stdout + stderr, f"run {step} was refused: {stdout}{stderr}"
+        if len(steps.passes) == 0 or steps.passes[step]:
+            assert ran.status.success(), f"run {step}: {stdout}{stderr}"
+        else:
+            assert not ran.status.success(), f"run {step} passed with the old library body: {stdout}{stderr}"
+        after = checks_of_the_test_module(observations)?
+        checked = after - before
+        wanted = steps.expected[step]
+        assert checked == wanted, f"run {step} checked the test module {checked} times, not {wanted}"
+        before = after
+    return Ok(None)
+
+
+def checks_of_the_test_module(observations: Path) -> Result[int, str]:
+    """How many times the traced compilers have checked the test module `test_cells.incn`."""
+    mut count = 0
+    for entry in observations.iterdir().map_err((error) => error.message())?:
+        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        for line in text.split("\n"):
+            if "\"kind\":\"begin\"" in line and "\"function\":\"incan_driver::typecheck_module\"" in line:
+                if "test_cells.incn\"" in line:
+                    count += 1
+    return Ok(count)
+
+
+def collect_after_the_project(root: Path, store: Path) -> Result[None, str]:
+    """Collect once with the project, then twice after it is removed; count the keyed scope values each time."""
+    kept, removed = collected_scopes(root.parent(), store)?
+    assert kept > 0 and removed == 0, f"collection with the project kept {kept} scope values and removed {removed}"
+    remove_dir_all(root.0).map_err((error) => f"cannot remove {root.0}: {error}")?
+    kept, removed = collected_scopes(root.parent(), store)?
+    assert kept == 0 and removed > 0, f"collection without the project kept {kept} scope values and removed {removed}"
+    kept, removed = collected_scopes(root.parent(), store)?
+    assert kept == 0 and removed == 0, f"a second collection kept {kept} scope values and removed {removed}"
+    return Ok(None)
+
+
+def collected_scopes(directory: Path, store: Path) -> Result[tuple[int, int], str]:
+    """Run `oven bakery gc` on the store and read the keyed scope values it kept and removed."""
+    collector = f"{get_or("INCAN_HOME", "")}/bin/oven"
+    ran = Command.new(collector).args(["bakery", "gc", "--keep-days", "0"]).current_dir(directory.0)
+        .env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+    stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
+    stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+    assert ran.status.success(), f"bakery gc: {stdout}{stderr}"
+    for line in stdout.split("\n"):
+        if line.startswith("kept ") and " keyed test scope values and removed " in line:
+            words = line.split(" ")
+            return Ok((int(words[1]), int(words[len(words) - 1])))
+    return Err(f"bakery gc reported no keyed test scope values: {stdout}")

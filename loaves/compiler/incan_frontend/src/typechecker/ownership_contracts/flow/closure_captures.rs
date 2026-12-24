@@ -47,8 +47,10 @@ pub(super) fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
 
         for (capture, id) in &closure.loans {
             let loan = graph.loans.get(id.0).ok_or(InvalidGraph("closure loan is unknown"))?;
-            let Root::Binding(root) = &loan.source.root else {
-                return Err(InvalidGraph("closure loan borrows a bounded temporary"));
+            let root = match &loan.source.root {
+                Root::Binding(root) => Some(root),
+                Root::DeferredEnvironment { owner, .. } if owner == &graph.owner => None,
+                _ => return Err(InvalidGraph("closure loan borrows a bounded temporary")),
             };
             // A captured alias is reborrowed through its own loan; a direct capture is borrowed whole.
             let source_matches = match loan.parent {
@@ -59,7 +61,7 @@ pub(super) fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
                             .get(capture)
                             .is_some_and(|dependencies| dependencies.contains(&parent))
                 }
-                None => loan.source.projection.is_empty() && capture == root,
+                None => loan.source.projection.is_empty() && root == Some(capture),
             };
             if !closure.captures.contains(capture) || !source_matches {
                 return Err(InvalidGraph("closure loan borrows no captured place"));
@@ -111,10 +113,13 @@ pub(super) fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
                 }
                 None => place.projection.is_empty() && capture == source,
             };
+            // An owned dependent value moves together with its already validated source loans. Those loans cover
+            // its dependencies, while this read transfers the distinct owner; an ordinary duplicate read stays invalid.
+            let transfers_dependencies = transfers_dependencies(graph, closure, capture, &node.event);
             if node.span != *span
                 || !source_matches
                 || !closure.captures.contains(capture)
-                || !covered.insert(capture.clone())
+                || (!covered.insert(capture.clone()) && !transfers_dependencies)
             {
                 return Err(InvalidGraph("closure capture read differs from its capture"));
             }
@@ -124,6 +129,38 @@ pub(super) fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
         }
     }
     Ok(())
+}
+
+/// A consumed capture may transfer its distinct owner together with inherited loans. A duplicate owner read is
+/// permitted only when those loans have already been validated against that exact captured value.
+fn transfers_dependencies(
+    graph: &Graph,
+    closure: &ClosureCaptures,
+    capture: &CanonicalSymbolId,
+    event: &Event,
+) -> bool {
+    if !matches!(
+        event,
+        Event::Access {
+            access: Access::Move,
+            ..
+        }
+    ) {
+        return false;
+    }
+    let mut inherited = false;
+    for (_, id) in closure.loans.iter().filter(|(binding, _)| binding == capture) {
+        inherited = true;
+        if !graph.loans[id.0].parent.is_some_and(|parent| {
+            graph
+                .dependent_locals
+                .get(capture)
+                .is_some_and(|dependencies| dependencies.contains(&parent))
+        }) {
+            return false;
+        }
+    }
+    inherited
 }
 
 /// A cloneable owned capture can keep a snapshot if an outstanding loan would prevent changing the source.

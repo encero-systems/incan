@@ -8,6 +8,7 @@ from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, seal, staging
+from bakery_records import claim_file, staging_root
 from bakery_roots import collect, project_roots, register_root
 from bakery_registration import Registration, unit_uses
 from pub::incan_platform.store.files import observe_work
@@ -19,17 +20,18 @@ from engine_programs import index_program
 from pub::incan_platform.store import begin, commit, delete, get, put
 from store_path_conversion import snapshot
 from files import json_text, make_directory, write as write_file
+from darwin_debug_positions import mapped_link_input
 from scratch import scratch_directory
 from unit_freshness import fingerprint
-from pub::incan_platform.error_text import store_result
+from pub::incan_platform.error_text import io_result, store_result
 
 static store_work: dict[str, int] = {}
 
 
 pub def test_collection_compacts_once_dead_frames_reach_half_the_live_ones() -> Result[None, str]:
     """
-    Collection leaves retained segments whose dead frames are under half the live ones, and rewrites the live frames
-    once the dead ones reach that, removing the segments they leave.
+    Collection leaves a segment whose dead frames are under half its live ones, and moves the live frames out of one
+    whose dead frames reach that, removing the segment they leave.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -91,6 +93,24 @@ pub def test_collection_keeps_only_the_link_inputs_retained_units_read() -> Resu
     assert inputs.kept == 1 and inputs.removed == 2, f"kept {inputs.kept}, removed {inputs.removed}"
     assert reused.is_file() and not loose_object.exists() and not loose_archive.exists()
     assert find(store, program)?.is_some(), "the registered executable expired"
+    # 3. A debug map entry names its input in every spelling a link has written, whether or not the input exists.
+    digest = digest_of("d1")
+    entry = "0000000000000000 - 00 0001   OSO "
+    for path in [
+        f"link-inputs/sha256/d1/{digest}.o",
+        f"/Volumes/Old Bakery/native-shared/link-inputs/sha256/d1/{digest}.o",
+        f"Users/someone/bakery/native-shared/link-inputs/sha256/d1/{digest}.o",
+    ]:
+        assert mapped_link_input(entry + path) == Some(f"{digest}.o"), f"unnamed debug map entry {path}"
+    member = mapped_link_input(entry + f"link-inputs/sha256/d1/{digest}.a(lib-app.o)")
+    assert member == Some(f"{digest}.a"), "an archive member names its archive"
+    for other in [
+        entry + "/toolchain/lib/rustlib/libstd.rlib(std.o)",
+        entry + f"link-inputs/sha256/d2/{digest}.o",
+        entry + f"link-inputs/sha256/d1/{digest[:63]}x.o",
+        f"0000000000000000 T _main link-inputs/sha256/d1/{digest}.o",
+    ]:
+        assert mapped_link_input(other) == None, f"named a line that is no store input: {other}"
     return Ok(None)
 
 
@@ -270,3 +290,47 @@ def digest_of(prefix: str) -> str:
     while len(text) < 64:
         text += "0"
     return text
+
+
+pub def test_an_idle_compiler_exchange_pins_no_link_input() -> Result[None, str]:
+    """
+    A resident native compiler keeps its exchange and the claim it is named by for its whole life, idle or busy. A bake
+    it serves holds its own reserved claim, so the exchange pins no link input: an unread input leaves and the exchange
+    stays.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    loose = link_input(store, digest_of("d6"), "o")?
+    owner = digest_of("d7")
+    exchange = staging_root(store).joinpath(f"{owner}.native-compiler-idle")
+    make_directory(exchange)?
+    claim_path = claim_file(store, owner)
+    make_directory(claim_path.parent())?
+    worker = io_result(claim_path.lock_exclusive())?
+    inputs = collect(store, 0)?.link_inputs
+    held = exchange.is_dir()
+    drop(worker)
+    assert inputs.deferred == "", f"an idle compiler exchange pinned the link inputs: {inputs.deferred}"
+    assert not loose.exists(), "the unread link input was kept"
+    assert held, "collection removed the exchange of a live compiler"
+    return Ok(None)
+
+
+pub def test_an_unsealed_bake_keeps_every_link_input() -> Result[None, str]:
+    """
+    A bake holds its reserved claim from its staging until it seals, and its link may already have written inputs no
+    record names. Collection keeps every input while it runs, and reclaims the unread ones once it ended.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    loose = link_input(store, digest_of("d8"), "o")?
+    identity = digest_of("d9")
+    held = claim(store, identity)?
+    _ = staging(store, identity)?
+    during = collect(store, 0)?.link_inputs
+    kept = loose.is_file()
+    drop(held)
+    assert during.deferred != "" and kept, "a bake in progress lost a link input it may read"
+    after = collect(store, 0)?.link_inputs
+    assert after.deferred == "" and not loose.exists(), f"an ended bake still pinned the link inputs: {after.deferred}"
+    return Ok(None)

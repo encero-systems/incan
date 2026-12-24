@@ -15,6 +15,7 @@ use incan_frontend::diagnostics::{self, DiagnosticPhase, StableDiagnostic};
 use incan_frontend::editor_document::EditorDocument;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
+use incan_loaf_names::{is_unaddressable, physical, portable};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{CliDiagnostic, CliDiagnosticFailure};
@@ -27,6 +28,8 @@ mod editor_document;
 pub use editor_document::{editor_callable_signature, editor_loaves};
 #[cfg(test)]
 mod editor_document_tests;
+#[cfg(test)]
+mod library_reach_tests;
 mod retained_modules;
 #[cfg(test)]
 mod rust_record_tests;
@@ -64,7 +67,7 @@ impl CheckedBodies {
             return;
         };
         let mut bodies = ModuleBodies {
-            module: relative.to_string_lossy().into_owned(),
+            module: portable(relative),
             ..ModuleBodies::default()
         };
         for declaration in &module.ast.declarations {
@@ -230,12 +233,19 @@ fn check_report_observed(
         Ok(session) => session,
         Err(error) => return Ok(import_failure(error)),
     };
-    if records.ranked_admission().is_some() && unit.graph_rust_records.is_some() {
+    if records.ranked_admission().is_some() && unit.graph_rust_demand.is_some() {
         session.capture_rust_lookup_witnesses(&Default::default());
     }
     session.set_graph_body_records(records);
     session.retain_document_tokens(document);
-    let modules = match collect_modules_detailed_with_session(unit.source.clone(), &session) {
+    // A library is checked as it is built: every module of its source root, imported by its root or not, so a check
+    // reports what the build would refuse.
+    let collected = if unit.kind == UnitKind::Library {
+        crate::modules::collect_library_modules_detailed_with_session(unit.source.clone(), &session)
+    } else {
+        collect_modules_detailed_with_session(unit.source.clone(), &session)
+    };
+    let modules = match collected {
         Ok(modules) => modules,
         Err(failure) => return Ok(diagnostic_report_from_failure(failure)),
     };
@@ -244,7 +254,11 @@ fn check_report_observed(
         return Ok(import_failure(error));
     }
     // Module paths are physical; the root is compared as given and resolved, as checked-body publication does.
-    let resolved_root = unit.project_root.canonicalize().ok();
+    let resolved_root = match physical(&unit.project_root) {
+        Ok(root) => Some(root),
+        Err(error) if is_unaddressable(&error) => return Ok(import_failure(CliError::failure(error.to_string()))),
+        Err(_) => None,
+    };
     let mut roots = vec![unit.project_root.as_path()];
     roots.extend(resolved_root.as_deref());
     let mut bodies = CheckedBodies::default();

@@ -37,6 +37,8 @@ pub model WorkCounts:
     pub identities: int
     pub resolutions: int = 0
     pub publication_decodes: int = 0
+    # Verifications of a retained Rust runtime tree, each of which reads the whole tree.
+    pub runtimes: int = 0
 
 
 model ObservationChannels:
@@ -153,6 +155,7 @@ model ObservationChannels:
             identities=self.counts.get("artifact_identity", 0),
             resolutions=self.counts.get("path_resolve", 0),
             publication_decodes=self.counts.get(Operation.PublicationDecode.value(), 0),
+            runtimes=self.counts.get(Operation.InstallationRuntime.value(), 0),
         )
         self.counting_prefix = ""
         self.counts = {}

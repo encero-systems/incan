@@ -19,7 +19,7 @@ from graph_exports import (
 from graph_store import ROWS_ENTRY, claim_owner
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
-from rust_library_items import append_linked_record_sets
+from rust_library_items import append_linked_record_sets, registry_crates
 from rust_manifest import rust_facet
 from compiler_rust_records import supports_rust_records
 from unit_freshness import (
@@ -47,6 +47,7 @@ from registry_units import RegistryUnits
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import path_within
 
 # The version of the key an export is cached under; changing it discards every cached export.
 const EXPORT_DOMAIN: str = "incan.codegraph.incan/7"
@@ -175,7 +176,7 @@ pub def inspect_prepared(
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
         description = write_unit(
             ready, crate_name(ready), Some(cache_root), rust_reader=Some(toolchain),
-            typed=toolchain.typed_unit_descriptions(),
+            compiler=Some(toolchain),
         )?
         output = Path(f"{pending_entry.0}.{id()}.analysis")
         pending = Path(f"{interface.0}.{id()}.analysis")
@@ -315,6 +316,10 @@ pub def prepared_unit(
         own_name = native.name
         selected.search.append(Path(native.path).parent().0)
     checking = [loaf.name for loaf in source_loaves]
+    # A selected set may forward to any crate the unit links: each built crate and each selected registry entry.
+    selected.linked_crates = selected.linked_crates + [built[name] for name in sorted([key for key in built.keys()])]
+    if let Some(units) = registry:
+        selected.linked_crates = selected.linked_crates + registry_crates(units)?
     mut ready = selected.clone()
     if metadata_only:
         ready = prepare_linked_inputs(selected, toolchain, checking, registry, metadata_only=true)?
@@ -327,7 +332,9 @@ pub def prepared_unit(
         ready.externs = [item for item in ready.externs if item.name != name] + [native]
         ready.search.append(Path(native.path).parent().0)
     if supports_rust_records(toolchain):
-        append_linked_record_sets(ready.externs, ready.rust_crates, ready.rust_abi, toolchain.driver)?
+        append_linked_record_sets(
+            ready.externs, ready.rust_crates, ready.rust_abi, toolchain.driver, ready.linked_crates,
+        )?
     return Ok(ready)
 
 
@@ -363,7 +370,7 @@ def export_digest(
     if metadata_only:
         head.append("checked-metadata")
         if len(ready.unadmitted_rust) > 0:
-            head.append(json_text(JsonValue.array([refusal.to_json() for refusal in ready.unadmitted_rust]))?)
+            head.extend([refusal.identity() for refusal in ready.unadmitted_rust])
     entry = relative_name(ready.source, project)
     mut inputs = head + ["entry", entry] + native_identities(linked_natives(ready))? + toolchain_cache_identities(
         toolchain,
@@ -396,7 +403,7 @@ def portable_description(ready: UnitDescription, project: Path) -> bool:
         match selected.resolve():
             Err(_) => return false
             Ok(canonical) =>
-                if canonical.0 != project.0 and not canonical.0.startswith(project.0 + "/"):
+                if not path_within(canonical.0, project.0):
                     return false
     return true
 

@@ -2,7 +2,7 @@
 Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
-from rust::std::io import Error as IoError, Write, stderr, stdout
+from rust::std::io import Error as IoError, Write, pipe, stderr, stdout
 from rust::std::mem import drop
 from rust::std::ops import Deref
 from rust::std::os::unix::process import CommandExt
@@ -18,6 +18,7 @@ from std.json import JsonValue
 from pub::incan_platform.children import retain_child, spawn_unmasked
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.probes import DeploymentMemory, deployment_memory, usable_physical_memory
+from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
 from files import discard_file, json_text, open_stream, write
 from git_store import GitStore
 from home import owners_dir
@@ -445,18 +446,24 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     Run native compilation from the handoff a retired worker wrote, in a fresh driver process that appends to this
     request's console sinks, and return the status it exits with; a process ended by a signal has status one. The
     handoff is removed even when that process could not start.
+
+    The driver's stdin is a pipe whose only writer this process holds until the driver ends. When this process ends
+    first, the driver sees the pipe close and exits instead of finishing a compile nobody can take, which would hold
+    the unit's native output from the request that resubmits it.
     """
     packet = Path(path)
     if let Some(code) = macro_handoff_status(toolchain, packet)?:
         return Ok(code)
     prepare_detached_native_handoff(packet)?
+    caller, watched = pipe().map_err((error) => f"cannot open the native handoff's caller pipe: {error}")?
     mut command = driver_command(toolchain)?
-    command.arg("--rustc-handoff").arg(path)
-    command.stdin(Stdio.null())
+    command.arg("--rustc-handoff").arg(path).arg("--watch-caller")
+    command.stdin(Stdio.from(caller))
     command.stdout(open_stream(f"{toolchain.console}.out")?)
     command.stderr(open_stream(f"{toolchain.console}.err")?)
     clock = begin()
     ended = wait_for_command(command, toolchain.driver)
+    drop(watched)
     record(Operation.DriverSpawn, path, clock)
     status = ended?
     if status.success():
@@ -541,9 +548,8 @@ model CompilerPool:
 
     def endpoint(self, slot: int) -> Result[Endpoint, str]:
         """Name this slot's socket, lock, and the readiness endpoint unique to its starting caller."""
-        worker = fingerprint([self.generation, str(slot)])?[0:16]
         readiness = fingerprint([self.generation, str(slot), str(id())])?[0:16]
-        socket = f"{self.prefix}c-{worker}.sock"
+        socket = worker_socket(self.prefix, self.generation, str(slot))?
         ready = f"{self.prefix}r-{readiness}.ready"
         bindable(socket)?
         bindable(ready)?
@@ -551,6 +557,12 @@ model CompilerPool:
             generation=self.generation, directory=self.directory.0, socket=socket,
             lock=self.slots().joinpath(f"{slot}.lock").0, ready=ready, mailbox="",
         ))
+
+
+pub def worker_socket(prefix: str, generation: str, slot: str) -> Result[str, str]:
+    """Name the listener paired with this generation's existing slot lock."""
+    worker = fingerprint([generation, slot])?[0:16]
+    return Ok(f"{prefix}c-{worker}.sock")
 
 
 def attach_worker(endpoint: Endpoint) -> Result[Option[Connection], str]:
@@ -660,6 +672,10 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     mut listener = listen(f"{endpoint.ready}", false)?
     mut command = Command.new(toolchain.driver)
     set_environment(command, environment)
+    if let Some(scope) = environment_value(OWNER_SCOPE)?:
+        if scope != "":
+            lock = Path(endpoint.lock).name()
+            command.arg0(scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}"))
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())

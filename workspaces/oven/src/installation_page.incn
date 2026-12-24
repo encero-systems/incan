@@ -13,7 +13,9 @@ from std.json import JsonValue
 from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.trace import Clock
-from home_paths import home, installation_catalog, release_directory_at
+from home_paths import home, installation_catalog, release_directory, release_directory_at
+from generation_folders import generation_folder
+from seed_driver_answer import SEED_DRIVER_COMMAND, ask_seed_toolchain, profile_lines
 from intake import ManifestReader, load_project
 from installation_codec import PROFILE, Installation, StandardManifest, decode, encode, readable_profiles
 from jec import begin as begin_work, record as record_work
@@ -26,6 +28,7 @@ from rust_target import compiler_version, deployment_target
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, record_key, selected_value
 from graph_read_demands import note_graph_demand
 from pub::incan_platform.store import ReaderLease, Snapshot, begin, commit, delete, get, lease, put
+from pub::incan_platform.store import FORMAT_GENERATION, UNSUFFIXED_GENERATION
 from pub::incan_platform.store.reader_leases import DiskReader
 from store_path_conversion import claim, snapshot
 from toolchain_types import InstalledCompiler, NativeCrate, Toolchain
@@ -392,17 +395,29 @@ def capture(
     """
     Capture manifest membership, complete normalized intent and exact content identities at one generation.
 
-    1. Observe the toolchain file, the installation directory and the standard packages.
-    2. Observe the documents and payloads the toolchain installs.
-    3. Keep one stamp per path, then recheck the whole page before returning it.
+    1. Ask the driver for its capabilities before observing anything else.
+    2. Observe the toolchain file, the installation directory and the standard packages.
+    3. Observe the documents and payloads the toolchain installs.
+    4. Keep one stamp per path, then recheck the whole page before returning it.
     """
-    # 1. The toolchain file's stamp is the generation this page describes.
+    # 1. A driver without a current proof publishes one beside the manifest while it answers, changing the
+    #    installation directory. Observed before that, the directory would refuse this page and repeat admission.
+    mut installed = toolchain.installed()
+    installed.compiler_facts = [fact_identity(Path(toolchain.driver))?]
+    installed.compiler_facts.extend([rust_fact_identity(Path(path))? for path in toolchain.rust_abi])
+    installed.driver_observation = observe(Path(toolchain.driver))?.stamp
+    alias = Path(toolchain.sysroot)
+    runtime = match staged_runtime:
+        Some(verified) => Some(verified)
+        None => rebind_install_runtime(directory, alias)?
+    proof = capture_driver_proof(intake, installed, runtime is not None)?
+    # 2. The toolchain file's stamp is the generation this page describes.
     mut paths = [directory.joinpath("toolchain.json").0, directory.0]
     mut stamps = [generation, observe(directory)?.stamp]
     standard = standard_packages(directory.joinpath("stdlib"))?
     paths.extend(standard.paths)
     stamps.extend(standard.stamps)
-    # 2. Documents and payloads are observed by the same rule.
+    # 3. Documents and payloads are observed by the same rule.
     captured = capture_documents(directory, toolchain)?
     paths.extend(captured.paths)
     stamps.extend(captured.stamps)
@@ -410,21 +425,12 @@ def capture(
     for file in rust_fact_files([path for path in toolchain.rust_abi if Path(path).suffix() == ".incnlib"]):
         paths.append(file)
         stamps.append(observe(Path(file))?.stamp)
-    # 3. A page whose inputs changed while it was read describes no single generation.
+    # 4. A page whose inputs changed while it was read describes no single generation.
     observations = one_stamp_per_path(paths, stamps)?
     ordered = sorted([path for path in observations.keys()])
-    mut installed = toolchain.installed()
-    installed.compiler_facts = [fact_identity(Path(toolchain.driver))?]
-    installed.compiler_facts.extend([rust_fact_identity(Path(path))? for path in toolchain.rust_abi])
-    installed.driver_observation = observe(Path(toolchain.driver))?.stamp
     mut documents = captured.documents.clone()
     if driver_profiles(installed, documents)?.plan_selection:
         return Err(f"{toolchain.driver}: installed documents did not authenticate the driver capability")
-    alias = Path(toolchain.sysroot)
-    runtime = match staged_runtime:
-        Some(verified) => Some(verified)
-        None => rebind_install_runtime(directory, alias)?
-    proof = capture_driver_proof(intake, installed, runtime is not None)?
     if let Some(driver) = proof:
         document = driver_document(installed.driver, driver)
         profiles = driver_profiles(installed, [document])?
@@ -481,15 +487,40 @@ def capture_driver_proof(
 
 
 def seed_driver_profiles(seed: Path, compiler: InstalledCompiler) -> Result[DriverProfiles, str]:
-    """Read the exact seed driver's already sealed capabilities without selecting the seed's page in this process."""
+    """
+    Read the exact seed driver's already sealed capabilities without selecting the seed's page in this process.
+
+    A store is read only by code of its own generation. A seed whose catalog has this generation's folder is read
+    here; any other seed is asked through its own toolchain, which authenticates the driver against its own page.
+    """
     carrier = seed.resolve().map_err((error) => f"cannot {error.message()}")?
     if carrier.0 == home()?.0:
         return Err("a release seed must have its own installation")
     directory = release_directory_at(carrier)?
-    store = store_result(snapshot(carrier.joinpath("bakery")))?
+    catalog = generation_folder(carrier.joinpath("bakery"), FORMAT_GENERATION)
+    if FORMAT_GENERATION > UNSUFFIXED_GENERATION and not catalog.is_dir():
+        return ask_seed_toolchain(carrier, directory, compiler)
+    store = store_result(snapshot(catalog))?
     held = store_result(lease(store))?
     page = seed_installation_page(directory, store)?
     return readmit_seed_driver(directory, page.toolchain, page.documents, compiler)
+
+
+pub def report_seed_driver(arguments: list[str]) -> Result[str, str]:
+    """
+    Answer a newer toolchain that inherits this home's driver: authenticate the driver it names, by path and fact
+    digest, against this home's admitted installation, and give that installation's driver capabilities.
+    """
+    if len(arguments) != 2:
+        return Err(f"usage: {SEED_DRIVER_COMMAND} DRIVER SHA256")
+    directory = release_directory()?
+    page = match recall(directory)?:
+        Some(found) => found
+        None => return Err(f"{directory.0} has no admitted installation")
+    mut selected = page.toolchain.clone()
+    selected.driver = arguments[0]
+    selected.compiler_facts = [arguments[1]]
+    return Ok(profile_lines(readmit_seed_driver(directory, page.toolchain, page.documents, selected)?))
 
 
 def seed_installation_page(directory: Path, store: Snapshot) -> Result[Installation, str]:

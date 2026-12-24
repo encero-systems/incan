@@ -1,0 +1,12 @@
+# behavior: a test that imports `TestEnv` from the path Incan 0.5 documented, `rust::incan_stdlib::testing`, is refused before any test runs with the path that replaced it
+# expect-stderr-contains:
+#   `rust::incan_stdlib::testing` has been removed; import from `rust::incan_std_testing` instead
+# expect-exit: 1
+
+"""A test written for Incan 0.5's testing path."""
+
+from rust::incan_stdlib::testing import TestEnv
+
+
+def test_env(mut env: TestEnv) -> None:
+    env.set("CONTRACT_REMOVED_PATH", "1")

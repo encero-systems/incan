@@ -1,6 +1,6 @@
 //! Restore editable namespaces from request-local pages or the pinned store selected by Oven.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -13,7 +13,6 @@ use incan_semantics_core::body_ir::BodyIrModule;
 use internal_models::{GraphNamespaceView, NamespaceReference};
 use internal_models_native::namespace_layout_records::NamespacePlanningProjection;
 use internal_models_native::{MappedView, PreparedWireReader};
-use sha2::{Digest, Sha256};
 
 use super::CheckedProgram;
 use super::graph_scope_access::GraphScopeAccess;
@@ -424,7 +423,8 @@ impl NamespacePages {
         scopes: &mut Vec<ExecutableScopeWitness>,
     ) -> Result<BodyIrModule, RecordAdapterFault> {
         scopes.clear();
-        restore_graph_executable_namespace(value, source, |digest| {
+        let items = |addresses: &[_]| self.scope_access.items(source, addresses).map_err(String::from);
+        restore_graph_executable_namespace(value, source, items, |digest| {
             let witness = self.scope_access.resolve_witness(source, digest)?;
             let bindings = Arc::clone(&witness.bindings);
             scopes.push(witness);
@@ -552,6 +552,78 @@ impl NamespacePages {
         }
     }
 
+    /// Publish preparations that became available when deferred library namespaces completed native admission.
+    /// Earlier layout admission consumes restored companions; this drain consumes each newly published preparation
+    /// once and binds its companion to the final namespace digest, without reopening unchanged namespace payloads.
+    pub(super) fn publish_completed_layouts(
+        &self,
+        program: &mut CheckedProgram,
+        project: &Path,
+        output: &Path,
+        recorded: &mut incan_lowering::RecordedLayouts,
+    ) -> Result<(), String> {
+        let Some(layouts) = &self.layouts else {
+            return Ok(());
+        };
+        let project = project
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
+        let mut checked = self
+            .checked
+            .lock()
+            .map_err(|_| "checked namespace selections are poisoned")?;
+        let admitted = program
+            .cacheable_bodies
+            .iter()
+            .map(|(owner, _)| owner.path())
+            .collect::<BTreeSet<_>>();
+        for (ir, path) in program.modules[program.own..]
+            .iter_mut()
+            .zip(&program.files[program.own..])
+        {
+            let Ok(source) = Path::new(path).strip_prefix(&project) else {
+                continue;
+            };
+            let source = source.to_string_lossy();
+            if let Some(current) = checked.get_mut(source.as_ref())
+                && let Some(preparation) = current.preparation.take()
+            {
+                let frames = match recorded.authored_frame_meanings(ir.module_id.path()) {
+                    Some(meanings) => meanings
+                        .frame_witnesses()
+                        .iter()
+                        .filter(|frame| admitted.contains(frame.owner.as_str()))
+                        .cloned()
+                        .collect(),
+                    None if ir
+                        .executable_roles()
+                        .all(|(body, role)| !admitted.contains(role.record_node(&body.direct_call_id).path())) =>
+                    {
+                        Vec::new()
+                    }
+                    None => {
+                        // This compile lowered the module's admitted owners and recorded their frames itself, so a
+                        // missing witness is the compiler's own inconsistency: no rebuild of the library can help.
+                        return Err(format!(
+                            "internal compiler error: this compile lowered admitted owners of `{source}` but recorded no \
+                             native frame witnesses for them; please report it with the command that failed"
+                        ));
+                    }
+                };
+                layouts.publish(
+                    &source,
+                    ir,
+                    frames,
+                    current.digest.value.clone(),
+                    preparation,
+                    output,
+                    recorded,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the layout companion for each reached project module. Only a module freshly produced in this request
     /// may publish a new companion. Admitted modules use the exact value digest of their selected namespace frame.
     pub(super) fn prepare_layouts(
@@ -584,10 +656,11 @@ impl NamespacePages {
             if let Some(current) = checked.get_mut(source.as_ref())
                 && let Some(preparation) = current.preparation.take()
             {
+                let frames = incan_lowering::namespace_plan_frames(ir, text, &admitted);
                 layouts.publish(
                     &source,
-                    (ir, text),
-                    &admitted,
+                    ir,
+                    frames,
                     current.digest.value.clone(),
                     preparation,
                     output,
@@ -761,14 +834,19 @@ fn namespace_codec_error(error: internal_models::CodecFault) -> RecordAdapterFau
     RecordAdapterFault::InvalidField(format!("graph namespace page refused: {error:?}"))
 }
 
-/// Read a complete namespace page staged by an Oven that did not offer store references.
+/// Read a complete namespace offered on its keyed page: a namespace selected by a key alone, or one staged by an Oven
+/// that did not offer store references.
+///
+/// Executable scopes and body items are read only through the request's snapshot, which Oven stages on the graph route
+/// alone. A keyed page whose body names a scope or an item is therefore not offered to a request that carries no
+/// snapshot, and its module is checked again. A snapshot the request does carry is read as on every other route, and
+/// refuses when it cannot be.
 fn read_legacy_namespace(
     pages: &NamespacePages,
     root: &Path,
     source: &str,
 ) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
-    let key = format!("namespace-{}", hex::encode(Sha256::digest(source.as_bytes())));
-    let path = root.join(key);
+    let path = root.join(internal_models_native::keyed_namespace_page(source));
     let Some(encoded) = read_transport_page(&path).map_err(|error| {
         RecordAdapterFault::InvalidField(format!("cannot read graph namespace page {}: {error}", path.display()))
     })?
@@ -777,10 +855,55 @@ fn read_legacy_namespace(
     };
     let _page = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::restore_namespace", module = source, bytes = encoded.len()).entered();
     let record = internal_models::decode_owned_namespace_view(&encoded).map_err(namespace_codec_error)?;
+    let snapshot = root.join(internal_models::reopen_selection_name());
+    let carries_snapshot = snapshot.try_exists().map_err(|error| {
+        RecordAdapterFault::InvalidField(format!(
+            "cannot inspect executable scope snapshot {}: {error}",
+            snapshot.display()
+        ))
+    })?;
+    if !carries_snapshot && reads_through_snapshot(&record.body_ir)? {
+        tracing::trace!(target: "incan::invocation", phase = "keyed_namespace_needs_scope_snapshot", module = source);
+        return Ok(None);
+    }
     admit_namespace(source, record, |body| {
         pages.decode_body_view(body, source, &mut Vec::new())
     })
     .map(|selected| selected.map(|(record, _, _)| record))
+}
+
+/// Whether a stored executable namespace names a scope or an item, which only a snapshot supplies. Its scope and item
+/// directories are read without restoring its body.
+fn reads_through_snapshot(body: &MappedView) -> Result<bool, RecordAdapterFault> {
+    let reader = EXECUTABLE_NAMESPACE
+        .as_ref()
+        .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
+    let fields =
+        internal_models_native::checked_projection_fields(reader, body, &[b"scopes".to_vec(), b"items_".to_vec()])
+            .map_err(RecordAdapterFault::InvalidField)?;
+    use internal_models::NamespaceAtom;
+    // A scope directory is one page of digests, or the pages over them; a paged one names more than one scope.
+    match fields.as_slice() {
+        [NamespaceAtom::Fields(scopes), NamespaceAtom::Items(items)] => Ok(!items.is_empty()
+            || scopes.iter().any(|field| match &field.value {
+                NamespaceAtom::Items(entries) => entries.iter().any(|digest| !matches!(digest, NamespaceAtom::Missing)),
+                _ => false,
+            })),
+        _ => Err(RecordAdapterFault::InvalidField(
+            "executable namespace scope or item directory is not a list".into(),
+        )),
+    }
+}
+
+/// Read the row naming the Loaf interfaces of a namespace offered on its keyed page, when the request offers one.
+pub(super) fn read_loaf_interfaces(root: &Path, source: &str) -> Result<Option<Vec<u8>>, RecordAdapterFault> {
+    let path = root.join(internal_models_native::namespace_loaf_interfaces_page(source));
+    read_transport_page(&path).map_err(|error| {
+        RecordAdapterFault::InvalidField(format!(
+            "cannot read namespace Loaf interfaces {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Read a single regular namespace page. A file that grows during admission still has to fit the transport bound.
@@ -982,3 +1105,7 @@ pub(crate) fn resident_inventory() -> [(&'static str, usize, u64); 2] {
         ("namespace planning frame metadata", pages, page_bytes),
     ]
 }
+
+#[cfg(test)]
+#[path = "namespace_pages/keyed_scope_tests.rs"]
+mod keyed_scope_tests;

@@ -1,10 +1,10 @@
 //! The compiled Loaves a compilation reaches, and the one index every consumer reads them through (DD-0007).
 //!
 //! A compiled Loaf is one artifact directory per profile: its library manifest (`<name>.incnlib`), its governed bodies
-//! (`<name>.incnbody`), its library unit (`lib<crate>.rlib`), the unit's native closure (`<name>.native.json`), and an
-//! optional manifest-authenticated native ABI cache (`<name>.rustabi`). An
-//! ordinary dependency owns `pub::<key>`; a standard package owns the `std.*` roots the compiler-pinned
-//! [`STANDARD_PACKAGE_NAMESPACE_POLICIES`] assign to it. A module path resolves to exactly one entry.
+//! (`<name>.incnbody`), its library unit (`lib<crate>.rlib`), the unit's native closure (`<name>.native.json`), and,
+//! when it has one, a manifest-authenticated Rust facet: Rust records in the same publication, read at the index
+//! revision its manifest names. An ordinary dependency owns `pub::<key>`; a standard package owns the `std.*` roots the
+//! compiler-pinned [`STANDARD_PACKAGE_NAMESPACE_POLICIES`] assign to it. A module path resolves to exactly one entry.
 
 //! Here `<name>` is the shared artifact stem: unchanged for bare packages and reversibly encoded for scoped ones.
 
@@ -43,7 +43,7 @@ pub use rust_witnesses::{RustLookupCapture, RustLookupError, RustLookupWitness, 
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
-pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, NonUtf8NativePath, PublishedNativeClosure};
+pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, PublishedNativeClosure, UnpublishableNativePath};
 
 /// What this process keeps of the Loaves it read: each store, how many readings it holds and their files' bytes.
 pub fn retained_inventory() -> [(&'static str, usize, u64); 4] {
@@ -234,8 +234,15 @@ pub struct LoafIndex {
     entries: BTreeMap<String, IndexedLoaf>,
     /// Catalog keys by declaring package, shared by clones of the same immutable inventory.
     package_keys: Arc<OnceLock<BTreeMap<String, Vec<String>>>>,
+    /// The dependency Loaves' published Rust paths, built at the first ask and shared by every unit's clone of this
+    /// immutable inventory.
+    published_rust_paths: Arc<OnceLock<Arc<BTreeSet<String>>>>,
     /// Indexed providers whose own native archive the unit selected.
     native_links: BTreeSet<String>,
+    /// Keys of the Loaves whose source is a copy Oven admitted from a local directory.
+    admitted_copies: BTreeSet<String>,
+    /// The project library a program unit links its entry `main` from, when that library holds its entry module.
+    program_entry_library: Option<String>,
     /// The ABI caches of the Rust crates the compilation links: the toolchain's standard crates and each compiled
     /// unit's.
     rust_abi_caches: Vec<rust_facts::BoundRustAbi>,
@@ -243,10 +250,10 @@ pub struct LoafIndex {
     /// closure.
     declared_rust_crates: BTreeSet<String>,
     bound_rust_crates: BTreeSet<String>,
-    /// Bounded Rust-fact extractions for paths no complete cache holds, retained in the same lazy encoded form as
-    /// shipped ABI caches instead of expanding every trait implementation into the session heap.
+    /// Bounded Rust-fact extractions for paths no complete cache holds, retained as a publication read on demand, as a
+    /// Loaf's Rust facet is, instead of expanding every trait implementation into the session heap.
     rust_fact_cache: Option<Arc<RustAbiCache>>,
-    /// Direct facts used by focused frontend tests that do not run the ABI encoder.
+    /// Direct facts used by focused frontend tests that write no publication.
     #[cfg(test)]
     rust_facts: BTreeMap<String, RustItemMetadata>,
     /// Paths the compiler asked rustc to describe that it described nothing at: no public item of the crate the unit
@@ -301,7 +308,10 @@ impl LoafIndex {
         Ok(Self {
             entries: indexed,
             package_keys: Arc::default(),
+            published_rust_paths: Arc::default(),
             native_links: BTreeSet::new(),
+            admitted_copies: BTreeSet::new(),
+            program_entry_library: None,
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
             bound_rust_crates: BTreeSet::new(),
@@ -329,6 +339,35 @@ impl LoafIndex {
                 (*artifact == indexed.dir.join(format!("lib{alias}.rlib")).as_path()).then(|| key.clone())
             })
             .collect();
+    }
+
+    /// Record which indexed Loaves the unit reads from a copy Oven admitted from a local directory.
+    pub fn bind_admitted_copies<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        self.admitted_copies = keys
+            .into_iter()
+            .filter(|key| self.entries.contains_key(*key))
+            .map(str::to_owned)
+            .collect();
+    }
+
+    /// Record the project library this program unit links its entry `main` from. Set only for a program whose entry
+    /// module that library holds; executable resolution reads the listed entry from it and from no other library.
+    pub fn bind_program_entry_library(&mut self, library: Option<&str>) {
+        self.program_entry_library = library.map(str::to_owned);
+    }
+
+    /// The project library the unit links its entry `main` from, if any.
+    pub fn program_entry_library(&self) -> Option<&str> {
+        self.program_entry_library.as_deref()
+    }
+
+    /// The package name of the Loaf under `key` when the unit reads it from an admitted copy, which `oven update`
+    /// with that name admits again.
+    pub fn admitted_copy_name(&self, key: &str) -> Option<&str> {
+        if !self.admitted_copies.contains(key) {
+            return None;
+        }
+        self.entries.get(key).map(|indexed| indexed.name.as_str())
     }
 
     /// Whether this exact inventory entry supplies a native archive to the current unit.
@@ -746,7 +785,7 @@ impl LoafIndex {
         self.forget_resolved_rust_items();
     }
 
-    /// Paths whose authenticated older indexed cache was skipped and must be extracted by this compiler.
+    /// The paths of Loaves whose declared Rust facet this compiler does not read; their units extract them.
     pub fn stale_shipped_rust_paths(&self) -> BTreeSet<String> {
         self.entries
             .values()
@@ -887,8 +926,9 @@ impl LoafIndex {
         self.entry(&entry.key)
     }
 
-    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
-    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+    /// The keys of the indexed Loaves whose package is `library`, in catalog order, from a name map built once per
+    /// index at the first ask.
+    pub fn package_keys(&self, library: &str) -> &[String] {
         let keys = self.package_keys.get_or_init(|| {
             let mut keys = BTreeMap::<String, Vec<String>>::new();
             for (key, entry) in &self.entries {
@@ -896,9 +936,13 @@ impl LoafIndex {
             }
             keys
         });
-        keys.get(library)
-            .into_iter()
-            .flatten()
+        keys.get(library).map_or(&[], Vec::as_slice)
+    }
+
+    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
+    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+        self.package_keys(library)
+            .iter()
             .filter_map(|key| self.entries.get(key))
     }
 
@@ -1108,3 +1152,6 @@ mod scoped_name_tests;
 
 #[cfg(test)]
 mod resolved_item_tests;
+
+#[cfg(test)]
+mod forward_tests;
