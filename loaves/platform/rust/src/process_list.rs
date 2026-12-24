@@ -1,21 +1,24 @@
-//! The processes of this computer with their command lines, on a host without a program or folder that lists them.
+//! The processes of this computer with their arguments, on a host without a program or folder that lists them.
 
 use std::io;
 
-/// Every live process that this user can read, as its process id and its command line.
+/// Every live process that this user can read, as its process id and its arguments.
 ///
 /// What a caller may rely on, on Windows:
-/// - The text is the one the process was started with, unsplit and with its quotes, as its starter wrote it. Windows
-///   keeps it in the process's own memory, so a program can change its own: it is a description, not a proof. A
+/// - Windows keeps one command line for a process, as its starter wrote it. The arguments are that text split by the
+///   system's own rules, so each is what a program started by the standard library was given. The first is the program
+///   as the starter spelled it, which need not be a whole path.
+/// - The text lies in the process's own memory, so a program can change its own: it is a description, not a proof. A
 ///   character that is not valid Unicode is replaced.
-/// - A process that this user may not open, such as one of the system, is left out and is no error.
+/// - A process that this user may not open, such as one of the system, or that keeps no command line is left out and is
+///   no error.
 /// - The list is a snapshot in no order. A process that starts during the call can be missing, one that ends during the
 ///   call can be in the list or not, and one that had ended before is not. An id can name another process by the time
 ///   it is used, so a caller that acts on one must first make sure of the process.
 ///
 /// Every other host answers `Unsupported`; it has its own ways to list processes.
-pub fn process_commands() -> io::Result<Vec<(u32, String)>> {
-    host::process_commands()
+pub fn process_arguments() -> io::Result<Vec<(u32, Vec<String>)>> {
+    host::process_arguments()
 }
 
 /// The hosts that list processes in another way.
@@ -24,7 +27,7 @@ mod host {
     use std::io;
 
     /// Refuse: this host has no such list here.
-    pub(super) fn process_commands() -> io::Result<Vec<(u32, String)>> {
+    pub(super) fn process_arguments() -> io::Result<Vec<(u32, Vec<String>)>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this host lists its processes in another way",
@@ -60,6 +63,12 @@ mod host {
         fn K32EnumProcesses(ids: *mut u32, size: u32, used: *mut u32) -> i32;
         /// Open a process; null when it is gone or may not be opened.
         fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+        /// Load a library, or find it when it is loaded; null on failure.
+        fn LoadLibraryExW(name: *const u16, reserved: RawHandle, flags: u32) -> RawHandle;
+        /// The address of a library's function; null when it has none of that name.
+        fn GetProcAddress(library: RawHandle, name: *const std::ffi::c_char) -> *mut c_void;
+        /// Free a block that another call allocated.
+        fn LocalFree(block: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "ntdll")]
@@ -74,8 +83,34 @@ mod host {
         ) -> i32;
     }
 
-    /// Ask every process that opens for its command line.
-    pub(super) fn process_commands() -> io::Result<Vec<(u32, String)>> {
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32`: take a library from the system's own folder and nowhere else.
+    const SYSTEM_FOLDER: u32 = 0x800;
+
+    /// `CommandLineToArgvW`: split a zero-ended command line that is not empty. The one block returned holds the
+    /// pointers and the texts; null on failure.
+    type Splitter = unsafe extern "system" fn(command: *const u16, count: *mut i32) -> *mut *mut u16;
+
+    /// The system's splitter. Its library is loaded by the first call and stays: linking it would make every start of
+    /// a program that has this function milliseconds longer, also when the program never lists a process.
+    fn splitter() -> io::Result<Splitter> {
+        let library: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
+        // SAFETY: the name is zero-ended, and the reserved argument is null as the call requires.
+        let library = unsafe { LoadLibraryExW(library.as_ptr(), std::ptr::null_mut(), SYSTEM_FOLDER) };
+        if library.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the library is loaded and never released, and the name is zero-ended.
+        let function = unsafe { GetProcAddress(library, c"CommandLineToArgvW".as_ptr()) };
+        if function.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the system documents this function under this name with exactly this signature.
+        Ok(unsafe { std::mem::transmute::<*mut c_void, Splitter>(function) })
+    }
+
+    /// Ask every process that opens for its command line, and split it.
+    pub(super) fn process_arguments() -> io::Result<Vec<(u32, Vec<String>)>> {
+        let splitter = splitter()?;
         let mut buffer = Vec::new();
         Ok(process_ids()?
             .into_iter()
@@ -87,9 +122,42 @@ mod host {
                 }
                 // SAFETY: the call returned a new handle that nothing else owns.
                 let process = unsafe { OwnedHandle::from_raw_handle(process) };
-                command_line(&process, &mut buffer).map(|command| (id, command))
+                let command = command_line(&process, &mut buffer)?;
+                Some((id, split(splitter, command)?))
             })
             .collect())
+    }
+
+    /// Split a command line by the system's rules, or nothing when it cannot be split.
+    fn split(splitter: Splitter, mut command: Vec<u16>) -> Option<Vec<String>> {
+        // The system answers an empty text with the name of the calling program.
+        if command.first().is_none_or(|&unit| unit == 0) {
+            return None;
+        }
+        command.push(0);
+        let mut count = 0;
+        // SAFETY: the text is zero-ended and not empty, and `count` is one writable integer.
+        let block = unsafe { splitter(command.as_ptr(), &raw mut count) };
+        if block.is_null() {
+            return None;
+        }
+        let arguments = (0..usize::try_from(count).unwrap_or(0))
+            .map(|index| {
+                // SAFETY: the block starts with `count` pointers, each to a zero-ended text in the same block.
+                let text = unsafe { *block.add(index) };
+                let length = (0..)
+                    .take_while(|&at| {
+                        // SAFETY: every unit up to the closing zero lies in the block.
+                        unsafe { *text.add(at) != 0 }
+                    })
+                    .count();
+                // SAFETY: the text has `length` units before its closing zero.
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
+            })
+            .collect();
+        // SAFETY: the call returned the block, which is freed once and not used again.
+        unsafe { LocalFree(block.cast()) };
+        Some(arguments)
     }
 
     /// The ids of all processes. The call does not say that a list was cut, so a full one is asked for again, larger.
@@ -112,7 +180,7 @@ mod host {
 
     /// The command line of an open process, or nothing when it has ended or keeps none. The buffer is made of words
     /// that align the header, and is kept for the next process.
-    fn command_line(process: &OwnedHandle, buffer: &mut Vec<usize>) -> Option<String> {
+    fn command_line(process: &OwnedHandle, buffer: &mut Vec<usize>) -> Option<Vec<u16>> {
         if buffer.is_empty() {
             buffer.resize(512, 0);
         }
@@ -144,62 +212,74 @@ mod host {
             }
             // SAFETY: the header names `length` bytes of text that the same call wrote into the buffer behind it.
             let text = unsafe { std::slice::from_raw_parts(header.text, usize::from(header.length) / 2) };
-            return Some(String::from_utf16_lossy(text));
+            return Some(text.to_vec());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::process_commands;
+    use super::process_arguments;
 
     /// A host with its own list says so.
     #[cfg(not(windows))]
     #[test]
     fn another_host_answers_unsupported() {
-        assert!(process_commands().is_err_and(|error| error.kind() == std::io::ErrorKind::Unsupported));
+        assert!(process_arguments().is_err_and(|error| error.kind() == std::io::ErrorKind::Unsupported));
     }
 
-    /// This process and a child are listed with their arguments, a child that ended is not, though its handle is still
-    /// open, and the system's own processes, which no user may open, do not fail the call.
+    /// Marks a run of the test program that only waits, as the child of the test below.
+    #[cfg(windows)]
+    const WAIT: &str = "INCAN_TEST_LISTED_CHILD";
+
+    /// The child: it waits until its input closes. A run without the mark does nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_child_waits() -> std::io::Result<()> {
+        if std::env::var_os(WAIT).is_some() {
+            std::io::stdin().read_line(&mut String::new())?;
+        }
+        Ok(())
+    }
+
+    /// Every argument arrives as it was given, with spaces, quotes, a colon or a backslash at its end. A child that
+    /// ended is not listed, though its handle is still open, and the system's own processes do not fail the call.
     #[cfg(windows)]
     #[test]
     fn live_processes_are_listed_with_their_arguments() -> Result<(), Box<dyn std::error::Error>> {
         use std::process::{Command, Stdio};
 
-        let own = std::process::id();
-        let mark = format!("a mark é {own}");
-        let mut child = Command::new("cmd.exe")
-            .args(["/d", "/k", "rem", &mark])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        let listed = process_commands();
-        child.kill()?;
-        child.wait()?;
-        let listed = listed?;
-        let command = |id: u32| {
-            listed
-                .iter()
-                .find(|(listed, _)| *listed == id)
-                .map(|(_, command)| command)
+        let find = |id: u32| -> std::io::Result<Option<Vec<String>>> {
+            let listed = process_arguments()?.into_iter().find(|(listed, _)| *listed == id);
+            Ok(listed.map(|(_, arguments)| arguments))
         };
-
-        let own_command = command(own).ok_or("this process is not listed")?;
-        for argument in std::env::args().skip(1) {
-            assert!(own_command.contains(&argument), "{own_command}");
-        }
-        let program = std::env::current_exe()?;
-        let name = program
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .ok_or("no program name")?;
-        assert!(own_command.contains(name), "{own_command}");
-        let quoted = format!("\"{mark}\"");
-        assert!(command(child.id()).is_some_and(|command| command.ends_with(&quoted)));
+        assert_eq!(find(std::process::id())?, Some(std::env::args().collect()));
         // Process 4 is the system itself.
-        assert!(command(4).is_none());
-        assert!(process_commands()?.iter().all(|(id, _)| *id != child.id()));
+        assert_eq!(find(4)?, None);
+        let program = std::env::current_exe()?;
+        for last in [
+            "--owner-scope=plain:1/a.lock",
+            "--owner-scope=my folder:1/a.lock",
+            "--owner-scope=my folder:",
+            "--owner-scope=q\" x:1",
+            "--owner-scope=my end\\",
+            "é ",
+            "",
+        ] {
+            let mut child = Command::new(&program)
+                .args(["a_listed_child_waits", "--skip", last])
+                .env(WAIT, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?;
+            let listed = find(child.id());
+            child.kill()?;
+            child.wait()?;
+            let program = program.to_str().ok_or("the program's path is not Unicode")?;
+            let given = [program, "a_listed_child_waits", "--skip", last].map(str::to_owned);
+            assert_eq!(listed?.as_deref(), Some(given.as_slice()));
+            assert_eq!(find(child.id())?, None);
+        }
         Ok(())
     }
 }
