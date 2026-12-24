@@ -938,4 +938,29 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A read-only file and folder are flushed, stay read-only and keep their contents.
+    #[test]
+    fn read_only_entries_are_flushed_and_stay_read_only() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-sealed-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("file");
+        std::fs::write(&file, "x")?;
+        let set = |path: &std::path::Path, readonly: bool| {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            permissions.set_readonly(readonly);
+            std::fs::set_permissions(path, permissions)
+        };
+        for path in [&file, &folder] {
+            set(path, true)?;
+            let text = path.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+            super::ordered_sync(text)?;
+            super::barrier_sync(text)?;
+            assert!(std::fs::metadata(path)?.permissions().readonly());
+        }
+        assert_eq!(std::fs::read(&file)?, b"x");
+        set(&folder, false)?;
+        set(&file, false)?;
+        std::fs::remove_dir_all(&folder)
+    }
 }

@@ -1,7 +1,7 @@
 //! Windows readings of time, memory and the running system, and the flush of a file by name.
 
 use std::ffi::c_void;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,6 +11,8 @@ use std::os::windows::io::RawHandle;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// The right to change contents, or the entries of a folder.
 const FILE_WRITE_DATA: u32 = 0x2;
+/// The right to change attributes.
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 /// `HKEY_LOCAL_MACHINE`.
 const LOCAL_MACHINE: isize = 0x8000_0002_u32.cast_signed() as isize;
 /// `RRF_RT_REG_QWORD`: accept only a 64-bit number.
@@ -162,13 +164,41 @@ fn install_time() -> io::Result<u64> {
 
 /// Write a file, or the entries of a folder, through to stable storage, in the order of the calls.
 ///
-/// Windows flushes only through a handle that may write, so a file must be flushed before it is made read-only.
+/// Windows flushes only through a handle that may write, which it refuses for a read-only file. Such a file is made
+/// writable for the moment it takes to open it and is read-only again before the flush, which then covers that too.
 pub fn barrier_sync(path: &str) -> io::Result<()> {
+    let refused = match open_to_flush(path) {
+        Ok(file) => return file.sync_all(),
+        Err(error) => error,
+    };
+    let sealed = std::fs::metadata(path)?.permissions();
+    if refused.kind() != io::ErrorKind::PermissionDenied || !sealed.readonly() {
+        return Err(refused);
+    }
+    let mut writable = sealed.clone();
+    // On Windows this clears one attribute; it gives no one access that the file's own access list does not give.
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(path, writable)?;
+    let opened = open_to_flush(path);
+    match opened {
+        Ok(file) => {
+            file.set_permissions(sealed)?;
+            file.sync_all()
+        }
+        Err(error) => {
+            std::fs::set_permissions(path, sealed)?;
+            Err(error)
+        }
+    }
+}
+
+/// Open a file or a folder with the rights to flush it and to change its attributes.
+fn open_to_flush(path: &str) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(FILE_WRITE_DATA)
+        .access_mode(FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?
-        .sync_all()
+        .open(path)
 }
 
 #[cfg(test)]
