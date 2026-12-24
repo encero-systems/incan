@@ -205,7 +205,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         ))
     });
     incan_driver::invocation_trace::initialize()?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = adapter::stable_link::received(std::env::args().skip(1).collect())?;
     if args
         .iter()
         .any(|argument| argument.starts_with(adapter::stable_link::STORE_ARGUMENT))
