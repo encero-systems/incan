@@ -8,7 +8,9 @@
 use std::fs::File;
 use std::io;
 
-pub use incan_std_primitives::ownership::{only_owner_reaches, path_owner, restrict_to_owner};
+pub use incan_std_primitives::ownership::{
+    create_private, only_owner_opens, only_owner_reaches, path_owner, restrict_to_owner,
+};
 
 use crate::LocalStream;
 #[cfg(windows)]

@@ -23,7 +23,9 @@ use std::sync::OnceLock;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
-pub use ownership::{EntropySource, only_owner_reaches, path_owner, peer_owner, restrict_to_owner};
+pub use ownership::{
+    EntropySource, create_private, only_owner_opens, only_owner_reaches, path_owner, peer_owner, restrict_to_owner,
+};
 #[cfg(unix)]
 pub use process_boundary::{
     CancellablePipe, LocalListener, LocalStream, PipeCancellation, ProcessProbe, dial_nonblocking, listener_descriptor,
