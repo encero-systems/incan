@@ -567,6 +567,38 @@ const TWIN_CASES: &[SourceRow<TypeChecker>] = &[
             Ok(())
         },
     },
+    // Async calls are futures until a consuming await or generic argument boundary handles them.
+    SourceRow {
+        name: "async_outputs_are_not_unawaited_collection_elements",
+        source: "async def ready(value: {borrow:int}) -> int:\n    return value\n\ndef discard[T](value: T) -> None:\n    pass\n\nasync def correct(value: {borrow:int}) -> int:\n    ready(value)\n    discard(ready(value))\n    return await ready(value)\n\ndef incorrect(value: {borrow:int}) -> list[int]:\n    return [ready(value)]\n",
+        check: |_source, checker| {
+            assert_eq!(checker.errors.len(), 1, "{:?}", checker.errors);
+            assert!(checker.errors[0].message.contains("async call"), "{:?}", checker.errors);
+            assert!(!checker.errors[0].hints().is_empty(), "{:?}", checker.errors);
+            Ok(())
+        },
+    },
+    SourceRow {
+        name: "deferred_generators_do_not_capture_or_yield_loans",
+        source: "def items(value: {borrow:int}) -> Generator[int]:\n    yield value\n\ndef borrowed_items(value: {borrow:int}) -> None:\n    inputs = [value]\n    results = (item for item in inputs).collect()\n    assert len(results) == 1\n",
+        check: |_source, checker| {
+            assert!(checker.errors.len() >= 2, "{:?}", checker.errors);
+            assert!(
+                checker.errors.iter().all(|error| !error.hints().is_empty()),
+                "{:?}",
+                checker.errors
+            );
+            Ok(())
+        },
+    },
+    SourceRow {
+        name: "deferred_generators_keep_owned_callables_and_decimals",
+        source: "def inc(value: int) -> int:\n    return value + 1\n\ndef prices(price: decimal[8, 2]) -> Generator[decimal[8, 2]]:\n    yield price\n\ndef items(price: decimal[8, 2]) -> None:\n    callbacks = (callback for callback in [inc]).collect()\n    totals = (value for value in [price]).collect()\n    assert len(callbacks) == 1 and len(totals) == 1\n",
+        check: |_source, checker| {
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+            Ok(())
+        },
+    },
     // One type (RFC 164): an owned `Err` payload takes a clone of a borrowed value, so a borrowed generic argument
     // whose type parameter has no `Clone` bound is refused in the checker, in both spellings; a borrowed value
     // with a clone, a bounded type parameter's included, is admitted.

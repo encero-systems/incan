@@ -828,7 +828,7 @@ impl SourceAccesses<'_, '_> {
             .and_then(|loan| self.proof.graph.loans.get(loan.0))
             .ok_or("source access method receiver has no checked loan")?;
         match &loan.source.root {
-            flow::Root::Temporary { .. } => self.expression(receiver, true),
+            flow::Root::Temporary { .. } | flow::Root::DeferredEnvironment { .. } => self.expression(receiver, true),
             flow::Root::Binding(_) => {
                 if self.place(receiver)?.is_some() {
                     return Ok(());

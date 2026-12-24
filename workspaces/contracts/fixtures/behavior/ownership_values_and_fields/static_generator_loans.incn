@@ -1,0 +1,32 @@
+# behavior: Static generator readers lend their sources locally and explicit snapshots remain independent
+# expect-stdout:
+#   1
+#   3
+#   a
+#   bb
+#   1
+#   1
+#   3
+
+static ROWS: list[int] = [1]
+static WORDS: list[str] = ["a", "bb"]
+
+
+def width(word: str) -> int:
+    """Observe an item through a named Callable."""
+    return len(word)
+
+
+def main() -> None:
+    """Consume lent readers, then change a static independently of its explicit snapshot."""
+    for value in (row for row in ROWS):
+        println(value)
+    lengths = (len(row) for row in WORDS)
+    println(lengths.sum())
+    for word in (row for row in WORDS):
+        println(word)
+    independent = (row for row in ROWS.clone())
+    ROWS.append(2)
+    println(independent.sum())
+    println(WORDS.iter().take(1).map((word) => len(word)).sum())
+    println(WORDS.iter().map(width).sum())

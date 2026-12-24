@@ -420,3 +420,16 @@ mod shared_value {
         T::deserialize(deserializer).map(Arc::new)
     }
 }
+
+/// Compiler-owned layouts have no user-defined formatting, hashing, comparison or copy callback.
+pub fn native_value(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Primitive(_) | IncanType::Decimal { .. } => true,
+        IncanType::Ref(ty) | IncanType::RefMut(ty) => native_value(ty),
+        IncanType::Tuple(types) => types.iter().all(native_value),
+        IncanType::Generic { base, args } => {
+            incan_lang::lang::types::collections::from_str(base).is_some() && args.iter().all(native_value)
+        }
+        _ => false,
+    }
+}

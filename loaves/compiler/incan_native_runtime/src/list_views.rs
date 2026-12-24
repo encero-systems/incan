@@ -40,6 +40,12 @@ impl<'a, T> ListSlice<'a, T> {
         (0..length).map(|position| self.at(int_length(position)))
     }
 
+    /// Move the small selection into a lazy cursor, retaining its original element loans and normalized bounds.
+    pub fn into_iter(self) -> impl ExactSizeIterator<Item = &'a T> + DoubleEndedIterator + 'a {
+        let length = usize::try_from(self.count).unwrap_or(usize::MAX);
+        (0..length).map(move |position| self.at(int_length(position)))
+    }
+
     /// Read a position already normalized against the selection's count. The count excludes the endpoint, so this
     /// multiplication and addition name an original in-bounds index even for a negative or minimum signed stride.
     fn at(&self, position: i64) -> &'a T {

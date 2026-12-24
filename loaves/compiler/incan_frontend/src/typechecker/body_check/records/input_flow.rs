@@ -30,6 +30,9 @@ pub(super) fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<Strin
 fn root(positions: &Positions, value: &Root, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
     match value {
         Root::Binding(identity) => fields.extend(["binding".into(), positions.identity(identity)?]),
+        Root::DeferredEnvironment { .. } => {
+            return Err(NodeBindingError::Unsupported("revision-local deferred environment"));
+        }
         Root::Temporary {
             owner,
             expression,

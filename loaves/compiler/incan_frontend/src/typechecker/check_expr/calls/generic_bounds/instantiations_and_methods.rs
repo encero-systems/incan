@@ -448,7 +448,7 @@ impl TypeChecker {
         self.type_info
             .record_call_site_callable_params_exact(call_site_span, &resolved_params);
         if method_info.is_async {
-            self.warn_if_unawaited_async_call(method, call_site_span);
+            self.record_async_call_use(method, call_site_span);
         }
         self.check_capturing_call_arguments(method_info.identity.as_ref(), method, &method_info.params, args);
 

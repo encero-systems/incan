@@ -369,6 +369,10 @@ impl TypeChecker {
                 self.check_overload_binary((left, left_ty), op, (right, right_ty), span, expected_return_ty)
             }
             BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                    self.allow_body_ir_empty_collection_typed_read(left, &right_ty);
+                    self.allow_body_ir_empty_collection_typed_read(right, &left_ty);
+                }
                 self.check_comparison_binary((left, left_ty), op, (right, right_ty), span)
             }
             BinaryOp::In | BinaryOp::NotIn => {

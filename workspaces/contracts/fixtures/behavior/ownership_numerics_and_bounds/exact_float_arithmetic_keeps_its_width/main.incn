@@ -1,4 +1,4 @@
-# behavior: 5 former ownership numerics and bounds cases run in order, each program from its own module: exact_float_arithmetic_keeps_its_width, generic_functions_reuse_callables_models_and_payloads, generic_model_method_formats_its_type_parameter, integer_overflow_helpers_and_explicit_resizes, reflection_over_a_generic_value
+# behavior: Integer overflow helpers retain every registered width; 5 former ownership numerics and bounds cases run in order, each program from its own module: exact_float_arithmetic_keeps_its_width, generic_functions_reuse_callables_models_and_payloads, generic_model_method_formats_its_type_parameter, integer_overflow_helpers_and_explicit_resizes, reflection_over_a_generic_value
 # expect-stdout:
 #  0.3
 #  0.3 0.25 2.5 0.1

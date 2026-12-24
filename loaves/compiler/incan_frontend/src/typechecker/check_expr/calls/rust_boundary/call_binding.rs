@@ -461,8 +461,8 @@ impl TypeChecker {
         if sig.is_async {
             self.type_info.rust.async_call_realizations.insert(span);
         }
-        if sig.is_async && !self.is_in_await_operand(span) {
-            self.errors.push(errors::async_call_without_await(path, span));
+        if sig.is_async {
+            self.record_async_call_use(path, span);
         }
         let expected_params = self.rust_params_as_callable_params(&sig.params, path);
         let arg_types = self.check_rust_call_argument_types(sig, args, &expected_params);

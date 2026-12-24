@@ -250,6 +250,7 @@ impl TypeChecker {
         // Define parameters after checking defaults so a declaration-owned default cannot resolve a callable-frame
         // binding. The function body still receives its ordinary parameter locals below. Its `mut` bindings are its
         // own: the set starts empty and the enclosing set is restored afterwards.
+        let has_yield = any_expr_in_body(&func.body, |expr| matches!(expr, Expr::Yield(_)));
         let previous_mutable_bindings = std::mem::take(&mut self.mutable_bindings);
         let mut_param_body = self.enter_mut_param_body(
             &func.name,
@@ -260,11 +261,13 @@ impl TypeChecker {
         );
         self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
+            if has_yield && fixture_args.is_none() && return_type.generator_element_type().is_some() {
+                self.refuse_generator_loan(&resolved_ty, param.span, "input");
+            }
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
 
         // ---- Yield and native-call contexts ----
-        let has_yield = any_expr_in_body(&func.body, |expr| matches!(expr, Expr::Yield(_)));
         // RFC 006 requires a reachable `yield`: one after an unconditional `return` in its block never runs.
         let has_reachable_yield = has_yield && super::reachability::body_has_reachable_yield(&func.body);
         if return_type.generator_element_type().is_some() && !has_reachable_yield && !body_has_return_value(&func.body)
@@ -276,9 +279,12 @@ impl TypeChecker {
             YieldContext::Fixture
         } else if has_yield {
             match return_type.generator_element_type() {
-                Some(element_ty) => YieldContext::Generator {
-                    element_ty: element_ty.clone(),
-                },
+                Some(element_ty) => {
+                    self.refuse_generator_loan(element_ty, func.return_type.span, "yielded item");
+                    YieldContext::Generator {
+                        element_ty: element_ty.clone(),
+                    }
+                }
                 None => YieldContext::Disallowed,
             }
         } else {
@@ -727,6 +733,7 @@ impl TypeChecker {
                 let param_ty = self.callable_value_annotation(param_ty, &annotation.node, param.node.is_mut);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
                 if !param.node.kind.is_fixed() {
+                    self.refuse_rest_input_ownership(&param_ty, param.node.ty.span);
                     return param_ty;
                 }
                 let Some(default) = &param.node.default else {

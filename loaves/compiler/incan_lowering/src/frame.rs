@@ -81,7 +81,6 @@ pub struct Builder {
     pub iterators: Vec<(i64, i64)>,
     pub borrowed_items: Vec<i64>,
     pub in_place_items: Vec<i64>,
-    pub partial_callables: Vec<(i64, Vec<bool>)>,
     /// Exact declaration that owns defaults for each named item minted in this frame.
     pub(crate) item_defaults: std::collections::BTreeMap<String, crate::function_items::ItemDefaultSource>,
     /// Named callable arguments whose checked forwarding can require the supplier's defaults.
@@ -125,8 +124,10 @@ pub struct Builder {
     pub(crate) static_loop_elided: BTreeSet<i64>,
     /// Active iterator slot and native guard owner, released at that loop's common exit.
     pub(crate) static_loop_owners: Vec<(i64, i64)>,
+    /// Absolute slots of fresh builtin ranges whose direct consumer uses a lazy cursor.
+    pub(crate) lazy_ranges: BTreeSet<i64>,
     pub step_bindings: Vec<i64>,
-    pub step_clauses: Vec<(i64, i64, Vec<i64>)>,
+    pub step_clauses: Vec<crate::generator_clauses::LaterClause>,
     pub scoped_locals: Vec<(i64, i64)>,
     pub scope_parents: Vec<(i64, i64)>,
     pub loop_scopes: Vec<i64>,
@@ -135,6 +136,8 @@ pub struct Builder {
     pub forbidden_reads: Vec<i64>,
     pub moved_tuple_fields: Vec<(i64, i64)>,
     pub body_identity: Option<CanonicalSymbolId>,
+    /// The active executable's existing statement owner; declaration headers may have detached their body.
+    pub(crate) checked_block: Option<std::sync::Arc<incan_semantics_core::body_ir::Block>>,
     pub checked_local_types: std::sync::Arc<[IncanType]>,
     pub initializing_decorator: Option<CanonicalSymbolId>,
     pub cached_decorator: i64,

@@ -264,6 +264,7 @@ impl CheckedInputBody<'_> {
                     .ok_or("explicit method receiver has no checked loan")?;
                 let valid = match &loan.source.root {
                     super::flow::Root::Binding(_) => true,
+                    super::flow::Root::DeferredEnvironment { .. } => false,
                     super::flow::Root::Temporary {
                         owner,
                         expression,

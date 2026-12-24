@@ -1,0 +1,44 @@
+# behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking and wrong arities
+# expect-diagnostic: INCAN-T0001
+
+"""Keep builtin input failures in checking at the original source expressions."""
+
+
+def unsupported_integer_conversion() -> int:
+    """A collection is not a scalar conversion input."""
+    return int([1])
+
+
+def unsupported_range() -> list[int]:
+    """Range bounds require int values."""
+    return range("3")
+
+
+def unsupported_unpack() -> int:
+    """Numeric builtin arguments are passed directly."""
+    return int(*(1,))
+
+
+def unsupported_text_arity() -> str:
+    """Text conversion has at most one argument."""
+    return str(1, 2)
+
+
+def unsupported_file_read_arity() -> Result[str, str]:
+    """File reads require a path argument."""
+    return read_file()
+
+
+def unsupported_file_write_arity() -> Result[None, str]:
+    """File writes require both a path and text."""
+    return write_file("path")
+
+
+def unsupported_optional_length() -> int:
+    """Unwrap an optional value before measuring a collection payload."""
+    return len(Some(1))
+
+
+def unsupported_callable_length() -> int:
+    """A callable has no collection length."""
+    return len(() => 1)

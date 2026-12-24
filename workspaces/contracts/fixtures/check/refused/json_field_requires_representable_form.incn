@@ -1,0 +1,16 @@
+# behavior: JSON derives refuse anonymous unions without a defined JSON representation
+# expect-diagnostic: INCAN-T0001
+
+"""Use a concrete field type or a named serializable enum for a JSON payload."""
+
+from std.serde import json
+
+
+@derive(json)
+model UnionField:
+    value: int | str
+
+
+@derive(json)
+model NestedUnionField:
+    values: list[int | str]

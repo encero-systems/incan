@@ -7,7 +7,7 @@ use incan_mir_plan_native::{ExternalFunction, Place, PlanType, RvalueKind, Sourc
 use incan_semantics_core::body_ir::{
     AssertionKind, Block, Body, BodyIrModule, BuiltinFnId, CallableTarget, Callee, GlobalPlace, LocalId, Operand,
     OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, ScopeId, Statement, StatementKind, StaticDeclaration,
-    StorageAccess,
+    StorageAccess, native_value,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, canonical_module_identity};
 
@@ -38,11 +38,14 @@ pub(crate) enum LoopAdapter {
     Enumerate,
     Zip(SourcePlace),
     Sorted,
+    Values,
 }
 
 /// Admit source initializers whose exact builtin iterator is polled by this loop. Include every intervening
 /// statement in the proof: a zip's second input must not change its already borrowed first input.
 pub(crate) fn prepare(module: &BodyIrModule, builder: &mut Builder, block: &Block) -> Result<(), String> {
+    crate::static_generator_loans::prepare(module, builder, block)?;
+    crate::static_generator_loans::lend_items(module, builder, block)?;
     if !block
         .stmts
         .iter()
@@ -178,7 +181,7 @@ fn uninitialized_modules(module: &BodyIrModule, frame: &Body) -> BTreeSet<String
 }
 
 /// Follow only one-use compiler temporaries, preserving all authored values and evaluation-order effects.
-fn original_source(
+pub(crate) fn original_source(
     module: &BodyIrModule,
     builder: &Builder,
     block: &Block,
@@ -371,7 +374,7 @@ pub(crate) fn initialize(builder: &mut Builder, target: &SourcePlace, span: &Sou
 
 /// Keep read-only item slots and their normalized enumerate/zip bindings as references. Those bindings move the
 /// polled temporary into the source name; the transfer itself does not demand an owned element.
-fn lend_read_only_items(
+pub(crate) fn lend_read_only_items(
     builder: &mut Builder,
     frame: &Body,
     block: &Block,
@@ -508,19 +511,6 @@ fn contains_reference(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(_) | IncanType::RefMut(_) => true,
         IncanType::Tuple(types) | IncanType::Generic { args: types, .. } => types.iter().any(contains_reference),
-        _ => false,
-    }
-}
-
-/// Compiler-owned layouts have no user-defined formatting, hashing, comparison or copy callback.
-fn native_value(ty: &IncanType) -> bool {
-    match ty {
-        IncanType::Primitive(_) | IncanType::Decimal { .. } => true,
-        IncanType::Ref(ty) | IncanType::RefMut(ty) => native_value(ty),
-        IncanType::Tuple(types) => types.iter().all(native_value),
-        IncanType::Generic { base, args } => {
-            incan_lang::lang::types::collections::from_str(base).is_some() && args.iter().all(native_value)
-        }
         _ => false,
     }
 }
@@ -756,7 +746,8 @@ fn loop_guards(
 }
 
 /// Own one actual static lock in the frame's owner ledger. A same-thread enclosing loan of this storage is shared.
-fn acquire_guard(
+/// An eager loop keeps this owner in the frame's cleanup ledger; a checked lazy reader moves it into its cursor.
+pub(crate) fn acquire_guard(
     builder: &mut Builder,
     iterator: i64,
     global: &GlobalPlace,

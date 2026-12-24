@@ -52,6 +52,9 @@ pub def main() -> None:
     """
     # 1. Check successful and refused conversions across integer widths.
     check_fixed_width_conversions()
+    check_signed_helpers()
+    check_unsigned_helpers()
+    check_pointer_width_helpers()
     high: u8 = 250
     low: u8 = 5
     twenty: u8 = 20
@@ -76,3 +79,171 @@ pub def main() -> None:
     show(wide.try_resize[u8]())
     println(wide.wrapping_resize[u8]())
     println(wide.saturating_resize[u8]())
+
+
+def check_signed_helpers() -> None:
+    """Keep every overflow policy at its registered signed integer width."""
+    i8_value: i8 = 2i8
+    assert i8_value.checked_add(i8_value) == Some(4i8)
+    assert i8_value.checked_sub(i8_value) == Some(0i8)
+    assert i8_value.checked_mul(i8_value) == Some(4i8)
+    assert i8_value.checked_pow(3u32) == Some(8i8)
+    assert i8_value.wrapping_add(i8_value) == 4i8
+    assert i8_value.wrapping_sub(i8_value) == 0i8
+    assert i8_value.wrapping_mul(i8_value) == 4i8
+    assert i8_value.wrapping_pow(3u32) == 8i8
+    assert i8_value.saturating_add(i8_value) == 4i8
+    assert i8_value.saturating_sub(i8_value) == 0i8
+    assert i8_value.saturating_mul(i8_value) == 4i8
+    assert i8_value.saturating_pow(3u32) == 8i8
+    i16_value: i16 = 2i16
+    assert i16_value.checked_add(i16_value) == Some(4i16)
+    assert i16_value.checked_sub(i16_value) == Some(0i16)
+    assert i16_value.checked_mul(i16_value) == Some(4i16)
+    assert i16_value.checked_pow(3u32) == Some(8i16)
+    assert i16_value.wrapping_add(i16_value) == 4i16
+    assert i16_value.wrapping_sub(i16_value) == 0i16
+    assert i16_value.wrapping_mul(i16_value) == 4i16
+    assert i16_value.wrapping_pow(3u32) == 8i16
+    assert i16_value.saturating_add(i16_value) == 4i16
+    assert i16_value.saturating_sub(i16_value) == 0i16
+    assert i16_value.saturating_mul(i16_value) == 4i16
+    assert i16_value.saturating_pow(3u32) == 8i16
+    i32_value: i32 = 2i32
+    assert i32_value.checked_add(i32_value) == Some(4i32)
+    assert i32_value.checked_sub(i32_value) == Some(0i32)
+    assert i32_value.checked_mul(i32_value) == Some(4i32)
+    assert i32_value.checked_pow(3u32) == Some(8i32)
+    assert i32_value.wrapping_add(i32_value) == 4i32
+    assert i32_value.wrapping_sub(i32_value) == 0i32
+    assert i32_value.wrapping_mul(i32_value) == 4i32
+    assert i32_value.wrapping_pow(3u32) == 8i32
+    assert i32_value.saturating_add(i32_value) == 4i32
+    assert i32_value.saturating_sub(i32_value) == 0i32
+    assert i32_value.saturating_mul(i32_value) == 4i32
+    assert i32_value.saturating_pow(3u32) == 8i32
+    int_value: i64 = 2i64
+    assert int_value.checked_add(int_value) == Some(4i64)
+    assert int_value.checked_sub(int_value) == Some(0i64)
+    assert int_value.checked_mul(int_value) == Some(4i64)
+    assert int_value.checked_pow(3u32) == Some(8i64)
+    assert int_value.wrapping_add(int_value) == 4i64
+    assert int_value.wrapping_sub(int_value) == 0i64
+    assert int_value.wrapping_mul(int_value) == 4i64
+    assert int_value.wrapping_pow(3u32) == 8i64
+    assert int_value.saturating_add(int_value) == 4i64
+    assert int_value.saturating_sub(int_value) == 0i64
+    assert int_value.saturating_mul(int_value) == 4i64
+    assert int_value.saturating_pow(3u32) == 8i64
+    i128_value: i128 = 2i128
+    assert i128_value.checked_add(i128_value) == Some(4i128)
+    assert i128_value.checked_sub(i128_value) == Some(0i128)
+    assert i128_value.checked_mul(i128_value) == Some(4i128)
+    assert i128_value.checked_pow(3u32) == Some(8i128)
+    assert i128_value.wrapping_add(i128_value) == 4i128
+    assert i128_value.wrapping_sub(i128_value) == 0i128
+    assert i128_value.wrapping_mul(i128_value) == 4i128
+    assert i128_value.wrapping_pow(3u32) == 8i128
+    assert i128_value.saturating_add(i128_value) == 4i128
+    assert i128_value.saturating_sub(i128_value) == 0i128
+    assert i128_value.saturating_mul(i128_value) == 4i128
+    assert i128_value.saturating_pow(3u32) == 8i128
+
+
+def check_unsigned_helpers() -> None:
+    """Keep every overflow policy at its registered unsigned integer width."""
+    u8_value: u8 = 2u8
+    assert u8_value.checked_add(u8_value) == Some(4u8)
+    assert u8_value.checked_sub(u8_value) == Some(0u8)
+    assert u8_value.checked_mul(u8_value) == Some(4u8)
+    assert u8_value.checked_pow(3u32) == Some(8u8)
+    assert u8_value.wrapping_add(u8_value) == 4u8
+    assert u8_value.wrapping_sub(u8_value) == 0u8
+    assert u8_value.wrapping_mul(u8_value) == 4u8
+    assert u8_value.wrapping_pow(3u32) == 8u8
+    assert u8_value.saturating_add(u8_value) == 4u8
+    assert u8_value.saturating_sub(u8_value) == 0u8
+    assert u8_value.saturating_mul(u8_value) == 4u8
+    assert u8_value.saturating_pow(3u32) == 8u8
+    u16_value: u16 = 2u16
+    assert u16_value.checked_add(u16_value) == Some(4u16)
+    assert u16_value.checked_sub(u16_value) == Some(0u16)
+    assert u16_value.checked_mul(u16_value) == Some(4u16)
+    assert u16_value.checked_pow(3u32) == Some(8u16)
+    assert u16_value.wrapping_add(u16_value) == 4u16
+    assert u16_value.wrapping_sub(u16_value) == 0u16
+    assert u16_value.wrapping_mul(u16_value) == 4u16
+    assert u16_value.wrapping_pow(3u32) == 8u16
+    assert u16_value.saturating_add(u16_value) == 4u16
+    assert u16_value.saturating_sub(u16_value) == 0u16
+    assert u16_value.saturating_mul(u16_value) == 4u16
+    assert u16_value.saturating_pow(3u32) == 8u16
+    u32_value: u32 = 2u32
+    assert u32_value.checked_add(u32_value) == Some(4u32)
+    assert u32_value.checked_sub(u32_value) == Some(0u32)
+    assert u32_value.checked_mul(u32_value) == Some(4u32)
+    assert u32_value.checked_pow(3u32) == Some(8u32)
+    assert u32_value.wrapping_add(u32_value) == 4u32
+    assert u32_value.wrapping_sub(u32_value) == 0u32
+    assert u32_value.wrapping_mul(u32_value) == 4u32
+    assert u32_value.wrapping_pow(3u32) == 8u32
+    assert u32_value.saturating_add(u32_value) == 4u32
+    assert u32_value.saturating_sub(u32_value) == 0u32
+    assert u32_value.saturating_mul(u32_value) == 4u32
+    assert u32_value.saturating_pow(3u32) == 8u32
+    u64_value: u64 = 2u64
+    assert u64_value.checked_add(u64_value) == Some(4u64)
+    assert u64_value.checked_sub(u64_value) == Some(0u64)
+    assert u64_value.checked_mul(u64_value) == Some(4u64)
+    assert u64_value.checked_pow(3u32) == Some(8u64)
+    assert u64_value.wrapping_add(u64_value) == 4u64
+    assert u64_value.wrapping_sub(u64_value) == 0u64
+    assert u64_value.wrapping_mul(u64_value) == 4u64
+    assert u64_value.wrapping_pow(3u32) == 8u64
+    assert u64_value.saturating_add(u64_value) == 4u64
+    assert u64_value.saturating_sub(u64_value) == 0u64
+    assert u64_value.saturating_mul(u64_value) == 4u64
+    assert u64_value.saturating_pow(3u32) == 8u64
+    u128_value: u128 = 2u128
+    assert u128_value.checked_add(u128_value) == Some(4u128)
+    assert u128_value.checked_sub(u128_value) == Some(0u128)
+    assert u128_value.checked_mul(u128_value) == Some(4u128)
+    assert u128_value.checked_pow(3u32) == Some(8u128)
+    assert u128_value.wrapping_add(u128_value) == 4u128
+    assert u128_value.wrapping_sub(u128_value) == 0u128
+    assert u128_value.wrapping_mul(u128_value) == 4u128
+    assert u128_value.wrapping_pow(3u32) == 8u128
+    assert u128_value.saturating_add(u128_value) == 4u128
+    assert u128_value.saturating_sub(u128_value) == 0u128
+    assert u128_value.saturating_mul(u128_value) == 4u128
+    assert u128_value.saturating_pow(3u32) == 8u128
+
+
+def check_pointer_width_helpers() -> None:
+    """Keep every overflow policy at its registered pointer width integer width."""
+    isize_value: isize = 2isize
+    assert isize_value.checked_add(isize_value) == Some(4isize)
+    assert isize_value.checked_sub(isize_value) == Some(0isize)
+    assert isize_value.checked_mul(isize_value) == Some(4isize)
+    assert isize_value.checked_pow(3u32) == Some(8isize)
+    assert isize_value.wrapping_add(isize_value) == 4isize
+    assert isize_value.wrapping_sub(isize_value) == 0isize
+    assert isize_value.wrapping_mul(isize_value) == 4isize
+    assert isize_value.wrapping_pow(3u32) == 8isize
+    assert isize_value.saturating_add(isize_value) == 4isize
+    assert isize_value.saturating_sub(isize_value) == 0isize
+    assert isize_value.saturating_mul(isize_value) == 4isize
+    assert isize_value.saturating_pow(3u32) == 8isize
+    usize_value: usize = 2usize
+    assert usize_value.checked_add(usize_value) == Some(4usize)
+    assert usize_value.checked_sub(usize_value) == Some(0usize)
+    assert usize_value.checked_mul(usize_value) == Some(4usize)
+    assert usize_value.checked_pow(3u32) == Some(8usize)
+    assert usize_value.wrapping_add(usize_value) == 4usize
+    assert usize_value.wrapping_sub(usize_value) == 0usize
+    assert usize_value.wrapping_mul(usize_value) == 4usize
+    assert usize_value.wrapping_pow(3u32) == 8usize
+    assert usize_value.saturating_add(usize_value) == 4usize
+    assert usize_value.saturating_sub(usize_value) == 0usize
+    assert usize_value.saturating_mul(usize_value) == 4usize
+    assert usize_value.saturating_pow(3u32) == 8usize

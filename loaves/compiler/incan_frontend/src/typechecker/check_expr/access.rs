@@ -709,9 +709,13 @@ impl TypeChecker {
             });
         }
         match base_ty {
-            ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32) => (index == 0
-                && float_methods::from_str(method) == Some(float_methods::FloatMethodId::Powf))
-            .then(|| base_ty.clone()),
+            ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32) if index == 0 => {
+                match float_methods::from_str(method) {
+                    Some(float_methods::FloatMethodId::Powf) => Some(base_ty.clone()),
+                    Some(float_methods::FloatMethodId::Powi) => Some(ResolvedType::Numeric(NumericTypeId::I32)),
+                    _ => None,
+                }
+            }
             ResolvedType::Generic(name, args) => match (collection_type_id(name.as_str()), args.as_slice()) {
                 (Some(CollectionTypeId::List), [element]) => match (list_methods::from_str(method)?, index) {
                     (list_methods::ListMethodId::Append, 0) => Some(element.clone()),

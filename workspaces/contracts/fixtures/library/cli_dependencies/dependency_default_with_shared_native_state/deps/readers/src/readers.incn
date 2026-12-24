@@ -46,6 +46,12 @@ pub def packs(head: int = 2, *tail: int, **named: int) -> int:
     return head + len(tail) + len(named)
 
 
+pub def acquire_reader(a: int, b: int, value: Option[int] = None) -> int:
+    """Keep old two-argument callers valid after adding a defaulted Option parameter."""
+    assert value is None
+    return a + b
+
+
 pub def positions(a: int = 2, /, b: int = 3, *, c: int = 4) -> int:
     """Keep defaults for positional-only, ordinary and keyword-only parameters."""
     return a + b + c

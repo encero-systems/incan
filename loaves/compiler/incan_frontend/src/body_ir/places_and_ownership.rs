@@ -381,6 +381,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
+    /// Select both lifetime views by the same exact callable owner, keeping source-only release authority separate
+    /// from executable argument and local-mode contracts.
+    pub(super) fn set_input_owner(&mut self, owner: &CanonicalSymbolId) {
+        self.input_body = self.type_info.checked_input_body(owner);
+        self.static_storage = self.type_info.checked_static_storage(owner);
+    }
+
     /// Release initialized source storage at the checked end of its dependent uses. Scope drops still cover
     /// paths that leave before this boundary. A non-owning alias has no independent storage to release.
     pub(super) fn insert_dependent_storage_drops(
@@ -390,11 +397,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         before: bool,
     ) {
-        let Ok(Some(proof)) = &self.input_body else {
-            return;
-        };
-        let mut ending = proof
-            .storage_ends(span, before)
+        let ending = self
+            .input_body
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .into_iter()
+            .flat_map(|proof| proof.storage_ends(span, before))
+            .chain(
+                self.static_storage
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|proof| proof.storage_ends(span, before)),
+            )
             .into_iter()
             .filter_map(|identity| self.identity_bindings.get(identity).copied())
             .filter(|local| {
@@ -404,9 +419,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 })
                 .any(|scope| scope == declared)
             })
-            .collect::<Vec<_>>();
-        ending.sort_unstable_by(|left, right| right.cmp(left));
-        stmts.extend(ending.into_iter().map(|local| bir::Statement {
+            .collect::<std::collections::BTreeSet<_>>();
+        stmts.extend(ending.into_iter().rev().map(|local| bir::Statement {
             kind: bir::StatementKind::Drop { local },
             span,
         }));

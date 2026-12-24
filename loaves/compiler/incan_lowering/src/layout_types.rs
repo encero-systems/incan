@@ -20,7 +20,7 @@ use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::enums::enum_type;
 use crate::lists::{exclusive_reference, list_parameter_type};
 use crate::models::{hashed_element, model_type};
-use crate::native_type_identity::{ConstructorIndex, OWNED_CALLABLE_STORAGE, constructor_index};
+use crate::native_type_identity::{ConstructorIndex, constructor_index};
 use crate::numerics::sized_numeric;
 use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::tuple_element;
@@ -315,11 +315,8 @@ fn generic_source_type(
             return Ok(Some(iterator));
         }
         match resolve(&arguments[0])? {
-            PlanType::Model(owner, name) => return Ok(Some(PlanType::Generator(ListLeaf::Model(owner, name), 0))),
-            PlanType::Tuple(elements) => return Ok(Some(PlanType::Generator(ListLeaf::Tuple(elements), 0))),
-            PlanType::Enum(owner, name) => return Ok(Some(PlanType::Generator(ListLeaf::Enum(owner, name), 0))),
             PlanType::List(leaf, depth) => return Ok(Some(PlanType::Generator(leaf, depth))),
-            _ => {}
+            item => return Ok(Some(PlanType::Generator(collection_leaf(&item)?, 0))),
         }
     }
     if collection_type(base) == Some(CollectionTypeId::Tuple) {

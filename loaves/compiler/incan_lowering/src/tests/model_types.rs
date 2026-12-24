@@ -545,6 +545,8 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 let arguments = library_model_arguments(&constructors, &module, model, &retained, &[], &[])?;
                 assert_eq!(arguments.len(), written);
             }
+            constructed_native_field_carriers(false)?;
+            constructed_native_field_carriers(true)?;
             Ok(())
         },
     },
@@ -581,3 +583,147 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
         },
     },
 ];
+
+/// A constructed Rust value needs its public field's borrowed payload layout even when `None` names no local type.
+/// Merely holding the same native value must keep its unread fields opaque.
+fn constructed_native_field_carriers(generic_owner: bool) -> Result<(), String> {
+    use incan_semantics_core::body_ir::{
+        AggregateKind, ArgumentBinding, ArgumentElement, Block, Constant, ConstructorTarget, LocalDecl, LocalId,
+        LocalOrigin, Operand, Place, Rvalue, ScopeId, Statement, StatementKind,
+    };
+
+    let wrapper = rust_item_identity("native::Wrapper").ok_or("no native wrapper identity")?;
+    let owner = rust_item_identity("native::Inputs").ok_or("no native inputs identity")?;
+    let int = IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int);
+    let element = if generic_owner {
+        IncanType::TypeVar("T0".into())
+    } else {
+        int.clone()
+    };
+    let slice = generic("[]".into(), vec![element]);
+    let borrowed = IncanType::Tuple(vec![
+        IncanType::Ref(Box::new(slice.clone())),
+        IncanType::Ref(Box::new(generic("native::Wrapper".into(), vec![slice]))),
+    ]);
+    let field = generic("Option".into(), vec![borrowed]);
+    let mut inputs = native_opaque_nominal(&owner, usize::from(generic_owner)).ok_or("no native inputs")?;
+    inputs.fields = vec!["encoded".into()];
+    inputs.field_types = vec![field.clone()];
+    inputs.field_public = vec![true];
+    let mut module = BodyIrModule::declarations_only("app".into());
+    module.nominal_declarations = vec![inputs, native_opaque_nominal(&wrapper, 1).ok_or("no native wrapper")?];
+    let mut idle = module.clone();
+    let templates = constructor_index(&idle.nominal_declarations);
+    assert!(
+        specialize_nominals_with_instances(
+            &templates,
+            &mut idle,
+            &[],
+            &mut BTreeMap::new(),
+            &RecordedLayouts::default(),
+        )?
+        .is_empty(),
+        "unread native internals demanded layouts"
+    );
+
+    let mut body = super::bodies::empty_body("main");
+    body.canonical = Some(CanonicalSymbolId {
+        kind: SemanticSourceTargetKind::Function,
+        ..identity("main")
+    });
+    body.locals.push(LocalDecl {
+        id: LocalId(0),
+        name: None,
+        identity: None,
+        ty: if generic_owner {
+            generic("native::Inputs".into(), vec![int.clone()])
+        } else {
+            IncanType::Named("native::Inputs".into())
+        },
+        inferred_loan: false,
+        origin: LocalOrigin::Temporary,
+        scope: ScopeId(0),
+        span: body.span,
+    });
+    body.block = Block {
+        scope: ScopeId(0),
+        stmts: vec![Statement {
+            span: body.span,
+            kind: StatementKind::Assign {
+                place: Place::from_local(LocalId(0)),
+                rvalue: Rvalue::Aggregate(
+                    AggregateKind::Constructor(Box::new(ConstructorTarget {
+                        name: "native::Inputs".into(),
+                        canonical: Some(owner),
+                        direct_declaration_id: None,
+                        canonical_field_layout: None,
+                        binding: ArgumentBinding::resolved_positional(1),
+                    })),
+                    vec![ArgumentElement::One(Operand::Constant(Constant::None))],
+                ),
+            },
+        }],
+    }
+    .into();
+    let repeated = body.block.stmts[0].clone();
+    std::sync::Arc::make_mut(&mut body.block).stmts.push(repeated);
+    module.bodies.push(body);
+    let field = if generic_owner {
+        incan_semantics_core::substitute_type_parameters(&field, &["T0".into()], &[int]).map_err(str::to_owned)?
+    } else {
+        field
+    };
+    verify_constructed_field_discovery(module, &field)
+}
+
+/// A live construction and its retained statement-free declaration demand the same closed payload exactly once.
+fn verify_constructed_field_discovery(mut module: BodyIrModule, field: &IncanType) -> Result<(), String> {
+    let mut retained = module.clone();
+    let facts = crate::namespace_nominal_frames(&retained);
+    assert_eq!(facts.len(), 1);
+    assert_eq!(
+        facts[0].demands.carriers.len(),
+        1,
+        "repeated construction duplicated its field demand"
+    );
+    let mut recorded = RecordedLayouts::default();
+    recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
+    retained.bodies = retained.bodies.iter().map(|body| body.declaration_view()).collect();
+    let templates = constructor_index(&module.nominal_declarations);
+    let instances = specialize_nominals_with_instances(
+        &templates,
+        &mut module,
+        &[],
+        &mut BTreeMap::new(),
+        &RecordedLayouts::default(),
+    )?;
+    assert_eq!(
+        instances
+            .iter()
+            .filter(|instance| instance.declaration.native_item == "native::Wrapper")
+            .count(),
+        1,
+        "constructed field omitted its native payload"
+    );
+    let retained_templates = constructor_index(&retained.nominal_declarations);
+    let _ =
+        specialize_nominals_with_instances(&retained_templates, &mut retained, &[], &mut BTreeMap::new(), &recorded)?;
+    assert_eq!(module.nominal_declarations, retained.nominal_declarations);
+    let constructors = constructor_index(&module.nominal_declarations);
+    let mut intrinsics = Vec::new();
+    retain_carrier(&constructors, &module, &mut intrinsics, field, "src/main.incn")?;
+    assert_eq!(intrinsics.len(), 1);
+    let PlanType::Tuple(elements) = &intrinsics[0].variants[1].fields[0] else {
+        return Err("borrowed tuple payload was not retained".into());
+    };
+    assert_eq!(elements.len(), 2);
+    assert!(matches!(
+        incan_mir_plan_native::tuple_element_type(&elements[0]),
+        PlanType::SliceRef(_)
+    ));
+    assert!(matches!(
+        incan_mir_plan_native::tuple_element_type(&elements[1]),
+        PlanType::ModelRef(..)
+    ));
+    Ok(())
+}

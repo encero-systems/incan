@@ -20,6 +20,8 @@ pub(crate) struct FrameStorage {
     pub(crate) taking: BTreeSet<i64>,
     /// Slots whose producer or alias lends a generator of pairs.
     pub(crate) pairs: BTreeSet<i64>,
+    /// Fresh builtin ranges consumed once by a direct cursor rather than observed as lists.
+    pub(crate) lazy_ranges: BTreeSet<i64>,
 }
 
 impl FrameStorage {
@@ -46,6 +48,7 @@ impl FrameStorage {
     /// Collect each builtin cursor's poll slot, and the moves that initialize one of those slots.
     fn cursors(statements: &[Statement], mut observe: impl FnMut(&Statement)) -> Self {
         let mut storage = Self::default();
+        let mut ranges = crate::range_storage_inputs::RangeReaders::default();
         let _: Result<(), Infallible> = visit_frame_statements(statements, &mut |statement| {
             match &statement.kind {
                 StatementKind::IterNext { iterator, protocol, .. } if is_builtin_iteration(protocol) => {
@@ -65,11 +68,13 @@ impl FrameStorage {
                 }
                 _ => {}
             }
+            ranges.observe(statement);
             observe(statement);
             Ok(())
         });
         let Self { polls, taking, .. } = &mut storage;
         taking.retain(|local| polls.contains(local));
+        storage.lazy_ranges = ranges.lazy(&storage.polls);
         storage
     }
 

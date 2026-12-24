@@ -81,6 +81,33 @@ pub(super) fn lower_modules(
     source: &str,
     modules: &[bir::BodyIrModule],
 ) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
+    lower_recorded_modules(source, modules, std::sync::Arc::default())
+}
+
+/// Exercise the native entry's detached executable custody instead of keeping statements in declaration headers.
+pub(super) fn lowered_retained(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
+    let mut module = body_ir_module(source)?;
+    let mut recorded = incan_lowering::RecordedLayouts::default();
+    let _resident = recorded.admit_authored_modules(
+        [incan_lowering::AuthoredModule {
+            module: &mut module,
+            source,
+            keep_resident: false,
+            retained_meanings: None,
+            native_meanings: None,
+        }],
+        incan_lowering::BodyCustody::Lowering,
+    )?;
+    assert!(module.bodies.iter().all(|body| body.block.stmts.is_empty()));
+    lower_recorded_modules(source, &[module], std::sync::Arc::new(recorded))
+}
+
+/// Both source fixtures and native-custody fixtures use the same unit planner with their checked body authority.
+fn lower_recorded_modules(
+    source: &str,
+    modules: &[bir::BodyIrModule],
+    recorded_layouts: std::sync::Arc<incan_lowering::RecordedLayouts>,
+) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let inputs = incan_lowering::SourceInputs {
         sources: modules.iter().map(|_| source.to_owned()).collect(),
         files: (0..modules.len())
@@ -92,6 +119,7 @@ pub(super) fn lower_modules(
                 }
             })
             .collect(),
+        recorded_layouts,
         ..Default::default()
     };
     let mut published = Vec::new();
@@ -135,6 +163,8 @@ fn function<'a>(plans: &'a BTreeMap<String, String>, name: &str) -> Result<&'a S
 /// Operators, a condition and an owned use read a borrowed scalar through its reference.
 #[test]
 fn borrowed_scalars_are_read_through_their_reference() -> Result<(), Box<dyn std::error::Error>> {
+    frozen_empty_queries_have_native_plans()?;
+    integer_helper_widths_have_native_plans()?;
     let template = "def add(x: {borrow:int}) -> int:\n    return x + 1\n\ndef negate(x: {borrow:int}) -> int:\n    return -x\n\ndef less(a: {borrow:int}, b: int) -> bool:\n    return a < b\n\ndef check(flag: {borrow:bool}) -> int:\n    if flag:\n        return 1\n    return 0\n\ndef peek(x: {borrow:int}) -> int:\n    return x\n\ndef copy_out(flag: {borrow_mut:bool}) -> bool:\n    return flag\n";
     for spelling in [EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
@@ -160,6 +190,7 @@ fn borrowed_scalars_are_read_through_their_reference() -> Result<(), Box<dyn std
 /// a list.
 #[test]
 fn writes_through_an_exclusive_borrow_replace_its_referent() -> Result<(), Box<dyn std::error::Error>> {
+    ordinary_async_captures_keep_their_declared_storage()?;
     let template = "def set(mut x: {borrow_mut:int}) -> None:\n    x = 3\n\ndef bump(mut x: {borrow_mut:int}, step: {borrow:int}) -> None:\n    x += step\n\ndef rename(mut text: {borrow_mut:str}) -> None:\n    text = \"changed\"\n\ndef reset(mut items: {borrow_mut:list[int]}) -> None:\n    items = [1]\n";
     for spelling in [EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
@@ -605,6 +636,9 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
 /// element through their slice views. A `mut` list and a byte string keep their vector reference.
 #[test]
 fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
+    mutable_rest_packs_have_owned_layouts()?;
+    observed_empty_literals_have_exact_layouts()?;
+    range_observations_have_one_materialization()?;
     let source = r#"
 model Point:
     x: int
@@ -828,6 +862,8 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
 /// it holds. The program is the `dev7_nested_carrier_ownership` library case.
 #[test]
 fn narrowed_lent_carrier_inputs_read_their_payload_through_the_reference() -> Result<(), Box<dyn std::error::Error>> {
+    union_payloads_have_closed_layouts()?;
+    generator_captures_keep_owned_snapshots()?;
     lowered(
         r#"
 @derive(Clone)
@@ -903,6 +939,226 @@ def run() -> None:
     println(describe(envelope.holder.value))
     envelope.holder.value = Some("replacement")
     println(describe(Some(payload(Some(Kind("deep"))))))
+"#,
+    )?;
+    Ok(())
+}
+
+/// Ordinary coroutine constructors retain all borrowed models and an evaluator's mutable owned string.
+fn ordinary_async_captures_keep_their_declared_storage() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Value:
+    count: int
+
+async def total(a: Borrowed[Value], b: Borrowed[Value]) -> int:
+    return a.count + b.count
+
+async def grow(mut value: str) -> int:
+    value += "x"
+    return len(value)
+
+async def observe(a: Borrowed[Value], b: Borrowed[Value]) -> int:
+    mut text = "a"
+    return await total(a, b) + await grow(text)
+"#;
+    let plans = planned(source)?;
+    let total = function(&plans, "__incan_async_body_total")?;
+    assert!(total.contains("ModelRef("), "{total}");
+    let grow = function(&plans, "__incan_async_body_grow")?;
+    assert!(grow.contains("String"), "{grow}");
+    Ok(())
+}
+
+/// Frozen emptiness reads each immutable receiver through the same length contract as len.
+fn frozen_empty_queries_have_native_plans() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def raw(value: FrozenBytes) -> bool:
+    return value.is_empty()
+
+def sequence(value: FrozenList[int]) -> bool:
+    return value.is_empty()
+
+def mapping(value: FrozenDict[str, int]) -> bool:
+    return value.is_empty()
+
+def unique(value: FrozenSet[int]) -> bool:
+    return value.is_empty()
+"#;
+    let plans = planned(source)?;
+    for name in ["raw", "sequence", "mapping", "unique"] {
+        assert!(function(&plans, name)?.contains("Equal"), "{}", function(&plans, name)?);
+    }
+    Ok(())
+}
+
+/// Overflow policies retain the selected native integer width for every registry-admitted helper.
+fn integer_helper_widths_have_native_plans() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::lang::types::numerics::{self, IntegerHelperFamily, IntegerHelperOperation};
+    let mut source = String::new();
+    let mut count = 0;
+    for number in numerics::NUMERIC_TYPES {
+        for helper in numerics::INTEGER_HELPERS {
+            if !numerics::supports_integer_helper(number.id, *helper) {
+                continue;
+            }
+            let name = number.canonical;
+            let result = if helper.family == IntegerHelperFamily::Checked {
+                format!("Option[{name}]")
+            } else {
+                name.into()
+            };
+            let argument = if helper.operation == IntegerHelperOperation::Pow {
+                "2u32"
+            } else {
+                "value"
+            };
+            source.push_str(&format!(
+                "def test_{name}_{}(value: {name}) -> {result}:\n    return value.{}({argument})\n\n",
+                helper.canonical, helper.canonical
+            ));
+            count += 1;
+        }
+    }
+    let plans = planned(&source)?;
+    assert!(plans.len() >= count);
+    Ok(())
+}
+
+/// Empty observed values have no inhabitant in their unconstrained slots; later writes still determine a binding.
+fn observed_empty_literals_have_exact_layouts() -> Result<(), Box<dyn std::error::Error>> {
+    for source in [
+        r#"def observe() -> None:
+    assert len([*[]]) == 0 and len([*[*[]]]) == 0
+    assert str({**{}}) == "{}" and str({**{**{}}}) == "{}"
+"#,
+        "def observe() -> int:\n    return len([]) + len({}) + len(list()) + len(dict()) + len(set())\n",
+        "def observe() -> str:\n    return str([[]]) + str([None]) + str({\"x\": []}) + f\"{[]}\"\n",
+        "def observe() -> None:\n    mut values = []\n    println(values)\n    values.append(2)\n",
+        "def observe() -> bool:\n    mut values = []\n    values.append(2)\n    return values == [2] and [2] == values\n",
+    ] {
+        lowered(source)?;
+    }
+    Ok(())
+}
+
+/// Every newly admitted union payload has a complete native owner and a closed callable boundary.
+fn union_payloads_have_closed_layouts() -> Result<(), Box<dyn std::error::Error>> {
+    for source in [
+        r#"def keep(value: decimal[5, 2] | str) -> decimal[5, 2] | str:
+    return value
+
+def total() -> None:
+    value: decimal[5, 2] = 1.25d
+    keep(value)
+"#,
+        r#"def keep(value: Generator[int] | int) -> Generator[int] | int:
+    return value
+
+def total() -> None:
+    keep((value for value in [1, 2]))
+"#,
+        r#"def keep(value: i16 | str) -> i16 | str:
+    return value
+
+def total() -> None:
+    keep(2)
+"#,
+        r#"def keep(value: tuple[int, str] | str) -> tuple[int, str] | str:
+    return value
+
+def total() -> None:
+    keep((2, "x"))
+"#,
+        r#"def measure(value: tuple[int, str] | str) -> int:
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+def total() -> int:
+    pair = (2, "x")
+    return measure((2, "x")) + len(pair)
+"#,
+        r#"def keep(value: dict[str, int] | set[int]) -> dict[str, int] | set[int]:
+    return value
+
+def total() -> None:
+    keep({"x": 2})
+    keep({2})
+"#,
+    ] {
+        lowered(source)?;
+    }
+    Ok(())
+}
+
+/// Direct cursors remain lazy, while every list observation consumes one materialized range, not a cursor alias.
+fn range_observations_have_one_materialization() -> Result<(), Box<dyn std::error::Error>> {
+    let plans = planned(
+        r#"
+def lists() -> None:
+    assert len(range(3)) == 3
+    assert range(3)[1] == 1
+    assert str(range(3)) == "[0, 1, 2]"
+    values = range(3)
+    assert len(values) == 3 and values[1] == 1 and sum(values) == 3
+
+def cursors() -> None:
+    for value in range(3):
+        assert value >= 0
+    values = (value for value in range(3))
+    values.collect()
+
+def defaults(values: list[int] = range(3)) -> int:
+    return len(values)
+
+def deferred() -> int:
+    read = () => len(range(3))
+    return read() + defaults()
+"#,
+    )?;
+    assert_eq!(function(&plans, "lists")?.matches("CollectGenerator(").count(), 4);
+    assert_eq!(function(&plans, "cursors")?.matches("CollectGenerator(").count(), 1);
+    Ok(())
+}
+
+/// Owned nominal, collection and tuple captures use the same snapshot policy as a reusable closure environment.
+fn generator_captures_keep_owned_snapshots() -> Result<(), Box<dyn std::error::Error>> {
+    lowered(
+        r#"
+model Counter:
+    value: int
+
+def observe() -> None:
+    counter = Counter(value=3)
+    words = ("a", [2])
+    members = {1, 2}
+    lookup = {"a": 4}
+    values = (counter.value + len(words.0) + len(words.1) + len(members) + lookup["a"] for value in [0, 1])
+    assert values.collect() == [11, 11]
+"#,
+    )?;
+    Ok(())
+}
+
+/// A mutable rest pack is owned by the callee; changes to it do not change the spread source collections.
+fn mutable_rest_packs_have_owned_layouts() -> Result<(), Box<dyn std::error::Error>> {
+    lowered(
+        r#"
+def positional(mut *values: int) -> int:
+    values.append(3)
+    return len(values)
+
+def keywords(mut **values: int) -> int:
+    values["new"] = 3
+    return len(values)
+
+def observe() -> None:
+    values = [1, 2]
+    labels = {"a": 1}
+    assert positional(*values) == 3
+    assert keywords(**labels) == 2
+    assert values == [1, 2] and labels == {"a": 1}
 "#,
     )?;
     Ok(())

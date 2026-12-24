@@ -1,0 +1,12 @@
+# behavior: Rest packs collect values while named parameters carry explicit input ownership
+# expect-diagnostic: INCAN-T0001
+
+"""Use a named borrowed collection when the call must lend its existing storage."""
+
+
+def positional(*values: Borrowed[int]) -> None:
+    pass
+
+
+def keywords(**values: BorrowedMut[int]) -> None:
+    pass

@@ -1,0 +1,13 @@
+# behavior: A local partial refuses a preset of a borrowed parameter and names the closure that lends the value instead
+# expect-diagnostic: INCAN-T0001
+
+
+def read_partial_loan(value: Borrowed[int]) -> int:
+    """Read an explicitly borrowed input."""
+    return int(value)
+
+
+def invoke_loan_partial(value: Borrowed[int]) -> int:
+    """A preset is held by the partial; a borrowed input has no preset layout."""
+    held = partial read_partial_loan(value=value)
+    return held()

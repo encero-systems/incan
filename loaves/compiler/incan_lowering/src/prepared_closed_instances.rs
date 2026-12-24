@@ -252,6 +252,7 @@ impl ClosedInstanceFrame {
             unit.intrinsics,
             &body,
             authored,
+            arguments,
             &unit.files[source],
             &program.recorded,
             role.decorator_frame().checked_role(),

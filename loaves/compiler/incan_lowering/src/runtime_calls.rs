@@ -672,6 +672,7 @@ fn retain_governed_body(
         governed.intrinsics,
         &closed,
         body,
+        &arguments,
         &file,
         &frames.program.recorded,
         CheckedBodyRole::Callable,

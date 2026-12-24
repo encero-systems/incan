@@ -55,17 +55,21 @@ impl TypeChecker {
     pub(in crate::typechecker::check_expr) fn check_generator_expr(
         &mut self,
         generator: &GeneratorExpr,
-        _span: Span,
+        span: Span,
     ) -> ResolvedType {
         self.note_lazy_result_body();
         self.symbols.enter_scope(ScopeKind::Block);
         let mut previous_views = None;
+        let mut refused_loan = false;
 
         for clause in &generator.clauses {
             match clause {
                 ComprehensionClause::For { pattern, iter } => {
                     let iter_ty = self.check_expr(iter);
                     let elem_ty = self.infer_iterator_element_type_from_expr(iter, &iter_ty);
+                    if !refused_loan {
+                        refused_loan = self.refuse_generator_loan(&elem_ty, iter.span, "input item");
+                    }
                     // The iterated place is resolved before the clause's bindings shadow it.
                     let item_views = self.generator_item_views(iter, &pattern.node);
                     // Record the element type at the pattern's own span, exactly as `check_for_stmt` does for a
@@ -87,6 +91,9 @@ impl TypeChecker {
         }
 
         let result_elem_ty = self.check_expr(&generator.expr);
+        if !refused_loan {
+            self.refuse_generator_loan(&result_elem_ty, span, "yielded item");
+        }
         if let Some(previous) = previous_views {
             self.exit_pattern_views(previous);
         }

@@ -158,7 +158,7 @@ pub(crate) fn race_evaluator(
     span: &SourceSpan,
 ) -> Result<ClosureEvaluator, String> {
     let name = format!("__incan_race_callback_{owner}{suffix}");
-    ClosureEvaluator::checked(&name, &[], &[input.clone(), result.clone()], &[false], span)
+    ClosureEvaluator::checked(&name, &[], &[input.clone(), result.clone()], 1, span)
 }
 
 /// Lower straight-line winner callbacks; unretained control transfers and suspension remain refused.

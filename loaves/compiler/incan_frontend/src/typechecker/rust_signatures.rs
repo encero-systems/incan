@@ -892,6 +892,9 @@ impl TypeChecker {
                 "[u8]" => ResolvedType::Bytes,
                 "String" | "std::string::String" | "alloc::string::String" => ResolvedType::RustPath(inner.to_string()),
                 "Vec<u8>" | "std::vec::Vec<u8>" | "alloc::vec::Vec<u8>" => ResolvedType::RustPath(inner.to_string()),
+                _ if inner.starts_with('[') && inner.ends_with(']') && !inner.contains(';') => {
+                    self.native_rust_signature_type(inner, "")
+                }
                 _ => self.resolved_type_from_rust_display(inner),
             };
             return if is_mut {

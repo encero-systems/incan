@@ -298,8 +298,8 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         ("typed_text_enumeration", "incan_native_runtime::enumerate_text"),
         ("typed_bytes_enumeration", "incan_native_runtime::enumerate_bytes"),
         ("typed_text_checkpoints", "incan_native_runtime::empty_list"),
-        ("typed_boolean_sum", "incan_native_runtime::sum_bool"),
-        ("typed_integer_sum", "incan_native_runtime::sum_int"),
+        ("typed_boolean_sum", "incan_native_runtime::sum_list"),
+        ("typed_integer_sum", "incan_native_runtime::sum_list"),
         ("typed_float_sort", "incan_native_runtime::sorted_float"),
         ("typed_slice_join", "incan_std_primitives::strings::str_join"),
     ] {
@@ -416,7 +416,7 @@ fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Res
             "incan_native_runtime::replace_text",
         ],
     )?;
-    verify_body_externals(native, "square_root", &["std::primitive::f64::sqrt"])?;
+    verify_body_externals(native, "square_root", &["f64::sqrt"])?;
     verify_body_externals(
         native,
         "selected_function_default",

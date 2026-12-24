@@ -48,13 +48,6 @@ impl TypeChecker {
             .is_some_and(|operand| operand.start <= span.start && span.end <= operand.end)
     }
 
-    /// Emit the missing-await warning for a direct async call when the current expression context should report it.
-    pub fn warn_if_unawaited_async_call(&mut self, callable: &str, span: Span) {
-        if !self.is_in_await_operand(span) && self.call_argument_depth == 0 {
-            self.errors.push(errors::async_call_without_await(callable, span));
-        }
-    }
-
     /// Resolve the final type of a `loop:` expression from the `break` types observed in its body.
     ///
     /// The `break` values unify as [`Self::unify_branch_value_types`] states, against the outer expected type when

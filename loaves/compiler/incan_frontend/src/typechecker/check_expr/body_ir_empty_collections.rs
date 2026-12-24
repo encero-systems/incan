@@ -210,7 +210,7 @@ impl TypeChecker {
     }
 
     /// Authorize a direct read by the checked length operation.
-    fn allow_body_ir_empty_collection_read(&mut self, value: &Spanned<Expr>) {
+    pub(in crate::typechecker::check_expr) fn allow_body_ir_empty_collection_read(&mut self, value: &Spanned<Expr>) {
         if let Some(candidate) = self.empty_collection_receiver(value) {
             candidate.permitted_reads.insert(value.span);
         }
@@ -226,8 +226,9 @@ impl TypeChecker {
         }
     }
 
-    /// A matching explicit return authorizes one read of a collection already closed by its checked writes.
-    pub(in crate::typechecker) fn allow_body_ir_empty_collection_return(
+    /// A read whose checked context, an explicit return or an equality partner, has the type the collection's checked
+    /// writes already closed authorizes that one read.
+    pub(in crate::typechecker) fn allow_body_ir_empty_collection_typed_read(
         &mut self,
         value: &Spanned<Expr>,
         expected: &ResolvedType,
