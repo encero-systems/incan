@@ -10,6 +10,8 @@ use std::time::Duration;
 
 /// Create a process whose first thread waits to be resumed.
 const CREATE_SUSPENDED: u32 = 0x4;
+/// Give a console program a console of its own that is never shown, also to what it starts.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `JobObjectExtendedLimitInformation`: the kind of information that [`JobLimits`] is.
 const JOB_EXTENDED_LIMITS: i32 = 9;
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -160,10 +162,12 @@ pub(crate) fn kill_child(child: &Child) -> io::Result<()> {
 }
 
 /// Start `command` inside a new job. The child is created suspended and resumed once the job holds it, so nothing it
-/// starts can miss the job. A child that cannot enter the job or resume is ended before the error returns.
-pub(crate) fn spawn_in_job(command: &mut Command) -> io::Result<(Child, Job)> {
+/// starts can miss the job. A child that cannot enter the job or resume is ended before the error returns. With
+/// `window` it uses this process's console, or a new shown one when this process has none; without, a hidden one.
+pub(crate) fn spawn_in_job(command: &mut Command, window: bool) -> io::Result<(Child, Job)> {
     let job = Job::new()?;
-    let spawned = command.creation_flags(CREATE_SUSPENDED).spawn();
+    let hidden = if window { 0 } else { CREATE_NO_WINDOW };
+    let spawned = command.creation_flags(CREATE_SUSPENDED | hidden).spawn();
     // A later plain start of the same command must not create a child that nobody resumes.
     command.creation_flags(0);
     let mut child = spawned?;
@@ -357,7 +361,7 @@ mod tests {
     fn a_command_can_start_plainly_after_a_job() -> io::Result<()> {
         let mut command = Command::new("cmd");
         command.args(["/d", "/c", "exit 0"]);
-        assert!(spawn_in_job(&mut command)?.0.wait()?.success());
+        assert!(spawn_in_job(&mut command, true)?.0.wait()?.success());
         assert!(command.spawn()?.wait()?.success());
         Ok(())
     }

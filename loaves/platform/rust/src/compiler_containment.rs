@@ -151,7 +151,7 @@ impl CompilerPipe {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (child, job) = crate::windows_host::spawn_in_job(command)?;
+        let (child, job) = crate::windows_host::spawn_in_job(command, true)?;
         job.end_with_its_handle()?;
         let mut compiler = Self::connect(child)?;
         compiler.job = Some(job);

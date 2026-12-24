@@ -27,17 +27,32 @@ impl ProcessGroup {
     /// suspended and runs only once the job holds it, so it cannot start a process outside the job; this replaces any
     /// creation flags `command` carried. A child that cannot enter its group is ended and reported as an error.
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        Self::start(command, true)
+    }
+
+    /// Start `command` as [`ProcessGroup::spawn`] does, for a tool that talks to its caller through pipes only.
+    ///
+    /// On Windows it gets a console of its own that is never shown, so a caller without a console opens no window, and
+    /// the child and what it starts cannot reach the caller's console. Unix has no such windows, and the start is the
+    /// same. A program of the user's keeps the console and is started with [`ProcessGroup::spawn`].
+    pub fn spawn_without_window(command: &mut Command) -> io::Result<(Child, Self)> {
+        Self::start(command, false)
+    }
+
+    /// Start `command` in a new group; `window` is whether it may use or open a shown console, which only Windows asks.
+    fn start(command: &mut Command, window: bool) -> io::Result<(Child, Self)> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
 
+            let _ = window;
             let child = crate::process_boundary::spawn_unmasked(command.process_group(0))?;
             let leader = i64::from(child.id());
             Ok((child, Self { leader }))
         }
         #[cfg(windows)]
         {
-            let (child, job) = crate::windows_host::spawn_in_job(command)?;
+            let (child, job) = crate::windows_host::spawn_in_job(command, window)?;
             Ok((child, Self { job }))
         }
     }
@@ -277,6 +292,71 @@ mod tests {
     #[ignore = "started as a child by another test"]
     fn sleeps_when_asked() {
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// A child without a window has a console of its own, apart from this process's, and is ended with its group. An
+    /// ordinary one shares this process's console, or has none to share when this process has none.
+    #[cfg(windows)]
+    #[test]
+    fn a_child_without_a_window_has_a_hidden_console() -> Result<(), Box<dyn std::error::Error>> {
+        let shown = |without_window: bool| -> Result<String, Box<dyn std::error::Error>> {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", "process_group::tests::reports_its_console", "--ignored"])
+                .args(["--nocapture", "--quiet"])
+                .env("INCAN_CONSOLE_TEST", std::process::id().to_string())
+                .stdout(Stdio::piped());
+            let (child, _group) = if without_window {
+                ProcessGroup::spawn_without_window(&mut command)?
+            } else {
+                ProcessGroup::spawn(&mut command)?
+            };
+            let output = String::from_utf8(child.wait_with_output()?.stdout)?;
+            let found = output.lines().find_map(|line| line.split_once("console: "));
+            Ok(found.ok_or("the child reported nothing")?.1.to_owned())
+        };
+        assert_eq!(shown(true)?, "own=true shared=false window=false");
+        // Only a starter with a console has one to share; without one Windows would open a window for the child.
+        if !console_processes()?.is_empty() {
+            assert!(shown(false)?.contains("shared=true"));
+        }
+        Ok(())
+    }
+
+    /// The child of the test above: it says whether it has a console, whether its starter is in it, and whether a
+    /// window shows it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started as a child by another test"]
+    fn reports_its_console() -> Result<(), Box<dyn std::error::Error>> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        let starter: u32 = std::env::var("INCAN_CONSOLE_TEST")?.parse()?;
+        let processes = console_processes()?;
+        // SAFETY: the call takes nothing and returns a handle that is only compared.
+        let window = !unsafe { GetConsoleWindow() }.is_null();
+        println!(
+            "console: own={} shared={} window={window}",
+            !processes.is_empty(),
+            processes.contains(&starter)
+        );
+        Ok(())
+    }
+
+    /// The processes that use this process's console; none when it has no console.
+    #[cfg(windows)]
+    fn console_processes() -> Result<Vec<u32>, std::num::TryFromIntError> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+        }
+        let mut processes = vec![0; 256];
+        // SAFETY: the list is writable for the count given.
+        let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 256) };
+        processes.truncate(usize::try_from(count)?);
+        Ok(processes)
     }
 
     /// Unix names its signals; no host names a number that is not one.
