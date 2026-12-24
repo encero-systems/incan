@@ -1,0 +1,43 @@
+from std.environ import get
+from std.fs import Path, read_file, write_file
+from std.io import IoError
+from std.process import run
+from std.runtime import CapabilityDenied
+
+
+def test_a_governed_child_sees_only_what_its_parent_may_read() -> Result[None, str]:
+    """A child of a contained test starts from an empty environment: readable variables and the parent's policy."""
+    output = match run(Path("/usr/bin/env")):
+        Ok(output) => output
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    assert output.success
+    lines = output.stdout.decode().map_err((_) => "the child printed no text")?.split("\n")
+    assert "INCAN_AUTHORITY_FIXTURE=owned-fixture" in lines, "a granted variable did not reach the child"
+    assert len([line for line in lines if line.startswith("INCAN_PROGRAM_AUTHORITY=")]) == 1
+    for name in ["INCAN_AUTHORITY_FORBIDDEN", "INCAN_TEST_CASES", "INCAN_AUTHORITY_CEILING_FILE"]:
+        assert len([line for line in lines if line.startswith(name + "=")]) == 0, f"the child received {name}"
+    return Ok(None)
+
+
+def test_an_ungranted_executable_is_refused() -> Result[None, str]:
+    """A spawn the grant does not name is refused before the process starts."""
+    match run(Path("/bin/ls")):
+        Err(CapabilityDenied(_)) => return Ok(None)
+        _ => return Err("an ungranted executable was started")
+
+
+def test_a_governed_test_writes_its_private_temporary_directory() -> Result[None, str]:
+    """The launch grants exactly its private directory: a write inside succeeds, one beside it is refused."""
+    directory = Path(get("TMPDIR").map_err((_) => "TMPDIR is not readable")?)
+    probe = directory.joinpath("probe.txt")
+    match write_file(probe, b"probe"):
+        Ok(_) => pass
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    match read_file(probe):
+        Ok(data) => assert data == b"probe"
+        Err(_) => return Err("the private temporary directory was not readable")
+    match write_file(directory.parent().joinpath("beside.txt"), b"beside"):
+        Err(CapabilityDenied(_)) => return Ok(None)
+        _ => return Err("a write beside the private temporary directory was admitted")

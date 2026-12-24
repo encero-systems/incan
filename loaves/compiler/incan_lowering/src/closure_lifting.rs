@@ -21,7 +21,8 @@ use crate::closures::{
 };
 use crate::explicit_arguments::explicit_place_argument;
 use crate::frame::{
-    Builder, drop_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves, value_type,
+    Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
+    value_type,
 };
 use crate::generator_clauses::{LaterClause, clause_item, later_clauses};
 use crate::generator_expressions::{
@@ -605,7 +606,7 @@ fn lift_closure(
         lifted.callable_identity = Some(owner.clone());
     }
     lifted.consuming_closure_frame = closure.consumes_environment;
-    lay_out_cursors(&mut lifted, closure.statements)?;
+    lay_out_cursors(&mut lifted, closure.statements, None)?;
     for (index, captured_local) in closure.capture_locals.iter().enumerate().take(capture_count) {
         let destination = i64::from(captured_local.0) + 1 + count;
         // A borrowed capture retains the reference that the callback lends to this invocation.
@@ -809,10 +810,11 @@ pub fn lifted_frame<'a>(
         step_element: None,
         anchor: None,
         iteration_locals: Default::default(),
+        walked_entries: Vec::new(),
         static_loop_candidates: Default::default(),
         static_loop_elided: Default::default(),
         static_loop_owners: Vec::new(),
-        lazy_ranges: Default::default(),
+        range_values: Default::default(),
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -929,10 +931,14 @@ pub fn lower_generator_expression(
     Ok(())
 }
 
-/// Borrow a stored list source for a lazy expression, while moving independently owned sources as before.
+/// Borrow a stored list source for a lazy expression, while moving independently owned sources as before. A
+/// dictionary source yields its keys, from a list of them taken when the expression is evaluated.
 /// A generator's source dependency remains live across suspension; a static requires retained lock support rather
 /// than silently replacing that dependency with a whole-list snapshot.
 fn generator_source_value(builder: &mut Builder, source: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
+    if let Some(cursor) = crate::range_values::generator_source(builder, source, span)? {
+        return Ok(cursor);
+    }
     if let SourceOperand::Place(read) = source {
         let root = scalar_place(builder, &read.place, span)?;
         let ty = place_type(&builder.locals, &root);
@@ -945,6 +951,11 @@ fn generator_source_value(builder: &mut Builder, source: &SourceOperand, span: &
             borrowed_list_generator_call(builder, reference, &leaf, depth, &output, span)?;
             builder.owned.push(output.local);
             return Ok(read_place(output, true, span));
+        }
+        if matches!(crate::collections::collection_owned(&ty), PlanType::Dict(..)) {
+            let keys = crate::collections::dictionary_keys(builder, &root, span)?;
+            forget_owned(builder, keys.local);
+            return Ok(read_place(keys, true, span));
         }
     }
     value_operand(builder, source, span)
@@ -1028,7 +1039,7 @@ fn lift_generator_step(
     let mut bindings = step.capture_locals;
     bindings.push(step.item_local);
     let mut lifted = lifted_frame(builder, step.name, arguments.iter(), step.result.clone(), span);
-    lay_out_cursors(&mut lifted, &block.stmts)?;
+    lay_out_cursors(&mut lifted, &block.stmts, None)?;
     lifted.step_element = Some(generator_element(&leaf, depth));
     lifted.step_clauses = later_clauses(block);
     bind_step_arguments(&mut lifted, &arguments, &bindings, capture_count, span)?;
@@ -1145,9 +1156,16 @@ fn generator_step_name(builder: &Builder) -> String {
     )
 }
 
+/// Whether a step's item arrives as a tuple that converts to its checked binding field by field, such as a frozen
+/// set's `tuple[str, str]` whose fields are frozen text the binding owns as text.
+pub(crate) fn converted_item(checked: &PlanType, polled: &PlanType) -> bool {
+    matches!((checked, polled), (PlanType::Tuple(to), PlanType::Tuple(from)) if to.len() == from.len() && to != from)
+}
+
 /// Move each step argument into the Body IR local the deferred body reads; an owned one is the step's to drop.
 /// A capture local starts with the checked source type. The environment supplies its actual storage, so a matching
-/// function signature can bind the owned closure that carries it. The polled item still requires its exact layout.
+/// function signature can bind the owned closure that carries it. The polled item still requires its exact layout, or
+/// one that converts to it, which the step converts as it binds the item.
 fn bind_step_arguments(
     lifted: &mut Builder,
     arguments: &[PlanType],
@@ -1158,6 +1176,16 @@ fn bind_step_arguments(
     let count = plan_index(arguments.len());
     for (index, (argument, binding)) in arguments.iter().zip(bindings).enumerate() {
         let destination = binding + 1 + count;
+        if index >= capture_count && converted_item(&lifted.locals[table_position(destination)].ty, argument) {
+            let checked = lifted.locals[table_position(destination)].ty.clone();
+            let polled = read_place(plan_place(plan_index(index) + 1, span), true, span);
+            let value = crate::carrier_operands::element_plan_operand(lifted, polled, &checked, span)?;
+            lifted.emit(plan_assign(plan_place(destination, span), RvalueKind::Use(value), span));
+            if tuple_has_owners(&checked) {
+                lifted.owned.push(destination);
+            }
+            continue;
+        }
         let storage = &mut lifted.locals[table_position(destination)].ty;
         if *storage != *argument {
             let lent = crate::clause_sources::environment_loan(argument)

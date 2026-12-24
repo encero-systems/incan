@@ -2,7 +2,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use incan_mir_plan_native::{
@@ -289,8 +288,7 @@ impl StagedProducts {
                 let staged = start.checked_add(extent.size).and_then(|end| bytes.get(start..end));
                 payload.copy_from_slice(staged.ok_or("staged frame product lies outside its store")?);
             }
-            ProductStore::File(file) => file
-                .read_exact_at(&mut payload, extent.offset)
+            ProductStore::File(file) => read_exact_at(file, &mut payload, extent.offset)
                 .map_err(|why| format!("cannot read a staged frame product: {why}"))?,
         }
         let mut digest = WireDigest::new(io::sink());
@@ -299,6 +297,38 @@ impl StagedProducts {
             return Err("staged frame product differs from the one its frame settled".into());
         }
         Ok(payload)
+    }
+}
+
+/// Fill `payload` from `file` at `offset` without a shared cursor. On Windows the read moves the handle's position,
+/// which the store never uses: it opens its file to append, and every write goes to the end.
+fn read_exact_at(file: &File, payload: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, payload, offset)
+    }
+    #[cfg(windows)]
+    {
+        let (mut filled, mut offset) = (0, offset);
+        while filled < payload.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut payload[filled..], offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => {
+                    filled += read;
+                    offset += read as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(payload)
     }
 }
 

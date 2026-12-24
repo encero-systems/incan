@@ -10,4 +10,5 @@ dev_loop = "dev_loop/run.incn"
 dev_loop_report = "dev_loop/report.incn"
 
 [dependencies]
+incan_loaf_names = { loaf = "incan_loaf_names", path = "../../loaves/kernel/incan_loaf_names" }
 incan_platform = { path = "../../loaves/platform" }

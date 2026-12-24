@@ -1,6 +1,7 @@
 //! Portable graph source anchors and export-local links; semantic identities are never reconstructed here.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -83,14 +84,16 @@ fn stable_declaration(record: &CodegraphRecord) -> Result<Option<Vec<u8>>, Graph
 }
 
 /// Relativize a source anchor lexically, including legitimate shared sources outside a Loaf's own directory, and
-/// spell it with `/` between components on every host.
-fn relative(root: &Path, path: &str) -> String {
-    let path = Path::new(path);
-    if !path.is_absolute() {
-        return incan_loaf_names::portable(path);
+/// spell it with `/` between components on every host. A source that shares no ancestor with the root, one on
+/// another Windows drive, has no relative form and is refused: a portable graph never stores the producer's
+/// absolute path.
+fn relative(root: &Path, path: &str) -> Result<String, GraphArtifactError> {
+    let source = Path::new(path);
+    if !source.is_absolute() {
+        return Ok(incan_loaf_names::portable(source));
     }
     let mut normalized = PathBuf::new();
-    for component in path.components() {
+    for component in source.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -99,31 +102,60 @@ fn relative(root: &Path, path: &str) -> String {
             component => normalized.push(component.as_os_str()),
         }
     }
-    let path = normalized.as_path();
+    let source = normalized.as_path();
     let mut base = root;
     let mut prefix = PathBuf::new();
-    while !path.starts_with(base) {
+    while !source.starts_with(base) {
         let Some(parent) = base.parent() else {
-            return incan_loaf_names::portable(path);
+            return Err(GraphArtifactError::Unrelated {
+                path: path.to_owned(),
+                root: root.display().to_string(),
+            });
         };
         base = parent;
         prefix.push("..");
     }
-    let suffix = path.strip_prefix(base).unwrap_or(path);
+    let suffix = source.strip_prefix(base).unwrap_or(source);
     let result = prefix.join(suffix);
-    if result.as_os_str().is_empty() {
+    Ok(if result.as_os_str().is_empty() {
         ".".into()
     } else {
         incan_loaf_names::portable(&result)
-    }
+    })
 }
 
-/// Transform only graph path fields and source spans; user-authored strings in registry values stay intact.
-fn source_paths(value: &mut Value, root: &Path, restore: bool) {
+/// A stored source anchor rebased at `root` on a host whose separator is `separator`: the root's text, then each
+/// stored name, every one after `separator`. A stored `.` is the root itself. An empty root leaves the anchor
+/// relative: its names joined by `separator`, and `.` for the root. An absolute anchor, which a graph written before
+/// sources on another drive were refused can hold, keeps its own names.
+fn restored(root: &str, stored: &str, separator: char) -> String {
+    let absolute = stored.starts_with('/') || stored.as_bytes().get(1) == Some(&b':');
+    let mut names = stored.split('/');
+    let mut path = if absolute {
+        names.next().unwrap_or_default().to_owned()
+    } else {
+        root.trim_end_matches(['/', separator]).to_owned()
+    };
+    let relative = !absolute && root.is_empty();
+    for name in names.filter(|name| !name.is_empty() && *name != ".") {
+        if !(relative && path.is_empty()) {
+            path.push(separator);
+        }
+        path.push_str(name);
+    }
+    if path.is_empty() {
+        path.push(if relative { '.' } else { separator });
+    }
+    path
+}
+
+/// Transform only graph path fields and source spans with `rewrite`; user-authored strings in registry values stay
+/// intact.
+fn source_paths<E>(value: &mut Value, rewrite: &mut impl FnMut(&str) -> Result<String, E>) -> Result<(), E> {
     match value {
         Value::Array(values) => {
             for value in values {
-                source_paths(value, root, restore);
+                source_paths(value, rewrite)?;
             }
         }
         Value::Object(fields) => {
@@ -136,24 +168,25 @@ fn source_paths(value: &mut Value, root: &Path, restore: bool) {
                     && value.is_string()
                 {
                     if let Some(path) = value.as_str() {
-                        *value = Value::String(if restore {
-                            root.join(path).to_string_lossy().into_owned()
-                        } else {
-                            relative(root, path)
-                        });
+                        *value = Value::String(rewrite(path)?);
                     }
                 } else if !matches!(key.as_str(), "value" | "metadata" | "attributes") {
-                    source_paths(value, root, restore);
+                    source_paths(value, rewrite)?;
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Store Loaf-relative source anchors and replace only typed top-level graph linkage fields.
-pub(super) fn portable(value: &mut Value, root: &Path, ids: &BTreeMap<String, String>) {
-    source_paths(value, root, false);
+pub(super) fn portable(
+    value: &mut Value,
+    root: &Path,
+    ids: &BTreeMap<String, String>,
+) -> Result<(), GraphArtifactError> {
+    source_paths(value, &mut |path| relative(root, path))?;
     if let Some(fields) = value.as_object_mut() {
         for key in [
             "id",
@@ -188,9 +221,64 @@ pub(super) fn portable(value: &mut Value, root: &Path, ids: &BTreeMap<String, St
             }
         }
     }
+    Ok(())
 }
 
 /// Rebase source anchors for presentation at the consumer's known Loaf source root; graph identities stay portable.
 pub(super) fn restore(value: &mut Value, root: &Path) {
-    source_paths(value, root, true);
+    let root = root.to_string_lossy();
+    let Ok(()) = source_paths(value, &mut |path| {
+        Ok::<_, Infallible>(restored(&root, path, std::path::MAIN_SEPARATOR))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GraphArtifactError, relative, restored};
+    use std::path::Path;
+
+    /// A restored anchor is one spelling of the host's own: the root, then every stored name after the host's
+    /// separator, never a mix of the stored `/` and the root's `\`.
+    #[test]
+    fn a_restored_anchor_is_spelled_with_the_host_separator() {
+        assert_eq!(
+            restored(r"C:\work\app", "src/a/b.incn", '\\'),
+            r"C:\work\app\src\a\b.incn"
+        );
+        assert_eq!(
+            restored(r"C:\work\app\", "../shared/x.incn", '\\'),
+            r"C:\work\app\..\shared\x.incn"
+        );
+        assert_eq!(restored(r"C:\work\app", ".", '\\'), r"C:\work\app");
+        assert_eq!(restored(r"C:\work\app", "D:/lib/x.incn", '\\'), r"D:\lib\x.incn");
+        assert_eq!(restored("/work/app", "src/a.incn", '/'), "/work/app/src/a.incn");
+        assert_eq!(restored("/work/app", ".", '/'), "/work/app");
+        assert_eq!(restored("/", "src/a.incn", '/'), "/src/a.incn");
+        assert_eq!(restored("/work/app", "/elsewhere/a.incn", '/'), "/elsewhere/a.incn");
+        assert_eq!(restored("", "src/a.incn", '/'), "src/a.incn");
+        assert_eq!(restored("", ".", '/'), ".");
+        assert_eq!(restored("", "../x.incn", '\\'), r"..\x.incn");
+    }
+
+    /// A source that shares an ancestor with the root is stored relative to it; on Unix every absolute source does.
+    #[test]
+    fn a_source_is_stored_relative_to_the_root() -> Result<(), GraphArtifactError> {
+        let root = Path::new("/work/app");
+        assert_eq!(relative(root, "/work/app/src/a.incn")?, "src/a.incn");
+        assert_eq!(relative(root, "/work/shared/x.incn")?, "../shared/x.incn");
+        assert_eq!(relative(root, "/work/app")?, ".");
+        Ok(())
+    }
+
+    /// A Windows source on another drive than the root has no relative form and is refused rather than stored with
+    /// the producer's absolute path.
+    #[cfg(windows)]
+    #[test]
+    fn a_source_on_another_drive_is_refused() {
+        let refused = relative(Path::new(r"C:\work\app"), r"D:\lib\x.incn");
+        assert!(
+            matches!(refused, Err(GraphArtifactError::Unrelated { .. })),
+            "{refused:?}"
+        );
+    }
 }

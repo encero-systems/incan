@@ -9,7 +9,7 @@ use incan_semantics_core::SymbolOrigin;
 
 use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
-use crate::sources::package_source_path;
+use crate::sources::package_source_file;
 use crate::unit::UnitDescription;
 
 /// Complete a captured document from the session that checked it. `failed` says the module's own check reported an
@@ -61,8 +61,10 @@ pub fn editor_callable_signature(
         .map_err(|error| CliError::failure(error.to_string()))
 }
 
-/// The files identities point into, named as the check's diagnostics name files: every collected module, and every
-/// published module of a Loaf whose sources sit beside its artifacts.
+/// The files identities point into: every collected module, and every published module of a Loaf whose sources sit
+/// beside its artifacts. Every file is named as the unit spells it, the form the check's diagnostics carry: a
+/// collected module by its authored path, and a published module by its Loaf's source root as the unit names it,
+/// joined with the module's file. No path is resolved through links, so the two never mix spellings.
 ///
 /// A Loaf without its sources adds nothing: a declaration span from its manifest is no offset into any file the editor
 /// could open.
@@ -89,7 +91,7 @@ fn declaration_sources(session: &CompilationSession, modules: &[ParsedModule]) -
             continue;
         };
         for module in &api.modules {
-            if let Some(path) = package_source_path(root, &module.module_path) {
+            if let Some(path) = package_source_file(root, &module.module_path) {
                 sources.push(DeclarationSource {
                     origin: SymbolOrigin::Package {
                         library: manifest.name.clone(),

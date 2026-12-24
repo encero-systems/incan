@@ -3,15 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use incan_platform_clock::PipeCancellation;
+use internal_models_native::FileStatus;
 use internal_models_native::vocabulary_replies::VocabularyReplyRow;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,37 +53,22 @@ struct Provider {
 
 /// A worker executable whose published digest was verified, retained until its file changes.
 struct Executable {
-    /// Canonical executable path under the providing artifact directory.
+    /// Physical executable path under the providing artifact directory.
     path: PathBuf,
-    /// The file generation the digest was verified against.
-    stamp: ExecutableStamp,
+    /// The file generation the digest was verified against, observed through the handle whose bytes were hashed: its
+    /// volume, file id, size, modification and status-change times on every host, so a replacement that keeps the
+    /// size and restores the modification time is still another generation.
+    stamp: FileStatus,
 }
 
 /// Where a dependency publishes its worker: artifact directory, relative path and expected digest.
 type ExecutableKey = (PathBuf, String, String);
 
-/// A file generation; Unix device, inode and status time also catch replacements that keep size and mtime.
-#[derive(Debug, PartialEq, Eq)]
-struct ExecutableStamp {
-    /// File length in bytes.
-    length: u64,
-    /// Last modification time.
-    modified: SystemTime,
-    /// Device, inode and status-change time in seconds and nanoseconds.
-    #[cfg(unix)]
-    node: (u64, u64, i64, i64),
-}
-
-impl ExecutableStamp {
-    /// Observe the current generation of the file at `path`.
-    fn observe(path: &Path) -> std::io::Result<Self> {
-        let metadata = fs::metadata(path)?;
-        Ok(Self {
-            length: metadata.len(),
-            modified: metadata.modified()?,
-            #[cfg(unix)]
-            node: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
-        })
+impl Executable {
+    /// Whether the file at the verified path is still the generation whose digest was verified. A file that cannot be
+    /// observed is not.
+    fn current(&self) -> bool {
+        FileStatus::of_path(&self.path, true).is_ok_and(|status| status == self.stamp)
     }
 }
 
@@ -150,6 +134,9 @@ pub struct NativeDesugarerRuntime {
     directory: PathBuf,
     /// Consumer root used to keep evidence module paths repository-scoped.
     project_root: PathBuf,
+    /// The consumer root as the file system spells it, when that differs from `project_root`: a module path resolved
+    /// through a link or in another case still lies under the root.
+    physical_root: Option<PathBuf>,
     /// The host policy whose admission decision this owner records.
     policy: String,
     /// Stable authority labels keyed by the providing Loaf's published name.
@@ -188,6 +175,9 @@ impl NativeDesugarerRuntime {
     ) {
         self.admitted = admitted;
         self.directory = project_root.join("target/incan/vocab-responses");
+        self.physical_root = incan_loaf_names::physical(&project_root)
+            .ok()
+            .filter(|physical| *physical != project_root);
         self.project_root = project_root;
         self.policy = policy;
         self.covered_by = covered_by.into_iter().collect();
@@ -443,15 +433,9 @@ impl NativeDesugarerRuntime {
             artifact.relative_path.clone(),
             artifact.sha256.clone(),
         );
-        let current = self
-            .executables
-            .get(&cache_key)
-            .is_some_and(|cached| ExecutableStamp::observe(&cached.path).is_ok_and(|stamp| stamp == cached.stamp));
+        let current = self.executables.get(&cache_key).is_some_and(Executable::current);
         if !current {
-            let path = verified_executable(&entry.artifact.dir, &artifact.relative_path, &artifact.sha256)?;
-            let stamp = ExecutableStamp::observe(&path)
-                .map_err(|error| format!("cannot inspect native desugarer {}: {error}", path.display()))?;
-            let verified = Executable { path, stamp };
+            let verified = verified_executable(&entry.artifact.dir, &artifact.relative_path, &artifact.sha256)?;
             self.executables.insert(cache_key.clone(), verified);
         }
         self.executables
@@ -495,15 +479,28 @@ impl NativeDesugarerRuntime {
         self.evidence.push(row);
     }
 
-    /// Spell a module path relative to the consumer root, or by its file name when it lies outside that root, with `/`
-    /// between components on every host.
+    /// Spell a module path relative to the consumer root, as given or as the file system spells it, or by its file
+    /// name when it lies outside that root, with `/` between components on every host.
     fn scoped_module(&self, module: &str) -> String {
         let path = Path::new(module);
-        incan_loaf_names::portable(
-            path.strip_prefix(&self.project_root)
-                .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default())),
-        )
+        let scoped = std::iter::once(&self.project_root)
+            .chain(&self.physical_root)
+            .find_map(|root| path.strip_prefix(root).ok());
+        incan_loaf_names::portable(scoped.unwrap_or_else(|| Path::new(path.file_name().unwrap_or_default())))
     }
+}
+
+/// Whether a failed worker crashed rather than exited with a failure: on Unix it ended by a signal, and on Windows
+/// its exit code is an NTSTATUS error, such as an access violation, which Windows reports as the exit code.
+fn crashed(status: std::process::ExitStatus) -> bool {
+    status
+        .code()
+        .is_none_or(|code| cfg!(windows) && is_ntstatus_error(code))
+}
+
+/// Whether a Windows exit code is an NTSTATUS error: its two high bits are set.
+fn is_ntstatus_error(code: i32) -> bool {
+    code as u32 & 0xC000_0000 == 0xC000_0000
 }
 
 /// Spell one decision as Oven's trace line.
@@ -533,28 +530,50 @@ fn request_digest(identity: &str, request: &Value, span: ast::Span) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Resolve a published worker under its artifact root, refusing path escapes and a digest mismatch.
-fn verified_executable(root: &Path, relative_path: &str, sha256: &str) -> Result<PathBuf, String> {
+/// Resolve a published worker under its artifact root, refusing path escapes and a digest mismatch. The file is opened
+/// once: its generation is observed through that handle before its bytes are read and hashed, so the stamp names the
+/// file whose digest was checked even when the path is replaced meanwhile.
+fn verified_executable(root: &Path, relative_path: &str, sha256: &str) -> Result<Executable, String> {
     let relative = Path::new(relative_path);
     if relative.components().any(|part| !matches!(part, Component::Normal(_))) || relative.as_os_str().is_empty() {
         return Err("desugarer artifact path escapes the dependency artifact root".into());
     }
-    let root = root
-        .canonicalize()
+    let root = incan_loaf_names::physical(root)
         .map_err(|error| format!("cannot resolve desugarer artifact root {}: {error}", root.display()))?;
     let selected = root.join(relative);
-    let path = selected
-        .canonicalize()
+    let path = incan_loaf_names::physical(&selected)
         .map_err(|error| format!("cannot resolve desugarer artifact {}: {error}", selected.display()))?;
-    if !path.starts_with(root) {
+    if !path.starts_with(&root) {
         return Err("desugarer artifact resolves outside the dependency artifact root".into());
     }
-    let bytes =
-        fs::read(&path).map_err(|error| format!("cannot read desugarer artifact {}: {error}", path.display()))?;
+    startable_as_verified(&path, cfg!(windows))?;
+    let unreadable = |error: std::io::Error| format!("cannot read desugarer artifact {}: {error}", path.display());
+    let mut file = fs::File::open(&path).map_err(unreadable)?;
+    let stamp = FileStatus::of_file(&file).map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(unreadable)?;
     if hex::encode(Sha256::digest(bytes)) != sha256 {
         return Err("native desugarer artifact checksum mismatch".into());
     }
-    Ok(path)
+    Ok(Executable { path, stamp })
+}
+
+/// Refuse a worker path that the host would not start as the file whose digest is checked. Where `windows` is set,
+/// starting a path without the `.exe` extension starts `<path>.exe` when that file exists, and a `.bat` or `.cmd`
+/// path starts a command interpreter, so a worker there must be named `.exe`. Elsewhere a path starts as it is named.
+fn startable_as_verified(path: &Path, windows: bool) -> Result<(), String> {
+    let executable = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    if windows && !executable {
+        return Err(format!(
+            "native desugarer {} is not named `.exe`; Windows would start another file in its place, so the Loaf must \
+             be rebuilt with its worker named `.exe`",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Preserve the declaration roster's authored first match, including nested declaration surfaces.
@@ -760,7 +779,7 @@ impl Worker {
             Ok(Ok(_)) => Err("unsolicited frame before its reply".into()),
             Ok(Err(PipeFailure::Malformed(message))) => Err(message),
             Ok(Err(PipeFailure::Closed(message))) => match self.exit_status_after_pipe_failure()? {
-                Some(status) if !status.success() => Err(if status.code().is_none() {
+                Some(status) if !status.success() => Err(if crashed(status) {
                     format!("native desugarer crashed ({status})")
                 } else {
                     format!("native desugarer exited with failure ({status})")
@@ -833,9 +852,47 @@ fn pump_output(pipe: impl Read, completed: SyncSender<Result<Value, PipeFailure>
 
 #[cfg(test)]
 mod tests {
-    use super::{NativeDesugarerRuntime, Output, Pending, PreparedNode, Provider, ast, json};
+    use super::{NativeDesugarerRuntime, Output, Pending, PreparedNode, Provider, ast, is_ntstatus_error, json};
     use crate::loaf_index::LoafIndex;
     use incan_vocab::{DesugarTarget, KeywordPlacement, KeywordSurfaceKind, LEGACY_VOCAB_SYNTAX_VERSION};
+
+    /// A Windows worker that faults reports an NTSTATUS error as its exit code; an ordinary failing exit code does not
+    /// read as a crash.
+    #[test]
+    fn a_windows_ntstatus_error_reads_as_a_crash() {
+        for crash in [0xC000_0005_u32, 0xC000_00FD, 0xC000_0409, 0xC000_013A] {
+            assert!(is_ntstatus_error(crash as i32), "{crash:#x}");
+        }
+        for exit in [1_u32, 2, 101, 255, 0x7FFF_FFFF, 0x8000_0005] {
+            assert!(!is_ntstatus_error(exit as i32), "{exit:#x}");
+        }
+    }
+
+    /// A module resolved through a linked consumer root, which the file system spells by the link's target, is still
+    /// scoped to the root rather than reduced to its file name.
+    #[test]
+    fn a_module_under_the_physical_consumer_root_is_scoped_to_it() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join("src"))?;
+        let linked = root.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&project, &linked)?;
+        // A Windows account without the right to create links cannot set the case up.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&project, &linked).is_err() {
+            return Ok(());
+        }
+        let mut runtime = NativeDesugarerRuntime::new();
+        runtime.configure(Vec::new(), linked.clone(), String::new(), []);
+        let module = incan_loaf_names::physical(&project)?.join("src").join("main.incn");
+        assert_eq!(runtime.scoped_module(&module.to_string_lossy()), "src/main.incn");
+        assert_eq!(
+            runtime.scoped_module(&linked.join("src/main.incn").to_string_lossy()),
+            "src/main.incn"
+        );
+        Ok(())
+    }
 
     /// A replay consumes the admitted requests in their collection order, even when two nodes share a source span.
     #[test]
@@ -906,6 +963,52 @@ mod tests {
         }
         assert!(runtime.desugar_node(&LoafIndex::default(), &block, span, None).is_err());
         Ok(())
+    }
+
+    /// A verified worker stays verified only while its file is the generation whose bytes were hashed: rewriting it in
+    /// place with bytes of the same length and restoring its modification time makes it another generation, and its
+    /// digest is checked again.
+    #[test]
+    fn a_rewritten_worker_with_its_old_size_and_time_is_verified_again() -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::tempdir()?;
+        let worker = root.path().join("worker");
+        std::fs::write(&worker, b"first worker")?;
+        let modified = std::fs::metadata(&worker)?.modified()?;
+        let digest = hex::encode(Sha256::digest(b"first worker"));
+        let verified = super::verified_executable(root.path(), "worker", &digest)?;
+        assert!(verified.current());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&worker, b"other worker")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&worker)?
+            .set_modified(modified)?;
+        assert_eq!(std::fs::metadata(&worker)?.len(), "first worker".len() as u64);
+        assert_eq!(std::fs::metadata(&worker)?.modified()?, modified);
+        assert!(!verified.current(), "the rewritten worker kept its verified stamp");
+        let refused = super::verified_executable(root.path(), "worker", &digest).err();
+        assert_eq!(refused.as_deref(), Some("native desugarer artifact checksum mismatch"));
+        Ok(())
+    }
+
+    /// On Windows a worker starts only by an `.exe` name, which no sibling can take over; elsewhere by any name.
+    #[test]
+    fn a_windows_worker_must_be_named_exe() {
+        use std::path::Path;
+
+        for name in ["worker.exe", "Worker.EXE", r"C:\Loaf\worker.exe"] {
+            assert!(super::startable_as_verified(Path::new(name), true).is_ok(), "{name}");
+        }
+        for name in ["worker", "worker.bat", "worker.cmd", "worker.com", "worker.exe.txt"] {
+            let refused = super::startable_as_verified(Path::new(name), true).err();
+            assert!(
+                refused.is_some_and(|message| message.contains("is not named `.exe`")),
+                "{name}"
+            );
+            assert!(super::startable_as_verified(Path::new(name), false).is_ok(), "{name}");
+        }
     }
 
     /// Retiring a worker whose descendant still holds its three pipes closes the channels, reaps the child, cancels the

@@ -202,6 +202,7 @@ struct Fixtures {
     root: PathBuf,
 }
 
+/// Compile the lent and owned forms of `lowered` and the call-form fixture into a new temporary folder.
 fn fixtures() -> TestResult<Fixtures> {
     let sysroot = crate::identity::loaded_test_sysroot()?;
     let directory = tempfile::tempdir()?;

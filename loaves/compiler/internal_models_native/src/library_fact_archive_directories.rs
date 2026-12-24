@@ -2,10 +2,10 @@
 //!
 //! A process opens the same installed fact set from several readers. The directory bytes are still read and decoded
 //! on every open; their SHA-256 is computed once per file generation. A result is bound to the fact-set path and to
-//! the opened file's stamp (device, inode, size, modification and change times), observed through the open handle
-//! before the read and again after it. Any write to the file changes its change time, so a rewritten or replaced file,
-//! or another path, is hashed again; the entry for a path is replaced by its newer generation. Hosts without such a
-//! stamp hash on every open. Nothing is written to disk.
+//! the opened file's stamp (volume, file id, size, modification and change times), observed through the open handle
+//! before the read and again after it, on Unix and on Windows alike. Any write to the file changes its change time,
+//! so a rewritten or replaced file, or another path, is hashed again; the entry for a path is replaced by its newer
+//! generation. Nothing is written to disk.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,36 +15,14 @@ use std::sync::{LazyLock, Mutex};
 
 use sha2::{Digest, Sha256};
 
-/// One file generation, observed through an open handle.
+/// One file generation, observed through an open handle: its identity, size and change times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FileStamp {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
+pub(super) struct FileStamp(crate::FileStatus);
 
 impl FileStamp {
-    /// Observe the open file; `None` where the host has no change time to bind a generation to.
+    /// Observe the open file on every host; `None` is kept for a caller that has no generation to bind to.
     pub(super) fn observe(file: &File) -> io::Result<Option<Self>> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata()?;
-            Ok(Some(Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                size: metadata.size(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
-                changed: (metadata.ctime(), metadata.ctime_nsec()),
-            }))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file;
-            Ok(None)
-        }
+        crate::FileStatus::of_file(file).map(|status| Some(Self(status)))
     }
 }
 

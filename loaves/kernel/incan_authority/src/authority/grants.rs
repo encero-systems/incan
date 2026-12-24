@@ -24,7 +24,7 @@ impl ScopeMatch {
             Self::Exact(expected) => expected == value,
             Self::PathWithin(root) => {
                 let path = Path::new(value);
-                physical_path(root) && physical_path(path) && path.starts_with(root)
+                physical_path(root) && physical_path(path) && within(path, root, cfg!(windows))
             }
         }
     }
@@ -38,9 +38,9 @@ impl ScopeMatch {
                 if !physical_path(left) || !physical_path(right) {
                     return None;
                 }
-                if left.starts_with(right) {
+                if within(left, right, cfg!(windows)) {
                     Some(self)
-                } else if right.starts_with(left) {
+                } else if within(right, left, cfg!(windows)) {
                     Some(other)
                 } else {
                     None
@@ -48,6 +48,23 @@ impl ScopeMatch {
             }
         }
     }
+}
+
+/// Whether `path` is `root` or lies below it, comparing whole components. With `ignore_case`, as on Windows, where
+/// file names are compared without case, two components that differ only in case are the same, so a folder spelled
+/// in another case is still within its own grant.
+fn within(path: &Path, root: &Path, ignore_case: bool) -> bool {
+    if !ignore_case {
+        return path.starts_with(root);
+    }
+    let mut path = path.components();
+    root.components().all(|root| {
+        path.next().is_some_and(|part| {
+            part == root
+                || part.as_os_str().to_string_lossy().to_lowercase()
+                    == root.as_os_str().to_string_lossy().to_lowercase()
+        })
+    })
 }
 
 /// Refuse relative paths and unresolved parent components at the decision boundary.
@@ -227,5 +244,26 @@ impl AuthorityRestrictions {
             scope = &frame.parent;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within;
+    use std::path::Path;
+
+    /// Where file names are compared without case, a path spelled in another case is within its root, and a sibling
+    /// whose name only starts with the root's is not; where case counts, the root's own spelling is required.
+    #[test]
+    fn a_path_in_another_case_is_within_its_root_where_case_is_ignored() {
+        let root = Path::new("/Data/Reports");
+        for path in ["/Data/Reports", "/data/reports/2026.txt", "/DATA/REPORTS/q1"] {
+            assert!(within(Path::new(path), root, true), "{path}");
+        }
+        for path in ["/data/reports2/q1", "/data", "/other/reports"] {
+            assert!(!within(Path::new(path), root, true), "{path}");
+        }
+        assert!(within(Path::new("/Data/Reports/q1"), root, false));
+        assert!(!within(Path::new("/data/reports/q1"), root, false));
     }
 }

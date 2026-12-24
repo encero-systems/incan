@@ -33,6 +33,7 @@ mod namespace_members;
 pub(crate) use namespace_members::NamespaceMemberSelection;
 pub use namespace_members::PublicNamespaceRecord;
 mod native_reference;
+mod private_record;
 mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
@@ -72,22 +73,16 @@ pub fn settle_retained_loaves(keep_path_artifacts: bool) {
 }
 
 /// Publish one private cache record atomically: write `bytes` to a new owner-only file beside `path`, named with this
-/// process and `suffix`, and rename it over `path`. A failed write removes the temporary file; concurrent readers see
-/// either the old record or the complete new one.
+/// process and `suffix`, and rename it over `path`. The file is owner-only on every host ([`private_record`]). A failed
+/// write removes the temporary file; concurrent readers see either the old record or the complete new one.
 pub(crate) fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) -> std::io::Result<()> {
     use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("the private record has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let temporary = path.with_extension(format!("{}.{suffix}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary)?;
+    let mut file = private_record::create_owner_only(&temporary)?;
     let result = file.write_all(bytes).and_then(|()| std::fs::rename(&temporary, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -926,8 +921,9 @@ impl LoafIndex {
         self.entry(&entry.key)
     }
 
-    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
-    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+    /// The keys of the indexed Loaves whose package is `library`, in catalog order, from a name map built once per
+    /// index at the first ask.
+    pub fn package_keys(&self, library: &str) -> &[String] {
         let keys = self.package_keys.get_or_init(|| {
             let mut keys = BTreeMap::<String, Vec<String>>::new();
             for (key, entry) in &self.entries {
@@ -935,9 +931,13 @@ impl LoafIndex {
             }
             keys
         });
-        keys.get(library)
-            .into_iter()
-            .flatten()
+        keys.get(library).map_or(&[], Vec::as_slice)
+    }
+
+    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
+    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+        self.package_keys(library)
+            .iter()
             .filter_map(|key| self.entries.get(key))
     }
 

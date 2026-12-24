@@ -8,7 +8,8 @@ const path = require("node:path");
 const test = require("node:test");
 
 const releaseRoot = path.resolve(__dirname, "..");
-const version = "0.6.0-dev.17";
+// The checked-in package version, which the release stamps from the line's version.
+const version = require(path.join(releaseRoot, "npm", "package.json")).version;
 const target = process.platform === "darwin" ? "aarch64-apple-darwin" : "x86_64-unknown-linux-gnu";
 const signer = `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/v${version}`;
 const template = fs.readFileSync(process.env.TEST_INSTALLER || path.join(releaseRoot, "install-incan.sh"), "utf8");
@@ -108,7 +109,7 @@ test("the shell verifies a local override and hands the archive and sidecar to t
 
 test("manifest and asset failures refuse before bootstrap", (t) => {
   const site = fixture(t);
-  site.file("manifest.json", JSON.stringify({ ...site.manifest, release: "v0.6.0-dev.17" }));
+  site.file("manifest.json", JSON.stringify({ ...site.manifest, release: `v${version}` }));
   assert.match(site.shell([]).stderr, /checksum mismatch for .*manifest\.json/);
   site.file("manifest.json", JSON.stringify(site.manifest));
   site.file(site.manifest.archive.file, "unexpected archive");

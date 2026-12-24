@@ -1,0 +1,89 @@
+"""A warm build after an edit to a program's entry: a module whose namespace reaches a standard class with two overloads
+of one method is served its stored check."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+
+const PROGRAM: str = "[project]\nname = \"words\"\nversion = \"1.0.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+
+const READER: str = """\"\"\"Reads a wide and a narrow word through the two `read` overloads of `BytesIO`.\"\"\"
+
+from std.io import BytesIO, Endian, IoError
+
+
+pub def read_words(buf: BytesIO) -> Result[int, IoError]:
+    wide: u32 = buf.read(Endian.Little)?
+    narrow: u8 = buf.read(Endian.Little)?
+    return Ok(int(wide) + int(narrow))
+"""
+
+const MAIN_HEAD: str = """from std.io import BytesIO
+from reader import read_words
+
+
+def main() -> None:
+    buf = BytesIO(b"\\x02\\0\\0\\0\\x03")
+    match read_words(buf):
+"""
+
+
+pub def test_a_module_reaching_an_overloaded_standard_method_is_served_its_stored_check() -> Result[None, str]:
+    """
+    `reader` takes a `BytesIO` and calls two overloads of its `read`. The program is built cold, then twice more after
+    edits to the body of `main` alone. Each build succeeds and prints the sum of both words, and `reader` is checked on
+    the cold build only: its stored namespace names each overload by its signature, so a warm build restores it.
+    """
+    arms = [
+        "        Ok(total) => println(total)\n        Err(_) => println(\"short\")\n",
+        "        Ok(total) => println(total + 0)\n        Err(_) => println(\"short\")\n",
+        "        Ok(total) => println(total - 0)\n        Err(_) => println(\"too short\")\n",
+    ]
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("words")
+    store = scratch.path().joinpath("bakery")
+    observations = scratch.path().joinpath("observations")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_directory(root.joinpath("src"))?
+    make_directory(observations)?
+    write(root.joinpath("loaf.toml"), PROGRAM)?
+    write(root.joinpath("src/reader.incn"), READER)?
+    outcome = run_edits(binary, root, store, observations, arms)
+    stopped = stop_example_engine(binary, store)
+    outcome?
+    return stopped
+
+
+def run_edits(binary: str, root: Path, store: Path, observations: Path, arms: list[str]) -> Result[None, str]:
+    """Write `main` with each arm, run it, and compare the new checks of `reader` with the cold build's one."""
+    mut before = 0
+    for step, arm in enumerate(arms):
+        write(root.joinpath("src/main.incn"), f"{MAIN_HEAD}{arm}")?
+        ran = Command.new(binary).args(["run", "src/main.incn"]).current_dir(root.0).env("INCAN_BAKERY", store.0)
+            .env("INCAN_ENGINE_TRACE", observations.0).output().map_err((error) => str(error))?
+        stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
+        stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+        assert ran.status.success(), f"run {step}: {stdout}{stderr}"
+        assert "5" in stdout, f"run {step} did not print the sum of both words: {stdout}{stderr}"
+        after = checks_of_the_reader(observations)?
+        checked = after - before
+        wanted = 1 if step == 0 else 0
+        assert checked == wanted, f"run {step} checked `reader` {checked} times, not {wanted}"
+        before = after
+    return Ok(None)
+
+
+def checks_of_the_reader(observations: Path) -> Result[int, str]:
+    """How many times the traced compilers have checked `reader.incn`."""
+    mut count = 0
+    for entry in observations.iterdir().map_err((error) => error.message())?:
+        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        for line in text.split("\n"):
+            if "\"kind\":\"begin\"" in line and "\"function\":\"incan_driver::typecheck_module\"" in line:
+                if "reader.incn\"" in line:
+                    count += 1
+    return Ok(count)

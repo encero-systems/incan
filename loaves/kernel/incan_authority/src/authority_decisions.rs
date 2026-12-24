@@ -26,6 +26,14 @@ impl Default for AuthorityMode {
 }
 
 impl AuthorityMode {
+    /// Every mode, in the order a list of them is shown.
+    pub const ALL: [Self; 3] = [Self::Observe, Self::Permissive, Self::Governed];
+
+    /// Select the mode a command line or manifest spells, or `None` for a name no mode has.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == name)
+    }
+
     /// Return the compact snapshot spelling for this mode.
     pub const fn as_str(self) -> &'static str {
         match self {

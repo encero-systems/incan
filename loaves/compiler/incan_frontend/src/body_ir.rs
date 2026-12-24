@@ -200,16 +200,33 @@ pub fn settle_shared_reads_with_selected(
     shared_reads::retain_modules_with_selected(modules, context.into(), selected);
 }
 
-/// Settle fresh owners using admitted namespace frames as immutable ABI evidence, including anonymous bodies.
+/// A settlement given another number of restored-namespace flags than the modules it settles.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Body IR settlement received {flags} restored-namespace flags for {modules} modules")]
+pub struct RestoredFlagsMismatch {
+    /// The modules to settle.
+    pub modules: usize,
+    /// The restored-namespace flags given for them.
+    pub flags: usize,
+}
+
+/// Settle fresh owners using admitted namespace frames as immutable ABI evidence, including anonymous bodies. Each
+/// module has one flag in `restored`, which says whether its namespace was restored.
 pub fn settle_shared_reads_with_namespaces(
     modules: &mut [bir::BodyIrModule],
     context: &[bir::BodyIrModule],
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
     type_infos: &[&TypeCheckInfo],
-) {
-    assert_eq!(modules.len(), restored.len());
+) -> Result<(), RestoredFlagsMismatch> {
+    if modules.len() != restored.len() {
+        return Err(RestoredFlagsMismatch {
+            modules: modules.len(),
+            flags: restored.len(),
+        });
+    }
     shared_reads::retain_modules_with_namespaces(modules, context.into(), selected, restored, type_infos);
+    Ok(())
 }
 
 /// Return the canonical owners whose final Body IR was selected from the graph for this checked module.

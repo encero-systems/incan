@@ -55,6 +55,11 @@ impl<'a> Lexer<'a> {
             Some('r') => EscapeResult::Char('\r'),
             Some('\\') => EscapeResult::Char('\\'),
             Some('u') if self.peek() == Some('{') => self.scan_unicode_scalar_escape(escape_start, quote),
+            // A backslash before a CRLF line break escapes the break, as one before LF does.
+            Some('\r') if self.peek() == Some('\n') => {
+                self.advance();
+                EscapeResult::Unknown('\n')
+            }
             Some(q) if q == quote => EscapeResult::Char(q),
             Some(c) => EscapeResult::Unknown(c),
             None => EscapeResult::Eof,
@@ -213,6 +218,10 @@ impl<'a> Lexer<'a> {
                     self.errors
                         .push(errors::unterminated_string_newline(Span::new(start, self.current_pos)));
                     break;
+                }
+                // A CRLF line break in a triple-quoted string is one `\n` of its value, as in a file with LF breaks.
+                Some('\r') if triple && self.peek_next() == Some('\n') => {
+                    self.advance();
                 }
                 Some('\\') => {
                     self.advance();
@@ -418,42 +427,69 @@ impl<'a> Lexer<'a> {
         ));
     }
 
-    /// Collect the source text of one f-string interpolation after its `{`, counting nested braces, and return it
-    /// without the matching `}`. A bidirectional control in it is reported as one in code.
+    /// Collect the source text of one f-string interpolation after its `{`, tracking the brackets outside the string
+    /// literals in it, and return it without the `}` that closes it. A line break ends the text unless it is inside
+    /// an open bracket of the expression, as in a call wrapped over several lines. A bidirectional control in it is
+    /// reported as one in code, or in a string inside a string literal.
     pub(super) fn scan_fstring_expr(&mut self) -> String {
         let mut expr = String::new();
-        let mut depth = 1; // We're already past the opening {
+        let mut open_brackets: Vec<char> = Vec::new();
+        let mut quote: Option<char> = None;
 
-        while depth > 0 {
-            match self.peek() {
-                None => break,
-                Some('{') => {
-                    expr.push('{');
-                    self.advance();
-                    depth += 1;
-                }
-                Some('}') => {
-                    depth -= 1;
-                    if depth > 0 {
-                        expr.push('}');
-                    }
-                    self.advance();
-                }
-                Some(c) => {
-                    if bidirectional_control_name(c).is_some() {
-                        self.errors.push(errors::bidirectional_control_in_source(
-                            c,
-                            BidirectionalControlContext::Code,
-                            Span::new(self.current_pos, self.current_pos + c.len_utf8()),
-                        ));
-                    }
-                    expr.push(c);
-                    self.advance();
-                }
+        loop {
+            let Some(c) = self
+                .peek()
+                .filter(|c| *c != '\n' || (quote.is_none() && !open_brackets.is_empty()))
+            else {
+                break;
+            };
+            if bidirectional_control_name(c).is_some() {
+                let context = match quote {
+                    Some(_) => BidirectionalControlContext::String,
+                    None => BidirectionalControlContext::Code,
+                };
+                self.errors.push(errors::bidirectional_control_in_source(
+                    c,
+                    context,
+                    Span::new(self.current_pos, self.current_pos + c.len_utf8()),
+                ));
             }
+            self.advance();
+            match (quote, c) {
+                (Some(_), '\\') => {
+                    expr.push(c);
+                    if let Some(escaped) = self.peek().filter(|next| *next != '\n') {
+                        expr.push(escaped);
+                        self.advance();
+                    }
+                    continue;
+                }
+                (Some(open), _) if c == open => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '(' | '[' | '{') => open_brackets.push(c),
+                // A `}` that closes no `{` of the expression closes the interpolation, even inside an unclosed call.
+                (None, '}') if open_brackets.last() != Some(&'{') => break,
+                (None, ')' | ']' | '}') => {
+                    if open_brackets.last() == Some(&closing_bracket_opener(c)) {
+                        open_brackets.pop();
+                    }
+                }
+                (None, _) => {}
+            }
+            expr.push(c);
         }
 
         expr
+    }
+}
+
+/// The opening bracket that `closer`, one of `)`, `]` and `}`, closes.
+fn closing_bracket_opener(closer: char) -> char {
+    match closer {
+        ')' => '(',
+        ']' => '[',
+        _ => '{',
     }
 }
 

@@ -117,6 +117,7 @@ struct Report {
     tokens: usize,
 }
 
+/// The descriptors, flags and token count the child printed on its `open:`, `flags:` and `tokens:` lines.
 fn reported(stdout: &[u8]) -> Report {
     let text = String::from_utf8_lossy(stdout);
     let mut report = Report {

@@ -1,8 +1,8 @@
 """Select invocation policy at the foreground launch boundary."""
 
 from rust::incan_authority::authority import (
-    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL,
-    LaunchAuthority, prepare_launch_authority,
+    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, TEST_CASES_CHANNEL,
+    LaunchAuthority, launcher_reserved, prepare_launch_authority,
 )
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
@@ -103,30 +103,40 @@ pub def start_governed(
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
-    private `temporary` directory is its `TMPDIR`, which it may read and write beyond the policy, for its fixtures.
-    The command's own environment changes, such as a test runner's removed executable store, apply before the grant.
+    private `temporary` directory is its `TMPDIR`, for its fixtures: this launch grants reading and writing exactly that
+    directory, in the policy the program decides by and in its containment. The command's own environment changes,
+    such as a test runner's removed executable store, apply before the grant.
     """
     for path in loader_files:
         if not Path(path).is_file():
             return Err(f"governed launch loader dependency is not a regular file: {path}")
+    selected = match temporary:
+        Some(directory) => authority.with_private_directory(directory)?
+        None => authority.clone()
     mut environment: list[tuple[OsString, OsString]] = []
     for key, value in commanded_environment(command):
         if temporary is not None:
             if let Some(text) = key.to_str():
                 if str(text) == "TMPDIR":
                     continue
-        if admitted_key(key, authority.environment):
+        if admitted_key(key, selected.environment):
             environment.append((key, value))
-    environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(authority.policy)))
+    environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(selected.policy)))
     if let Some(group) = cases:
-        environment.append((OsString.from("INCAN_TEST_CASES"), OsString.from(group)))
-    mut private: list[str] = []
+        environment.append((OsString.from(str(TEST_CASES_CHANNEL)), OsString.from(group)))
+    mut read = selected.read + loader_files
+    mut write = selected.write.clone()
     if let Some(directory) = temporary:
         environment.append((OsString.from("TMPDIR"), OsString.from(directory)))
-        private = [directory]
+        # Without a host ceiling, the containment holds the directory even when the program declares no filesystem
+        # capability. Under one, the directory is here only when the ceiling admits it: otherwise the launch is
+        # refused above.
+        if directory not in read:
+            read.append(directory)
+        if directory not in write:
+            write.append(directory)
     return start_contained_program(
-        command, program, authority.read + loader_files + private, authority.write + private, authority.execute,
-        environment, stdin, stdout, stderr,
+        command, program, read, write, selected.execute, environment, stdin, stdout, stderr,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
     )
@@ -150,7 +160,7 @@ def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
     """Match granted Unicode names exactly and preserve native bytes under an unscoped environment grant."""
     if let Some(text) = key.to_str():
         name = str(text)
-        if name in [str(INVOCATION_AUTHORITY_CHANNEL), str(AUTHORITY_CEILING_FILE), "INCAN_TEST_CASES"]:
+        if launcher_reserved(name):
             return false
         if let Some(selected) = keys:
             return name in selected

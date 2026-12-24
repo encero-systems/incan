@@ -4,7 +4,7 @@ A library build publishes `lib<crate>.rlib` (the package name with `-` replaced 
 
 A Rust crate built for a graph publishes its Rust declarations beside its graph as `<crate>.incngraph.25.incnlib`, `<crate>.incngraph.25.incnrecords` and `<crate>.incngraph.25.incnfacts`, where 25 is the layout of the toolchain's Rust facts; a toolchain reads only sets of its own layout.
 
-A source file named `lib.incn` selects a library build. Active path dependency artifacts reside under `<consumer>/target/incan/loaves/<package>/<profile>/`. Standard-package artifacts reside under `<home>/toolchains/0.6.0-dev.17/loaves/<package>/<profile>/`.
+A source file named `lib.incn` selects a library build. Active path dependency artifacts reside under `<consumer>/target/incan/loaves/<package>/<profile>/`. Standard-package artifacts reside under `<home>/toolchains/<toolchain>/loaves/<package>/<profile>/`, where `<toolchain>` is the installed toolchain's folder.
 
 When the inputs a Rust library the toolchain installs prebuilt was produced from change on the host, a build rebuilds it from the source the toolchain ships, into the home's bakery, and a check checks against the prebuilt library. A shipped source that is missing is refused with `installed native NAME cannot rebuild because shipped source is missing: PATH`. The host's Apple SDK is an input only of steps that link natively: program and test links and Rust library kinds that link, such as a procedural macro. `rlib` and Incan library artifacts are reused across SDK versions.
 

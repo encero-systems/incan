@@ -357,7 +357,7 @@ fn initialize_cursor(builder: &mut Builder, iterator: &Place, span: &SourceSpan)
 }
 
 /// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive: the native
-/// iterator of a hashed collection the loop leaves unchanged, or a position.
+/// iterator of a set or a dictionary, or a list position.
 pub(crate) fn initialize_list_iterator(
     builder: &mut Builder,
     iterator: &Place,
@@ -368,6 +368,13 @@ pub(crate) fn initialize_list_iterator(
         && (read.fact == OwnershipFact::Borrow || read.fact == OwnershipFact::MutBorrow)
         && !start_walk(builder, iterator, span)?
     {
+        if builder.iteration_locals.contains(&iterator.local)
+            && crate::collections::is_collection(&place_type(&builder.locals, iterator))
+        {
+            return Err(
+                "unsupported Body IR loop over a set or a dictionary that its checked body does not walk".into(),
+            );
+        }
         initialize_cursor(builder, iterator, span);
     }
     Ok(())
@@ -432,7 +439,7 @@ pub fn list_next(
     let Some(cursor) = cursor else {
         return Err("unsupported Body IR list iterator without retained materialization".into());
     };
-    if matches!(builder.locals[table_position(cursor)].ty, PlanType::HashedIterator(_)) {
+    if crate::stored_collection_abi::StoredHashWalk::is_state(&builder.locals[table_position(cursor)].ty) {
         let target = list_root_place(builder, destination, span)?;
         return walk_next(builder, &receiver, cursor, target, span);
     }

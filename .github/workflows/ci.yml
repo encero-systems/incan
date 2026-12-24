@@ -66,6 +66,8 @@ jobs:
         run: incan run scripts/relink_start/check.incn -- scripts/check_launcher_copies.incn
       - name: Check that no tracked file is a symbolic link
         run: incan run scripts/relink_start/check.incn -- scripts/check_tracked_links.incn
+      - name: Check that the line's version has one home
+        run: incan run scripts/relink_start/check.incn -- scripts/line_version.incn
       - name: Check the standard facets the seed's modules call
         run: incan run scripts/relink_start/check.incn -- scripts/check_seed_facets.incn
       - name: Lint the Rust facets with clippy

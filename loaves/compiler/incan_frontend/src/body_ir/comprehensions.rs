@@ -484,19 +484,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 let loop_scope = self.new_scope(Some(scope), span);
                 let item_local = self.declare_for_item_local(pattern, &item_ty, loop_scope, hir_span(pattern.span));
                 let bind_ty = item_ty.clone();
-                self.lower_general_iteration(
-                    iter,
-                    item_local,
-                    scope,
-                    loop_scope,
-                    span,
-                    out,
-                    move |builder, loop_scope, body_stmts| {
-                        builder.bind_for_pattern(pattern, &bind_ty, item_local, loop_scope, body_stmts);
-                        builder.lower_comprehension_clauses(tail, terminal, loop_scope, span, body_stmts);
-                        builder.insert_scope_drops(body_stmts, loop_scope);
-                    },
-                );
+                let body = move |builder: &mut Self, loop_scope, body_stmts: &mut Vec<bir::Statement>| {
+                    builder.bind_for_pattern(pattern, &bind_ty, item_local, loop_scope, body_stmts);
+                    builder.lower_comprehension_clauses(tail, terminal, loop_scope, span, body_stmts);
+                    builder.insert_scope_drops(body_stmts, loop_scope);
+                };
+                // A generator's later clause polls its source once per item it yields, so a range there is a range
+                // value the clause iterates, never a counting loop that would yield every item in one step.
+                if matches!(terminal, ComprehensionTerminal::GeneratorYield { .. }) {
+                    self.lower_nonrange_iteration(iter, item_local, scope, loop_scope, span, out, body);
+                } else {
+                    self.lower_general_iteration(iter, item_local, scope, loop_scope, span, out, body);
+                }
             }
         }
     }
