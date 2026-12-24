@@ -120,6 +120,8 @@ mod test_cases;
 mod test_conftest;
 mod test_entries;
 mod test_groups;
+#[cfg(all(test, windows))]
+mod test_junction;
 mod test_planning;
 mod test_unit;
 mod types;

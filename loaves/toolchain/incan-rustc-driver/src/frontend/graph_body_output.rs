@@ -1257,6 +1257,6 @@ pub(super) fn is_compiled_row_name(name: &[u8]) -> bool {
         && name.ends_with(b".crumb")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "graph_body_output_tests.rs"]
 pub(super) mod tests;

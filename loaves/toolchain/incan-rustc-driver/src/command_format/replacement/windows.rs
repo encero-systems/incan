@@ -205,4 +205,24 @@ mod tests {
         assert_eq!(fs::read_dir(work.path())?.count(), 1);
         Ok(())
     }
+
+    /// A source that is named through a linked folder is replaced at its real place, and the link stays.
+    #[test]
+    fn replaces_a_source_behind_a_linked_folder() -> Result<(), Box<dyn std::error::Error>> {
+        let work = tempfile::tempdir()?;
+        let (folder, link) = (work.path().join("sources"), work.path().join("linked"));
+        fs::create_dir(&folder)?;
+        crate::test_junction::make_junction(&link, &folder)?;
+        fs::write(folder.join("source.incn"), "before")?;
+        AuthoredSource::read(&link.join("source.incn"))?.replace("after")?;
+        assert_eq!(fs::read_to_string(folder.join("source.incn"))?, "after");
+        assert_eq!(fs::read_dir(&folder)?.count(), 1);
+        assert_eq!(fs::read_link(&link)?, folder);
+
+        let observed = AuthoredSource::read(&link.join("source.incn"))?;
+        fs::write(folder.join("source.incn"), "newer edit")?;
+        assert!(observed.replace("stale format output").is_err());
+        assert_eq!(fs::read_to_string(folder.join("source.incn"))?, "newer edit");
+        Ok(())
+    }
 }

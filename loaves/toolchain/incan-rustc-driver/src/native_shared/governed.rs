@@ -236,22 +236,34 @@ fn receipt_within_selection(
     Ok(resolved_paths.all(|path| allowed.contains(path)))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::{Inputs, receipt_within_selection};
-    use std::{fs, io, os::unix::fs::symlink};
+    use std::{fs, io};
 
-    /// A selected library link authorizes its resolved archive and leaves an unrelated archive outside the grant.
+    /// A selected library link authorizes its resolved archive and leaves an unrelated archive outside the grant. On
+    /// Windows the link is the folder that holds the archive.
     #[test]
     fn carrier_admits_the_canonical_target_of_a_selected_recipe_input() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
-        let archive = directory.path().join("payload");
-        let link = directory.path().join("libselected.rlib");
+        #[cfg(unix)]
+        let (archive, link) = (
+            directory.path().join("payload"),
+            directory.path().join("libselected.rlib"),
+        );
+        #[cfg(windows)]
+        let (archive, link) = {
+            let (payload, installed) = (directory.path().join("payload"), directory.path().join("installed"));
+            fs::create_dir(&payload)?;
+            crate::test_junction::make_junction(&installed, &payload)?;
+            (payload.join("libselected.rlib"), installed.join("libselected.rlib"))
+        };
         let unrelated = directory.path().join("libunrelated.rlib");
         let sysroot = directory.path().join("sysroot");
         fs::write(&archive, b"archive")?;
         fs::write(&unrelated, b"archive")?;
-        symlink(&archive, &link)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&archive, &link)?;
         let required: Inputs = vec![(directory.path().join("recipe"), "selected".into())];
         let mut receipt = required.clone();
         receipt.push((archive.canonicalize()?, "observed".into()));

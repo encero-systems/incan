@@ -579,11 +579,11 @@ mod interface_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::{PlanningFrames, PlanningReads};
 
-    /// Each lease observes the current immutable inode, even when a replacement keeps the same name and length.
+    /// Each lease observes the current immutable file, even when a replacement keeps the same name and length.
     #[test]
     fn namespace_planning_observes_replacement_between_leases() -> Result<(), Box<dyn std::error::Error>> {
         let store = tempfile::tempdir()?;
