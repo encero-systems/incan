@@ -18,7 +18,7 @@ from std.environ import args
 from std.fs import Path
 from pub::incan_platform.directory_retention import remove_retained_tree
 from check_support import io_result, make_directory, read, write, write_stderr
-from release_helpers import command_text
+from release_git import command_text
 from release_support import TOOLCHAIN_VERSION, native_generations
 
 pub const RECORDS: str = "bundle-sizes.tsv"

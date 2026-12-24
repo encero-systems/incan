@@ -34,7 +34,8 @@ from native_build import (
 )
 from oven_test_program import default_jobs, host_memory, shared_memory
 from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
-from release_helpers import command_text, host_target
+from release_git import command_text
+from release_helpers import host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch

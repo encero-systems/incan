@@ -15,7 +15,8 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from release_helpers import command_text, read_json
+from release_git import command_text
+from release_helpers import read_json
 from release_support import BaselineReport, FAMILIES, check_baseline, complete_census, digest
 from check_support import io_result, json_result, make_directory, read, required_text, write
 

@@ -9,7 +9,8 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
 from check_support import encoding_result, io_result, write
-from release_helpers import command_text, manifest_string, read_json
+from release_git import command_text
+from release_helpers import manifest_string, read_json
 from release_support import digest
 
 # These archives are the pinned Rust standard dylib's static closure.

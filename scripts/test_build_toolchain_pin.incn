@@ -3,7 +3,7 @@
 from build_toolchain_pin import PIN_FILE, PIN_TARGETS, BuildToolchainPin, pin_text, read_pin, target_field
 from std.tempfile import TemporaryDirectory
 from check_support import compile_pattern, io_result, make_directory, read, repository_from_working_directory, write
-from release_helpers import command_text
+from release_git import command_text
 from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_LINT_COMPONENT, RUST_RELEASE
 
 const ACTION: str = ".github/actions/install-build-toolchain/action.yml"

@@ -16,7 +16,8 @@ from native_build import NativeContext, require_native_step, step
 from registry_checksums import REGISTRY_CHECKSUMS
 from registry_feature_manifest import source_defines_default
 from registry_supply import package_default
-from release_helpers import command_text, manifest_string, read_json
+from release_git import command_text
+from release_helpers import manifest_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, make_directory
 

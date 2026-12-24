@@ -12,7 +12,7 @@ from registry_declarations import declarations
 from registry_supply import declared_offers, offer_coverage, require_compiled_offers
 from release_support import write_json
 from check_support import io_result, json_result, make_directory, required_items
-from release_helpers import command_text, require_commit
+from release_git import command_text, require_commit
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
 const REGISTRY_ENTRIES: str = "entries"

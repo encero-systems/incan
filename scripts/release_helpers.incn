@@ -1,25 +1,14 @@
-"""Release helpers: the measured bytes of each release-owned tree, outcome differences, the host target, read-only
-command output, the seed generation's sources, small JSON document reads and replacements, and the placing of the
-programs a release starts."""
+"""Release helpers: the measured bytes of each release-owned tree, outcome differences, the host target, small JSON
+document reads and replacements, and the placing of the programs a release starts. Read-only command output and the
+seed generation's sources live in `release_git`, which the relink launcher shares."""
 
 from rust::std::env::consts import ARCH, OS
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
-from rust::std::process import Command
-from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from release_support import TREE_SAMPLES, BaselineReport, append_bytes, reclaim_paths, record_tree_sample
 from check_support import io_result, json_result, write
-
-# Sources of the native crates the seed installs. Seed selection compares them with the installed generation's proof
-# to name the commit the seed was built from; the seed's tools then build from that commit whole.
-pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
-    "loaves/kernel/incan_lang",
-    "loaves/kernel/incan_authority",
-    "loaves/platform",
-    "loaves/kernel/incan_crumb_codec",
-]
 
 
 pub model ReleaseTreeBytes:
@@ -93,27 +82,6 @@ pub def host_target() -> Result[str, str]:
     if OS == "linux" and ARCH == "x86_64":
         return Ok("x86_64-unknown-linux-gnu")
     return Err(f"supported hosts: macOS arm64 and Linux x86_64; observed {OS}/{ARCH}")
-
-
-pub def command_text(executable: str, arguments: list[str]) -> Result[str, str]:
-    """Run a small read-only command whose stdout is the result rather than release evidence."""
-    mut command = Command.new(executable)
-    for argument in arguments:
-        command.arg(argument)
-    output = command.output().map_err((error) => f"cannot run {executable}: {error}")?
-    stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
-    if not output.status.success():
-        stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
-        return Err(f"{executable} failed: {stderr}")
-    return Ok(stdout)
-
-
-pub def require_commit(repository: Path, commit: str, option: str) -> Result[str, str]:
-    """Return `commit` when it is the full name of a commit in `repository`; refuse it under `option` otherwise."""
-    verify = ["-C", repository.0, "rev-parse", "--verify", f"{commit}^{{commit}}"]
-    if commit == "" or command_text("git", verify).unwrap_or("").strip() != commit:
-        return Err(f"{option} does not identify a commit in this repository: {commit}")
-    return Ok(commit)
 
 
 pub def read_json(path: Path) -> Result[JsonValue, str]:

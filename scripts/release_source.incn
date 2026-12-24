@@ -23,13 +23,12 @@ from registry_pin_transition import RegistryPinTransition, prepare_registry_tran
 from release_registry_index import RegistryIndex
 from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE
 from release_registry_supply import refresh_registry_pins
+from release_git import command_text, require_commit
 from release_helpers import (
-    command_text,
     manifest_string,
     optional_string,
     read_json,
     replace_json,
-    require_commit,
     set_manifest_string,
 )
 from release_run import Candidate, ReleaseRun, release_step, require_release_step

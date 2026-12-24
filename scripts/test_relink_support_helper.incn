@@ -5,11 +5,12 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from check_launcher_copies import check as check_launcher_sources
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from native_build import NativeContext, PROJECT_RESERVATION_BYTES
 from relink import prepare_candidate_support
 from relink_home import build_relink_tools
-from release_helpers import command_text
+from release_git import command_text
 
 const SUPPORT_OBSERVER: str = """#!/bin/sh
 set -e
@@ -180,19 +181,8 @@ def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, 
     scratch = io_result(TemporaryDirectory.try_new())?
     lane = scratch.path()
     repository = repository_from_working_directory()?
-    for protocol in ["native_source_evidence", "toolchain_location"]:
-        module = f"{protocol}.incn"
-        launcher = repository.joinpath("scripts/relink_start").joinpath(module)
-        platform = repository.joinpath("loaves/platform/src").joinpath(module)
-        assert read(launcher)? == read(platform)?, f"the dependency-free bootstrap must mirror {module} exactly"
     require_shared_seed_source(repository)?
-    marker = "pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["
-    release_roots = read(repository.joinpath("scripts/release_helpers.incn"))?.split(marker)
-    launcher_roots = read(repository.joinpath("scripts/relink_start/release_git.incn"))?.split(marker)
-    assert len(release_roots) == 2 and len(launcher_roots) == 2
-    assert launcher_roots[1].split("]")[0] == release_roots[1].split("]")[0], (
-        "the bootstrap and embedded release must compare the same native source roots"
-    )
+    assert check_launcher_sources(repository)? == [], "the launcher must link the sources it shares"
     source = lane.joinpath("incan")
     make_directory(source)?
     archive = lane.joinpath("source.tar")

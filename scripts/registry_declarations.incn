@@ -4,7 +4,7 @@ from std.fs import Path
 from std.toml import TomlError, TomlKind, TomlValue
 from pub::incan_registry_contract import RegistryRequest
 from check_support import read
-from release_helpers import command_text
+from release_git import command_text
 
 const WORKSPACE_MANIFEST: str = "loaf.toml"
 const RELEASE_MANIFESTS: FrozenList[str] = [
