@@ -25,9 +25,14 @@ examples:
 test:
 	@INCAN_LSP="$(INCAN_LSP)" $(INCAN) run workspaces/contracts/src/main.incn -- $(INCAN) workspaces/contracts/fixtures --scratch "$(CONTRACT_SCRATCH)" --jobs "$(CONTRACT_JOBS)" behavior check library interop testing project format graph
 
+# `loaves/stdlib/primitives` goes first: on a home whose installed std.primitives has not been relocated yet, a Loaf
+# whose graph needs it rebuilt is refused ("no stored build") instead of rebuilding it, and linting primitives itself
+# records the relocation. The 0.6.0-dev.16 seed has this defect; the order goes back when the seed has the fix.
+RUST_LINT_ORDER = awk '$$0 == "loaves/stdlib/primitives" { print; next } { rest = rest $$0 "\n" } END { printf "%s", rest }'
+
 .PHONY: lint
 lint:
-	@status=0; for loaf in $$($(RUST_FACETS)); do $(INCAN) lint "$$loaf" || status=1; done; exit $$status
+	@status=0; for loaf in $$($(RUST_FACETS) | $(RUST_LINT_ORDER)); do $(INCAN) lint "$$loaf" || status=1; done; exit $$status
 
 .PHONY: fmt
 fmt:
