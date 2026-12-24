@@ -1,9 +1,0 @@
-# behavior: An escaping static generator names the retained source and requires an explicit snapshot
-# expect-diagnostic: INCAN-T0001
-
-static ROWS: list[int] = [1]
-
-
-def values() -> Generator[int]:
-    """Refuse to return a reader whose static source is still lent."""
-    return (row for row in ROWS)

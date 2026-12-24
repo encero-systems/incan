@@ -1,5 +1,7 @@
 # behavior: a plain owned field receives a copy of a shared borrowed input, as a list or tuple element does; the input stays the caller's (RFC 164).
-# expect-accepted:
+# expect-stdout:
+#   a
+#   a
 
 model Tag:
     pub name: str

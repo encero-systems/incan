@@ -1,0 +1,45 @@
+# behavior: Frozen, decimal, callable, borrowed and anonymous-union fields require declared defaults
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   @derive(Default) on model 'FrozenFields' needs Default of every member, but field 'text' has type 'FrozenStr', which does not implement Default
+#   @derive(Default) on model 'FrozenFields' needs Default of every member, but field 'raw' has type 'FrozenBytes', which does not implement Default
+#   @derive(Default) on model 'FrozenFields' needs Default of every member, but field 'values' has type 'FrozenList[Int]', which does not implement Default
+#   @derive(Default) on model 'FrozenFields' needs Default of every member, but field 'members' has type 'FrozenSet[Int]', which does not implement Default
+#   @derive(Default) on model 'FrozenFields' needs Default of every member, but field 'lookup' has type 'FrozenDict[Str, Int]', which does not implement Default
+#   @derive(Default) on model 'UnselectedDefaults' needs Default of every member, but field 'amount' has type 'decimal[10, 2]', which does not implement Default
+#   @derive(Default) on model 'UnselectedDefaults' needs Default of every member, but field 'callback' has type 'Callable[() -> Int]', which does not implement Default
+#   @derive(Default) on model 'UnselectedDefaults' needs Default of every member, but field 'choice' has type 'Union[Int, Str]', which does not implement Default
+#   @derive(Default) on model 'UnselectedDefaults' needs Default of every member, but field 'owner' has type 'Borrowed[Int]', which does not implement Default
+#   @derive(Default) on model 'UnselectedDefaults' needs Default of every member, but field 'target' has type 'Reference[Int]', which does not implement Default
+#   --> <project>/src/main.incn:32:5
+#   --> <project>/src/main.incn:33:5
+#   --> <project>/src/main.incn:34:5
+#   --> <project>/src/main.incn:35:5
+#   --> <project>/src/main.incn:36:5
+#   --> <project>/src/main.incn:41:5
+#   --> <project>/src/main.incn:42:5
+#   --> <project>/src/main.incn:43:5
+#   --> <project>/src/main.incn:44:5
+#   --> <project>/src/main.incn:45:5
+
+"""Give frozen fields explicit constant defaults when deriving Default."""
+
+
+@derive(Default)
+model FrozenFields:
+    text: FrozenStr
+    raw: FrozenBytes
+    values: FrozenList[int]
+    members: FrozenSet[int]
+    lookup: FrozenDict[str, int]
+
+
+@derive(Default)
+model UnselectedDefaults:
+    amount: decimal[10, 2]
+    callback: Callable[() -> int]
+    choice: int | str
+    owner: Borrowed[int]
+    target: Reference[int]

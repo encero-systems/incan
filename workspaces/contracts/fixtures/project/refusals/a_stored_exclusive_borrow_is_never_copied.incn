@@ -1,0 +1,15 @@
+# behavior: storing a BorrowedMut input itself in a list of an owned result is refused, and the refusal says to write `.clone()`; it never receives an implicit copy (RFC 164)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   This operation requires access not granted by its ownership contract
+#   A borrowed place does not grant ownership transfer: write `.clone()` to store a copy, or store a returned view where the store should keep the borrow
+#   --> <project>/src/main.incn:15:13
+
+model Selected:
+    pub home: str
+
+
+def keep(mut staged: BorrowedMut[Selected]) -> Owned[list[Selected]]:
+    return [staged]

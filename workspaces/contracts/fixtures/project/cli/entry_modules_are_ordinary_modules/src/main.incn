@@ -1,4 +1,4 @@
-# behavior: Entry modules are ordinary modules: modules and tests import their `pub` names, and each program runs its own `main`
+# behavior: Entry modules are ordinary modules: modules and tests import their `pub` names, also from an entry module that defines no `main`, and each program runs its own `main`
 # cli-commands:
 #   check src/main.incn
 #   run src/main.incn
@@ -8,6 +8,7 @@
 
 from helper import doubled
 from reader import four
+from values import seven
 
 
 pub def shown() -> int:
@@ -19,3 +20,4 @@ def main() -> None:
     """Check the values read through the modules that import the entry modules."""
     assert doubled() == 6
     assert four() == 4
+    assert seven() == 7
