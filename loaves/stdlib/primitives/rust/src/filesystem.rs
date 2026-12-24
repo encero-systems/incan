@@ -348,14 +348,21 @@ mod tests {
             ("Permission denied", "permission_denied"),
             ("Invalid cross-device link", "cross_device"),
             ("rename failed: EXDEV", "cross_device"),
-            // macOS words it so; `move` then copies and removes the source.
-            ("Cross-device link (os error 18)", "cross_device"),
+            ("Cross-device link", "cross_device"),
             ("File exists", "already_exists"),
             ("unsupported operation", "unsupported"),
             ("something else (os error x)", "other"),
         ] {
             assert_eq!(error_kind(text), expected, "{text}");
         }
+    }
+
+    /// macOS words a move to another volume so; `move` then copies and removes the source. The number is not read there,
+    /// and on Windows the same number is another failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_failure_is_read_by_its_words_beside_a_number() {
+        assert_eq!(error_kind("Cross-device link (os error 18)"), "cross_device");
     }
 
     /// Windows reports in the system's language, so the number decides whatever the words are.
