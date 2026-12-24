@@ -16,6 +16,7 @@ from release_pin_graph import (
     read_program_graph,
 )
 from release_programs import ReleaseProgram
+from unit_text import model_path
 
 const ROOT: str = "/work/incan"
 const FIRST: str = "tools/first"
@@ -176,12 +177,11 @@ def test_a_program_that_links_its_projects_library_reads_the_library_modules() -
         make_directory(source.joinpath(path).parent())?
         write(source.joinpath(path), "\"\"\"A module.\"\"\"\n")?
     entry = source.joinpath("main.incn")
-    alone = described_program(project, entry, false)?
-    assert linked_library(alone, project, entry, "release")? is None, "a program alone links no library"
-    linked = described_program(project, entry, true)?
-    assert linked_library(linked, project, entry, "release")? == Some(source)
-    assert linked_library(linked, project, source.joinpath("bench.incn"), "release").is_err(), "another program"
-    assert linked_library(linked, project, entry, "debug").is_err(), "another profile"
+    # The unit record's text, and the JSON description a seed from before unit records prints.
+    require_linked_library(described_record(project, entry, false)?, described_record(project, entry, true)?, project)?
+    require_linked_library(
+        described_program(project, entry, false)?, described_program(project, entry, true)?, project,
+    )?
 
     modules = library_modules(source)?
     expected = ["bench.incn", "nested/main.incn", "nested/shape.incn", "read.incn"]
@@ -197,8 +197,44 @@ def test_a_program_that_links_its_projects_library_reads_the_library_modules() -
     return Ok(None)
 
 
+def require_linked_library(alone: str, linked: str, project: Path) -> Result[None, str]:
+    """A program alone links no library; one linking its project's library names its source root, for itself only."""
+    source = project.joinpath("src")
+    entry = source.joinpath("main.incn")
+    assert linked_library(alone, project, entry, "release")? is None, "a program alone links no library"
+    assert linked_library(linked, project, entry, "release")? == Some(source)
+    assert linked_library(linked, project, source.joinpath("bench.incn"), "release").is_err(), "another program"
+    assert linked_library(linked, project, entry, "debug").is_err(), "another profile"
+    return Ok(None)
+
+
+def described_record(project: Path, entry: Path, linked: bool) -> Result[str, str]:
+    """
+    The unit record's text Oven prints for a release program in `project`'s `src`, optionally linking the project's
+    library; only the fields the pin reads, under the record's own model names.
+    """
+    mut library = "None"
+    if linked:
+        library = "\"app\""
+    kind = model_path("unit_kind")
+    loaf = model_path("unit_loaf")
+    unit = model_path("unit_descriptor")
+    return Ok(
+        f"{kind} = Enum {{ program, library, test }}\n\n"
+        + f"{loaf} = Record {{ key: string, name: string, standard: boolean, toolchain_provided: boolean }}\n\n"
+        + f"{unit} = Record {{\n    active_features: list<string>\n    kind: {kind}\n    loaves: list<{loaf}>\n"
+        + "    profile: string\n    project_library: string?\n    project_root: string\n    source: string\n"
+        + f"    source_root: string\n}}\n\n{unit} << (\n    active_features=[],\n    kind=program,\n"
+        + "    loaves=[],\n    profile=\"release\",\n" + f"    project_library={library},\n"
+        + f"    project_root=\"{project.0}\",\n    source=\"{entry.0}\",\n"
+        + f"    source_root=\"{project.joinpath("src").0}\",\n)\n",
+    )
+
+
 def described_program(project: Path, entry: Path, linked: bool) -> Result[str, str]:
-    """The unit Oven describes for a release program in `project`'s `src`, optionally linking the project's library."""
+    """
+    The seed-era JSON description of a release program in `project`'s `src`, optionally linking the project's library.
+    """
     mut fields: Dict[str, JsonValue] = {
         "kind": JsonValue.string("program"),
         "profile": JsonValue.string("release"),

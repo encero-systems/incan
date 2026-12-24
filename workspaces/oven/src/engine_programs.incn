@@ -461,7 +461,7 @@ def obtain_record_program(
     """Keep the request's sidecars and native claim alive through the success or failure that consumes them."""
     let ready: Borrowed[UnitDescription] = request.unit
     let toolchain: Borrowed[Toolchain] = request.toolchain
-    report_parent = plan_record_report_path(ready, request.compiled_key, toolchain.typed_unit_descriptions()).parent()
+    report_parent = plan_record_report_path(ready, request.compiled_key).parent()
     body_output = graph_body_output_path(ready, request.compiled_key)
     if request.compiled_key.refusal != "":
         return Err(request.compiled_key.refusal)
@@ -1182,7 +1182,7 @@ def whole_plan_report(
     """Keep the explicitly requested whole plan report private for the compiler activation that produces it."""
     if not requested:
         return Ok(None)
-    parent = plan_record_report_path(unit, key, toolchain.typed_unit_descriptions()).parent()
+    parent = plan_record_report_path(unit, key).parent()
     io_result(parent.mkdir(true, true))?
     return Ok(Some(io_result(TemporaryDirectory.try_new_with("plan-report-", "", Some(parent)))?))
 

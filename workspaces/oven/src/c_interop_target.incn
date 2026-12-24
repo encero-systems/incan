@@ -4,7 +4,7 @@ of the host, as 0.5's `--interop-target` selected one. The selection is verifica
 for the host, and nothing is cross-compiled.
 """
 
-from std.json import JsonValue
+from pub::internal_models.unit_document import UnitCapabilityRecord, UnitTargetRecord
 from c_interop import CInteropTarget
 from c_interop_requirements import CCapabilityRequirement, CPlatformKind, CTargetPlatform
 
@@ -21,21 +21,23 @@ pub model CAbiTargetSelection:
     # It is evidence the check depends on, so it keys the unit; the compiler reads it from its environment.
     pub verifier: str = ""
 
-    pub def to_json(self) -> JsonValue:
-        """The selection as the unit description spells it."""
-        mut fields = {"target": JsonValue.string(self.target), "definitions": JsonValue.array(
-            [JsonValue.string(definition) for definition in self.definitions],
-        )}
+    pub def record(self) -> UnitTargetRecord:
+        """The selection as the unit description holds it."""
+        mut api_level: Option[int] = None
+        mut deployment_target: Option[str] = None
         if let Some(platform) = self.platform:
             if platform.kind == CPlatformKind.Android:
-                fields["api_level"] = JsonValue.int(platform.api_level)
+                api_level = Some(platform.api_level)
             else:
-                fields["deployment_target"] = JsonValue.string(platform.deployment_target)
-        if let Some(toolchain) = self.toolchain:
-            fields["toolchain"] = requirement_json(toolchain)
-        if let Some(sdk) = self.sdk:
-            fields["sdk"] = requirement_json(sdk)
-        return JsonValue.object(fields)
+                deployment_target = Some(platform.deployment_target)
+        return UnitTargetRecord(
+            target=self.target,
+            api_level=api_level,
+            deployment_target=deployment_target,
+            definitions=self.definitions,
+            toolchain=requirement_record(self.toolchain),
+            sdk=requirement_record(self.sdk),
+        )
 
     pub def fact(self) -> str:
         """The selection as one identity fact: a unit verified against another target is another unit."""
@@ -51,11 +53,11 @@ pub model CAbiTargetSelection:
         return f"c-abi-target={self.target}|{platform}|{",".join(self.definitions)}|{toolchain}|{sdk}|{self.verifier}"
 
 
-def requirement_json(requirement: CCapabilityRequirement) -> JsonValue:
+def requirement_record(requirement: Option[CCapabilityRequirement]) -> Option[UnitCapabilityRecord]:
     """A capability requirement; an empty version accepts any version."""
-    return JsonValue.object(
-        {"capability": JsonValue.string(requirement.capability), "version": JsonValue.string(requirement.version)},
-    )
+    match requirement:
+        Some(found) => return Some(UnitCapabilityRecord(capability=found.capability, version=found.version))
+        None => return None
 
 
 pub def select_interop_target(

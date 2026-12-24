@@ -87,7 +87,7 @@ impl CallableProducts {
     /// Install the private scalar source when Oven supplied its authenticated compilation context.
     pub(super) fn prepare(unit: &UnitDescription, session: &mut CompilationSession) -> Self {
         let directory = product_directory(unit);
-        let checked_rust = unit.kind == UnitKind::Library && unit.graph_rust_records.is_some();
+        let checked_rust = unit.kind == UnitKind::Library && unit.graph_rust_demand.is_some();
         let project_root = directory
             .as_ref()
             .and_then(|_| unit.project_root.canonicalize().ok())

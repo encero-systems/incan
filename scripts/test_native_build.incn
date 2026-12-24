@@ -16,7 +16,7 @@ from native_build import (
     NativeContext,
     ShippedToolOverlap,
     StandardProfile,
-    build_standard_packages, standard_build_waves, standard_package_root,
+    build_standard_packages, described_unit, standard_build_waves, standard_package_root,
     shipped_tool_overlap,
     tool_build_plan,
 )
@@ -82,6 +82,7 @@ case "$2" in
   publish)
     unit=${3##*/}
     unit=${unit%.unit.json}
+    unit=${unit%.unit.crumb}
     if [ "$unit" = compression ] && [ -f "$DEV8_LANE/refuse-publish" ]; then
       echo 'recording helper refused compression publication' >&2
       exit 1
@@ -106,7 +107,8 @@ case "$2" in
     fi
     generation=${admitted%/*}
     if [ "$candidate_description" = 1 ]; then
-      printf '{"unit":{"generation":"%s"},"crate_name":"%s"}\\n' "${generation##*/}" "$2"
+      printf '%s/%s.unit.crumb\\n%s\\n' "${SELFBUILD_LIBRARY_OUTPUT:?}" "$2" "$2"
+      printf 'generation %s\\n' "${generation##*/}" >&2
     else
       printf '{"generation":"%s"}\\n' "${generation##*/}"
     fi
@@ -356,13 +358,17 @@ def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
         primitives = f"{prefix}std-primitives-release"
         description = evidence.joinpath(f"{primitives}-describe.log")
         text = read(description)?
-        document = json_result(JsonValue.parse(text))?
         mut observed = ""
         if prefix == "candidate-":
-            assert trace_text(document, "crate_name")? == "primitives"
-            unit = json_result(document.require("unit"))?
-            observed = trace_text(unit, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
+            # The candidate's Oven prints the unit record's path, then the crate name; the stand-in names its
+            # generation on standard error, which the log keeps after them.
+            printed = [line for line in text.split("\n") if line != ""]
+            assert len(printed) == 3 and printed[0].endswith("/primitives.unit.crumb"), text
+            assert printed[1] == "primitives" and printed[2].startswith("generation "), text
+            observed = printed[2][len("generation "):]
         else:
+            # The seed's helper predates unit records and prints its JSON description.
+            document = json_result(JsonValue.parse(text))?
             observed = trace_text(document, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
         assert observed == generation, description.0
         for phase in [
@@ -527,3 +533,20 @@ def engine_count(store: Path) -> Result[int, str]:
     """The live stand-in engines serving the Bakery."""
     marker = f" --internal-engine {store.0} "
     return Ok(len([row for row in process_rows()? if marker in row.command]))
+
+
+def test_a_standard_description_is_the_published_record_or_a_seed_helper_s_json() -> Result[None, str]:
+    """
+    A helper of the unit-record generation publishes the record in the unit's publication directory and prints its
+    path, which names the unit. A seed helper from before unit records prints its JSON description, which is written
+    beside the staged outputs for the seed's own compiler.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    staged = directory.path()
+    environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0}
+    record = staged.joinpath("incan_primitives.unit.crumb")
+    assert described_unit(record.0 + "\n", environment, "primitives")?.0 == record.0
+    seed = described_unit("{\"kind\": \"library\"}\n", environment, "primitives")?
+    assert seed.0 == staged.joinpath("primitives.unit.json").0, seed.0
+    assert read(seed)? == "{\"kind\": \"library\"}\n"
+    return Ok(None)

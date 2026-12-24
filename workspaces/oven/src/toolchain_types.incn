@@ -1,7 +1,7 @@
 """The installed compiler and native closure contract, shared by admission and command preparation."""
 
 from std.json import JsonValue
-from pub::internal_models.unit_document import unit_schema
+from pub::internal_models.unit_document import UnitNativeCrateRecord, unit_schema
 from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
 
@@ -19,8 +19,12 @@ pub model NativeCrate:
     pub identity: str = ""
 
     pub def to_json(self) -> JsonValue:
-        """The crate as the unit description spells it."""
+        """The crate as the toolchain manifest spells it."""
         return JsonValue.object({"name": JsonValue.string(self.name), "path": JsonValue.string(self.path)})
+
+    pub def record(self) -> UnitNativeCrateRecord:
+        """The crate as the unit description holds it."""
+        return UnitNativeCrateRecord(name=self.name, path=self.path)
 
 
 pub model InstalledRuntime:
@@ -95,13 +99,17 @@ pub model Toolchain:
     pub supports_provider_body_count: bool = false
     pub supports_native_library_reuse: bool = false
 
-    pub def typed_unit_descriptions(self) -> bool:
+    pub def require_unit_records(self) -> Result[None, str]:
         """
-        Whether Oven writes this compiler's unit descriptions in Crumb: only for a compiler that names Oven's own unit
-        schema. An older compiler, which names an earlier schema or none, reads the JSON description; that is the
-        bootstrap path a release's first Oven takes to drive its seed's compiler, and nothing else.
+        Refuse a compiler that states a unit schema other than the record this Oven writes, naming both. A compiler
+        that states none is a fixture's or a test's, and reads the record it is given.
         """
-        return self.unit_descriptor_crumb and self.unit_descriptor_schema == unit_schema()
+        if self.unit_descriptor_schema == "" or self.unit_descriptor_schema == unit_schema():
+            return Ok(None)
+        return Err(
+            f"{self.driver}: this compiler reads the unit schema `{self.unit_descriptor_schema}`, and this Oven writes "
+            + f"`{unit_schema()}`; build Oven with this toolchain, or relink the toolchain from this Oven's tree",
+        )
 
     pub def installed(self) -> InstalledCompiler:
         """Project frozen compiler facts without retaining any request-local readers or console selection."""

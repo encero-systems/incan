@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use incan_crumb_codec::crumb::{columns, hash, row_cells, row_cursor, row_write, rows};
+use incan_crumb_codec::crumb::{columns, hash, row_cells, row_cursor, row_items, row_write, rows};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 

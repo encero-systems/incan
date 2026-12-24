@@ -1,8 +1,19 @@
-"""Private compiler units use a closed Crumb schema; the public JSON field projection remains shared with describe-unit. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
+"""The unit description: the typed record Oven writes for each unit and the compiler reads; `oven describe-unit` prints it as COMIC. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
 
 pub from rust::internal_models_native import (
+    UnitAccessRecord,
+    UnitCapabilityRecord,
+    UnitCloveConfigurationRecord,
+    UnitCloveRecord,
+    UnitCoverageRecord,
+    UnitLoafRecord,
+    UnitNativeCrateRecord,
+    UnitRecord,
+    UnitRustRefusalRecord,
+    UnitTargetRecord,
     encode_unit_document,
     decode_unit_document,
+    read_unit_document_text,
+    unit_document_text,
     unit_schema,
-    unit_schema_fields,
 )

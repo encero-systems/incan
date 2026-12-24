@@ -420,7 +420,7 @@ def require_returned_app_checks(
             path_start = 8
         descriptor = Path(key[path_start:])
         validate_descriptor(descriptor)?
-        unit = read_unit(read_unit_document(descriptor)?)?
+        unit = read_unit(read_unit_document(descriptor)?)
         if unit.kind != "program" or unit.project_root != app.0 or unit.source != source.0:
             return Err("10.3 borrow return: issued checking does not name the physical application")
         leases = [row for row in window if json_text_is(row, "operation", "engine_lease") and precedes(rpc, row)?]
@@ -722,7 +722,7 @@ def dependency_compile(
             return Err("dependency edit issued more than one compile for a project")
         descriptor = Path(key[7:])
         validate_descriptor(descriptor)?
-        unit = read_unit(read_unit_document(descriptor)?)?
+        unit = read_unit(read_unit_document(descriptor)?)
         if unit.kind != kind or unit.project_root != project.0 or unit.source != source.0:
             return Err("dependency edit issued the wrong physical unit")
         leases = [row for row in window if json_text_is(row, "operation", "engine_lease") and precedes(rpc, row)?]

@@ -24,6 +24,7 @@ from sealed_set import (
 )
 from sealed_set_types import ENTRY_KEY_PART, ENTRY_REVISION_PART, ENTRY_VALUE_PART
 from unit_transport import descriptor_path, read_unit_document
+from pub::internal_models.unit_document import UnitRecord
 from toolchain import located
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
@@ -87,7 +88,7 @@ def compare(hello: Path, output: Path) -> Result[None, str]:
     return census.write_comparison(hello, output, surfaces, expected)
 
 
-def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, Path, Path, JsonValue], str]:
+def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, Path, Path, UnitRecord], str]:
     """Check the measured pins, then inspect the same source with a separate Bakery."""
     oven = Path(get_or("INCAN", ""))
     home = Path(get_or("INCAN_HOME", ""))
@@ -119,11 +120,8 @@ def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, P
     write(output.joinpath("dependencies.stderr"), str(RustString.from_utf8_lossy(executed.stderr).into_owned()))?
     if not executed.status.success():
         return Err("dependency inspection refused; see dependencies.stderr")
-    mut typed = false
-    if let Some(flag) = manifest.get("unit_descriptor_crumb"):
-        typed = json_result(flag.expect_bool())?
-    unit = read_unit_document(descriptor_path(hello.joinpath("src/target/incan/units"), "hello", typed))?
-    if required_text(unit, "source")? != source.0 or required_text(unit, "profile")? != "release":
+    unit = read_unit_document(descriptor_path(hello.joinpath("src/target/incan/units"), "hello"))?
+    if unit.source != source.0 or unit.profile != "release":
         return Err("dependency inspector selected a different source or profile")
     return Ok((selected, trace, source, unit))
 
@@ -192,7 +190,7 @@ model Census:
     rows: list[str] = ["class\treads\tbytes\tkey"]
 
     def expected_reads(
-        mut self, trace: Path, source: Path, unit: JsonValue,
+        mut self, trace: Path, source: Path, unit: UnitRecord,
     ) -> Result[tuple[Dict[str, int], Dict[str, Surface]], str]:
         """Resolve the compiler, runtime binding, and body fragment reads required by the inspected source."""
         mut expected: Dict[str, int] = {}
@@ -311,17 +309,17 @@ model Census:
             expected["body/" + key] = ranges[key]
         return Ok((expected, surfaces))
 
-    def admitted_reads(mut self, unit: JsonValue, mut expected: Dict[str, int]) -> Result[Dict[str, Path], str]:
+    def admitted_reads(mut self, unit: UnitRecord, mut expected: Dict[str, int]) -> Result[Dict[str, Path], str]:
         """Index the admitted Loaves and record capabilities for each standard profile."""
         mut profiles: Dict[str, set[str]] = {}
         mut directories: Dict[str, Path] = {}
-        for loaf in required_items(unit, "loaves")?:
-            name = required_text(loaf, "name")?
-            directory = Path(required_text(loaf, "dir")?)
+        for loaf in unit.loaves:
+            name = loaf.name
+            directory = Path(loaf.dir)
             if name in directories and directories[name].0 != directory.0:
                 return Err(f"ambiguous installed loaf: {name}")
             directories[name] = directory
-            standard = required_flag(loaf, "standard")?
+            standard = loaf.standard
             profile = directory.name()
             if standard and profile in ["release", "debug"]:
                 mut names = profiles.get(profile).unwrap_or(set())

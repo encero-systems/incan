@@ -31,7 +31,8 @@ from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import MacroArtifacts, additional_metadata_reads, declared_macro_inputs, macro_artifacts
 from rust_target import decoded
 from target_selection import build_host, cross_target
-from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, SEED_RUST_WITNESSES, STANDALONE_SCRIPT, UnitDescription
+from pub::internal_models.unit_document import unit_schema
+from unit import UnitDescription
 from unit_compiler_reads import unit_compiler_reads
 from unit_sources import SourceGraph
 from graph_queries import nested
@@ -45,17 +46,13 @@ const OWN_FACET: str = "own-facet.jsonl"
 
 
 pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
-    """Whether the driver can bind a selected binary extraction to its own activation."""
-    schema = toolchain.unit_descriptor_schema
-    return (
-        schema == GRAPH_RUST_RECORDS or schema == SEED_RUST_WITNESSES
-        or schema == SEED_GRAPH_RUST_RECORDS or schema == STANDALONE_SCRIPT
-    )
+    """Whether the driver can bind a selected binary extraction to its own activation: one that reads unit records."""
+    return toolchain.unit_descriptor_schema == unit_schema()
 
 
 pub def supports_rust_witnesses(toolchain: Borrowed[Toolchain]) -> bool:
     """Whether the checker supplies exact demand and the extractor can validate previous reads."""
-    return toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
+    return supports_rust_records(toolchain)
 
 
 model SelectedRustRecords:
@@ -333,8 +330,8 @@ def rust_record_demand(
 ) -> Result[Option[list[str]], str]:
     """Collect import paths, deferring source diagnostics to the checker or unchecked graph export."""
     held = io_result(TemporaryDirectory.try_new())?
-    description = descriptor_path(held.path(), "demand", toolchain.typed_unit_descriptions())
-    publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+    description = descriptor_path(held.path(), "demand")
+    publish_unit_document(description, unit, Some(toolchain))?
     if let Some(worker) = test_worker:
         if let Some(response) = worker.deref().demand(toolchain, description)?:
             if response.code != 0:
@@ -378,8 +375,8 @@ def prepare_records(
     macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
 ) -> Result[None, str]:
     """Ask the selected compiler to resolve exact native inputs against its admitted Loaves."""
-    description = descriptor_path(directory, "prepared", toolchain.typed_unit_descriptions())
-    publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+    description = descriptor_path(directory, "prepared")
+    publish_unit_document(description, unit, Some(toolchain))?
     mut command = Command.new(toolchain.driver)
     command.args(
         ["--prepare-rust-records", description.0, toolchain.sysroot, directory.0]

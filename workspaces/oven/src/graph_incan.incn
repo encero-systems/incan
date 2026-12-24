@@ -175,7 +175,7 @@ pub def inspect_prepared(
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
         description = write_unit(
             ready, crate_name(ready), Some(cache_root), rust_reader=Some(toolchain),
-            typed=toolchain.typed_unit_descriptions(),
+            compiler=Some(toolchain),
         )?
         output = Path(f"{pending_entry.0}.{id()}.analysis")
         pending = Path(f"{interface.0}.{id()}.analysis")
@@ -363,7 +363,7 @@ def export_digest(
     if metadata_only:
         head.append("checked-metadata")
         if len(ready.unadmitted_rust) > 0:
-            head.append(json_text(JsonValue.array([refusal.to_json() for refusal in ready.unadmitted_rust]))?)
+            head.extend([refusal.identity() for refusal in ready.unadmitted_rust])
     entry = relative_name(ready.source, project)
     mut inputs = head + ["entry", entry] + native_identities(linked_natives(ready))? + toolchain_cache_identities(
         toolchain,

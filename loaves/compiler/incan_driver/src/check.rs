@@ -230,7 +230,7 @@ fn check_report_observed(
         Ok(session) => session,
         Err(error) => return Ok(import_failure(error)),
     };
-    if records.ranked_admission().is_some() && unit.graph_rust_records.is_some() {
+    if records.ranked_admission().is_some() && unit.graph_rust_demand.is_some() {
         session.capture_rust_lookup_witnesses(&Default::default());
     }
     session.set_graph_body_records(records);

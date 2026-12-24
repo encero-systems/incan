@@ -6,7 +6,6 @@ use std::path::Path;
 use incan_frontend::checker_records::GraphBodyRecords;
 use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustVisibility};
-use serde_json::json;
 
 use super::{DiagnosticReport, check_report};
 use crate::session::RustFactsSetup;
@@ -20,15 +19,20 @@ fn report(directory: &Path, records: Option<&Path>) -> Result<DiagnosticReport, 
         "from rust::selected_native import value\n\ndef main() -> None:\n    println(value())\n",
     )
     .map_err(|error| error.to_string())?;
-    let described = json!({
-        "schema": "incan.unit/1", "source": source, "project_root": directory, "source_root": directory,
-        "package": "selected_rust_records", "version": "0.1.0", "profile": "debug",
-        "declared_features": [], "active_features": [], "loaves": [], "rust_crates": ["selected_native"],
-        "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [],
-        "graph_rust_witnesses": records,
-    });
-    let unit = UnitDescription::parse(described.to_string().as_bytes(), &directory.join("main.unit.json"))
-        .map_err(|error| error.message)?;
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let described = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: text(&source),
+        project_root: text(directory),
+        source_root: text(directory),
+        package: "selected_rust_records".into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        rust_crates: vec!["selected_native".into()],
+        graph_rust_demand: records.map(text),
+        ..Default::default()
+    };
+    let unit = UnitDescription::from_record(described, &directory.join("main.unit")).map_err(|error| error.message)?;
     check_report(&unit, &RustFactsSetup::default(), GraphBodyRecords::default()).map_err(|error| error.message)
 }
 

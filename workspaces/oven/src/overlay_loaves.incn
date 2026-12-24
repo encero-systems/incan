@@ -46,7 +46,7 @@ def editor_loaf_read(document: Path, profile: str, selection: list[str]) -> Resu
     ready = prepare_native(unit, toolchain, true)?
     if ready.trust_stop != "":
         return Err(ready.trust_stop)
-    description = write_unit(ready, crate_name(ready), typed=toolchain.typed_unit_descriptions())?
+    description = write_unit(ready, crate_name(ready), compiler=Some(toolchain))?
     if len(selection) == 0:
         return read_answer(toolchain, document, description, Path(f"{description.0}.editor-loaves.json"), selection)
     scratch = io_result(TemporaryDirectory.try_new())?

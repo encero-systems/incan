@@ -10,6 +10,7 @@ from scratch import scratch_directory
 from toolchain import load_toolchain
 from unit import UnitDescription
 from unit_compiler_reads import unit_compiler_reads
+from unit_transport import descriptor_path
 from unit_compiler import plan_record_counts, take_completed_plan_events
 
 
@@ -46,7 +47,7 @@ pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, st
         c_headers=[],
         test_batch=[member.0],
     )
-    descriptor = project.joinpath("unit.json")
+    descriptor = descriptor_path(project, "sample")
     mut toolchain = load_toolchain()?
     toolchain.driver = project.joinpath("installed/bin/incan-rustc-driver").0
     reads = unit_compiler_reads(unit, toolchain, descriptor)?
