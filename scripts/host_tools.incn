@@ -1,0 +1,96 @@
+"""
+Host tools the release scripts start by name: found on a search path, and held to the behavior their callers use rather
+than to the name of whoever made them.
+"""
+
+from rust::std::fs import metadata
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::os::unix::process import ExitStatusExt
+from rust::std::process import Command, Output, Stdio
+from rust::std::string import String as RustString
+from std.fs import Path
+
+# The statuses `timeout` documents: 124 when the command outlived its limit, 128 + 9 when it had to be killed.
+const TIMEOUT_EXPIRED: int = 124
+const TIMEOUT_KILLED: int = 137
+const KILL_SIGNAL: int = 9
+# The probe's command exits with this status and prints this line when it runs to its end within the limit.
+const OWN_STATUS: int = 7
+const OWN_OUTPUT: str = "through\n"
+
+
+pub def executable_on_path(name: str, search: str) -> Result[str, str]:
+    """The executable file `name` names: itself when it is a path, else its first match in colon-separated `search`."""
+    if name == "":
+        return Err("empty executable name")
+    paths = match name.startswith("/"):
+        true => [name]
+        false => [Path(directory).joinpath(name).0 for directory in search.split(":") if directory != ""]
+    for path in paths:
+        if let Ok(info) = metadata(path):
+            mode = int(info.permissions().mode())
+            if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
+                return Ok(path)
+    return Err(f"{name} must be executable")
+
+
+pub def require_timeout_contract(timeout: str) -> Result[str, str]:
+    """
+    Hold `timeout` to what `run_examples` relies on, one clause at a time: `--kill-after=SECONDS LIMIT COMMAND...` runs
+    the command with its output passed through and returns the command's own status; a command that outlives the limit
+    ends with status 124; a command that ignores the first signal is ended with KILL after the grace. Each probe runs
+    `/bin/sh`, and the last two `/bin/sleep`, for at most four seconds. Return `timeout` when every clause holds.
+    """
+    ran = timeout_run(timeout, "10", "echo through; exit 7")?
+    if output_text(ran.stdout) != OWN_OUTPUT:
+        return Err(clause(
+            timeout, "accepts --kill-after=SECONDS and runs the command", f"output {OWN_OUTPUT.strip()}", ran,
+        ))
+    if exit_code(ran) != OWN_STATUS:
+        return Err(clause(timeout, "returns the command's own exit status", f"status {OWN_STATUS}", ran))
+    expired = timeout_run(timeout, "1", "exec /bin/sleep 4")?
+    if exit_code(expired) != TIMEOUT_EXPIRED:
+        return Err(clause(timeout, "ends a command that outlives its limit", f"status {TIMEOUT_EXPIRED}", expired))
+    stubborn = timeout_run(timeout, "1", "trap '' TERM; exec /bin/sleep 4")?
+    if exit_code(stubborn) != TIMEOUT_KILLED and signal_number(stubborn) != KILL_SIGNAL:
+        return Err(clause(
+            timeout,
+            "kills a command that ignores the first signal once --kill-after has passed",
+            f"status {TIMEOUT_KILLED} or an end by KILL",
+            stubborn,
+        ))
+    return Ok(timeout)
+
+
+def timeout_run(timeout: str, limit: str, script: str) -> Result[Output, str]:
+    """Run one shell command under `timeout` with a one-second kill grace, capturing what the tool returns."""
+    mut command = Command.new(timeout)
+    command.arg("--kill-after=1").arg(limit).arg("/bin/sh").arg("-c").arg(script).stdin(Stdio.null())
+    return command.output().map_err((error) => f"cannot run {timeout}: {error}")
+
+
+def clause(timeout: str, expected: str, wanted: str, seen: Output) -> str:
+    """Name the clause `timeout` broke, what it should have shown, and what it did show."""
+    stderr = output_text(seen.stderr).strip()
+    shown = match signal_number(seen):
+        0 => f"status {exit_code(seen)}"
+        signal => f"an end by signal {signal}"
+    detail = match stderr == "":
+        true => ""
+        false => f", stderr: {stderr}"
+    return f"{timeout} must meet the timeout contract: it {expected}; expected {wanted}, saw {shown}{detail}"
+
+
+def exit_code(output: Output) -> int:
+    """The tool's exit status, or -1 when a signal ended it."""
+    return int(output.status.code().unwrap_or(-1))
+
+
+def signal_number(output: Output) -> int:
+    """The signal that ended the tool, or 0 when it exited."""
+    return int(output.status.signal().unwrap_or(0))
+
+
+def output_text(data: bytes) -> str:
+    """Decode one captured stream, replacing invalid UTF-8."""
+    return str(RustString.from_utf8_lossy(data))

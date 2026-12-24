@@ -202,12 +202,17 @@ pub def stop_child_process_tree(
     spared: Result[list[int], str],
     root_reaped: bool,
 ) -> Result[None, str]:
-    """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
+    """
+    Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone. A
+    child that has already exited is reaped first and not signaled: its pid is no longer the release's, and the members
+    of its group are found by their recorded group instead.
+    """
     root = int(child.borrow().id())
+    exited = root_reaped or root_exited(child)
     termination = match spared:
-        Ok(protected) => unprotected_termination(observed, root, protected, root_reaped)
+        Ok(protected) => unprotected_termination(observed, root, protected, root_reaped, exited)
         Err(message) => ReleaseTermination(root=root, members=[], census_error=Some(message))
-    signal_release_termination(termination, root_reaped)
+    signal_release_termination(termination, exited)
     reap_error = match child.borrow_mut().wait():
         Ok(_) => None
         Err(error) => Some(f"cannot reap {name}: {error}")
@@ -216,13 +221,24 @@ pub def stop_child_process_tree(
     return Ok(None)
 
 
+def root_exited(child: Rc[RefCell[Child]]) -> bool:
+    """Whether the child has exited, reaping it when it has; a child whose state cannot be read counts as running."""
+    match child.borrow_mut().try_wait():
+        Ok(Some(_)) => return true
+        _ => return false
+
+
 def unprotected_termination(
-    observed: ReleaseTermination, root: int, spared: list[int], root_reaped: bool,
+    observed: ReleaseTermination, root: int, spared: list[int], root_reaped: bool, exited: bool,
 ) -> ReleaseTermination:
-    """Refresh custody before reap and exclude known protected processes and their descendants."""
+    """
+    Refresh custody before reap and exclude known protected processes and their descendants. After the root exited,
+    its descendants have new parents, so the refresh also takes the processes still in the root's group.
+    """
     if root_reaped:
         return exclude_residents(observed, spared)
-    return exclude_residents(merge_release_terminations(observed, observe_release_processes(root)), spared)
+    refreshed = observe_release_processes(root, exited)
+    return exclude_residents(merge_release_terminations(observed, refreshed), spared)
 
 
 def exclude_residents(observed: ReleaseTermination, spared: list[int]) -> ReleaseTermination:
@@ -232,15 +248,21 @@ def exclude_residents(observed: ReleaseTermination, spared: list[int]) -> Releas
 
 
 def signal_release_process(target: ReleaseSignal, signal: str) -> None:
-    """Signal one confirmed process, and the group it leads; a process that exited since is harmless."""
+    """
+    Signal one confirmed process, and the group it leads. One that exited since it was confirmed is harmless, so `kill`
+    says nothing: whether the tree stopped is what the caller checks afterwards.
+    """
     if target.group:
-        mut group = Command.new("/bin/kill")
-        group.arg(f"-{signal}").arg("--").arg(f"-{target.pid}")
-        _ = group.status()
+        send_signal(signal, f"-{target.pid}")
     if not target.group_only:
-        mut process = Command.new("/bin/kill")
-        process.arg(f"-{signal}").arg("--").arg(str(target.pid))
-        _ = process.status()
+        send_signal(signal, str(target.pid))
+
+
+def send_signal(signal: str, target: str) -> None:
+    """Run `kill -SIGNAL -- TARGET` with no input and no output."""
+    mut command = Command.new("/bin/kill")
+    command.arg(f"-{signal}").arg("--").arg(target).stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
+    _ = command.status()
 
 
 def surviving_members(termination: Borrowed[ReleaseTermination], known: Dict[int, ProcessIdentity]) -> list[int]:

@@ -5,6 +5,7 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from check_support import filesystem_error, read, repository_root, write_stderr
+from host_tools import executable_on_path
 
 const CODEGRAPH_IMPORTER: str = "examples/pro/codegraph_importer/src/main.incn"
 
@@ -238,7 +239,7 @@ def run_compiler(root: Path, settings: Settings, plan: ExamplePlan, extra: list[
 
 
 def timed_output(settings: Settings, directory: str, compiler_arguments: list[str]) -> Result[Output, str]:
-    """Capture one installed compiler command bounded by GNU timeout, preserving its exact process status."""
+    """Capture one installed compiler command bounded by the deadline command, preserving its exact process status."""
     mut command = Command.new(settings.timeout)
     command.arg("--kill-after=5").arg(settings.seconds).arg(settings.compiler)
     for argument in compiler_arguments:
@@ -261,16 +262,14 @@ def write_receipt(output: Path, rows: list[str]) -> Result[None, str]:
 
 
 def timeout_executable(configured: str) -> Result[str, str]:
-    """Select an explicit GNU timeout command, or discover the common `timeout` and `gtimeout` spellings."""
+    """Select the configured deadline command, or the first `timeout` or `gtimeout` on the search path."""
     if configured != "":
         return Ok(configured)
+    search = get_or("PATH", "")
     for candidate in ["timeout", "gtimeout"]:
-        output = Command.new("which").arg(candidate).output().map_err((error) => f"cannot look up {candidate}: {error}")?
-        if output.status.success():
-            found = str(RustString.from_utf8_lossy(output.stdout)).strip()
-            if found != "":
-                return Ok(found)
-    return Err("install GNU timeout (coreutils), or set INCAN_EXAMPLES_TIMEOUT_BIN")
+        if let Ok(found) = executable_on_path(candidate, search):
+            return Ok(found)
+    return Err("no timeout or gtimeout on PATH: install one, or set INCAN_EXAMPLES_TIMEOUT_BIN")
 
 
 def positive_decimal(text: str) -> bool:
