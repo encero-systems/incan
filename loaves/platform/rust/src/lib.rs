@@ -20,6 +20,7 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
+pub use access_checks::access_checks_bypassed;
 #[cfg(windows)]
 pub use detached_process::end_children_with_this_process;
 pub use detached_process::spawn_detached;
@@ -58,6 +59,7 @@ pub use compiler_containment::{
     open_job_pool,
 };
 
+mod access_checks;
 mod compiler_containment;
 mod detached_process;
 mod filesystem_volume;
