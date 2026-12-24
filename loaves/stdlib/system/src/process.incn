@@ -1,6 +1,9 @@
 """Start an executable directly and capture its terminal result and output."""
 
+from rust::std::env import vars_os
 from rust::std::process import Command, Stdio
+from rust::incan_std_primitives::authority import contained_child_policy, launcher_reserved_name
+from std.environ import get
 from std.fs import Path
 from std.io import IoError
 from std.runtime import CapabilityDenied, host
@@ -19,7 +22,10 @@ pub def run(executable: Path, arguments: list[str] = []) -> Result[ProcessOutput
     """
     Resolve an executable path and run it with the supplied argument vector and closed standard input.
 
-    Relative paths are resolved against the working directory. Failure to resolve the path or start the process
+    Relative paths are resolved against the working directory. In a contained launch the child starts from an empty
+    environment and receives only the variables this program's grant lets it read, without the launcher's reserved
+    names, and this program's own policy, so a child that is an Incan program runs under exactly this program's grant.
+    Outside a contained launch the child inherits the environment. Failure to resolve the path or start the process
     returns `IoError`. Refusal returns `CapabilityDenied` before the process is started.
     """
     selected = executable.resolve().map_err(_process_io_error)?
@@ -30,7 +36,13 @@ pub def run(executable: Path, arguments: list[str] = []) -> Result[ProcessOutput
 def _run_at(executable: str, arguments: list[str]) -> Result[ProcessOutput, Union[IoError, CapabilityDenied]]:
     """Check the physical executable that the native launcher will use."""
     mut command = Command.new(executable)
-    command.stdin(Stdio.null())
+    # A pipe whose writer `output` closes before it waits: no file is opened, so a contained program may spawn too.
+    command.stdin(Stdio.piped())
+    if let Some(entry) = contained_child_policy():
+        command.env_clear()
+        for key, value in _readable_environment():
+            command.env(key, value)
+        command.env(entry.0, entry.1)
     for argument in arguments:
         command.arg(argument)
     match command.output():
@@ -41,6 +53,20 @@ def _run_at(executable: str, arguments: list[str]) -> Result[ProcessOutput, Unio
             )
         Err(error) =>
             return Err(IoError(kind="process", operation="run", path=Some(executable), detail=str(error)))
+
+
+def _readable_environment() -> list[tuple[str, str]]:
+    """This program's own variables that its grant lets it read, without the names the launcher reserves."""
+    mut readable: list[tuple[str, str]] = []
+    for key, _ in vars_os():
+        if let Some(text) = key.to_str():
+            name = str(text)
+            if launcher_reserved_name(name):
+                continue
+            match get(name):
+                Ok(value) => readable.append((name, value))
+                Err(_) => pass
+    return readable
 
 
 def _process_io_error(error: IoError) -> Union[IoError, CapabilityDenied]:

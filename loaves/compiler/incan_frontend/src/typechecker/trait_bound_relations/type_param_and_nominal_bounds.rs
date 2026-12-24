@@ -607,7 +607,7 @@ impl TypeChecker {
             }
 
             let subst = crate::resolved_type_subst::type_param_subst_map(&adopted_info.type_params, &direct_args);
-            for (supertrait_name, supertrait_args) in self.semantic_supertrait_closure(&adoption.name) {
+            for (supertrait_name, supertrait_args) in self.adoption_supertrait_closure(adoption) {
                 let ancestor = crate::typechecker::nominal_type_param_bounds::builtin_bound(&supertrait_name);
                 if !self.type_bound_names_match(&ancestor, bound) {
                     continue;

@@ -50,7 +50,7 @@ from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedView
 from loaf.trace.schema import Clock, Operation
-from loaf.ipc import session_id
+from loaf.entropy import fresh_identity
 from loaf.store.files import file_digest
 from loaf.store.index import Location
 from loaf.store.index import read_page as index_page, search as index_search
@@ -341,7 +341,7 @@ pub def store_identity(root: Path) -> Result[str, StoreError]:
             if identity.exists():
                 return Err(error)
     location = identity.value
-    generated = hexlify(session_id().map_err((detail) => failure(StoreFailure.Io, location, detail))?)
+    generated = hexlify(fresh_identity().map_err((detail) => failure(StoreFailure.Io, location, detail))?)
     place_synced(identity, (generated + "\n").encode("utf-8"))?
     sync_directory(root)?
     return Ok(generated)

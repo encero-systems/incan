@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use incan_worker_host_bindings::{Connection, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
+use incan_worker_host_bindings::{Connection, Owner, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
 
 use crate::host::{
     HostSettings, WorkerActivation, WorkerHost, complete, complete_record, footprint_ceiling, hands_rustc_off,
@@ -56,7 +56,7 @@ fn own_uid() -> Result<u32, String> {
 }
 
 /// A host that announces itself to nobody.
-fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<u32>) -> HostSettings {
+fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<Owner>) -> HostSettings {
     HostSettings {
         socket: socket.to_owned(),
         generation: GENERATION.to_owned(),
@@ -333,7 +333,10 @@ fn malformed_frames_are_refused_and_the_next_request_is_served() -> Outcome {
 #[test]
 fn a_peer_of_another_user_is_closed_unanswered() -> Outcome {
     let socket = socket_path("peer");
-    let other = own_uid()?.wrapping_add(1);
+    // Another user's id, as an owner: the bindings name the Platform's owner type by an alias.
+    let other = Owner {
+        0: own_uid()?.wrapping_add(1).to_string(),
+    };
     let mut host = host_for(&settings(&socket, 300, 16_777_216, Some(other)))?;
     let mut foreign = caller(&socket, &request_text(GENERATION, "--fmt", false))?;
     assert!(ended(&mut host));

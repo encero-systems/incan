@@ -10,7 +10,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from native_build import runtime_root, share_seed_generations
+from native_build import common_environment, private_bakery, runtime_root, share_seed_generations
 from registry_checksums import REGISTRY_CHECKSUMS
 from relink import (
     CANDIDATE_HOME,
@@ -359,6 +359,57 @@ def test_readmission_asks_the_builder_for_the_rewritten_home() -> Result[None, s
             assert false, "a refused re-admission must fail the relink"
         Err(reason) =>
             assert home.0 in reason and "unknown command" in reason, reason
+    return Ok(None)
+
+
+def test_a_home_the_relink_removes_builds_and_readmits_in_its_own_bakery() -> Result[None, str]:
+    """
+    One build, one Bakery: a home the relink makes for itself and removes keeps its records in its own Bakery, so an
+    `INCAN_BAKERY` that outlives it never names its files, and no build in it reads that Bakery's anchored libraries
+    against its own. The relinked home itself keeps the Bakery the caller selects.
+
+    1. The relinked home's steps set no Bakery: an ambient `INCAN_BAKERY` still selects theirs.
+    2. The candidate's steps name the candidate's own Bakery, whatever the caller selected.
+    3. The private provider home and the `--support` home take the same rule from their context.
+    4. Re-admitting the candidate runs in the candidate's Bakery; re-admitting the home leaves the caller's.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    home = root.joinpath("home")
+    lane = root.joinpath("lane")
+    make_directory(lane)?
+    relink = Relink(
+        repo=root,
+        bootstrap=lane.joinpath("bootstrap"),
+        toolchain_home=home,
+        builder="",
+        stdlib="",
+        profile="release",
+        log=lane.joinpath("evidence/driver.log"),
+    )
+    # 1. The home's own steps.
+    assert "INCAN_BAKERY" not in common_environment(standard_context(relink)?)
+    # 2. The candidate's steps, the builder change keeping the rule.
+    candidate = home.joinpath(CANDIDATE_HOME)
+    building = relink.in_candidate(candidate)
+    assert building.built_by(root.joinpath("oven")).private_home
+    expected = candidate.joinpath("bakery").0
+    assert private_bakery(candidate).0 == expected
+    assert common_environment(standard_context(building)?)["INCAN_BAKERY"] == expected
+    # 3. A private provider home: the relink's context with its home replaced by the private one.
+    mut provider = standard_context(relink)?
+    provider.home = lane.joinpath("private")
+    provider.private_home = true
+    assert common_environment(provider.with_repo(root))["INCAN_BAKERY"] == lane.joinpath("private/bakery").0
+    # 4. The re-admission's Bakery, as the builder sees it.
+    record = root.joinpath("bakeries")
+    builder = root.joinpath("builder")
+    executable(builder, "#!/bin/sh\nprintf '%s\\n' \"${INCAN_BAKERY-unset}\" >> " + record.0 + "\n")?
+    readmit(builder.0, candidate, [], private=true)?
+    readmit(builder.0, home, [])?
+    ambient = get_or("INCAN_BAKERY", "unset")
+    seen = read(record)?
+    assert seen == f"{expected}\n{ambient}\n", seen
     return Ok(None)
 
 

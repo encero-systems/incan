@@ -1,0 +1,52 @@
+"""A resident endpoint admits its owner alone: a directory or a peer of another owner is refused, never adopted."""
+
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import Owner, dial, listen, owner_of_path
+from engine_channel import Channel
+from engine_endpoint import handshake
+from engine_socket_fixtures import socket_directory
+from engine_state import Identity
+from engine_wire import RefusalKind
+from resident_endpoints import prepare_directory, prepare_endpoints
+from scratch import scratch_directory
+
+
+pub def test_an_endpoint_directory_of_another_owner_is_refused() -> Result[None, str]:
+    """The shared endpoint directory is used only when it belongs to the home's owner, and is private to that owner."""
+    scratch = scratch_directory()?
+    endpoints = scratch.path().joinpath("endpoints")
+    io_result(endpoints.mkdir(true, true))?
+    mine = owner_of_path(endpoints.0)?
+    prepare_endpoints(endpoints.0, mine)?
+    match prepare_endpoints(endpoints.0, Owner(f"{mine.0}-other")):
+        Ok(_) =>
+            assert false, "an endpoint directory of another owner was adopted"
+        Err(reason) =>
+            assert reason.endswith("belongs to another user")
+    # A private directory stays usable after it is made private once more.
+    prepare_directory(endpoints.0)?
+    return Ok(None)
+
+
+pub def test_a_client_refuses_an_engine_of_another_owner() -> Result[None, str]:
+    """A client that finds a peer whose owner is not the store's refuses it before it sends its Hello."""
+    scratch = scratch_directory()?
+    sockets = socket_directory(scratch.path())?
+    path = sockets.path().joinpath("other-owner.sock").0
+    mut listener = listen(path, true)?
+    connected = dial(path)?
+    mine = owner_of_path(scratch.path().0)?
+    identity = Identity(
+        store_id="store",
+        profile="profile",
+        service_generation="service",
+        compiler_generation="compiler",
+        owner=Owner(f"{mine.0}-other"),
+    )
+    match handshake(Channel(transport=connected), identity):
+        Ok(_) =>
+            assert false, "a client admitted an engine of another owner"
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.Identity
+    _ = listener.accept()?.close()
+    return Ok(None)

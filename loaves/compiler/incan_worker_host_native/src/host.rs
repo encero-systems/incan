@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use incan_worker_host_bindings::{
-    Clock, Connection, Emitter, Listener, Operation, SocketFile, bound_reads, bound_writes, close_connection,
-    connection_descriptor, dial, emit_worker_operation, listen, open_emitter, peer_uid, poll_listener, reachable,
+    Clock, Connection, Emitter, Listener, Operation, Owner, SocketFile, bound_reads, bound_writes, close_connection,
+    connection_descriptor, dial, emit_worker_operation, listen, open_emitter, peer_owner, poll_listener, reachable,
     receive_frame, send_frame, socket_file, socket_owner, trace_begin, wait_for_caller, withdraw,
 };
 
@@ -49,7 +49,7 @@ pub struct HostSettings {
     pub home: String,
     pub bounds: Bounds,
     /// The only user served; `None` serves the user that owns the socket, which is the worker's own.
-    pub owner: Option<u32>,
+    pub owner: Option<Owner>,
     /// The descriptor directory authorizing record reads; socket lifecycle continues to use home.
     pub snapshot_authority: String,
 }
@@ -134,7 +134,7 @@ pub struct WorkerHost {
     home: String,
     socket: SocketFile,
     listener: Listener,
-    owner: u32,
+    owner: Owner,
     policy: Lifecycle,
     active: Option<Connection>,
     active_record: Option<RecordMessage>,
@@ -526,9 +526,9 @@ impl WorkerHost {
         true
     }
 
-    /// Whether the OS reports the caller as the user this worker serves.
+    /// Whether the OS reports the caller as the user this worker serves. A caller whose owner cannot be read is not.
     fn served_peer(&self, caller: &Connection) -> bool {
-        peer_uid(caller).is_ok_and(|uid| uid == self.owner)
+        peer_owner(caller).is_ok_and(|owner| owner == self.owner)
     }
 
     /// Send one reply, marked retired once the socket is withdrawn, then close the connection.
@@ -642,13 +642,13 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
 /// Set up the endpoint and any idle-memory registration before telling the starter it can submit.
 fn bind_host(settings: &HostSettings, selection: Option<Selection>, footprint: i64) -> Result<WorkerHost, String> {
     let listener = listen(&settings.socket, false)?;
-    let bound = socket_file(settings.socket.clone(), settings.home.clone())?;
+    let bound = socket_file(&settings.socket, settings.home.clone())?;
     let home = if settings.snapshot_authority.is_empty() {
         settings.home.clone()
     } else {
         settings.snapshot_authority.clone()
     };
-    let owner = settings.owner.unwrap_or_else(|| socket_owner(&bound));
+    let owner = settings.owner.clone().unwrap_or_else(|| socket_owner(&bound));
     let mut host = WorkerHost {
         generation: settings.generation.clone(),
         phase: Phase::Serving,

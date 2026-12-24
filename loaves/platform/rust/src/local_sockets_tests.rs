@@ -1,0 +1,262 @@
+//! Local connections and process probes behave the same on every host.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::{
+    LocalListener, LocalStream, ProcessProbe, dial_nonblocking, is_socket, listener_descriptor, peer_pid, read_socket,
+    short_endpoint_folder, stream_descriptor, wait_readable, wait_socket, write_socket,
+};
+
+/// What a fallible test returns.
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A socket path of this test process, removed with its value.
+struct SocketPath(PathBuf);
+
+impl SocketPath {
+    /// A free path that carries `name`.
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("incan-t{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    /// The path as the calls take it.
+    fn text(&self) -> Result<&str, &'static str> {
+        self.0.to_str().ok_or("the temporary folder is not Unicode")
+    }
+}
+
+impl Drop for SocketPath {
+    /// Remove the socket file.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A dial reaches a listener by its path, also one outside ASCII, and each end knows the process at the other.
+#[test]
+fn a_dial_reaches_its_listener() -> TestResult {
+    let path = SocketPath::new("dial-é");
+    let listener = LocalListener::bind(path.text()?)?;
+    assert!(
+        std::fs::symlink_metadata(&path.0).is_ok(),
+        "the socket has another name"
+    );
+    listener.set_nonblocking(true)?;
+    let none = listener.accept().err().map(|error| error.kind());
+    assert_eq!(none, Some(ErrorKind::WouldBlock));
+    assert!(!wait_readable(&[listener_descriptor(&listener)], 0)?);
+    let near = dial_nonblocking(path.text()?)?;
+    assert!(wait_readable(&[listener_descriptor(&listener)], 5_000)?);
+    let (mut far, _address) = listener.accept()?;
+    let this = i64::from(std::process::id());
+    assert_eq!((peer_pid(&near)?, peer_pid(&far)?), (this, this));
+    assert_eq!(write_socket(&near, b"-one frame", 1)?, 9);
+    let mut received = [0; 9];
+    far.read_exact(&mut received)?;
+    assert_eq!(&received, b"one frame");
+    Ok(())
+}
+
+/// A path without a file is not found, one whose listener is gone refuses, and an impossible path is invalid.
+#[test]
+fn a_dial_says_why_nobody_answers() -> TestResult {
+    let path = SocketPath::new("gone");
+    let kind = |path: &str| dial_nonblocking(path).err().map(|error| error.kind());
+    assert_eq!(kind(path.text()?), Some(ErrorKind::NotFound));
+    drop(LocalListener::bind(path.text()?)?);
+    assert_eq!(kind(path.text()?), Some(ErrorKind::ConnectionRefused));
+    assert!(
+        LocalListener::bind(path.text()?).is_err(),
+        "a used path was bound again"
+    );
+    assert_eq!(kind(""), Some(ErrorKind::InvalidInput));
+    assert_eq!(kind(&"x".repeat(200)), Some(ErrorKind::InvalidInput));
+    Ok(())
+}
+
+/// A listener whose queue is full answers a dial at once instead of blocking the caller.
+#[test]
+fn a_full_queue_does_not_block_a_dial() -> TestResult {
+    let path = SocketPath::new("full");
+    let _listener = LocalListener::bind(path.text()?)?;
+    let (sent, received) = std::sync::mpsc::channel();
+    let target = path.text()?.to_owned();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while held.len() < 2_000 {
+            match dial_nonblocking(&target) {
+                Ok(stream) => held.push(stream),
+                Err(error) => {
+                    let _ = sent.send(error.kind());
+                    return;
+                }
+            }
+        }
+    });
+    let kind = received.recv_timeout(Duration::from_secs(20))?;
+    assert!(
+        matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::WouldBlock),
+        "{kind:?}"
+    );
+    Ok(())
+}
+
+/// A nonblocking end reads what is there and then reports that nothing is; peeking consumes nothing.
+#[test]
+fn a_read_takes_only_waiting_bytes() -> TestResult {
+    let (near, mut far) = LocalStream::pair()?;
+    near.set_nonblocking(true)?;
+    let mut payload = Vec::new();
+    assert!(!wait_socket(&near, false, 20)?);
+    let kind = |result: std::io::Result<usize>| result.err().map(|error| error.kind());
+    assert_eq!(kind(read_socket(&near, &mut payload, 8)), Some(ErrorKind::WouldBlock));
+    far.write_all(b"abcdef")?;
+    assert!(wait_socket(&near, false, 5_000)?);
+    // The standard library's own peek is unstable, so only the Windows type is asked here.
+    #[cfg(windows)]
+    assert_eq!(near.peek(&mut [0; 1])?, 1);
+    assert_eq!(read_socket(&near, &mut payload, 4)?, 4);
+    // The bytes read before the end of what is waiting stay in the buffer beside the error.
+    assert_eq!(kind(read_socket(&near, &mut payload, 8)), Some(ErrorKind::WouldBlock));
+    assert_eq!(payload, b"abcdef");
+    drop(far);
+    assert!(wait_socket(&near, false, 5_000)?);
+    assert_eq!(read_socket(&near, &mut payload, 8)?, 0);
+    Ok(())
+}
+
+/// A connection that takes no more bytes reports it, a wait for room ends only once the peer reads, and nothing is
+/// lost.
+#[test]
+fn a_full_connection_waits_for_its_reader() -> TestResult {
+    let (near, far) = LocalStream::pair()?;
+    near.set_nonblocking(true)?;
+    let block = [7_u8; 65_536];
+    let mut written = 0;
+    loop {
+        match write_socket(&near, &block, 0) {
+            Ok(count) => written += count,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+        assert!(written < 1 << 28, "the connection never filled");
+    }
+    assert!(!wait_socket(&near, true, 50)?, "a full connection reported room");
+    far.set_nonblocking(true)?;
+    let mut payload = Vec::new();
+    while payload.len() < written {
+        match read_socket(&far, &mut payload, 1 << 28) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                wait_socket(&far, false, 1_000)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_eq!(payload.len(), written);
+    assert!(
+        wait_socket(&near, true, 5_000)?,
+        "an emptied connection reported no room"
+    );
+    Ok(())
+}
+
+/// Shutting one end down wakes a wait on that same end, and the peer's blocking read sees the end of the stream.
+#[test]
+fn a_shutdown_wakes_both_ends() -> TestResult {
+    let (near, mut far) = LocalStream::pair()?;
+    let waiting = near.try_clone()?;
+    let descriptor = stream_descriptor(&waiting);
+    let waiter = std::thread::spawn(move || {
+        let started = Instant::now();
+        (
+            wait_socket(&waiting, false, 10_000).is_ok_and(|ready| ready),
+            started.elapsed(),
+        )
+    });
+    let reader = std::thread::spawn(move || far.read(&mut [0; 1]).is_ok_and(|count| count == 0));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(descriptor >= 0);
+    near.shutdown(Shutdown::Both)?;
+    let (woken, after) = waiter.join().map_err(|_| "the waiter panicked")?;
+    assert!(
+        woken && after < Duration::from_secs(5),
+        "the wait outlasted the shutdown"
+    );
+    assert!(reader.join().map_err(|_| "the reader panicked")?);
+    Ok(())
+}
+
+/// A bounded blocking read ends with an error instead of waiting for a silent peer.
+#[test]
+fn a_bounded_read_ends() -> TestResult {
+    let (mut near, _far) = LocalStream::pair()?;
+    near.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let kind = near.read(&mut [0; 1]).err().map(|error| error.kind());
+    assert!(
+        matches!(kind, Some(ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+        "{kind:?}"
+    );
+    assert!(near.set_read_timeout(Some(Duration::ZERO)).is_err());
+    Ok(())
+}
+
+/// A probe gives a running process one unchanging start time, and none once it ended, however it is asked.
+#[test]
+fn a_probe_reports_a_process_until_it_ends() -> TestResult {
+    let (shell, option) = if cfg!(windows) {
+        ("cmd", "/c")
+    } else {
+        ("/bin/sh", "-c")
+    };
+    // The child waits for a line, so it runs until this test closes its input.
+    let line = if cfg!(windows) { "set /p line=" } else { "read line" };
+    let mut child = Command::new(shell)
+        .args([option, line])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let pid = i64::from(child.id());
+    let probe = ProcessProbe::open(pid)?;
+    let started = probe.stamp()?;
+    assert!(started.is_some());
+    assert_eq!(probe.clone().stamp()?, started);
+    assert_eq!(ProcessProbe::open(pid)?.stamp()?, started);
+    drop(child.stdin.take());
+    child.wait()?;
+    assert_eq!(probe.stamp()?, None);
+    assert_eq!(ProcessProbe::open(pid)?.stamp()?, None);
+    Ok(())
+}
+
+/// A bound socket file reads as a socket and a plain file does not, also on Windows, where the standard library sees
+/// a socket file as a plain one. A missing entry is an error, never "not a socket".
+#[test]
+fn a_socket_file_is_told_from_a_plain_file() -> TestResult {
+    let socket = SocketPath::new("kind");
+    let _listener = LocalListener::bind(socket.text()?)?;
+    assert!(is_socket(socket.text()?, false)?);
+    assert!(is_socket(socket.text()?, true)?);
+    let plain = SocketPath::new("plain");
+    std::fs::write(&plain.0, "")?;
+    assert!(!is_socket(plain.text()?, false)?);
+    assert!(is_socket(SocketPath::new("missing").text()?, false).is_err());
+    Ok(())
+}
+
+/// The short folder for sockets is an absolute path that names nothing of another owner.
+#[test]
+fn the_short_socket_folder_is_absolute() -> TestResult {
+    let folder = short_endpoint_folder("501")?;
+    assert!(std::path::Path::new(&folder).is_absolute());
+    if cfg!(unix) {
+        assert_eq!(folder, "/tmp/i-501");
+    }
+    Ok(())
+}

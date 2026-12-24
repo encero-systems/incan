@@ -1,7 +1,7 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
 
 from pub::incan_platform.store import stage_delete, stage_put
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -21,7 +21,7 @@ from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
     EditCutoff, EditReaders, InputReaders, ReceiptProjectionCache,
-    retire_compiler_versions, retire_executable_predecessors, select_edit_readers, supersede_outputs,
+    retire_compiler_versions, retire_executable_predecessors, select_edit_readers, stale_readers, supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
@@ -611,6 +611,7 @@ def settle_record_program(
     mut checker_counts = CheckerRecordCounts()
     mut demand_work = LoweringDemandWork()
     mut lowering_work: Option[LoweringWork] = None
+    mut stale_readers_of_changes = reached.direct.clone()
     if produced.native_bakes == 1 or produced.checked_output is not None:
         bodies, counts, module_reuses = stage_program_bodies(
             request, produced, request_transaction, graph, projected, captured_sources, cutoff,
@@ -630,6 +631,11 @@ def settle_record_program(
         body_reuses = bodies.body_reuses
         body_ir_evaluations = bodies.body_ir_evaluations
         carried_evaluations = bodies.carried_evaluations
+        # A Rust lookup the compile resolved otherwise than the graph held is a changed record of this request, as a
+        # changed source is: its readers that this request does not evaluate again are retired with theirs.
+        if len(bodies.changed_records) > 0:
+            stale_readers_of_changes.extend(stale_readers(graph, bodies.changed_records)?)
+            projected.keys.extend(bodies.changed_records)
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
     retiring = begin_work()
     selected.stage_next_plan_selection(request_transaction)?
@@ -644,7 +650,7 @@ def settle_record_program(
     record_work(Operation.EngineGraphStaging, "program-output-supersession", superseding)
     kept_bodies = [body.identity for body in selected.body_selection.retained]
     reconciling = begin_work()
-    reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
+    reconciliation = reconcile_staged_graph(graph, request_transaction, stale_readers_of_changes, set(kept_bodies))?
     record_work(Operation.EngineGraphStaging, "program-reader-reconciliation", reconciling)
     mut validations = 0
     if unmarked:
@@ -982,7 +988,7 @@ def whole_unit_program(
     mut launch_identity = ""
     if transient:
         # Seal an execution payload for this request's lease without giving it a reusable producer identity.
-        nonce = hexlify(session_id()?)
+        nonce = hexlify(fresh_identity()?)
         launch_identity = "sha256:" + fingerprint(["incan.oven.macro-launch/1", nonce])?
     elif compiled_key.refusal != "":
         return Err(compiled_key.refusal)

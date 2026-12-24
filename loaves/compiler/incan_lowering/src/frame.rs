@@ -118,14 +118,17 @@ pub struct Builder {
     pub step_element: Option<PlanType>,
     pub anchor: Option<SourceSpan>,
     pub iteration_locals: BTreeSet<i64>,
+    /// The entry each active dictionary walk visits in its current poll.
+    pub(crate) walked_entries: Vec<crate::hashed_walks::WalkedEntry>,
     /// Checked iterator slots whose whole loop admits a guarded static loan.
     pub(crate) static_loop_candidates: std::collections::BTreeMap<i64, crate::static_loop_loans::LoopSource>,
     /// Producer temporaries replaced by their single borrowing loop consumer.
     pub(crate) static_loop_elided: BTreeSet<i64>,
     /// Active iterator slot and native guard owner, released at that loop's common exit.
     pub(crate) static_loop_owners: Vec<(i64, i64)>,
-    /// Absolute slots of fresh builtin ranges whose direct consumer uses a lazy cursor.
-    pub(crate) lazy_ranges: BTreeSet<i64>,
+    /// Absolute slots that store a builtin range as its bounds; each loop or generator expression over one starts
+    /// its own cursor.
+    pub(crate) range_values: BTreeSet<i64>,
     pub step_bindings: Vec<i64>,
     pub step_clauses: Vec<crate::generator_clauses::LaterClause>,
     pub scoped_locals: Vec<(i64, i64)>,

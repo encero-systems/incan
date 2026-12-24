@@ -7,22 +7,28 @@ directory path uses a short, user-private prefix keyed by the directory's physic
 that something refuses, or an ordinary file in its place, is left alone.
 """
 
-from rust::std::fs import Permissions, metadata, set_permissions, symlink_metadata
-from rust::std::os::unix::fs import FileTypeExt, MetadataExt, PermissionsExt
+from rust::std::fs import symlink_metadata
+from rust::std::path import Path as RustPath
 from std.fs import Path
-from pub::incan_platform.ipc import Connection, dial_live
+from pub::incan_platform.ipc import (
+    Connection,
+    FileStatus,
+    Owner,
+    dial_live,
+    is_socket,
+    only_owner_reaches,
+    owner_of_path,
+    restrict_to_owner,
+    short_endpoint_folder,
+)
 from files import discard_file
 from publication import publish
 from unit_freshness import fingerprint
 
 # The longest socket path the system accepts, with room to spare.
 const MAX_SOCKET_PATH: int = 100
-# Read, write and search permission for the user alone (octal 700).
-const PRIVATE_DIRECTORY: u32 = 448
 # The suffix of a resident's socket file name.
 const SOCKET_SUFFIX: str = ".sock"
-# Where the user's endpoint directory is made when the home cannot keep every endpoint bounded.
-const ENDPOINT_ROOT: str = "/tmp"
 # The digits of a directory's digest that name its sockets in the endpoint directory.
 const DIRECTORY_DIGITS: int = 12
 # The longest fixed endpoint name after the directory prefix (`e-` plus 20 digest digits and `.sock`).
@@ -125,7 +131,7 @@ pub def recorded_socket(record: str) -> Option[str]:
     match Path(record).read_text("utf-8", "strict"):
         Ok(text) =>
             recorded = text.strip()
-            if recorded.startswith("/"):
+            if RustPath.new(recorded).is_absolute():
                 return Some(recorded)
             return None
         Err(_) => return None
@@ -150,15 +156,15 @@ pub def socket_prefix(directory: str) -> Result[str, str]:
     prepare_directory(directory)?
     # 2. Count the bytes the OS must store in a Unix socket address.
     resolved = Path(directory).resolve().map_err((error) => f"cannot {error.message()}")?
-    physical = metadata(f"{directory}").map_err((error) => f"{directory}: {error}")?
-    identity = fingerprint([str(physical.dev()), str(physical.ino())])?[0:DIRECTORY_DIGITS]
+    physical = FileStatus.of_path(RustPath.new(directory), true).map_err((error) => f"{directory}: {error}")?
+    identity = fingerprint([str(physical.volume), str(physical.file_id)])?[0:DIRECTORY_DIGITS]
     if len(resolved.0.encode()) + DIRECTORY_DIGITS + 2 + MAX_ENDPOINT_NAME <= MAX_SOCKET_PATH:
-        return Ok(f"{resolved.0}/{identity}-")
+        return Ok(resolved.joinpath(f"{identity}-").0)
     # 3. Device and inode identify the directory independently of its spelling.
-    uid = owner_of(directory)?
-    endpoints = f"{ENDPOINT_ROOT}/i-{uid}"
-    prepare_endpoints(endpoints, uid)?
-    return Ok(f"{endpoints}/{identity}-")
+    owner = owner_of_path(directory)?
+    endpoints = short_endpoint_folder(owner)?
+    prepare_endpoints(endpoints, owner)?
+    return Ok(Path(endpoints).joinpath(f"{identity}-").0)
 
 
 pub def prepare_directory(directory: str) -> Result[None, str]:
@@ -171,27 +177,15 @@ pub def prepare_directory(directory: str) -> Result[None, str]:
     """
     # 1. The directory exists, with the parents it needs.
     Path(directory).mkdir(true, true).map_err((error) => f"{directory}: {error.message()}")?
-    # 2. Only the user can enter it, whatever mode it was created with.
-    match set_permissions(f"{directory}", Permissions.from_mode(PRIVATE_DIRECTORY)):
-        Ok(_) => pass
-        Err(error) => return Err(f"cannot restrict {directory}: {error}")
+    # 2. Only the user can enter it, whatever mode or access list it was created with.
+    restrict_to_owner(directory)?
     # 3. A directory that group or others can still enter is never trusted with a socket.
-    match metadata(f"{directory}"):
-        Err(error) => return Err(f"{directory}: {error}")
-        Ok(found) =>
-            if int(found.permissions().mode()) % 64 != 0:
-                return Err(f"{directory} is accessible to others")
+    if not only_owner_reaches(directory)?:
+        return Err(f"{directory} is accessible to others")
     return Ok(None)
 
 
-def owner_of(directory: str) -> Result[u32, str]:
-    """The user who owns `directory`."""
-    match metadata(f"{directory}"):
-        Ok(found) => return Ok(found.uid())
-        Err(error) => return Err(f"{directory}: {error}")
-
-
-def prepare_endpoints(directory: str, uid: u32) -> Result[None, str]:
+pub def prepare_endpoints(directory: str, owner: Owner) -> Result[None, str]:
     """
     Make the user's endpoint directory and refuse one that is a link, belongs to another user, or is open to others.
 
@@ -209,16 +203,13 @@ def prepare_endpoints(directory: str, uid: u32) -> Result[None, str]:
     # 2. Creation, the mode and the refusal of a directory others can enter are those of every resident directory.
     prepare_directory(directory)?
     # 3. A directory made by another user is refused even when its mode is private.
-    if owner_of(directory)? != uid:
+    if owner_of_path(directory)? != owner:
         return Err(f"{directory} belongs to another user")
     return Ok(None)
 
 
 def require_socket(path: str) -> Result[None, str]:
     """Refuse a path that holds anything but a socket."""
-    match metadata(f"{path}"):
-        Err(error) => return Err(f"{path}: {error}")
-        Ok(found) =>
-            if not found.file_type().is_socket():
-                return Err(f"{path} is not a socket")
+    if not is_socket(path, true)?:
+        return Err(f"{path} is not a socket")
     return Ok(None)

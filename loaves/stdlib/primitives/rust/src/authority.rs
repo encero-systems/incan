@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use incan_authority::authority::{
     AuthorityRequest, AuthorityRestrictions, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority, OperationAuthority,
-    ScopedGrant, StaticAuthority, resolve_restriction,
+    ScopedGrant, StaticAuthority, launcher_reserved, resolve_restriction,
 };
 use incan_lang::errors::ErrorKind;
 
@@ -20,7 +20,13 @@ tokio::task_local! {
     static RESTRICTIONS: AuthorityRestrictions;
 }
 
-static INVOCATION: OnceLock<StaticAuthority> = OnceLock::new();
+static INVOCATION: OnceLock<Invocation> = OnceLock::new();
+
+/// The run's authority source and, for a contained launch, the policy value the launcher handed it.
+struct Invocation {
+    source: StaticAuthority,
+    contained: Option<String>,
+}
 
 /// Bind the launcher policy once, before the executable enters authored code.
 pub fn initialize_invocation() {
@@ -29,14 +35,41 @@ pub fn initialize_invocation() {
 
 /// Read the launcher's immutable authority source, or use ordinary observe mode for a standalone executable.
 fn invocation() -> &'static StaticAuthority {
+    &selected_invocation().source
+}
+
+/// Decode the launcher's channel once. A launch is contained under governed mode or a host ceiling.
+fn selected_invocation() -> &'static Invocation {
     INVOCATION.get_or_init(|| match std::env::var(INVOCATION_AUTHORITY_CHANNEL) {
         Ok(encoded) => match serde_json::from_str::<InvocationAuthority>(&encoded) {
-            Ok(policy) => policy.into_source(Some(InvocationAuthority::decision_link(&encoded))),
+            Ok(policy) => {
+                let contained = policy.contained();
+                Invocation {
+                    source: policy.into_source(Some(InvocationAuthority::decision_link(&encoded))),
+                    contained: contained.then_some(encoded),
+                }
+            }
             Err(error) => panic!("invalid launcher authority: {error}"),
         },
-        Err(std::env::VarError::NotPresent) => StaticAuthority::default(),
+        Err(std::env::VarError::NotPresent) => Invocation {
+            source: StaticAuthority::default(),
+            contained: None,
+        },
         Err(error) => panic!("cannot read launcher authority: {error}"),
     })
+}
+
+/// The environment entry a contained program hands every child it starts: the launcher's channel with this program's
+/// own policy value, unchanged, so a child that is an Incan program runs under exactly the parent's policy. `None`
+/// outside a contained launch, where a child's environment is the platform's ordinary inheritance.
+pub fn contained_child_policy() -> Option<(String, String)> {
+    let policy = selected_invocation().contained.as_ref()?;
+    Some((INVOCATION_AUTHORITY_CHANNEL.to_owned(), policy.clone()))
+}
+
+/// Whether a launcher or test runner sets the environment name `name` for its own use, so no program hands it on.
+pub fn launcher_reserved_name(name: &str) -> bool {
+    launcher_reserved(name)
 }
 
 /// Decide a compiler-projected provider invocation before its code runs. An empty reason denotes acceptance.

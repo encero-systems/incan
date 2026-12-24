@@ -343,8 +343,8 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 
 /// Admit captures according to the retained reusable or consuming environment contract.
 ///
-/// Reusable environments copy scalars and function pointers, and clone owned text, collection, tuple, model, and enum
-/// snapshots for every call.
+/// Reusable environments copy scalars, function pointers and frozen collection handles, and clone owned text,
+/// collection, tuple, model, and enum snapshots for every call.
 /// A reusable environment can also hold checked loans. Each invocation copies a shared reference or reborrows an
 /// exclusive reference for the duration of the call.
 /// A proven consuming environment transfers its captured owners into the lifted body once.
@@ -353,7 +353,7 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
         PlanType::ZipIterator(..) | PlanType::Generator(..) => consumes_environment,
         _ => {
             owned_capture(ty)
-                || matches!(ty, PlanType::FunctionPointer(_))
+                || matches!(ty, PlanType::FunctionPointer(_) | PlanType::FrozenCollection(..))
                 || (closure_value_type(ty) && *ty != PlanType::Unit)
                 || borrowed_capture(ty)
                 || consumes_environment && matches!(ty, PlanType::Generator(..))

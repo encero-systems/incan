@@ -122,6 +122,23 @@ fn a_package_path_that_does_not_resolve_fails_the_restore() -> TestResult {
     Ok(())
 }
 
+/// A resolver whose identity still carries a row marker fails the restore with a refusal, not a panic.
+#[test]
+fn a_resolved_identity_that_carries_a_row_marker_fails_the_restore() -> TestResult {
+    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path)?.0;
+    let marked = HirSourceSpan {
+        start: 0,
+        end: 0,
+        expansion: Some(incan_semantics_core::PACKAGE_PATH_ROW),
+    };
+    let restored = CheckedNamespaceInterface::from_stored_wire_value(stored, declared_at(marked));
+    let Err(wire::CheckedNamespaceError::Restore(reason)) = restored else {
+        return Err(format!("a marked resolved identity was not refused: {restored:?}").into());
+    };
+    assert!(reason.contains("carries a row marker"), "{reason}");
+    Ok(())
+}
+
 /// A namespace naming no package declaration is stored as it always was.
 #[test]
 fn a_namespace_without_package_declarations_is_stored_unchanged() -> TestResult {
@@ -129,5 +146,42 @@ fn a_namespace_without_package_declarations_is_stored_unchanged() -> TestResult 
     let identity = local.identities.get_mut("process_id").ok_or("missing alias identity")?;
     identity.origin = SymbolOrigin::Module(vec!["helpers".into()]);
     assert_eq!(local.stored_wire_value(path)?.0, local.wire_value()?);
+    Ok(())
+}
+
+/// A namespace checked without a library publication whose two declarations belong to `first` and `second`.
+fn declared_by(first: &str, second: &str) -> TestResult<CheckedNamespaceInterface> {
+    let source = "pub def one() -> int:\n    return 1\n\npub def two() -> int:\n    return 2\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let module_path = vec!["helpers".to_owned()];
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(module_path.clone()));
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut rows = CheckedNamespaceInterface::from_checked("helpers", &module_path, &program, &checker)?
+        .ok_or("expected a retained namespace")?;
+    for (name, library) in [("one", first), ("two", second)] {
+        rows.identities
+            .get_mut(name)
+            .ok_or("missing declaration identity")?
+            .origin = SymbolOrigin::Package {
+            library: library.into(),
+            module_path: module_path.clone(),
+        };
+    }
+    Ok(rows)
+}
+
+/// Rows checked without a publication name their package only through their declarations: rows whose declarations
+/// name two packages are refused, and rows of one package restore only into a build of that package.
+#[test]
+fn rows_without_a_publication_restore_only_into_the_one_package_they_declare() -> TestResult {
+    assert!(declared_by("shelf", "other")?.installable().is_err());
+    let installed = declared_by("shelf", "shelf")?.installable()?;
+    assert!(installed.declares_only_package(Some("shelf")));
+    assert!(!installed.declares_only_package(Some("other")));
+    assert!(!installed.declares_only_package(None));
     Ok(())
 }

@@ -269,7 +269,9 @@ model! { CanonicalIdentitySpanExport {
     end: SPAN_END,
 } }
 
-const CANONICAL_FIELDS: [u64; 6] = [
+/// The member identities of a canonical identity, in projection order: namespace, origin, declaration name, kind,
+/// scope discriminant and span. A decorated binding's stored application recognizes its original by them.
+pub(super) const CANONICAL_FIELDS: [u64; 6] = [
     0x9359f3bb2efa,
     0x181fdd46fc4a,
     0xd63bdabe07a6,

@@ -5,6 +5,7 @@
 pub(super) mod bodies;
 mod body_positions;
 mod callable_input_transfers;
+mod captured_references;
 mod carrier_identities;
 mod cleanup_chains;
 mod compiler_record_adapters;
@@ -35,6 +36,7 @@ mod nested_carrier_conversions;
 mod nominal_tables;
 mod open_clones;
 mod positioned_plan_modules;
+mod range_values;
 mod record_plan_outputs;
 mod record_positions;
 mod rust_runtime_calls;

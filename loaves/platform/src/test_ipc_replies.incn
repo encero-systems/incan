@@ -7,15 +7,14 @@ read reaches its liveness check exactly as a client that loses the processor bet
 """
 
 from rust::std::os::fd import OwnedFd
-from rust::std::os::unix::net import UnixStream
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::time import Instant
-from ipc import Connection, padded
+from ipc import Connection, LocalStream, padded
 
 
 pub def test_a_read_takes_the_answer_of_a_peer_that_ended_after_a_quiet_poll() -> Result[None, str]:
     """The answer was written before the peer ended, so the read returns it instead of reporting the peer gone."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     mut peer = stopping_peer(keeper.try_clone().map_err((error) => str(error))?, f"printf {padded(2)}ok")?
     client.watch_process(int(peer.id()), "compiler worker")?
@@ -30,7 +29,7 @@ pub def test_a_read_takes_the_answer_of_a_peer_that_ended_after_a_quiet_poll() -
 
 pub def test_a_read_reports_a_peer_that_ended_without_answering_after_a_quiet_poll() -> Result[None, str]:
     """With nothing waiting and the socket still open elsewhere, the same wait reports the peer gone at once."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     mut peer = stopping_peer(keeper.try_clone().map_err((error) => str(error))?, ":")?
     client.watch_process(int(peer.id()), "compiler worker")?
@@ -45,7 +44,7 @@ pub def test_a_read_reports_a_peer_that_ended_without_answering_after_a_quiet_po
     return Ok(None)
 
 
-def stopping_peer(socket: UnixStream, answer: str) -> Result[Child, str]:
+def stopping_peer(socket: LocalStream, answer: str) -> Result[Child, str]:
     """
     Start a peer on `socket` that stops this process during its first poll, runs `answer` once that poll's time is
     up, and ends. A helper that holds no end of the socket resumes this process after the peer has ended.

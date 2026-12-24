@@ -456,7 +456,7 @@ fn evaluate_computation<'a>(
         ));
     }
     let caller = CallerFrame::enter(builder, offset, checked.into());
-    crate::closure_inputs::lay_out_cursors(builder, &computation.stmts)?;
+    crate::closure_inputs::lay_out_cursors(builder, &computation.stmts, Some(&computation.result))?;
     // The computation runs for this construction or call, so its statements report that site.
     let anchor = builder.anchor.replace(span.clone());
     for (index, group) in crate::assertion_messages::statement_groups(&computation.stmts) {

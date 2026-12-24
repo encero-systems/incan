@@ -1,9 +1,11 @@
 """Engine wire frames and message bodies keep their exact layouts and fail closed on malformed input."""
 
-from pub::incan_platform.ipc import dial, listen
+from pub::incan_platform.ipc import Owner, dial, listen
 from engine_channel import Channel, SendOutcome
 from engine_environment import decode_entries, encode_entries
+from engine_endpoint import endpoint
 from engine_messages import (
+    GREETING_SCHEMA,
     BindingOutcome,
     CompletionStatus,
     Resolution,
@@ -31,7 +33,8 @@ from engine_messages import (
     EnvironmentRequest,
 )
 from engine_wire import ENVIRONMENT_PAGE_BYTES, Header, Refusal, RefusalKind
-from engine_wire import zero_id, decode_header, encode_header, joined, scalar
+from engine_wire import zero_id, decode_header, encode_header, joined, scalar, text
+from engine_state import Identity
 from engine_settlement import Settlement
 from request_environment import EnvironmentEntry
 from engine_socket_fixtures import socket_directory
@@ -64,6 +67,53 @@ pub def test_header_round_trip_and_malformed_frames() -> Result[None, str]:
     assert kind(decode_header(joined([raw[:56], scalar(65537, 4), raw[60:]]))) == Some(RefusalKind.Oversized)
     assert kind(decode_header(joined([raw[:60], scalar(1, 4)]))) == Some(RefusalKind.Reserved)
     assert kind(decode_header(joined([raw[:14], scalar(2, 2), raw[16:]]))) == Some(RefusalKind.Flags)
+    return Ok(None)
+
+
+pub def test_greetings_of_another_body_schema_are_refused_in_both_directions() -> Result[None, str]:
+    """
+    Hello and Welcome name the peer's owner as text under body schema 2. A schema 1 body, with a 32-bit user id, is
+    refused as a version mismatch, and this tree's bodies state schema 2, which an engine or client of schema 1 refuses
+    the same way. Two Ovens never meet over one store anyway: their endpoints differ by service generation.
+    """
+    # 1. An older peer's greeting reaches this tree: refused by its version, before any field is read.
+    for tag in [1, 2]:
+        older = joined(
+            [
+                scalar(1, 2),
+                text("store").map_err(detail)?,
+                text("profile").map_err(detail)?,
+                text("service").map_err(detail)?,
+                text("compiler").map_err(detail)?,
+                scalar(501, 4),
+                scalar(8, 4),
+                scalar(65536, 4),
+            ],
+        )
+        match Message.decode(tag, older):
+            Ok(_) =>
+                assert false, "a schema 1 greeting was admitted"
+            Err(refusal) =>
+                assert refusal.kind == RefusalKind.Version
+    # 2. This tree's greeting reaches an older peer, which takes only schema 1 for tags 1 and 2.
+    identity = Identity(
+        store_id="store",
+        profile="profile",
+        service_generation="service",
+        compiler_generation="compiler",
+        owner=Owner("501"),
+    )
+    hello_tag, hello = Message.Hello(identity.hello()).encode().map_err(detail)?
+    assert hello_tag == 1
+    assert GREETING_SCHEMA != 1
+    assert hello[:2] == scalar(GREETING_SCHEMA, 2)
+    # 3. Another Oven over the same store has its own endpoint, so the two never exchange a greeting.
+    scratch = scratch_directory()?
+    mut other = identity.clone()
+    other.service_generation = "other service"
+    here = endpoint(scratch.path(), identity).map_err(detail)?
+    there = endpoint(scratch.path(), other).map_err(detail)?
+    assert here.socket != there.socket and here.lock != there.lock
     return Ok(None)
 
 
@@ -159,7 +209,7 @@ def check_bodies() -> Result[None, str]:
                 profile="descriptor",
                 service_generation="descriptor",
                 compiler_generation="descriptor",
-                peer_uid=1u32,
+                peer_owner=Owner("1"),
                 credits=1,
                 payload_limit=1,
             ),
@@ -170,7 +220,7 @@ def check_bodies() -> Result[None, str]:
                 profile="descriptor",
                 service_generation="descriptor",
                 compiler_generation="descriptor",
-                peer_uid=1u32,
+                peer_owner=Owner("1"),
                 credits=1,
                 payload_limit=1,
             ),

@@ -1,0 +1,17 @@
+# behavior: an f-string interpolation holds one expression and an optional `:?` spec; spaces inside the braces, a `}` in a string literal and a nested f-string keep their meaning
+# expect-stdout:
+#   ["a", "b"] a+b
+#   3 3
+#   brace } 7
+#   inner 2!
+
+def main() -> None:
+    """Interpolate with the debug spec, around spaces, through a string literal and inside a nested f-string."""
+    names = ["a", "b"]
+    sizes = {"}": 7}
+    x = 1
+    y = 2
+    println(f"{names:?} {names[0]}+{names[1]}")
+    println(f"{ x + y } {x + y}")
+    println(f"brace {'}'} {sizes['}']}")
+    println(f"{f'inner {y}'}!")

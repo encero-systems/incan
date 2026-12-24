@@ -25,7 +25,7 @@ from manifest_intent import intent_from_snapshot
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
-from compiler_facts import SIGNATURE_CELLS, rust_fact_files, rust_fact_members
+from compiler_facts import SIGNATURE_CELLS, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -59,14 +59,15 @@ from observation import FileMetadata, file_digest, observe, observed_metadata
 from unit_publication import (
     packing_payload, publication, published_identity, record_path, record_verified_payload, restate_packed_payload,
 )
-from toolchain_tar import ArchivePayloads
+from toolchain_tar import ArchivePayloads, PACKED_TREE_SUFFIX
+from toolchain_adopt import admit_packed_tree, stage_packed_tree
 from cli_help import render, unknown_option
 from jec import begin, record
 from installation_check import verify_runtime
 from installation_capability import probe_driver_capability
 from installation_runtime import install_runtime_link, retain_install_runtime
 from toolchain_switch import InstallSwitch, SIGNER_DIRECTORY, install_switch, trust_directory
-from toolchain_members import admit_archive_member, admit_toolchain_path
+from toolchain_members import admit_archive_member, validate_paths, verify_contents
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
@@ -817,15 +818,22 @@ pub def archive(stage: Path, output: Path, payloads: ArchivePayloads = ArchivePa
     )
     # 2. Nothing is written at `output` until the archive is complete, and its name chooses the compression.
     pending = absolute.parent().joinpath(f".{absolute.name()}.pending-{id()}")
+    tree = output.name().endswith(PACKED_TREE_SUFFIX)
     match payloads.write(stage, pending, output.name()):
         Ok(_) => pass
         Err(message) =>
-            if pending.exists():
+            if tree and pending.is_dir():
+                remove_dir_all(pending.0).map_err((error) => f"cannot remove {pending.0}: {error}")?
+            elif pending.exists():
                 remove(pending)?
             return Err(message)
     # 3. The archive is the pack's one durable output: one flush, then the complete archive replaces any earlier one in
-    # a single step.
-    sync_durable(store_path(pending)).map_err((error) => f"cannot flush toolchain archive {pending.0}: {error.message()}")?
+    # a single step. A packed tree is read only by the installation that stages it, which verifies every payload it
+    # names, so it is renamed into place unflushed.
+    if not tree:
+        sync_durable(store_path(pending)).map_err(
+            (error) => f"cannot flush toolchain archive {pending.0}: {error.message()}",
+        )?
     rename(pending.0, f"{absolute.0}").map_err(
         (error) => f"cannot publish toolchain archive {pending.0} at {absolute.0}: {error}",
     )?
@@ -1069,7 +1077,10 @@ pub def install_toolchain(archive: Path) -> Result[None, str]:
     # 1. Refuse an unsigned or altered release before creating anything in the home.
     carrier = home()?
     active = active_generation(carrier.0)?
-    verified = admit_release(archive, anchor(stamped()?, trust_directory(carrier, active))?)?
+    signer = anchor(stamped()?, trust_directory(carrier, active))?
+    if archive.is_dir():
+        admit_packed_tree(archive, signer)?
+    verified = admit_release(archive, signer)?
     match verified:
         Some(proof) => println(f"verified release signature: {proof.identity}, log entry {proof.log_index}")
         None => println(f"installing {archive.0} unverified: this incan is a local build and carries no release signer")
@@ -1126,6 +1137,11 @@ def install_staged(
     mut clock = begin()
     stage = selection.stage()
     selection.reclaim_interrupted()?
+    if archive.is_dir():
+        # A packed tree's members are admitted and cloned in one walk; the steps after the unpack are the same.
+        stage_packed_tree(archive, stage)?
+        record(Operation.ArchiveUnpack, archive.0, clock)
+        return install_unpacked(archive, selection, rust_root, verified)
     plain = selection.plain_archive()
     readable = plain_archive(archive, plain)?
     listing = command_text("tar", ["-tf", readable.0]).map_err(
@@ -1143,6 +1159,14 @@ def install_staged(
     if readable.0 == plain.0:
         remove(plain)?
     record(Operation.ArchiveUnpack, archive.0, clock)
+    return install_unpacked(archive, selection, rust_root, verified)
+
+
+def install_unpacked(
+    archive: Path, selection: InstallSwitch, rust_root: Path, verified: Option[Verified],
+) -> Result[None, str]:
+    """Steps 3 to 6 of `install_staged`, on the stage that holds the archive's members."""
+    stage = selection.stage()
     # 3. The archive is a toolchain of this Oven, and every path its manifest names stays inside the toolchain.
     mut document = read_json(stage.joinpath("toolchain.json"))?
     name = required_text(document, "name")?
@@ -1187,47 +1211,6 @@ def install_staged(
     record(Operation.ToolchainAdmission, stage.0, clock)
     qualify_generation(stage, admission, prepare_complete)?
     return verify_runtime(oven.0, selection.qualification_project())
-
-
-def verify_contents(toolchain: Toolchain) -> Result[None, str]:
-    """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
-    mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
-    if toolchain.registry_lock != "":
-        files.append(toolchain.registry_lock)
-    if toolchain.c_compiler != "":
-        files.append(toolchain.c_compiler)
-    for file in files + [native.path for native in toolchain.externs]:
-        if not Path(file).is_file():
-            return Err(f"missing toolchain artifact: {file}")
-    for directory in toolchain.search:
-        if not Path(directory).is_dir():
-            return Err(f"missing toolchain search directory: {directory}")
-    return Ok(None)
-
-
-def validate_paths(document: JsonValue) -> Result[None, str]:
-    """An installation accepts portable manifest paths only; bootstrap absolute paths belong to packing."""
-    for path in manifest_paths(document)?:
-        admit_toolchain_path(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
-    if required_text(document, "sysroot")? != "sysroot":
-        return Err("packed toolchain sysroot must name its local `sysroot` link")
-    return Ok(None)
-
-
-def manifest_paths(document: JsonValue) -> Result[list[str], str]:
-    """Every path a toolchain description names: driver, registry, C tools, ABI caches, search directories, externs."""
-    mut paths: list[str] = []
-    for key in ["driver", "registry_units"]:
-        paths.append(required_text(document, key)?)
-    for key in ["registry_lock", "c_compiler"]:
-        if document.get(key) is not None:
-            paths.append(required_text(document, key)?)
-    for key in ["rust_abi", "search"]:
-        for value in required_items(document, key)?:
-            paths.append(string_value(value)?)
-    for value in required_items(document, "externs")?:
-        paths.append(required_text(value, "path")?)
-    return Ok(paths)
 
 
 def local_sysroot() -> Result[Path, str]:

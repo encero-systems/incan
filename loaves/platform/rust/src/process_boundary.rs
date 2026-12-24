@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
+pub use std::os::unix::net::{UnixListener as LocalListener, UnixStream as LocalStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -155,6 +156,52 @@ impl Write for CancellablePipe {
     }
 }
 
+/// The number a wait names this end by. The caller only observes it; the stream keeps the descriptor.
+pub fn stream_descriptor(stream: &LocalStream) -> i64 {
+    i64::from(stream.as_raw_fd())
+}
+
+/// The number a wait names this listener by. The caller only observes it; the listener keeps the descriptor.
+pub fn listener_descriptor(listener: &LocalListener) -> i64 {
+    i64::from(listener.as_raw_fd())
+}
+
+/// Whether the entry at `path` is a Unix-domain socket file; with `follow`, a link is read through to its target.
+pub fn is_socket(path: &str, follow: bool) -> io::Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let found = if follow {
+        std::fs::metadata(path)?
+    } else {
+        std::fs::symlink_metadata(path)?
+    };
+    Ok(found.file_type().is_socket())
+}
+
+/// The folder for this owner's sockets when a home's own path is too long for a socket address: `/tmp/i-<owner>`. Its
+/// caller makes it private and refuses it when another user owns it.
+pub fn short_endpoint_folder(owner: &str) -> io::Result<String> {
+    Ok(format!("/tmp/i-{owner}"))
+}
+
+/// Whether a failed accept ran out of descriptors, of this process (`EMFILE`) or of the system (`ENFILE`), so the
+/// listener waits for one instead of failing.
+pub fn descriptors_exhausted(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+/// Whether a failed nonblocking dial is still connecting (`EINPROGRESS`), so a later wait can find it connected.
+pub fn connect_in_progress(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINPROGRESS)
+}
+
+/// Check that one descriptor is free before an accept takes a waiting caller: macOS can dequeue and close the caller
+/// when accept runs out of descriptors. The probe's descriptor is released before this returns. Refuses with the
+/// open's error, which [`descriptors_exhausted`] reads.
+pub fn accept_capacity() -> io::Result<()> {
+    File::open("/dev/null").map(drop)
+}
+
 /// Attempt one Unix socket dial without blocking when the listener's backlog is full.
 pub fn dial_nonblocking(path: &str) -> io::Result<UnixStream> {
     // SAFETY: sockaddr_un contains only integers and the zero initialization terminates its path.
@@ -257,6 +304,29 @@ pub fn read_socket(stream: &UnixStream, payload: &mut Vec<u8>, remaining: u64) -
     stream.take(remaining).read_to_end(payload)
 }
 
+/// The effective user of the process at the other end of a connection.
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let (mut user, mut group) = (0, 0);
+    // SAFETY: the descriptor is live and the call fills both writable ids.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut user, &raw mut group) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(user)
+}
+
+/// The effective user of the process at the other end of a connection.
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    Ok(peer_credentials(stream)?.uid)
+}
+
+/// Report unsupported peer identity observations explicitly.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "no Unix peer user probe"))
+}
+
 /// Obtain the process that established this endpoint from the kernel, never from a protocol message.
 #[cfg(target_os = "macos")]
 pub fn peer_pid(stream: &UnixStream) -> io::Result<i64> {
@@ -281,6 +351,12 @@ pub fn peer_pid(stream: &UnixStream) -> io::Result<i64> {
 /// Obtain the process that established this endpoint from the kernel, never from a protocol message.
 #[cfg(target_os = "linux")]
 pub fn peer_pid(stream: &UnixStream) -> io::Result<i64> {
+    Ok(i64::from(peer_credentials(stream)?.pid))
+}
+
+/// The process, user and group the kernel recorded for the other end of a connection.
+#[cfg(target_os = "linux")]
+fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     // SAFETY: this layout consists only of integers, and SO_PEERCRED fills the writable structure and size.
     let mut credentials: libc::ucred = unsafe { zeroed() };
     let mut length = size_of::<libc::ucred>().try_into().map_err(io::Error::other)?;
@@ -296,7 +372,7 @@ pub fn peer_pid(stream: &UnixStream) -> io::Result<i64> {
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(i64::from(credentials.pid))
+    Ok(credentials)
 }
 
 /// Report unsupported peer identity observations explicitly.

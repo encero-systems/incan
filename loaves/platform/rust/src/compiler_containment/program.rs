@@ -5,7 +5,9 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use super::{Grant, canonical_paths};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::Grant;
+use super::canonical_paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process_boundary::spawn_unmasked;
 
@@ -23,9 +25,10 @@ pub struct ProgramContainment {
 
 /// Start one governed program with an explicit environment and three caller-owned streams.
 ///
-/// The selected executable is supplied separately from the grant. The initial start must be allowed even when
-/// there are no process grants. Callers must supply the already filtered environment and exclude network grants
-/// that the host cannot enforce. The returned child is retained by the existing Oven launch owner.
+/// The selected executable is supplied separately from the grant, and the initial start is allowed whatever the
+/// process grants name: a spawn grant never has to name the launched executable. Callers must supply the already
+/// filtered environment and exclude network grants that the host cannot enforce. The returned child is retained by the
+/// existing Oven launch owner.
 pub fn contained_program(
     command: &mut Command,
     program: String,
@@ -48,20 +51,19 @@ pub fn contained_program(
             "host.process.spawn requires an executable file scope",
         ));
     }
+    // The process rights come from the grant alone. The launched executable belongs to the launch: the host executes it
+    // inside the containment, so its execute rule is added here, with or without a grant to spawn.
     let may_spawn = !execute.is_empty();
     if !execute.contains(&program) {
-        if may_spawn {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "host.process.spawn scope excludes the entry executable required by the host execution rule",
-            ));
-        }
         execute.push(program.clone());
     }
+    let read = canonical_paths(rights.read)?;
+    let write = canonical_paths(rights.write)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let grant = Grant {
-        read: canonical_paths(rights.read)?,
+        read,
         directories: Vec::new(),
-        write: canonical_paths(rights.write)?,
+        write,
         execute,
         job_pipe: None,
     };
@@ -81,7 +83,7 @@ pub fn contained_program(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (grant, may_spawn, stdin, stdout, stderr);
+        let _ = (read, write, may_spawn, stdin, stdout, stderr);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no governed program containment mechanism for this host",
