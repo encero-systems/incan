@@ -1,0 +1,89 @@
+"""The `--support` form reports each Loaf's test outcomes from the console lines of its `incan test` report."""
+
+from relink_support_check import outcome_counts
+
+
+def test_the_support_check_counts_each_outcome_of_a_report() -> None:
+    """Only `FILE::TEST OUTCOME` lines count, with or without a reason; other lines are build noise."""
+    report = "\n".join([
+        "compiled incan_std_primitives",
+        "lib-tests::mapping::tests::scalar_reads PASSED",
+        "lib-tests::mapping::tests::bounded_ranges FAILED (assertion failed)",
+        "lib-tests::store::tests::slow SKIPPED (ignored)",
+        "integration-errors-tests::prefixed PASSED",
+        "oven: hashing 12 sources PASSED",
+    ])
+    counts = outcome_counts(report)
+    assert counts == "2 passed, 1 failed, 1 skipped, 0 xfail, 0 xpass", counts
+
+
+
+# A failing Rust test as `incan test --rust-only` reports it: the console line, then libtest's own line for the same
+# test, whose path holds `::` too (from an incan_frontend run).
+const RUST_TEST: str = (
+    "body_ir::representation_tests::borrowed_plans::" + "a_local_bound_to_a_borrowed_input_names_its_reference"
+)
+const RUST_FAILURE: FrozenList[str] = [
+    "compiled incan_frontend",
+    "lib-incan_frontend-tests::" + RUST_TEST + " FAILED",
+    "",
+    "running 1 test",
+    "test " + RUST_TEST + " ... FAILED",
+    "",
+    "failures:",
+    "",
+    "failures:",
+    "    " + RUST_TEST,
+    "",
+    "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 770 filtered out; finished in 0.01s",
+]
+# A failing Incan test beside a passing one, from a scripts run: libtest's line names the test without `::`.
+const INCAN_TEST: str = "test_a_version_step_authenticates_the_seed_before_building_its_helper"
+const INCAN_FAILURE: FrozenList[str] = [
+    "test_relink_driver.incn::test_a_standard_relink_builds_its_helper_again_in_the_same_lane PASSED",
+    "test_relink_driver.incn::" + INCAN_TEST + " FAILED",
+    "",
+    "running 1 test",
+    "test " + INCAN_TEST + " ... FAILED",
+    "",
+    "failures:",
+    "",
+    "failures:",
+    "    " + INCAN_TEST,
+    "",
+    "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.15s",
+]
+const WORDS: FrozenList[str] = ["PASSED", "FAILED", "SKIPPED", "XFAIL", "XPASS"]
+
+
+def test_a_failing_rust_test_is_counted_once() -> None:
+    """libtest's `test PATH ... FAILED` line for a Rust test is not a second outcome."""
+    counts = outcome_counts("\n".join([line for line in RUST_FAILURE]))
+    assert counts == "0 passed, 1 failed, 0 skipped, 0 xfail, 0 xpass", counts
+
+
+def test_a_failing_incan_test_is_counted_once() -> None:
+    """An Incan test failure is one console line too, beside the passing test."""
+    counts = outcome_counts("\n".join([line for line in INCAN_FAILURE]))
+    assert counts == "1 passed, 1 failed, 0 skipped, 0 xfail, 0 xpass", counts
+
+
+def test_libtest_lines_of_every_outcome_add_nothing() -> None:
+    """For each outcome word, libtest's line and the summary leave the one console line's count alone."""
+    expected = [
+        "1 passed, 0 failed, 0 skipped, 0 xfail, 0 xpass",
+        "0 passed, 1 failed, 0 skipped, 0 xfail, 0 xpass",
+        "0 passed, 0 failed, 1 skipped, 0 xfail, 0 xpass",
+        "0 passed, 0 failed, 0 skipped, 1 xfail, 0 xpass",
+        "0 passed, 0 failed, 0 skipped, 0 xfail, 1 xpass",
+    ]
+    for index in range(len(WORDS)):
+        word = WORDS[index]
+        report = "\n".join([
+            f"lib-tests::store::tests::one {word} (reason)",
+            f"test store::tests::one ... {word}",
+            f"test store::tests::one {word}",
+            f"test result: {word}. 0 passed; 1 failed",
+        ])
+        counts = outcome_counts(report)
+        assert counts == expected[index], f"{word}: {counts}"

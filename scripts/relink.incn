@@ -41,23 +41,19 @@ from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
-    RelinkTools,
-    build_relink_tools,
-    candidate_tools,
-    commit_candidate,
-    install_release_archive,
-    pack_release_home,
-    place_tool,
-    require_one_generation,
-    stopped_before_commit,
+    RelinkTools, build_relink_tools, candidate_tools, commit_candidate, install_release_archive, pack_release_home,
+    place_tool, require_one_generation, stopped_before_commit,
 )
+from relink_install_mode import DriverInstall, driver_install, installs
 from relink_seed import native_sources_changed, select_seed_source
+from relink_seed_search import clean_commit, record_installed_source
 from relink_seed_standard import (
     SEED_STANDARD_SOURCE, match_seed_standard_names, matches_seed_standard_sources, working_sources_match_seed,
 )
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
 )
+from relink_timing import record_step, relink_timing_lines, relink_timings
 
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
 const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
@@ -209,7 +205,8 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     manifest = read_manifest(toolchain)?
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain.0)
     mut seed_version: str = TOOLCHAIN_VERSION
-    if relink.install:
+    # A home relink, the driver-only form among them, seeds its private providers from the installed generation.
+    if relink.install or bootstrap is not None:
         seed_version = manifest_text(manifest, "name")?
     mut rebuild_native = seed_version != TOOLCHAIN_VERSION
     match bootstrap:
@@ -230,15 +227,16 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
         if seed != "":
             tools = context.with_repo(seed_tool_source(relink, seed)?)
             tools.stdlib = tools.repo.joinpath("loaves/stdlib").0
-    if relink.install and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
+    if relink.install and installs()?:
         answer = ask_oven_sources(context, relink.toolchain_home.joinpath("bin/incan"))?
         source = Some(oven_source_decision(manifest, answer))
     mut helper: Option[Path] = None
-    if relink.standard:
+    # A tree that changes the installed native sources builds its driver against private providers on either form.
+    if relink.standard or rebuild_native:
         helper = match bootstrap:
             Some((executable, _)) => Some(executable)
             None => Some(build_support_tool(tools, Path(relink.helper_home))?)
-    build_support_here = relink.install and seed != "" and get_or("INCAN_DRIVER_INSTALL", "1") != "0"
+    build_support_here = relink.install and seed != "" and installs()?
     platform_changed = build_support_here and not working_sources_match_seed(
         relink.repo, seed, ["loaves/platform/loaf.toml", "loaves/platform/src"],
     )?
@@ -264,7 +262,7 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     helper = candidate_support?
     if compiled.tools.support is not None and relink.install:
         helper = compiled.tools.support
-    if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
+    if not installs()?:
         timings = relink_timings(compiled.prepared, compiled.compiled, started.elapsed().as_secs_f64(), false)
         report_relink_timing(relink.trace_directory, timings)
         return Ok(built)
@@ -310,7 +308,9 @@ def prepare_relink_build(
     """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
         if not relink.use_candidate_home:
-            refresh_compiler_home(context.builder, relink.toolchain_home, relink.compiler_home())?
+            refresh_compiler_home(
+                context.builder, relink.toolchain_home, relink.compiler_home(), timings=context.timings,
+            )?
         return Ok(context)
     match helper:
         None => return Err("rebuilding the native generation requires the native support builder")
@@ -334,7 +334,7 @@ def publish_relink_providers(
 ) -> Result[str, str]:
     """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
     toolchain = context.toolchain_directory()
-    seed_candidate_toolchain(seed, toolchain)?
+    seed_candidate_toolchain(seed, toolchain, private=true)?
     bind_seed_version(toolchain, seed_version)?
     withdraw_seed_providers(context.home)?
     readmit_build_home(context, support, "relink-bootstrap-readmit")?
@@ -398,7 +398,11 @@ def compile_relink(
     built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log)?
     mut compiled = CompiledRelink(built=built, prepared=prepared, compiled=started.elapsed().as_secs_f64())
     println(f"{relink.profile} driver built: {compiled.built.executable.0}")
-    if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
+    if driver_install()? == DriverInstall.Oven:
+        compiled.tools = build_relink_tools(tools, false)?
+        if let Some(oven) = compiled.tools.conductor:
+            println(f"this tree's Oven built: {oven.0}")
+    if not installs()?:
         return Ok(compiled)
     compiled.schema = driver_unit_schema(compiled.built.executable)?
     if let Some(decision) = source:
@@ -478,7 +482,9 @@ def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result
     home = standard_context(relink)?
     commit_candidate(standard_context(building)?, home, archive)?
     installed = relink.toolchain_home.joinpath("bin/incan")
-    refresh_compiler_home(installed.0, relink.toolchain_home, relinked.compiler_home, relink.toolchain_home.0)?
+    refresh_compiler_home(
+        installed.0, relink.toolchain_home, relinked.compiler_home, relink.toolchain_home.0, home.timings,
+    )?
     require_relinked_generation(home, relink.repo, relinked.conductor)?
     return remove_resident_scratch(candidate.joinpath("bin/incan"), candidate)
 
@@ -492,6 +498,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     target = host_target()?
     supply = read_registry_supply(building.repo, building.repo)?
     prepare_seed_registry(toolchain, supply.pins, supply.offers, target)?
+    timings = standard_context(building)?.timings
     driver = install_driver(
         toolchain,
         relinked.built.executable,
@@ -499,17 +506,20 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
         relinked.sysroot,
         DriverRustRecords(),
         relinked.schema,
+        timings,
     )?
     println(f"{building.profile} driver installed in the candidate: {driver.0}")
-    if building.readmit:
-        readmit(building.builder, building.toolchain_home, [])?
+    # With a helper, `rebuild_standard` re-admits the candidate with the installed driver right after it withdraws the
+    # seed's standard providers, before anything reads the admission. An admission here would verify those providers.
+    if building.readmit and relinked.helper is None:
+        readmit(building.builder, building.toolchain_home, [], timings=timings, step="relink-driver-readmission")?
     if let Some(helper) = relinked.helper:
         # 4. The support crates and the standard Loaves, with the relinked compiler.
         rebuild_standard(standard_context(building)?, helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if building.readmit:
-            readmit(building.builder, building.toolchain_home, [])?
+            readmit(building.builder, building.toolchain_home, [], timings=timings, step="relink-standard-readmission")?
         context = standard_context(building)?
         if relinked.build_candidate_helper:
             candidate_helper = prepare_candidate_support(context)?
@@ -522,6 +532,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
         Some(found) => found
         None => require_oven_sources(context, Path(building.builder))?
     record_oven_source(context, identity)?
+    record_installed_source(context.toolchain_directory(), clean_commit(building.repo)?)?
     build_rust_std_dispatch(building.repo, toolchain)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive, seed_home)?
@@ -559,12 +570,13 @@ pub def open_candidate(home: Path, oven: Path) -> Result[Path, str]:
     return Ok(candidate)
 
 
-pub def seed_candidate_toolchain(seed: Path, candidate: Path) -> Result[None, str]:
+pub def seed_candidate_toolchain(seed: Path, candidate: Path, private: bool = false) -> Result[None, str]:
     """
     Start a candidate toolchain directory from a seed toolchain, as a release's candidate home and a home relink's
     candidate both start: its manifest selects the seed's artifacts by absolute identity, without the seed's compiler
     records, which describe the seed's Loaves. It links the seed's standard Loaves, native generations, and compiled
-    registry entries. The candidate builds its own beside them, and nothing it writes reaches the seed.
+    registry entries. The candidate builds its own beside them, and nothing it writes reaches the seed. A `private`
+    provider home, which writes no receipt of its own, takes the seed's (see `link_seed_entries`).
     """
     make_directory(candidate)?
     mut manifest = read_manifest(seed)?
@@ -573,7 +585,7 @@ pub def seed_candidate_toolchain(seed: Path, candidate: Path) -> Result[None, st
     closure = registry_text(manifest, "registry_units")
     if closure != "":
         named = absolute(closure, seed.0)
-        link_seed_entries(Path(named), candidate.joinpath("registry"))?
+        link_seed_entries(Path(named), candidate.joinpath("registry"), receipt=private)?
     share_seed_tree(seed, candidate, "loaves")?
     return share_seed_generations(seed, candidate, "native")
 
@@ -731,12 +743,13 @@ pub def refresh_compiler_home(
     installed_home: Path,
     compiler_home: Path,
     seed_driver_home: str = "",
+    timings: Path = Path(""),
 ) -> Result[None, str]:
     """Bind the compiler home and complete any readmission its new placement or manifest requires."""
     _ = prepare_compiler_home(installed_home, compiler_home)?
     pending = readmission_marker(compiler_home)
     if pending.is_file():
-        readmit(builder, compiler_home, [], seed_driver_home)?
+        readmit(builder, compiler_home, [], seed_driver_home, timings, "relink-compiler-home-readmission")?
         io_result(pending.unlink())?
     return Ok(None)
 
@@ -1006,6 +1019,7 @@ pub def install_driver[Extractor with RustRecordExtractor](
     sysroot: str,
     extract_records: Extractor,
     schema: str = "",
+    timings: Path = Path(""),
 ) -> Result[Path, str]:
     """
     Materialize one immutable driver generation before selecting it in the toolchain manifest.
@@ -1013,8 +1027,9 @@ pub def install_driver[Extractor with RustRecordExtractor](
     A new development linker makes a new generation, including when the driver bytes agree. Select the Rust facts
     extracted from the current sysroot before changing the manifest. Earlier selected outputs stay reachable. The
     manifest names the unit schema the driver reads, `schema`, so Oven writes it Crumb unit descriptions only when it
-    writes that schema itself.
+    writes that schema itself. The placement and the Rust record extraction each append a row to `timings`.
     """
+    placing = Instant.now()
     manifest_path = toolchain.joinpath("toolchain.json")
     original = read_text(manifest_path)?
     manifest = JsonValue.parse(original).map_err((error) => f"{manifest_path.0}: {error.message()}")?
@@ -1035,7 +1050,10 @@ pub def install_driver[Extractor with RustRecordExtractor](
         place_pair_member(companion, linker, companion_digest)?
     if not driver_present:
         place_pair_member(built, driver, driver_digest)?
+    record_step(timings, "relink-driver-placement", placing)?
+    extracting = Instant.now()
     abi = publish_standard_records(toolchain.joinpath("rust-abi"), driver, sysroot, extract_records)?
+    record_step(timings, "relink-standard-rust-records", extracting)?
     # Manifest paths stay relative so a copied or moved home still selects both installed siblings.
     mut fields = json_result(manifest.expect_object())?
     fields["driver"] = JsonValue.string(f"bin/{driver.name()}")
@@ -1177,12 +1195,12 @@ def standard_rust_records(driver: Path, sysroot: str, directory: Path) -> Result
     return Err(f"standard Rust ABI extraction failed: {RustString.from_utf8_lossy(output.stderr).into_owned()}")
 
 
-def read_manifest(toolchain: Path) -> Result[JsonValue, str]:
+pub def read_manifest(toolchain: Path) -> Result[JsonValue, str]:
     """Parse a toolchain's `toolchain.json`."""
     return json_result(JsonValue.parse(read_text(toolchain.joinpath("toolchain.json"))?))
 
 
-def manifest_text(manifest: JsonValue, key: str) -> Result[str, str]:
+pub def manifest_text(manifest: JsonValue, key: str) -> Result[str, str]:
     """A required string field of a manifest or manifest entry."""
     return manifest
         .require(key)
@@ -1225,13 +1243,17 @@ def replace_text(target: Path, text: str) -> Result[None, str]:
     return Ok(None)
 
 
-pub def readmit(builder: str, home: Path, removed: list[str], seed_driver_home: str = "") -> Result[None, str]:
+pub def readmit(
+    builder: str, home: Path, removed: list[str], seed_driver_home: str = "", timings: Path = Path(""), step: str = "",
+) -> Result[None, str]:
     """
     Ask `builder` to re-admit the installation in `home` after this relink rewrote its manifest, and to retire the
     admission records of the compiler files the relink removed, `removed`. An installed generation is otherwise frozen,
     so without this the home keeps selecting the driver it admitted first. For an inherited driver, `seed_driver_home`
-    identifies the admitted installation that can authenticate it.
+    identifies the admitted installation that can authenticate it. The re-admission appends its row, `step`, to
+    `timings`.
     """
+    started = Instant.now()
     mut command = Command.new(builder)
     command.arg("--internal-readmit").env_remove("INCAN_STDLIB")
     selection = driver_selection_environment(home, seed_driver_home)
@@ -1242,7 +1264,7 @@ pub def readmit(builder: str, home: Path, removed: list[str], seed_driver_home: 
     output = command.output().map_err((error) => f"cannot run {builder}: {error.to_string()}")?
     if output.status.success():
         println(RustString.from_utf8_lossy(output.stdout).into_owned().strip())
-        return Ok(None)
+        return record_step(timings, step, started)
     detail = RustString.from_utf8_lossy(output.stderr).into_owned()
     return Err(f"cannot re-admit {home.0} after the relink: {detail}")
 
@@ -1276,20 +1298,3 @@ def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]])
         println("relink: `INCAN_RELINK_TRACE` is no longer needed; every relink prints its phase timings")
     for line in lines:
         println(line)
-
-
-pub def relink_timing_lines(timings: list[tuple[str, float]]) -> list[str]:
-    """One `relink timing PHASE: SECONDS` line for each phase, in order."""
-    return [f"relink timing {name}: {seconds}" for name, seconds in timings]
-
-
-pub def relink_timings(prepared: float, compiled: float, ended: float, installed: bool) -> list[tuple[str, float]]:
-    """
-    A relink's phases from when it began: its setup until compiling, compiling the driver and the tools beside it, and
-    installing them when it installs (`installed`), then its total.
-    """
-    mut timings = [("setup", prepared), ("compilation", compiled - prepared)]
-    if installed:
-        timings.append(("install", ended - compiled))
-    timings.append(("total", ended))
-    return timings

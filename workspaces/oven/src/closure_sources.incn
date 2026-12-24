@@ -107,21 +107,12 @@ pub def locked_source(entry: LockLoaf) -> Result[LockedSource, str]:
     )
 
 
-pub def installed_lock_entry(entry: LockLoaf, installed: Option[LockLoaf]) -> bool:
-    """Compare the complete pre-admitted bootstrap lock row without reclassifying other toolchain inputs."""
-    if let Some(selected) = installed:
-        return selected == entry
-    return false
-
-
-pub def locked_sources(
-    locks: list[ClosureLock], index: SourceIndex, installed: Option[LockLoaf] = None,
-) -> Result[Dict[str, LockedSource], str]:
+pub def locked_sources(locks: list[ClosureLock], index: SourceIndex) -> Result[Dict[str, LockedSource], str]:
     """Refuse conflicting source authority across all locks before creating scratch or writing a result."""
     mut selected: Dict[str, LockedSource] = {}
     for input in locks:
         for entry in input.lock.loaves:
-            if entry.origin in ["root", "path"] or installed_lock_entry(entry, installed):
+            if entry.origin in ["root", "path"]:
                 continue
             if not source_entry(entry):
                 return Err(f"{input.path}: compile-closure cannot reproduce {entry.origin} Loaf {entry.name}")
@@ -159,7 +150,7 @@ pub def stage_issued_manifests(
     for position in range(len(selected)):
         source = selected[position]
         if source.key() in versions:
-            return Err(f"{source.loaf} {source.version}: the bootstrap binds more than one source revision")
+            return Err(f"{source.loaf} {source.version}: the lock binds more than one source revision")
         versions.add(source.key())
         manifest = selected_manifest(index, source, fresh=true)?
         raw = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
@@ -256,7 +247,7 @@ def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = fa
     if fresh:
         yanked = required_flag(line, "yanked")?
         if yanked:
-            return Err(f"{source.loaf} {source.version}: a new bootstrap lock cannot select a yanked source")
+            return Err(f"{source.loaf} {source.version}: a new lock cannot select a yanked source")
     checksum = text(line, "cksum")?
     if checksum != source.checksum:
         return Err(f"{source.loaf} {source.version}: selected index archive differs from the lock")

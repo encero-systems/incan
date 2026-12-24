@@ -11,7 +11,7 @@ from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, Regist
 from registry_declarations import declarations
 from registry_supply import declared_offers, offer_coverage, require_compiled_offers
 from release_support import write_json
-from check_support import io_result, json_result, make_directory, required_items
+from check_support import io_result, json_result, make_directory, read, required_items, write
 from release_git import command_text, require_commit
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
@@ -90,12 +90,20 @@ pub def prepare_seed_registry(
     return Ok(admitted)
 
 
-pub def link_seed_entries(closure: Path, registry: Path) -> Result[None, str]:
-    """Expose the seed's compiled entries beside the candidate's own receipt, even before the receipt is written."""
+pub def link_seed_entries(closure: Path, registry: Path, receipt: bool = false) -> Result[None, str]:
+    """
+    Expose the seed's compiled entries beside the candidate's own receipt, even before the receipt is written.
+
+    A private provider home writes no receipt of its own: it builds against the seed's entries alone, so with `receipt`
+    it holds a copy of the seed's. A library built there names its registry entries by this home's path, and a later
+    build in the same home authenticates them against that receipt instead of setting the library aside.
+    """
     entries = closure.parent().joinpath(REGISTRY_ENTRIES)
     if not entries.is_dir():
         return Ok(None)
     make_directory(registry)?
+    if receipt and closure.is_file():
+        write(registry.joinpath("closure.json"), read(closure)?)?
     link = registry.joinpath(REGISTRY_ENTRIES)
     if link.is_symlink() and io_result(link.resolve())?.0 == io_result(entries.resolve())?.0:
         return Ok(None)

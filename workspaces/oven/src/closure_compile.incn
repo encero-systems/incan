@@ -2,9 +2,8 @@
 
 from std.fs import Path
 from closure_sources import (
-    ClosureLock, LockedSource, SourceIndex, StagedSource, archive_digest, coordinates, installed_lock_entry, locked_source, source_entry,
+    ClosureLock, LockedSource, SourceIndex, StagedSource, archive_digest, coordinates, locked_source, source_entry,
 )
-from closure_installed import BootstrapInstalled, InstalledClosureEdge
 from closure_legacy_selection import legacy_demand
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
@@ -122,7 +121,6 @@ pub model LockedUnit:
     pub binding: Binding
     pub source: StagedSource
     pub edges: list[SelectedEdge]
-    pub installed_edges: list[InstalledClosureEdge] = []
     pub requested: list[str]
 
 
@@ -139,7 +137,6 @@ pub model ActivatedUnit:
     pub binding: Binding
     pub source_root: Path
     pub edges: list[SelectedEdge]
-    pub installed_edges: list[InstalledClosureEdge] = []
     pub facet: LocalFacet
     pub source: StagedSource
     pub reader: ManifestReader
@@ -165,7 +162,6 @@ pub model RealizedUnit:
     pub binding: Binding
     pub source_root: Path
     pub edges: list[RealizedEdge]
-    pub installed_edges: list[InstalledClosureEdge] = []
     pub unit: str
     pub kind: str
     pub crate_name: str
@@ -184,7 +180,7 @@ pub def lock_units(
     mut units: list[LockedUnit] = []
     mut seen: set[str] = set()
     for entry in input.lock.loaves:
-        if not source_entry(entry) or installed_lock_entry(entry, native.borrowed_entry):
+        if not source_entry(entry):
             continue
         source = locked_source(entry)?
         key = source.key()
@@ -200,11 +196,10 @@ pub def lock_units(
             if binding.key() in seen:
                 return Err(f"{entry.name} {entry.version}: duplicate locked binding for {binding.domain} {binding.target}")
             seen.add(binding.key())
-            edges = binding_edges(input.lock, entry, binding, native.borrowed_entry)?
-            installed_edges = locked_installed_edges(entry, native.borrowed_entry)
+            edges = binding_edges(input.lock, entry, binding)?
             units.append(
                 LockedUnit(
-                    binding=binding, source=sources[key], edges=edges, installed_edges=installed_edges,
+                    binding=binding, source=sources[key], edges=edges,
                     requested=legacy_demand(entry, selection, native.configuration.triple, native.installed)?,
                 ),
             )
@@ -236,34 +231,15 @@ def issued_boundary(lock: OvenLock, edge: LockDependency) -> bool:
     return false
 
 
-pub def binding_edges(
-    lock: OvenLock, entry: LockLoaf, binding: Binding, borrowed: Option[LockLoaf],
-) -> Result[list[SelectedEdge], str]:
+pub def binding_edges(lock: OvenLock, entry: LockLoaf, binding: Binding) -> Result[list[SelectedEdge], str]:
     """Find a binding's edges without conflating edges whose lock supplies different parent domains."""
     mut edges: list[SelectedEdge] = []
     if len(entry.features) > 1 and len(entry.dependencies) > 0:
         return Err(f"{entry.name} {entry.version}: lock dependency edges have no unique parent binding")
     for edge in entry.dependencies:
-        if borrowed_dependency(edge, borrowed):
-            continue
         selected = dependency_binding(lock, edge, binding.target)?
         edges.append(SelectedEdge(alias=crate_identifier(edge.key), binding=selected))
     return Ok(edges)
-
-
-def borrowed_dependency(edge: LockDependency, installed: Option[LockLoaf]) -> bool:
-    """Whether a lock edge names the installed Loaf, which the closure borrows instead of compiling."""
-    if let Some(selected) = installed:
-        return edge.loaf == selected.name and edge.version == selected.version and edge.entry == selected.entry
-    return false
-
-
-def locked_installed_edges(entry: LockLoaf, installed: Option[LockLoaf]) -> list[InstalledClosureEdge]:
-    """Retain the verified bootstrap boundary without turning it into an issued source or a new Unit."""
-    return [
-        InstalledClosureEdge(alias=crate_identifier(edge.key), entry=edge.entry)
-        for edge in entry.dependencies if borrowed_dependency(edge, installed)
-    ]
 
 
 pub def dependency_binding(lock: OvenLock, edge: LockDependency, parent_target: str) -> Result[Binding, str]:
@@ -307,7 +283,7 @@ pub def verify_realized_graph(expected: list[LockedUnit], realized: list[Realize
         actual = observed[key]
         if actual.binding != unit.binding or actual.source_root.0 != unit.source.root.0:
             return Err(graph_error(unit.binding, "the realized source, domain, target or features differ"))
-        if unit.installed_edges != actual.installed_edges or not equal_edges(unit.edges, actual.edges, observed):
+        if not equal_edges(unit.edges, actual.edges, observed):
             return Err(graph_error(unit.binding, "the realized dependency edges differ"))
         mut digests = [actual.unit, actual.library.digest]
         if not actual.reused:
@@ -350,8 +326,6 @@ pub model NativeClosureContext:
     pub profile: str
     pub work: Path
     pub installed: RegistryUnits
-    pub borrowed: Option[BootstrapInstalled] = None
-    pub borrowed_entry: Option[LockLoaf] = None
     pub reuse: Dict[str, Dict[str, ReusedRegistryUnit]] = {}
 
 
@@ -469,7 +443,7 @@ def verify_activation(expected: list[LockedUnit], activated: list[ActivatedUnit]
         actual = observed[key]
         if actual.binding != unit.binding or actual.source_root.0 != unit.source.root.0:
             return Err(graph_error(unit.binding, "the activated source, target, domain or features differ"))
-        if unit.installed_edges != actual.installed_edges or not selected_edges_match(unit.edges, actual.edges):
+        if not selected_edges_match(unit.edges, actual.edges):
             return Err(graph_error(unit.binding, "the activated dependency edges differ"))
     if len(observed) != len(expected):
         return Err("resolved dependency graph includes an activated binding absent from the lock")
@@ -585,7 +559,6 @@ def publication_difference(left: RealizedUnit, right: RealizedUnit) -> str:
         ("library", left.library.digest == right.library.digest),
         ("graph", left.graph.digest == right.graph.digest),
         ("portable inputs", left.portable.digest == right.portable.digest),
-        ("installed edges", left.installed_edges == right.installed_edges),
         ("edges", linked_units(left.edges) == linked_units(right.edges)),
     ]
     return ", ".join([name for name, same in checks if not same])

@@ -23,60 +23,67 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
         fixture_file(repo.joinpath(path), path)?
     for selected in [platform, newer]:
         fixture_file(selected.joinpath("loaf.toml"), selected.0)?
+    # The scripts keep their own copies of the shared seed search and the Rust pin, as the checkout does.
     fixture_file(repo.joinpath("scripts/relink_start/relink_seed_search.incn"), "shared search")?
-    link_fixture(repo, "relink_seed_search.incn", "relink_start/relink_seed_search.incn")?
-    link_fixture(repo, "rust_release_pin.incn", "../workspaces/oven/src/rust_release_pin.incn")?
+    fixture_file(repo.joinpath("scripts/relink_seed_search.incn"), "shared search")?
+    fixture_file(repo.joinpath("scripts/rust_release_pin.incn"), "rust pin")?
     git(repo, ["init", "-q"])?
     git(repo, ["add", "."])?
     git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
-    prepare_seed_scripts(repo, project, platform, "")?
-    # The seed reads the modules the scripts link to as files of their own.
-    for name, contents in [
-        ("relink_seed_search.incn", "shared search"),
-        ("rust_release_pin.incn", "workspaces/oven/src/rust_release_pin.incn"),
-    ]:
+    prepare_seed_scripts(repo, project, platform)?
+    # The seed reads the scripts' copies of the shared modules as the files they are, and needs no Oven source.
+    for name, contents in [("relink_seed_search.incn", "shared search"), ("rust_release_pin.incn", "rust pin")]:
         projected = project.joinpath("scripts").joinpath(name)
-        assert not projected.is_symlink(), f"the seed projection kept scripts/{name} as a link"
+        assert not projected.is_symlink(), f"the seed projection holds scripts/{name} as a link"
         assert read(projected)? == contents
+    assert not project.joinpath("workspaces").exists(), "the seed projection carried an Oven source"
+    # The projected source Loaves form one workspace, so the seed builds each from its sources, not a copy it admitted
+    # for an earlier projection.
+    workspace = read(project.joinpath("loaf.toml"))?
+    for member in ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]:
+        assert f"    \"{member}\",\n" in workspace, workspace
     witness = project.joinpath("projection.comic")
     original = read(witness).unwrap_or("")
     marker = project.joinpath("scripts/source-identity")
     target = project.joinpath("scripts/target/reused-unit")
     fixture_file(marker, "existing projection")?
     fixture_file(target, "reusable unit")?
-    prepare_seed_scripts(repo, project, platform, "")?
+    prepare_seed_scripts(repo, project, platform)?
     assert marker.is_file(), "identical input replaced the projected sources"
     assert read(marker)? == "existing projection"
     assert read(witness)? == original
 
     fixture_file(repo.joinpath("scripts/main.incn"), "edited")?
+    fixture_file(repo.joinpath("scripts/rust_release_pin.incn"), "edited pin")?
     fixture_file(repo.joinpath("scripts/new.incn"), "added")?
     io_result(repo.joinpath("scripts/removed.incn").unlink())?
-    prepare_seed_scripts(repo, project, platform, "")?
+    prepare_seed_scripts(repo, project, platform)?
     assert read(project.joinpath("scripts/main.incn"))? == "edited"
+    assert read(project.joinpath("scripts/rust_release_pin.incn"))? == "edited pin"
     assert read(project.joinpath("scripts/new.incn"))? == "added"
     assert not project.joinpath("scripts/removed.incn").exists()
     assert read(target)? == "reusable unit"
     edited = read(witness)?
     assert edited != original
-    prepare_seed_scripts(repo, project, newer, "")?
-    assert io_result(project.joinpath("loaves/platform").resolve())? == io_result(newer.resolve())?
+    prepare_seed_scripts(repo, project, newer)?
+    # The projection builds its own copy of the selected Platform, so no build writes into the installed sources.
+    selected_platform = io_result(project.joinpath("loaves/platform").resolve())?
+    assert read(selected_platform.joinpath("loaf.toml"))? == newer.0
+    assert not selected_platform.0.startswith(io_result(newer.resolve())?.0), selected_platform.0
     assert read(witness)? != edited
     assert read(target)? == "reusable unit"
 
-    # A projection that still links a shared module, as one made before they were copied, is made again.
-    stale = project.joinpath("scripts/rust_release_pin.incn")
-    io_result(stale.unlink())?
-    io_result(stale.symlink_to(Path("../workspaces/oven/src/rust_release_pin.incn")))?
-    prepare_seed_scripts(repo, project, newer, "")?
-    assert not stale.is_symlink(), "an identical request kept a projection that links a shared module"
+    # A projection made before it was a workspace is made again.
+    io_result(project.joinpath("loaf.toml").unlink())?
+    prepare_seed_scripts(repo, project, newer)?
+    assert project.joinpath("loaf.toml").is_file(), "an identical request kept a projection without its workspace"
     return Ok(None)
 
 
 def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[None, str]:
     """
-    Include transitive bindings from the seed and link shipped Platform without staging its Git tree. The bootstrap is
-    the projection's one program, so it links no shared library of the seed's Oven project.
+    Include transitive bindings from the seed and bind the installation's Platform without staging its Git tree. The
+    bootstrap is the projection's one program, so it links no shared library of the seed's Oven project.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
@@ -97,6 +104,9 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     git(repo, ["init", "-q"])?
     git(repo, ["add", "."])?
     git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
+    fixture_file(installed.joinpath("loaf.toml"), "# installed\n")?
+    # Build output an earlier projection wrote into the installation is not copied as a source.
+    fixture_file(installed.joinpath("target/stale"), "build output\n")?
     location = RelinkLocation(repo=repo, home=root, lane=lane, builder=root, helper_home=root)
     project = prepare_bootstrap(location, installed, "HEAD")?
     manifest = read(project.joinpath("loaf.toml"))?
@@ -104,17 +114,18 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     assert manifest.startswith(one_program), manifest
     projected = lane.joinpath("relink-bootstrap/loaves")
     assert read(projected.joinpath("binding/src/lib.rs"))? == "binding source\n"
-    assert read(projected.joinpath("platform/loaf.toml"))? == "# platform\n"
+    assert read(projected.joinpath("platform/loaf.toml"))? == "# installed\n"
     assert not projected.joinpath("unrelated").exists()
 
-    fixture_file(installed.joinpath("loaf.toml"), "# installed\n")?
     fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "live binding\n")?
     fixture_file(repo.joinpath("loaves/helper/loaf.toml"),
         '[dependencies]\nbinding = { path = "../binding" }\nadded = { path = "../new-binding" }\n')?
     fixture_file(repo.joinpath("loaves/new-binding/loaf.toml"), "# new binding\n")?
     _ = prepare_bootstrap(location, installed, "")?
-    assert projected.joinpath("platform").is_symlink()
-    assert read(projected.joinpath("platform/loaf.toml"))? == "# installed\n"
+    platform = io_result(projected.joinpath("platform").resolve())?
+    assert read(platform.joinpath("loaf.toml"))? == "# installed\n"
+    assert not platform.0.startswith(io_result(installed.resolve())?.0), "the bootstrap links the installed Platform"
+    assert not platform.joinpath("target").exists(), "the Platform copy took the installation's build output"
     assert read(projected.joinpath("binding/src/lib.rs"))? == "live binding\n"
     assert read(projected.joinpath("new-binding/loaf.toml"))? == "# new binding\n"
     return Ok(None)
@@ -124,11 +135,6 @@ def fixture_file(path: Path, contents: str) -> Result[None, str]:
     """Create one file in the fixture's Git view or projected output."""
     make_directory(path.parent())?
     return write(path, contents)
-
-
-def link_fixture(repo: Path, name: str, target: str) -> Result[None, str]:
-    """Link one script to a module elsewhere in the fixture, as the checkout links its shared modules."""
-    return io_result(repo.joinpath("scripts").joinpath(name).symlink_to(Path(target)))
 
 
 def git(repo: Path, arguments: list[str]) -> Result[None, str]:

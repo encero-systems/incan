@@ -4,7 +4,7 @@ from rust::std::os::unix::fs import symlink
 from std.fs import Path
 from files import make_directory, read, write
 from scratch import scratch_directory
-from toolchain_archive import shipped_manifests
+from toolchain_archive import shipped_manifests, stage_installed_source
 from pub::incan_platform.error_text import io_result
 
 
@@ -60,3 +60,21 @@ def manifests(directory: Path, root: Path) -> Result[list[str], str]:
         else:
             found.append(entry.0[len(root.0) + 1:])
     return Ok(sorted(found))
+
+
+pub def test_a_pack_ships_the_record_of_the_commit_its_installation_was_built_from() -> Result[None, str]:
+    """
+    The record a relink or release writes beside the manifest travels in the archive, byte for byte, and an
+    installation without one ships none.
+    """
+    scratch = scratch_directory()?
+    toolchain = scratch.path().joinpath("toolchain")
+    stage = scratch.path().joinpath("stage")
+    make_directory(toolchain)?
+    make_directory(stage)?
+    stage_installed_source(toolchain, stage)?
+    assert not stage.joinpath("installed-source.comic").exists(), "a pack invented a source record"
+    write(toolchain.joinpath("installed-source.comic"), "a typed record")?
+    stage_installed_source(toolchain, stage)?
+    assert read(stage.joinpath("installed-source.comic"))? == "a typed record"
+    return Ok(None)

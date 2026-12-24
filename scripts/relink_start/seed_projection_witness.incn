@@ -10,23 +10,20 @@ const WITNESS_TYPE: str = "incan.SeedProjection"
 
 
 pub model ProjectionWitness:
-    """Committed object names, live content, and the selected shipped or legacy Platform."""
+    """Committed object names, live content, and the projection's copy of the installed Platform."""
 
     pub scripts: str
     pub loaf_names: str
     pub registry_contract: str
-    pub rust_pin: str
     pub live: str
     pub shipped_platform: str
-    pub legacy_platform_tree: str
 
     pub def canonical(self) -> Result[bytes, str]:
         """Print the canonical typed witness for exact comparison with the last completed projection."""
         entries = [
             ("scripts", self.scripts), ("loaf_names", self.loaf_names),
-            ("registry_contract", self.registry_contract), ("rust_pin", self.rust_pin),
+            ("registry_contract", self.registry_contract),
             ("live", self.live), ("shipped_platform", self.shipped_platform),
-            ("legacy_platform_tree", self.legacy_platform_tree),
         ]
         mut budget = crumb_result(Budget.create(bytes=1048576, elements=65536, depth=16))?
         mut fields: list[FieldShape] = []

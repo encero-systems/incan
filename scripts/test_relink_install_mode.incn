@@ -1,0 +1,14 @@
+"""`INCAN_DRIVER_INSTALL` names one of three relink forms, and nothing else."""
+
+from relink_install_mode import DriverInstall, driver_install_form
+
+
+def test_each_relink_form_has_one_name_and_another_value_is_refused() -> Result[None, str]:
+    """`1` installs, `0` builds the driver only, `oven` adds this tree's Oven; a typo is not read as an install."""
+    assert driver_install_form("1")? == DriverInstall.Home
+    assert driver_install_form("0")? == DriverInstall.DriverOnly
+    assert driver_install_form("oven")? == DriverInstall.Oven
+    match driver_install_form("Oven"):
+        Ok(_) => assert false, "an unknown form was read as a relink form"
+        Err(reason) => assert "names no relink form" in reason and "oven builds the driver" in reason, reason
+    return Ok(None)

@@ -160,7 +160,7 @@ pub def release_registry_reuse(
                     features=sorted(features.enabled),
                 )
                 demands[binding.key()] = SourceDemand(
-                    binding=binding, edges=binding_edges(lock, entry, binding, None)?,
+                    binding=binding, edges=binding_edges(lock, entry, binding)?,
                 )
     mut by_entry: Dict[str, RegistryUnit] = {}
     mut by_coordinate: Dict[str, list[str]] = {}

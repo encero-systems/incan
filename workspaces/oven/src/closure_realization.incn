@@ -2,13 +2,11 @@
 
 from std.fs import Path
 from closure_compile import Binding, PreparedUnit, RealizedEdge, RealizedUnit, SelectedEdge
-from closure_installed import BootstrapInstalled, InstalledClosureEdge
 from closure_products import NativeProducts, borrowed_products, native_products
 from registry_units import ReusedRegistryUnit
 from rust_build import BuiltUnit
 from target_link import shipped_host_units
 from toolchain_types import NativeCrate
-from unit_publication import publication
 
 
 pub model CompiledRustFacet:
@@ -29,7 +27,7 @@ model ObservedProduct:
 
 pub def realize_compiled_units(
     prepared: list[PreparedUnit], compiled: Dict[str, CompiledRustFacet], store: Path, rustc: str,
-    identify: Callable[(str, str) -> Result[Tuple[str, str], str]], installed: Option[BootstrapInstalled],
+    identify: Callable[(str, str) -> Result[Tuple[str, str], str]],
 ) -> Result[list[RealizedUnit], str]:
     """Keep actual compiler-observed externs separate from the lock's independent graph comparison."""
     if len(prepared) != len(compiled):
@@ -42,12 +40,12 @@ pub def realize_compiled_units(
         actual = compiled[active.facet.key()]
         artifacts = products[actual.library.artifact].products
         reused: Option[ReusedRegistryUnit] = request.reused
-        edges, installed_edges = match reused:
-            Some(prior) => reused_edges(active.edges, prior)
-            None => linked_edges(active.source_root, actual.externs, products, installed, shipped)?
+        edges = match reused:
+            Some(prior) => [RealizedEdge(selected=edge, unit=prior.edges[edge.alias]) for edge in active.edges]
+            None => linked_edges(active.source_root, actual.externs, products, shipped)?
         observed.append(
             RealizedUnit(
-                binding=active.binding, source_root=active.source_root, edges=edges, installed_edges=installed_edges, unit=artifacts.unit,
+                binding=active.binding, source_root=active.source_root, edges=edges, unit=artifacts.unit,
                 kind=actual.kind, crate_name=artifacts.crate_name, metadata_name=artifacts.metadata_name,
                 crate_hash=artifacts.crate_hash,
                 library=artifacts.library, graph=artifacts.graph, portable=artifacts.portable,
@@ -55,15 +53,6 @@ pub def realize_compiled_units(
             ),
         )
     return Ok(observed)
-
-
-def reused_edges(
-    requested: list[SelectedEdge], prior: ReusedRegistryUnit,
-) -> Tuple[list[RealizedEdge], list[InstalledClosureEdge]]:
-    """Project the inherited library's matched child entries into the ordinary observed graph."""
-    linked = [RealizedEdge(selected=edge, unit=prior.edges[edge.alias]) for edge in requested]
-    installed: list[InstalledClosureEdge] = []
-    return (linked, installed)
 
 
 def produced_libraries(
@@ -90,16 +79,14 @@ def produced_libraries(
 
 
 def linked_edges(
-    parent: Path, externs: list[NativeCrate], actual: Dict[str, ObservedProduct], installed: Option[BootstrapInstalled],
-    shipped: list[str],
-) -> Result[Tuple[list[RealizedEdge], list[InstalledClosureEdge]], str]:
+    parent: Path, externs: list[NativeCrate], actual: Dict[str, ObservedProduct], shipped: list[str],
+) -> Result[list[RealizedEdge], str]:
     """
     Bind each actual extern alias to its actual authenticated child Unit, with no name or lock fallback. In a cross
     build, the target's build of a procedural macro beside its host build names the same edge, which the closure
     records once, to the unit it compiled; the target's installation binds that edge to the shipped build.
     """
     mut links: list[RealizedEdge] = []
-    mut installed_links: list[InstalledClosureEdge] = []
     mut aliases: set[str] = set()
     for binding in externs:
         if binding.path in shipped:
@@ -108,28 +95,11 @@ def linked_edges(
             return Err(f"{parent.0}: the compiler selected unknown native dependency `{binding.name}` at {binding.path}")
         aliases.add(binding.name)
         if binding.path not in actual:
-            installed_links.append(linked_installed_edge(parent, binding, installed)?)
-            continue
+            return Err(f"{parent.0}: the compiler selected unknown native dependency `{binding.name}` at {binding.path}")
         reached = actual[binding.path]
         if binding.identity != "" and binding.identity != reached.products.unit:
             return Err(f"{parent.0}: the compiler's recorded identity for `{binding.name}` disagrees with its selected payload")
         links.append(
             RealizedEdge(selected=SelectedEdge(alias=binding.name, binding=reached.binding), unit=reached.products.unit),
         )
-    return Ok((links, installed_links))
-
-
-def linked_installed_edge(
-    parent: Path, actual: NativeCrate, installed: Option[BootstrapInstalled],
-) -> Result[InstalledClosureEdge, str]:
-    """Export the old registry entry actually named on the invocation, never the transport row's native Unit field."""
-    if let Some(boundary) = installed:
-        entry, payload = publication(Path(actual.path))?
-        pin = boundary.pin
-        if entry != pin.entry or payload != pin.payload_sha256 or actual.identity not in ["", entry]:
-            return Err(
-                f"{parent.0}: compiler binding `{actual.name}` names {entry} with payload {payload}, "
-                + f"expected {pin.entry} with payload {pin.payload_sha256}",
-            )
-        return Ok(InstalledClosureEdge(alias=actual.name, entry=entry))
-    return Err(f"{parent.0}: the compiler selected unknown native dependency `{actual.name}` at {actual.path}")
+    return Ok(links)

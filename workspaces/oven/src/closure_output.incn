@@ -5,7 +5,6 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.path_components import names_no_entry
-from closure_installed import verify_bootstrap_payload
 from closure_compile import (
     CLOSURE_DOCUMENT, ClosureInputs, ClosureProducer, CompletedClosure, DemandResult, FactContext, ProductFile, RealizedUnit,
     HOST_UNIT_PROFILE, NativeClosureContext, complete_closure,
@@ -43,15 +42,13 @@ model FactRefusal:
 
 pub def publish_closure_result(
     inputs: ClosureInputs, staged: Dict[str, StagedSource], producer: ClosureProducer, toolchain: ClosureToolchain,
-    native: NativeClosureContext, require_complete: bool,
+    native: NativeClosureContext,
 ) -> Result[str, str]:
     """Validate all graph and policy results, then atomically place a verified build beside its private staging parent."""
     if toolchain.rustc == "" or toolchain.target == "" or toolchain.compiler == "":
         return Err("compile-closure has no admitted installed compiler binding")
     context = FactContext(toolchain=toolchain.rustc, profile=inputs.options.profile)
     completed = complete_closure(inputs, staged, producer, context, native)?
-    if require_complete:
-        require_complete_generation(completed)?
     refused = refused_rows(completed)
     requested = io_result(Path(inputs.options.out).absolute())?
     name = requested.name()
@@ -67,30 +64,10 @@ pub def publish_closure_result(
     private = scratch.path().joinpath("result")
     make_directory(private)?
     write_result(private, inputs.options.profile, toolchain, completed, refused)?
-    if let Some(boundary) = native.borrowed:
-        verify_bootstrap_payload(boundary)?
     require_absent(output)?
     place(private, output)?
     _ = held
     return Ok(f"compiled {len(completed.units)} units into {inputs.options.out}; refused {len(refused)}")
-
-
-def require_complete_generation(result: CompletedClosure) -> Result[None, str]:
-    """A release bootstrap may publish only the complete observed, no-refusal compiled generation."""
-    if len(result.locks) != 1:
-        return Err("the staged release requires one complete source lock")
-    lock = result.locks[0]
-    mut entries: set[str] = set()
-    for demand in lock.demands:
-        match demand.result:
-            DemandResult.Compiled(unit) => entries.add(unit)
-            DemandResult.Refused(reason) => return Err(f"the selected release source Unit was refused: {reason}")
-    if len(entries) == 0 or len(entries) != len(lock.demands) or len(entries) != len(result.units):
-        return Err("the selected release lock and compiled producer generation disagree")
-    for result_unit in result.units:
-        if result_unit.unit not in entries:
-            return Err("the compiled release generation contains an unselected producer")
-    return Ok(None)
 
 
 def require_absent(path: Path) -> Result[None, str]:
@@ -198,8 +175,7 @@ def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) ->
         fields[key] = JsonValue.string(value)
     fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in unit.binding.features])
     fields["dependencies"] = JsonValue.array(
-        [JsonValue.object({"entry": JsonValue.string(edge.unit)}) for edge in unit.edges]
-        + [JsonValue.object({"entry": JsonValue.string(edge.entry)}) for edge in unit.installed_edges],
+        [JsonValue.object({"entry": JsonValue.string(edge.unit)}) for edge in unit.edges],
     )
     return JsonValue.object(fields)
 

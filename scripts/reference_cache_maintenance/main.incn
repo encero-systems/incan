@@ -4,7 +4,7 @@ from rust::std::env import args
 from rust::std::io import Write, stderr
 from rust::std::process import exit
 from std.fs import Path
-from storage import prune_censuses
+from pub::incan_reference_cache_storage.storage import prune_censuses
 
 
 def main() -> None:

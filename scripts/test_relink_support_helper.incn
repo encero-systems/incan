@@ -33,7 +33,8 @@ mkdir -p target/incan/release/bin
 
 def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[None, str]:
     """Bind the candidate source and admitted home to the helper's real build entry point."""
-    require_shared_seed_source(repository_from_working_directory()?)?
+    copies = check_launcher_sources(repository_from_working_directory()?)?
+    assert copies == [], "the launcher's copies must equal their originals"
     scratch = io_result(TemporaryDirectory.try_new())?
     root = scratch.path()
     repo = root.joinpath("candidate-source")
@@ -163,14 +164,6 @@ def build_both(root: Path, naming: str) -> Result[list[str], str]:
     return Ok(read(root.joinpath("requests"))?.strip().split("\n"))
 
 
-def require_shared_seed_source(repository: Path) -> Result[None, str]:
-    """The embedded release and standalone launcher resolve one authored selection module."""
-    release = repository.joinpath("scripts/relink_seed_search.incn")
-    launcher = repository.joinpath("scripts/relink_start/relink_seed_search.incn")
-    assert io_result(release.resolve())? == io_result(launcher.resolve())?
-    return Ok(None)
-
-
 def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, str]:
     """
     1. Edit the platform source in a projection of the checkout, keeping the installed provider unchanged.
@@ -181,8 +174,8 @@ def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, 
     scratch = io_result(TemporaryDirectory.try_new())?
     lane = scratch.path()
     repository = repository_from_working_directory()?
-    require_shared_seed_source(repository)?
-    assert check_launcher_sources(repository)? == [], "the launcher must link the sources it shares"
+    # The embedded release and the standalone launcher compile one selection: each copy equals its original.
+    assert check_launcher_sources(repository)? == [], "the launcher's copies must equal their originals"
     source = lane.joinpath("incan")
     make_directory(source)?
     archive = lane.joinpath("source.tar")
@@ -203,7 +196,8 @@ def test_stock_relink_starts_with_an_edited_platform_provider() -> Result[None, 
     command.env("DEV8_LANE", lane.0).env("SELFBUILD_HOME", home.0).env("SELFBUILD_HELPER_HOME", home.0)
     command.env("SELFBUILD_OVEN", oven.0).env("INCAN_RELINK_LOG", blocker.joinpath("driver.log").0)
     command.env_remove("SELFBUILD_SEED_SOURCE").env_remove("INCAN_DRIVER_INSTALL")
-    command.args(["run", "scripts/relink_driver.incn", "--profile", "release", "--", "--release", "--standard"])
+    command.args(["run", "scripts/relink_start/relink_driver.incn", "--profile", "release"])
+    command.args(["--", "--release", "--standard"])
     output = command.output().map_err((error) => f"cannot start the stock relink: {error}")?
 
     # 3. The script's native provider selection and its compilation both succeeded before this deliberate refusal.
