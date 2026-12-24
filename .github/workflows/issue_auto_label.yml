@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   triage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Centralized mapping so we don't duplicate it across the PR and Issue scripts.
       # NOTE: This must stay in sync with the exact option strings in `.github/ISSUE_TEMPLATE/*.yml`

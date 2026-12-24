@@ -1,0 +1,144 @@
+"""Verify that a deadline command is held to the timeout contract its callers use, whoever made it."""
+
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result
+from check_test_support import write
+from host_tools import executable_on_path, require_timeout_contract
+from release_script_prerequisites import PrerequisiteCheck
+
+# A deadline command in plain shell: `--kill-after=GRACE LIMIT COMMAND...`. A watcher sends TERM at the limit and KILL
+# after the grace, polling every tenth of a second so that it ends with the command. The capitalized words are the
+# parts a broken stand-in replaces.
+const STAND_IN: str = """#!/bin/sh
+case "$1" in
+    --kill-after=*) grace="${1#--kill-after=}"; shift ;;
+    *) echo "expected --kill-after=GRACE" >&2; exit 125 ;;
+esac
+limit="$1"; shift
+marker="MARKER"
+rm -f "$marker"
+"$@" &
+child=$!
+(
+    ticks=0
+    while kill -0 "$child" 2>/dev/null; do
+        if [ "$ticks" -eq $((limit * 10)) ]; then : > "$marker"; kill -TERM "$child" 2>/dev/null; fi
+        if [ "$ticks" -eq $(((limit + grace) * 10)) ]; then KILL_STEP; fi
+        ticks=$((ticks + 1))
+        sleep 0.1
+    done
+) &
+watcher=$!
+wait "$child"
+status=$?
+wait "$watcher"
+if [ -e "$marker" ]; then
+    rm -f "$marker"
+    if [ "$status" -eq 137 ]; then exit 137; fi
+    exit EXPIRED_STATUS
+fi
+exit OWN_STATUS
+"""
+
+const REFUSES_FLAG: str = """#!/bin/sh
+echo "unrecognized option '$1'" >&2
+exit 125
+"""
+
+
+def stand_in(root: Path, name: str, own_status: str, expired_status: str, kill_step: str) -> Result[str, str]:
+    """Write one executable stand-in deadline command under `root`, its broken parts as given."""
+    text = (
+        STAND_IN.replace("MARKER", root.joinpath(f"{name}.expired").0).replace("OWN_STATUS", own_status)
+        .replace("EXPIRED_STATUS", expired_status).replace("KILL_STEP", kill_step)
+    )
+    return executable(root, name, text)
+
+
+def meeting(root: Path, name: str) -> Result[str, str]:
+    """A stand-in that keeps every clause of the contract."""
+    return stand_in(root, name, "\"$status\"", "124", "kill -KILL \"$child\" 2>/dev/null")
+
+
+def executable(root: Path, name: str, text: str) -> Result[str, str]:
+    """Write `text` as an executable file `root/bin/name` and return its path."""
+    write(root, f"bin/{name}", text)?
+    path = root.joinpath(f"bin/{name}").0
+    set_permissions(path, Permissions.from_mode(493)).map_err((error) => f"{path}: {error}")?
+    return Ok(path)
+
+
+def refused(timeout: str, clause: str) -> Result[None, str]:
+    """Require the probe to refuse `timeout` with a message that names `clause`."""
+    match require_timeout_contract(timeout):
+        Ok(_) => return Err(f"{timeout} was accepted, expected a refusal naming: {clause}")
+        Err(message) =>
+            assert clause in message, f"the refusal does not name the clause `{clause}`: {message}"
+            assert message.startswith(f"{timeout} must meet the timeout contract"), message
+    return Ok(None)
+
+
+def test_a_deadline_command_that_meets_the_contract_is_accepted_under_any_name() -> Result[None, str]:
+    """A stand-in that is not GNU's and is not called `timeout` passes when it does what the callers need."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    deadline = meeting(temporary.path(), "deadline")?
+    assert require_timeout_contract(deadline)? == deadline
+    return Ok(None)
+
+
+def test_the_gate_s_prerequisite_accepts_a_timeout_that_meets_the_contract() -> Result[None, str]:
+    """The inventory's `timeout-contract` resolves `timeout` on the gate's search path and probes what it does."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    timeout = meeting(root, "timeout")?
+    check = PrerequisiteCheck(root=root, oven=root.joinpath("bin/oven"), search=root.joinpath("bin").0)
+    assert check.require("timeout-contract")? == timeout
+    return Ok(None)
+
+
+def test_a_deadline_command_that_refuses_kill_after_is_refused() -> Result[None, str]:
+    """A tool without `--kill-after` cannot bound a compiler that ignores TERM."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    timeout = executable(temporary.path(), "timeout", REFUSES_FLAG)?
+    return refused(timeout, "accepts --kill-after=SECONDS and runs the command")
+
+
+def test_a_deadline_command_that_replaces_the_command_s_status_is_refused() -> Result[None, str]:
+    """The examples receipt records the compiler's own status, so a tool that reports its own instead is refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    timeout = stand_in(temporary.path(), "timeout", "0", "124", "kill -KILL \"$child\" 2>/dev/null")?
+    return refused(timeout, "returns the command's own exit status")
+
+
+def test_a_deadline_command_with_another_expiry_status_is_refused() -> Result[None, str]:
+    """An expired run must end with the documented status 124, which tells a deadline from a compiler failure."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    timeout = stand_in(temporary.path(), "timeout", "\"$status\"", "1", "kill -KILL \"$child\" 2>/dev/null")?
+    return refused(timeout, "ends a command that outlives its limit")
+
+
+def test_a_deadline_command_that_never_kills_is_refused() -> Result[None, str]:
+    """A command that ignores TERM must still be ended once the grace has passed."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    timeout = stand_in(temporary.path(), "timeout", "\"$status\"", "124", ":")?
+    return refused(timeout, "kills a command that ignores the first signal")
+
+
+def test_the_search_path_finds_the_first_executable_and_skips_others() -> Result[None, str]:
+    """A plain file of that name is passed over, an absolute path is taken as it is, and a missing name is refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    write(root, "plain/tool", "not executable\n")?
+    found = executable(root, "tool", "#!/bin/sh\n")?
+    plain = root.joinpath("plain").0
+    bin = root.joinpath("bin").0
+    search = f"{plain}::{bin}"
+    assert executable_on_path("tool", search)? == found
+    assert executable_on_path(found, "")? == found
+    match executable_on_path("absent", search):
+        Ok(path) => return Err(f"a missing tool resolved to {path}")
+        Err(message) => assert message == "absent must be executable", message
+    return Ok(None)

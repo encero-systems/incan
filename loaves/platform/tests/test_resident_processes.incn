@@ -1,0 +1,29 @@
+"""The resident census reads each process's command the way the host's `ps -o command=` reports it."""
+
+from rust::std::process import id
+from rust::std::string import String as RustString
+from loaf.resident_processes import linux_process_row, process_rows
+
+
+pub def test_a_proc_entry_gives_its_arguments_joined_by_spaces() -> Result[None, str]:
+    """The NUL-separated arguments become one command; a zombie, a dead entry and a kernel thread have no row."""
+    stat = "4242 (odd (name) here) S 17 4200 4200 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0 98765 1000 100\n"
+    nul = str(RustString.from_utf8(b"\x00").map_err((error) => error.to_string())?)
+    arguments = nul.join(["/bin/incan", "--internal-engine", "/home/b c", ""])
+    match linux_process_row("4242", stat, arguments):
+        Some(row) =>
+            assert row.pid == "4242" and row.command == "/bin/incan --internal-engine /home/b c", row.command
+        None => assert false, "a live entry with arguments has no row"
+    assert linux_process_row("4242", stat.replace(") S ", ") Z "), arguments) is None
+    assert linux_process_row("4242", stat.replace(") S ", ") X "), arguments) is None
+    assert linux_process_row("2", "2 (kthreadd) S 0 0 0 0 -1 0", "") is None
+    assert linux_process_row("7", "7 (cut", arguments) is None
+    return Ok(None)
+
+
+pub def test_the_census_names_this_process() -> Result[None, str]:
+    """Every host's census holds this live process with its command."""
+    pid = str(int(id()))
+    rows = [row for row in process_rows()? if row.pid == pid]
+    assert len(rows) == 1 and rows[0].command != "", f"the census gave {len(rows)} rows for this process"
+    return Ok(None)
