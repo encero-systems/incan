@@ -12,6 +12,9 @@ use tempfile::NamedTempFile;
 /// The new file is in place under its own name, but the original already has another one.
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
 
+/// The Administrators group, which owns what a program started as administrator creates.
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     /// Exchange a file for another one in the same volume and keep the first under a third name; 0 on failure.
@@ -37,12 +40,7 @@ pub(super) fn publish(
     path: &Path,
     still_current: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if owner(staged.path())? != owner(path)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cannot format a source file that belongs to another owner",
-        ));
-    }
+    require_same_owner(staged.path(), path)?;
     staged
         .as_file()
         .set_times(FileTimes::new().set_accessed(original.accessed()?))?;
@@ -81,6 +79,26 @@ pub(super) fn publish(
     })
 }
 
+/// Refuse a source that belongs to another owner than the staged file, and say whose it is and what to do about it.
+fn require_same_owner(staged: &Path, path: &Path) -> io::Result<()> {
+    let found = owner(path)?;
+    if owner(staged)? == found {
+        return Ok(());
+    }
+    let (whose, remedy) = if found == ADMINISTRATORS {
+        (
+            "the Administrators group".to_owned(),
+            "take ownership of the file, or format it from a terminal started as administrator",
+        )
+    } else {
+        (format!("another account ({found})"), "take ownership of the file")
+    };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("the file belongs to {whose}, and formatting would change its owner; {remedy}"),
+    ))
+}
+
 /// The owner of a path, which must be Unicode.
 fn owner(path: &Path) -> io::Result<String> {
     path_owner(
@@ -97,6 +115,7 @@ fn wide(path: &Path) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::super::AuthoredSource;
+    use super::{owner, require_same_owner};
     use std::fs;
     use std::os::windows::fs::MetadataExt;
     use std::process::Command;
@@ -111,6 +130,22 @@ mod tests {
         let output = Command::new("icacls").arg(path).output()?;
         let text = String::from_utf8_lossy(&output.stdout).replace(&*path.to_string_lossy(), "");
         Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    /// A file that Windows itself owns is refused, with its owner and a way out in the message.
+    #[test]
+    fn a_file_of_another_owner_is_refused_by_name() -> Result<(), Box<dyn std::error::Error>> {
+        let own = tempfile::NamedTempFile::new()?;
+        require_same_owner(own.path(), own.path())?;
+        let system = std::path::Path::new(&std::env::var("SystemRoot")?).join("System32\\kernel32.dll");
+        let refused = require_same_owner(own.path(), &system)
+            .err()
+            .ok_or("the owner was not checked")?;
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        let message = refused.to_string();
+        assert!(message.contains(&owner(&system)?), "{message}");
+        assert!(message.contains("take ownership"), "{message}");
+        Ok(())
     }
 
     /// Everything but the contents survives, nothing else is left in the folder, and a changed, shared or read-only
