@@ -2,20 +2,24 @@
 
 use super::{BodyIrModule, CanonicalSymbolId, CompilerNodeId, GraphBodyOutput, ParsedModule, Path};
 use crate::frontend::CompilationAnalysis;
+use incan_frontend::loaf_index::LoafIndex;
 use incan_semantics_core::SemanticSourceTargetKind;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 impl GraphBodyOutput {
     /// Carry checker-qualified member names only for modules defining generic methods.
     ///
     /// Board 3.1 uses this private adapter until lowering can consume the checked interface directly.
-    /// A restored module uses the interface from the same admission that supplied its Body IR.
+    /// A restored module uses the interface from the same admission that supplied its Body IR, restored against the
+    /// session's `loaves`, which resolve the package declarations a stored namespace names by path.
     pub(in crate::frontend) fn selected_generic_members(
         &self,
         modules: &[ParsedModule],
         bodies: &[BodyIrModule],
         analysis: &CompilationAnalysis,
         witnessed: &[(CompilerNodeId, String)],
+        loaves: &Arc<LoafIndex>,
     ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
         if !self.enabled() {
             return Ok(BTreeMap::new());
@@ -55,7 +59,7 @@ impl GraphBodyOutput {
             let names = if let Some(names) = fresh.get(source) {
                 *names
             } else if let Some(interface) = analysis.lowering_namespace_interface(source) {
-                restored = interface.lowering_member_owners()?;
+                restored = interface.lowering_member_owners(loaves)?;
                 &restored
             } else {
                 continue;

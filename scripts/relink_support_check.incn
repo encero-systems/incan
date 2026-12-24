@@ -31,11 +31,11 @@ from relink import (
     manifest_text,
     read_manifest,
     seed_candidate_toolchain,
-    seed_standard_context,
     standard_context,
     withdraw_seed_providers,
 )
 from release_support import installed_toolchain
+from relink_seed_standard import seed_standard_context
 
 # The option that selects this form, followed by the Loaves whose Rust tests run.
 pub const SUPPORT_OPTION: str = "--support"

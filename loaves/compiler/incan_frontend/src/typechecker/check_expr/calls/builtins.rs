@@ -449,7 +449,11 @@ impl TypeChecker {
             while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = input {
                 input = inner;
             }
-            if !matches!(input, ResolvedType::Str | ResolvedType::FrozenStr) {
+            // An argument that failed to check has its error already, as the numeric builtins leave it.
+            if !matches!(
+                input,
+                ResolvedType::Str | ResolvedType::FrozenStr | ResolvedType::Unknown
+            ) {
                 self.errors.push(
                     errors::type_mismatch("str", &self.diagnostic_type(actual), Self::call_arg_expr(argument).span)
                         .with_hint("Pass a string path and, for write_file, string contents."),
@@ -1104,41 +1108,37 @@ mod tests {
     use crate::symbols::ResolvedType;
     use crate::typechecker::helpers::{dict_ty, list_ty, set_ty};
 
-    /// Builtin inputs outside the language are refused before lowering, with a concrete alternative at each call.
+    /// Builtin inputs outside the language are refused before lowering, each with its own refusal or alternative.
     #[test]
     fn builtin_inputs_are_checked_before_lowering() -> Result<(), Box<dyn std::error::Error>> {
-        for expression in [
-            "len(() => 1)",
-            "len(None)",
-            "len(Some(1))",
-            "sum(values=[1])",
-            "sum([\"x\"])",
-            "sum([[1]])",
-            "int([1])",
-            "float([1])",
-            "range(1.5)",
-            "range(\"3\")",
-            "range(true)",
-            "str(1, 2)",
-            "1.0.sin(1)",
-            "1.0.powi(1.0)",
-            "read_file()",
-            "read_file([1])",
-            "write_file(1, \"text\")",
-            "write_file(\"path\")",
-            "int(*(1,))",
-            "print(*(1,))",
+        const POSITIONAL: &str = "accepts positional arguments only";
+        for (expression, expected) in [
+            ("len(() => 1)", "Pass text or a collection to len"),
+            ("len(None)", "Pass text or a collection to len"),
+            ("len(Some(1))", "Pass text or a collection to len"),
+            ("sum(values=[1])", POSITIONAL),
+            ("sum([\"x\"])", "sum adds int, float"),
+            ("sum([[1]])", "sum adds int, float"),
+            ("int([1])", "Pass a number, a bool or numeric text to int(...)"),
+            ("float([1])", "Pass a number, a bool or numeric text to float(...)"),
+            ("range(1.5)", "a float bound is not part of range"),
+            ("range(\"3\")", "Pass int bounds to range(...)"),
+            ("range(true)", "Write int(flag)"),
+            ("str(1, 2)", "Write str() or str(value)."),
+            ("1.0.sin(1)", "sin"),
+            ("1.0.powi(1.0)", "powi"),
+            ("read_file()", "Write read_file(path)."),
+            ("read_file([1])", "Pass a string path"),
+            ("write_file(1, \"text\")", "Pass a string path"),
+            ("write_file(\"path\")", "Write write_file(path, text)."),
+            ("int(*(1,))", POSITIONAL),
+            ("print(*(1,))", POSITIONAL),
         ] {
-            let source = format!("def observe() -> None:\n    value = {expression}\n");
-            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
-            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-            let errors = TypeChecker::new()
-                .check_test_program(&program)
-                .err()
-                .ok_or_else(|| format!("unchecked builtin input accepted: {expression}"))?;
+            let errors = refused(expression)?;
             assert!(
-                errors.iter().any(|error| !error.hints().is_empty()),
-                "{expression}: {errors:?}"
+                errors.iter().any(|error| error.message.contains(expected)
+                    || error.hints().iter().any(|hint| hint.contains(expected))),
+                "{expression}: expected `{expected}` in {errors:?}"
             );
         }
         for expression in [
@@ -1161,6 +1161,29 @@ mod tests {
             TypeChecker::new()
                 .check_test_program(&program)
                 .map_err(|errors| format!("{expression}: {errors:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// The errors that refuse `value = {expression}` in a function.
+    fn refused(expression: &str) -> Result<Vec<crate::diagnostics::CompileError>, Box<dyn std::error::Error>> {
+        let source = format!("def observe() -> None:\n    value = {expression}\n");
+        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        Ok(TypeChecker::new()
+            .check_test_program(&program)
+            .err()
+            .ok_or_else(|| format!("unchecked builtin input accepted: {expression}"))?)
+    }
+
+    /// A file builtin's argument that already failed to check gets no second "expected str" error, as the numeric
+    /// builtins give none.
+    #[test]
+    fn a_file_builtin_adds_no_error_to_an_argument_that_failed() -> Result<(), Box<dyn std::error::Error>> {
+        for expression in ["read_file(missing)", "write_file(\"path\", missing)"] {
+            let errors = refused(expression)?;
+            assert_eq!(errors.len(), 1, "{expression}: {errors:?}");
+            assert!(!errors[0].message.contains("str"), "{expression}: {errors:?}");
         }
         Ok(())
     }

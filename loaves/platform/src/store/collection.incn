@@ -45,7 +45,7 @@ from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_b
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
 from loaf.store.release_readers import exact_reader_path
-from loaf.store.relocated_frames import fragment_path, frame_key
+from loaf.store.relocated_frames import fragment_path, frame_key, segment_path
 from loaf.store.retention_roots import RetainedRoot, selected_root
 from loaf.store.segment_data import DIRECTORY_ROW_BYTES
 from loaf.store.view_layers import layer_parent
@@ -741,7 +741,7 @@ def mark_index_pages(
                         if view.root.managed_layouts and not location.tombstone:
                             if let Some(target) = selected_root(entry.key)?:
                                 queue_root(marked, target, roots)?
-                        original = view.root.joinpath(f"segments/{location.segment}.seg")
+                        original = segment_path(view.root, location.segment)
                         if view.root.managed_layouts and not location.is_shared():
                             independent = fragment_path(view.root, frame_key(location))
                             if independent.is_file():

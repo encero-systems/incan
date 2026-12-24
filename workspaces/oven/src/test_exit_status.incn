@@ -1,11 +1,16 @@
 """A waited child's exit status: its own code, or the shell's status and a line that names the signal that ended it."""
 
 from rust::std::process import Command
+from std.testing import platform, skipif
 from pub::incan_platform.children import signal_name
 from exit_status import settled_status
 from surfaces import invoked
 
+# Windows has no signals: a child that it ends, or that crashes, exits with a code, negative for a crash.
+const WINDOWS_ENDS: str = "Windows has no signals: a child ends with an exit code"
 
+
+@skipif(platform() == "windows", WINDOWS_ENDS)
 pub def test_a_signaled_child_reports_the_shell_status_and_names_the_signal() -> Result[None, str]:
     """`SIGTERM` gives status 143 and the line that names it under the surface run; `SIGKILL` gives 137."""
     terminated = Command.new("/bin/sh").args(["-c", "kill -TERM $$"]).status().map_err((error) => str(error))?
@@ -29,6 +34,7 @@ pub def test_an_exited_child_keeps_its_own_status_without_a_line() -> Result[Non
     return Ok(None)
 
 
+@skipif(platform() == "windows", WINDOWS_ENDS)
 pub def test_signal_names_follow_the_host() -> Result[None, str]:
     """The names come from the host's own numbering; a number it does not name has none."""
     assert signal_name(11) == Some("SIGSEGV")

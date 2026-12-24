@@ -1,14 +1,16 @@
-//! Walk a set or a dictionary that its loop leaves unchanged through one native iterator, which lends each item in
-//! place.
+//! Walk a set or a dictionary through one native iterator, which lends each item in place, so a loop visits each entry
+//! once and copies no key it does not keep.
 //!
-//! The checked body types such a loop's iterator as a shared reference to its collection. Any other loop over a set or
-//! a dictionary polls by position, because its body can change what is left to visit (RFC 164).
+//! The checked body types a loop's iterator as a shared reference to its collection, or as an exclusive reference to a
+//! dictionary whose values the loop changes in place. A read of the walked entry by the polled key, `values()`'s and a
+//! changed value's, takes the value the walk lends instead of looking the key up again.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
     Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::IncanType;
+use incan_semantics_core::body_ir::{Operand as SourceOperand, Place as SourcePlace, PlaceElem};
 
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{
@@ -28,10 +30,22 @@ use crate::tuples::tuple_fields;
 
 /// The set or dictionary an iterator local of this checked type walks, with its type arguments.
 pub(crate) fn walked_collection(checked: &IncanType) -> Option<(StoredSequenceKind, &[IncanType])> {
-    let IncanType::Ref(collection) = checked else {
+    let (IncanType::Ref(collection) | IncanType::RefMut(collection)) = checked else {
         return None;
     };
     let IncanType::Generic { base, args } = collection.as_ref() else {
+        return None;
+    };
+    match collections::from_str(base)? {
+        CollectionTypeId::Set => Some((StoredSequenceKind::Set, args)),
+        CollectionTypeId::Dict => Some((StoredSequenceKind::Dict, args)),
+        _ => None,
+    }
+}
+
+/// The set or dictionary a polled iterator local of this checked type names by value, which its loop also walks.
+pub(crate) fn polled_collection(checked: &IncanType) -> Option<(StoredSequenceKind, &[IncanType])> {
+    let IncanType::Generic { base, args } = checked else {
         return None;
     };
     match collections::from_str(base)? {
@@ -71,13 +85,28 @@ impl LoopWalk {
                 },
                 _ => None,
             });
-        let Some((kind, arguments)) = guarded.or_else(|| checked.and_then(walked_collection)) else {
+        // A loop whose checked body leaves its iterator the collection itself, as some comprehensions over a binding
+        // do, still holds a shared reference in its frame: it walks that reference, and its items stay copies.
+        let Some((kind, arguments)) = guarded
+            .or_else(|| checked.and_then(walked_collection))
+            .or_else(|| checked.and_then(polled_collection))
+        else {
             return Ok(None);
         };
-        let (item, option) = StoredHashWalk::item(kind, arguments)?;
-        let (native, _) = reference_contract(&place_type(&builder.locals, iterator))?;
+        let (native, exclusive) = reference_contract(&place_type(&builder.locals, iterator))?;
+        let (item, option) = if exclusive {
+            StoredHashWalk::exclusive_item(arguments)?
+        } else {
+            StoredHashWalk::item(kind, arguments)?
+        };
+        let option_type = native_type(builder, &option)?;
+        let abi = if exclusive {
+            StoredHashWalk::select_exclusive(&native, option_type, span)?
+        } else {
+            StoredHashWalk::select(&native, option_type, span)?
+        };
         Ok(Some(Self {
-            abi: StoredHashWalk::select(&native, native_type(builder, &option)?, span)?,
+            abi,
             kind,
             item: native_type(builder, &item)?,
         }))
@@ -137,15 +166,105 @@ pub(crate) fn walk_next(
     builder.select(selected);
     builder.owned = owners;
     let payload = variant_payload_place(&polled, 1, 0, walk.item.clone(), span)?;
-    let lent = if walk.kind == StoredSequenceKind::Dict {
-        tuple_fields(&payload, &walk.item, span)?
-            .into_iter()
-            .next()
-            .ok_or("a dictionary walk has no key")?
-    } else {
-        payload
+    if walk.kind != StoredSequenceKind::Dict {
+        return bind_lent_item(builder, payload, target, span);
+    }
+    let [key, value] = <[Place; 2]>::try_from(tuple_fields(&payload, &walk.item, span)?)
+        .map_err(|_| "a dictionary walk lends a key and a value")?;
+    let entry = WalkedEntry {
+        iterator: iterator.local,
+        key: target.local,
+        value,
     };
-    bind_lent_item(builder, lent, target, span)
+    builder
+        .walked_entries
+        .retain(|walked| walked.iterator != entry.iterator);
+    builder.walked_entries.push(entry);
+    bind_lent_item(builder, key, target, span)
+}
+
+/// The entry a dictionary walk visits in its current poll: the key binding that poll wrote and the reference to the
+/// value it lends.
+#[derive(Clone)]
+pub(crate) struct WalkedEntry {
+    iterator: i64,
+    key: i64,
+    value: Place,
+}
+
+/// The value of the entry the walk of `container` visits, when `index` is that entry's polled key: the exclusive
+/// reference the walk lends for an exclusive read, and the value itself for a shared one, as a lookup returns them. A
+/// loop over `values()` reads the entry this way, and so does a loop that changes the value of its own key.
+///
+/// A shared value is read through a copy of the walk's reference held in a whole local, as a lookup's result is: a
+/// reader that copies the value out, a tuple's fields for one, starts from that local and not from the pair the walk
+/// polled.
+pub(crate) fn walked_value(
+    builder: &mut Builder,
+    container: &Place,
+    index: &SourceOperand,
+    exclusive: bool,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let Some(value) = walked_entry(builder, container, index) else {
+        return Ok(None);
+    };
+    let reference = place_type(&builder.locals, &value);
+    match reference_contract(&reference)? {
+        (_, true) if exclusive => Ok(Some(value)),
+        (referent, _) if !exclusive => {
+            let held = temporary(builder, reference, span);
+            builder.emit(plan_assign(
+                held.clone(),
+                RvalueKind::Use(read_place(value, false, span)),
+                span,
+            ));
+            Ok(Some(dereferenced_place(&held, referent, span)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The value a write to `destination` replaces when it names the entry a dictionary walk lends exclusively, as a loop
+/// that changes the value of its own key writes it.
+pub(crate) fn walked_target(
+    builder: &Builder,
+    destination: &SourcePlace,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let (Some(local), [PlaceElem::Index(index)]) = (destination.local_id(), destination.projection.as_slice()) else {
+        return Ok(None);
+    };
+    let container = Place {
+        local: builder.plan_local(local),
+        projection: Projection::Whole,
+        span: span.clone(),
+    };
+    let Some(value) = walked_entry(builder, &container, index) else {
+        return Ok(None);
+    };
+    match reference_contract(&place_type(&builder.locals, &value))? {
+        (referent, true) => Ok(Some(dereferenced_place(&value, referent, span)?)),
+        (_, false) => Ok(None),
+    }
+}
+
+/// The reference to the value of the entry the current poll of the walk of `container` visits, when `index` reads
+/// the key that poll bound.
+fn walked_entry(builder: &Builder, container: &Place, index: &SourceOperand) -> Option<Place> {
+    let SourceOperand::Place(read) = index else {
+        return None;
+    };
+    let key = read.place.local_id().filter(|_| read.place.projection.is_empty())?;
+    let key = builder.plan_local(key);
+    if container.projection != Projection::Whole {
+        return None;
+    }
+    builder
+        .walked_entries
+        .iter()
+        .find(|entry| entry.iterator == container.local && entry.key == key)
+        .map(|entry| entry.value.clone())
 }
 
 /// Bind a loop item from the reference its walk lends.

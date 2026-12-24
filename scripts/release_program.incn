@@ -32,6 +32,7 @@ from release_source import (
     prepare_candidate_home,
     prepare_source_closure,
     seed_build_environment,
+    source_stdlib,
 )
 from release_support import (
     FAMILIES,
@@ -672,7 +673,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     mut stdlib = candidate.context.stdlib.clone()
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
-        stdlib = run.paths.source.joinpath("loaves/stdlib").0
+        stdlib = source_stdlib(run).0
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
     relink = Relink(

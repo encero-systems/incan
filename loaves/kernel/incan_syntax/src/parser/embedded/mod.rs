@@ -226,11 +226,10 @@ fn find_swallowed_top_level_declaration(raw: &str, body_start: usize) -> Option<
 
 /// Parse one expression hole's contents as ordinary Incan, re-entering the main expression grammar.
 ///
-/// This mirrors the existing f-string interpolation precedent (`Parser::parse_fstring_expr` in `expr.rs`): lex and
-/// parse `text` with a fresh, independent [`Parser`], then rebase the resulting spans into outer-source
-/// coordinates. Unlike the f-string helper, real lex/parse errors are propagated rather than silently falling back
-/// to `Expr::Ident` — an embedded expression hole must genuinely fail to compile when its contents are broken,
-/// since RFC 081 requires holes to flow through real typecheck/lowering like any other Incan expression.
+/// Like an f-string interpolation (`Parser::parse_fstring_expr`), it lexes and parses `text` with a fresh,
+/// independent [`Parser`], then rebases the resulting spans into outer-source coordinates. Lex and parse errors are
+/// propagated: an embedded expression hole must fail to compile when its contents are broken, since RFC 081 requires
+/// holes to flow through real typecheck/lowering like any other Incan expression.
 ///
 /// ## Errors
 /// Returns a [`CompileError`] if `text` does not lex or parse as a complete Incan expression.

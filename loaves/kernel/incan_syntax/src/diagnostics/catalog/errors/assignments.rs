@@ -26,6 +26,7 @@ pub fn chained_assignment_value_has_no_one_type(
 }
 
 /// Refuse invalidating storage a list loop still borrows, before native borrowing could observe a dangling iterator.
+/// The checker words its dict and set refusals under the same code.
 pub fn iterated_place_replacement(place: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Cannot replace '{place}' or its parent while iterating '{place}'"),

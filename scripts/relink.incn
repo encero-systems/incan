@@ -48,7 +48,7 @@ from relink_install_mode import DriverInstall, driver_install, installs
 from relink_seed import native_sources_changed, select_seed_source
 from relink_seed_search import clean_commit, record_installed_source
 from relink_seed_standard import (
-    SEED_STANDARD_SOURCE, match_seed_standard_names, matches_seed_standard_sources, working_sources_match_seed,
+    clone_relink_source, seed_standard_context, working_sources_match_seed,
 )
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
@@ -346,31 +346,6 @@ def publish_relink_providers(
     return Ok(standards.stdlib)
 
 
-pub def seed_standard_context(context: NativeContext, seed: str, installed_stdlib: Path) -> Result[NativeContext, str]:
-    """Use the seed's standard modules with the candidate's Rust support and complete package catalog."""
-    if seed == "" or matches_seed_standard_sources(context, seed, installed_stdlib)?:
-        return Ok(context)
-    revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
-    root = context.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(revision).joinpath(seed)
-    seed_directories = command_text(
-        "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
-    )?
-    directories = seed_directories.split("\n")
-    sources = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
-    if len(sources) == 0:
-        return Err(f"the seed has no standard module sources at {seed}")
-    if not root.exists():
-        make_directory(root.parent())?
-        clone_relink_source(context.repo, root, revision)?
-        arguments = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"] + sources
-        _ = command_text("git", arguments)?
-    _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
-    mut standards = context.with_repo(root)
-    standards.stdlib = root.joinpath("loaves/stdlib").0
-    match_seed_standard_names(installed_stdlib, Path(standards.stdlib), directories)?
-    return Ok(standards)
-
-
 model CompiledRelink:
     """The driver a relink built, its unit schema, the tools built beside it, and when compiling began and ended."""
 
@@ -635,13 +610,6 @@ def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
         io_result(root.remove_tree())?
     clone_relink_source(relink.repo, root, seed)?
     return Ok(root)
-
-
-def clone_relink_source(repository: Path, destination: Path, revision: str) -> Result[None, str]:
-    """Materialize tool sources from one verified revision in a new private checkout."""
-    _ = command_text("git", ["clone", "--quiet", "--shared", "--no-checkout", repository.0, destination.0])?
-    _ = command_text("git", ["-C", destination.0, "checkout", "--quiet", "--detach", revision])?
-    return Ok(None)
 
 
 def rebuild_standard(context: NativeContext, helper: Path) -> Result[None, str]:

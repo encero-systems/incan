@@ -82,6 +82,7 @@ pub from compiler_graph_readers import (
     select_edit_readers,
     readers_of,
     decode_record_key,
+    stale_readers,
 )
 
 static RUST_READER_PREFIX: str = (

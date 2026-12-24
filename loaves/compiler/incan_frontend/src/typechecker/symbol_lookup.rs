@@ -129,11 +129,11 @@ impl TypeChecker {
                 continue;
             }
 
-            if self.trait_name_matches(&adopted_trait.name, trait_name) {
+            if self.adoption_names_trait(adopted_trait, trait_name) {
                 return Some(direct_args);
             }
 
-            let closure = self.semantic_supertrait_closure(&adopted_trait.name);
+            let closure = self.adoption_supertrait_closure(adopted_trait);
             let subst = crate::resolved_type_subst::type_param_subst_map(&adopted_info.type_params, &direct_args);
             for (supertrait_name, supertrait_args) in closure {
                 if !self.trait_name_matches(&supertrait_name, trait_name) {
@@ -277,7 +277,7 @@ impl TypeChecker {
             .as_ref()
             .and_then(|(module_path, name)| self.package_trait_declaration(module_path, name));
         for t in adopted {
-            if self.trait_name_matches(&t.name, trait_name)
+            if self.adoption_names_trait(t, trait_name)
                 || (t.module_path.is_none()
                     && t.source_name
                         .as_deref()
@@ -293,7 +293,7 @@ impl TypeChecker {
                 return true;
             }
             if self
-                .semantic_supertrait_closure(&t.name)
+                .adoption_supertrait_closure(t)
                 .iter()
                 .any(|(name, _)| self.trait_name_matches(name, trait_name))
             {
@@ -616,7 +616,9 @@ impl TypeChecker {
     /// with the provider module and source trait name. That qualified spelling is not a consumer binding, so exact
     /// provider metadata is consulted after ordinary semantic lookup rather than leaking the dependency's import into
     /// the consumer scope. It is consulted first when the spelling names another trait here (see
-    /// [`Self::adoption_spelling_names_another_trait`]).
+    /// [`Self::adoption_spelling_names_another_trait`]), and it is the only answer when the spelling binds another
+    /// trait declaration here (see [`Self::adoption_spelling_binds_another_trait`]): a trait is the declaration it
+    /// came from, so a same-named trait of this module never answers for it. Returns `None` when neither names it.
     pub fn lookup_trait_adoption_info(&self, adoption: &TypeBoundInfo) -> Option<&TraitInfo> {
         let exact = || {
             let module_path = adoption.module_path.as_ref()?;
@@ -626,13 +628,31 @@ impl TypeChecker {
                 .or_else(|| adoption.name.rsplit('.').next())?;
             self.dependency_module_traits
                 .get(&format!("{}.{}", module_path.join("."), source_name))
+                .or_else(|| self.dependency_member_trait(module_path, source_name))
         };
+        if self.adoption_spelling_binds_another_trait(adoption) {
+            return exact();
+        }
         if self.adoption_spelling_names_another_trait(adoption)
             && let Some(info) = exact()
         {
             return Some(info);
         }
         self.lookup_semantic_trait_info(&adoption.name).or_else(exact)
+    }
+
+    /// The trait `name` that the dependency module `module_path` declares or binds, read from the module's member
+    /// symbols by the module resolution every dependency import uses. Returns `None` when the module is not a
+    /// dependency here or its member of that name is not a trait.
+    fn dependency_member_trait(&self, module_path: &[String], name: &str) -> Option<&TraitInfo> {
+        let module = crate::ast::ImportPath::simple(module_path.to_vec());
+        match self
+            .dependency_module_entry_for_path(&module, &self.dependency_member_symbols)?
+            .get(name)?
+        {
+            SymbolKind::Trait(info) => Some(info),
+            _ => None,
+        }
     }
 
     /// Whether the bare name a standard-library trait adoption of another module's type spells names another trait,
@@ -644,19 +664,82 @@ impl TypeChecker {
     /// were not found on it. A standard-library trait reaches a module through an import of the standard library, so a
     /// bare name that no such import binds does not name it here, except in the standard library's own source. The
     /// adopted trait's exact metadata is then read by its module path.
-    pub(super) fn adoption_spelling_names_another_trait(&self, adoption: &TypeBoundInfo) -> bool {
+    ///
+    /// An adoption of a trait declared outside the standard library names another trait here when its bare spelling
+    /// binds a trait declaration other than the adopted one (see [`Self::adoption_spelling_binds_another_trait`]).
+    pub(in crate::typechecker) fn adoption_spelling_names_another_trait(&self, adoption: &TypeBoundInfo) -> bool {
         let under_stdlib = adoption
             .module_path
             .as_ref()
             .and_then(|path| path.first())
             .is_some_and(|root| root == stdlib::STDLIB_ROOT);
-        if !under_stdlib || adoption.name.contains('.') || self.checks_standard_library_source() {
+        if !under_stdlib {
+            return self.adoption_spelling_binds_another_trait(adoption);
+        }
+        if adoption.name.contains('.') || self.checks_standard_library_source() {
             return false;
         }
         !self
             .import_binding_path(&adoption.name)
             .and_then(|bound| bound.first())
             .is_some_and(|root| root == stdlib::STDLIB_ROOT)
+    }
+
+    /// Whether the bare name an adoption of a trait declared outside the standard library spells binds, in this
+    /// module, a trait that is another declaration than the adopted one.
+    ///
+    /// An adoption keeps the spelling of the module that declares the adopting type together with the adopted trait's
+    /// module and declaration name. A consumer may declare or import a trait of the same name: `uses` declares `Grid
+    /// with Named` with the `Named` of `parts`, and a module that imports `Grid` declares its own `Named`. The two are
+    /// different traits, compared by declaration as [`Self::type_bound_names_match`] compares any two bounds, so
+    /// `Grid(...).name()` is typed by the `Named` of `parts`. Returns `false` for an adoption without a module, a
+    /// qualified spelling, an adoption of a standard-library trait (see
+    /// [`Self::adoption_spelling_names_another_trait`]), or a name that binds no trait here.
+    pub(in crate::typechecker) fn adoption_spelling_binds_another_trait(&self, adoption: &TypeBoundInfo) -> bool {
+        adoption
+            .module_path
+            .as_ref()
+            .is_some_and(|path| path.first().is_none_or(|root| root != stdlib::STDLIB_ROOT))
+            && !adoption.name.contains('.')
+            && self.lookup_trait_info(&adoption.name).is_some()
+            && !self.type_bound_names_match(
+                adoption,
+                &crate::typechecker::nominal_type_param_bounds::builtin_bound(&adoption.name),
+            )
+    }
+
+    /// Whether `adoption` adopts the trait that `trait_name` names in this module.
+    ///
+    /// An adoption whose spelling binds another trait declaration here (see
+    /// [`Self::adoption_spelling_binds_another_trait`]) is compared by declaration, as [`Self::type_bound_names_match`]
+    /// compares two bounds; any other adoption by its spelling, as [`Self::trait_name_matches`] compares two visible
+    /// names.
+    pub(in crate::typechecker) fn adoption_names_trait(&self, adoption: &TypeBoundInfo, trait_name: &str) -> bool {
+        if self.adoption_spelling_binds_another_trait(adoption) {
+            return self.type_bound_names_match(
+                adoption,
+                &crate::typechecker::nominal_type_param_bounds::builtin_bound(trait_name),
+            );
+        }
+        self.trait_name_matches(&adoption.name, trait_name)
+    }
+
+    /// The transitive supertraits of the trait `adoption` adopts, as [`Self::semantic_supertrait_closure`] gives them
+    /// for a trait named here.
+    ///
+    /// Where the adoption's spelling binds another trait declaration here, the closure starts at the adopted
+    /// declaration (read by [`Self::lookup_trait_adoption_info`]) instead of at the trait its spelling names. Returns
+    /// an empty closure when the adopted declaration is not known.
+    pub(in crate::typechecker) fn adoption_supertrait_closure(
+        &self,
+        adoption: &TypeBoundInfo,
+    ) -> Vec<(String, Vec<ResolvedType>)> {
+        if !self.adoption_spelling_binds_another_trait(adoption) {
+            return self.semantic_supertrait_closure(&adoption.name);
+        }
+        self.lookup_trait_adoption_info(adoption)
+            .map(|root| self.expand_supertraits_of(root))
+            .unwrap_or_default()
     }
 
     /// The name a method dispatched through a collected adoption names the adopted trait by in this module (#1561).
@@ -693,13 +776,17 @@ impl TypeChecker {
         &self,
         trait_name: &str,
     ) -> Vec<(String, Vec<ResolvedType>)> {
+        self.lookup_semantic_trait_info(trait_name)
+            .map(|root| self.expand_supertraits_of(root))
+            .unwrap_or_default()
+    }
+
+    /// Expand the transitive supertraits of the trait declaration `root`, with type arguments substituted along each
+    /// edge. Each supertrait is named as `root` records it and read by that name here.
+    fn expand_supertraits_of(&self, root: &TraitInfo) -> Vec<(String, Vec<ResolvedType>)> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
-        let mut work = Vec::new();
-        let Some(root) = self.lookup_semantic_trait_info(trait_name) else {
-            return result;
-        };
-        work.extend(root.supertraits.clone());
+        let mut work = root.supertraits.clone();
 
         while let Some((supertrait_name, supertrait_args)) = work.pop() {
             let key = format!(

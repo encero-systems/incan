@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 pub use grants::{AuthorityGrantSet, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant};
 pub use invocation::{
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority,
+    LAUNCHER_RESERVED_ENVIRONMENT, TEST_CASES_CHANNEL, launcher_reserved,
 };
 pub use launch::{LaunchAuthority, prepare_launch_authority};
 pub use policy::{

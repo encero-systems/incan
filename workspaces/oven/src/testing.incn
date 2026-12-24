@@ -299,19 +299,25 @@ pub model TestCase:
         return test_command(self.executable(), self.binary, self.rustc)
 
     pub def start(
-        self, mut command: BorrowedMut[Command], output: Path, errors: Path, cases: Option[str] = None,
+        self,
+        mut command: BorrowedMut[Command],
+        output: Path,
+        errors: Path,
+        cases: Option[str] = None,
+        private: Option[Path] = None,
     ) -> Result[Child, str]:
         """
         Use the selected executable's launch request while retaining the runner's output files. A contained test gets
-        a private temporary directory beside them, which the runner's scratch removes with them.
+        a private temporary directory beside them, `private` when the caller has made it, otherwise made here, which
+        the runner's scratch removes with them.
         """
         printed = Stdio.from(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
         complained = Stdio.from(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
         if let Some(selected) = self.selected:
-            temporary = output.parent().joinpath(output.stem() + ".tmp")
-            temporary.mkdir(true, true).map_err((error) => f"{temporary.0}: cannot {error.message()}")?
-            private = temporary.resolve().map_err((error) => f"{temporary.0}: cannot {error.message()}")?
-            return selected.start(command, Stdio.null(), printed, complained, cases, Some(private.0))
+            directory = match private:
+                Some(made) => made
+                None => private_directory(output)?
+            return selected.start(command, Stdio.null(), printed, complained, cases, Some(directory.0))
         if let Some(group) = cases:
             command.env("INCAN_TEST_CASES", group)
         command.stdin(Stdio.null()).stdout(printed).stderr(complained)
@@ -927,6 +933,18 @@ def report_session(
     return Ok(None)
 
 
+def private_directory(output: Path) -> Result[Path, str]:
+    """
+    Make the private temporary directory of the launch whose output is `output`. Each launch has an output name of its
+    own in the run's scratch, so an existing directory is one an earlier launch used: it is refused, never reused.
+    """
+    temporary = output.parent().joinpath(output.stem() + ".tmp")
+    match temporary.mkdir(false, false):
+        Ok(_) => pass
+        Err(error) => return Err(f"{temporary.0}: a private temporary directory is made fresh: {error.message()}")
+    return io_result(temporary.resolve())
+
+
 def scratch_directory() -> Result[Path, str]:
     """A directory of this process's own for its tests' output files."""
     directory = Path(str(temp_dir().display())).joinpath(f"incan-test-{process_id()}")
@@ -985,9 +1003,8 @@ def launch_group(
     lead = selected[members[0]]
     output = scratch.joinpath(f"{members[0]}.out")
     errors = scratch.joinpath(f"{members[0]}.err")
-    temporary = output.parent().joinpath(output.stem() + ".tmp")
-    io_result(temporary.mkdir(true, true))?
-    marker = io_result(temporary.resolve())?.joinpath("stop")
+    private = private_directory(output)?
+    marker = private.joinpath("stop")
     mut positions: Dict[str, int] = {}
     mut has_deadline = false
     mut rules = [",".join([selected[member].member for member in members]) + ",", marker.0]
@@ -1007,7 +1024,7 @@ def launch_group(
     if lead.project != "":
         command.current_dir(lead.project)
     trace_launch(lead.binary)
-    mut child = lead.start(command, output, errors, Some("\n".join(rules)))?
+    mut child = lead.start(command, output, errors, Some("\n".join(rules)), Some(private))?
     reader = match File.open(output.0):
         Ok(file) => file
         Err(error) =>
