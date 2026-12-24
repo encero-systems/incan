@@ -1,12 +1,13 @@
-# behavior: a consumer omits a dependency parameter whose default constructs a model with a native `Rc.new(RefCell.new(...))` field default, and constructs that model itself with the field omitted; both evaluate the dependency's defaults
+# behavior: A consumer omits dependency defaults, including a new trailing Option parameter and native Rc/RefCell field defaults
 # expect-stdout:
 #   1
 #   1
 
-from pub::readers.readers import Reader, handles, defaults, packs, positions, Defaults
+from pub::readers.readers import Reader, handles, defaults, packs, positions, Defaults, acquire_reader
 
 
 def main() -> None:
+    """Exercise native field defaults and omitted dependency parameters."""
     println(f"{handles()}")
     println(f"{handles(Reader())}")
     assert defaults() == 3
@@ -16,3 +17,7 @@ def main() -> None:
     assert positions() == 9 and positions(c=8, b=7) == 17
     value = Defaults()
     assert value.read() == 12 and value.read(label="x") == 8
+    assert acquire_reader(2, 3) == 5
+    assert acquire_reader(b=3, a=2) == 5
+    held = acquire_reader
+    assert held(4, 5) == 9

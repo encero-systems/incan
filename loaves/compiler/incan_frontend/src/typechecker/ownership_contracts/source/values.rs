@@ -12,6 +12,31 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// Transfer each already checked list element or spread through the same owning-value boundary.
+    pub(super) fn consumed_list(
+        &mut self,
+        entries: &[crate::ast::ListEntry],
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let values = entries.iter().map(|entry| match entry {
+            crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,
+        });
+        self.consumed_values(values, incoming)
+    }
+
+    /// Evaluate an aggregate display using its already checked storage type, preserving its retained inputs.
+    pub(super) fn aggregate_storage(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+            span: expression.span,
+            reason: "display has no checked storage type".into(),
+        })?;
+        self.stored_value(expression, ty, incoming)
+    }
+
     /// Use the constructor binding selected for the exact call, including foreign and module-qualified layouts.
     pub(super) fn selected_constructor_fields(
         &self,
@@ -933,7 +958,7 @@ impl Builder<'_> {
                 super::Root::Binding(root) => {
                     self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root)
                 }
-                super::Root::Temporary { .. } => false,
+                super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => false,
             });
             sources.push(typed_view || borrowed_place);
         }
@@ -963,7 +988,7 @@ impl Builder<'_> {
                 })
                 .filter(|sources| !sources.is_empty())
                 .unwrap_or_else(|| vec![path.place]),
-            super::Root::Temporary { .. } => vec![path.place],
+            super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => vec![path.place],
         };
         for actual in sources {
             if actual != expected {
@@ -985,6 +1010,7 @@ impl Builder<'_> {
         match &place.root {
             super::Root::Binding(identity) => identity.declaration_name.as_str(),
             super::Root::Temporary { .. } => "temporary value",
+            super::Root::DeferredEnvironment { .. } => "generator environment",
         }
     }
 

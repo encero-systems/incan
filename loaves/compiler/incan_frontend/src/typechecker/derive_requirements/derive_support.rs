@@ -77,11 +77,10 @@ impl TypeChecker {
                     DeriveSupport::Supported
                 }
             }
-            // The baked `'static` string and bytes are `Copy` and ordered; whether they have a `Default` is not
-            // recorded.
+            // Baked string and bytes wrappers are Copy and ordered, but provide no implicit Default.
             ResolvedType::FrozenStr | ResolvedType::FrozenBytes => {
                 if derive == DeriveId::Default {
-                    DeriveSupport::Unknown
+                    DeriveSupport::Missing(ty.clone())
                 } else {
                     DeriveSupport::Supported
                 }
@@ -106,14 +105,18 @@ impl TypeChecker {
             // The frozen collections are baked slices: `Clone`, `Debug`, `PartialEq` and `Eq` follow their contents;
             // none hashes or orders, and the remaining derive support is not recorded.
             ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => match derive {
-                DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd => DeriveSupport::Missing(ty.clone()),
+                DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd | DeriveId::Default => {
+                    DeriveSupport::Missing(ty.clone())
+                }
                 DeriveId::Clone | DeriveId::Debug | DeriveId::PartialEq | DeriveId::Eq => {
                     self.derive_support_assuming(inner, derive, assumed, visiting)
                 }
                 _ => DeriveSupport::Unknown,
             },
             ResolvedType::FrozenDict(key, value) => match derive {
-                DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd => DeriveSupport::Missing(ty.clone()),
+                DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd | DeriveId::Default => {
+                    DeriveSupport::Missing(ty.clone())
+                }
                 DeriveId::Clone | DeriveId::Debug | DeriveId::PartialEq | DeriveId::Eq => {
                     let pair = [key.as_ref().clone(), value.as_ref().clone()];
                     self.all_derive_support(&pair, derive, assumed, visiting)
@@ -355,7 +358,9 @@ impl TypeChecker {
                 }
             }
             CollectionTypeId::FrozenList | CollectionTypeId::FrozenSet | CollectionTypeId::FrozenDict => match derive {
-                DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd => DeriveSupport::Missing(ty.clone()),
+                DeriveId::Hash | DeriveId::Ord | DeriveId::PartialOrd | DeriveId::Default => {
+                    DeriveSupport::Missing(ty.clone())
+                }
                 DeriveId::Clone | DeriveId::Debug | DeriveId::PartialEq | DeriveId::Eq => follows(self, visiting),
                 _ => DeriveSupport::Unknown,
             },

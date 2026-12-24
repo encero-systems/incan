@@ -42,9 +42,50 @@ impl Builder<'_> {
         incoming: Vec<usize>,
         escaping: bool,
     ) -> Result<Option<RetainedResult>, Unavailable> {
-        match &expression.node {
+        let result = match &expression.node {
             Expr::Paren(inner) => self.retained_result(inner, incoming, escaping),
-            Expr::Call(..) => self.retained_carrier(expression, incoming, escaping),
+            Expr::Call(_, _, arguments)
+                if self.static_effects.is_some()
+                    && matches!(
+                        self.checker.type_info.resolved_builtin_call(expression.span),
+                        Some(
+                            incan_lang::lang::builtins::BuiltinFnId::Enumerate
+                                | incan_lang::lang::builtins::BuiltinFnId::Zip
+                                | incan_lang::lang::builtins::BuiltinFnId::Sorted
+                        )
+                    ) =>
+            {
+                let mut incoming = incoming;
+                let mut loans = Vec::new();
+                for argument in arguments {
+                    let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
+                        return Err(Unavailable {
+                            span: expression.span,
+                            reason: "static generator source needs fixed iterator arguments".into(),
+                        });
+                    };
+                    let retained = self.retained_source(value, incoming, expression.span, escaping)?;
+                    incoming = retained.incoming;
+                    loans.extend(retained.loans);
+                }
+                Ok(Some(RetainedResult { incoming, loans }))
+            }
+            Expr::Call(callee, _, arguments) => {
+                if let Some(result) = self.retained_carrier(expression, incoming.clone(), escaping)? {
+                    Ok(Some(result))
+                } else if self
+                    .static_deferred
+                    .is_some_and(|effects| effects.contains_key(&expression.span))
+                {
+                    let incoming = self.call(callee, arguments, expression.span, incoming)?;
+                    Ok(Some(RetainedResult {
+                        incoming,
+                        loans: Vec::new(),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
             Expr::Try(inner) if self.prospective => self.map_err_success(inner, incoming),
             Expr::Generator(generator) => self
                 .generator_result(generator, expression.span, incoming, escaping)
@@ -72,7 +113,11 @@ impl Builder<'_> {
                     .map(Some)
             }
             _ => Ok(None),
-        }
+        }?;
+        Ok(result.map(|mut result| {
+            self.retain_static_environment(expression.span, &mut result);
+            result
+        }))
     }
 
     /// Select dictionary cursors by the checked builtin dispatch and native result type.
@@ -162,6 +207,7 @@ impl Builder<'_> {
                 reason: "lazy carrier needs one positional payload".into(),
             });
         };
+        self.refuse_static_reader_argument(payload)?;
         if variant == ConstructorId::Some
             && matches!(self.checker.type_info.expr_type(expression.span),
                 Some(ResolvedType::Generic(name, members))
@@ -216,6 +262,31 @@ impl Builder<'_> {
         result_span: Span,
         escaping: bool,
     ) -> Result<RetainedResult, Unavailable> {
+        self.require_static_source_shape(expression)?;
+        if self.static_effects.is_some()
+            && super::super::builtins::dictionary_source(&self.checker.type_info, expression.span)
+            && let Expr::MethodCall(receiver, _, _, _) = &expression.node
+        {
+            return self.retained_source(receiver, incoming, result_span, escaping);
+        }
+        if self.static_effects.is_some()
+            && let Expr::Slice(base, slice) = &expression.node
+            && let Some(path) = self.optional_place(base)?
+            && matches!(&path.place.root, Root::Binding(root)
+                if root.kind == incan_semantics_core::SemanticSourceTargetKind::Static)
+        {
+            if !path.place.projection.is_empty() {
+                return Err(Unavailable {
+                    span: expression.span,
+                    reason: "the generator source is not a slice of a whole static collection".into(),
+                });
+            }
+            let mut incoming = self.evaluate_place(base, incoming)?;
+            for bound in [&slice.start, &slice.end, &slice.step].into_iter().flatten() {
+                incoming = self.expression(bound, incoming, false)?;
+            }
+            return self.borrow_result(path, result_span, incoming);
+        }
         if let Some(result) = self.retained_result(expression, incoming.clone(), escaping)? {
             return Ok(result);
         }
@@ -225,7 +296,24 @@ impl Builder<'_> {
         let list = matches!(self.checker.type_info.expr_type(expression.span),
             Some(ResolvedType::Generic(name, arguments))
                 if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1);
-        if list && let Some(path) = self.optional_place(expression)? {
+        let static_source = self.static_effects.is_some()
+            && super::super::checked_graph_place(expression, &self.checker.type_info).is_some_and(|place| {
+                matches!(place.root, Root::Binding(root)
+                    if root.kind == incan_semantics_core::SemanticSourceTargetKind::Static)
+            });
+        if (list || static_source)
+            && let Some(path) = self.optional_place(expression)?
+        {
+            if self.static_effects.is_some()
+                && matches!(&path.place.root, Root::Binding(root)
+                if root.kind == incan_semantics_core::SemanticSourceTargetKind::Static)
+                && !path.place.projection.is_empty()
+            {
+                return Err(Unavailable {
+                    span: expression.span,
+                    reason: "the generator source is not a whole static collection or a supported slice".into(),
+                });
+            }
             let incoming = self.evaluate_place(expression, incoming)?;
             let transferable = path.place.projection.is_empty()
                 && self
@@ -250,6 +338,18 @@ impl Builder<'_> {
                 });
             }
             return self.borrow_result(path, result_span, incoming);
+        }
+        if self.static_effects.is_some()
+            && self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+                ty.iterator_item_type().is_some()
+                    || matches!(ty, ResolvedType::Generic(name, _)
+                    if collections::from_str(name) == Some(CollectionTypeId::Generator))
+            })
+        {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "the deferred reader's static effects are not available in this function".into(),
+            });
         }
         let incoming = self.expression(expression, incoming, true)?;
         Ok(RetainedResult {
@@ -355,11 +455,92 @@ impl Builder<'_> {
                 reason: "generator expression has no first source".into(),
             });
         };
-        let result = self.retained_source(iter, incoming, span, escaping)?;
+        let mut result = self.retained_source(iter, incoming, span, escaping)?;
+        for clause in generator.clauses.iter().skip(1) {
+            if self.static_effects.is_some()
+                && let crate::ast::ComprehensionClause::For { iter, .. } = clause
+            {
+                self.require_static_source_shape(iter)?;
+                let mut roots = std::collections::BTreeSet::new();
+                super::super::static_readers::source_place(iter, &self.checker.type_info, &mut roots);
+                for root in roots {
+                    let place = super::Place {
+                        root: Root::Binding(root),
+                        projection: Vec::new(),
+                    };
+                    self.graph
+                        .permissions
+                        .entry(place.root.clone())
+                        .or_insert(super::Permission {
+                            exclusive: true,
+                            writable: true,
+                            transferable: false,
+                            caller_visible: false,
+                        });
+                    let retained = self.borrow_result(Path { place, through: None }, span, result.incoming)?;
+                    result.incoming = retained.incoming;
+                    result.loans.extend(retained.loans);
+                }
+            }
+        }
+        if self.static_effects.is_some() {
+            let captured = self.generator_capture_loans(generator, span)?;
+            result.loans.extend(captured);
+            result.loans.sort_unstable();
+            result.loans.dedup();
+        }
         if result.loans.is_empty() || result.loans.iter().all(|loan| self.graph.loans[loan.0].span == span) {
             return Ok(result);
         }
         self.carry_result(result.loans, span, result.incoming)
+    }
+
+    /// Captured lazy values keep their existing sources and deferred effects through the outer reader. Inspect
+    /// canonical occurrences without executing the deferred element or constructing a second capture graph.
+    fn generator_capture_loans(
+        &self,
+        generator: &crate::ast::GeneratorExpr,
+        span: Span,
+    ) -> Result<Vec<LoanId>, Unavailable> {
+        let mut loans = std::collections::BTreeSet::new();
+        let mut unknown = false;
+        let mut capture_effect = None;
+        for value in super::super::static_readers::generator_work(generator) {
+            crate::ast_walk::any_spanned_expr_in_expr(value, |expr, position| {
+                if matches!(expr, Expr::Ident(_))
+                    && let Some(identity) = self.checker.type_info.resolved_identity(position)
+                    && identity.kind == incan_semantics_core::SemanticSourceTargetKind::Local
+                {
+                    if !(span.start <= identity.declaration_span.start && identity.declaration_span.end <= span.end)
+                        && let Some(ty) = self.checker.type_info.expr_type(position)
+                        && let Err(error) = self.require_static_capture_effects(ty, position)
+                    {
+                        capture_effect = Some(error);
+                    }
+
+                    if let Some(captured) = self.graph.dependent_locals.get(identity) {
+                        loans.extend(captured);
+                    } else if self.checker.type_info.expr_type(position).is_some_and(|ty| {
+                        ty.iterator_item_type().is_some()
+                            || matches!(ty, ResolvedType::Generic(name, _)
+                            if collections::from_str(name) == Some(CollectionTypeId::Generator))
+                    }) {
+                        unknown = true;
+                    }
+                }
+                false
+            });
+        }
+        if let Some(error) = capture_effect {
+            return Err(error);
+        }
+        if unknown {
+            return Err(Unavailable {
+                span,
+                reason: "a captured deferred reader's static effects are not available".into(),
+            });
+        }
+        Ok(loans.into_iter().collect())
     }
 
     /// Evaluate an iterator method, carrying dependencies through adapters and ending them at terminal calls.
@@ -392,14 +573,20 @@ impl Builder<'_> {
                 let carried = self.retained_source(value, result.incoming, span, false)?;
                 result.incoming = carried.incoming;
                 dependencies.extend(carried.loans);
-            } else if !matches!(
+            } else if matches!(
                 self.checker.type_info.expr_type(value.span),
                 Some(ResolvedType::Function(..))
             ) {
+                let callback = self.builtin_value_input(value, result.incoming)?;
+                result.incoming = callback.incoming;
+                dependencies.extend(callback.loans);
+            } else {
                 result.incoming = self.expression(value, result.incoming, false)?;
             }
         }
         if iterator_methods::is_terminal(method) {
+            result.incoming = self.poll_static_environments(&dependencies, span, result.incoming);
+            result.incoming = self.static_call_effects(span, result.incoming);
             for loan in dependencies {
                 let source = self
                     .graph
@@ -456,6 +643,9 @@ impl Builder<'_> {
                     span,
                     reason: "escaping lazy result has no retained source loan".into(),
                 })?;
+            if matches!(source.root, Root::DeferredEnvironment { .. }) {
+                continue;
+            }
             incoming = self.event(
                 incoming,
                 Event::Access {

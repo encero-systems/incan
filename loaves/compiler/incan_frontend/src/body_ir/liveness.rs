@@ -71,9 +71,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Transfer each owner at the read no later statement follows on any path, instead of copying it there.
     ///
     /// An owner is a non-Copy value this frame holds by value in a source binding, an owned parameter or a temporary:
-    /// never a receiver, caller-owned parameter storage, a borrowed iteration item, a capture or an unresolved
-    /// reference. Its scope-exit drop stays, and rustc elaborates it to the paths that still own the value
-    /// (DD-0018).
+    /// including a capture transferred into a consuming Callable. A receiver, caller-owned parameter storage,
+    /// borrowed iteration item, reusable capture or unresolved reference never grants a transfer. Its scope-exit drop
+    /// stays, and rustc elaborates it to the paths that still own the value (DD-0018).
     pub(in crate::body_ir) fn transfer_at_last_reads(&mut self, statements: &mut [bir::Statement]) {
         let cursor_payloads = self.settle_derived_cursors(statements);
         let owners = self
@@ -83,7 +83,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 matches!(
                     local.origin,
                     bir::LocalOrigin::UserBinding | bir::LocalOrigin::Parameter | bir::LocalOrigin::Temporary
-                )
+                ) || local.origin == bir::LocalOrigin::Captured && self.owned_parameters.contains(&local.id)
             })
             .filter(|local| !matches!(local.ty, IncanType::Ref(_)) && !self.reads_as_copy(&local.ty))
             .filter(|local| !self.is_borrowed_parameter(local.id) && !self.borrowed_iteration_items.contains(&local.id))
@@ -209,7 +209,11 @@ impl Liveness<'_> {
             bir::StatementKind::Assign { rvalue, .. } => match rvalue {
                 bir::Rvalue::Match { scrutinee, arms } => self.arms(scrutinee, arms, live),
                 bir::Rvalue::Closure { body, .. } => {
-                    let exit = body.capture_locals.iter().copied().collect();
+                    let exit = if body.consumes_environment {
+                        Live::new()
+                    } else {
+                        body.capture_locals.iter().copied().collect()
+                    };
                     let mut frame = self.frame(exit);
                     let mut inner = frame.exit.clone();
                     frame.read(&mut body.result, &mut inner, &Live::new());

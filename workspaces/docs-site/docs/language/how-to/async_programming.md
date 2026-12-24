@@ -81,7 +81,7 @@ async def process() -> str:
     return result
 ```
 
-`await` is only valid inside `async def` bodies and **async** methods. Using `await` in an ordinary `def` or sync method is a type error. Calling an async function or method as a direct value without `await` produces a compiler warning; pass async work to task APIs such as `spawn()` when another async API should consume it.
+`await` is only valid inside `async def` bodies and **async** methods. Using `await` in an ordinary `def` or sync method is a type error. Await an async call before storing or using its output. Pass the call directly to task APIs such as `spawn()` when another API should consume the future. A discarded async call produces a compiler warning and does not execute its deferred body.
 
 !!! info "Coming from Python?"
     Incan's `await` follows the same rules as in Python: it is disallowed outside an `async` scope.

@@ -182,7 +182,7 @@ All signed and unsigned integer types, including `int`, provide the following he
 | Wrapping | `wrapping_add(other: T)`, `wrapping_sub(other: T)`, `wrapping_mul(other: T)`, `wrapping_pow(exponent: u32)` | `T`, wrapped at the bounds of `T` |
 | Saturating | `saturating_add(other: T)`, `saturating_sub(other: T)`, `saturating_mul(other: T)`, `saturating_pow(exponent: u32)` | `T`, clamped at the bounds of `T` |
 
-Ordinary sized-integer arithmetic traps on overflow in debug builds and wraps in release builds. The helper methods select checked, wrapping or saturating behavior explicitly in every build profile. The builtins `abs` and `sum` on `int` raise `ValueError` with ``integer overflow in builtin `abs` `` or ``integer overflow in builtin `sum` `` when the result is not representable, in every build profile.
+Ordinary sized-integer arithmetic traps on overflow in debug builds and wraps in release builds. The helper methods select checked, wrapping or saturating behavior explicitly in every build profile. The builtins `abs` and `sum` on any integer type raise `ValueError` with ``integer overflow in builtin `abs` `` or ``integer overflow in builtin `sum` `` when the result is not representable in that type, in every build profile (see [Numeric builtins](#numeric-builtins)).
 
 ```incan
 def main() -> None:
@@ -191,6 +191,31 @@ def main() -> None:
     wrapped: u8 = maximum.wrapping_add(1u8)
     clamped: u8 = maximum.saturating_add(1u8)
     power: u8 = 3u8.saturating_pow(6u32)
+```
+
+## Numeric builtins
+
+- `sum(values)` adds the elements of a list, set, frozen list or frozen set, the keys of a dict or frozen dict, or the items of a range or generator, in iteration order. The result has the element type: `sum` of a `list[u8]` is a `u8` and of a `list[f32]` an `f32`. A `bool` element counts as the `int` `1` or `0`, so `sum` of bools is an `int`. No elements sum to zero. `sum` reads a collection in place.
+- `abs(value)` takes any integer or float type and returns that type. An unsigned value is its own absolute value.
+- An integer `sum` or `abs` result outside its type raises `ValueError`, as described in [Integer overflow helpers](#integer-overflow-helpers). Float sums add in IEEE arithmetic, so infinities and NaN propagate as they do for `+`.
+- `range` bounds are integers whose values `int` holds: `int` and every type assignable to it (see [Assignment between numeric types](#assignment-between-numeric-types)). Its items are `int`. A bound of `u64`, `i128`, `u128`, `isize` or `usize` is refused (`INCAN-T0001`); `value.try_resize[int]()` gives the `int` when it fits. A float or bool bound is refused (`INCAN-T0001`). A single range value, as in `range(start..end)`, lists that range's items.
+- `int(value)` and `float(value)` take any numeric type, a `bool` or numeric text; with no argument they return zero. `float(true)` is `1.0`.
+- `sum` of a tuple, text, bytes or decimal values, `abs` of a `bool` or a decimal value, and `int` or `float` of any other value are refused (`INCAN-T0001`). The language defines no decimal arithmetic.
+
+```incan
+def main() -> None:
+    small: list[u8] = [1u8, 2u8]
+    total: u8 = sum(small)                       # accepted: 3u8
+    count: int = sum([true, false, true])        # accepted: 2
+    halves: list[f32] = [0.5f32, 0.25f32]
+    half: f32 = sum(halves)                      # accepted: 0.75
+    lowest: i8 = -100i8
+    magnitude: i8 = abs(lowest)                  # accepted: 100
+    stop: u8 = 4u8
+    steps = range(stop)                          # accepted
+    wide: u64 = 4u64
+    refused = range(wide)                        # refused: u64 may not fit in int
+    pair = sum((1, 2))                           # refused: a tuple is not summed
 ```
 
 ## Rust interop numeric arguments

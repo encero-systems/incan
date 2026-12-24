@@ -1,12 +1,12 @@
 //! Anonymous unions reuse native enum layouts and legacy's normalized payload order and names.
 
 use incan_lang::lang::derives::{self, DeriveId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    BinaryOp, Carrier, Constant, EnumDeclaration, EnumVariant, ListLeaf, Operand, Place, PlanType, Projection,
-    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, carrier_position, list_leaf_type, source_span,
+    BinaryOp, Carrier, Constant, EnumDeclaration, EnumVariant, Operand, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, assign as plan_assign, carrier_position, source_span,
 };
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
@@ -153,83 +153,50 @@ fn retain_union(
     }
 }
 
-/// Normalize by legacy Rust payload spelling, retaining only scalar and previously admitted nominal members.
-pub fn union_members(
+/// Resolve each member once and use its stable payload key to order and deduplicate without a quadratic rescan.
+fn normalized_members(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
     enums: &[SourceEnumDeclaration],
     ty: &IncanType,
     intrinsics: &[EnumDeclaration],
-) -> Result<Vec<PlanType>, String> {
+) -> Result<BTreeMap<String, PlanType>, String> {
     let IncanType::Generic { args, .. } = ty else {
         return Err(format!("unsupported Body IR union type {ty}"));
     };
     if !ty.is_union() {
         return Err(format!("unsupported Body IR union type {ty}"));
     }
-    let mut members = Vec::new();
-    let mut keys: Vec<String> = Vec::new();
+    let mut members = BTreeMap::new();
     for argument in args {
         let member = native_source_type(constructors, nominals, enums, &[], argument, intrinsics, "")?;
         if member == PlanType::Unit {
             return Err("unsupported Body IR optional union".into());
         }
-        let key = legacy_spelling(&member)
+        let key = crate::union_payload_keys::payload_key(&member)
             .map_err(|reason| format!("unsupported Body IR union member {argument}: {reason}"))?;
-        if !keys.contains(&key) {
-            keys.push(key);
-            members.push(member);
-        }
+        members.entry(key).or_insert(member);
     }
-    let mut sorted = keys.clone();
-    sorted.sort();
-    let mut ordered = Vec::with_capacity(members.len());
-    for key in &sorted {
-        for (index, candidate) in keys.iter().enumerate() {
-            if candidate == key {
-                ordered.push(members[index].clone());
-            }
-        }
-    }
-    if ordered.len() < 2 {
+    if members.len() < 2 {
         return Err("unsupported Body IR degenerate union".into());
     }
-    Ok(ordered)
+    Ok(members)
 }
 
-/// The legacy Rust payload keys used for normalization and generated union identity.
-fn legacy_spelling(ty: &PlanType) -> Result<String, String> {
-    Ok(match ty {
-        PlanType::Int => "i64".into(),
-        PlanType::Float => "f64".into(),
-        PlanType::Bool => "bool".into(),
-        PlanType::String => "String".into(),
-        PlanType::FrozenStr => "FrozenStr".into(),
-        PlanType::U8 => "u8".into(),
-        PlanType::Model(_, name) | PlanType::Enum(_, name) => name.clone(),
-        PlanType::List(leaf, depth) => return list_spelling(leaf, *depth),
-        _ => return Err("unsupported Body IR union member".into()),
-    })
-}
-
-/// A scalar-leaf list member as legacy's nested `Vec` payload key; tuple leaves stay refused.
-fn list_spelling(leaf: &ListLeaf, depth: i64) -> Result<String, String> {
-    let mut spelling = legacy_spelling(&list_leaf_type(leaf))?;
-    for _ in 0..depth {
-        spelling = format!("Vec<{spelling}>");
+/// Preserve the existing FNV-1a owner over sorted payload keys without joining or regenerating them.
+fn union_name<'a>(keys: impl Iterator<Item = &'a str>) -> String {
+    let mut hash = 14_695_981_039_346_656_037_u64;
+    let mut first = true;
+    for key in keys {
+        if !first {
+            hash = (hash ^ u64::from(b'|')).wrapping_mul(1_099_511_628_211);
+        }
+        first = false;
+        for byte in key.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
+        }
     }
-    Ok(spelling)
-}
-
-/// Legacy's FNV-1a name over normalized Rust payload keys.
-fn union_name(members: &[PlanType]) -> Result<String, String> {
-    let keys = members.iter().map(legacy_spelling).collect::<Result<Vec<_>, _>>()?;
-    let mut hash: u64 = 14_695_981_039_346_656_037;
-    for byte in keys.join("|").bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(1_099_511_628_211);
-    }
-    Ok(format!("__IncanUnion{hash:016x}"))
+    format!("__IncanUnion{hash:016x}")
 }
 
 /// Publish the emitted wrapper and payload order, preserving the checker's semantic carrier and nominal owners.
@@ -338,8 +305,8 @@ pub fn require_native_union_signature(
 
 /// Construct a normalized union only after its nested payload layouts have been retained.
 ///
-/// A source-owned union derives Clone and exposes Debug only when every payload supports it. An admitted Loaf alias
-/// uses its owner's implementations and callable object types.
+/// A source-owned union derives Clone and exposes Debug only when every payload supports the corresponding trait. An
+/// admitted Loaf alias uses its owner's implementations and callable object types.
 pub fn lower_union_declaration(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -378,14 +345,15 @@ pub fn lower_union_declaration(
         name = item.rsplit("::").next().unwrap_or_default().to_owned();
     }
     if name.is_empty() {
-        members = union_members(
+        let normalized = normalized_members(
             constructors,
             &module.nominal_declarations,
             &module.enum_declarations,
             ty,
             intrinsics,
         )?;
-        name = union_name(&members)?;
+        name = union_name(normalized.keys().map(String::as_str));
+        members = normalized.into_values().collect();
     }
     let variants: Vec<EnumVariant> = members
         .iter()
@@ -403,14 +371,14 @@ pub fn lower_union_declaration(
             .map(|(index, _)| format!("{name}_callable_{index}"))
             .collect();
     }
-    let member_debug = native_item.is_empty() && !members.iter().any(|member| matches!(member, PlanType::Closure(_)));
-    let mut declaration = EnumDeclaration::new(
-        name,
-        true,
-        variants,
-        vec![derives::as_str(DeriveId::Clone).into()],
-        source_span(file, 1, 1),
-    );
+    let (clone, debug) = crate::union_capabilities::capabilities(&members, intrinsics);
+    let member_debug = native_item.is_empty() && debug;
+    let native_derives = if clone {
+        vec![derives::as_str(DeriveId::Clone).into()]
+    } else {
+        Vec::new()
+    };
+    let mut declaration = EnumDeclaration::new(name, true, variants, native_derives, source_span(file, 1, 1));
     declaration.library_item = native_item;
     declaration.source_type = ty.to_string();
     declaration.semantic_key = Some(authored_plan_checked_type(

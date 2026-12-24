@@ -159,6 +159,8 @@ fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'st
         native_input_contracts: _,
         explicit_local_modes: _,
         explicit_input_flow: _,
+        // Static-reader storage ends are derived after record settlement, never transported.
+        static_reader_flows: _,
         // The mutation record transports this graph's source projection; restore rebuilds it at settlement.
         mutation_flows: _,
         explicit_input_copy: _,

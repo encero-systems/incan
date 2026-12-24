@@ -73,6 +73,7 @@ impl TypeChecker {
     /// Resolve the output type of one checked await operand.
     fn await_output_type(&mut self, expr: &Spanned<Expr>, ty: &ResolvedType) -> Option<ResolvedType> {
         if self.expr_is_async_call_realization(expr) {
+            self.consume_async_call(expr);
             return Some(ty.clone());
         }
         if self.rust_associated_type(ty, "std::future::Future", "Output").is_none()

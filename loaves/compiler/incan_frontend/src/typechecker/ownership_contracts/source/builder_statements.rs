@@ -798,7 +798,10 @@ impl Builder<'_> {
         let candidate = self.checker.loop_item_candidates.get(&iter.span).cloned();
         let takes_items = self.checker.type_info.for_loop_takes_items(iter.span);
         let iterable = if takes_items { None } else { self.optional_place(iter)? };
-        let retained = if takes_items || self.uses_ordinary_iteration_access(iter.span) {
+        // A static reader written in the loop header is the loop's own lazy value: it retains its source like a
+        // bound reader, rather than taking the ordinary iteration access of a call.
+        let static_reader = self.static_effects.is_some() && self.retains_lazy_value(iter);
+        let retained = if takes_items || (self.uses_ordinary_iteration_access(iter.span) && !static_reader) {
             None
         } else {
             self.retained_result(iter, incoming.clone(), false)?
@@ -808,7 +811,12 @@ impl Builder<'_> {
             None => self.expression(iter, incoming, takes_items)?,
         };
         let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
-        let (mut item_loans, item_sources, mut evaluated) = self.iterable_holdings(iter, evaluated)?;
+        // A static reader carries its loans in the retained result, added after the poll below.
+        let (mut item_loans, item_sources, mut evaluated) = if static_reader && retained.is_some() {
+            (Default::default(), Default::default(), evaluated)
+        } else {
+            self.iterable_holdings(iter, evaluated)?
+        };
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -834,6 +842,12 @@ impl Builder<'_> {
             ),
             None => vec![header],
         };
+        let retained_loans = retained.as_ref().map(|result| result.loans.clone()).unwrap_or_else(|| {
+            super::super::checked_graph_place(iter, &self.checker.type_info)
+                .map(|place| self.graph.stored_dependencies(&place).to_vec())
+                .unwrap_or_default()
+        });
+        poll = self.poll_static_environments(&retained_loans, iter.span, poll);
         if let Some(result) = retained {
             item_loans.extend(result.loans.iter().copied());
             poll = self.poll_retained_loans(&result.loans, iter.span, poll)?;

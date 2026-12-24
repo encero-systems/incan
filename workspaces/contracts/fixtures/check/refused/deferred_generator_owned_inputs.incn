@@ -1,0 +1,16 @@
+# behavior: Deferred generators refuse loan-bearing producer inputs and item values before lowering
+# expect-diagnostic: INCAN-T0001
+
+
+def produce(value: Borrowed[int]) -> Generator[int]:
+    """The producer cannot retain its caller's borrowed value."""
+    yield value
+
+
+def borrow_items() -> None:
+    """Use int(value) for an owned item or keep the comprehension eager."""
+    value = 2
+    loan: Borrowed[int] = value
+    inputs = [loan]
+    result = (item for item in inputs).collect()
+    assert len(result) == 1

@@ -234,7 +234,7 @@ impl<'a> StorageRoot<'a> {
     fn from_source(root: &'a flow::Root) -> Self {
         match root {
             flow::Root::Binding(identity) => Self::Slot(LendingSlot::Source(identity)),
-            root @ flow::Root::Temporary { .. } => Self::Invocation(root),
+            root @ (flow::Root::Temporary { .. } | flow::Root::DeferredEnvironment { .. }) => Self::Invocation(root),
         }
     }
 }

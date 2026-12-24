@@ -328,11 +328,6 @@ pub fn target_read(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    // Only the binding remembers a partial's supplied flags, so a partial is called or moved into a binding, never
-    // read.
-    if partial_flags(builder, target.local).is_some() {
-        return Err("unsupported Body IR partial read outside a call or a binding".into());
-    }
     let ty = place_type(&builder.locals, &target);
     if callable_copy_type(&ty) {
         return match fact {
@@ -617,15 +612,6 @@ pub fn scalar_constant(constant: &SourceConstant, span: &SourceSpan) -> Result<O
         SourceConstant::TypeToken(_) => Err("type token constants require their checked represented type".into()),
         SourceConstant::FrozenAggregate(..) => Err("unsupported Body IR frozen aggregate scalar constant".into()),
     }
-}
-
-/// The default flags recorded for a local that holds a closure whose parameters carry defaults.
-pub fn partial_flags(builder: &Builder, local: i64) -> Option<&[bool]> {
-    builder
-        .partial_callables
-        .iter()
-        .find(|entry| entry.0 == local)
-        .map(|entry| entry.1.as_slice())
 }
 
 /// Reject a lexical capture before any source read or write can enter an uninitialized callback frame.

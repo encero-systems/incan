@@ -11,6 +11,8 @@ use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 
 /// An invocation uses the closure's retained loans and transfers its environment when the body takes a capture.
 pub(super) struct BoundClosure {
+    /// Exact lexical body whose checked deferred effects execute at invocation.
+    expression: Span,
     pub(super) borrowed: Vec<Path>,
     pub(super) consumes_environment: bool,
     /// A local bound method has a checked receiver loan to use at every invocation.
@@ -47,6 +49,12 @@ impl Builder<'_> {
     ) -> Result<Vec<usize>, Unavailable> {
         let captured = self.evaluate_closure_captures(closure, false, incoming)?;
         let method_receiver = self.bound_method_value(closure);
+        if self.static_effects.is_some() && !method_receiver {
+            self.root(&local, closure.span)?;
+            self.graph
+                .dependent_locals
+                .insert(local.clone(), captured.loans.iter().map(|(_, loan)| *loan).collect());
+        }
         if method_receiver {
             // A bound receiver is a stored dependency. Lexical closure records would require an exclusive
             // capture to be a reborrow of a previously declared local alias.
@@ -69,6 +77,7 @@ impl Builder<'_> {
         self.closures.insert(
             local,
             BoundClosure {
+                expression: closure.span,
                 borrowed: captured.borrowed,
                 consumes_environment: captured.consumes_environment,
                 method_receiver,
@@ -120,6 +129,15 @@ impl Builder<'_> {
             });
         }
         let result = self.inline_closure_input(closure, incoming)?;
+        if self.static_effects.is_some()
+            && result.loans.iter().any(|id| {
+                self.graph.loans.get(id.0).is_some_and(|loan|
+                matches!(&loan.source.root, Root::Binding(root) if root.kind == SemanticSourceTargetKind::Static))
+            })
+        {
+            self.escape_retained_result(result, closure.span)?;
+            return Ok(());
+        }
         for id in &result.loans {
             let Some(loan) = self.graph.loans.get(id.0) else {
                 continue;
@@ -194,6 +212,7 @@ impl Builder<'_> {
             .collect::<std::collections::BTreeSet<_>>();
         let mut consumes_environment = false;
         for capture in &captures {
+            self.require_static_capture_effects(&capture.ty, closure.span)?;
             let identity = capture
                 .identity
                 .clone()
@@ -229,7 +248,13 @@ impl Builder<'_> {
             // A Copy capture can read through a loan into the new environment without transferring its source.
             let copies_value = !capture.writes
                 && (self.copy_value(&capture.ty) || (!retained_place && project_owned_captures && can_snapshot));
-            let transfers_capture = !copies_value && transfers.contains(&identity);
+            let static_reader = self.static_effects.is_some()
+                && self.graph.dependent_locals.contains_key(&identity)
+                && (capture.ty.iterator_item_type().is_some()
+                    || matches!(&capture.ty,
+                    ResolvedType::Generic(name, _) if incan_lang::lang::types::collections::from_str(name)
+                        == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator)));
+            let transfers_capture = !copies_value && (transfers.contains(&identity) || static_reader);
             if transfers_capture && retained_place {
                 return Err(refuse(
                     "an owning closure capture cannot transfer from a borrowed place",
@@ -503,8 +528,18 @@ impl Builder<'_> {
         let Some(binding) = self.closures.get(closure) else {
             return Ok(incoming);
         };
+        let expression = binding.expression;
         let borrowed = binding.borrowed.clone();
         let consumes_environment = binding.consumes_environment;
+        if self
+            .static_deferred
+            .is_some_and(|effects| effects.contains_key(&expression))
+        {
+            incoming = self.static_deferred_effects(expression, span, incoming);
+            let dependencies: Vec<_> = borrowed.iter().filter_map(|path| path.through).collect();
+            incoming = self.poll_static_environments(&dependencies, span, incoming);
+            self.static_lexical_calls.insert(span);
+        }
         for path in borrowed {
             incoming = {
                 let use_of_borrow = Event::Access {

@@ -499,6 +499,7 @@ pub fn generator_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str, leaf: &ListLeaf, dept
     } else {
         list_type(tcx, leaf, depth)?
     };
+    let element = crate::native_loans::generator_value(tcx, element);
     Ok(Ty::new_adt(
         tcx,
         tcx.adt_def(definition),
@@ -512,7 +513,7 @@ fn function_pointer_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Res
         function: "function pointer".into(),
         reason: "callable signature has no return type".into(),
     })?;
-    let (inputs, bound) = bound_callable_inputs(tcx, parameters)?;
+    let (inputs, bound) = bound_callable_inputs(tcx, parameters, result)?;
     let signature = tcx.mk_fn_sig_safe_rust_abi(inputs, native_type(tcx, result)?);
     Ok(Ty::new_fn_ptr(
         tcx,
@@ -524,15 +525,25 @@ fn function_pointer_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Res
 ///
 /// Body-local references use erased regions, but every input reference, including those nested in collection
 /// elements, must agree with rustc's higher-ranked AST declarations. Nested callable signatures keep their own
-/// binders and are not traversed.
+/// binders and are not traversed. A generator step instead uses the runtime's erased item regions, matching its AST.
 fn bound_callable_inputs<'tcx>(
     tcx: TyCtxt<'tcx>,
     parameters: &[PlanType],
+    result: &PlanType,
 ) -> Result<(Vec<Ty<'tcx>>, Vec<rustc_middle::ty::BoundVariableKind<'tcx>>), PlanError> {
     let inputs = parameters
         .iter()
         .map(|parameter| native_type(tcx, parameter))
         .collect::<Result<Vec<_>, _>>()?;
+    if matches!(result, PlanType::Generator(..)) {
+        return Ok((
+            inputs
+                .into_iter()
+                .map(|value| crate::native_loans::generator_value(tcx, value))
+                .collect(),
+            Vec::new(),
+        ));
+    }
     Ok(crate::native_loans::inputs(tcx, &inputs))
 }
 
@@ -660,7 +671,7 @@ fn bounded_callable_object_type<'tcx>(
         .lang_items()
         .fn_once_output()
         .ok_or_else(|| missing("FnOnce::Output"))?;
-    let (inputs, bound) = bound_callable_inputs(tcx, parameters)?;
+    let (inputs, bound) = bound_callable_inputs(tcx, parameters, result)?;
     let arguments = Ty::new_tup(tcx, &inputs);
     let bound = tcx.mk_bound_variable_kinds(&bound);
     let mut predicates = vec![

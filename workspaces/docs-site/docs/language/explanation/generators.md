@@ -47,6 +47,31 @@ cleaned = (line.strip() for line in lines if line.strip() != "")
 
 Both forms produce `Generator[T]`. The difference is how much structure the producer needs. If naming intermediate steps makes the logic easier to read, use a generator function. If the pipeline is short and local, use a generator expression.
 
+## Reading a static source
+
+A local generator expression can read a static collection in place. Its source guard stays with the lazy reader, using the same read loan as an eager static loop. The collection and its read-only elements stay in their original storage; constructing the reader does not take a snapshot.
+
+```incan
+static ROWS: list[int] = [1]
+
+def main() -> None:
+    values = (row for row in ROWS)
+    for value in values:
+        println(value)
+```
+
+The compiler checks the reader's complete lifetime. It must finish inside one function, and neither its deferred work nor anything called while it is live may write the static. The same rule covers iterator adapter chains written directly on static collections. Returning, storing or sending a reader, or capturing it in an escaping Callable, prevents this proof. A write after the reader finishes is allowed.
+
+When the proof fails, the checker names the static and the reader and identifies the conflicting write, escape or unproven effect. To keep a reader independent of later writes or let it escape, make the snapshot explicit:
+
+```incan
+values = (row for row in ROWS.clone())
+ROWS.append(2)
+println(values.sum())
+```
+
+The copied source belongs to `values`; changing `ROWS` does not change that snapshot. An owned result still copies a requested element when its type requires it. See [reading static collections](ownership_declarations.md#reading-static-collections-in-a-loop) for guard cleanup and nested readers.
+
 ## Laziness and helper chains
 
 Iterator adapters such as `map`, `filter`, and `take` preserve laziness. They build another iterator pipeline instead of building intermediate lists.

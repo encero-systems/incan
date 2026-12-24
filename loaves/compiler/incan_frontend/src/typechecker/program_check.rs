@@ -234,6 +234,7 @@ impl TypeChecker {
         #[cfg(test)]
         self.body_enclosing_observations.clear();
         self.check_work = CheckWork::default();
+        self.type_info.protocols.static_reader_flows.clear();
         self.body_checks.clear();
         self.record_positions.pending.clear();
         self.record_positions.types.clear();
@@ -442,7 +443,7 @@ impl TypeChecker {
         let settled = if self.legacy_body_checking {
             self.legacy_resolve_mut_arguments();
             self.refuse_copying_dict_lookups_of_uncopyable_values();
-            Ok(())
+            Ok(super::ownership_contracts::flow::MutationEffects::default())
         } else {
             self.settle_body_checks(&mut positions)
         };
@@ -455,6 +456,8 @@ impl TypeChecker {
                 CompileError::new(format!("internal compiler error: {fault}"), Span::default())
                     .with_note("this is a defect in the compiler, not an error in the program"),
             );
+        } else if let Ok(effects) = settled {
+            self.validate_static_readers(program, &effects);
         }
     }
 
@@ -536,6 +539,7 @@ impl TypeChecker {
                 .push(CompileError::type_error(error.to_string(), Span::default()));
         }
         self.refuse_untyped_values();
+        self.finish_async_call_uses(0);
         // Split fatal errors from non-fatal diagnostics.
         let all = std::mem::take(&mut self.errors);
         let (fatal, non_fatal): (Vec<_>, Vec<_>) = all

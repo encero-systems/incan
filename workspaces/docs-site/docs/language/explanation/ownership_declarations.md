@@ -14,6 +14,8 @@ Inference may choose how to satisfy an explicit mode, but it may not weaken it. 
 
 When an obligation cannot be met, the program is refused at its source. The compiler never repairs a conflict by copying a value, copying a whole container, acquiring a lease or switching to a runtime ownership check. An author who wants an independent value writes the clone; an author who wants a retained reader uses an API that owns what keeps the reader valid. Keeping those operations visible keeps their cost and retention visible too.
 
+Rest parameters collect a call's arguments into a fresh owned list or dictionary. Their element annotation states which values the pack holds; it does not grant borrowed or exclusive access to each caller argument. Use `*values: T` or `**values: T` for these packs. A `mut` rest binding changes only that fresh pack. A callable that needs to borrow an existing collection instead takes a named parameter such as `values: Borrowed[list[T]]`, so the source and duration of that loan remain explicit.
+
 ## Views and retained readers
 
 A returned view is access to existing storage. `def edit_address(mut self) -> Reference[Address] from self.address` gives the caller the customer's own address, so the caller's edits reach the customer and the customer's address stays borrowed while the view is used. The `from` clause is the published relationship: a caller knows which input, and which field of it, the result depends on without reading the implementation, and the implementation must prove that it returns from that place.
@@ -48,6 +50,16 @@ The explicit clone owns the snapshot. See the [local binding rules](../reference
 
 A static owns one live value behind its storage lock. An eager loop that only reads that value can keep the read guard for the loop and lend its elements, avoiding a copy of the collection or a read-only element. The compiler checks the complete body and the source functions it calls. A write, suspension, an escaping reference, or an effect it cannot establish keeps the existing snapshot behavior. Such a loop takes the read guard of every static its body reads when it starts, in the one order every guard on a static is taken in, so its body takes no further lock and two threads never wait on each other's guards. Owning an element still copies that requested element when its type requires it.
 
-The guard is released when the loop finishes, breaks, returns, propagates an error, or unwinds. Nested readers on the same thread share the active guard; readers on other threads take their own shared guards. This storage access does not change an explicit ownership obligation or allow a returned view to escape its source. Lazy generators follow their separate [source-dependency rules](../reference/generators.md#generator-expressions).
+The guard is released when the loop finishes, breaks, returns, propagates an error, or unwinds. Nested readers on the same thread share the active guard; readers on other threads take their own shared guards. This storage access does not change an explicit ownership obligation or allow a returned view to escape its source.
 
 A static also stays locked while other code runs on it: a method called on the static, or a Callable passed to a call that changes part of a static in place, such as a Rust function given `ROWS[0]`. If that code, or a function it calls whose body the compiler sees, names the same static again, the program is refused at compile time, because that use would wait for its own lock. In a method, use `self`; otherwise take the value into a local first. A Callable passed to such a call also may not read a static whose lock comes earlier in the order. When the code that runs cannot be seen, such as a Callable stored in a field, the program runs, and a use of the locked static from the same thread stops with an error that names the static instead of waiting forever.
+
+A generator expression over a static collection, or an iterator adapter chain written directly on that static, can retain the same read loan. The compiler must prove the reader's complete lifetime stays inside one function, including its deferred work and the functions it calls. It lends the collection and read-only items where they are stored. Exhaustion, a consuming terminal, or dropping the reader releases its source guard.
+
+A write while the reader is live, an escaping reader, or an effect the compiler cannot establish is refused. This includes returning or storing the reader elsewhere, sending it to another task, and retaining it in an escaping Callable. The diagnostic names the static and reader and points to the write or escape. Use an explicit snapshot when the reader needs an independent source:
+
+```incan
+values = (row for row in ROWS.clone())
+```
+
+The snapshot owns its copied collection. See [static generator sources](generators.md#reading-a-static-source) for the lifetime rule and [generator source dependencies](../reference/generators.md#generator-expressions) for the general reader rules.

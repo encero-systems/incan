@@ -1,5 +1,5 @@
 [project]
-name = "refused_dependency_default_calling_a_builtin"
+name = "dependency_default_calling_a_builtin"
 version = "0.1.0"
 
 [project.scripts]

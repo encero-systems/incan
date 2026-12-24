@@ -1,4 +1,4 @@
-# behavior: A function or method returns the closure that a local holds, also after a call of it and on several paths (RFC 154)
+# behavior: Functions, methods and closures return retained closures; a closure default is evaluated in its declaration frame; partial presets cross callback, return, capture and collection boundaries
 # expect-stdout:
 #   2
 #   2
@@ -42,7 +42,70 @@ def repeated(name: str) -> Callable[(int) -> list[str]]:
     return run
 
 
+def default_step(value: int, step: Callable[(int) -> int] = (item) => item + 1) -> int:
+    """Evaluate the closure default at each omitted argument boundary."""
+    return step(value)
+
+
+def add_with_default(value: int, step: int = 1) -> int:
+    """Keep the source default after a partial crosses a value boundary."""
+    return value + step
+
+
+def invoke_partial(callback: Callable[() -> int]) -> int:
+    """Invoke a callback through its erased zero-input signature."""
+    return callback()
+
+
+def bounded_partial[F with Callable[() -> int]](callback: F) -> int:
+    """Invoke a partial through its retained generic callable contract."""
+    return callback()
+
+
+def returned_partial() -> Callable[() -> int]:
+    """Return an owned partial whose presets outlive this frame."""
+    return partial add_with_default(value=2)
+
+
+model PartialParcel:
+    value: int
+
+
+def inspect_partial(value: PartialParcel, names: list[str] = ["default"], tags: set[int] = {1}) -> int:
+    """Borrow selected collection inputs while the presence carrier owns them."""
+    return value.value + len(names) + len(tags)
+
+
+def small_partial(value: i16, other: i16 = 1) -> i16:
+    """Use the same presence layout for a narrower numeric preset."""
+    return value + other
+
+
 def main() -> None:
+    """Exercise returned, nested and defaulted callable values."""
+    outer: Callable[(int) -> Callable[(int) -> int]] = (a) => (b) => a + b
+    assert outer(2)(3) == 5
+    assert default_step(2) == 3
+    call = partial default_step(value=4)
+    assert call() == 5
+    erased = partial add_with_default(value=2)
+    assert invoke_partial(erased) == 3
+    generic = partial add_with_default(value=2)
+    assert bounded_partial(generic) == 3
+    assert returned_partial()() == 3
+    captured = partial add_with_default(value=2)
+    held: Callable[() -> int] = () => captured()
+    assert held() == 3
+    collected = partial add_with_default(value=2)
+    callbacks: list[Callable[() -> int]] = [collected]
+    assert callbacks[0]() == 3
+    owned = partial inspect_partial(value=PartialParcel(value=2), names=["preset"], tags={2})
+    assert owned() == 4
+    assert owned(names=["override"]) == 4
+    source_defaults = partial inspect_partial(value=PartialParcel(value=2))
+    assert source_defaults() == 4
+    narrow = partial small_partial(value=2)
+    assert narrow() == 3
     names = ["a", "b"]
     println(counter(names)())
     println(greeter("Ann")("Hello"))

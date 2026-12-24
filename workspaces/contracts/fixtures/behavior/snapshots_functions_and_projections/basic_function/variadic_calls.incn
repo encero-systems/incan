@@ -25,7 +25,18 @@ def collect_via_method(xs: list[int], kw: dict[str, str]) -> int:
     return collector.collect(1, *xs, name="inline", **kw)
 
 
+def mutable_packs(mut *items: int, mut **labels: int) -> int:
+    """Change this call's fresh packs while preserving spread sources."""
+    items.append(3)
+    labels["new"] = 3
+    return len(items) + len(labels)
+
+
 pub def main() -> None:
+    source = [1, 2]
+    labels = {"a": 1}
+    assert mutable_packs(*source, **labels) == 5
+    assert source == [1, 2] and labels == {"a": 1}
     xs_direct = [2, 3]
     kw_direct = {"name": "demo"}
     xs_callable = [4, 5]

@@ -110,7 +110,49 @@ pub def describe_optional_narrow(value: int | str | None) -> str:
             return value.upper()
 
 
+def measure_tuple_member(value: tuple[int, str] | str) -> int:
+    """Retain a tuple payload through the normalized anonymous union layout."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+
+def measure_dict_member(value: dict[str, int] | str) -> int:
+    """Retain a dictionary payload with its concrete key and value carriers."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+
+def measure_set_member(value: set[int] | str) -> int:
+    """Retain a set payload rather than limiting unions to lists."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+
+def sized_member(value: i16 | str) -> int:
+    """Normalize a sized numeric member through its registry-owned type spelling."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return int(value)
+
+
+def retain_generator_member(value: Generator[int] | int) -> Generator[int] | int:
+    """Move a deferred producer through a union without granting it Clone or Debug."""
+    return value
+
+
 pub def main() -> None:
+    assert measure_tuple_member((2, "x")) == 2
+    assert measure_dict_member({"x": 2}) == 1
+    assert measure_set_member({2}) == 1
+    assert sized_member(2) == 2
+    retain_generator_member((value for value in [1, 2]))
     println(f"{normalize(parse_value(true))} {normalize(parse_value(false))}")
     println(f"{describe(parse_value(true))} {describe(parse_value(false))}")
     println(f"{label("hello")} {label(None)}")

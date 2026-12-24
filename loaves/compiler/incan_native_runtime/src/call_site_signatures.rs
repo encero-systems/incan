@@ -46,9 +46,8 @@ fn every_runtime_function_takes_its_call_site_types() {
     pin_functions_r_to_z();
 }
 
-/// Pin the runtime functions from `absolute_int` to `greater_text` to their call-site signatures.
+/// Pin the runtime functions from `add_newtype_sum` to `greater_text` to their call-site signatures.
 fn pin_functions_a_to_h() {
-    let _: fn(i64) -> i64 = crate::absolute_int;
     let _: fn(i64, i64) -> i64 = crate::add_newtype_sum;
     let _: fn(incan_std_primitives::iter::Generator<i64>, fn(i64) -> bool) -> bool = crate::all_int_generator;
     let _: fn(incan_std_primitives::iter::Generator<i64>, fn(i64) -> bool) -> bool = crate::any_int_generator;
@@ -301,9 +300,8 @@ fn pin_functions_r_to_z() {
     let _: for<'a> fn(&'a std::string::String) -> std::vec::Vec<std::string::String> = crate::split_whitespace_text;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::starts_text;
     let _: for<'a> fn(&'a std::string::String) -> std::string::String = crate::strip_text;
-    let _: for<'a> fn(&'a std::vec::Vec<bool>) -> i64 = crate::sum_bool;
-    let _: for<'a> fn(&'a std::vec::Vec<i64>) -> i64 = crate::sum_int;
     let _: fn(incan_std_primitives::iter::Generator<i64>) -> i64 = crate::sum_int_generator;
+    let _: fn(i64, i64, i64, bool) -> i64 = crate::sum_range;
     let _: fn(
         incan_std_primitives::iter::Generator<i64>,
         fn(i64) -> bool,

@@ -32,6 +32,22 @@ def make[T with Default]() -> T:
     return T.default()
 
 
+const EMPTY_TEXT: FrozenStr = ""
+const EMPTY_BYTES: FrozenBytes = b""
+const EMPTY_LIST: FrozenList[int] = []
+const ONE_SET: FrozenSet[int] = {1}
+const EMPTY_DICT: FrozenDict[str, int] = {}
+
+
+@derive(Default)
+model FrozenDefaults:
+    text: FrozenStr = EMPTY_TEXT
+    raw: FrozenBytes = EMPTY_BYTES
+    values: FrozenList[int] = EMPTY_LIST
+    members: FrozenSet[int] = ONE_SET
+    lookup: FrozenDict[str, int] = EMPTY_DICT
+
+
 pub def main() -> None:
     settings = Settings.default()
     println(settings.theme)
@@ -43,3 +59,9 @@ pub def main() -> None:
     holder: Holder[int] = Holder.default()
     println(holder.size)
     println(Outer.default().inner.x)
+    frozen = FrozenDefaults.default()
+    assert len(frozen.text) == 0
+    assert len(frozen.raw) == 0
+    assert len(frozen.values) == 0
+    assert len(frozen.members) == 1
+    assert len(frozen.lookup) == 0

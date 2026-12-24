@@ -32,6 +32,8 @@ pub(super) mod place_bindings;
 pub(super) mod projection;
 mod report;
 mod source;
+mod static_readers;
+pub(in crate::typechecker) use static_readers::StaticReaderFlow;
 pub(super) mod stored_borrows;
 mod trait_inputs;
 pub(super) mod type_answers;
@@ -806,6 +808,10 @@ pub(super) fn checked_graph_place(expression: &Spanned<Expr>, facts: &TypeCheckI
 /// Return whether a body stores, returns or loops over a compiler-authenticated lazy result. Terminal iterator
 /// expressions produce no retained dependency and must not widen ordinary bodies into the explicit ownership profile.
 fn body_retains_lazy_result(body: &[Spanned<Statement>], facts: &TypeCheckInfo) -> bool {
+    // Static readers are checked after all selected source callees have settled.
+    if static_readers::has_static_reader(body, facts) {
+        return false;
+    }
     for (index, statement) in body.iter().enumerate() {
         let tail = &body[index + 1..];
         let retains = match &statement.node {

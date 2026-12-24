@@ -6,11 +6,11 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{GeneratorBody, Operand as SourceOperand, Rvalue, StatementKind};
 
-use crate::closures::closure_capture_type;
+use crate::closures::{borrowed_capture, closure_capture_type, reference_capture};
 use crate::frame::{Builder, read_place, temporary, value_type};
 use crate::generators::{generator_element, generator_shape};
-use crate::lists::{is_builtin_iteration, is_owned_list, list_element};
-use crate::numerics::numeric_carrier;
+use crate::layout_types::collection_leaf;
+use crate::lists::{is_builtin_iteration, list_element};
 use crate::plan_indices::table_position;
 
 /// Return the Body IR local the deferred body polls each first-source item into.
@@ -149,7 +149,6 @@ pub(crate) fn zip_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<
 /// A compiled step value and the checked ABI that selects its exact native chain.
 pub(crate) struct GeneratorStepInput {
     pub(crate) item: PlanType,
-    pub(crate) captures: bool,
     pub(crate) operand: Operand,
 }
 
@@ -170,46 +169,32 @@ pub(crate) fn checked_step_item(builder: &Builder, binding: i64, source: &Operan
 
 /// Name the runtime chain family for a first-source item the step takes by value.
 ///
-/// Sized numerics, decimals, tuples, owned lists and models use the generic item chain, preserving exact storage and
-/// the step's by-value ownership.
+/// Every admitted owned collection element layout uses the existing generic item chain. The checker refuses
+/// reference-valued deferred items before this static runtime boundary.
 fn item_family(item: &PlanType) -> Result<&'static str, String> {
+    if crate::explicit_arguments::reference_contract(item).is_ok() {
+        return Ok("item");
+    }
     match item {
         PlanType::Int => Ok("int"),
         PlanType::Float => Ok("float"),
         PlanType::Bool => Ok("bool"),
         PlanType::String => Ok("str"),
-        PlanType::Tuple(_) | PlanType::Model(..) | PlanType::Decimal => Ok("item"),
-        _ if numeric_carrier(item) => Ok("item"),
-        _ if is_owned_list(item) => Ok("item"),
-        _ => Err(
-            "unsupported Body IR generator expression item outside scalars, text, tuples, owned lists and models"
-                .into(),
-        ),
+        _ if collection_leaf(item).is_ok() => Ok("item"),
+        _ => Err("unsupported Body IR generator expression item without an admitted collection layout".into()),
     }
 }
 
-/// Admit reusable step captures: Copy numeric values, including decimals, and function pointers, or owned text, list,
-/// callable and zip snapshots.
+/// Admit reusable step captures: Copy numeric values and function pointers, or owned text, collection, tuple,
+/// nominal, callable and zip snapshots.
 ///
 /// Owned values are cloned out of the environment for each call, because the step runs once per item. A zip clone
-/// preserves both cursors without polling; borrowed zip handles and arbitrary generators remain refused.
+/// preserves both cursors without polling; borrowed zip handles and arbitrary generators remain refused. A shared
+/// loan crosses as a Copy reference: the checker admits one only from a static whose reader it proved local.
 pub fn step_capture_type(ty: &PlanType) -> bool {
-    match ty {
-        PlanType::Model(..) => false,
-        PlanType::Decimal => true,
-        PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ZipIterator(..) => true,
-        PlanType::Tuple(elements) => {
-            // Destructured loop items remain bound as a tuple in each nested step. Only scalar Copy tuples cross here.
-            elements.iter().all(|element| {
-                let item = tuple_element_type(element);
-                match item {
-                    PlanType::Tuple(_) => step_capture_type(&item),
-                    _ => closure_capture_type(&item, false) && item != PlanType::String,
-                }
-            })
-        }
-        _ => closure_capture_type(ty, false) || is_owned_list(ty),
-    }
+    (!borrowed_capture(ty) || reference_capture(ty))
+        && !matches!(ty, PlanType::NativeClosure(..) | PlanType::BorrowingClosure(_))
+        && (closure_capture_type(ty, false) || matches!(ty, PlanType::Decimal | PlanType::ZipIterator(..)))
 }
 
 /// Reify the lifted step as the function pointer a capture-free chain calls.
@@ -246,14 +231,11 @@ pub(crate) fn construct_chain(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let GeneratorStepInput {
-        item,
-        captures,
-        operand: step,
-    } = step;
+    let GeneratorStepInput { item, operand: step } = step;
     let result = builder.locals[table_position(output.local)].ty.clone();
     let source_type = value_type(builder, &source)?;
-    let declaration = chain_declaration(item, captures, source_type, result, span)?;
+    let callable = value_type(builder, &step)?;
+    let declaration = chain_declaration(item, callable, source_type, result, span)?;
     builder
         .claim_declared(declaration, span)?
         .emit_result(builder, vec![source, step], output, span)
@@ -262,7 +244,7 @@ pub(crate) fn construct_chain(
 /// Declare a native chain from its checked item, adapter and output carriers.
 pub(crate) fn chain_declaration(
     item: PlanType,
-    captures: bool,
+    callable: PlanType,
     source: PlanType,
     result: PlanType,
     span: &SourceSpan,
@@ -273,11 +255,10 @@ pub(crate) fn chain_declaration(
     };
     let element = generator_element(&leaf, depth);
     let signature = vec![item.clone(), result.clone()];
-    let callable = if captures {
-        PlanType::Closure(signature)
-    } else {
-        PlanType::FunctionPointer(signature)
-    };
+    if crate::closures::callable_signature(&callable)? != signature {
+        return Err("invalid native generator step callable signature".into());
+    }
+    let captures = !matches!(callable, PlanType::FunctionPointer(_));
     let (path, type_arguments) = if family == "item" {
         (
             "incan_native_runtime::item_callable_step_generator".to_owned(),

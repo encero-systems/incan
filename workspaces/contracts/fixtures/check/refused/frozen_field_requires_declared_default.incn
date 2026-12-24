@@ -1,0 +1,13 @@
+# behavior: Frozen fields require declared defaults rather than an unavailable implicit Default
+# expect-diagnostic: INCAN-T0001
+
+"""Give frozen fields explicit constant defaults when deriving Default."""
+
+
+@derive(Default)
+model FrozenFields:
+    text: FrozenStr
+    raw: FrozenBytes
+    values: FrozenList[int]
+    members: FrozenSet[int]
+    lookup: FrozenDict[str, int]

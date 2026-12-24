@@ -1,8 +1,30 @@
 # Former case parity_iterate_a_range_bound_to_a_local: a range bound to a local is iterated (parity corpus case 16)
 
 """A range bound to a local is iterated (parity corpus case 16)."""
+model Calls:
+    count: int
+
+
+def bound(mut calls: Calls) -> int:
+    """Evaluate one range bound before any consumer observes the list."""
+    calls.count += 1
+    return 3
+
+
+def observe_builtin_range() -> None:
+    """Use one materialized list across length, indexing, display and arithmetic observations."""
+    mut calls = Calls(count=0)
+    values = range(bound(calls))
+    assert calls.count == 1
+    assert len(values) == 3 and values[1] == 1 and sum(values) == 3
+    assert len(range(3)) == 3 and range(3)[1] == 1
+    assert str(range(3)) == "[0, 1, 2]"
+    assert values == [0, 1, 2]
+
+
 pub def main() -> None:
     """Print `total` after preparing the fixture inputs."""
+    observe_builtin_range()
     r = 0..10
     mut total = 0
     for i in r:

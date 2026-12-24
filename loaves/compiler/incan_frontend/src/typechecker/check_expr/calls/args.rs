@@ -535,12 +535,22 @@ impl TypeChecker {
         }
     }
 
+    /// Check one argument once under the same call context for ordinary, numeric and unpacked arguments.
+    pub(in crate::typechecker) fn check_call_argument_expression(
+        &mut self,
+        expression: &Spanned<Expr>,
+        expected: Option<&ResolvedType>,
+    ) -> ResolvedType {
+        self.call_argument_depth += 1;
+        let ty = self.check_expr_with_expected(expression, expected);
+        self.call_argument_depth -= 1;
+        ty
+    }
+
     /// Type-check all call arguments, including unpack arguments.
     pub(in crate::typechecker::check_expr) fn check_call_args(&mut self, args: &[CallArg]) {
         for arg in args {
-            self.call_argument_depth += 1;
-            self.check_expr(Self::call_arg_expr(arg));
-            self.call_argument_depth -= 1;
+            self.check_call_argument_expression(Self::call_arg_expr(arg), None);
         }
     }
 
@@ -550,12 +560,7 @@ impl TypeChecker {
         args: &[CallArg],
     ) -> Vec<ResolvedType> {
         args.iter()
-            .map(|arg| {
-                self.call_argument_depth += 1;
-                let ty = self.check_expr(Self::call_arg_expr(arg));
-                self.call_argument_depth -= 1;
-                ty
-            })
+            .map(|arg| self.check_call_argument_expression(Self::call_arg_expr(arg), None))
             .collect()
     }
 
@@ -590,9 +595,7 @@ impl TypeChecker {
             if is_closure(arg) {
                 continue;
             }
-            self.call_argument_depth += 1;
-            let ty = self.check_expr_with_expected(Self::call_arg_expr(arg), *slot);
-            self.call_argument_depth -= 1;
+            let ty = self.check_call_argument_expression(Self::call_arg_expr(arg), *slot);
             if let Some(slot) = slot {
                 self.infer_type_param_bindings(slot, &ty, &mut bindings);
             }
@@ -603,9 +606,7 @@ impl TypeChecker {
                 continue;
             }
             let expected = slot.map(|slot| crate::resolved_type_subst::substitute_resolved_type(slot, &bindings));
-            self.call_argument_depth += 1;
-            arg_types[index] = self.check_expr_with_expected(Self::call_arg_expr(arg), expected.as_ref());
-            self.call_argument_depth -= 1;
+            arg_types[index] = self.check_call_argument_expression(Self::call_arg_expr(arg), expected.as_ref());
         }
         arg_types
     }
@@ -673,15 +674,11 @@ impl TypeChecker {
                 CallArg::Positional(expr) => {
                     let expected = slots.positional_type(positional_index);
                     positional_index += 1;
-                    self.call_argument_depth += 1;
-                    arg_types.push(self.check_expr_with_expected(expr, expected));
-                    self.call_argument_depth -= 1;
+                    arg_types.push(self.check_call_argument_expression(expr, expected));
                 }
                 CallArg::Named(name, expr) => {
                     let expected = slots.keyword_type(&name.node);
-                    self.call_argument_depth += 1;
-                    arg_types.push(self.check_expr_with_expected(expr, expected));
-                    self.call_argument_depth -= 1;
+                    arg_types.push(self.check_call_argument_expression(expr, expected));
                 }
                 CallArg::PositionalUnpack(expr) => {
                     if let Some(items) = Self::shaped_positional_unpack_items(expr) {
@@ -691,9 +688,7 @@ impl TypeChecker {
                             if positional_index < slots.positional.len() {
                                 positional_index += 1;
                             }
-                            self.call_argument_depth += 1;
-                            item_types.push(self.check_expr_with_expected(item, expected));
-                            self.call_argument_depth -= 1;
+                            item_types.push(self.check_call_argument_expression(item, expected));
                         }
                         let plan_item_types = item_types.clone();
                         let ty = ResolvedType::Tuple(item_types);
@@ -702,9 +697,7 @@ impl TypeChecker {
                         arg_types.push(ty);
                     } else {
                         let expected = slots.rest_positional.map(|param| list_ty(param.ty.clone()));
-                        self.call_argument_depth += 1;
-                        let ty = self.check_expr_with_expected(expr, expected.as_ref());
-                        self.call_argument_depth -= 1;
+                        let ty = self.check_call_argument_expression(expr, expected.as_ref());
                         if let Some(item_types) = Self::shaped_positional_unpack_types(&ty) {
                             self.record_fixed_unpack_plan(expr.span, FixedUnpackPlan::Positional(item_types.to_vec()));
                         }
@@ -719,9 +712,7 @@ impl TypeChecker {
                             self.check_expr(key);
                             self.call_argument_depth -= 1;
                             let expected = Self::static_string_key(key).and_then(|name| slots.keyword_type(name));
-                            self.call_argument_depth += 1;
-                            value_types.push(self.check_expr_with_expected(value, expected));
-                            self.call_argument_depth -= 1;
+                            value_types.push(self.check_call_argument_expression(value, expected));
                         }
                         let value_ty = value_types.first().cloned().unwrap_or(ResolvedType::Unknown);
                         self.record_expr_type(expr.span, dict_ty(ResolvedType::Str, value_ty));
@@ -739,9 +730,7 @@ impl TypeChecker {
                         let expected = slots
                             .rest_keyword
                             .map(|param| dict_ty(ResolvedType::Str, param.ty.clone()));
-                        self.call_argument_depth += 1;
-                        arg_types.push(self.check_expr_with_expected(expr, expected.as_ref()));
-                        self.call_argument_depth -= 1;
+                        arg_types.push(self.check_call_argument_expression(expr, expected.as_ref()));
                     }
                 }
             }
@@ -841,6 +830,9 @@ impl TypeChecker {
         type_bindings: &mut std::collections::HashMap<String, ResolvedType>,
         context: CallArgumentValidationContext<'_>,
     ) -> bool {
+        for parameter in slots.rest_positional.into_iter().chain(slots.rest_keyword) {
+            self.refuse_rest_input_ownership(&parameter.ty, context.call_span);
+        }
         let context_callee = context.callee;
         let mut bindings = CallArgumentBindings::new(slots, type_bindings, context);
         for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {

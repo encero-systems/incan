@@ -32,6 +32,7 @@ pub(super) fn frame_local_storage<T>(
         polls: iterators,
         taking,
         pairs,
+        ..
     } = storage;
     let mut locals = Vec::with_capacity(body.locals.len() + 1);
     locals.push(finish(return_type.clone(), &body.span));

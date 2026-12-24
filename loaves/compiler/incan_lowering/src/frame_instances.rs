@@ -252,6 +252,7 @@ fn prepare_instance_carriers(
         intrinsics,
         body,
         &request.body,
+        &request.arguments,
         &files[selection.1],
         &program.recorded,
         selection.0.checked_role(),

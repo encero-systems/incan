@@ -50,6 +50,12 @@ pub(in crate::typechecker) enum ReadOnlyIndex {
 pub(in crate::typechecker) enum Root {
     /// Canonical parameter, receiver or local declaration with checked binding permissions.
     Binding(CanonicalSymbolId),
+    /// A frame-local lazy environment whose effect identity follows retained loans. It owns no source payload and
+    /// grants no executable input permission; source effects are checked only when the environment is polled.
+    DeferredEnvironment {
+        owner: CanonicalSymbolId,
+        expression: HirSourceSpan,
+    },
     /// Fresh call input storage. Only a selected aggregate view can extend its lifetime beyond the statement.
     Temporary {
         owner: CanonicalSymbolId,
@@ -339,7 +345,7 @@ impl Graph {
     pub(super) fn stored_dependencies(&self, place: &Place) -> &[LoanId] {
         match &place.root {
             Root::Binding(root) => self.dependent_locals.get(root).map(Vec::as_slice).unwrap_or_default(),
-            Root::Temporary { .. } => &[],
+            Root::Temporary { .. } | Root::DeferredEnvironment { .. } => &[],
         }
     }
 

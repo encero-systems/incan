@@ -5,7 +5,8 @@
 //! `model` or `class` member that neither derives nor adopts it used to pass the check and fail the build instead
 //! (#1886, #1867). This module refuses that member at check time.
 //!
-//! `decimal` and the frozen types have no JSON form at all, so a member that holds one is refused too (#1561).
+//! `decimal`, frozen types and anonymous unions have no JSON form at all, so a member that holds one is refused too
+//! (#1561).
 //!
 //! The relation is [`TypeChecker::type_without_json_form`]'s, extended in the one way a declaration's members differ
 //! from a route payload: an `enum` or newtype member serializes through its contents, since lowering gives such a
@@ -40,9 +41,10 @@ fn protocol_name(protocol: StdlibJsonTraitId) -> &'static str {
 }
 
 impl TypeChecker {
-    /// Name the decimal or frozen type that directly lacks a JSON form, preserving any nested declaration names.
+    /// Name an anonymous union, decimal or frozen type that directly lacks a JSON form; no wire format is inferred.
     pub(super) fn builtin_type_without_json_form(&self, ty: &ResolvedType) -> Option<String> {
         match ty {
+            ResolvedType::Generic(name, _) if name == crate::symbols::UNION_TYPE_NAME => Some(self.diagnostic_type(ty)),
             ResolvedType::FrozenStr
             | ResolvedType::FrozenBytes
             | ResolvedType::FrozenList(_)
@@ -245,6 +247,9 @@ impl TypeChecker {
     /// trait or a supertrait of it. Any other type, an `enum` or newtype included, is left to the build.
     pub(in crate::typechecker) fn value_type_without_serialize_form(&self, ty: &ResolvedType) -> Option<String> {
         let protocol = StdlibJsonTraitId::Serialize;
+        if let Some(builtin) = self.builtin_type_without_json_form(ty) {
+            return Some(builtin);
+        }
         if let Some(name) = self.active_type_param_name(ty) {
             let bounds = self.innermost_type_param_bounds(name)?;
             return (!self.adoptions_provide_json_protocol(bounds, protocol)).then(|| name.to_string());
@@ -331,5 +336,98 @@ impl TypeChecker {
         .filter(|(protocol, _)| self.adoptions_provide_json_protocol(adoptions, *protocol))
         .map(|(_, derive)| derive)
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypeChecker;
+    use crate::loaf_index::LoafIndex;
+    use std::sync::Arc;
+
+    /// Publish the actual standard owner/module identity and its derivable-trait metadata, rather than a source
+    /// trait that happens to have the protocol's spelling.
+    fn json_protocols(directory: &std::path::Path) -> Result<Arc<LoafIndex>, Box<dyn std::error::Error>> {
+        use crate::api_metadata::{
+            CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
+            materialize_checked_api_public_namespaces,
+        };
+        use crate::library_exports::collect_checked_public_exports;
+        use crate::library_manifest::LibraryManifest;
+        let package = super::stdlib::find_namespace(super::stdlib::STDLIB_SERDE)
+            .and_then(|namespace| namespace.package)
+            .ok_or("missing serde package")?;
+        let path = vec![super::stdlib::STDLIB_SERDE.into(), super::stdlib::STDLIB_JSON.into()];
+        let source = parsed("pub trait Serialize:\n    pass\n\nconst __derives__ = [Serialize]\n")?;
+        let mut provider = TypeChecker::new();
+        provider.set_current_package_identity(Some(package.into()));
+        provider.set_current_module_path(Some(path.clone()));
+        provider
+            .check_test_program(&source)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let exports = collect_checked_public_exports(&source, &provider);
+        let mut api = CheckedApiMetadataPackage {
+            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+            package: None,
+            modules: vec![collect_checked_api_metadata(&source, &provider, path.clone())],
+            public_namespaces: Vec::new(),
+        };
+        materialize_checked_api_public_namespaces(&mut api)?;
+        let mut manifest = LibraryManifest::new(package, "0.6.0");
+        manifest
+            .contract_metadata
+            .identity_graph
+            .extend_checked_api_exports(package, &api, &[(path, exports)])?;
+        manifest.contract_metadata.api = Some(api);
+        manifest.write_checked_interface(
+            &directory.join(format!("{}.incnlib", incan_loaf_names::artifact_stem(package))),
+        )?;
+        Ok(Arc::new(LoafIndex::deferred([(
+            package.to_owned(),
+            package.to_owned(),
+            directory.to_owned(),
+            true,
+        )])?))
+    }
+
+    /// Parse each source fixture through the ordinary frontend, retaining its diagnostic context on setup failures.
+    fn parsed(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
+    }
+
+    /// A JSON derive refuses anonymous union storage before native derive propagation; concrete fields still work.
+    #[test]
+    fn json_members_require_a_representable_form() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let loaves = json_protocols(directory.path())?;
+        for ty in ["int", "str", "list[int]"] {
+            let source = format!(
+                "from std.serde.json import Serialize\n\n@derive(Serialize)\nmodel Payload:\n    value: {ty}\n"
+            );
+            let mut checker = TypeChecker::new();
+            checker.set_loaves(Arc::clone(&loaves));
+            checker
+                .check_test_program(&parsed(&source)?)
+                .map_err(|errors| format!("{ty}: {errors:?}"))?;
+        }
+        for ty in ["int | str", "list[int | str]", "tuple[int | str, int]"] {
+            let source = format!(
+                "from std.serde.json import Serialize\n\n@derive(Serialize)\nmodel Payload:\n    value: {ty}\n"
+            );
+            let mut checker = TypeChecker::new();
+            checker.set_loaves(Arc::clone(&loaves));
+            let errors = checker
+                .check_test_program(&parsed(&source)?)
+                .err()
+                .ok_or_else(|| format!("JSON union accepted: {ty}"))?;
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("JSON form") && !error.hints().is_empty()),
+                "{errors:?}"
+            );
+        }
+        Ok(())
     }
 }

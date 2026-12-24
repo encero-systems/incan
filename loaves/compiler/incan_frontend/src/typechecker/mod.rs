@@ -42,6 +42,7 @@
 //! - [`symbols`](super::symbols) – symbol table and scope management
 //! - [`diagnostics`](super::diagnostics) – error types and pretty printing
 
+mod async_call_uses;
 pub(crate) mod body_check;
 mod body_ir_classes;
 mod borrowed_results;
@@ -74,6 +75,7 @@ mod dependency_registry;
 mod derive_contract;
 mod derive_requirements;
 mod diagnostic_values;
+mod generator_inputs;
 mod hash_key_inference;
 mod helpers;
 mod json_member_requirements;
@@ -117,9 +119,12 @@ mod symbol_lookup;
 mod type_aliases;
 mod type_compatibility;
 pub use type_compatibility::TypeCompatibility;
+mod rest_inputs;
 mod type_references;
 mod type_resolution;
-pub(crate) use ownership_contracts::projection::{CheckedInputBody, CheckedInputInvocation, CheckedInputSource};
+pub(crate) use ownership_contracts::projection::{
+    CheckedInputBody, CheckedInputInvocation, CheckedInputSource, CheckedStaticStorage,
+};
 pub(crate) use ownership_contracts::{byte_slice_view, carried_view_binding};
 mod reachability;
 use public_library_types::{LibraryTypeRows, PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
@@ -479,6 +484,8 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// Direct async call uses settle within their declaration before its body result is retained.
+    async_call_uses: async_call_uses::AsyncCallUses,
     /// Authored modules belonging to the vocabulary producer's public package.
     vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
     /// The invocation being checked while a closure's deferred expression has its own declaration.

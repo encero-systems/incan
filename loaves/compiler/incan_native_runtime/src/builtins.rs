@@ -1,19 +1,10 @@
-//! Scalar builtin contracts: truthiness, `abs`, `sum`, extrema, powers and the text file builtins.
+//! Scalar builtin contracts: truthiness, extrema, powers and the text file builtins.
 
 use incan_std_primitives::collections::__private::{
     list_max_clone, list_max_copy, list_max_f64, list_min_clone, list_min_copy, list_min_f64,
 };
-use incan_std_primitives::errors::raise_value_error;
 
 use crate::integer_helpers::integer_power;
-
-/// Take an absolute value, refusing the one unrepresentable minimum with the builtin's overflow message.
-pub fn absolute_int(value: i64) -> i64 {
-    if value == i64::MIN {
-        raise_value_error("integer overflow in builtin `abs`");
-    }
-    value.wrapping_abs()
-}
 
 /// Integers are false exactly at zero.
 pub fn truth_int(value: i64) -> bool {
@@ -38,25 +29,6 @@ pub fn boolean_and(left: bool, right: bool) -> bool {
 /// Combine already evaluated compiler-owned boolean operands.
 pub fn boolean_or(left: bool, right: bool) -> bool {
     left || right
-}
-
-/// Sum integers in source order, refusing overflow at the first item that causes it.
-pub fn sum_int(values: &Vec<i64>) -> i64 {
-    let mut total: i64 = 0;
-    for value in values {
-        total = match total.checked_add(*value) {
-            Some(sum) => sum,
-            None => raise_value_error("integer overflow in builtin `sum`"),
-        };
-    }
-    total
-}
-
-/// Count the true values of a borrowed list.
-pub fn sum_bool(values: &Vec<bool>) -> i64 {
-    values
-        .iter()
-        .fold(0_i64, |total, value| if *value { total.wrapping_add(1) } else { total })
 }
 
 /// Smallest integer, with the empty-sequence error.
