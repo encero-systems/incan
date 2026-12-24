@@ -1,9 +1,14 @@
-"""Find exactly the admitted registry bindings that a release pin change invalidates."""
+"""
+Find exactly the admitted registry bindings a release must compile again: those a pin change invalidates, and those
+whose inherited library names a path of a build host.
+"""
 
+from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from check_support import json_result, required_items, required_text
+from check_support import io_result, json_result, required_items, required_text
 from registry_checksums import PreparedRegistrySupply, moved_registry_source, prepare_seed_registry
+from relocation_host_paths import HostPath, host_scan, learned_host_paths
 
 
 pub model RegistryPinTransition:
@@ -41,27 +46,55 @@ pub model RegistryPinTransition:
 pub def prepare_registry_transition(
     toolchain: Path, stage_pins: Option[JsonValue], candidate: PreparedRegistrySupply, target: str,
 ) -> Result[RegistryPinTransition, str]:
-    """Admit the stage with its own policy before planning any replacement from the candidate's policy."""
+    """
+    Admit the stage with its own policy before planning any replacement from the candidate's policy. An inherited
+    library that names a path of this build host, the folder holding the candidate or the builder's home, is compiled
+    again too, with the path mappings the publisher passes today; a clean one is carried as before.
+    """
     stage = prepare_seed_registry(toolchain, stage_pins.unwrap_or(candidate.pins), candidate.offers, target)?
+    relocating = relocating_entries(stage, toolchain.joinpath("registry"), learned_host_paths([toolchain.0]))?
     if stage_pins is None:
-        return Ok(RegistryPinTransition(entries={}, roots=[]))
-    return registry_pin_transition(stage, candidate.pins)
+        return planned_transition(required_items(stage, "units")?, relocating)
+    return registry_pin_transition(stage, candidate.pins, relocating)
 
 
-pub def registry_pin_transition(closure: JsonValue, pins: JsonValue) -> Result[RegistryPinTransition, str]:
+pub def relocating_entries(closure: JsonValue, directory: Path, hosts: list[HostPath]) -> Result[list[str], str]:
+    """
+    The entries whose compiled library names one of `hosts`, by the relocation audit's own search. Each library is
+    read once, as the audit reads a binary: its lossy UTF-8 text, in which every path survives.
+    """
+    mut found: list[str] = []
+    scan = host_scan(hosts)?
+    for row in required_items(closure, "units")?:
+        library = directory.joinpath(required_text(row, "artifact")?)
+        text = RustString.from_utf8_lossy(io_result(library.read_bytes())?).into_owned()
+        if len(scan.occurrences(text, [])) > 0:
+            found.append(required_text(row, "entry")?)
+    return Ok(found)
+
+
+pub def registry_pin_transition(
+    closure: JsonValue, pins: JsonValue, relocating: list[str] = [],
+) -> Result[RegistryPinTransition, str]:
     """
     Plan a transition from the already admitted stage closure to the candidate source policy.
 
-    1. Find source bindings that moved in their own checksum domain.
+    1. Find source bindings that moved in their own checksum domain, beside the `relocating` entries.
     2. Follow their exact reverse dependency edges once, keeping the roots that can request the replacement graph.
     """
     # 1. Legacy rows compare upstream packages. Issued rows compare their publisher, revision and archive.
     checksums = json_result(pins.require("checksums"))?
     units = required_items(closure, "units")?
-    mut pending: list[str] = []
+    mut pending = relocating.clone()
     for row in units:
         if moved_registry_source(row, pins, checksums)?:
             pending.append(required_text(row, "entry")?)
+    return planned_transition(units, pending)
+
+
+def planned_transition(units: list[JsonValue], seeds: list[str]) -> Result[RegistryPinTransition, str]:
+    """Retire the `seeds` entries and every compiled parent that links one, and name the roots to request."""
+    mut pending = seeds.clone()
     if len(pending) == 0:
         return Ok(RegistryPinTransition(entries={}, roots=[]))
 

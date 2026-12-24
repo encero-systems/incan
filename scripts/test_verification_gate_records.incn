@@ -1,0 +1,181 @@
+"""Verify the installed-verification gate records and how a continued release reuses the gates that passed."""
+
+from rust::std::time import Instant
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, write
+from release_continuation import continued_gates, record_installation
+from release_git import command_text
+from release_helpers import host_target
+from release_gate_totals import OVEN_TEST_TOTALS
+from release_receipt_record import RELEASE_RECEIPT, read_release_receipt
+from release_receipts import write_receipt
+from release_run import ReleasePaths, ReleaseRun, release_paths
+from release_steps import (
+    SOURCE_PROVIDERS, RunIdentity, StepRecord, completed_steps, write_step_record,
+)
+from release_support import parse_release_options
+from release_trace import ReleaseTrace
+from verification_gate_records import (
+    INSTALLATION,
+    VERIFICATION_SETUP,
+    GateBinding,
+    gate_outputs,
+    gate_record_path,
+    record_gate,
+    trusted_gate,
+    trusted_gates,
+)
+from verify_installation import verification_phase_names
+
+
+def gates() -> list[str]:
+    """Every recorded unit of installed verification in the order a run completes them."""
+    return [str(VERIFICATION_SETUP)] + verification_phase_names(2)
+
+
+def binding(output: Path, bundle: str = "sha256-bundle") -> GateBinding:
+    """A binding with a fixture identity digest."""
+    return GateBinding(output=output, identity="identity-digest", bundle=bundle)
+
+
+def run_gates(
+    selected: GateBinding, run: Path, reused: list[str], stopped: str, mut starts: Dict[str, int],
+) -> Result[None, str]:
+    """
+    Start each gate the verifier would start, in order, as its gate process does: the gate leaves its outputs, then
+    records itself. The gate named `stopped` is cut off, as by a lost machine or a full disk, and leaves no record.
+    """
+    make_directory(run)?
+    for gate in gates():
+        if gate in reused:
+            continue
+        starts[gate] = starts.get(gate).unwrap_or(0) + 1
+        if gate == stopped:
+            write(gate_outputs(run, gate)[0], "partial")?
+            return Ok(None)
+        for output in gate_outputs(run, gate):
+            write(output, f"{gate} {output.name()}\n")?
+        record_gate(selected, gate, gate_outputs(run, gate))?
+    return Ok(None)
+
+
+def test_a_continued_verification_starts_only_the_gate_that_stopped_and_reads_the_same_evidence() -> Result[None, str]:
+    """
+    A run whose last gate stopped for a reason outside the product continues: no earlier gate starts again, and the
+    evidence the receipt reads is the same as an unbroken run's.
+    """
+    unbroken = io_result(TemporaryDirectory.try_new())?
+    stopped = io_result(TemporaryDirectory.try_new())?
+    last = gates()[len(gates()) - 1]
+    mut once: Dict[str, int] = {}
+    run_gates(binding(unbroken.path()), unbroken.path().joinpath("ci/run.a"), [], "", once)?
+    mut starts: Dict[str, int] = {}
+    selected = binding(stopped.path())
+    run = stopped.path().joinpath("ci/run.b")
+    run_gates(selected, run, [], last, starts)?
+    reused, digests = trusted_gates(selected)?
+    assert last not in reused and len(reused) == len(gates()) - 1, str(reused)
+    assert len(digests) == len(reused)
+    run_gates(selected, run, reused, "", starts)?
+    for gate in gates():
+        expected = match gate == last:
+            true => 2
+            false => 1
+        assert starts[gate] == expected, f"{gate} started {starts[gate]} times"
+    # Every output a record binds holds what the unbroken run's holds.
+    for gate in gates():
+        for output in gate_outputs(run, gate):
+            assert read(output)? == read(unbroken.path().joinpath("ci/run.a").joinpath(output.name()))?, output.0
+    finished, _ = trusted_gates(selected)?
+    assert len(finished) == len(gates())
+    return Ok(None)
+
+
+def test_a_gate_whose_recorded_output_changed_or_whose_binding_differs_runs_again() -> Result[None, str]:
+    """A record is trusted only with its outputs as recorded and the same run and bundle; one that is not goes."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    selected = binding(temporary.path())
+    run = temporary.path().joinpath("ci/run.c")
+    mut starts: Dict[str, int] = {}
+    run_gates(selected, run, [], "", starts)?
+    write(run.joinpath("contracts.log"), "changed\n")?
+    io_result(run.joinpath(OVEN_TEST_TOTALS).unlink())?
+    reused, _ = trusted_gates(selected)?
+    assert "census" not in reused and "oven" not in reused, str(reused)
+    assert "rust-facets" in reused and "memory" in reused
+    assert not gate_record_path(temporary.path(), "census").exists()
+    # The same records under another bundle are trusted by nothing.
+    assert trusted_gate(binding(temporary.path(), "sha256-other"), "rust-facets") is None
+    assert trusted_gate(selected, "rust-facets") is not None
+    run_gates(selected, run, reused, "", starts)?
+    assert starts["census"] == 2 and starts["oven"] == 2 and starts["rust-facets"] == 1
+    return Ok(None)
+
+
+def test_a_continued_release_keeps_its_installation_only_while_the_installation_record_holds() -> Result[None, str]:
+    """
+    With the installed home and checkout as recorded, a continued release keeps them and names the reused gates in
+    its receipt. When the installed home changed, it is installed again and every gate record goes.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    output = paths.output
+    checkout = output.joinpath("verification-source")
+    make_directory(checkout)?
+    write(checkout.joinpath("README.md"), "fixture\n")?
+    _ = command_text("git", ["-C", checkout.0, "init", "-q"])?
+    _ = command_text("git", ["-C", checkout.0, "add", "README.md"])?
+    author = ["-c", "user.name=release", "-c", "user.email=release@invalid", "-c", "commit.gpgsign=false"]
+    _ = command_text("git", ["-C", checkout.0] + author + ["commit", "-q", "-m", "fixture"])?
+    head = command_text("git", ["-C", checkout.0, "rev-parse", "HEAD"])?.strip()
+    home = output.joinpath("verification-home")
+    make_directory(home.joinpath("bin"))?
+    write(home.joinpath("bin/incan"), "oven")?
+    write(home.joinpath("bin/incan-lsp"), "lsp")?
+    write(home.joinpath("toolchain.json"), "manifest")?
+    selected = binding(output)
+    record_installation(selected, home, home.joinpath("toolchain.json"))?
+    run = output.joinpath("ci/run.d")
+    mut starts: Dict[str, int] = {}
+    run_gates(selected, run, [], "census", starts)?
+    write_step_record(output, StepRecord(identity=identity(head), step=str(SOURCE_PROVIDERS)))?
+    mut release = fixture_run(paths, head)?
+    release.continuation = completed_steps(output, identity(head))?
+
+    kept = continued_gates(release, selected)?
+    assert INSTALLATION in kept and VERIFICATION_SETUP in kept and "oven" in kept and "census" not in kept, str(kept)
+    write_receipt(release, "installed-verification", "running", None)?
+    assert read_release_receipt(output.joinpath(RELEASE_RECEIPT))?.reused_gates == kept
+    assert home.joinpath("bin/incan").is_file() and run.is_dir()
+
+    write(home.joinpath("bin/incan"), "another oven")?
+    assert len(continued_gates(release, selected)?) == 0
+    assert not home.exists() and not checkout.exists() and not output.joinpath("ci").exists()
+    assert not gate_record_path(output, "oven").exists() and not gate_record_path(output, INSTALLATION).exists()
+    return Ok(None)
+
+
+def identity(source_sha: str) -> RunIdentity:
+    """One run's identity with a fixture seed."""
+    return RunIdentity(
+        source_sha=source_sha, target="aarch64-apple-darwin", seed_home="/seed", seed_oven_sha256="aa",
+        seed_manifest_sha256="bb", seed_source="", seed_published="", seed_stage_bundle="", seed_bridge="",
+        stage_seed_release="", builder_bakery="", reference_cache="", verified_bundle="", keep_trees=false,
+        prove_fixed_point=true, retain_verified_home=false, stamp_signer=false, pinned=false, build_stage=false,
+    )
+
+
+def fixture_run(paths: ReleasePaths, source_sha: str) -> Result[ReleaseRun, str]:
+    """A release run over synthetic inputs that launches no builds."""
+    return Ok(ReleaseRun(
+        root=paths.output,
+        options=parse_release_options([source_sha, paths.output.0])?,
+        paths=paths,
+        seed_home=paths.output.joinpath("seed"),
+        seed_oven=paths.output.joinpath("seed/bin/incan"),
+        seed_lsp=paths.output.joinpath("seed/bin/incan-lsp"),
+        target=host_target()?,
+        started=Instant.now(),
+        trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,
+    ))

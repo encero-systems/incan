@@ -1,0 +1,149 @@
+"""
+The typed record of a retained driver build's diagnostics, `driver-units/<identity>/manifest.comic`.
+
+It is one record of the family of `release_steps`: printed and read only by Crumb, published by atomic rename and
+accepted only in canonical text. The release receipt and the candidate-compiler step bind it by the digest of its text.
+"""
+
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from check_support import read
+from release_steps import (
+    FieldValue, names_field, names_of, publish_record, read_fields, require_canonical, text_field, text_of,
+)
+
+pub const DRIVER_UNITS_RECORD: str = "manifest.comic"
+const DRIVER_UNITS_TYPE: str = "incan.ReleaseDriverUnits"
+
+
+pub model DriverQualification:
+    """The exact compiler, complete sysroot and selected SDK identities that qualify driver evidence."""
+
+    pub identity: str
+    pub compiler: str
+    pub sysroot: str
+    pub sdk: str
+
+
+pub model RetainedLibraryUnit:
+    """One library's retained dependency scan and portable native proof, with its published identity."""
+
+    pub unit: str
+    pub native_identity: str
+    pub published_identity: str
+    pub dependency_scan: str
+    pub portable_proof: str
+    pub dependency_sha256: str
+    pub portable_sha256: str
+
+
+pub model RetainedBinary:
+    """
+    The selected executable's retained scan and the Oven unit that produced it. A build whose builder recorded no unit
+    has an empty `unit_identity` and names why in `identity_refusal`.
+    """
+
+    pub unit: str
+    pub unit_identity: str
+    pub identity_refusal: str
+    pub executable_sha256: str
+    pub dependency_scan: str
+    pub dependency_sha256: str
+
+
+pub model DriverUnits:
+    """The qualification, every retained library unit, and the driver and companion binaries."""
+
+    pub qualification: DriverQualification
+    pub units: list[RetainedLibraryUnit]
+    pub binary: RetainedBinary
+    pub companion: RetainedBinary
+
+    def fields(self) -> list[tuple[str, FieldValue]]:
+        """The record's fields in record order; the library units are parallel lists, one entry per unit."""
+        mut fields: list[tuple[str, FieldValue]] = [
+            ("qualification", text_field(self.qualification.identity)),
+            ("compiler_sha256", text_field(self.qualification.compiler)),
+            ("sysroot_tree_sha256", text_field(self.qualification.sysroot)),
+            ("sdk_settings_sha256", text_field(self.qualification.sdk)),
+            ("units", names_field([unit.unit for unit in self.units])),
+            ("unit_native_identities", names_field([unit.native_identity for unit in self.units])),
+            ("unit_published_identities", names_field([unit.published_identity for unit in self.units])),
+            ("unit_dependency_scans", names_field([unit.dependency_scan for unit in self.units])),
+            ("unit_portable_proofs", names_field([unit.portable_proof for unit in self.units])),
+            ("unit_dependency_sha256", names_field([unit.dependency_sha256 for unit in self.units])),
+            ("unit_portable_sha256", names_field([unit.portable_sha256 for unit in self.units])),
+        ]
+        fields += binary_fields("binary", self.binary)
+        fields += binary_fields("companion", self.companion)
+        return fields
+
+    pub def write(self, path: Path) -> Result[None, str]:
+        """Publish the record."""
+        return publish_record(path, DRIVER_UNITS_TYPE, self.fields())
+
+    @staticmethod
+    pub def read(path: Path) -> Result[DriverUnits, str]:
+        """Read a retained driver build's record, accepting only its canonical text."""
+        text = read(path)?
+        fields = read_fields(path, text, DRIVER_UNITS_TYPE)?
+        names = names_of(path, fields, "units")?
+        columns = [
+            names_of(path, fields, "unit_native_identities")?,
+            names_of(path, fields, "unit_published_identities")?,
+            names_of(path, fields, "unit_dependency_scans")?,
+            names_of(path, fields, "unit_portable_proofs")?,
+            names_of(path, fields, "unit_dependency_sha256")?,
+            names_of(path, fields, "unit_portable_sha256")?,
+        ]
+        for column in columns:
+            if len(column) != len(names):
+                return Err(f"{path.0} names {len(names)} units but another unit list has {len(column)} entries")
+        mut units: list[RetainedLibraryUnit] = []
+        for index in range(len(names)):
+            units.append(RetainedLibraryUnit(
+                unit=names[index],
+                native_identity=columns[0][index],
+                published_identity=columns[1][index],
+                dependency_scan=columns[2][index],
+                portable_proof=columns[3][index],
+                dependency_sha256=columns[4][index],
+                portable_sha256=columns[5][index],
+            ))
+        record = DriverUnits(
+            qualification=DriverQualification(
+                identity=text_of(path, fields, "qualification")?,
+                compiler=text_of(path, fields, "compiler_sha256")?,
+                sysroot=text_of(path, fields, "sysroot_tree_sha256")?,
+                sdk=text_of(path, fields, "sdk_settings_sha256")?,
+            ),
+            units=units,
+            binary=read_binary(path, fields, "binary")?,
+            companion=read_binary(path, fields, "companion")?,
+        )
+        require_canonical(path, text, DRIVER_UNITS_TYPE, record.fields())?
+        return Ok(record)
+
+
+def binary_fields(role: str, binary: RetainedBinary) -> list[tuple[str, FieldValue]]:
+    """One retained binary's fields in record order."""
+    return [
+        (f"{role}_unit", text_field(binary.unit)),
+        (f"{role}_unit_identity", text_field(binary.unit_identity)),
+        (f"{role}_identity_refusal", text_field(binary.identity_refusal)),
+        (f"{role}_executable_sha256", text_field(binary.executable_sha256)),
+        (f"{role}_dependency_scan", text_field(binary.dependency_scan)),
+        (f"{role}_dependency_sha256", text_field(binary.dependency_sha256)),
+    ]
+
+
+def read_binary(path: Path, fields: Borrowed[Dict[str, Value]], role: str) -> Result[RetainedBinary, str]:
+    """Decode one retained binary."""
+    return Ok(RetainedBinary(
+        unit=text_of(path, fields, f"{role}_unit")?,
+        unit_identity=text_of(path, fields, f"{role}_unit_identity")?,
+        identity_refusal=text_of(path, fields, f"{role}_identity_refusal")?,
+        executable_sha256=text_of(path, fields, f"{role}_executable_sha256")?,
+        dependency_scan=text_of(path, fields, f"{role}_dependency_scan")?,
+        dependency_sha256=text_of(path, fields, f"{role}_dependency_sha256")?,
+    ))

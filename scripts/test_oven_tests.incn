@@ -14,6 +14,7 @@ from check_test_support import write
 from oven_test_ids import file_lines
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.resident_processes import remove_resident_scratch
+from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
 from release_residents import ReleaseResidents
 from release_trace import ReleaseTrace
 from oven_test_program import (
@@ -42,7 +43,6 @@ from oven_test_program import (
     shared_memory,
     step_scratch,
     summarize,
-    summary_document,
     oven_test_state_root,
 )
 from verify_installation import (
@@ -271,10 +271,18 @@ def test_ids_sort_in_byte_order() -> Result[None, str]:
     return Ok(None)
 
 
-def test_summary_document_is_spelled_as_jq_prints_it() -> Result[None, str]:
-    """The counts document keeps the former `jq` spelling byte for byte."""
+def test_summary_totals_are_a_typed_record_read_back_whole() -> Result[None, str]:
+    """The totals the receipt takes in are a canonical COMIC record; any other text of it is refused."""
     summary = summarize("test_a.incn::test_one PASSED\ntest_a.incn::test_two FAILED\n", ["x", "y", "z"])?
-    assert summary_document(summary) == "{\n  \"passed\": 1,\n  \"failed\": 1,\n  \"expected\": 3\n}\n"
+    directory = io_result(TemporaryDirectory.try_new())?
+    path = directory.path().joinpath(OVEN_TEST_TOTALS)
+    summary.totals().write(path)?
+    totals = OvenTestTotals.read(path)?
+    assert totals.passed == 1 and totals.failed == 1 and totals.expected == 3
+    write(directory.path(), OVEN_TEST_TOTALS, read(path)?.replace("\n", "\n\n"))?
+    match OvenTestTotals.read(path):
+        Ok(_) => return Err("a record outside its canonical text was read")
+        Err(reason) => assert path.0 in reason, reason
     return Ok(None)
 
 

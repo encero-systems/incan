@@ -1,0 +1,157 @@
+"""
+Small ELF and Mach-O images for the relocation audit's tests, laid out as the dynamic loaders read them.
+
+Each image holds the entries a loader reads (the interpreter, the libraries and the search paths) and, after them,
+some data bytes, which stand for the panic locations and debug strings a compiled file carries.
+"""
+
+from std.io import BytesIO, Endian
+from check_support import io_result
+
+const ELF_DYNAMIC: int = 3
+const MACH_O_EXECUTE: int = 2
+const MACH_O_DYLIB: int = 6
+
+
+pub model ElfImage:
+    """The loader entries of one ELF image and the data that follows them."""
+
+    pub wide: bool
+    pub little: bool
+    pub interpreter: str
+    pub needed: str
+    pub runpath: str
+    pub data: str
+
+
+pub model MachOImage:
+    """The loader entries of one 64-bit Mach-O image and the data that follows them."""
+
+    pub executable: bool
+    pub library: str
+    pub rpath: str
+    pub data: str
+
+
+pub def elf_image(image: ElfImage) -> Result[bytes, str]:
+    """One ELF image with an interpreter, one loadable segment and a dynamic segment that names a library."""
+    header = match image.wide:
+        true => 64
+        false => 52
+    program_header = match image.wide:
+        true => 56
+        false => 32
+    word = match image.wide:
+        true => 8
+        false => 4
+    interpreter_at = header + 3 * program_header
+    strings_at = interpreter_at + len(image.interpreter) + 1
+    strings = "\u{0}" + image.needed + "\u{0}" + image.runpath + "\u{0}"
+    dynamic_at = aligned(strings_at + len(strings), 8)
+    dynamic_size = 5 * 2 * word
+    total = dynamic_at + dynamic_size + len(image.data)
+    mut out: list[int] = []
+    order = match image.little:
+        true => 1
+        false => 2
+    width = match image.wide:
+        true => 2
+        false => 1
+    out += [127, 69, 76, 70, width, order, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    machine = match image.wide:
+        true => 62
+        false => 8
+    for value, size in [(ELF_DYNAMIC, 2), (machine, 2), (1, 4), (0, word), (header, word), (0, word), (0, 4)]:
+        out += field(value, size, image.little)
+    for value in [header, program_header, 3, program_header + 8, 0, 0]:
+        out += field(value, 2, image.little)
+    out += program(image, 3, interpreter_at, len(image.interpreter) + 1)
+    out += program(image, 1, 0, total)
+    out += program(image, 2, dynamic_at, dynamic_size)
+    out += text(image.interpreter) + [int(byte) for byte in strings.encode()]
+    out += padding(len(out), dynamic_at)
+    needed_at = 1
+    runpath_at = 2 + len(image.needed)
+    for tag, value in [(1, needed_at), (29, runpath_at), (5, strings_at), (10, len(strings)), (0, 0)]:
+        out += field(tag, word, image.little)
+        out += field(value, word, image.little)
+    out += text(image.data)
+    return image_bytes(out)
+
+
+def program(image: ElfImage, kind: int, offset: int, size: int) -> list[int]:
+    """One program header whose file offset and address are equal, as in a file loaded at address zero."""
+    mut out: list[int] = []
+    if image.wide:
+        for value, width in [(kind, 4), (4, 4), (offset, 8), (offset, 8), (offset, 8), (size, 8), (size, 8), (8, 8)]:
+            out += field(value, width, image.little)
+        return out
+    for value in [kind, offset, offset, offset, size, size, 4, 8]:
+        out += field(value, 4, image.little)
+    return out
+
+
+pub def mach_o_image(image: MachOImage) -> Result[bytes, str]:
+    """One arm64 Mach-O image whose load commands name the dynamic linker, one library and one search path."""
+    dylinker = "/usr/lib/dyld"
+    dylinker_size = aligned(12 + len(dylinker) + 1, 8)
+    library_size = aligned(24 + len(image.library) + 1, 8)
+    rpath_size = aligned(12 + len(image.rpath) + 1, 8)
+    mut out: list[int] = []
+    file_type = match image.executable:
+        true => MACH_O_EXECUTE
+        false => MACH_O_DYLIB
+    commands = dylinker_size + library_size + rpath_size
+    for value in [4277009103, 16777228, 0, file_type, 3, commands, 0, 0]:
+        out += field(value, 4, true)
+    out += command([14, dylinker_size, 12], dylinker, dylinker_size)
+    out += command([12, library_size, 24, 2, 65536, 65536], image.library, library_size)
+    out += command([2147483676, rpath_size, 12], image.rpath, rpath_size)
+    out += text(image.data)
+    return image_bytes(out)
+
+
+def command(fields: list[int], name: str, size: int) -> list[int]:
+    """One little-endian load command: its fields, then its string, padded with zeros to the command's size."""
+    mut out: list[int] = []
+    for value in fields:
+        out += field(value, 4, true)
+    out += text(name)
+    return out + padding(len(out), size)
+
+
+def field(value: int, width: int, little: bool) -> list[int]:
+    """The bytes of an unsigned integer of `width` bytes in the given byte order."""
+    mut digits: list[int] = []
+    mut scale = 1
+    for index in range(width):
+        digits.append(value // scale % 256)
+        if index < width - 1:
+            scale = scale * 256
+    if little:
+        return digits
+    return [digits[width - 1 - index] for index in range(width)]
+
+
+def text(value: str) -> list[int]:
+    """The bytes of ASCII text and its terminating zero."""
+    return [int(byte) for byte in value.encode()] + [0]
+
+
+def padding(at: int, end: int) -> list[int]:
+    """Zeros from the offset `at` up to the offset `end`."""
+    return [0 for _index in range(end - at)]
+
+
+def image_bytes(values: list[int]) -> Result[bytes, str]:
+    """The image's bytes."""
+    buffer = BytesIO(b"")
+    for value in values:
+        byte: u8 = value.wrapping_resize()
+        io_result(buffer.write(byte, Endian.Little))?
+    return Ok(buffer.getvalue())
+
+
+def aligned(value: int, alignment: int) -> int:
+    """`value` rounded up to a multiple of `alignment`."""
+    return (value + alignment - 1) // alignment * alignment

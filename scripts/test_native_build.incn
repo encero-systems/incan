@@ -1,6 +1,11 @@
 """Verify scheduling and launcher selection for the native tools a release ships."""
 
-from rust::std::process import Command
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -16,8 +21,17 @@ from native_build import (
     tool_build_plan,
 )
 
+from pub::incan_platform.resident_processes import process_rows
 from release_support import (
-    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReservedStep, Step, described_executable, run_reserved_steps,
+    DEFAULT_STEP_TIMEOUT_SECONDS,
+    STANDARD_PACKAGES,
+    TOOLCHAIN_DIRECTORY,
+    ReservedStep,
+    Step,
+    described_executable,
+    parse_release_options,
+    run_reserved_steps,
+    run_step,
 )
 from release_trace import ReleaseTrace
 from check_support import io_result, json_result, make_directory, read, required_text, write
@@ -438,3 +452,78 @@ def test_a_program_build_s_executable_is_where_its_builder_says() -> Result[None
     )
     assert described_executable(tested).is_none()
     return Ok(None)
+
+
+def test_a_timed_out_step_ends_the_engine_work_it_left_in_its_bakery() -> Result[None, str]:
+    """
+    A step's builds run in its Bakery's engine, outside the step's process group. When the step times out, that work
+    ends with it: alone at once, and beside siblings once they have finished. The default deadline fits the longest
+    release step.
+
+    1. A lone step that times out ends its Bakery's engine.
+    2. A reserved step that times out ends it after its sibling has finished.
+    """
+    assert parse_release_options(["0123456789abcdef0123456789abcdef01234567", "out"])?.timeout_seconds == (
+        DEFAULT_STEP_TIMEOUT_SECONDS
+    )
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = io_result(directory.path().resolve())?
+    home = root.joinpath("home")
+    store = root.joinpath("bakery")
+    make_directory(home.joinpath("bin"))?
+    make_directory(store)?
+    # The home's Oven answers the ordinary owner stop; the engine below stands in for the Bakery's.
+    oven = home.joinpath("bin/incan")
+    write(oven, "#!/bin/sh\nexit 0\n")?
+    set_permissions(oven.0, Permissions.from_mode(493)).map_err((error) => f"{oven.0}: {error}")?
+    engine = root.joinpath("engine")
+    write(engine, "/bin/sleep 60\n")?
+    # 1. Alone.
+    start_engine(engine, store)?
+    assert engine_count(store)? == 1
+    lone = deadline_step("lone-build", root, home, store, 1)
+    match run_step(lone):
+        Ok(code) => return Err(f"a step past its deadline exited {code}")
+        Err(message) => assert "timed out" in message, message
+    assert engine_count(store)? == 0, "the timed-out step left its engine work running"
+    # 2. Beside a sibling that outlives the deadline.
+    start_engine(engine, store)?
+    expired = deadline_step("expired-build", root, home, store, 1)
+    sibling = Step(
+        name="sibling-build", executable="/bin/sh", arguments=["-c", "/bin/sleep 3"], environment={},
+        remove_environment=[], directory=None, log=root.joinpath("sibling.log"), timeout_seconds=30,
+    )
+    failures = run_reserved_steps(
+        [ReservedStep(child=expired, reservation=1), ReservedStep(child=sibling, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    assert len(failures) == 1 and "expired-build timed out" in failures[0], "\n".join(failures)
+    assert engine_count(store)? == 0, "the reserved step's engine work outlived the phase"
+    return Ok(None)
+
+
+def deadline_step(name: str, root: Path, home: Path, store: Path, timeout_seconds: int) -> Step:
+    """A build step in the fixture home and Bakery that outlives its deadline."""
+    return Step(
+        name=name, executable="/bin/sleep", arguments=["30"],
+        environment={"INCAN_HOME": home.0, "INCAN_BAKERY": store.0, "OVEN_ENGINE_BINARY": home.joinpath("bin/incan").0},
+        remove_environment=[], directory=None, log=root.joinpath(f"{name}.log"), timeout_seconds=timeout_seconds,
+    )
+
+
+def start_engine(engine: Path, store: Path) -> Result[None, str]:
+    """Start a detached stand-in engine for the Bakery in a process group of its own, with no parent to reap it."""
+    mut command = Command.new("/bin/sh")
+    command.args(["-c", f"/bin/sh {engine.0} --internal-engine {store.0} 1 2 3 4 5 &"])
+    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
+    status = command.status().map_err((error) => f"cannot start the stand-in engine: {error}")?
+    if not status.success():
+        return Err("the stand-in engine did not start")
+    sleep(Duration.from_millis(200))
+    return Ok(None)
+
+
+def engine_count(store: Path) -> Result[int, str]:
+    """The live stand-in engines serving the Bakery."""
+    marker = f" --internal-engine {store.0} "
+    return Ok(len([row for row in process_rows()? if marker in row.command]))

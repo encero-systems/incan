@@ -3,9 +3,22 @@
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from archive_registry_generation import RegistryEntry, require_new_payload
-from check_support import io_result, make_directory, write
-from release_support import digest
+from archive_registry_generation import (
+    RegistryEntry, RegistryProducerSelection, prepare_registry_generation, require_new_payload,
+)
+from check_support import io_result, make_directory, required_text, write
+from registry_checksums import PreparedRegistrySupply
+from registry_pin_transition import prepare_registry_transition, registry_pin_transition
+from release_helpers import read_json
+from release_support import digest, write_json
+
+const TARGET: str = "aarch64-apple-darwin"
+const CHECKSUM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+const ENTRIES: FrozenList[tuple[str, str]] = [
+    ("crates-io/itoa", "sha256:1111111111111111111111111111111111111111111111111111111111111111"),
+    ("crates-io/serde-json", "sha256:2222222222222222222222222222222222222222222222222222222222222222"),
+    ("crates-io/hex", "sha256:3333333333333333333333333333333333333333333333333333333333333333"),
+]
 
 
 def entry(directory: Path, artifact: Path, payload: str) -> RegistryEntry:
@@ -40,3 +53,89 @@ pub def test_a_payload_reached_through_a_linked_directory_is_admitted() -> Resul
         Ok(_) => return Err("a payload whose bytes differ from its producer's record was admitted")
         Err(reason) => assert "disagrees with its producer" in reason, reason
     return Ok(None)
+
+
+pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_its_parents() -> Result[None, str]:
+    """
+    An inherited registry library that names a folder of the build host, as one compiled before the publisher mapped
+    its paths does, is retired with every compiled parent that links it, also when no pin moved. A clean library is
+    carried as it is.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    # `itoa` was compiled in a store folder beside the run's own; `serde-json` links it; `hex` names no host path.
+    none: list[str] = []
+    units = [
+        unit_row(stage, "crates-io/itoa", f"{root.0}/store/entries/sha256-aa/artifacts/source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", ["crates-io/itoa"])?,
+        unit_row(stage, "crates-io/hex", "source/src/lib.rs", none)?,
+    ]
+    closure = stage.joinpath("closure.json")
+    write_closure(closure, units)?
+    candidate = root.joinpath("build-home/toolchain")
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object({"registry_units": JsonValue.string(closure.0)}))?
+    versions = JsonValue.object({"1.0.0": JsonValue.string(CHECKSUM)})
+    checksums = JsonValue.object({loaf: versions for loaf, _ in ENTRIES})
+    pins = JsonValue.object({"checksums": checksums, "source_archives": JsonValue.object({})})
+    supply = PreparedRegistrySupply(pins=pins, evidence=pins, offers=[])
+    transition = prepare_registry_transition(candidate, None, supply, TARGET)?
+    retired = sorted(list(transition.entries.keys()))
+    assert retired == sorted([label_entry("crates-io/itoa"), label_entry("crates-io/serde-json")]), str(retired)
+    roots = sorted([required_text(row, "loaf")? for row in transition.roots])
+    assert roots == ["crates-io/itoa", "crates-io/serde-json"], str(roots)
+    admitted = read_json(candidate.joinpath("registry/closure.json"))?
+    assert not registry_pin_transition(admitted, pins)?.needed(), "an unmoved pin retired an entry by itself"
+    # A unit compiled again under the key it retires is refused: the rebuilt entry must be a new one.
+    producer = root.joinpath("publisher")
+    write_closure(producer.joinpath("closure.json"), [unit_row(producer, "crates-io/itoa", "source/src/lib.rs", none)?])?
+    selection = RegistryProducerSelection(
+        closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="debug",
+    )
+    match prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition)):
+        Ok(_) => return Err("a unit compiled again under its retired key was admitted")
+        Err(reason) => assert "reused the retired registry entry" in reason, reason
+    return Ok(None)
+
+
+def write_closure(path: Path, units: list[JsonValue]) -> Result[None, str]:
+    """A compiled registry closure selecting each unit's library."""
+    mut externs: Dict[str, JsonValue] = {}
+    for row in units:
+        location = required_text(row, "artifact")?
+        externs[required_text(row, "entry")?] = JsonValue.object({
+            "path": JsonValue.string(location),
+            "payload_digest": JsonValue.string(digest(path.parent().joinpath(location))?),
+        })
+    toolchain = JsonValue.object({
+        "compiler": JsonValue.string("fixture"), "rustc": JsonValue.string("fixture"), "target": JsonValue.string(TARGET),
+    })
+    return write_json(path, JsonValue.object({
+        "schema": JsonValue.string("incan.oven.closure/1"), "profile": JsonValue.string("debug"),
+        "toolchain": toolchain, "locks": JsonValue.array([JsonValue.string(CHECKSUM)]), "refused": JsonValue.array([]),
+        "units": JsonValue.array(units), "externs": JsonValue.object(externs),
+    }))
+
+
+def label_entry(loaf: str) -> str:
+    """The fixture entry identity of `loaf`."""
+    return [entry for name, entry in ENTRIES if name == loaf][0]
+
+
+def unit_row(registry: Path, loaf: str, compiled: str, linked: list[str]) -> Result[JsonValue, str]:
+    """A legacy registry row whose library holds `compiled` as the source name rustc recorded."""
+    entry = label_entry(loaf)
+    artifact = f"entries/sha256-{entry[7:]}/artifacts/lib{loaf[10:]}.rlib"
+    library = registry.joinpath(artifact)
+    make_directory(library.parent())?
+    write(library, f"rust metadata\n{compiled}\n")?
+    dependencies = [JsonValue.object({"entry": JsonValue.string(label_entry(child))}) for child in linked]
+    return Ok(JsonValue.object({
+        "entry": JsonValue.string(entry), "loaf": JsonValue.string(loaf), "version": JsonValue.string("1.0.0"),
+        "registry": JsonValue.string(""), "checksum": JsonValue.string(CHECKSUM), "domain": JsonValue.string("target"),
+        "target": JsonValue.string(TARGET), "profile": JsonValue.string("debug"),
+        "artifact": JsonValue.string(artifact), "features": JsonValue.array([]),
+        "dependencies": JsonValue.array(dependencies),
+    }))

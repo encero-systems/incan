@@ -1,0 +1,481 @@
+"""
+The typed completion records of a release's steps, and the identity of the run that wrote them.
+
+A step is complete only when its record exists: the step writes it at its end, after its last effect, by atomic rename.
+Each record binds the run's identity (the commit, the target, the seed's digests and every option that decides what the
+run produces) and the values the later steps need from it. A run started again on the same output reads the records,
+refuses with the differing facts when the identity is not the same, and continues after the last completed step.
+The receipt (`release_receipt_record`) names each record a continued run trusted, by the digest of its text, and each
+installed-verification gate it reused (`verification_gate_records`).
+
+Records are COMIC documents read and printed only by `std.primitives.crumb`, and accepted only in canonical text.
+"""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.primitives.crumb import Budget, TextContext, TextDescription, TextDocument, TextRootValue, print_comic
+from std.primitives.crumb import read_comic_text
+from std.primitives.crumb.identity import member_identity
+from std.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, ScalarKind, TypeNode
+from std.primitives.crumb.values import IntegerValue, Metadata, Value, ValueField
+from check_support import crumb_result, io_result, make_directory, read, write
+
+pub const STEPS_DIRECTORY: str = "steps"
+pub const SOURCE_PROVIDERS: str = "source-providers"
+pub const CANDIDATE_COMPILER: str = "candidate-compiler"
+pub const BUNDLE: str = "bundle"
+pub const FIXED_POINT: str = "fixed-point"
+# Written when the release has passed and published its receipt: nothing is left to continue.
+pub const COMPLETE: str = "complete"
+# The release's recorded steps, in the order a run completes them.
+pub const RELEASE_STEPS: FrozenList[str] = [SOURCE_PROVIDERS, CANDIDATE_COMPILER, BUNDLE, FIXED_POINT]
+# A run on an adopted bundle records one step: the checkout, the adopted bundle and the joined seed census. On a
+# continuation those cheap phases run again from a clean state; only the installed-verification gates are reused.
+pub const ADOPTED_BUNDLE: str = "adopted-bundle"
+pub const ADOPTED_STEPS: FrozenList[str] = [ADOPTED_BUNDLE]
+const STEP_TYPE: str = "incan.ReleaseStep"
+const IDENTITY_TYPE: str = "incan.ReleaseRunIdentity"
+# Limits for one small document: a few dozen short fields.
+const BUDGET_BYTES: int = 1048576
+const BUDGET_ELEMENTS: int = 65536
+const BUDGET_DEPTH: int = 16
+
+
+pub model RunIdentity:
+    """What makes a run's completed steps valid for another invocation on the same output."""
+
+    pub source_sha: str
+    pub target: str
+    pub seed_home: str
+    pub seed_oven_sha256: str
+    pub seed_manifest_sha256: str
+    pub seed_source: str
+    pub seed_published: str
+    pub seed_stage_bundle: str
+    pub seed_bridge: str
+    pub stage_seed_release: str
+    # The Bakery the release's builds use when the caller selected one, else empty.
+    pub builder_bakery: str
+    pub reference_cache: str
+    pub verified_bundle: str
+    pub keep_trees: bool
+    pub prove_fixed_point: bool
+    pub retain_verified_home: bool
+    pub stamp_signer: bool
+    pub pinned: bool
+    pub build_stage: bool
+
+    pub def differences(self, other: Borrowed[RunIdentity]) -> list[str]:
+        """Name each fact that differs from `other`, with both values."""
+        mine = identity_fields(self)
+        theirs = identity_fields(other)
+        mut differing: list[str] = []
+        for index in range(len(mine)):
+            name, value = mine[index]
+            _, recorded = theirs[index]
+            if value.text != recorded.text:
+                differing.append(f"{name}: recorded {recorded.text}, now {value.text}")
+        return differing
+
+
+pub model DriverEvidenceFacts:
+    """The retained driver evidence a candidate-compiler step selected, as the receipt reads it."""
+
+    pub identity: str = ""
+    pub directory: str = ""
+    pub units: int = 0
+    pub bytes: int = 0
+    pub manifest_member: str = ""
+    pub manifest_sha256: str = ""
+
+
+pub model StepRecord:
+    """One completed step, the run that completed it, and what later steps read from it."""
+
+    pub identity: RunIdentity
+    pub step: str
+    # Source providers: the standard sources the candidate builds against, and the staged registry index if any.
+    pub stdlib: str = ""
+    pub registry_index: str = ""
+    # Candidate compiler: the conductor of every later build, the selected driver, its Fact report and evidence.
+    pub conductor: str = ""
+    pub driver: str = ""
+    pub driver_facts_sha256: str = ""
+    pub evidence: DriverEvidenceFacts = DriverEvidenceFacts()
+    # Bundle: the native generations the packed archive carries.
+    pub native_generations: list[str] = []
+    # Adopted bundle: the digest of the archive the run adopted.
+    pub bundle_sha256: str = ""
+
+
+pub model Continuation:
+    """The completed steps one invocation found and trusted, each with the digest of its record's text."""
+
+    pub records: list[StepRecord] = []
+    pub digests: list[str] = []
+
+    pub def reached(self, step: str) -> bool:
+        """Whether `step` completed in an earlier invocation."""
+        return step in [record.step for record in self.records]
+
+    pub def record(self, step: str) -> Result[StepRecord, str]:
+        """The completion record of `step`."""
+        for record in self.records:
+            if record.step == step:
+                return Ok(record)
+        return Err(f"the release has no completion record of {step}")
+
+    pub def continued(self) -> bool:
+        """Whether this invocation reuses any completed step."""
+        return len(self.records) > 0
+
+
+pub model FieldValue:
+    """One record field as printed: its storage type and value, and a text form for comparisons."""
+
+    pub storage: TypeNode
+    pub value: Value
+    pub text: str
+
+
+pub def text_field(value: str) -> FieldValue:
+    """A string field."""
+    return FieldValue(storage=TypeNode.Scalar(ScalarKind.String), value=Value.Text(value), text=value)
+
+
+pub def flag_field(value: bool) -> FieldValue:
+    """A boolean field."""
+    return FieldValue(storage=TypeNode.Scalar(ScalarKind.Boolean), value=Value.Boolean(value), text=str(value))
+
+
+pub def count_field(value: int) -> FieldValue:
+    """A signed 64-bit integer field."""
+    return FieldValue(
+        storage=TypeNode.Scalar(ScalarKind.I64),
+        value=Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]())),
+        text=str(value),
+    )
+
+
+pub def names_field(values: list[str]) -> FieldValue:
+    """A list-of-strings field."""
+    return FieldValue(
+        storage=TypeNode.Container(ContainerKind.List, [TypeNode.Scalar(ScalarKind.String)]),
+        value=Value.List([Value.Text(value) for value in values]),
+        text=",".join(values),
+    )
+
+
+def identity_fields(identity: RunIdentity) -> list[tuple[str, FieldValue]]:
+    """The run identity's fields in record order."""
+    return [
+        ("source_sha", text_field(identity.source_sha)),
+        ("target", text_field(identity.target)),
+        ("seed_home", text_field(identity.seed_home)),
+        ("seed_oven_sha256", text_field(identity.seed_oven_sha256)),
+        ("seed_manifest_sha256", text_field(identity.seed_manifest_sha256)),
+        ("seed_source", text_field(identity.seed_source)),
+        ("seed_published", text_field(identity.seed_published)),
+        ("seed_stage_bundle", text_field(identity.seed_stage_bundle)),
+        ("seed_bridge", text_field(identity.seed_bridge)),
+        ("stage_seed_release", text_field(identity.stage_seed_release)),
+        ("builder_bakery", text_field(identity.builder_bakery)),
+        ("reference_cache", text_field(identity.reference_cache)),
+        ("verified_bundle", text_field(identity.verified_bundle)),
+        ("keep_trees", flag_field(identity.keep_trees)),
+        ("prove_fixed_point", flag_field(identity.prove_fixed_point)),
+        ("retain_verified_home", flag_field(identity.retain_verified_home)),
+        ("stamp_signer", flag_field(identity.stamp_signer)),
+        ("pinned", flag_field(identity.pinned)),
+        ("build_stage", flag_field(identity.build_stage)),
+    ]
+
+
+def step_fields(record: StepRecord) -> list[tuple[str, FieldValue]]:
+    """A step record's fields in record order."""
+    return [("step", text_field(record.step))] + identity_fields(record.identity) + [
+        ("stdlib", text_field(record.stdlib)),
+        ("registry_index", text_field(record.registry_index)),
+        ("conductor", text_field(record.conductor)),
+        ("driver", text_field(record.driver)),
+        ("driver_facts_sha256", text_field(record.driver_facts_sha256)),
+        ("evidence_identity", text_field(record.evidence.identity)),
+        ("evidence_directory", text_field(record.evidence.directory)),
+        ("evidence_units", count_field(record.evidence.units)),
+        ("evidence_bytes", count_field(record.evidence.bytes)),
+        ("evidence_manifest_member", text_field(record.evidence.manifest_member)),
+        ("evidence_manifest_sha256", text_field(record.evidence.manifest_sha256)),
+        ("native_generations", names_field(record.native_generations)),
+        ("bundle_sha256", text_field(record.bundle_sha256)),
+    ]
+
+
+def budget() -> Result[Budget, str]:
+    """A fresh budget for one read or print of a record."""
+    return crumb_result(Budget.create(bytes=BUDGET_BYTES, elements=BUDGET_ELEMENTS, depth=BUDGET_DEPTH))
+
+
+pub def record_text(type_path: str, fields: list[tuple[str, FieldValue]]) -> Result[str, str]:
+    """Print one typed record as its canonical COMIC document."""
+    mut work = budget()?
+    mut shapes: list[FieldShape] = []
+    mut values: list[ValueField] = []
+    for name, field in fields:
+        identity = crumb_result(member_identity(name, work))?
+        shapes.append(FieldShape(
+            identity=identity, storage_type=field.storage, canonical=true, absent=AbsentPolicy.Required, name=name,
+            renamed_from=[],
+        ))
+        values.append(ValueField(identity=identity, canonical=true, absent=AbsentPolicy.Required, value=field.value))
+    description = TextDescription(
+        path=type_path, kind="Record", shape=NominalKind.Record, identity=None, properties=Metadata.Map([]),
+        fields=shapes, variants=[],
+    )
+    storage = TypeNode.Nominal(NominalKind.Record, type_path, None, [])
+    root = TextRootValue(storage_type=storage, value=Value.Record(values))
+    context = crumb_result(TextContext.core(work))?
+    document = TextDocument(descriptions=[description], values=[root])
+    printed = print_comic(document, context, work).map_err((error) => f"cannot print {type_path}: {error.message()}")?
+    return printed.decode("utf-8").map_err((error) => str(error))
+
+
+pub def versioned_type(family: str, version: int) -> str:
+    """The type path of one version of a record family that a later commit's scripts must read: `<family>.v<n>`."""
+    return f"{family}.v{version}"
+
+
+pub def read_fields(path: Path, text: str, type_path: str) -> Result[Dict[str, Value], str]:
+    """Read one record document's values by field name, through its own description."""
+    document = read_document(path, text)?
+    if len(document.descriptions) != 1 or document.descriptions[0].path != type_path or len(document.values) != 1:
+        return Err(f"{path.0}: expected exactly one {type_path} record")
+    return document_fields(path, document, type_path)
+
+
+pub def read_versioned_fields(
+    path: Path, text: str, family: str, version: int, rebuild: str,
+) -> Result[Dict[str, Value], str]:
+    """
+    Read one record of a versioned family by field name. A record of the family at another version, or from before the
+    family had versions, is refused by both versions with `rebuild`, the step that writes it again.
+    """
+    type_path = versioned_type(family, version)
+    document = read_document(path, text)?
+    if len(document.descriptions) == 1 and len(document.values) == 1:
+        if let Some(stored) = other_version(document.descriptions[0].path, family, type_path):
+            return Err(
+                f"{path.0} is a {family} record of {stored}, and these scripts read version {version} only: {rebuild}",
+            )
+    if len(document.descriptions) != 1 or document.descriptions[0].path != type_path or len(document.values) != 1:
+        return Err(f"{path.0}: expected exactly one {type_path} record")
+    return document_fields(path, document, type_path)
+
+
+def other_version(found: str, family: str, type_path: str) -> Option[str]:
+    """How a record of `family` at another version than `type_path` names its version, else `None`."""
+    if found == family:
+        return Some("no version")
+    if found != type_path and found.startswith(family + ".v"):
+        return Some(f"version {found[len(family) + 2:]}")
+    return None
+
+
+def read_document(path: Path, text: str) -> Result[TextDocument, str]:
+    """Read one record document under a fresh budget."""
+    mut work = budget()?
+    context = crumb_result(TextContext.core(work))?
+    return read_comic_text(text, context, work).map_err((error) => f"{path.0}: {error.message()}")
+
+
+def document_fields(path: Path, document: TextDocument, type_path: str) -> Result[Dict[str, Value], str]:
+    """The values of a document's one record by field name, through its own description."""
+    mut names: Dict[bytes, str] = {}
+    for shape in document.descriptions[0].fields:
+        names[shape.identity] = shape.name
+    mut found: Dict[str, Value] = {}
+    match document.values[0].value:
+        Value.Record(fields) =>
+            for field in fields:
+                if field.identity not in names:
+                    return Err(f"{path.0}: a field its description does not declare")
+                found[names[field.identity]] = field.value
+        _ => return Err(f"{path.0}: expected a {type_path} record")
+    return Ok(found)
+
+
+pub def text_of(path: Path, fields: Borrowed[Dict[str, Value]], name: str) -> Result[str, str]:
+    """A required string field."""
+    if let Some(Value.Text(value)) = fields.get(name):
+        return Ok(value)
+    return Err(f"{path.0}: {name} must be a string")
+
+
+pub def flag_of(path: Path, fields: Borrowed[Dict[str, Value]], name: str) -> Result[bool, str]:
+    """A required boolean field."""
+    if let Some(Value.Boolean(value)) = fields.get(name):
+        return Ok(value)
+    return Err(f"{path.0}: {name} must be a boolean")
+
+
+pub def count_of(path: Path, fields: Borrowed[Dict[str, Value]], name: str) -> Result[int, str]:
+    """A required integer field."""
+    if let Some(Value.Integer(IntegerValue.Signed(number))) = fields.get(name):
+        if let Some(value) = number.try_resize[int]():
+            return Ok(value)
+    return Err(f"{path.0}: {name} must be an integer")
+
+
+pub def names_of(path: Path, fields: Borrowed[Dict[str, Value]], name: str) -> Result[list[str], str]:
+    """A required list-of-strings field."""
+    if let Some(Value.List(items)) = fields.get(name):
+        mut names: list[str] = []
+        for item in items:
+            match item:
+                Value.Text(value) => names.append(value)
+                _ => return Err(f"{path.0}: {name} must hold strings")
+        return Ok(names)
+    return Err(f"{path.0}: {name} must be a list of strings")
+
+
+def identity_of(path: Path, fields: Borrowed[Dict[str, Value]]) -> Result[RunIdentity, str]:
+    """Decode the run identity of one record."""
+    return Ok(RunIdentity(
+        source_sha=text_of(path, fields, "source_sha")?,
+        target=text_of(path, fields, "target")?,
+        seed_home=text_of(path, fields, "seed_home")?,
+        seed_oven_sha256=text_of(path, fields, "seed_oven_sha256")?,
+        seed_manifest_sha256=text_of(path, fields, "seed_manifest_sha256")?,
+        seed_source=text_of(path, fields, "seed_source")?,
+        seed_published=text_of(path, fields, "seed_published")?,
+        seed_stage_bundle=text_of(path, fields, "seed_stage_bundle")?,
+        seed_bridge=text_of(path, fields, "seed_bridge")?,
+        stage_seed_release=text_of(path, fields, "stage_seed_release")?,
+        builder_bakery=text_of(path, fields, "builder_bakery")?,
+        reference_cache=text_of(path, fields, "reference_cache")?,
+        verified_bundle=text_of(path, fields, "verified_bundle")?,
+        keep_trees=flag_of(path, fields, "keep_trees")?,
+        prove_fixed_point=flag_of(path, fields, "prove_fixed_point")?,
+        retain_verified_home=flag_of(path, fields, "retain_verified_home")?,
+        stamp_signer=flag_of(path, fields, "stamp_signer")?,
+        pinned=flag_of(path, fields, "pinned")?,
+        build_stage=flag_of(path, fields, "build_stage")?,
+    ))
+
+
+pub def step_record_path(output: Path, step: str) -> Path:
+    """Where the completion record of `step` lives below the output."""
+    return output.joinpath(STEPS_DIRECTORY).joinpath(f"{step}.comic")
+
+
+pub def write_step_record(output: Path, record: StepRecord) -> Result[None, str]:
+    """Publish one step's completion by atomic rename, after everything the step does."""
+    if record.step not in RELEASE_STEPS and record.step not in ADOPTED_STEPS and record.step != COMPLETE:
+        return Err(f"no recorded release step is named {record.step}")
+    path = step_record_path(output, record.step)
+    make_directory(path.parent())?
+    staged = path.parent().joinpath(f".{record.step}.comic.partial")
+    write(staged, record_text(STEP_TYPE, step_fields(record))?)?
+    _ = io_result(staged.rename(path))?
+    return Ok(None)
+
+
+pub def text_digest(text: str) -> str:
+    """The lowercase SHA-256 of a record's text, as the receipt names it."""
+    mut hasher = sha256.new()
+    hasher.update(text.encode("utf-8"))
+    return hexlify(hasher.finalize_bytes())
+
+
+pub def read_step_record(path: Path, text: str) -> Result[StepRecord, str]:
+    """Decode one completion record from its text, read once by the caller, accepting only its canonical text."""
+    fields = read_fields(path, text, STEP_TYPE)?
+    record = StepRecord(
+        identity=identity_of(path, fields)?,
+        step=text_of(path, fields, "step")?,
+        stdlib=text_of(path, fields, "stdlib")?,
+        registry_index=text_of(path, fields, "registry_index")?,
+        conductor=text_of(path, fields, "conductor")?,
+        driver=text_of(path, fields, "driver")?,
+        driver_facts_sha256=text_of(path, fields, "driver_facts_sha256")?,
+        evidence=DriverEvidenceFacts(
+            identity=text_of(path, fields, "evidence_identity")?,
+            directory=text_of(path, fields, "evidence_directory")?,
+            units=count_of(path, fields, "evidence_units")?,
+            bytes=count_of(path, fields, "evidence_bytes")?,
+            manifest_member=text_of(path, fields, "evidence_manifest_member")?,
+            manifest_sha256=text_of(path, fields, "evidence_manifest_sha256")?,
+        ),
+        native_generations=names_of(path, fields, "native_generations")?,
+        bundle_sha256=text_of(path, fields, "bundle_sha256")?,
+    )
+    if record_text(STEP_TYPE, step_fields(record))? != text:
+        return Err(f"{path.0} is not the canonical text of its record")
+    return Ok(record)
+
+
+pub def has_step_records(output: Path) -> bool:
+    """Whether the output holds any completion record, finished or not."""
+    return output.joinpath(STEPS_DIRECTORY).is_dir()
+
+
+pub def completed_steps(output: Path, identity: RunIdentity) -> Result[Continuation, str]:
+    """
+    Read the completed steps of an earlier invocation on `output`, in order.
+
+    1. The records must form an unbroken prefix of the release's steps, or be the one step of a run on an adopted
+       bundle: a later step's record without an earlier one is refused, because each step reads its predecessors'
+       results.
+    2. Every record must name this run's identity; a differing fact is named with both values.
+    """
+    if step_record_path(output, COMPLETE).is_file():
+        return Err(f"the release in {output.0} has completed; choose a new output")
+    mut continuation = Continuation()
+    mut ended = ""
+    recorded = match identity.verified_bundle == "":
+        true => RELEASE_STEPS
+        false => ADOPTED_STEPS
+    for step in recorded:
+        path = step_record_path(output, step)
+        if not path.is_file():
+            if ended == "":
+                ended = step
+            continue
+        # 1. Only a prefix.
+        if ended != "":
+            return Err(f"{path.0} completes {step}, but {ended} has no completion record")
+        text = read(path)?
+        record = read_step_record(path, text)?
+        if record.step != step:
+            return Err(f"{path.0} records {record.step}, not {step}")
+        # 2. The same run.
+        differing = identity.differences(record.identity)
+        if len(differing) > 0:
+            return Err(f"cannot continue the release in {output.0}: " + "; ".join(differing))
+        continuation.records.append(record)
+        continuation.digests.append(text_digest(text))
+    if not continuation.continued():
+        return Err(f"output already exists and holds no completed release step: {output.0}")
+    return Ok(continuation)
+
+
+pub def identity_digest(identity: RunIdentity) -> Result[str, str]:
+    """The digest of a run identity's own record text, which gate records bind."""
+    return Ok(text_digest(record_text(IDENTITY_TYPE, identity_fields(identity))?))
+
+
+pub def publish_record(path: Path, type_path: str, fields: list[tuple[str, FieldValue]]) -> Result[None, str]:
+    """Publish one record by atomic rename, so a reader sees the whole earlier text or the whole new one."""
+    staged = path.parent().joinpath(f".{path.name()}.partial")
+    write(staged, record_text(type_path, fields)?)?
+    _ = io_result(staged.rename(path))?
+    return Ok(None)
+
+
+pub def require_canonical(
+    path: Path, text: str, type_path: str, fields: list[tuple[str, FieldValue]],
+) -> Result[None, str]:
+    """Accept a record only in the canonical text its decoded values print."""
+    if record_text(type_path, fields)? != text:
+        return Err(f"{path.0} is not the canonical text of its record")
+    return Ok(None)

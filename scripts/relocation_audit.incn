@@ -1,0 +1,29 @@
+"""
+Audit an unpacked bundle's relocation by hand, the way installed verification audits an installation.
+
+Run `incan run scripts/relocation_audit.incn -- ROOT [BUILD_PATH ...]` with ROOT the unpacked toolchain archive, the
+bundle's two programs placed in its `bin/`, and each BUILD_PATH a folder the release that built it named (its source
+checkout and its build home). It prints each build-host path the bundle's binaries carry, then exits 0 when the
+bundle is relocatable and 1 with the refusals when it is not.
+"""
+
+from rust::std::env import args
+from rust::std::process import exit
+from std.fs import Path
+from check_support import write_stderr
+from release_relocation import audit_bundle
+
+
+def main() -> None:
+    """Exit 0 for a relocatable bundle, 1 for a refused one and 2 on a usage refusal."""
+    arguments = [argument for argument in args()]
+    if len(arguments) < 2:
+        write_stderr("usage: relocation_audit.incn ROOT [BUILD_PATH ...]\n")
+        exit(2)
+    match audit_bundle(Path(arguments[1]), arguments[2:]):
+        Ok(_) =>
+            println("relocation audit passed")
+            exit(0)
+        Err(message) =>
+            write_stderr(f"relocation audit refused:\n{message}\n")
+            exit(1)

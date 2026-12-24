@@ -93,6 +93,16 @@ pub def prepare_index(context: NativeContext, root: Path, pins: JsonValue) -> Re
     return Ok(index)
 
 
+pub def reopen_index(root: Path, pins: JsonValue) -> Result[RegistryIndex, str]:
+    """
+    Select the index a completed step staged and authenticated under `root` again, without staging it anew. A continued
+    release reads the source providers' index this way.
+    """
+    snapshot = json_result(pins.require("archive_writer_bootstrap"))?
+    index, _ = RegistryIndexPins.read(pins)?.select(root.joinpath("index"), manifest_string(snapshot, "registry")?)?
+    return Ok(index)
+
+
 def admitted_rows(
     root: Path, pins: Dict[str, JsonValue], archives: Dict[str, JsonValue], names: list[str],
 ) -> Result[Dict[str, list[RegistryIndexRow]], str]:

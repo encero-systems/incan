@@ -6,8 +6,20 @@ from rust::std::time import Duration, SystemTime
 from std.fs import FileLock, IoError, Path
 
 pub const LOG: str = "contracts.log"
-pub const ORIGIN: str = "origin.json"
+pub const ORIGIN: str = "origin.comic"
+# Cutover: an entry stored by a release whose scripts predate the typed origin (every dev.16 seed and stage) names its
+# origin in JSON. Such an entry is keyed by that seed's digests, so it is read only while the pin names that seed or
+# stage; this name, `origin_file`'s fallback and the JSON branch of `reference_cache.reuse_census` go with the first
+# commit whose `build-toolchain.comic` names a seed and stage built from this change on.
+pub const LEGACY_ORIGIN: str = "origin.json"
 
+
+pub def origin_file(entry: Path) -> Path:
+    """The origin an entry was published with: the typed record, or the JSON one of an entry stored before it."""
+    typed = entry.joinpath(ORIGIN)
+    if typed.is_file() or not entry.joinpath(LEGACY_ORIGIN).is_file():
+        return typed
+    return entry.joinpath(LEGACY_ORIGIN)
 
 pub def lifecycle_gate(root: Path) -> Path:
     """The stable lock used for reader admission, completed publication, and retirement."""
@@ -29,7 +41,7 @@ pub def census_reader(entry: Path) -> Result[Option[FileLock], str]:
 
 def completed_entry(entry: Path) -> bool:
     """Recognize the two files that an atomic census publication places together."""
-    return not entry.is_symlink() and entry.joinpath(LOG).is_file() and entry.joinpath(ORIGIN).is_file()
+    return not entry.is_symlink() and entry.joinpath(LOG).is_file() and origin_file(entry).is_file()
 
 
 pub def prune_censuses(root: Path, keep_seconds: int) -> Result[int, str]:
@@ -54,7 +66,7 @@ def prune_entry(entry: Path, now: SystemTime, retention: Duration) -> Result[boo
     gate = io_result(lifecycle_gate(entry.parent()).lock_exclusive())?
     if entry.is_symlink() or not entry.joinpath(LOG).is_file():
         return Ok(false)
-    origin = match symlink_metadata(entry.joinpath(ORIGIN).0):
+    origin = match symlink_metadata(origin_file(entry).0):
         Ok(found) => found
         Err(error) =>
             if error.kind() == ErrorKind.NotFound:
