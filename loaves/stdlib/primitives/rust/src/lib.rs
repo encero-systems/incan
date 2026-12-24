@@ -15,7 +15,7 @@ pub mod channel;
 pub mod collections;
 pub mod crumb;
 pub mod directory;
-pub mod environment_names;
+mod environment_names;
 pub mod errors;
 pub mod file;
 pub mod file_mode;
@@ -29,9 +29,9 @@ pub mod links;
 pub mod locking;
 pub mod mapping;
 pub mod num;
-pub mod os_text;
+mod os_text;
 pub mod ownership;
-pub mod pipes;
+mod pipes;
 mod positions;
 pub mod program_files;
 pub mod race;
@@ -45,6 +45,8 @@ pub mod tree_removal;
 pub use incan_crumb_codec::unicode_names;
 pub mod validation;
 
+pub use environment_names::{environment_name_key, same_environment_name};
+pub use os_text::{os_string_bytes, os_string_from_bytes};
 pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTypeClassName};
 
 /// Internal re-exports used by compiler-generated code and primitive async sources.

@@ -7,6 +7,8 @@
 use std::fs::{File as RustFile, OpenOptions};
 use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 
+pub use crate::pipes::pipe_files;
+
 /// An owned host file that preserves I/O error kinds across the Incan boundary.
 ///
 /// Rust drops the file when its Incan owner leaves scope.
