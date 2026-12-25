@@ -116,7 +116,7 @@ pub use types::{
     ambiguous_trait_method_call, assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,
     awaitable_adoption_not_realized, awaitable_future_bridge_blocked, borrowed_value_needs_explicit_clone,
-    borrowed_value_without_clone, break_outside_loop, break_value_requires_loop_expression,
+    borrowed_value_without_clone, break_outside_loop, break_value_requires_loop_expression, bytes_and_text_operands,
     call_argument_type_mismatch, call_unpack_without_rest, callable_marker_not_supported,
     caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, cannot_compare,
     cannot_instantiate_trait, cannot_order, canonical_not_supported_on_class, capability_description_must_be_text,

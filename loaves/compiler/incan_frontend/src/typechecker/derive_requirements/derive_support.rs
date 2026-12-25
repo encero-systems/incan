@@ -719,7 +719,11 @@ impl TypeChecker {
                 continue;
             }
             if let Some(info) = self.lookup_trait_info(&name) {
-                pending.extend(info.supertraits.iter().map(|(supertrait, _)| supertrait.clone()));
+                pending.extend(
+                    info.supertraits
+                        .iter()
+                        .map(|supertrait| self.bound_name_here(supertrait)),
+                );
             }
             let path = self.derive_trait_path(&name);
             let protocol = path.split_last().and_then(|(trait_name, module)| {

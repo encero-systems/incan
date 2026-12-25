@@ -12,7 +12,7 @@ use crate::ast::{Expr, Literal, Spanned, Statement};
 
 pub use consts::{freeze_const_type, is_intlike_for_index, is_mutable_collection_const_annotation};
 pub use strings::{
-    frozen_bytes_ty, frozen_str_ty, is_frozen_bytes, is_frozen_str, is_str_like,
+    frozen_bytes_ty, frozen_str_ty, is_bytes_like, is_frozen_bytes, is_frozen_str, is_str_like,
     runtime_string_method_identity_and_return, string_method_identity_and_return,
 };
 pub(crate) use types::borrowed_value_type;

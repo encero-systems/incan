@@ -63,10 +63,14 @@ fn pin_functions_a_to_h() {
     let _: fn(u8, u32) -> std::option::Option<u8> = crate::checked_pow_u8;
     let _: fn(u8, u8) -> std::option::Option<u8> = crate::checked_sub_u8;
     let _: for<'a> fn(&'a String) -> String = crate::clone_text;
+    // Call site: bytes_plan.rs: two byte slices, each lent from owned or frozen bytes.
+    let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> Vec<u8> = crate::concat_bytes;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> std::string::String = crate::concat_text;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::contains_text;
     // Call site: list_values.incn: [ty], a frozen bytes value.
     let _: fn(crate::FrozenBytesCarrier) -> Vec<u8> = crate::copy_frozen_bytes;
+    // Call site: bytes_plan.rs: a shared loan of a frozen bytes value.
+    let _: for<'a> fn(&'a crate::FrozenBytesCarrier) -> &'a [u8] = crate::frozen_bytes_view;
     let _: fn(bool) -> String = crate::debug_bool;
     let _: fn(f64) -> String = crate::debug_float;
     let _: fn(i64) -> String = crate::debug_int;

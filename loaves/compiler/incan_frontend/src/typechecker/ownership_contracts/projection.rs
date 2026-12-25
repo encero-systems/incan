@@ -967,7 +967,8 @@ fn callback_text_move(graph: &flow::Graph, argument: &flow::InvocationArgument) 
 }
 
 /// Each argument of a checked invocation has the access its selected parameter grants, or is an inferred slot the
-/// checker classified as a move, and a loan writes only through an exclusive mutable parameter.
+/// checker classified as a move, or is an inferred `mut` slot that borrows its caller's place exclusively. A loan
+/// writes only through an exclusive mutable parameter. Returns the first difference as the refusal.
 fn validate_argument_accesses(
     facts: &TypeCheckInfo,
     call: &InputCall,
@@ -975,26 +976,30 @@ fn validate_argument_accesses(
     graph: &flow::Graph,
     invocation: &flow::Invocation,
 ) -> Result<(), &'static str> {
+    use incan_semantics_core::IncanInputAccess;
     for argument in &invocation.arguments {
         let access = facts.selected_input_access(call, contract, argument.slot)?;
+        let parameter = call
+            .parameters
+            .get(argument.slot)
+            .ok_or("invocation parameter is absent")?;
         let classified_move = graph
             .value_uses
             .get(&argument.span)
             .is_some_and(|value_use| value_use.kind == flow::ValueUseKind::Move);
+        let write_through = access == IncanInputAccess::Inferred
+            && parameter.is_mut
+            && argument.access == IncanInputAccess::Exclusive
+            && argument.loan.is_some();
         if argument.access != access
-            && !(access == incan_semantics_core::IncanInputAccess::Inferred
-                && argument.access == incan_semantics_core::IncanInputAccess::Owned
-                && classified_move)
+            && !(access == IncanInputAccess::Inferred && argument.access == IncanInputAccess::Owned && classified_move)
+            && !write_through
         {
             return Err("invocation argument access differs from the selected parameter");
         }
         if let Some(id) = argument.loan {
-            let parameter = call
-                .parameters
-                .get(argument.slot)
-                .ok_or("invocation parameter is absent")?;
             let loan = graph.loans.get(id.0).ok_or("invocation argument loan is absent")?;
-            let writable = access == incan_semantics_core::IncanInputAccess::Exclusive && parameter.is_mut;
+            let writable = argument.access == IncanInputAccess::Exclusive && parameter.is_mut;
             if writable != loan.writable {
                 return Err("invocation argument write permission differs from the selected parameter");
             }

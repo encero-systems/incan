@@ -564,6 +564,7 @@ sum! { HelperOp {
     TextCodecErrorsValid = 0x249203949f1f,
     InstallPanicHook = 0xce3f1b1f2d41,
     RangeListFill = 0xf9670dffc3c6,
+    BytesConcat = 0xd5af6ec70948,
 } }
 
 model! { ImplementedTrait {

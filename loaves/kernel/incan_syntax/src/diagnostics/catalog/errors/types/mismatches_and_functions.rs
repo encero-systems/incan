@@ -33,6 +33,20 @@ pub fn type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     error
 }
 
+/// Refuse an operator that mixes bytes and text, such as `b"a" + "b"` or `data += text`.
+///
+/// Bytes and text never convert into each other implicitly, so the refusal names both conversions: `encode()` turns
+/// text into bytes and `decode()` turns bytes into text. `left` and `right` are the operand types as written, and the
+/// error keeps the generic type-error code.
+pub fn bytes_and_text_operands(left: &str, op: &str, right: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Type mismatch: '{op}' does not combine '{left}' and '{right}'"),
+        span,
+    )
+    .with_note("Bytes and text do not convert into each other implicitly")
+    .with_hint("Encode the text with .encode() to join bytes, or decode the bytes with .decode() to join text")
+}
+
 /// Build the diagnostic for an owned use of a borrowed value whose type has no clone (RFC 164).
 ///
 /// A `Borrowed[T]` value reads as a `T`; a use that needs its own `T` (storing it, returning it, or passing it to a

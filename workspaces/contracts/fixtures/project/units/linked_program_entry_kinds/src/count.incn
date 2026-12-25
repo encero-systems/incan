@@ -4,6 +4,7 @@ from values import answer
 
 
 def main() -> int:
-    """Print the next value and return it."""
+    """Print the library's value and the next one, and return the next one."""
+    println(answer())
     println(answer() + 1)
     return answer() + 1

@@ -1072,6 +1072,7 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
             | bir::HelperOp::SetNotContains
             | bir::HelperOp::DictContainsKey
             | bir::HelperOp::DictNotContainsKey
+            | bir::HelperOp::BytesConcat
     )
 }
 

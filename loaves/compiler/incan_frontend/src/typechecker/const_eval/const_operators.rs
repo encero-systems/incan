@@ -3,8 +3,9 @@
 use super::{
     Arc, BakedConst, BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy,
     NumericTypeId, ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, baked_operators,
-    const_float, const_int, const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like,
-    numeric_op_from_ast, numeric_ty_from_resolved, pow_exponent_kind_from_ast, result_numeric_type, strings,
+    const_bytes, const_float, const_int, const_str, errors, frozen_bytes_ty, frozen_str_ty, is_bytes_like,
+    is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast, numeric_ty_from_resolved,
+    pow_exponent_kind_from_ast, result_numeric_type, strings,
 };
 
 impl TypeChecker {
@@ -98,7 +99,8 @@ impl TypeChecker {
     /// Evaluate binary operands in source order and preserve string policy before general numeric validation.
     ///
     /// An opaque Rust constant may borrow the other operand's numeric type; rustc still checks the actual native
-    /// value. String operations retain the same limited known values as the existing const domain.
+    /// value. String operations retain the same limited known values as the existing const domain, and `+` on two
+    /// frozen byte values joins their known bytes as `+` on two frozen texts joins their text.
     pub(super) fn eval_const_binary(
         &mut self,
         left_expr: &Spanned<Expr>,
@@ -136,6 +138,33 @@ impl TypeChecker {
                 value,
                 baked: None,
             });
+        }
+        if matches!(op, BinaryOp::Add) && is_bytes_like(&left.ty) && is_bytes_like(&right.ty) {
+            let value = match (
+                left.value.as_ref().and_then(const_bytes),
+                right.value.as_ref().and_then(const_bytes),
+            ) {
+                (Some(lhs), Some(rhs)) => Some(ConstValue::FrozenBytes([lhs, rhs].concat())),
+                _ => None,
+            };
+            return Some(ConstEvalResult {
+                ty: frozen_bytes_ty(),
+                kind: ConstKind::Frozen,
+                value,
+                baked: None,
+            });
+        }
+        if matches!(op, BinaryOp::Add)
+            && ((is_bytes_like(&left.ty) && is_str_like(&right.ty))
+                || (is_str_like(&left.ty) && is_bytes_like(&right.ty)))
+        {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(&left.ty),
+                &op.to_string(),
+                &self.diagnostic_type(&right.ty),
+                span,
+            ));
+            return None;
         }
         if matches!(
             op,

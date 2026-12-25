@@ -33,7 +33,7 @@ use super::TypeChecker;
 mod binary_ops;
 mod operator_dunders;
 mod unary_and_iteration;
-use crate::typechecker::helpers::{collection_type_id, decimal_shape, is_str_like};
+use crate::typechecker::helpers::{collection_type_id, decimal_shape, is_bytes_like, is_str_like};
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics::{self, NumericFamily, NumericTypeId};
 
