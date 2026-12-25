@@ -48,7 +48,9 @@ from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import installed_libraries, load_toolchain, readmit_relinked_installation, rust_compiler
 from home_paths import created_generation_line, release_directory
-from target_selection import TargetRequest, require_target_support, run_for_target, supported_targets, target_request
+from target_selection import (
+    TargetRequest, compile_only, require_target_support, run_for_target, supported_targets, target_request,
+)
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
     directory_test_sources,
@@ -698,6 +700,9 @@ def records_command(command: str, arguments: list[str]) -> None:
                 view_source,
                 authority,
             )
+            if command == "build" and compile_only() and built.is_ok():
+                # RFC 163: a build with `--no-link` says that its programs were not linked.
+                println("compiled, not linked: each program's link plan is in its place in target/incan")
             finish(command, records_library_graph(command, options, source, built), format)
 
 

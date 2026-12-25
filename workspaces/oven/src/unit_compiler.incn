@@ -71,6 +71,9 @@ from compiler_plan_frames import canonical_digest
 from error_text import json_result
 from json_fields import required_int, required_text
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.target_names import TargetNames
+from target_link import planned_link
+from target_link_plan import write_link_plan
 
 
 pub model PlanRecordCounts:
@@ -207,8 +210,15 @@ pub def compile_prepared_unit_completion(
     if outcome.code != 0:
         return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
     verify_mixed_rust(unit, toolchain, output)?
+    # A recorded final link leaves its plan at the output, for the target host to link (RFC 163).
     if executable:
-        normalize_release_executable(output, unit.profile)?
+        if let Some(support) = planned_link()?:
+            names = TargetNames(triple=support.target)
+            sysroot = Path(toolchain.sysroot)
+            runtime = [sysroot.joinpath(names.runtime_folder()), sysroot.joinpath(f"lib/rustlib/{support.target}/lib")]
+            write_link_plan(output, support, runtime)?
+        else:
+            normalize_release_executable(output, unit.profile)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":
         if let Some(checked_output) = options.library_checked_output:
             if let Err(reason) = checker_record_counts(checked_output, issued_unit=Some(path)):

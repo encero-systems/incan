@@ -1,0 +1,345 @@
+"""
+Write a target's support component into a candidate home (RFC 163, "Target support").
+
+    incan run scripts/target_support.incn -- describe SOURCE HOME TARGET DISTRIBUTION
+    incan run scripts/target_support.incn -- registry|support SOURCE HOME TARGET OVEN HELPER OUT
+
+`describe` assembles `toolchains/<release>/targets/<triple>/` in the home selected by HOME:
+
+1. reads the target's facts from `SOURCE/scripts/target_facts/<triple>.toml`;
+2. checks each named Rust component's archive in DISTRIBUTION against the `xz_hash` of the release's pinned channel
+   manifest, and refuses any other bytes;
+3. clones the release's Rust sysroot and adds each component's target libraries to the clone;
+4. writes the support's description, the release's own `toolchain.json` fields with the support's sysroot, the
+   release's driver and no target libraries yet, and its typed record `target-support.crumb`;
+5. adds the triple to the release description's `targets`.
+
+Then, with the candidate's own Oven and support helper, into this component and with evidence in OUT:
+
+- `registry` starts the target's registry closure from the release's, keeping what already serves the target, and
+  compiles the toolchain's declared registry supply for the target through Oven's registry route;
+- `support` builds the support crates (the runtime and the crates every unit may name) for the target.
+
+The standard Loaves follow with `release_target.incn standard`. Nothing here is written by hand, and a component
+that exists is refused, not changed.
+"""
+
+from rust::std::env import args
+from rust::std::process import Command, exit
+from std import toml
+from std.toml import TomlValue
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.target_support import (
+    SUPPORT_RECORD, CRuntime, FinalLink, SupportComponent, TargetSupportRecord,
+)
+from pub::incan_platform.toolchain_location import selected_generation
+from check_support import io_result, json_result, write_stderr
+from native_build import NativeContext, publish_support
+from oven_test_program import host_memory, shared_memory
+from registry_checksums import prepare_seed_registry, read_registry_supply
+from release_registry_supply import complete_registry_supply
+from release_helpers import read_json, replace_json
+
+const USAGE: str = (
+    "usage: target_support.incn -- describe SOURCE HOME TARGET DISTRIBUTION\n"
+    + "       target_support.incn -- registry|support SOURCE HOME TARGET OVEN HELPER OUT"
+)
+# The channel manifest every installed Rust sysroot ships, which pins each component archive by its digest.
+const CHANNEL_MANIFEST: str = "lib/rustlib/multirust-channel-manifest.toml"
+# The description fields a support keeps from its release: what the release's tools are and can read.
+const RELEASE_FIELDS: FrozenList[str] = [
+    "schema", "name", "driver", "captured_source_checks", "captured_source_inputs", "checked_body_counts_crumb",
+    "closure_anchors", "codegraph_on_request", "compiler_record_export_crumb", "editor_document",
+    "graph_executable_crumb", "namespace_references", "retain_checked_modules", "search_index_crumb",
+    "unit_descriptor_crumb", "unit_descriptor_schema", "worker_protocol_crumb",
+]
+
+
+model TargetFacts:
+    """What a target's facts file states: what no program on the build host can observe."""
+
+    triple: str
+    final_link: FinalLink
+    c_runtime: CRuntime
+    components: list[str]
+    linker: str
+    linker_sha256: str
+    minimum_sdk: str
+    minimum_build_tools: str
+    system_libraries: list[str]
+
+
+model SupportRequest:
+    """One `describe` run: the source tree, the release it extends, the target and the component archives' folder."""
+
+    source: Path
+    release: Path
+    target: str
+    distribution: Path
+
+
+def main() -> None:
+    """Run the named stage and exit nonzero with its refusal."""
+    match run([argument for argument in args()][1:]):
+        Ok(support) => println(f"target support written: {support.0}")
+        Err(message) =>
+            write_stderr(f"target support: {message}\n")
+            exit(1)
+
+
+def run(arguments: list[str]) -> Result[Path, str]:
+    """Read the stage and its arguments, and run it."""
+    if len(arguments) == 7 and arguments[0] in ["registry", "support"]:
+        return later_stage(arguments)
+    if len(arguments) != 5 or arguments[0] != "describe":
+        return Err(USAGE)
+    home = Path(arguments[2])
+    release = home.joinpath(selected_generation(home.0, "")?)
+    request = SupportRequest(
+        source=Path(arguments[1]), release=release, target=arguments[3], distribution=Path(arguments[4]),
+    )
+    return describe(request)
+
+
+def later_stage(arguments: list[str]) -> Result[Path, str]:
+    """
+    Run `registry` or `support` for a support `describe` wrote: the candidate home's native production context, with
+    the target selected, so every step writes the target's component and not the release's.
+    """
+    output = Path(arguments[6])
+    io_result(output.mkdir(true, true))?
+    context = NativeContext(
+        repo=Path(arguments[1]),
+        lane=output.joinpath("lane"),
+        home=Path(arguments[2]),
+        builder=arguments[4],
+        stdlib=Path(arguments[1]).joinpath("loaves/stdlib").0,
+        evidence=output,
+        timings=output.joinpath("timings.tsv"),
+        jobs=4,
+        memory=shared_memory(host_memory()),
+        timeout_seconds=7200,
+        target=arguments[3],
+    )
+    support = context.toolchain_directory()
+    if not support.joinpath(SUPPORT_RECORD).is_file():
+        return Err(f"{support.0} has no support record; run `describe` first")
+    helper = Path(arguments[5])
+    if arguments[0] == "support":
+        publish_support(context, helper)?
+        return Ok(support)
+    registry = read_registry_supply(context.repo, context.repo)?
+    _ = prepare_seed_registry(support, registry.pins, registry.offers, context.target)?
+    keep_host_units(support.joinpath("registry/closure.json"))?
+    complete_registry_supply(context, helper, context.target, registry)?
+    return Ok(support)
+
+
+def keep_host_units(closure: Path) -> Result[None, str]:
+    """
+    Keep only the host-domain units of the release's closure in the target's starting closure. The release's
+    target-domain units are compiled for the build host, and the reuse of a compiled unit matches its domain, not its
+    triple, so a target unit left here would be linked into the target's compiles. The host units (compile-time
+    plug-ins and build tools) run on the build host for every target and stay reusable.
+    """
+    mut fields = json_result(read_json(closure)?.expect_object())?
+    mut kept: list[JsonValue] = []
+    mut entries: set[str] = set()
+    for unit in json_result(fields["units"].expect_array())?:
+        if json_result(json_result(unit.require("domain"))?.expect_str())? == "host":
+            kept.append(unit)
+            entries.add(json_result(json_result(unit.require("entry"))?.expect_str())?)
+    fields["units"] = JsonValue.array(kept)
+    if let Some(externs) = fields.get("externs"):
+        named = json_result(externs.expect_object())?
+        mut retained: Dict[str, JsonValue] = {}
+        for entry in named.keys():
+            if entry in entries:
+                retained[entry] = named[entry]
+        fields["externs"] = JsonValue.object(retained)
+    return replace_json(closure, JsonValue.object(fields))
+
+
+def describe(request: SupportRequest) -> Result[Path, str]:
+    """Assemble the support beside the release under a staging name, then publish it in one rename."""
+    facts = read_facts(request.source, request.target)?
+    support = request.release.joinpath("targets").joinpath(request.target)
+    if support.exists() or support.is_symlink():
+        return Err(f"{support.0} exists; a support component is written once")
+    host_sysroot = io_result(request.release.joinpath("sysroot").resolve())?
+    manifest = toml.parse(read_text(host_sysroot.joinpath(CHANNEL_MANIFEST))?).map_err((error) => error.message())?
+    components = [checked_component(manifest, request, name)? for name in facts.components]
+    io_result(request.release.joinpath("targets").mkdir(false, true))?
+    staging = request.release.joinpath("targets").joinpath(f".{request.target}.staging")
+    if staging.exists():
+        return Err(f"{staging.0} is left from a stopped run; remove it first")
+    io_result(staging.mkdir(false, false))?
+    sysroot = staging.joinpath("sysroot")
+    command("cp", ["-c", "-R", "-p", host_sysroot.0, sysroot.0])?
+    for component in components:
+        add_component(request, component.name, sysroot)?
+    description = read_json(request.release.joinpath("toolchain.json"))?
+    write_description(description, request.release, request.target, staging)?
+    commit = rust_commit(host_sysroot)?
+    record = TargetSupportRecord(
+        target=request.target,
+        release=json_result(description.require("name").and_then((name) => name.expect_str()))?,
+        rust_commit=commit,
+        final_link=facts.final_link,
+        linker=facts.linker,
+        linker_sha256=facts.linker_sha256,
+        minimum_sdk=facts.minimum_sdk,
+        minimum_build_tools=facts.minimum_build_tools,
+        c_runtime=facts.c_runtime,
+        system_libraries=facts.system_libraries,
+        components=components,
+    )
+    io_result(staging.joinpath(SUPPORT_RECORD).write_bytes(record.encode()?))?
+    _ = io_result(staging.rename(support))?
+    add_release_target(request.release, request.target)?
+    return Ok(support)
+
+
+def read_facts(source: Path, target: str) -> Result[TargetFacts, str]:
+    """Read `scripts/target_facts/<triple>.toml`; every field is required, and the file names its own triple."""
+    path = source.joinpath("scripts").joinpath("target_facts").joinpath(f"{target}.toml")
+    if not path.is_file():
+        return Err(f"no facts for target {target}: {path.0} does not exist")
+    document = toml.parse(read_text(path)?).map_err((error) => f"{path.0}: {error.message()}")?
+    named = document.get[str]("target.triple").map_err((error) => f"{path.0}: {error.message()}")?
+    if named != target:
+        return Err(f"{path.0} describes {named}, not {target}")
+    final_link = match FinalLink.from_value(fact(document, path, "target.final_link")?):
+        Some(route) => route
+        None => return Err(f"{path.0}: target.final_link is `here` or `target-host`")
+    c_runtime = match CRuntime.from_value(fact(document, path, "target.c_runtime")?):
+        Some(choice) => choice
+        None => return Err(f"{path.0}: target.c_runtime is `static` or `dynamic`")
+    return Ok(TargetFacts(
+        triple=named,
+        final_link=final_link,
+        c_runtime=c_runtime,
+        components=document.get[list[str]]("target.components").map_err((error) => f"{path.0}: {error.message()}")?,
+        linker=fact(document, path, "link.linker")?,
+        linker_sha256=fact(document, path, "link.linker_sha256")?,
+        minimum_sdk=fact(document, path, "link.minimum_sdk")?,
+        minimum_build_tools=fact(document, path, "link.minimum_build_tools")?,
+        system_libraries=document.get[list[str]]("link.system_libraries").map_err(
+            (error) => f"{path.0}: {error.message()}",
+        )?,
+    ))
+
+
+def fact(document: TomlValue, path: Path, key: str) -> Result[str, str]:
+    """One required text fact of a facts file."""
+    return document.get[str](key).map_err((error) => f"{path.0}: {error.message()}")
+
+
+def checked_component(manifest: TomlValue, request: SupportRequest, name: str) -> Result[SupportComponent, str]:
+    """A component archive whose sha256 is the one the pinned channel manifest names for this target."""
+    pinned = manifest.get[str](f"pkg.{name}.target.{request.target}.xz_hash").map_err(
+        (error) => f"the pinned Rust release has no {name} for {request.target}: {error.message()}",
+    )?
+    version = manifest.get[str](f"pkg.{name}.version").map_err((error) => error.message())?
+    number = version.split(" ")[0]
+    archive = request.distribution.joinpath(f"{name}-{number}-{request.target}.tar.xz")
+    if not archive.is_file():
+        return Err(f"{archive.0} does not exist")
+    observed = hexlify(sha256.digest(io_result(archive.read_bytes())?))
+    if observed != pinned:
+        return Err(f"{archive.0} has sha256 {observed}; the pinned Rust release names {pinned}")
+    return Ok(SupportComponent(name=name, archive_sha256=pinned))
+
+
+def add_component(request: SupportRequest, name: str, sysroot: Path) -> Result[None, str]:
+    """Unpack one checked archive and add its libraries for the target to the support's sysroot."""
+    unpacked = io_result(TemporaryDirectory.try_new())?
+    archives = [path for path in io_result(request.distribution.iterdir())? if path.name().startswith(f"{name}-")]
+    archive = [path for path in archives if path.name().endswith(f"-{request.target}.tar.xz")][0]
+    command("tar", ["-xJf", archive.0, "-C", unpacked.path().0])?
+    root = unpacked.path().joinpath(archive.name()[:len(archive.name()) - len(".tar.xz")])
+    mut added = 0
+    for entry in io_result(root.iterdir())?:
+        libraries = entry.joinpath("lib/rustlib").joinpath(request.target)
+        if libraries.is_dir():
+            # The cloned sysroot keeps the installed one's read-only folders; only the one that gains the target opens.
+            command("chmod", ["u+w", sysroot.joinpath("lib/rustlib").0])?
+            destination = sysroot.joinpath("lib/rustlib").joinpath(request.target)
+            io_result(destination.mkdir(true, true))?
+            command("cp", ["-c", "-R", "-p", f"{libraries.0}/.", destination.0])?
+            added += 1
+    if added == 0:
+        return Err(f"{archive.0} holds no libraries for {request.target}")
+    return Ok(None)
+
+
+def write_description(release: JsonValue, directory: Path, target: str, support: Path) -> Result[None, str]:
+    """
+    The support's `toolchain.json` (its fields are those `toolchain.incn` documents for a target support): the
+    release's fields that describe its tools, its driver reached from the support, the `target`, and the support's own
+    sysroot. Its libraries and search paths are the target's, which `support` builds; until then it names none. Its
+    registry closure starts as the release's, named by its full path, which `registry` replaces with the target's.
+    The Rust ABI records are the release's for now: the target's own extraction is not written yet.
+    """
+    fields = json_result(release.expect_object())?
+    mut described: Dict[str, JsonValue] = {}
+    for name in RELEASE_FIELDS:
+        if name in fields:
+            described[name] = fields[name]
+    driver = json_result(fields["driver"].expect_str())?
+    described["driver"] = JsonValue.string(f"../../{driver}")
+    described["sysroot"] = JsonValue.string("sysroot")
+    described["target"] = JsonValue.string(target)
+    records = json_result(fields["rust_abi"].expect_array())?
+    described["rust_abi"] = JsonValue.array([
+        JsonValue.string(f"../../{json_result(item.expect_str())?}") for item in records
+    ])
+    registry = json_result(fields["registry_units"].expect_str())?
+    described["registry_units"] = JsonValue.string(io_result(directory.joinpath(registry).resolve())?.0)
+    described["externs"] = JsonValue.array([])
+    described["search"] = JsonValue.array([])
+    return replace_json(support.joinpath("toolchain.json"), JsonValue.object(described))
+
+
+def add_release_target(release: Path, target: str) -> Result[None, str]:
+    """Add the triple to the release description's `targets`, keeping the order and every other field."""
+    path = release.joinpath("toolchain.json")
+    mut fields = json_result(read_json(path)?.expect_object())?
+    mut targets: list[JsonValue] = []
+    if "targets" in fields:
+        targets = json_result(fields["targets"].expect_array())?
+    for item in targets:
+        if json_result(item.expect_str())? == target:
+            return Ok(None)
+    targets.append(JsonValue.string(target))
+    fields["targets"] = JsonValue.array(targets)
+    return replace_json(path, JsonValue.object(fields))
+
+
+def rust_commit(sysroot: Path) -> Result[str, str]:
+    """The full commit of the pinned compiler, as it reports it; the channel manifest names only its short form."""
+    compiler = sysroot.joinpath("bin/rustc").0
+    output = Command.new(compiler).arg("-vV").output().map_err((error) => f"cannot run {compiler}: {error}")?
+    text = output.stdout.decode("utf-8", "replace").map_err((error) => str(error))?
+    for line in text.split("\n"):
+        if line.startswith("commit-hash: "):
+            return Ok(line[len("commit-hash: "):].strip())
+    return Err(f"{compiler} -vV names no commit")
+
+
+def read_text(path: Path) -> Result[str, str]:
+    """One UTF-8 file."""
+    return path.read_text("utf-8", "strict").map_err((error) => f"{path.0}: {error.message()}")
+
+
+def command(program: str, arguments: list[str]) -> Result[None, str]:
+    """Run one system file tool and refuse its failure with what it printed."""
+    output = Command.new(program).args(arguments).output().map_err((error) => f"cannot run {program}: {error}")?
+    if not output.status.success():
+        printed = output.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        return Err(f"{program} {' '.join(arguments)}: {printed}")
+    return Ok(None)

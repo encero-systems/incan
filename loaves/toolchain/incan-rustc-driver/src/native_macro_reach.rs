@@ -168,7 +168,7 @@ impl MetadataReader {
     fn artifacts(&self, dependency: &Dependency) -> Result<Vec<PathBuf>, String> {
         let mut selected = Vec::new();
         let dynamic = self.target.options.dll_suffix.as_ref();
-        for (prefix, suffix) in [("lib", ".rlib"), ("lib", ".rmeta"), ("lib", dynamic)] {
+        for (prefix, suffix) in artifact_forms(&self.target) {
             if dependency.macro_only && suffix != dynamic {
                 continue;
             }
@@ -282,11 +282,37 @@ fn parse_dependency(line: &str) -> Result<Dependency, String> {
     })
 }
 
+/// The prefix and suffix of each file form a dependency can have for `target`: its archive and metadata, which keep the
+/// `lib` prefix everywhere, and its dynamic library, named as the target names one (`lib<stem>.so`,
+/// `lib<stem>.dylib`, `<stem>.dll`).
+fn artifact_forms(target: &Target) -> [(&str, &str); 3] {
+    [
+        ("lib", ".rlib"),
+        ("lib", ".rmeta"),
+        (target.options.dll_prefix.as_ref(), target.options.dll_suffix.as_ref()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Metadata, SUMMARIES};
+    use super::{Metadata, SUMMARIES, artifact_forms};
+    use rustc_target::spec::{Target, TargetTuple};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    /// A Windows macro library is `<stem>.dll`, with no `lib` prefix; Unix targets keep `lib<stem>` and their suffix.
+    #[test]
+    fn a_dependency_library_is_named_as_its_target_names_one() {
+        for (tuple, expected) in [
+            ("x86_64-pc-windows-msvc", ("", ".dll")),
+            ("x86_64-unknown-linux-gnu", ("lib", ".so")),
+            ("aarch64-apple-darwin", ("lib", ".dylib")),
+        ] {
+            let target = Target::expect_builtin(&TargetTuple::from_tuple(tuple));
+            assert_eq!(artifact_forms(&target)[2], expected, "{tuple}");
+        }
+    }
 
     /// A request that panicked while holding the summaries leaves them usable for the next request once the resident
     /// driver recovers from the failure, as it does after every failed request.

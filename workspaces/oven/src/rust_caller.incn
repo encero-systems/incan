@@ -26,6 +26,7 @@ from rust_caller_graph import caller_driver
 from rust_caller_plan import CallerPlan
 from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
 from rust_target import target_configuration
+from target_link import target_code_options
 from target_selection import rustc_target_arguments
 from toolchain import NativeCrate, Toolchain
 from unit_freshness import fingerprint
@@ -248,7 +249,7 @@ pub def compile_caller(
     for path in selected.search:
         arguments.extend(["-L", f"dependency={path}"])
     arguments.extend(rust_arguments(selected.profile))
-    arguments.extend(rustc_target_arguments(selected.host))
+    arguments.extend(rustc_target_arguments(selected.host) + target_code_options(selected.host)?)
     arguments.extend(remap_arguments(source.parent().0, [], Path(rustc).parent().parent().0)?)
     environment = {"CARGO_MANIFEST_DIR": source.parent().0}
     return invoke_rustc(rustc, arguments, environment, false, selected.crate_name)

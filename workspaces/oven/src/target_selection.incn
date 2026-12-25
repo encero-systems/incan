@@ -20,6 +20,9 @@ from exit_status import waited_status
 
 pub const TARGET_SELECTION: str = "INCAN_TARGET"
 pub const TOOLCHAIN_HOST_SELECTION: str = "INCAN_TOOLCHAIN_HOST"
+# `--no-link` of `build`, forwarded like the target: the selected carrier's final link is omitted (RFC 163).
+pub const COMPILE_ONLY_SELECTION: str = "INCAN_NO_LINK"
+pub const COMPILE_ONLY_OPTION: str = "--no-link"
 # The release directory's subdirectory that holds one support component per installed target.
 pub const TARGET_SUPPORT: str = "targets"
 # The commands that compile for a selected target; every other command acts on the host installation.
@@ -43,6 +46,22 @@ pub def selected_target() -> str:
     if selected == "":
         return build_host()
     return selected
+
+
+# A link plan is placed under its program's name with this added, and the files its link reads beside it, under the
+# plan's name with `PLAN_INPUTS_SUFFIX` added.
+pub const PLAN_SUFFIX: str = ".link-plan"
+pub const PLAN_INPUTS_SUFFIX: str = ".inputs"
+
+
+pub def plan_inputs(plan: Path) -> Path:
+    """The folder beside a link plan that holds the files its link reads, under their plain names."""
+    return Path(plan.0 + PLAN_INPUTS_SUFFIX)
+
+
+pub def compile_only() -> bool:
+    """Whether this invocation omits the selected carrier's final link: `build --no-link`, for any target."""
+    return get_or(COMPILE_ONLY_SELECTION, "") == "1"
 
 
 pub def cross_target() -> str:
@@ -102,15 +121,17 @@ pub def target_support(release: Path, triple: str) -> Path:
 
 
 pub model TargetRequest:
-    """One invocation's explicit `--target` selection and the command line without it."""
+    """One invocation's explicit `--target` and `--no-link` selections and the command line without them."""
 
     pub triple: str
     pub arguments: list[str]
+    pub compile_only: bool = false
 
 
 pub def target_request(arguments: list[str]) -> Result[Option[TargetRequest], str]:
     """
-    Read one `--target TRIPLE` before `--` from a full command line (program, command, options), if present.
+    Read one `--target TRIPLE` before `--` from a full command line (program, command, options), and `build`'s
+    `--no-link`, if present. A `--no-link` without `--target` selects the build host.
 
     The value is one literal triple: a name without the `arch-vendor-os` shape is refused, since a `[targets.<name>]`
     group of a manifest is never expanded into triples here. Only the commands that compile for a target are read
@@ -123,8 +144,13 @@ pub def target_request(arguments: list[str]) -> Result[Option[TargetRequest], st
     mut remaining: list[str] = []
     mut index = 0
     mut passed = false
+    mut compile_only = false
     while index < len(arguments):
         argument = arguments[index]
+        if not passed and index >= 2 and argument == COMPILE_ONLY_OPTION and arguments[1] == "build":
+            compile_only = true
+            index += 1
+            continue
         if passed or argument != "--target" or index < 2:
             if argument == "--":
                 passed = true
@@ -138,13 +164,16 @@ pub def target_request(arguments: list[str]) -> Result[Option[TargetRequest], st
         found = Some(arguments[index + 1])
         index += 2
     match found:
-        None => return Ok(None)
+        None =>
+            if compile_only:
+                return Ok(Some(TargetRequest(triple=build_host(), arguments=remaining, compile_only=true)))
+            return Ok(None)
         Some(triple) =>
             if len(triple.split("-")) < 3 or " " in triple:
                 return Err(
                     f"`--target` takes one literal target triple, such as x86_64-unknown-linux-gnu; got `{triple}`",
                 )
-            return Ok(Some(TargetRequest(triple=triple, arguments=remaining)))
+            return Ok(Some(TargetRequest(triple=triple, arguments=remaining, compile_only=compile_only)))
 
 
 pub def supported_targets(release: Path) -> Result[list[str], str]:
@@ -190,6 +219,10 @@ pub def run_for_target(request: TargetRequest) -> Result[i32, str]:
         child.env_remove(TARGET_SELECTION)
     else:
         child.env(TARGET_SELECTION, request.triple)
+    if request.compile_only:
+        child.env(COMPILE_ONLY_SELECTION, "1")
+    else:
+        child.env_remove(COMPILE_ONLY_SELECTION)
     status = child.status().map_err((error) => f"cannot run the {request.triple} build: {error}")?
     return Ok(waited_status(status, request.arguments[1], f"the {request.triple} {request.arguments[1]}"))
 

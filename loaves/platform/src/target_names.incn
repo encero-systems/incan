@@ -1,0 +1,113 @@
+"""
+The file names of a target's programs and libraries (RFC 163, "Artifacts"): names follow the target's conventions, not
+the build host's.
+
+This module is the one place that knows the prefix, suffix and folder per target. A Windows dynamic library has no
+`lib` prefix and ends in `.dll`, with its import library `<name>.dll.lib` and debug file `<name>.pdb` beside it; the
+Rust compiler library and the standard library's shared build live in the sysroot's `bin`, where the loader finds them
+beside the program. Rust archives (`.rlib`) and metadata (`.rmeta`) keep the `lib` prefix on every target. An Apple
+dynamic library is `lib<name>.dylib`, every other one `lib<name>.so`, and both load from the sysroot's `lib` through a
+runpath relative to the program.
+"""
+
+# The dynamic library suffixes of every platform, for a reader that must recognize another platform's build.
+pub const DYNAMIC_LIBRARY_SUFFIXES: FrozenList[str] = [".dylib", ".so", ".dll"]
+# The stem of the Rust compiler library that a program linking the compiler loads.
+const COMPILER_LIBRARY: str = "rustc_driver"
+# The suffix of a Windows program's file name.
+const WINDOWS_PROGRAM_SUFFIX: str = ".exe"
+
+
+pub def program_spellings(stem: str) -> list[str]:
+    """
+    Every name the program `stem` can be started by on some host: `stem` and `stem.exe`. A Windows host starts
+    `stem.exe` when asked for `stem`, and an archive made for one host is read on another, so a reserved program name is
+    reserved in both spellings on every host.
+    """
+    return [stem, stem + WINDOWS_PROGRAM_SUFFIX]
+
+
+pub def is_any_dynamic_library(name: str) -> bool:
+    """Whether `name` is a dynamic library of any platform: a build of a procedural macro for one of its hosts."""
+    for suffix in DYNAMIC_LIBRARY_SUFFIXES:
+        if name.endswith(suffix):
+            return true
+    return false
+
+
+pub model TargetNames:
+    """The naming rules of one target triple."""
+
+    pub triple: str
+
+    pub def windows(self) -> bool:
+        """Whether the target is Windows, whose libraries have no `lib` prefix and whose programs end in `.exe`."""
+        return "-windows-" in self.triple
+
+    pub def apple(self) -> bool:
+        """Whether the target is an Apple platform, whose dynamic libraries end in `.dylib`."""
+        return "-apple-" in self.triple
+
+    pub def executable(self, stem: str) -> str:
+        """The file name of the program `stem`: `stem.exe` on Windows, `stem` elsewhere."""
+        if self.windows():
+            return stem + WINDOWS_PROGRAM_SUFFIX
+        return stem
+
+    pub def dynamic_suffix(self) -> str:
+        """The suffix of the target's dynamic libraries."""
+        if self.windows():
+            return ".dll"
+        if self.apple():
+            return ".dylib"
+        return ".so"
+
+    pub def dynamic_prefix(self) -> str:
+        """The prefix of the target's dynamic libraries: none on Windows, `lib` elsewhere."""
+        if self.windows():
+            return ""
+        return "lib"
+
+    pub def dynamic_library(self, stem: str) -> str:
+        """The file name of the dynamic library `stem`, such as `std-<hash>.dll` or `libstd-<hash>.so`."""
+        return f"{self.dynamic_prefix()}{stem}{self.dynamic_suffix()}"
+
+    pub def is_dynamic_library(self, name: str) -> bool:
+        """Whether `name` is one of the target's dynamic libraries; a Windows import library or debug file is not."""
+        return name.startswith(self.dynamic_prefix()) and name.endswith(self.dynamic_suffix())
+
+    pub def is_compiler_library(self, name: str) -> bool:
+        """
+        Whether `name` is the Rust compiler library of a rustc-dev component: `rustc_driver-<hash>.dll` on Windows,
+        never its `.dll.lib` or `.pdb`, and `librustc_driver-<hash>` with the dynamic suffix elsewhere.
+        """
+        return name.startswith(f"{self.dynamic_prefix()}{COMPILER_LIBRARY}-") and self.is_dynamic_library(name)
+
+    pub def toolchain_linker(self) -> str:
+        """
+        The sysroot-relative path of the linker the Rust toolchain ships for the target, which a program link names
+        instead of the host's: `lib/rustlib/<triple>/bin/rust-lld.exe` for an MSVC Windows target, empty elsewhere,
+        where the host's own linker serves. rustc infers the lld-link flavor from the `rust-lld` name, so no flavor
+        is named.
+        """
+        if self.triple.endswith("-windows-msvc"):
+            return f"lib/rustlib/{self.triple}/bin/rust-lld.exe"
+        return ""
+
+    pub def runtime_folder(self) -> str:
+        """The sysroot folder from which a program loads the compiler and standard dynamic libraries at run time."""
+        if self.windows():
+            return "bin"
+        return "lib"
+
+    pub def runpath_origin(self) -> str:
+        """
+        The loader's token for a program's own folder, from which its runpaths start: `@loader_path` on Apple platforms,
+        `$ORIGIN` on other Unix targets, and empty on Windows, whose loader has no runpaths and searches beside the
+        program.
+        """
+        if self.windows():
+            return ""
+        if self.apple():
+            return "@loader_path"
+        return "$ORIGIN"
