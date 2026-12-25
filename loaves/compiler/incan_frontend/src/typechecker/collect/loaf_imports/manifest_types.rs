@@ -236,15 +236,17 @@ impl TypeChecker {
             supertraits: export
                 .supertraits
                 .iter()
-                .map(|bound| {
-                    (
-                        self.published_supertrait_key(bound),
-                        bound
-                            .type_args
-                            .iter()
-                            .map(resolved_type_from_manifest_type_ref)
-                            .collect(),
-                    )
+                .map(|bound| TypeBoundInfo {
+                    name: self.published_supertrait_key(bound),
+                    source_name: bound.source_name.clone(),
+                    type_args: bound
+                        .type_args
+                        .iter()
+                        .map(resolved_type_from_manifest_type_ref)
+                        .collect(),
+                    module_path: bound.module_path.clone(),
+                    implementation_type_params: Vec::new(),
+                    inferred: false,
                 })
                 .collect(),
             methods: self.methods_from_manifest(&export.methods, None),

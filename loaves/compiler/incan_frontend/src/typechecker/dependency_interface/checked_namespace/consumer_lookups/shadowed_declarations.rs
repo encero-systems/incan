@@ -105,7 +105,7 @@ const CONSUMERS: [Consumer; 17] = [
         "a provider's variant constructor named through the imported module with the wrong payload",
         "import parts\n\n{OWN_LOOKUP}def main() -> None:\n    value: parts.Lookup = parts.Lookup.Found(\"a\")\n    println(0)\n",
         true,
-        &["parts.Lookup.Found"],
+        &["Argument to 'parts.Lookup.Found'"],
     ),
     (
         "a provider's enum and the consumer's own, each through its own name",
@@ -129,7 +129,7 @@ const CONSUMERS: [Consumer; 17] = [
         "a provider's newtype bound to the consumer's own newtype of the same name",
         "from parts import meters\n\ntype Meters = newtype str\n\ndef main() -> None:\n    value: Meters = meters()\n    println(value.0)\n",
         true,
-        &["`Meters` of module `main`", "`Meters` of module `parts`"],
+        &["expected 'Meters', found 'parts.Meters'"],
     ),
     (
         "a provider's type alias bound to the consumer's own alias of the same name",

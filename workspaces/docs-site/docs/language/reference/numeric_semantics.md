@@ -62,6 +62,7 @@ def main() -> None:
 - `_` separators do not change a literal's value.
 - A negated integer literal takes its destination's type as the literal does.
 - At an `Option` or union destination that holds one numeric type other than `int`, an integer literal takes that type: `1` is the float `1.0` at an `Option[float]` or `float | str` destination. At a destination that holds `int`, or two other numeric types, it is an `int`.
+- At an `Option` or union destination whose one numeric type is `f32`, an unsuffixed float literal is an `f32` and must be finite in `f32`: `1.5` at an `Option[f32]` or `f32 | str` destination. At any other destination it is a `float`.
 - An integer literal argument of a generic function takes its parameter's type in the call: with `def pick[T](a: T, b: T) -> T`, `pick(2.5, 1)` and `pick(1, 2.5)` bind `T` to `float`, and `1` is `1.0`.
 - An `int` value is not assignable to a float type (see [Assignment between numeric types](#assignment-between-numeric-types)).
 - A float literal at an integer destination is refused (`INCAN-T0001`).
@@ -87,6 +88,7 @@ def main() -> None:
 - `decimal[p, s]` takes exactly two integer arguments: a precision `p` from 1 to 38 and a scale `s` from 0 to `p`. Any other argument list is refused (`INCAN-T0001`).
 - Bare `decimal` and bare `numeric` are not types (`INCAN-T0001`).
 - A decimal literal is a plain decimal number followed by a lowercase `d`. A literal in exponent notation (`1e2d`) is refused (`INCAN-T0001`).
+- At an `Option` or union destination that holds a decimal type, a decimal literal takes that type: `19.99d` is a `decimal[5, 2]` at an `int | decimal[5, 2]` or `Option[decimal[5, 2]]` destination. A union holds at most one decimal format (see [Union types](union_types.md)).
 - A decimal literal at a `decimal[p, s]` destination has at most `s` fractional digits, and its integer part has at most `p - s` digits (an integer part of `0` has none). A literal outside these limits is refused (`INCAN-T0001`). A literal with fewer than `s` fractional digits is accepted.
 - An `int` value is not assignable to a decimal type (`INCAN-T0001`).
 - A decimal value is assignable to a decimal type with at least its scale and at least its number of integer digits (`p - s`). A conversion that loses precision or scale is not implicit.
@@ -99,6 +101,7 @@ def main() -> None:
     price: decimal[10, 2] = 19.99d               # accepted
     amount: numeric[12, 4] = 1000.2500d          # accepted
     whole: decimal[5, 0] = 12345d                # accepted
+    either: int | decimal[5, 2] = 19.99d         # accepted: a decimal[5, 2]
     wider: decimal[12, 4] = price                # accepted
     narrower: decimal[5, 2] = price              # refused: 3 integer digits, not 8
     too_precise: decimal[10, 2] = 1.234d         # refused: 3 fractional digits

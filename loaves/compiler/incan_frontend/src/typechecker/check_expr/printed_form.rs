@@ -23,6 +23,7 @@ use crate::diagnostics::errors::{self, DisplayPosition, UndebuggableValue, Unpri
 use crate::symbols::{ResolvedType, SymbolKind, TypeBoundInfo, TypeInfo};
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{collection_type_id, is_frozen_bytes};
+use crate::typechecker::nominal_type_param_bounds;
 
 /// How deep a class's `extends` chain is followed when looking for an inherited `__str__`.
 const MAX_EXTENDS_DEPTH: usize = 64;
@@ -51,7 +52,11 @@ impl TypeChecker {
             _ => None,
         };
         let error = if let Some(value) = self.unprintable_value(&operand_ty) {
-            errors::value_has_no_printed_form(position, name, value, operand.span)
+            let error = errors::value_has_no_printed_form(position, name, value, operand.span);
+            match self.display_namesake_note(&operand_ty) {
+                Some(note) => error.with_note(note),
+                None => error,
+            }
         } else if let Some(element) = self.unprintable_element(&operand_ty) {
             errors::element_has_no_printed_form(
                 position,
@@ -283,22 +288,19 @@ impl TypeChecker {
     /// Whether a model, class, enum or newtype takes `Display` by a `with` adoption or from a Rust derive macro.
     ///
     /// A `with Display` adoption, direct or through a supertrait, provides it: the language's `Display` by the
-    /// `__str__` it requires, Rust's `std::fmt::Display` by the `fmt` the type implements or forwards. So does a Rust
-    /// derive macro named `Display`, forwarded with `@rust.derive(...)` or imported from a Rust crate and named in
-    /// `@derive(...)`. The compiler's own `@derive(Display)` is neither; [`Self::nominal_derives_display`] answers for
-    /// it.
+    /// `__str__` it requires, Rust's `std::fmt::Display` by the `fmt` the type implements or forwards. Each is
+    /// recognized by its declaration (see [`Self::bound_is_display`]), so a trait of a project module that is itself
+    /// named `Display` is an ordinary trait and provides nothing. So does a Rust derive macro named `Display`,
+    /// forwarded with `@rust.derive(...)` or imported from a Rust crate and named in `@derive(...)`. The compiler's own
+    /// `@derive(Display)` is neither; [`Self::nominal_derives_display`] answers for it.
     fn nominal_adopts_display(&self, type_name: &str, adoptions: &[TypeBoundInfo], derives: &[String]) -> bool {
         let display = core_traits::as_str(TraitId::Display);
         let adopted = adoptions.iter().any(|adoption| {
-            self.adoption_names_trait(adoption, display)
-                || adoption
-                    .source_name
-                    .as_deref()
-                    .is_some_and(|source_name| self.trait_name_matches(source_name, display))
+            self.bound_is_display(adoption)
                 || self
                     .adoption_supertrait_closure(adoption)
                     .iter()
-                    .any(|(name, _)| self.trait_name_matches(name, display))
+                    .any(|(name, _)| self.bound_is_display(&nominal_type_param_bounds::builtin_bound(name)))
         });
         let names_display = |path: &str| path.rsplit("::").next() == Some(display);
         let imported_rust_derive = derives.iter().any(|derive| {
@@ -311,6 +313,61 @@ impl TypeChecker {
             .get(type_name)
             .is_some_and(|paths| paths.iter().any(|path| names_display(path)));
         adopted || imported_rust_derive || forwarded_rust_derive
+    }
+
+    /// The note a refusal to print a value of `ty` carries when its type adopts a trait named `Display` that is neither
+    /// the language's nor Rust's (see [`Self::bound_is_display`]): it names that trait with its module, so the refusal
+    /// shows why the adoption gives no printed form.
+    fn display_namesake_note(&self, ty: &ResolvedType) -> Option<String> {
+        let (ResolvedType::Named(type_name) | ResolvedType::Generic(type_name, _)) = ty else {
+            return None;
+        };
+        let adoptions = match self.lookup_semantic_type_info(type_name)? {
+            TypeInfo::Model(info) => &info.trait_adoptions,
+            TypeInfo::Class(info) => &info.trait_adoptions,
+            TypeInfo::Enum(info) => &info.trait_adoptions,
+            TypeInfo::Newtype(info) => &info.trait_adoptions,
+            _ => return None,
+        };
+        let display = core_traits::as_str(TraitId::Display);
+        let namesake = adoptions.iter().find(|adoption| {
+            adoption
+                .source_name
+                .as_deref()
+                .unwrap_or(adoption.name.as_str())
+                .rsplit('.')
+                .next()
+                == Some(display)
+                && !self.bound_is_display(adoption)
+        })?;
+        let module = namesake.module_path.as_ref().or(self.current_module_path.as_ref())?;
+        Some(format!(
+            "`{}` adopts the trait `{display}` of module `{}`, which is not the language's `{display}`",
+            self.diagnostic_nominal_name(type_name),
+            module.join(".")
+        ))
+    }
+
+    /// Whether `bound` names the language's `Display` or Rust's `std::fmt::Display`, by the declaration it names and
+    /// not by its spelling: a bound or adoption of a project trait named `Display` names neither.
+    fn bound_is_display(&self, bound: &TypeBoundInfo) -> bool {
+        if self.bound_is_builtin_trait(bound, TraitId::Display) {
+            return true;
+        }
+        let rust_display = |path: &str| {
+            matches!(
+                path.trim_start_matches("::"),
+                "std::fmt::Display" | "core::fmt::Display"
+            )
+        };
+        if let Some(SymbolKind::RustItem(info)) = self.lookup_symbol(&bound.name).map(|symbol| &symbol.kind) {
+            return rust_display(&info.path);
+        }
+        let declaration = bound.source_name.as_deref().unwrap_or(bound.name.as_str());
+        bound.module_path.as_ref().is_some_and(|module_path| {
+            module_path.first().is_some_and(|root| root == "rust")
+                && rust_display(&format!("{}::{declaration}", module_path[1..].join("::")))
+        })
     }
 
     /// Whether a model, class, enum or newtype defines `__str__`: declared on the type, supplied by an adopted trait or
@@ -329,9 +386,9 @@ impl TypeChecker {
             return true;
         }
         let trait_supplies_str = adoptions.iter().any(|adoption| {
-            std::iter::once(adoption.name.clone())
+            std::iter::once(self.bound_name_here(adoption))
                 .chain(
-                    self.semantic_supertrait_closure(&adoption.name)
+                    self.adoption_supertrait_closure(adoption)
                         .into_iter()
                         .map(|(name, _)| name),
                 )

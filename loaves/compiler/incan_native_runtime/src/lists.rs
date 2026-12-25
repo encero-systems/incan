@@ -100,6 +100,13 @@ pub fn concat_list<T: Clone>(left: &Vec<T>, right: &Vec<T>) -> Vec<T> {
     list_concat(left, right)
 }
 
+/// Join two byte slices into one new buffer, allocated once at the joined length; `left` comes first.
+///
+/// Owned and frozen bytes are both lent as slices, so one join serves every combination of the two.
+pub fn concat_bytes(left: &[u8], right: &[u8]) -> Vec<u8> {
+    list_concat(left, right)
+}
+
 /// `count` clones of an owned value, refusing a negative count as the legacy helper does.
 pub fn repeat_list<T: Clone>(value: T, count: i64) -> Vec<T> {
     list_repeat(value, count)

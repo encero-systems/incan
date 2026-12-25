@@ -1,4 +1,4 @@
-# behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking, wrong arities and undetermined enumeration items
+# behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking (a list value too), wrong arities and undetermined enumeration items
 # cli-commands:
 #   check src/main.incn
 # expect-exit: 1
@@ -6,21 +6,23 @@
 #   Type mismatch: expected 'number, bool or str', found 'List[Int]'
 #   Type mismatch: expected 'int range bound', found 'Str'
 #   Builtin `int` accepts positional arguments only
+#   Builtin `enumerate` accepts positional arguments only
 #   str() expects at most 1 argument(s), got 2
 #   read_file() expects 1 argument(s), got 0
 #   write_file() expects 2 argument(s), got 1
 #   Type mismatch: expected 'value with a length', found 'Option[Int]'
 #   Type mismatch: expected 'value with a length', found '() -> Int'
 #   Type parameter 'item' of 'enumerate' is not determined
-#   --> <project>/src/main.incn:30:16
-#   --> <project>/src/main.incn:35:18
-#   --> <project>/src/main.incn:40:17
-#   --> <project>/src/main.incn:45:12
-#   --> <project>/src/main.incn:50:12
-#   --> <project>/src/main.incn:55:12
-#   --> <project>/src/main.incn:60:16
-#   --> <project>/src/main.incn:65:16
-#   --> <project>/src/main.incn:71:23
+#   --> <project>/src/main.incn:32:16
+#   --> <project>/src/main.incn:37:18
+#   --> <project>/src/main.incn:42:17
+#   --> <project>/src/main.incn:47:12
+#   --> <project>/src/main.incn:52:12
+#   --> <project>/src/main.incn:57:12
+#   --> <project>/src/main.incn:62:16
+#   --> <project>/src/main.incn:67:16
+#   --> <project>/src/main.incn:73:23
+#   --> <project>/src/main.incn:80:28
 
 """Keep builtin input failures in checking at the original source expressions."""
 
@@ -70,3 +72,11 @@ def undetermined_enumeration_items() -> None:
     values = []
     pairs = enumerate(values)
     values.append(1)
+
+
+def unsupported_list_spread() -> int:
+    """A list value binds only a positional rest parameter, which enumerate does not have."""
+    values = [[1]]
+    for pair in enumerate(*values):
+        return pair.0
+    return 0

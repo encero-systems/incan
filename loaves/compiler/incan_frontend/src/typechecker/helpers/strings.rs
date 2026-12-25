@@ -36,6 +36,16 @@ pub fn is_frozen_bytes(ty: &ResolvedType) -> bool {
         || matches!(ty, ResolvedType::Named(name) if stringlike_type_id(name.as_str()) == Some(StringLikeId::FrozenBytes))
 }
 
+/// Check whether a resolved type should be treated as bytes, the byte counterpart of [`is_str_like`].
+///
+/// This returns `true` for `bytes`, for `FrozenBytes` in either resolved spelling, and for a shared view of `bytes`,
+/// so `+` accepts exactly the owned and frozen combinations that it accepts for text.
+pub fn is_bytes_like(ty: &ResolvedType) -> bool {
+    matches!(ty, ResolvedType::Bytes)
+        || is_frozen_bytes(ty)
+        || matches!(ty, ResolvedType::Ref(inner) if matches!(inner.as_ref(), ResolvedType::Bytes))
+}
+
 /// Construct the resolved type `FrozenBytes`.
 pub fn frozen_bytes_ty() -> ResolvedType {
     ResolvedType::FrozenBytes

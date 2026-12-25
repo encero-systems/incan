@@ -609,8 +609,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A builtin scalar, text or list update contains its checked read/operator
-    /// expression. A static stored projection can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar, text, bytes or list update contains its checked
+    /// read/operator expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -636,7 +636,7 @@ impl Builder<'_> {
                 Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
             );
             let text = operation == crate::ast::CompoundOp::Add
-                && target == Some(&ResolvedType::Str)
+                && matches!(target, Some(ResolvedType::Str | ResolvedType::Bytes))
                 && info.resolved_operator_call(assignment.value.span).is_none();
             let list = self.builtin_list_concat_argument(&assignment.value);
             if (!scalar && !text && !list)
@@ -736,11 +736,13 @@ impl Builder<'_> {
                 .expr_type(assignment.value.span)
                 .zip(target)
                 .is_some_and(|(value, target)| self.same_source_value_type(value, target));
-        let checked_text = target == Some(&ResolvedType::Str)
-            && assignment.op == crate::ast::CompoundOp::Add
-            && info
-                .expr_type(assignment.value.span)
-                .is_some_and(super::super::super::helpers::is_str_like);
+        // Text and bytes joins read both operands and write a fresh value, so `+=` on either has the same contract.
+        let checked_text = assignment.op == crate::ast::CompoundOp::Add
+            && info.expr_type(assignment.value.span).is_some_and(|value| match target {
+                Some(ResolvedType::Str) => super::super::super::helpers::is_str_like(value),
+                Some(ResolvedType::Bytes) => super::super::super::helpers::is_bytes_like(value),
+                _ => false,
+            });
         if info.resolved_operator_call(span).is_some() || (!scalar && !checked_local_list && !checked_text) {
             return Err(Unavailable {
                 span,

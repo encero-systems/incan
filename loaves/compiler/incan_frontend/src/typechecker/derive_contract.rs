@@ -599,9 +599,9 @@ impl TypeChecker {
                 continue;
             }
             let supplied = adopted_traits(info).iter().find_map(|adoption| {
-                std::iter::once(adoption.name.clone())
+                std::iter::once(self.bound_name_here(adoption))
                     .chain(
-                        self.semantic_supertrait_closure(&adoption.name)
+                        self.adoption_supertrait_closure(adoption)
                             .into_iter()
                             .map(|(name, _)| name),
                     )

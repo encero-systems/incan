@@ -17,6 +17,7 @@ mod baselines;
 mod borrowed_plans;
 mod borrowed_values;
 mod bound_branch_values;
+mod bytes_joins;
 mod callable_identities;
 mod callable_values;
 mod carriers;

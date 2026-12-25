@@ -458,14 +458,13 @@ impl TypeChecker {
             supertraits: trait_info
                 .supertraits
                 .iter()
-                .map(|(name, super_args)| {
-                    (
-                        name.clone(),
-                        super_args
-                            .iter()
-                            .map(|arg| substitute_resolved_type(arg, &subst))
-                            .collect(),
-                    )
+                .map(|supertrait| TypeBoundInfo {
+                    type_args: supertrait
+                        .type_args
+                        .iter()
+                        .map(|arg| substitute_resolved_type(arg, &subst))
+                        .collect(),
+                    ..supertrait.clone()
                 })
                 .collect(),
             methods: trait_info
@@ -756,13 +755,14 @@ impl TypeChecker {
             }
         }
 
-        for (supertrait_name, supertrait_args) in &trait_info.supertraits {
-            let Some(supertrait_info) = self.lookup_semantic_trait_info(supertrait_name.as_str()) else {
+        for supertrait in &trait_info.supertraits {
+            let (supertrait_name, supertrait_args) = (self.bound_name_here(supertrait), &supertrait.type_args);
+            let Some(supertrait_info) = self.lookup_semantic_trait_info(&supertrait_name) else {
                 continue;
             };
             let instantiated = self.instantiate_trait_info(supertrait_info, supertrait_args);
             self.collect_instantiated_trait_abstract_property_entries(
-                supertrait_name,
+                &supertrait_name,
                 &instantiated,
                 supertrait_args,
                 seen,
@@ -807,13 +807,14 @@ impl TypeChecker {
             });
         }
 
-        for (supertrait_name, supertrait_args) in &trait_info.supertraits {
-            let Some(supertrait_info) = self.supertrait_info_for_methods(supertrait_name.as_str()) else {
+        for supertrait in &trait_info.supertraits {
+            let (supertrait_name, supertrait_args) = (self.bound_name_here(supertrait), &supertrait.type_args);
+            let Some(supertrait_info) = self.supertrait_info_for_methods(&supertrait_name) else {
                 continue;
             };
             let instantiated = self.instantiate_trait_info(&supertrait_info, supertrait_args);
             self.collect_instantiated_trait_method_entries(
-                supertrait_name,
+                &supertrait_name,
                 &instantiated,
                 supertrait_args,
                 origin_module_path,
@@ -945,7 +946,7 @@ impl TypeChecker {
                 pending.extend(
                     info.supertraits
                         .iter()
-                        .map(|(supertrait, _)| (supertrait.clone(), module.clone())),
+                        .map(|supertrait| (self.bound_name_here(supertrait), module.clone())),
                 );
             }
         }
@@ -1027,13 +1028,14 @@ impl TypeChecker {
             out.push((property_name.clone(), trait_name.to_string(), property_info.clone()));
         }
 
-        for (supertrait_name, supertrait_args) in &trait_info.supertraits {
-            let Some(supertrait_info) = self.lookup_semantic_trait_info(supertrait_name.as_str()) else {
+        for supertrait in &trait_info.supertraits {
+            let (supertrait_name, supertrait_args) = (self.bound_name_here(supertrait), &supertrait.type_args);
+            let Some(supertrait_info) = self.lookup_semantic_trait_info(&supertrait_name) else {
                 continue;
             };
             let instantiated = self.instantiate_trait_info(supertrait_info, supertrait_args);
             self.collect_instantiated_trait_property_entries(
-                supertrait_name,
+                &supertrait_name,
                 &instantiated,
                 supertrait_args,
                 seen,

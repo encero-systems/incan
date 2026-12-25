@@ -763,6 +763,8 @@ pub struct TypeChecker {
     pub current_trait_missing_requires_emitted: Option<HashSet<String>>,
     /// Collected module-level const declarations (for rich const-eval + cycle detection).
     pub const_decls: HashMap<String, (ConstDecl, Span)>,
+    /// The module consts whose declaration spells `FrozenStr` or `FrozenBytes`; a runtime literal keeps their type.
+    frozen_spelled_consts: HashSet<String>,
     /// Spans of the module's actively registered static declarations.
     local_static_declarations: HashSet<Span>,
     /// The latest collected free function span by name, used to identify source functions during publication.
