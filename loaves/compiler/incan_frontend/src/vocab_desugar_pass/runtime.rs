@@ -878,10 +878,14 @@ mod tests {
         let linked = root.path().join("linked");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&project, &linked)?;
-        // A Windows account without the right to create links cannot set the case up.
+        // A junction, unlike a symbolic link, needs no privilege.
         #[cfg(windows)]
-        if std::os::windows::fs::symlink_dir(&project, &linked).is_err() {
-            return Ok(());
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&linked, &project])
+                .output()?;
+            assert!(made.status.success(), "{made:?}");
         }
         let mut runtime = NativeDesugarerRuntime::new();
         runtime.configure(Vec::new(), linked.clone(), String::new(), []);
@@ -973,11 +977,12 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         let root = tempfile::tempdir()?;
-        let worker = root.path().join("worker");
+        // Windows starts a worker only by an `.exe` name, which every other host takes too.
+        let worker = root.path().join("worker.exe");
         std::fs::write(&worker, b"first worker")?;
         let modified = std::fs::metadata(&worker)?.modified()?;
         let digest = hex::encode(Sha256::digest(b"first worker"));
-        let verified = super::verified_executable(root.path(), "worker", &digest)?;
+        let verified = super::verified_executable(root.path(), "worker.exe", &digest)?;
         assert!(verified.current());
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&worker, b"other worker")?;
@@ -988,7 +993,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&worker)?.len(), "first worker".len() as u64);
         assert_eq!(std::fs::metadata(&worker)?.modified()?, modified);
         assert!(!verified.current(), "the rewritten worker kept its verified stamp");
-        let refused = super::verified_executable(root.path(), "worker", &digest).err();
+        let refused = super::verified_executable(root.path(), "worker.exe", &digest).err();
         assert_eq!(refused.as_deref(), Some("native desugarer artifact checksum mismatch"));
         Ok(())
     }
