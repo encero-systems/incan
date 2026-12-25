@@ -88,15 +88,21 @@ pub fn make_own_folder(folder: &str) -> io::Result<()> {
 /// Why `running` may not use `folder`, which `owner` owns, and what to do, in the developer's terms. A privileged
 /// process over another user's folder is told to run without its privilege; an ordinary user over a folder another
 /// user or root owns is told to take a folder of its own. A Windows folder that the Administrators group owns was made
-/// by an elevated process other than Oven: removing it, or taking it over with the system's own `takeown`, works
-/// whether or not the developer's processes run elevated.
+/// by an elevated process: removing it, or taking it over with the system's own `takeown`, works whether or not the
+/// developer's processes run elevated.
+///
+/// The `takeown` line gives the account that runs it the whole tree. `/SKIPSL` keeps it from following a link in the
+/// tree to folders outside. It has no `/D`, whose answer is a letter of the Windows language; without it Windows asks
+/// where it needs an answer. `takeown` finds no folder whose name has `/` or ends with `\`, so the line has neither.
 pub fn foreign_folder(folder: &str, role: &str, owner: &str, running: &str) -> String {
     let name = role_name(role);
     if owner == ADMINISTRATORS {
+        let named = folder.replace('/', r"\");
+        let named = named.trim_end_matches('\\');
         return format!(
-            "this {name} {folder} belongs to the Administrators group, because an elevated program other than incan \
-             created it; remove it, or make your account its owner with `takeown /F \"{folder}\" /R /D Y` in an \
-             administrator Command Prompt, then run the same command again"
+            "this {name} {folder} belongs to the Administrators group, because an elevated program created it; \
+             remove it, or make your account its owner with `takeown /F \"{named}\" /R /SKIPSL` in an administrator \
+             Command Prompt that runs as your account, then run the same command again"
         );
     }
     if running == ROOT {
@@ -269,11 +275,11 @@ mod tests {
         );
         let elevated = foreign_folder(r"C:\Users\dev\.incan", "home", "S-1-5-32-544", "S-1-5-21-1-2-3-1001");
         assert!(elevated.starts_with(r"this home C:\Users\dev\.incan belongs to the Administrators group"));
-        assert!(
-            elevated.contains(
-                r#"remove it, or make your account its owner with `takeown /F "C:\Users\dev\.incan" /R /D Y`"#
-            )
-        );
+        assert!(elevated.contains(
+            r#"remove it, or make your account its owner with `takeown /F "C:\Users\dev\.incan" /R /SKIPSL`"#
+        ));
+        let ended = foreign_folder(r"D:/work\bakery\", "bakery", "S-1-5-32-544", "S-1-5-21-1-2-3-1001");
+        assert!(ended.contains(r#"/F "D:\work\bakery" /R"#), "{ended}");
         assert!(!elevated.contains("without elevation"), "{elevated}");
         assert!(foreign_folder("/x", "", "1", "2").starts_with("this folder /x belongs"));
     }
