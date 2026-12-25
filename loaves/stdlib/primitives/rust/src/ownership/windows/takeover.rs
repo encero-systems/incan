@@ -5,9 +5,9 @@
 
 use super::changers::changers;
 use super::{
-    ADMINISTRATORS, BACKUP_SEMANTICS, FILE_OBJECT, GetCurrentProcess, GetTokenInformation, OPEN_REPARSE_POINT, OWNER,
-    OpenProcessToken, QUERY_TOKEN, READ_ATTRIBUTES, READ_CONTROL, TOKEN_USER, account, check, check_code, descriptor,
-    identifier, open_security, owner_in, path_owner, wide_path,
+    ADMINISTRATORS, BACKUP_SEMANTICS, FILE_OBJECT, GetCurrentProcess, OPEN_REPARSE_POINT, OWNER, READ_ATTRIBUTES,
+    READ_CONTROL, TOKEN_USER, account, check_code, descriptor, identifier, open_security, owner_in, path_owner,
+    wide_path,
 };
 use crate::file_status::FileStatus;
 use std::ffi::{OsString, c_void};
@@ -15,13 +15,11 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 
 /// `WRITE_OWNER`: the right to name another owner.
 const WRITE_OWNER: u32 = 0x8_0000;
-/// `TokenElevation`: whether a token has the full rights of an administrator.
-const TOKEN_ELEVATION: u32 = 20;
 /// The most UTF-16 units a Windows path takes.
 const PATH_UNITS: u32 = 32_768;
 
@@ -50,30 +48,35 @@ unsafe extern "system" {
 /// Make this process's user the owner of the folder `path` in place of the group of administrators, and say whether
 /// that was done. The access list stays as it is, and so does everything in the folder.
 ///
-/// The folder is left alone, with the answer `false`, unless all of this holds: the process runs elevated, the group of
-/// administrators owns the folder, no account but the user, the system and the administrators may change it, no part of
-/// `path` is a link, and it is not the root of a drive. Owner and list are read, and the owner is set, through one open
-/// handle, so nothing can be put in the folder's place in between. A caller refuses a folder that is not taken over,
-/// for whatever reason.
+/// The folder is left alone, with the answer `false`, unless all of this holds: this process has the right to name
+/// another owner, the group of administrators owns the folder, no account but the user, the system and the
+/// administrators may change it, no part of `path` is a link, and it is not the root of a drive. The process need not
+/// run elevated: a folder that an elevated one of the same user left in the user's profile gives the user that right.
+/// Owner and list are read, and the owner is set, through one open handle, so nothing can be put in the folder's place
+/// in between. A caller refuses a folder that is not taken over, for whatever reason.
 pub fn take_over_from_administrators(path: &str) -> io::Result<bool> {
-    take_over(path, elevated()?, ADMINISTRATORS)
+    take_over(path, ADMINISTRATORS)
 }
 
-/// The same, for a process that is `elevated` or not and a folder of the owner `from`. A test cannot give a folder to
-/// the administrators, so it names an owner that its folder has.
-fn take_over(path: &str, elevated: bool, from: &str) -> io::Result<bool> {
-    // The open below asks for a right that a folder of someone else need not give, so this question comes first.
-    if !elevated || path_owner(path)? != from {
+/// The same, for a folder of the owner `from`. A test cannot give a folder to the administrators, so it names an owner
+/// that its folder has.
+fn take_over(path: &str, from: &str) -> io::Result<bool> {
+    if path_owner(path)? != from {
         return Ok(false);
     }
     let named = long_path(path)?;
     if named.parent().is_none() {
         return Ok(false);
     }
-    let folder = OpenOptions::new()
+    let opened = OpenOptions::new()
         .access_mode(READ_CONTROL | READ_ATTRIBUTES | WRITE_OWNER)
         .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-        .open(path)?;
+        .open(path);
+    let folder = match opened {
+        // The folder does not give this process the right to name another owner.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        opened => opened?,
+    };
     // A link as the last part is open itself; one before it shows as another path of the open folder.
     let direct = FileStatus::of_file(&folder)?.directory && same_text(&named, &resolved_path(&folder)?);
     // SAFETY: the call returns a constant that stands for this process.
@@ -96,27 +99,6 @@ fn take_over(path: &str, elevated: bool, from: &str) -> io::Result<bool> {
         )
     })?;
     Ok(identifier(owner_in(&open_security(&folder)?)?)? == user)
-}
-
-/// Whether this process has the full rights of an administrator.
-fn elevated() -> io::Result<bool> {
-    let mut token = std::ptr::null_mut();
-    // SAFETY: the process handle is a constant, and the output is one writable handle.
-    check(unsafe { OpenProcessToken(GetCurrentProcess(), QUERY_TOKEN, &raw mut token) })?;
-    // SAFETY: the call returned a new handle that nothing else owns.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let (mut full, mut needed) = (0_u32, 0);
-    // SAFETY: the record of this class is one 32-bit integer, which is writable.
-    check(unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TOKEN_ELEVATION,
-            (&raw mut full).cast(),
-            4,
-            &raw mut needed,
-        )
-    })?;
-    Ok(full != 0)
 }
 
 /// The absolute form of `path` with the long form of each short name, and links left as they are.
@@ -182,8 +164,8 @@ mod tests {
         Ok(())
     }
 
-    /// Only an elevated process takes a folder over, only from the owner asked about, and only where nobody else may
-    /// change it. Its list and what it holds stay as they are.
+    /// A folder is taken over only from the owner asked about, and only where nobody else may change it. Its list and
+    /// what it holds stay as they are.
     #[test]
     fn a_folder_that_others_may_change_is_not_taken_over() -> TestResult {
         let root = incan_stdlib_tempfile::tempdir()?;
@@ -197,14 +179,12 @@ mod tests {
         grant(&folder, "*S-1-5-32-545:(OI)(CI)RX")?;
         let own = path_owner(name)?;
         let lists = (access_list(name)?, access_list(file)?);
-        assert!(take_over(name, true, &own)?);
-        assert!(!take_over(name, false, &own)?);
-        assert!(!take_over(name, true, "S-1-5-21-1-2-3-1001")?);
+        assert!(take_over(name, &own)?);
+        assert!(!take_over(name, "S-1-5-21-1-2-3-1001")?);
         assert!(!take_over_from_administrators(name)?);
-        assert!(!take_over(file, true, &own)?);
+        assert!(!take_over(file, &own)?);
         assert!(take_over(
             &format!("{}/", name.to_uppercase().replace('\\', "/")),
-            true,
             &own
         )?);
         assert_eq!((access_list(name)?, access_list(file)?), lists);
@@ -216,11 +196,30 @@ mod tests {
         let inner = inner.to_str().ok_or("not Unicode")?;
         let list = access_list(inner)?;
         assert!(list.contains("ID;"), "{list}");
-        assert!(take_over(inner, true, &own)?);
+        assert!(take_over(inner, &own)?);
         assert_eq!(access_list(inner)?, list);
 
         grant(&folder, "*S-1-5-11:(OI)(CI)(IO)M")?;
-        assert!(!take_over(name, true, &own)?);
+        assert!(!take_over(name, &own)?);
+        Ok(())
+    }
+
+    /// A folder that lets this user change what it holds but not name another owner stays as it is, without an error.
+    #[test]
+    fn a_folder_without_the_right_is_not_taken_over() -> TestResult {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let name = folder.to_str().ok_or("not Unicode")?;
+        let own = path_owner(name)?;
+        let limited = Command::new("icacls")
+            .arg(&folder)
+            .args(["/inheritance:r", "/grant:r", &format!("*{own}:(OI)(CI)M")])
+            .output()?;
+        assert!(limited.status.success());
+        let list = access_list(name)?;
+        assert!(!take_over(name, &own)?);
+        assert_eq!(access_list(name)?, list);
         Ok(())
     }
 
@@ -239,13 +238,13 @@ mod tests {
         let behind = link.join("folder");
         crate::links::create_junction(&folder, root.path().join("direct"))?;
         for path in [behind, root.path().join("direct")] {
-            assert!(!take_over(path.to_str().ok_or("not Unicode")?, true, &own)?, "{path:?}");
+            assert!(!take_over(path.to_str().ok_or("not Unicode")?, &own)?, "{path:?}");
         }
         let short = Command::new("cmd")
             .raw_arg(format!("/d /c \"for %I in (\"{name}\") do @echo %~sI\""))
             .output()?;
         let short = String::from_utf8(short.stdout)?;
-        assert!(take_over(short.trim(), true, &own)?, "{short}");
+        assert!(take_over(short.trim(), &own)?, "{short}");
         Ok(())
     }
 
