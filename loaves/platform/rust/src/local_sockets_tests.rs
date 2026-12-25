@@ -167,12 +167,16 @@ fn a_full_connection_waits_for_its_reader() -> TestResult {
     Ok(())
 }
 
-/// Shutting one end down wakes a wait on that same end, and the peer's blocking read sees the end of the stream.
+/// Shutting one end down wakes a wait and a blocking read on that same end while the peer keeps its own end open, a
+/// later wait returns at once, and the peer's blocking read sees the end of the stream.
 #[test]
 fn a_shutdown_wakes_both_ends() -> TestResult {
     let (near, mut far) = LocalStream::pair()?;
     let waiting = near.try_clone()?;
     let descriptor = stream_descriptor(&waiting);
+    let mut blocked = near.try_clone()?;
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sent.send(blocked.read(&mut [0; 1]).ok()));
     let waiter = std::thread::spawn(move || {
         let started = Instant::now();
         (
@@ -180,7 +184,8 @@ fn a_shutdown_wakes_both_ends() -> TestResult {
             started.elapsed(),
         )
     });
-    let reader = std::thread::spawn(move || far.read(&mut [0; 1]).is_ok_and(|count| count == 0));
+    // The reader gives its end back, so it is open for the whole test.
+    let reader = std::thread::spawn(move || (far.read(&mut [0; 1]).ok(), far));
     std::thread::sleep(Duration::from_millis(100));
     assert!(descriptor >= 0);
     near.shutdown(Shutdown::Both)?;
@@ -189,7 +194,10 @@ fn a_shutdown_wakes_both_ends() -> TestResult {
         woken && after < Duration::from_secs(5),
         "the wait outlasted the shutdown"
     );
-    assert!(reader.join().map_err(|_| "the reader panicked")?);
+    assert_eq!(received.recv_timeout(Duration::from_secs(5))?, Some(0));
+    assert!(wait_socket(&near, false, 0)?, "a later wait found the end open");
+    let (end, _far) = reader.join().map_err(|_| "the reader panicked")?;
+    assert_eq!(end, Some(0));
     Ok(())
 }
 
