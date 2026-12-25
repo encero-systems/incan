@@ -70,6 +70,7 @@ impl TypeChecker {
         if !introduces_binding {
             self.record_write_target_identity(target_span, &assign.name);
             self.note_iteration_binding_replacement(&assign.name, target_span);
+            self.note_hashed_binding_write(&assign.name, target_span);
         }
         let reassignment_ty = (!introduces_binding)
             .then(|| {

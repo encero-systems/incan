@@ -105,6 +105,7 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
+        self.note_hashed_loop_expr(expr);
         self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
@@ -312,6 +313,7 @@ impl TypeChecker {
             }
             _ => return self.check_expr_destination(expr, expected, errors_before),
         };
+        self.note_hashed_loop_expr(expr);
 
         self.retain_expected_expression(expr, ty, expected, errors_before)
     }

@@ -490,7 +490,7 @@ fn walked(body: &bir::Body) -> Vec<String> {
     body.locals
         .iter()
         .filter_map(|local| match &local.ty {
-            super::IncanType::Ref(owner)
+            super::IncanType::Ref(owner) | super::IncanType::RefMut(owner)
                 if local.origin == bir::LocalOrigin::Temporary
                     && matches!(
                         owner.collection(),
@@ -528,17 +528,16 @@ fn a_loop_walks_an_unchanged_hashed_collection_in_place() -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// A loop whose body changes its dictionary visits the keys it started with: those of the list `keys()` built, or the
-/// ones it polls by position.
+/// A loop over the list `keys()` built visits the keys it started with while its body changes the dictionary, and a
+/// loop over the dictionary itself walks it whatever its body does.
 #[test]
 fn a_loop_that_changes_its_dictionary_keeps_its_own_keys() -> Result<(), Box<dyn std::error::Error>> {
     let module = settled(HASHED_LOOP_SOURCE)?;
     let grown = body(&module, "grown")?;
     assert_eq!(key_lists(grown), 1, "{}", grown.render_snapshot());
-    for name in ["grown", "replaced"] {
-        let body = body(&module, name)?;
-        assert!(walked(body).is_empty(), "{name}: {}", body.render_snapshot());
-    }
+    assert!(walked(grown).is_empty(), "{}", grown.render_snapshot());
+    let replaced = body(&module, "replaced")?;
+    assert_eq!(walked(replaced).len(), 1, "{}", replaced.render_snapshot());
     Ok(())
 }
 

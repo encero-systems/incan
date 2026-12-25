@@ -24,12 +24,12 @@ A type that declares or inherits `__eq__` or `__ne__` cannot derive `Eq`, `Parti
 
 ## Ord
 
-- **Provides**: `<`, `<=`, `>` and `>=`, `sorted(values)` of a `list` of the type, and what `Eq` provides.
+- **Provides**: `<`, `<=`, `>` and `>=`, `sorted(values)` of any source a `for` loop walks whose items are the type, and what `Eq` provides.
 - **Provided by**: `@derive(Ord)`; `Ord` in `@rust.derive(...)`; adopting `std.derives.comparison.Ord` and defining `__eq__` and `__lt__`.
 - **Behavior**: derived ordering compares fields in declaration order. Authored ordering uses its declared comparison methods.
 - **Dunder**: `__lt__`, `__le__`, `__gt__` and `__ge__`, each `(self, other: Self) -> bool`, define `<`, `<=`, `>` and `>=`. Adopting `Ord` supplies `__le__`, `__gt__` and `__ge__` from `__lt__` and `__eq__`.
 - **Requires**: every field type implements `Ord`.
-- **Refused**: `sorted(values)` over a `list` whose element type does not implement `Ord` (`INCAN-T0001`).
+- **Refused**: `sorted(values)` over a source whose item type does not implement `Ord` (`INCAN-T0001`).
 
 ## PartialOrd
 

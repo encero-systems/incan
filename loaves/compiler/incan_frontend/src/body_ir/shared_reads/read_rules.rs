@@ -46,7 +46,7 @@ pub(super) fn statement_proof(statement: &bir::Statement, context: &ReadContext<
                     && matches!(rvalue, bir::Rvalue::Use(_)))
                 .into();
             }
-            if place_uses(place, context) {
+            if place_uses(place, context) && !super::entry_walks::walked_entry(place, context) {
                 return false.into();
             }
             if let bir::Rvalue::Use(value) = rvalue {

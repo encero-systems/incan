@@ -378,10 +378,21 @@ fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Res
     verify_model_clone(native, "list_indexed_fields")?;
     verify_model_clone(native, "optional_path_argument")?;
     verify_body_externals(native, "retain_workspace", &["core::clone::Clone::clone"])?;
+    // The comprehension walks the entries of `references`, and `references[key]` with the key the walk polled reads
+    // the value of that entry through the walk's own reference: no lookup hashes the key again.
     verify_body_externals(
         native,
         "retained_json_objects",
-        &["incan_std_primitives::collections::dict_get_with_key_text"],
+        &[
+            "core::iter::IntoIterator::into_iter",
+            "core::iter::Iterator::next",
+            "incan_native_runtime::insert_dict",
+        ],
+    )?;
+    verify_body_omits(
+        native,
+        "retained_json_objects",
+        "incan_std_primitives::collections::dict_get_with_key_text",
     )?;
     verify_body_externals(
         native,
@@ -523,6 +534,24 @@ fn verify_body_externals(
     accessors: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     verify_externals(native, name, |header| header.name.ends_with(name), accessors)
+}
+
+/// Demand one checked function and verify that it never requests the native call `absent`.
+fn verify_body_omits(
+    native: &CheckedNativeCompilation,
+    name: &str,
+    absent: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let body = claim_fixture_body(native, |header| header.name.ends_with(name))?;
+    let requested = body.blocks.iter().any(|block| match &block.terminator.kind {
+        TerminatorKind::Call(callee, ..) => matches!(
+            &callee.kind,
+            CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path.as_str() == absent
+        ),
+        _ => false,
+    });
+    assert!(!requested, "{name} requested {absent}");
+    Ok(())
 }
 
 /// Demand a checked function that changes a static's collection where it is stored: under the static's guard it runs

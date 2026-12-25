@@ -150,7 +150,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// The constructor identity has already been checked by the caller. A sequence spread expresses the element
     /// conversion without inventing a named function target; the source keeps its ordinary ownership fact. A frozen
-    /// or generator source retains its proven element even when legacy leaves the constructor result unresolved.
+    /// or generator source retains its proven element even when legacy leaves the constructor result unresolved. A
+    /// dictionary, whose walked items are its keys, a frozen collection and a native source collect through the loop
+    /// a `for` runs.
     pub(super) fn lower_set_constructor_source(
         &mut self,
         source: &ast::Spanned<ast::Expr>,
@@ -158,7 +160,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        if self.native_iteration_item_type(source.span).is_some() {
+        // A dictionary's walked items are its keys, which a sequence spread of the dictionary does not express, and
+        // a frozen collection's items convert to owned items (a tuple field by field) as a loop over it reads them.
+        let mut walked = self.resolve_ty(source.span);
+        while let IncanType::Ref(inner) | IncanType::RefMut(inner) = walked {
+            walked = *inner;
+        }
+        let walked_items = matches!(
+            walked.collection(),
+            Some((
+                CollectionTypeId::Dict
+                    | CollectionTypeId::FrozenDict
+                    | CollectionTypeId::FrozenList
+                    | CollectionTypeId::FrozenSet,
+                _
+            ))
+        );
+        if walked_items || self.native_iteration_item_type(source.span).is_some() {
             return self.lower_collecting_constructor(CollectionTypeId::Set, source, span, scope, out);
         }
         let element = self.lower_spread_element(source, bir::SpreadKind::Sequence, scope, out);
@@ -203,8 +221,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        let hir_span_value = hir_span(span);
         let ty = self.resolve_ty(span);
+        self.lower_collecting_into(constructor, ty, source, span, scope, out)
+    }
+
+    /// Collect each item a `for` loop over `source` yields into a new collection of type `ty`, and return it.
+    ///
+    /// The loop is the one a `list(source)` or `set(source)` conversion lowers to, so a builtin that reads the walked
+    /// items as a list, such as `sorted(source)`, collects them the same way. Refuses a `ty` that is not a collection
+    /// of `constructor` with one element type.
+    pub(super) fn lower_collecting_into(
+        &mut self,
+        constructor: CollectionTypeId,
+        ty: IncanType,
+        source: &ast::Spanned<ast::Expr>,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let hir_span_value = hir_span(span);
         let written = if constructor == CollectionTypeId::Set {
             "set"
         } else {

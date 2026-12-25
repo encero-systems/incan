@@ -1,0 +1,17 @@
+# behavior: A closure and a later clause of a generator expression capture a frozen list and read it after the binding that holds it.
+# expect-stdout:
+#   3
+#   36
+
+const LIMITS: FrozenList[int] = [2, 4, 6]
+
+
+def main() -> None:
+    limits = LIMITS
+    count = () => len([limit for limit in limits])
+    println(count())
+    scaled = (limit * scale for scale in [1, 2] for limit in limits)
+    mut total = 0
+    for value in scaled:
+        total += value
+    println(total)
