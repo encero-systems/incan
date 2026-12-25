@@ -13,8 +13,15 @@ use std::io;
 /// `FILE_APPEND_DATA` (add a folder), `FILE_WRITE_EA`, `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`,
 /// `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_ALL` and `GENERIC_WRITE`.
 const CHANGES: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+/// Every right over a folder that lets an account take away what the folder holds, or give itself that right:
+/// `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER` and `GENERIC_ALL`.
+const REPLACES: u32 = 0x40 | 0x4_0000 | 0x8_0000 | 0x1000_0000;
+/// `INHERIT_ONLY_ACE`: the entry is only passed on, and says nothing about the folder itself.
+const ONLY_PASSED_ON: u8 = 0x8;
 /// The system itself (`SECURITY_LOCAL_SYSTEM_RID`).
 const SYSTEM: &str = "S-1-5-18";
+/// The installer service of Windows (`NT SERVICE\TrustedInstaller`), which owns the system's own folders.
+const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /// Everyone, whom a missing list lets in.
 const EVERYONE: &str = "S-1-1-0";
 /// `CREATOR OWNER` and `OWNER RIGHTS`: they stand for the account that owns the object, which is judged by itself.
@@ -56,18 +63,40 @@ unsafe extern "system" {
     fn GetAce(list: *const c_void, index: u32, entry: *mut *const Entry) -> i32;
 }
 
-/// The accounts other than this process's user, the system and the administrators that the access list of `path` lets
-/// change it, each once.
+/// The accounts other than this process's user, the system, its installer service and the administrators that the
+/// access list of `path` lets change it, each once.
 pub(in crate::ownership) fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
     // SAFETY: the call returns a constant that stands for this process.
     let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
     changers(&security(path, ACCESS)?, &user)
 }
 
-/// The accounts other than `user`, the system and the administrators that the list in `descriptor` lets change its
-/// object. An entry that is only passed on to what a folder holds counts, and so does one that another entry refuses
-/// in part. A missing list is everyone.
+/// The accounts, of those [`others_who_may_change`] judges, that the access list of the folder `path` lets remove or
+/// rename what the folder holds, whatever that allows itself.
+pub(in crate::ownership) fn others_who_may_replace(path: &str) -> io::Result<Vec<String>> {
+    // SAFETY: the call returns a constant that stands for this process.
+    let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
+    replacers(&security(path, ACCESS)?, &user)
+}
+
+/// The accounts, of those [`changers`] judges, that the list in `descriptor` lets remove what its folder holds. An
+/// entry that is only passed on does not count.
+fn replacers(descriptor: &Allocated, user: &str) -> io::Result<Vec<String>> {
+    allowed(descriptor, user, |flags, rights| {
+        flags & ONLY_PASSED_ON == 0 && rights & REPLACES != 0
+    })
+}
+
+/// The accounts other than `user`, the system, its installer service and the administrators that the list in
+/// `descriptor` lets change its object. An entry that is only passed on to what a folder holds counts, and so does one
+/// that another entry refuses in part. A missing list is everyone.
 pub(super) fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<String>> {
+    allowed(descriptor, user, |_, rights| rights & CHANGES != 0)
+}
+
+/// The accounts other than `user`, the system, its installer service and the administrators that have an entry in the
+/// list of `descriptor` whose flags and rights `counts` accepts, each once. A missing list is everyone.
+fn allowed(descriptor: &Allocated, user: &str, counts: impl Fn(u8, u32) -> bool) -> io::Result<Vec<String>> {
     let (mut present, mut list, mut defaulted) = (0, std::ptr::null_mut(), 0);
     // SAFETY: the descriptor is valid and every output is writable.
     check(unsafe { GetSecurityDescriptorDacl(descriptor.0, &raw mut present, &raw mut list, &raw mut defaulted) })?;
@@ -83,8 +112,8 @@ pub(super) fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<Str
         let mut entry = std::ptr::null();
         // SAFETY: the list is valid and has more than `index` entries, and the output is one writable pointer.
         check(unsafe { GetAce(list, index, &raw mut entry) })?;
-        // SAFETY: every entry starts with its kind, and entries are aligned to four bytes.
-        let kind = unsafe { (*entry).kind };
+        // SAFETY: every entry starts with its kind and flags, and entries are aligned to four bytes.
+        let (kind, flags) = unsafe { ((*entry).kind, (*entry).flags) };
         if DENIED.contains(&kind) {
             continue;
         }
@@ -95,12 +124,12 @@ pub(super) fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<Str
             ));
         }
         // SAFETY: an entry of these kinds holds its rights here.
-        if unsafe { (*entry).rights } & CHANGES == 0 {
+        if !counts(flags, unsafe { (*entry).rights }) {
             continue;
         }
         // SAFETY: an entry of these kinds ends with a valid identifier that begins at `account`.
         let account = identifier(unsafe { (&raw const (*entry).account).cast() })?;
-        let own = account == user || account == SYSTEM || account == ADMINISTRATORS;
+        let own = account == user || [SYSTEM, INSTALLER, ADMINISTRATORS].contains(&account.as_str());
         let stands_for_own = OWNERS.contains(&account.as_str()) || APPS.iter().any(|app| account.starts_with(app));
         if !own && !stands_for_own && !found.contains(&account) {
             found.push(account);
@@ -134,7 +163,7 @@ pub fn private_command(path: &str, others: &[String]) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::super::{TOKEN_USER, access_list, account, descriptor, only_owner_reaches};
-    use super::{changers, others_who_may_change, private_command};
+    use super::{INSTALLER, changers, others_who_may_change, private_command, replacers};
     use std::io;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -184,6 +213,8 @@ mod tests {
                 assert_eq!(found(&list)?, [OTHER], "{list}");
             }
         }
+        // The system's own folders, such as `C:\Program Files`, name the installer service.
+        assert!(found(&format!("(A;CIIO;GA;;;{INSTALLER})(A;;0x1301bf;;;{INSTALLER})"))?.is_empty());
         for right in ["FR", "FX", "0x1200a9", "GR", "GX", "RC"] {
             assert!(found(&format!("{own}(A;OICI;{right};;;WD)"))?.is_empty(), "{right}");
         }
@@ -195,6 +226,26 @@ mod tests {
         );
         // An entry with a condition counts whatever the condition says.
         assert_eq!(found(&format!("(XA;;FA;;;{OTHER};(Member_of {{SID(BA)}}))"))?, [OTHER]);
+        Ok(())
+    }
+
+    /// The list Windows gives a drive's root lets nobody else take away what the root holds. One that gives everyone
+    /// the whole drive does, and so does one that lets others decide who may; an entry only passed on does not.
+    #[test]
+    fn a_list_names_who_else_may_replace_what_a_folder_holds() -> TestResult {
+        let user = user()?;
+        let found = |list: &str| -> io::Result<Vec<String>> { replacers(&descriptor(&format!("D:{list}"))?, &user) };
+        let system = "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+        assert!(found(&format!("{system}(A;OICIIO;SDGXGWGR;;;AU)(A;;LC;;;AU)"))?.is_empty());
+        assert!(found(&format!("{system}(A;OICI;0x1301bf;;;AU)(A;OICIIO;FA;;;WD)"))?.is_empty());
+        for right in ["FA", "GA", "DT", "WD", "WO"] {
+            assert_eq!(
+                found(&format!("{system}(A;OICI;{right};;;WD)"))?,
+                ["S-1-1-0"],
+                "{right}"
+            );
+        }
+        assert_eq!(found("NO_ACCESS_CONTROL")?, ["S-1-1-0"]);
         Ok(())
     }
 

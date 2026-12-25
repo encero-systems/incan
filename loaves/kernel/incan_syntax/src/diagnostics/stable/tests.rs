@@ -6,6 +6,19 @@ use super::{
     Span, code_for_error, explain, phase_for_typecheck_span, stable_diagnostic,
 };
 
+/// CRLF line breaks and a byte-order mark leave lines and columns, while offsets stay those of the file.
+#[test]
+fn crlf_and_a_byte_order_mark_leave_lines_and_columns() {
+    let source = "\u{FEFF}α = 1\r\nbeta\r\n";
+    let positions = SourcePositionIndex::new(source);
+    for (offset, line, column) in [(0, 1, 1), (3, 1, 1), (5, 1, 2), (11, 2, 1), (13, 2, 3)] {
+        assert_eq!(
+            positions.position_for_offset(source, offset),
+            DiagnosticPosition { line, column, offset }
+        );
+    }
+}
+
 /// One retained line-start table preserves byte-offset behavior at line boundaries and inside UTF-8 scalars.
 #[test]
 fn source_position_index_reuses_line_starts_for_binary_search() {

@@ -75,7 +75,8 @@ pub fn settle_retained_loaves(keep_path_artifacts: bool) {
 /// Publish one private cache record atomically: write `bytes` to a new owner-only file beside `path`, named with this
 /// process and `suffix`, and rename it over `path`. The file is owner-only on every host ([`private_record`]). A failed
 /// write removes the temporary file; concurrent readers see either the old record or the complete new one. The file is
-/// closed before it gets its name, because on Windows its creating handle shares it with nobody.
+/// closed before it gets its name, because on Windows its creating handle shares it with nobody. A program that holds
+/// either file for a moment is waited for there.
 pub(crate) fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
@@ -86,7 +87,7 @@ pub(crate) fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) ->
     let mut file = private_record::create_owner_only(&temporary)?;
     let written = file.write_all(bytes);
     drop(file);
-    let result = written.and_then(|()| std::fs::rename(&temporary, path));
+    let result = written.and_then(|()| incan_std_primitives::held_files::replace_file_when_free(&temporary, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

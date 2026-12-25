@@ -141,6 +141,48 @@ mod embedded_fragment_tests {
         );
     }
 
+    /// A CRLF line break in a fragment is one `\n` of the text its nodes hold, and of its whole text, as in a file with
+    /// LF line breaks: in every submode's row, and in each kind of node that can hold a line break.
+    #[test]
+    fn a_fragment_holds_the_same_text_with_crlf_line_breaks() -> Result<(), String> {
+        use incan_vocab::EmbeddedFragmentSubmode as Submode;
+        let head = "import pub::webkit\n\ndef render(who: str) -> None:\n  block:\n";
+        let wrapped = [
+            (
+                Submode::Markup,
+                "<!-- a\n     b --><p title=\"x\n     y\">one\n    two {who}</p>",
+            ),
+            (
+                Submode::Style,
+                "/* a\n     b */\n    .a\n    .b { color: #fff; content: \"x\"; }",
+            ),
+            (Submode::RawText, "one\n    two {who}\n    three"),
+            (Submode::RegexTemplate, "`one\n    ${who} two`"),
+        ]
+        .map(|(submode, body)| ("block", "webkit", submode, format!("{head}    {body}\n")));
+        let rows = EMBEDDED_PARSE_CASES
+            .iter()
+            .map(|case| (case.keyword, case.provider, case.submode, case.source.to_owned()));
+        for (keyword, provider, submode, lf) in rows.chain(wrapped) {
+            let (keywords, surfaces) = embedded_fixture_maps(keyword, provider, submode);
+            let text = |source: &str| -> Result<Vec<String>, String> {
+                let program = parse_embedded_fixture(source, &keywords, &surfaces)
+                    .map_err(|errors| format!("{source:?}: {errors:?}"))?;
+                Ok(format!("{program:#?}")
+                    .lines()
+                    .filter(|line| {
+                        !["start:", "end:", "offset:"]
+                            .iter()
+                            .any(|place| line.trim().starts_with(place))
+                    })
+                    .map(str::to_owned)
+                    .collect())
+            };
+            assert_eq!(text(&lf.replace('\n', "\r\n"))?, text(&lf)?, "{lf:?}");
+        }
+        Ok(())
+    }
+
     // ---- Shared hole traversal ----
 
     // ---- Markup submode ----

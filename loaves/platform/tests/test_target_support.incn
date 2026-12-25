@@ -15,7 +15,7 @@ const LINKER_DIGEST: str = "f436ddda2f519c5ad18b7c7b09a3eadc2d4fc1be88cd9280cc47
 def windows_record() -> TargetSupportRecord:
     """A complete record of a target whose final link runs on the target host."""
     return TargetSupportRecord(
-        target="x86_64-pc-windows-msvc", release="0.6.0-dev.17", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
+        target="x86_64-pc-windows-msvc", release="0.6.0-fixture.1", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
         final_link=FinalLink.TargetHost, linker="rust-lld.exe", linker_sha256=LINKER_DIGEST, minimum_sdk="10.0.26100.0",
         minimum_build_tools="14.44.35207", c_runtime=CRuntime.Static,
         system_libraries=["kernel32.lib", "ntdll.lib", "libcmt.lib", "libvcruntime.lib", "libucrt.lib"],

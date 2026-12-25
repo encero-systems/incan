@@ -1,11 +1,15 @@
 """Verify that the registry screen qualifies one covering entry per offer and profile, the same one each generation."""
 
+from std.fs import Path
 from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
 from pub::incan_registry_contract import RegistryRequest
 from pub::incan_registry_contract.declared_supply import RegistryOffer
-from check_support import json_result, required_items, required_text
+from check_support import io_result, json_result, make_directory, required_items, required_text, write
 from registry_resolution_screen import screen_registry
 from registry_supply import qualify_registry_modes
+from release_helpers import read_json
+from release_registry_supply import installed_links
 
 
 def libc_row(entry: str, profile: str, features: str) -> str:
@@ -60,10 +64,10 @@ def test_four_equal_entries_qualify_one_per_mode_and_the_next_generation_keeps_i
     return Ok(None)
 
 
-def test_a_recorded_entry_is_qualified_before_an_equal_or_narrower_one_and_each_profile_has_one() -> Result[None, str]:
+def test_a_linked_entry_is_qualified_before_an_equal_or_narrower_one_and_each_profile_has_one() -> Result[None, str]:
     """
-    An entry the generation's builds recorded as selected wins over unrecorded ones, even with more features, and a
-    release entry is qualified beside the debug one.
+    An entry the generation's installed builds link wins over unlinked ones, even with more features, and a release
+    entry is qualified beside the debug one.
     """
     target = "aarch64-apple-darwin"
     rows = [
@@ -75,4 +79,72 @@ def test_a_recorded_entry_is_qualified_before_an_equal_or_narrower_one_and_each_
     ]
     screened = screen_registry(libc_offer(), closure_of(rows)?, {}, target, set(["wide", "r2"]))?
     assert sorted(list(screened.entries.keys())) == ["r2", "wide"]
+    return Ok(None)
+
+
+def entry_row(loaf: str, version: str, entry: str, profile: str, features: str, modes: str) -> str:
+    """One compiled entry with its artifact below the registry's `entries` folder and its resolved modes."""
+    return (
+        f'{{"entry":"{entry}","loaf":"{loaf}","version":"{version}","profile":"{profile}",'
+        + f'"artifact":"entries/{entry}/artifacts/lib.rlib","features":[{features}],"dependencies":[],'
+        + f'"resolved_modes":[{modes}]}}'
+    )
+
+
+def installed_toolchain(root: Path, entries: list[str]) -> Result[Path, str]:
+    """
+    A toolchain whose manifest links serde `serde-linked` directly and a support build whose `native.json` links libc
+    `libc-linked`; its registry lock names every one of `entries`, as a lock that enrolled a declared supply does.
+    """
+    toolchain = root.joinpath("toolchain")
+    make_directory(toolchain.joinpath("native/support"))?
+    make_directory(toolchain.joinpath("registry"))?
+    externs = (
+        '[{"name":"serde","path":"registry/entries/serde-linked/artifacts/lib.rlib"},'
+        + '{"name":"support","path":"native/support/libsupport.rlib"}]'
+    )
+    write(toolchain.joinpath("toolchain.json"), f'{{"registry_lock":"registry/selected.json","externs":{externs}}}\n')?
+    support = '[["libc","sibling:../../registry/entries/libc-linked/artifacts/lib.rlib"]]'
+    write(toolchain.joinpath("native/support/native.json"), f'{{"externs":{support}}}\n')?
+    locked = ",".join([f'{{"entry":"{entry}","domain":"target"}}' for entry in entries])
+    selection = f'{{"schema":"incan.oven.closure/1","producer":"fixture","units":[{locked}]}}\n'
+    write(toolchain.joinpath("registry/selected.json"), selection)?
+    return Ok(toolchain)
+
+
+def test_the_entry_installed_builds_link_is_requalified_over_one_an_earlier_screen_preferred() -> Result[None, str]:
+    """
+    The closure as an earlier screen left it: the debug serde the installed builds link qualified for no mode, and a
+    narrower debug serde that only the registry lock names qualified for both. Screening it again with the installed
+    links qualifies the linked serde, withdraws the other, and prefers the libc a support build links over a narrower
+    one.
+    """
+    target = "aarch64-apple-darwin"
+    both = '"lowest","newest"'
+    serde = "crates-io/serde"
+    libc = "crates-io/libc"
+    rows = [
+        entry_row(serde, "1.0.229", "serde-linked", "debug", '"alloc","default","derive","serde_derive","std"', ""),
+        entry_row(serde, "1.0.229", "serde-search", "debug", '"default","derive","serde_derive","std"', both),
+        entry_row(serde, "1.0.229", "serde-release", "release", '"default","derive","serde_derive","std"', both),
+        entry_row(libc, "0.2.190", "libc-linked", "debug", '"default","extra_traits","std"', ""),
+        entry_row(libc, "0.2.190", "libc-narrow", "debug", '"default","std"', both),
+    ]
+    closure = closure_of(rows)?
+    offers = libc_offer() + [RegistryOffer(
+        request=RegistryRequest(loaf=serde, requirement="1", features=["derive"]), version="1.0.229",
+        defines_default=true,
+    )]
+    temporary = io_result(TemporaryDirectory.try_new())?
+    names = ["serde-linked", "serde-search", "serde-release", "libc-linked", "libc-narrow"]
+    toolchain = installed_toolchain(temporary.path(), names)?
+    linked = installed_links(toolchain, read_json(toolchain.joinpath("toolchain.json"))?, closure)?
+    assert sorted(list(linked)) == ["libc-linked", "serde-linked"], f"{sorted(list(linked))}"
+    screened = screen_registry(offers, closure, {}, target, linked)?
+    assert sorted(list(screened.entries.keys())) == ["libc-linked", "serde-linked", "serde-release"]
+    qualified = qualify_registry_modes(closure, offers, screened.entries, target)?
+    both_modes = ["lowest", "newest"]
+    assert qualified_modes(qualified)? == {
+        "libc-linked": both_modes, "serde-linked": both_modes, "serde-release": both_modes,
+    }
     return Ok(None)

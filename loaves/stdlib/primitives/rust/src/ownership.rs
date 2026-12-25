@@ -15,7 +15,9 @@ mod windows;
 #[cfg(windows)]
 use windows as host;
 #[cfg(windows)]
-pub use windows::{create_private_folder, private_command, process_owner, take_over_from_administrators};
+pub use windows::{
+    create_private_folder, entry_and_place, private_command, process_owner, take_over_from, would_take_over_from,
+};
 
 /// The owner of the file or folder at `path`, following a link.
 pub fn path_owner(path: &str) -> io::Result<String> {
@@ -29,6 +31,9 @@ pub struct EntryStatus {
     pub status: FileStatus,
     /// The entry's owner, read as [`path_owner`] reads one.
     pub owner: String,
+    /// The entry's group, by its number, from the same observation: whose members its group write bit lets in.
+    #[cfg(unix)]
+    pub group: String,
 }
 
 /// Observe the entry at `path` without following a link: its status and its owner come from the same observation, so
@@ -65,11 +70,19 @@ pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
 ///
 /// It is a weaker question than [`only_owner_reaches`]: reading does not count, and neither do the accounts that can
 /// always take access. On Unix the answer holds `group` and `others` where their write bit is set. On Windows it holds
-/// the accounts, other than the system and the administrators, that the access list gives a right to change the path
-/// or what is created in it; a missing list lets everyone in. An entry for another account counts even where a refusal
-/// takes some of its rights away.
+/// the accounts, other than the system, its installer service and the administrators, that the access list gives a
+/// right to change the path or what is created in it; a missing list lets everyone in. An entry for another account
+/// counts even where a refusal takes some of its rights away.
 pub fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
     host::others_who_may_change(path)
+}
+
+/// Who else may remove or rename what the folder at `path` holds, whatever that allows itself. It is a narrower
+/// question than [`others_who_may_change`], for a folder that must let everyone add to it, as a drive's root does: an
+/// account that may only add to the folder is not in the answer.
+#[cfg(windows)]
+pub fn others_who_may_replace(path: &str) -> io::Result<Vec<String>> {
+    host::others_who_may_replace(path)
 }
 
 /// Create the file at `path`, open for reading and writing, and let only its owner reach it from its first moment.
@@ -139,6 +152,7 @@ mod host {
         Ok(super::EntryStatus {
             status: super::FileStatus::of_metadata(&info),
             owner: info.uid().to_string(),
+            group: info.gid().to_string(),
         })
     }
 

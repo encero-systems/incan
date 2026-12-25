@@ -17,7 +17,15 @@ The diagnostic selects the exact control, names it and shows its visible lowerca
 
 Diagnostics, formatter output, hover and signature text, checked API documentation and inspection output render a control held by a decoded value as its visible scalar escape. They do not reproduce the raw control.
 
+Diagnostics show every other control character of the source the same way: the C0 and C1 characters and DEL, such as the escape character as `\u{1b}`. A tab and a line break stay as they are. A source file therefore cannot send commands to the terminal that shows a diagnostic about it.
+
 Oven applies the same refusal before compiling authored Rust and C-family source files in every selected local facet and dependency. Generated output directories and precompiled registry units are not authored native inputs.
+
+## Line breaks
+
+A line of Incan source ends with a line feed (LF) or with a carriage return and a line feed (CRLF). Both give the same program: a line break inside a triple-quoted string or an embedded fragment is one `\n` of its value either way. A UTF-8 byte-order mark at the start of a file is skipped and takes no column.
+
+A carriage return without a line feed ends no line, although many editors show the text after it on a line of its own. In code or in a comment it is refused (`INCAN-P0103`) unless only a line break or the end of the file follows it. Save such a file with LF or CRLF line breaks.
 
 ## Confusable identifiers
 

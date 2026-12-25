@@ -8,6 +8,7 @@ use std::sync::Arc;
 use incan_driver::loaf_publication::StagedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 use incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX;
+use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -311,8 +312,9 @@ pub(crate) fn compile_positioned_handoff(
         (worker.is_none() && receipt.matches_detached_stage(path, &receipt.arguments)).then(|| receipt.staging.clone());
     let result = receipt.compile(path, worker);
     if let Some(staging) = staging {
-        let packet = std::fs::remove_file(path);
-        let stage = std::fs::remove_dir_all(staging);
+        // A scanner that reads a file here for a moment must not turn a finished compilation into a failure.
+        let packet = remove_file_when_free(path);
+        let stage = when_free(&[&staging], || std::fs::remove_dir_all(&staging));
         result?;
         packet?;
         stage?;

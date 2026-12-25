@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use internal_models_bindings::FileStatus;
 
 use super::stable_link::file_id;
@@ -126,12 +127,13 @@ fn discard_damaged(session: &Path, record: &Path) -> io::Result<()> {
     remove_session(session)
 }
 
-/// Remove a session, or whatever took its place, without following a symbolic link.
+/// Remove a session, or whatever took its place, without following a symbolic link. On Windows a program that holds a
+/// file in it for a moment is waited for ([`when_free`]).
 fn remove_session(session: &Path) -> io::Result<()> {
     if fs::symlink_metadata(session)?.is_dir() {
-        return fs::remove_dir_all(session);
+        return when_free(&[session], || fs::remove_dir_all(session));
     }
-    fs::remove_file(session)
+    remove_file_when_free(session)
 }
 
 /// Every file of a session's finished directories with its file id, size and modification time. A `-working` directory
@@ -255,6 +257,31 @@ mod tests {
         discard_damaged(&session, &record)?;
         assert!(!session.exists());
         discard_damaged(&session, &record)?;
+        Ok(())
+    }
+
+    /// A damaged session with a file that another program holds for a moment is removed once the file is free.
+    #[cfg(windows)]
+    #[test]
+    fn a_session_held_for_a_moment_is_removed() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// `FILE_SHARE_READ`: others may read, and neither write nor delete.
+        const SHARE_READ: u32 = 1;
+        let root = tempfile::tempdir()?;
+        let session = root.path().join("session");
+        fs::create_dir_all(&session)?;
+        let object = session.join("unit.o");
+        fs::write(&object, "object")?;
+        let holder = fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&object)?;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(holder);
+            });
+            super::remove_session(&session)
+        })?;
+        assert!(!session.exists());
         Ok(())
     }
 }

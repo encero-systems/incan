@@ -25,7 +25,7 @@ def listing() -> str:
 def support() -> TargetSupportRecord:
     """A Windows support that links on the target host with the static C runtime."""
     return TargetSupportRecord(
-        target="x86_64-pc-windows-msvc", release="0.6.0-dev.17", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
+        target="x86_64-pc-windows-msvc", release="0.6.0-fixture.1", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
         final_link=FinalLink.TargetHost, linker="rust-lld.exe", linker_sha256=DIGEST, minimum_sdk="10.0.22621.0",
         minimum_build_tools="14.40", c_runtime=CRuntime.Static,
         system_libraries=[
@@ -62,7 +62,7 @@ pub def test_a_recorded_link_becomes_one_typed_plan() -> Result[None, str]:
     path = write_link_plan(output, support(), [])?
     # 1. Field for field, the plan this listing must give.
     expected = TargetLinkPlan(
-        target="x86_64-pc-windows-msvc", host=build_host(), release="0.6.0-dev.17",
+        target="x86_64-pc-windows-msvc", host=build_host(), release="0.6.0-fixture.1",
         rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea", output_kind="program", output_name="main.exe",
         subsystem="console",
         inputs=[

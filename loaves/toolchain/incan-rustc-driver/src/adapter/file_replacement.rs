@@ -7,7 +7,8 @@
 use std::io;
 use std::path::Path;
 
-use super::stable_link::whole_file::while_held;
+use incan_std_primitives::held_files::when_free;
+
 pub(crate) use super::stable_link::whole_file::{publish_staged, rename_staged};
 
 /// The file name rustc is given for a program `stem` of `target`: with the target's executable suffix (`.exe` on
@@ -21,17 +22,21 @@ pub(crate) fn program_file_name(stem: &str, target: &str) -> String {
 
 /// Move the finished file `new` to `output`, also while `output` is a program that runs, through
 /// `incan_platform_clock::replace_running_program`. A file that another process holds open for a moment, which Windows
-/// lets nobody move aside either, is waited for ([`while_held`]).
+/// lets nobody move aside either, is waited for ([`when_free`]).
 pub(crate) fn replace(new: &Path, output: &Path) -> io::Result<()> {
-    while_held(|| incan_platform_clock::replace_running_program(new, output))
+    when_free(&[new, output], || {
+        incan_platform_clock::replace_running_program(new, output)
+    })
 }
 
 /// Publish the staged temporary file `staged` at `destination`, where no file may be yet: one that is there stays, and
 /// the staged file is removed. The staged file is closed first, and one that another process holds open for a moment is
-/// waited for ([`while_held`]).
+/// waited for ([`when_free`]).
 pub(crate) fn publish_new(staged: tempfile::NamedTempFile, destination: &Path) -> io::Result<()> {
-    let mut staged = Some(staged.into_temp_path());
-    while_held(|| {
+    let staged = staged.into_temp_path();
+    let from = staged.to_path_buf();
+    let mut staged = Some(staged);
+    when_free(&[&from], || {
         let Some(path) = staged.take() else {
             return Ok(());
         };

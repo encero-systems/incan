@@ -117,18 +117,18 @@ impl IncanDiagnostic {
         };
 
         Self {
-            message: crate::source_security::escape_bidirectional_controls(&error.message).into_owned(),
+            message: crate::source_security::escape_controls(&error.message).into_owned(),
             code,
             source: miette::NamedSource::new(
-                file_name,
-                crate::source_security::escape_bidirectional_controls(source).into_owned(),
+                crate::source_security::escape_controls(file_name),
+                crate::source_security::escape_controls(source).into_owned(),
             ),
             span: SourceSpan::new(span_start.into(), span_len),
             label: error
                 .primary_label()
-                .map(str::to_owned)
+                .map(|label| crate::source_security::escape_controls(label).into_owned())
                 .unwrap_or_else(|| error.kind.to_string()),
-            help: help.map(|text| crate::source_security::escape_bidirectional_controls(&text).into_owned()),
+            help: help.map(|text| crate::source_security::escape_controls(&text).into_owned()),
             related: vec![],
         }
     }

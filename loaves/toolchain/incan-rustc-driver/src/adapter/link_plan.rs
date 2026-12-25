@@ -71,7 +71,8 @@ pub(crate) fn record(arguments: &[String]) -> Result<PathBuf, String> {
     let output = linked_output(&arguments).ok_or("the link names no output (`/OUT:` or `-o`)")?;
     let directory = PathBuf::from(format!("{}{PLAN_DIRECTORY_SUFFIX}", output.display()));
     if directory.exists() {
-        fs::remove_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+        incan_std_primitives::held_files::when_free(&[&directory], || fs::remove_dir_all(&directory))
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
     let inputs = directory.clone();
     fs::create_dir_all(&inputs).map_err(|error| format!("{}: {error}", inputs.display()))?;

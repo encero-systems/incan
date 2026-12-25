@@ -416,7 +416,7 @@ fn read_admitted(root: &Path) -> Option<StoredLink> {
 
 /// Resolve only the named CAS member, and admit it by the independent selected publication's digest. A record that
 /// another user could have read or replaced is refused with the reason; one that is absent or names nothing usable
-/// gives nothing.
+/// gives nothing, whoever can reach its folder: a first link has no record and is no cause for a warning.
 fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<SelectedLink>, String> {
     let Some((request, products)) = request_folders(locator) else {
         return Ok(None);
@@ -425,7 +425,7 @@ fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<SelectedL
     else {
         return Ok(None);
     };
-    if !request_metadata.is_dir() || !products_metadata.is_dir() {
+    if !request_metadata.is_dir() || !products_metadata.is_dir() || fs::symlink_metadata(locator).is_err() {
         return Ok(None);
     }
     if !one_private_owner(request, &request_metadata, products, &products_metadata) {
@@ -708,6 +708,7 @@ mod tests {
             let request = scratch.path().join(format!("plan-admission-{index}"));
             let locator = request.join("products/native-link-predecessor.json");
             fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+            fs::write(&locator, b"{}")?;
             fs::set_permissions(&request, fs::Permissions::from_mode(mode))?;
             let reason = read_previous(&locator, &store)
                 .err()
@@ -756,6 +757,12 @@ mod tests {
         let open_request = scratch.path().join("plan-admission-2");
         let locator = open_request.join("products/native-link-predecessor.json");
         fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+        // A first link has no record: nothing is used and nothing is reported, also in an open folder.
+        assert!(matches!(read_previous(&locator, &store), Ok(None)));
+        fs::write(
+            &locator,
+            serde_json::to_vec(&serde_json::json!({ "path": stored, "sha256": digest }))?,
+        )?;
         let reason = read_previous(&locator, &store).err().ok_or("an open folder was used")?;
         assert!(reason.starts_with("another user can reach "), "{reason}");
         Ok(())

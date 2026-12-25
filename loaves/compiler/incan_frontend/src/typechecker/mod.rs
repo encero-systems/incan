@@ -240,13 +240,13 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTarge
 pub(crate) use dependency_interface::{
     CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
 };
-pub use dependency_interface::{PackageRows, ResolvedRows, current_identity, stored_identity};
 pub use dependency_interface::{
     CheckedNamespaceError, CheckedNamespaceInterface, DependencyInterfacePreparationCache, DependencyInterfaceRelease,
     ModuleDependencyInterface, ModuleDependencyInterfaceSnapshot, NamespaceCell, NamespaceCrumb, executable_body_value,
     executable_frames, executable_module_value, executable_scope_value, restore_executable_body_value,
     restore_executable_module_value, restore_executable_scope_value, to_atom, to_cell,
 };
+pub use dependency_interface::{PackageRows, ResolvedRows, current_identity, stored_identity};
 
 /// Immutable public-export projections for source dependencies, keyed by the same canonical module names as the
 /// dependency AST closure.

@@ -59,6 +59,22 @@ pub(super) const MALFORMED_UNICODE_SCALAR_ESCAPE: DiagnosticCatalogEntry = Diagn
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/strings/"),
 };
 
+pub(super) const STRAY_CARRIAGE_RETURN: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-P0103",
+    title: "Carriage return without a line feed",
+    severity: "error",
+    phase: "parse",
+    summary: "Code or a comment contains a carriage return that no line feed follows.",
+    explanation: "A line of Incan source ends with a line feed, alone or after a carriage return. Many editors also show a carriage return alone as a line break, so text after one looks like a line of its own while it still belongs to the line, or the comment, before it.",
+    examples: &["# note\rtotal = 1"],
+    common_causes: &[
+        "The file was saved with the line breaks of the classic Mac OS.",
+        "A program that converts line breaks removed a line feed.",
+    ],
+    fixes: &["Save the file with LF or CRLF line breaks."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/source_security/"),
+};
+
 pub(super) const TYPECHECK: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0001",
     title: "Type checking error",
@@ -1175,6 +1191,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,
+    STRAY_CARRIAGE_RETURN,
     TYPECHECK,
     UNREACHABLE_CODE,
     CONFUSABLE_IDENTIFIER,

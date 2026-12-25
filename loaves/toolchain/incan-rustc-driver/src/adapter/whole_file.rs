@@ -9,6 +9,8 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use incan_std_primitives::held_files::replace_file_when_free;
+
 /// Replace the file at `path` with `frames`, one after another, in one step.
 ///
 /// The bytes are written under a name that no other writer has, so two compiles that publish the same file at once each
@@ -100,8 +102,8 @@ fn mark_lasting(file: &std::fs::File) -> io::Result<()> {
 }
 
 /// Rename the staged folder or file `from` to `to`. Windows refuses the rename while another process (a scanner, an
-/// indexer) has a file in it open, and lets it once that process lets go, so there a refusal is retried for up to
-/// [`RENAME_PATIENCE`], waiting twice as long each time. Elsewhere it is one rename.
+/// indexer) has a file in it open, and lets it once that process lets go, so there a refusal is waited for
+/// ([`replace_file_when_free`]). Elsewhere it is one rename.
 ///
 /// A read-only file at `to` is replaced on every host: Unix asks only the folder, and Windows, whose ordinary rename
 /// refuses it for good, has a rename that replaces it.
@@ -110,37 +112,8 @@ pub(crate) fn rename_staged(from: &Path, to: &Path) -> io::Result<()> {
     if std::fs::symlink_metadata(to).is_ok_and(|found| found.is_file() && found.permissions().readonly()) {
         return super::windows_replace::replace_read_only(from, to);
     }
-    while_held(|| std::fs::rename(from, to))
+    replace_file_when_free(from, to)
 }
-
-/// Take `step`, and on Windows take it again while another process's open file refuses it, for up to
-/// [`RENAME_PATIENCE`]. Windows refuses with one of two errors: access denied when a file to be replaced, or one in a
-/// folder to be renamed, is open or running, and a sharing violation when the renamed file itself is open.
-pub(crate) fn while_held(mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    /// `ERROR_SHARING_VIOLATION`, which has no error kind of its own.
-    const SHARING_VIOLATION: i32 = 32;
-
-    let mut wait = std::time::Duration::from_millis(5);
-    let mut waited = std::time::Duration::ZERO;
-    loop {
-        match step() {
-            Err(error)
-                if cfg!(windows)
-                    && (error.kind() == io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(SHARING_VIOLATION))
-                    && waited < RENAME_PATIENCE =>
-            {
-                std::thread::sleep(wait);
-                waited += wait;
-                wait *= 2;
-            }
-            result => return result,
-        }
-    }
-}
-
-/// How long a Windows rename that another process's open file refuses is retried.
-const RENAME_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
@@ -258,7 +231,7 @@ mod tests {
             let begun = std::time::Instant::now();
             publish(&path, [b"new".to_vec()])?;
             assert!(
-                begun.elapsed() < super::RENAME_PATIENCE,
+                begun.elapsed() < std::time::Duration::from_secs(2),
                 "the rename waited for a file nobody holds"
             );
             assert_eq!(fs::read_to_string(&path)?, "new", "{}", folder.display());

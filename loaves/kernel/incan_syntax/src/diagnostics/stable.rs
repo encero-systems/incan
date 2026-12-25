@@ -124,10 +124,11 @@ pub struct SourcePositionIndex {
 }
 
 impl SourcePositionIndex {
-    /// Index one source, retaining byte zero and every byte immediately after a newline.
+    /// Index one source, retaining every byte immediately after a newline and the start of the first line, which is
+    /// after a byte-order mark: no editor shows one, so it takes no column.
     pub fn new(source: &str) -> Self {
         let mut line_starts = Vec::with_capacity(source.lines().count().saturating_add(1));
-        line_starts.push(0);
+        line_starts.push(incan_semantics_core::native_positions::first_line_start(source));
         line_starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
         Self { line_starts }
     }
@@ -135,7 +136,10 @@ impl SourcePositionIndex {
     /// Convert one byte offset through this source's retained line starts.
     pub fn position_for_offset(&self, source: &str, offset: usize) -> DiagnosticPosition {
         let offset = offset.min(source.len());
-        let line_index = self.line_starts.partition_point(|line_start| *line_start <= offset) - 1;
+        let line_index = self
+            .line_starts
+            .partition_point(|line_start| *line_start <= offset)
+            .saturating_sub(1);
         let line_start = self.line_starts[line_index];
         let column = source[line_start..]
             .char_indices()
@@ -306,7 +310,7 @@ pub fn stable_diagnostic(
 
 /// Keep every machine-readable diagnostic string safe for terminals and editor renderers.
 fn visible_diagnostic_text(text: &str) -> String {
-    crate::source_security::escape_bidirectional_controls(text).into_owned()
+    crate::source_security::escape_controls(text).into_owned()
 }
 
 /// Select the stable producer identity for one compiler pipeline phase.

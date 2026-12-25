@@ -157,7 +157,7 @@ pub def select_registry_generation(
     return Ok(None)
 
 
-pub def registry_selection(toolchain: Path, manifest: JsonValue) -> Result[JsonValue, str]:
+def registry_selection(toolchain: Path, manifest: JsonValue) -> Result[JsonValue, str]:
     """Keep the original producer choices, including the absence of preferences in older seeds."""
     if optional_string(manifest, "registry_lock")? == "":
         return Ok(JsonValue.object({"schema": JsonValue.string(CLOSURE_SCHEMA), "units": JsonValue.array([])}))

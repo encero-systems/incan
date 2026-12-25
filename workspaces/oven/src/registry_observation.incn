@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, begin, commit, get, put
-from home_paths import installation_catalog
+from home_paths import written_installation_catalog
 from registry_audit_wire import VerifiedAudit, verify_audit_document
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Root
@@ -19,7 +19,7 @@ pub def observe_audit(
     max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
 ) -> Result[VerifiedAudit, str]:
     """Verify and durably retain a feed under its pinned identity in the home-owned Bakery."""
-    return retain_audit(installation_catalog()?, root, text, now, max_age_seconds)
+    return retain_audit(written_installation_catalog()?, root, text, now, max_age_seconds)
 
 
 pub def retain_audit(

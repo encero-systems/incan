@@ -67,8 +67,8 @@ pub def test_a_client_refuses_an_engine_of_another_owner() -> Result[None, str]:
 pub def test_a_store_of_another_owner_is_refused_with_its_cause_and_remedy() -> Result[None, str]:
     """
     A home, a bakery, a store and a resident folder this process's user does not own are refused by one routine, with
-    the same cause and remedy; a store of its own is admitted, and so is a missing home in a folder of its own. The user that owns none of them is named through the
-    routine's seam, so no test needs another user or root.
+    the same cause and remedy; a store of its own is admitted, and so is a missing home in a folder of its own. The
+    user that owns none of them is named through the routine's seam, so no test needs another user or root.
     """
     scratch = scratch_directory()?
     folder = scratch.path()

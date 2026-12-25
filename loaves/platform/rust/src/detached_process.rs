@@ -49,6 +49,9 @@ mod windows {
     use std::fs::{self, File};
     use std::io;
     use std::os::windows::io::RawHandle;
+    use std::path::Path;
+
+    use incan_std_primitives::held_files::replace_file_when_free;
 
     use crate::windows_host::Job;
 
@@ -65,13 +68,14 @@ mod windows {
 
     /// Create the file at `path` for its owner alone, in place of an earlier one. A service that still writes to the
     /// earlier file keeps it, without a name. Of services that start at once each gets a file, and the last has the
-    /// name.
+    /// name. Windows can refuse the name while another start takes it, or a scanner reads the earlier file, so a
+    /// refusal is tried again; without that the service would start with its errors going nowhere.
     pub(super) fn private_file(path: &str) -> io::Result<File> {
         let mut fresh = [0; 8];
         crate::windows_ownership::random(&mut fresh)?;
         let staged = format!("{path}.{:016x}", u64::from_ne_bytes(fresh));
         let file = crate::create_private(&staged)?;
-        if let Err(error) = fs::rename(&staged, path) {
+        if let Err(error) = replace_file_when_free(Path::new(&staged), Path::new(path)) {
             drop(file);
             let _ = fs::remove_file(&staged);
             return Err(error);
@@ -309,6 +313,37 @@ mod tests {
         assert!(private);
         assert!(spawn_detached(&mut command, Some(path.to_owned()))?.wait()?.success());
         assert!(!file.exists());
+        Ok(())
+    }
+
+    /// An earlier error file that another program holds for a moment does not cost the service its own.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_error_file_is_waited_for() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// `FILE_SHARE_READ`: others may read, and neither write nor delete.
+        const SHARE_READ: u32 = 1;
+        let folder = std::env::temp_dir().join(format!("incan-detached-held-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let file = folder.join("service.errors");
+        std::fs::write(&file, "of an earlier service\n")?;
+        let path = file.to_str().ok_or("the temporary folder is not Unicode")?;
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(&file)?;
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(holder);
+            });
+            spawn_detached(&mut copy("speaker")?, Some(path.to_owned()))?.wait()
+        });
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert!(ended?.success());
+        assert_eq!(text, "a last word\n");
         Ok(())
     }
 
