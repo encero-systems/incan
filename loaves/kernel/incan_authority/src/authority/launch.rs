@@ -367,7 +367,7 @@ mod tests {
     /// it, with reading the variable that names it.
     #[test]
     fn a_private_launch_folder_is_granted_for_exactly_that_folder() -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = std::env::temp_dir().canonicalize()?.join("incan-launch-private");
+        let scratch = incan_loaf_names::physical(&std::env::temp_dir())?.join("incan-launch-private");
         let (inside, beside, unchanged) = private_folder_decisions(&scratch.join("1.tmp"), None)?;
         assert_eq!(inside, [None, None]);
         assert!(beside.iter().all(Option::is_some));
@@ -475,19 +475,20 @@ mod tests {
     #[test]
     fn a_private_directory_lies_directly_inside_its_scratch() -> Result<(), Box<dyn std::error::Error>> {
         let launch = prepare_launch_authority(&provision_catalog()?, "governed", "first", Vec::new(), None)?;
-        let scratch = std::env::temp_dir().canonicalize()?.join("incan-launch-scratch");
+        let scratch = incan_loaf_names::physical(&std::env::temp_dir())?.join("incan-launch-scratch");
         let scratch = scratch.to_string_lossy().into_owned();
+        let slash = std::path::MAIN_SEPARATOR;
         assert!(
             launch
-                .with_private_directory(&format!("{scratch}/1.tmp"), &scratch)
+                .with_private_directory(&format!("{scratch}{slash}1.tmp"), &scratch)
                 .is_ok()
         );
         for directory in [
             "1.tmp".to_owned(),
-            format!("{scratch}/run/1.tmp"),
-            format!("{scratch}/../1.tmp"),
-            format!("{scratch}/./1.tmp"),
-            format!("{scratch}-other/1.tmp"),
+            format!("{scratch}{slash}run{slash}1.tmp"),
+            format!("{scratch}{slash}..{slash}1.tmp"),
+            format!("{scratch}{slash}.{slash}1.tmp"),
+            format!("{scratch}-other{slash}1.tmp"),
             scratch.clone(),
         ] {
             assert!(
@@ -506,10 +507,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let catalog = serde_json::to_string(&[declaration("env", "read", &["key"])])?;
         let launch = prepare_launch_authority(&catalog, "governed", "first", Vec::new(), None)?;
-        let scratch = std::env::temp_dir().canonicalize()?.join("incan-launch-undeclared");
+        let scratch = incan_loaf_names::physical(&std::env::temp_dir())?.join("incan-launch-undeclared");
         let scratch = scratch.to_string_lossy().into_owned();
+        let slash = std::path::MAIN_SEPARATOR;
         let refusal = launch
-            .with_private_directory(&format!("{scratch}/1.tmp"), &scratch)
+            .with_private_directory(&format!("{scratch}{slash}1.tmp"), &scratch)
             .err()
             .ok_or("a launch whose executable declares no filesystem capability was given a private directory")?;
         assert!(
@@ -523,7 +525,7 @@ mod tests {
     fn ceiling_root(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("incan-launch-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
-        Ok(root.canonicalize()?)
+        Ok(incan_loaf_names::physical(&root)?)
     }
 
     /// The host declarations a private directory's provision draws on.
