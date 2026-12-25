@@ -21,6 +21,7 @@ use std::path::Path;
 /// 3. When the old file cannot be put back either, the error names both failures, where the old file is, and that
 ///    `destination` is missing.
 pub fn replace_running_program(staged: &Path, destination: &Path) -> io::Result<()> {
+    crate::path_spelling::check_new_name(destination)?;
     host::replace_running_program(staged, destination)
 }
 

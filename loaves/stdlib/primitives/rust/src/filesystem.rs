@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 
 pub use crate::file_mode::set_file_mode;
+use crate::path_spelling::check_new_name;
 
 /// The size of a volume in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub fn volume_space(path: &str) -> io::Result<VolumeSpace> {
 /// `/`. An ordinary Windows account may not create symbolic links; the call then fails with
 /// [`io::ErrorKind::PermissionDenied`] and makes no copy or junction instead.
 pub fn create_symlink<T: AsRef<Path>, L: AsRef<Path>>(target: T, link: L) -> io::Result<()> {
+    check_new_name(link.as_ref())?;
     host::create_symlink(target.as_ref(), link.as_ref())
 }
 
