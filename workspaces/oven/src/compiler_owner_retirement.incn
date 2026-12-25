@@ -15,7 +15,7 @@ from compiler_body_keys import IDENTITY_PROFILE, body_identity_profile
 from compiler_body_row_headers import CompiledRowHeader
 from compiler_graph_records import (
     InputReaders, OutputSlots, decode_record_key, family_outputs, output_index_key, readers_of,
-    reusable_evaluation, select_edit_readers,
+    reusable_evaluation, select_edit_readers, stale_readers,
 )
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import (
@@ -282,7 +282,7 @@ pub def retire_stale_readers(
     mut inputs = [input for input in direct]
     removed = removed_source_records(transaction, already_current)?
     if len(removed) > 0:
-        inputs.extend(select_edit_readers(selected, removed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct)
+        inputs.extend(stale_readers(selected, removed)?)
 
     # 2. Retire stale readers and their owners' later outputs.
     mut outputs = OutputRetirements.open(transaction)

@@ -13,12 +13,15 @@ from release_continuation import (
     clear_incomplete_step,
     restored_bundle,
     restored_compiler,
+    restored_packing,
     step_outputs,
 )
-from release_helpers import host_target
+from release_helpers import host_target, reclaim_release_scratch
 from release_receipt_record import RELEASE_RECEIPT, read_release_receipt
 from release_receipts import write_receipt
+from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_projection_scratch
 from release_run import ReleasePaths, ReleaseRun, release_paths
+from release_source import source_stdlib
 from release_steps import (
     ADOPTED_BUNDLE,
     BUNDLE,
@@ -38,6 +41,7 @@ from release_steps import (
 from release_support import digest, parse_release_options
 from release_trace import ReleaseTrace
 from release_verification import fixed_point_retirement
+from relink_seed_standard import SEED_STANDARD_SOURCE
 
 const SHA: str = "0123456789abcdef0123456789abcdef01234567"
 const OTHER_SHA: str = "89abcdef0123456789abcdef0123456789abcdef"
@@ -235,6 +239,47 @@ def test_a_continuation_after_packing_needs_the_bundle_and_records_not_the_condu
     assert restored.oven.0 == paths.bundle.joinpath("incan").0
     assert restored.lsp.0 == paths.bundle.joinpath("incan-lsp").0
     assert restored.driver == Some(driver)
+    return Ok(None)
+
+
+def test_a_run_continued_after_its_compiler_packs_without_the_reclaimed_seed_projections() -> Result[None, str]:
+    """
+    1. Once the candidate compiler's record is written, the release reclaims the seed projections, among them the
+       standard sources the source providers recorded.
+    2. A run continued from there takes the recorded compiler into the bundle step without them, with the release
+       commit's own standard Loaves, and the bundle step starts on its own cleared outputs.
+    3. A run that builds its compiler again first removes the bridge checkout its earlier attempt cloned.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    seed_standard = paths.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(SHA).joinpath(OTHER_SHA)
+    for checkout in [paths.output.joinpath(SEED_TOOL_SOURCE), paths.output.joinpath(SEED_BRIDGE_SOURCE), seed_standard]:
+        make_directory(checkout.joinpath("loaves/stdlib"))?
+    conductor = paths.lane.joinpath("oven-bin/incan")
+    make_directory(conductor.parent())?
+    write(conductor, "oven")?
+    driver = paths.output.joinpath("driver")
+    stdlib = seed_standard.joinpath("loaves/stdlib").0
+    write_step_record(paths.output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS), stdlib=stdlib))?
+    write_step_record(paths.output, StepRecord(
+        identity=identity(), step=str(CANDIDATE_COMPILER), conductor=conductor.0, driver=driver.0,
+    ))?
+    # 1. The reclaim after the compiler's record.
+    reclaim_release_scratch(paths.output, "seed-source-projections", seed_projection_scratch(paths, false))?
+    assert not Path(stdlib).exists()
+    # 2. Continued into the bundle step.
+    mut run = fixture_run(paths)?
+    run.continuation = completed_steps(paths.output, identity())?
+    compiler, staged = restored_packing(run)?
+    assert compiler.oven.0 == conductor.0 and compiler.driver == Some(driver)
+    assert compiler.context.stdlib == source_stdlib(run).0, compiler.context.stdlib
+    assert staged is None
+    make_directory(paths.bundle)?
+    write(paths.bundle.joinpath("toolchain.tar.zst"), "partial")?
+    clear_incomplete_step(run, BUNDLE)?
+    assert not paths.bundle.joinpath("toolchain.tar.zst").exists()
+    # 3. The compiler step's own leftovers.
+    assert paths.output.joinpath(SEED_BRIDGE_SOURCE) in step_outputs(run, CANDIDATE_COMPILER)
     return Ok(None)
 
 

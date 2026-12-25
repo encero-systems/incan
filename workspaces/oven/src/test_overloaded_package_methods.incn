@@ -13,10 +13,10 @@ const PROGRAM: str = "[project]\nname = \"words\"\nversion = \"1.0.0\"\n\n[proje
 
 const READER: str = """\"\"\"Reads a wide and a narrow word through the two `read` overloads of `BytesIO`.\"\"\"
 
-from std.io import BytesIO, Endian, IoError
+from std.io import Endian, IoError, _BytesIO
 
 
-pub def read_words(buf: BytesIO) -> Result[int, IoError]:
+pub def read_words(buf: _BytesIO) -> Result[int, IoError]:
     wide: u32 = buf.read(Endian.Little)?
     narrow: u8 = buf.read(Endian.Little)?
     return Ok(int(wide) + int(narrow))
@@ -71,7 +71,9 @@ def run_edits(binary: str, root: Path, store: Path, observations: Path, arms: li
         assert "5" in stdout, f"run {step} did not print the sum of both words: {stdout}{stderr}"
         after = checks_of_the_reader(observations)?
         checked = after - before
-        wanted = 1 if step == 0 else 0
+        mut wanted = 0
+        if step == 0:
+            wanted = 1
         assert checked == wanted, f"run {step} checked `reader` {checked} times, not {wanted}"
         before = after
     return Ok(None)

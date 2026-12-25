@@ -4,8 +4,10 @@ from rust::std::mem import drop
 from bakery import claim
 from bakery_roots import Collected, collect
 from compiler_evaluation_history import RETAINED_PREFIX, SupersededOutput, stage_superseded
+from compiler_graph_record_fixtures import key
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import begin, commit, keys_with_prefix, put
+from pub::internal_models.records import encode_record_key
 from scratch import scratch_directory
 from store_path_conversion import snapshot
 
@@ -40,10 +42,11 @@ pub def test_history_naming_a_generation_the_mark_expires_leaves_in_the_same_col
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
-    seeded = store_result(commit(put(begin(store_result(snapshot(store))?), "output", b"first")))?
+    output = encode_record_key(key("history"))?
+    seeded = store_result(commit(put(begin(store_result(snapshot(store))?), output, b"first")))?
     mut moving = begin(seeded)
     superseded = [
-        SupersededOutput(output="output", profile="profile", evaluation_key="evaluation", receipt_key="receipt"),
+        SupersededOutput(output=output, profile="profile", evaluation_key="evaluation", receipt_key="receipt"),
     ]
     stage_superseded(seeded, moving, superseded)?
     moved = store_result(commit(moving))?

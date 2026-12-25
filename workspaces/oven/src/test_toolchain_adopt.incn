@@ -1,0 +1,157 @@
+"""A packed tree holds what its archive unpacks to, and an installation stages it as it stages that archive."""
+
+from rust::std::fs import Permissions, hard_link, set_permissions, symlink_metadata
+from rust::std::os::unix::fs import MetadataExt, PermissionsExt, symlink
+from rust::std::process import Command
+from rust::std::time import UNIX_EPOCH
+from std.encoding.base64 import b64decode, b64encode
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+from error_text import encoding_result
+from files import make_directory, read_bytes, write
+from observation import observed_metadata
+from release_signature_fixtures import ISSUER, WORKFLOW, trusted_root
+from release_trust import stamp_of
+from scratch import scratch_directory
+from toolchain_adopt import admit_packed_tree, stage_packed_tree
+from toolchain_tar import ArchivePayloads
+
+
+pub def test_a_packed_tree_holds_what_its_archive_unpacks_to_and_stages_the_same() -> Result[None, str]:
+    """
+    One pack written as a tar and as a packed tree: `tar` unpacks the archive to the tree's members, bytes, modes,
+    times and hard links, staging the tree gives the same again, and the tree is unchanged by its staging.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    stage = root.joinpath("stage")
+    payloads = staged_pack(root, stage)?
+    tree = root.joinpath("packed.toolchain")
+    payloads.write(stage, tree, tree.name())?
+    archive = root.joinpath("packed.tar")
+    payloads.write(stage, archive, archive.name())?
+    unpacked = root.joinpath("unpacked")
+    make_directory(unpacked)?
+    tar = Command.new("tar").args(["-xf", archive.0, "-C", unpacked.0]).status().map_err((error) => str(error))?
+    assert tar.success(), "tar did not unpack the archive"
+    expected = members(unpacked)?
+    packed = members(tree)?
+    assert packed == expected, f"the packed tree differs from the unpacked archive:\n{packed}\n{expected}"
+    installed = root.joinpath("installed")
+    make_directory(installed)?
+    stage_packed_tree(tree, installed)?
+    assert members(installed)? == expected, "the staged tree differs from the unpacked archive"
+    assert members(tree)? == expected, "staging changed the packed tree"
+    return Ok(None)
+
+
+pub def test_staging_a_packed_tree_refuses_what_the_archive_route_refuses() -> Result[None, str]:
+    """A symbolic link, and a member the installation binds itself, are refused before the stage holds them."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    linked = root.joinpath("linked.toolchain")
+    fixture(linked.joinpath("toolchain.json"), "{}\n")?
+    symlink(linked.joinpath("toolchain.json").0, linked.joinpath("alias.json").0).map_err((error) => str(error))?
+    refused(linked, root.joinpath("linked-stage"), "is neither a directory nor a regular file")?
+    reserved = root.joinpath("reserved.toolchain")
+    fixture(reserved.joinpath("sysroot/lib/librustc.so"), "runtime\n")?
+    refused(reserved, root.joinpath("reserved-stage"), "unsafe toolchain archive member: ./sysroot/")?
+    # A mode no pack writes, here a file others may write, is refused as no archive this Oven packs could hold it.
+    writable = root.joinpath("writable.toolchain")
+    fixture(writable.joinpath("toolchain.json"), "{}\n")?
+    manifest = writable.joinpath("toolchain.json")
+    set_permissions(manifest.0, Permissions.from_mode(438u32)).map_err((error) => str(error))?
+    refused(writable, root.joinpath("writable-stage"), "./toolchain.json has mode 0000666, which no pack writes")?
+    # A file linked from outside the tree is refused: an archive's hard links name only its own members.
+    shared = root.joinpath("shared.toolchain")
+    fixture(shared.joinpath("toolchain.json"), "{}\n")?
+    hard_link(shared.joinpath("toolchain.json").0, root.joinpath("outside.json").0).map_err((error) => str(error))?
+    refused(shared, root.joinpath("shared-stage"), "./toolchain.json has 2 links, 1 of them in the packed tree")?
+    return Ok(None)
+
+
+pub def test_a_release_build_refuses_a_packed_tree() -> Result[None, str]:
+    """A program stamped with a release signer installs only signed archives, so it refuses a tree, which has none."""
+    scratch = scratch_directory()?
+    tree = scratch.path().joinpath("packed.toolchain")
+    make_directory(tree)?
+    signer = "{\"workflow\":\"" + WORKFLOW + "\",\"issuer\":\"" + ISSUER + "\"}"
+    root = encoding_result(b64decode(trusted_root()))?.decode("utf-8", "strict").map_err((_) => "fixture is not UTF-8")?
+    trust = "{\"signer\":" + signer + ",\"trusted_root\":" + root + "}"
+    stamp = stamp_of(b64encode(trust.encode("utf-8")))?
+    assert stamp is not None, "the fixture stamp read as none"
+    match admit_packed_tree(tree, stamp):
+        Ok(_) => assert false, "a release build admitted a packed tree"
+        Err(reason) => assert "carries no signature" in reason and "only signed archives" in reason, reason
+    admit_packed_tree(tree, None)?
+    return Ok(None)
+
+
+def staged_pack(root: Path, stage: Path) -> Result[ArchivePayloads, str]:
+    """
+    A pack's stage, as the pack leaves it: a program, a read-only library and its byte-equal twin, and a member that
+    links to its payload outside the stage. Each is retained as the pack retains it.
+    """
+    fixture(stage.joinpath("bin/tool"), "#!/bin/sh\n")?
+    set_permissions(stage.joinpath("bin/tool").0, Permissions.from_mode(493u32)).map_err((error) => str(error))?
+    for name in ["lib/a.rlib", "lib/b.rlib"]:
+        fixture(stage.joinpath(name), "library bytes\n")?
+        set_permissions(stage.joinpath(name).0, Permissions.from_mode(292u32)).map_err((error) => str(error))?
+    payload = root.joinpath("payload/native.rlib")
+    fixture(payload, "native bytes\n")?
+    symlink(payload.0, stage.joinpath("lib/native.rlib").0).map_err((error) => str(error))?
+    mut payloads = ArchivePayloads()
+    for relative in ["bin/tool", "lib/a.rlib", "lib/b.rlib", "lib/native.rlib"]:
+        member = stage.joinpath(relative)
+        digest = hexlify(sha256.digest(read_bytes(member)?))
+        payloads.retain(member, observed_metadata(member)?, relative, digest)?
+    return Ok(payloads)
+
+
+def fixture(path: Path, text: str) -> Result[None, str]:
+    """Write one fixture file, with its directories."""
+    make_directory(path.parent())?
+    return write(path, text)
+
+
+def refused(tree: Path, stage: Path, expected: str) -> Result[None, str]:
+    """Staging `tree` fails naming `expected`."""
+    make_directory(stage)?
+    match stage_packed_tree(tree, stage):
+        Ok(_) => assert false, f"staging {tree.0} was not refused"
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def members(root: Path) -> Result[list[str], str]:
+    """Every member below `root`: its path, kind, mode, time, bytes, and the first member it is a hard link of."""
+    mut listed: list[str] = []
+    mut first: Dict[str, str] = {}
+    member_lines(root, "", listed, first)?
+    return Ok(listed)
+
+
+def member_lines(
+    directory: Path, prefix: str, mut listed: list[str], mut first: Dict[str, str],
+) -> Result[None, str]:
+    """Describe the members below `directory` in lexical order."""
+    for name in sorted([entry.name() for entry in io_result(directory.iterdir())?]):
+        entry = directory.joinpath(name)
+        path = prefix + name
+        metadata = symlink_metadata(entry.0).map_err((error) => str(error))?
+        mode = int(metadata.permissions().mode() & 511u32)
+        seconds = metadata.modified().map_err((error) => str(error))?.duration_since(UNIX_EPOCH).map_err(
+            (error) => str(error),
+        )?.as_secs()
+        if metadata.is_dir():
+            listed.append(f"{path}/ {mode} {seconds}")
+            member_lines(entry, path + "/", listed, first)?
+        else:
+            inode = f"{metadata.dev()}:{metadata.ino()}"
+            if inode not in first:
+                first[inode] = path
+            digest = hexlify(sha256.digest(read_bytes(entry)?))
+            listed.append(f"{path} {mode} {seconds} {digest} {first[inode]}")
+    return Ok(None)

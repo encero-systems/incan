@@ -239,10 +239,10 @@ def collect_after_the_project(root: Path, store: Path) -> Result[None, str]:
     kept, removed = collected_scopes(root.parent(), store)?
     assert kept > 0 and removed == 0, f"collection with the project kept {kept} scope values and removed {removed}"
     remove_dir_all(root.0).map_err((error) => f"cannot remove {root.0}: {error}")?
-    kept, removed = collected_scopes(root.parent(), store)?
-    assert kept == 0 and removed > 0, f"collection without the project kept {kept} scope values and removed {removed}"
-    kept, removed = collected_scopes(root.parent(), store)?
-    assert kept == 0 and removed == 0, f"a second collection kept {kept} scope values and removed {removed}"
+    kept_after, removed_after = collected_scopes(root.parent(), store)?
+    assert kept_after == 0 and removed_after > 0, f"without the project: kept {kept_after}, removed {removed_after}"
+    kept_again, removed_again = collected_scopes(root.parent(), store)?
+    assert kept_again == 0 and removed_again == 0, f"a second collection: kept {kept_again}, removed {removed_again}"
     return Ok(None)
 
 

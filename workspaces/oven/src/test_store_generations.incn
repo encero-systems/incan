@@ -22,7 +22,7 @@ from pub::incan_platform.error_text import io_result, store_result
 
 def located(location: Path, source: str, generation: int) -> BakeryLocation:
     """The store of `generation` in `location`, as a selection from `source` names it."""
-    mut path = location
+    mut path = location.clone()
     if generation > 4:
         path = location.joinpath(f"g{generation}")
     return BakeryLocation(path=path, source=source, location=location, generation=generation)

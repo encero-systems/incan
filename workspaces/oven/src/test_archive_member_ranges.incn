@@ -80,7 +80,7 @@ pub def test_a_damaged_name_table_is_refused() -> Result[None, str]:
 
 def member(name: str, mode: str, data: bytes) -> bytes:
     """One member: its 60-byte header as the pinned writer pads it, the data, and the newline after odd data."""
-    header = (
+    mut header = (
         pad(name, 16) + pad("0", 12) + pad("0", 6) + pad("0", 6) + pad(mode, 8) + pad(str(len(data)), 10) + "`\n"
     )
     if name == "//":
