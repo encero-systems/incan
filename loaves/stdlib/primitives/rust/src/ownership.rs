@@ -255,6 +255,43 @@ mod tests {
         Ok(())
     }
 
+    /// A link to a folder stands for that folder: the folder is judged and made private, with what is created in it,
+    /// and a link that leads nowhere is an error.
+    #[test]
+    fn a_link_stands_for_the_folder_it_leads_to() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let (folder, link) = (root.path().join("folder"), root.path().join("link"));
+        fs::create_dir(&folder)?;
+        let (target, name) = (
+            folder.to_str().ok_or("not Unicode")?,
+            link.to_str().ok_or("not Unicode")?,
+        );
+        open_to_others(target)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &link)?;
+        // A junction needs no privilege, which a symbolic link does on Windows.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .args([&link, &folder])
+                .stdout(std::process::Stdio::null())
+                .status()?
+                .success()
+        );
+        assert!(!only_owner_reaches(name)?, "the link was judged in place of the folder");
+        restrict_to_owner(name)?;
+        assert!(only_owner_reaches(name)? && only_owner_reaches(target)?);
+        let inner = folder.join("inner");
+        fs::create_dir(&inner)?;
+        assert_private(target, &inner)?;
+        fs::remove_dir(&inner)?;
+        fs::remove_dir(&folder)?;
+        assert!(path_owner(name).is_err() && only_owner_reaches(name).is_err());
+        assert!(restrict_to_owner(name).is_err());
+        Ok(())
+    }
+
     /// A private file is its owner's alone in a folder that others reach, and never takes the place of another file.
     #[test]
     fn a_private_file_is_its_owners_alone_from_the_start() -> Result<(), Box<dyn std::error::Error>> {

@@ -200,6 +200,19 @@ fn wide_path(path: &str) -> io::Result<Vec<u16>> {
     }
 }
 
+/// The entry that a final link at `path` leads to, or `path` itself where no link is. The security calls that take a
+/// name read and write a junction or a symbolic link itself, which says nothing about the folder that a program then
+/// uses through it. A link that leads nowhere is an error.
+fn followed(path: &str) -> io::Result<String> {
+    if !std::fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(path.to_owned());
+    }
+    std::fs::canonicalize(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path is not Unicode"))
+}
+
 /// Take the zero-ended text a call allocated.
 fn taken(text: *mut u16) -> String {
     let owned = Allocated(text.cast());
@@ -246,9 +259,9 @@ fn account(process: RawHandle, class: u32) -> io::Result<String> {
     identifier(unsafe { *record.as_ptr().cast::<*const c_void>() })
 }
 
-/// The security of a file or folder: its descriptor, which owns the memory.
+/// The security of a file or folder: its descriptor, which owns the memory. A final link is followed.
 fn security(path: &str, parts: u32) -> io::Result<Allocated> {
-    let name = wide_path(path)?;
+    let name = wide_path(&followed(path)?)?;
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: the name is zero-ended, the unused outputs may be null, and the descriptor is one writable pointer.
     check_code(unsafe {
@@ -346,6 +359,7 @@ fn owner_security(file: &File) -> io::Result<Allocated> {
 /// this folder, and only the owner could have given it another or moved it here with the entries of its earlier folder.
 /// Such entries stay, and Windows lets an account they name open the file by its full path.
 pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
+    let path = &followed(path)?;
     // SAFETY: the call returns a constant that stands for this process.
     let this = unsafe { GetCurrentProcess() };
     let user = account(this, TOKEN_USER)?;
@@ -597,6 +611,11 @@ mod tests {
         }
         let both = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;BA)"))?;
         assert!(!owner_alone(&both)?);
+        // Without a list Windows lets everyone in, and an empty one lets nobody in.
+        for list in ["", "D:NO_ACCESS_CONTROL", "D:P"] {
+            let security = descriptor(&format!("O:{user}{list}"))?;
+            assert!(!owner_alone(&security)?, "{list:?} reads as private");
+        }
         Ok(())
     }
 
@@ -646,6 +665,24 @@ mod tests {
         assert_ne!(super::access_list(&inner)?, own);
         restrict_to_owner(&inner)?;
         assert_eq!(super::access_list(&inner)?, own);
+        Ok(())
+    }
+
+    /// A path with a zero character is refused; Windows would read it up to there and judge or change another entry.
+    #[test]
+    fn a_path_with_a_zero_character_reaches_no_other_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let name = folder.to_str().ok_or("not Unicode")?;
+        let before = super::access_list(name)?;
+        let cut = format!("{name}\0rest");
+        assert!(super::path_owner(&cut).is_err() && super::only_owner_reaches(&cut).is_err());
+        assert!(restrict_to_owner(&cut).is_err());
+        assert_eq!(super::access_list(name)?, before);
+        let file = root.path().join("new");
+        assert!(super::create_private(&format!("{}\0rest", file.to_str().ok_or("not Unicode")?)).is_err());
+        assert!(!file.exists());
         Ok(())
     }
 
