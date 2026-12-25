@@ -175,9 +175,7 @@ impl<'a> DraftCollector<'a> {
 
     /// Return one retained module or its source diagnostic, without generating a partition.
     pub(crate) fn read(&mut self, file: &Path) -> Result<ModuleDraft, String> {
-        let path = file
-            .canonicalize()
-            .map_err(|error| format!("cannot resolve test module {}: {error}", file.display()))?;
+        let path = crate::test_conftest::resolved_source(file)?;
         let conftests = self.conftests.chain(&path, &self.context, self.session)?;
         ModuleDraft::parse(path, conftests, &self.context, self.session)
     }
