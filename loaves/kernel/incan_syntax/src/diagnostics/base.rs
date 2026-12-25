@@ -743,11 +743,12 @@ pub fn print_error(file_name: &str, source: &str, error: &CompileError) {
     eprint!("{}", format_error(file_name, source, error));
 }
 
-/// Get line number, column number, and line text for a byte offset
+/// Get line number, column number, and line text for a byte offset. The text has neither the line's break, LF or CRLF,
+/// nor a byte-order mark, and the mark takes no column.
 fn get_line_info(source: &str, offset: usize) -> (usize, usize, &str) {
     let offset = offset.min(source.len());
     let mut line_num = 1;
-    let mut line_start = 0;
+    let mut line_start = incan_semantics_core::native_positions::first_line_start(source);
 
     for (i, c) in source.char_indices() {
         if i >= offset {
@@ -764,8 +765,8 @@ fn get_line_info(source: &str, offset: usize) -> (usize, usize, &str) {
         .map(|i| line_start + i)
         .unwrap_or(source.len());
 
-    let line_text = &source[line_start..line_end];
-    let col_num = offset - line_start + 1;
+    let line_text = source[line_start..line_end].trim_end_matches('\r');
+    let col_num = offset.saturating_sub(line_start) + 1;
 
     (line_num, col_num, line_text)
 }
@@ -773,6 +774,27 @@ fn get_line_info(source: &str, offset: usize) -> (usize, usize, &str) {
 #[cfg(test)]
 mod tests {
     use super::{CompileError, DiagnosticRanges, Span, format_error, get_line_info};
+
+    /// A message about a file with CRLF line breaks and a byte-order mark is the one about the same file without them:
+    /// no carriage return and no mark is printed, and lines, columns and underlines are the same.
+    #[test]
+    fn crlf_and_a_byte_order_mark_leave_the_message() -> Result<(), Box<dyn std::error::Error>> {
+        let lf = "x = 1\n  value = other\n";
+        for (text, whole_line) in [("x", false), ("other", false), ("value", true)] {
+            let message = |source: &str| -> Result<String, Box<dyn std::error::Error>> {
+                let start = source.find(text).ok_or("missing text")?;
+                let end = if whole_line { source.len() } else { start + text.len() };
+                let error = CompileError::type_error("wrong".to_string(), Span::new(start, end));
+                Ok(format_error("main.incn", source, &error))
+            };
+            let crlf = lf.replace('\n', "\r\n");
+            let expected = message(lf)?;
+            assert_eq!(message(&crlf)?, expected);
+            assert_eq!(message(&format!("\u{FEFF}{lf}"))?, expected);
+            assert_eq!(message(&format!("\u{FEFF}{crlf}"))?, expected);
+        }
+        Ok(())
+    }
 
     /// Supplementary text and tooling facts preserve diagnostic content without growing the common error carrier.
     #[test]

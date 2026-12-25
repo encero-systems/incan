@@ -4,6 +4,18 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+/// The byte offset at which the first line of `source` starts. It is after a UTF-8 byte-order mark, which some editors
+/// write at the start of a file: the mark is no part of the program, no editor shows it and rustc removes it, so it
+/// takes no column, although every span counts its bytes.
+pub fn first_line_start(source: &str) -> usize {
+    const BYTE_ORDER_MARK: char = '\u{FEFF}';
+    if source.starts_with(BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len_utf8()
+    } else {
+        0
+    }
+}
+
 /// One-based source position measured in Unicode scalar columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SourceCoordinate {
@@ -70,7 +82,7 @@ impl NativePositionMap {
     ) -> Result<Self, String> {
         let ranges = projection_ranges(source, documentation, trivia);
         let mut elisions = Vec::with_capacity(ranges.len());
-        let mut previous = 0;
+        let mut previous = first_line_start(source);
         let mut authored = SourceCoordinate::START;
         let mut native = SourceCoordinate::START;
         for (bytes, retain_space) in ranges {
@@ -224,7 +236,9 @@ fn projection_ranges(
 /// string's width then leaves the emitted coordinate anchors equal as well as the native bytes.
 fn complete_documentation_line(source: &str, documentation: &Range<usize>) -> Option<Range<usize>> {
     let before = source.get(..documentation.start)?;
-    let start = before.rfind('\n').map_or(0, |offset| offset + 1);
+    let start = before
+        .rfind('\n')
+        .map_or_else(|| first_line_start(source), |offset| offset + 1);
     if !before[start..].trim_matches([' ', '\t', '\r']).is_empty() {
         return None;
     }
@@ -244,6 +258,29 @@ fn complete_documentation_line(source: &str, documentation: &Range<usize>) -> Op
 #[cfg(test)]
 mod tests {
     use super::{NativePositionMap, SourceCoordinate};
+
+    /// A byte-order mark takes no column, and documentation on the first line is still a whole line. CRLF line breaks
+    /// leave every coordinate and the number of native lines as LF ones do.
+    #[test]
+    fn a_byte_order_mark_and_crlf_leave_the_coordinates() -> Result<(), String> {
+        let lf = "\"\"\"About.\"\"\"\nx = 1 # one\ny = 2\n";
+        let anchors = |source: &str| -> Result<(Vec<[SourceCoordinate; 4]>, String), String> {
+            let at = |text: &str| source.find(text).ok_or("missing text");
+            let (documentation, comment) = (at("\"\"\"")?..at(".\"\"\"")? + 4, at(" # one")?..at(" # one")? + 6);
+            let map = NativePositionMap::from_checked_source(source, [documentation], [comment])?;
+            Ok((map.anchors().collect(), map.project_text(source.to_owned())?))
+        };
+        let (expected, text) = anchors(lf)?;
+        assert_eq!(text, "x = 1\ny = 2\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(
+            anchors(&format!("\u{FEFF}{lf}"))?,
+            (expected.clone(), format!("\u{FEFF}{text}"))
+        );
+        assert_eq!(anchors(&crlf)?, (expected.clone(), text.replace('\n', "\r\n")));
+        assert_eq!(anchors(&format!("\u{FEFF}{crlf}"))?.0, expected);
+        Ok(())
+    }
 
     /// Consecutive deleted lines share one native anchor and restore to the retained token after both.
     #[test]

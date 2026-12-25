@@ -279,8 +279,8 @@ fn source_at<'a>(files: &'a [String], sources: &'a [String], file: &str) -> Opti
 fn span_at(source: &str, line: i64, column: i64) -> Option<Span> {
     let line = usize::try_from(line).ok()?.checked_sub(1)?;
     let column = usize::try_from(column).ok()?.checked_sub(1)?;
-    let mut start = 0;
-    for (index, text) in source.split('\n').enumerate() {
+    let mut start = incan_semantics_core::native_positions::first_line_start(source);
+    for (index, text) in source[start..].split('\n').enumerate() {
         if index == line {
             let rest = text.get(column..)?;
             let position = start + column;
