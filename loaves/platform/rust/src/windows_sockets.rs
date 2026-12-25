@@ -4,7 +4,7 @@
 //! meaning, so one caller serves every host.
 
 use std::ffi::c_void;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::windows::fs::OpenOptionsExt;
@@ -57,6 +57,18 @@ const SOCKET_TAG: u32 = 0x8000_0023;
 const READ_ATTRIBUTES: u32 = 0x80;
 /// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`: open the entry itself, a folder included.
 const OPEN_ENTRY: u32 = 0x0020_0000 | 0x0200_0000;
+/// `DELETE`: the right to remove a file.
+const DELETE: u32 = 0x1_0000;
+/// `FILE_FLAG_DELETE_ON_CLOSE`: the file goes with the last handle of this opening.
+const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+const SHARE_ALL: u32 = 7;
+/// What the name of a pair's socket file starts with; 16 hexadecimal digits follow.
+const MEETING: &str = "pair-";
+/// The errors for a file that is gone, is being removed, or that another opening shares with nobody.
+const LOST: [i32; 3] = [2, 5, 32];
+/// How many meeting points in a row may be lost before the error is reported.
+const MOST_LOST: u32 = 16;
 /// `FileAttributeTagInfo`.
 const ATTRIBUTE_TAG: i32 = 9;
 
@@ -194,6 +206,79 @@ fn length(bytes: usize) -> i32 {
     i32::try_from(bytes).unwrap_or(i32::MAX)
 }
 
+/// The socket file at which the two ends of one pair meet. Windows removes the file with this value, also when the
+/// process is ended while it has one.
+struct MeetingPoint {
+    path: String,
+    listener: LocalListener,
+    /// The open file that takes the socket file with it. Nothing reads it.
+    _held: File,
+}
+
+impl MeetingPoint {
+    /// Listen in `folder` under the first name of `names` that nothing there has, and hold the file. Between those two
+    /// steps [`clear_meeting_points`] in another process can take the file for one that was left, so a file that is
+    /// gone or busy by then is given up for another name.
+    fn open(folder: &str, mut names: impl FnMut() -> io::Result<String>) -> io::Result<Self> {
+        let mut lost = 0;
+        loop {
+            let path = format!("{folder}\\{}", names()?);
+            let listener = match LocalListener::bind(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                bound => bound?,
+            };
+            match hold(&path, SHARE_ALL) {
+                Ok(held) => {
+                    return Ok(Self {
+                        path,
+                        listener,
+                        _held: held,
+                    });
+                }
+                Err(error) if lost == MOST_LOST || !error.raw_os_error().is_some_and(|code| LOST.contains(&code)) => {
+                    return Err(error);
+                }
+                Err(_) => lost += 1,
+            }
+        }
+    }
+}
+
+/// Open a socket file so that Windows removes it when it is closed, by the process or by the process's end. `share`
+/// says what others may do with it meanwhile.
+fn hold(path: &str, share: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(share)
+        .custom_flags(OPEN_ENTRY | DELETE_ON_CLOSE)
+        .open(path)
+}
+
+/// Remove the meeting points in `folder` that nothing has open: those of processes that were ended after the socket
+/// file was made and before it was held.
+///
+/// A meeting point in use is held with the right to delete it, and Windows then refuses to open it for a caller that
+/// shares it with nobody. So opening it that way both asks whether it is in use and keeps its maker from holding it
+/// from then on. The listener itself does not count as having the file open. What cannot be read or removed stays for
+/// a later call.
+fn clear_meeting_points(folder: &str) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix(MEETING));
+        if number.is_none_or(|number| number.len() != 16 || !number.bytes().all(|digit| digit.is_ascii_hexdigit())) {
+            continue;
+        }
+        if let Some(path) = entry.path().to_str()
+            && is_socket(path, false).unwrap_or(false)
+        {
+            drop(hold(path, 0));
+        }
+    }
+}
+
 /// Where a connection came from. A Unix-domain caller has no address of its own.
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddress;
@@ -207,27 +292,20 @@ impl LocalStream {
     /// which no environment variable names. The file is gone before this returns, and a caller other than this process
     /// is refused.
     pub fn pair() -> io::Result<(Self, Self)> {
-        Self::pair_in(&crate::endpoint_folder()?, || {
+        let folder = crate::endpoint_folder()?;
+        clear_meeting_points(&folder);
+        Self::pair_in(&folder, || {
             let mut fresh = [0; 8];
             crate::windows_ownership::random(&mut fresh)?;
-            Ok(format!("pair-{:016x}", u64::from_ne_bytes(fresh)))
+            Ok(format!("{MEETING}{:016x}", u64::from_ne_bytes(fresh)))
         })
     }
 
-    /// Make two ends that meet in `folder` under the first name of `names` that nothing there has. A process that was
-    /// ended while it made a pair leaves its file, so a name in use says nothing about this pair.
-    fn pair_in(folder: &str, mut names: impl FnMut() -> io::Result<String>) -> io::Result<(Self, Self)> {
-        let (path, listener) = loop {
-            let path = format!("{folder}\\{}", names()?);
-            match LocalListener::bind(&path) {
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
-                bound => break (path, bound?),
-            }
-        };
-        let ends = Self::connect(&path).and_then(|near| Ok((near, listener.accept()?.0)));
-        let removed = std::fs::remove_file(&path);
-        let (near, far) = ends?;
-        removed?;
+    /// Make two ends that meet in `folder` under the first name of `names` that is free there.
+    fn pair_in(folder: &str, names: impl FnMut() -> io::Result<String>) -> io::Result<(Self, Self)> {
+        let point = MeetingPoint::open(folder, names)?;
+        let near = Self::connect(&point.path)?;
+        let (far, _) = point.listener.accept()?;
         if peer_pid(&far)? != i64::from(std::process::id()) {
             return Err(io::Error::other(
                 "another process took this process's private connection",
@@ -558,15 +636,20 @@ impl ProcessProbe {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::process::Command;
+    use std::io::{ErrorKind, Read, Write};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
-    use super::{LocalListener, LocalStream, address, short_endpoint_folder};
+    use super::{
+        LocalListener, LocalStream, MeetingPoint, SHARE_ALL, address, clear_meeting_points, hold, short_endpoint_folder,
+    };
 
     /// What a fallible test returns.
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Names the endpoint folder that [`pairs_with_few_variables`] must find.
+    /// Names the folder that a started process must find or use.
     const FOLDER: &str = "INCAN_TEST_ENDPOINT_FOLDER";
     /// The variable without which Windows starts no socket.
     const SYSTEM: &str = "SystemRoot";
@@ -594,9 +677,7 @@ mod tests {
         drop(LocalListener::bind(&format!("{root}\\left"))?);
         std::fs::write(folder.join("plain"), "kept")?;
         let mut names = ["live", "left", "plain", "free", "unused"].into_iter();
-        let pair = LocalStream::pair_in(root, || {
-            Ok(names.next().ok_or(std::io::ErrorKind::NotFound)?.to_owned())
-        });
+        let pair = LocalStream::pair_in(root, || Ok(names.next().ok_or(ErrorKind::NotFound)?.to_owned()));
         let plain = std::fs::read_to_string(folder.join("plain"))?;
         let left = std::fs::read_dir(&folder)?.count();
         let reached = LocalStream::connect(&format!("{root}\\live")).is_ok();
@@ -605,6 +686,170 @@ mod tests {
         assert_pair(pair?)?;
         assert_eq!(names.next(), Some("unused"));
         assert_eq!((plain.as_str(), left, reached), ("kept", 3, true));
+        Ok(())
+    }
+
+    /// The names in a folder, in order.
+    fn names(folder: &Path) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(folder)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Not a test of its own: a process that is ended while it has a meeting point.
+    #[test]
+    #[ignore = "a process that another test starts"]
+    fn waits_at_a_meeting_point() -> TestResult {
+        let Ok(folder) = std::env::var(FOLDER) else {
+            return Ok(());
+        };
+        let _point = MeetingPoint::open(&folder, || Ok("pair-0000000000000001".to_owned()))?;
+        std::fs::write(Path::new(&folder).join("ready"), "")?;
+        std::io::stdin().read_line(&mut String::new())?;
+        Ok(())
+    }
+
+    /// A process that is ended at its meeting point leaves no file.
+    #[test]
+    fn an_ended_process_leaves_no_meeting_point() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-ended-pair-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "windows_sockets::tests::waits_at_a_meeting_point",
+            ])
+            .env(FOLDER, &folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let started = Instant::now();
+        while !folder.join("ready").exists() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = names(&folder)?;
+        child.kill()?;
+        child.wait()?;
+        let after = names(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!(before, ["pair-0000000000000001", "ready"]);
+        assert_eq!(after, ["ready"]);
+        Ok(())
+    }
+
+    /// Only a meeting point that nothing has open is cleared: not one in use, a plain file, or a socket of another
+    /// name.
+    #[test]
+    fn only_a_left_meeting_point_is_cleared() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-cleared-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        for name in ["pair-00000000000000aa", "pair-short", "0123-w.sock"] {
+            drop(LocalListener::bind(&format!("{root}\\{name}"))?);
+        }
+        std::fs::write(folder.join("pair-00000000000000bb"), "kept")?;
+        let point = MeetingPoint::open(root, || Ok("pair-00000000000000cc".to_owned()))?;
+        clear_meeting_points(root);
+        let kept = names(&folder)?;
+        let reached = LocalStream::connect(&point.path).is_ok();
+        drop(point);
+        let after = names(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert!(reached);
+        assert_eq!(
+            kept,
+            [
+                "0123-w.sock",
+                "pair-00000000000000bb",
+                "pair-00000000000000cc",
+                "pair-short"
+            ]
+        );
+        assert_eq!(after, ["0123-w.sock", "pair-00000000000000bb", "pair-short"]);
+        Ok(())
+    }
+
+    /// A file that is being cleared cannot be held, and makers that clear while others make their pairs do not disturb
+    /// each other.
+    #[test]
+    fn makers_that_clear_do_not_disturb_each_other() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-lost-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        let path = format!("{root}\\s");
+        let listener = LocalListener::bind(&path)?;
+        let cleared = hold(&path, 0)?;
+        let busy = hold(&path, SHARE_ALL).err().and_then(|error| error.raw_os_error());
+        drop(cleared);
+        let gone = hold(&path, SHARE_ALL).err().and_then(|error| error.raw_os_error());
+        drop(listener);
+
+        // Makers that all clear the folder while the others make their pairs.
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let makers: Vec<_> = (0..6_u64)
+                .map(|maker| {
+                    scope.spawn(move || {
+                        for count in 0..100_u64 {
+                            clear_meeting_points(root);
+                            let mut number = maker << 32 | count << 8;
+                            LocalStream::pair_in(root, || {
+                                number += 1;
+                                Ok(format!("pair-{number:016x}"))
+                            })?;
+                        }
+                        Ok::<_, std::io::Error>(())
+                    })
+                })
+                .collect();
+            makers.into_iter().map(std::thread::ScopedJoinHandle::join).collect()
+        });
+        clear_meeting_points(root);
+        let left = names(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!((busy, gone), (Some(32), Some(2)));
+        for result in results {
+            result.map_err(|_| "a maker panicked")??;
+        }
+        assert!(left.is_empty(), "{left:?}");
+        Ok(())
+    }
+
+    /// A maker whose file is cleared after it is made and before it is held goes on with another name.
+    #[test]
+    fn a_cleared_file_is_given_up_for_another_name() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-given-up-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        let wanted = format!("{root}\\wanted");
+        let ended = AtomicBool::new(false);
+        let given_up = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !ended.load(Ordering::Relaxed) {
+                        drop(hold(&wanted, 0));
+                    }
+                });
+            }
+            let started = Instant::now();
+            let mut given_up = Ok(false);
+            while matches!(given_up, Ok(false)) && started.elapsed() < Duration::from_secs(20) {
+                // The name is free here, and only this thread takes it, so a second name means that the file was lost.
+                if Path::new(&wanted).symlink_metadata().is_ok() {
+                    continue;
+                }
+                let mut names = ["wanted", "other"].into_iter();
+                given_up = LocalStream::pair_in(root, || Ok(names.next().ok_or(ErrorKind::NotFound)?.to_owned()))
+                    .map(|_| names.next().is_none());
+            }
+            ended.store(true, Ordering::Relaxed);
+            given_up
+        });
+        std::fs::remove_dir_all(&folder)?;
+        assert!(given_up?, "no file was cleared at that moment");
         Ok(())
     }
 
