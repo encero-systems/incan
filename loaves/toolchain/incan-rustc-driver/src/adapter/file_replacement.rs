@@ -88,7 +88,7 @@ pub(crate) fn rename_staged(from: &Path, to: &Path) -> io::Result<()> {
 /// Take `step`, and on Windows take it again while another process's open file refuses it, for up to
 /// [`RENAME_PATIENCE`]. Windows refuses with one of two errors: access denied when a file to be replaced, or one in a
 /// folder to be renamed, is open or running, and a sharing violation when the renamed file itself is open.
-fn while_held(mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+pub(super) fn while_held(mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     /// `ERROR_SHARING_VIOLATION`, which has no error kind of its own.
     const SHARING_VIOLATION: i32 = 32;
 
