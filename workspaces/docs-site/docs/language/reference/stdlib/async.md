@@ -356,11 +356,11 @@ from std.async.sync import SemaphoreAcquireError
 
 ### Length of a wait
 
-A `sleep` never ends early, and a deadline never expires early. How much later either one ends depends on the host's clock.
+A `sleep` never ends early, and a deadline never expires early. How much later either one ends depends on the host's clock. A wait of zero or less lets other tasks run and does not last. To measure how long something took, compare two readings of a clock instead of adding up the waits that were asked for.
 
 | Host | Contract |
 | --- | --- |
-| Windows | A wait usually ends 5 to 15 milliseconds late and can end up to about 30 milliseconds late. `sleep(0)` and `sleep_ms(1)` both take about 15 milliseconds. |
+| Windows | A wait of at most 100 milliseconds usually ends within about 1 millisecond of its time. A longer one ends at a tick of the system's clock, usually 5 to 15 and at most about 30 milliseconds late. |
 | Linux, macOS | A wait usually ends within about 1 millisecond of its time. <!-- not run: Linux, macOS --> |
 
 ## `std.async` re-exports
