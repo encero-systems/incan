@@ -124,7 +124,7 @@ pub fn format_parsed_source_with_config(
     config: FormatConfig,
 ) -> Result<String, FormatError> {
     let formatter = Formatter::new(config).with_source(source);
-    let formatted = reattach_comments(source, &formatter.format(ast));
+    let formatted = SourceLayout::of(source).apply(&reattach_comments(source, &formatter.format(ast)));
 
     // Safety guard: never allow the formatter to silently drop comments.
     let source_comments = count_line_comments(source);
@@ -137,6 +137,49 @@ pub fn format_parsed_source_with_config(
     }
 
     Ok(formatted)
+}
+
+/// What a formatted file keeps of its source's layout: its line breaks, as its first line break spells them (CRLF or
+/// LF), and a byte-order mark at its start.
+#[derive(Debug, Clone, Copy)]
+struct SourceLayout {
+    /// The source's first line break is CRLF.
+    crlf: bool,
+    /// The source starts with a UTF-8 byte-order mark.
+    mark: bool,
+}
+
+impl SourceLayout {
+    /// The layout of `source`. A source without a line break is written with LF.
+    fn of(source: &str) -> Self {
+        Self {
+            crlf: source
+                .find('\n')
+                .is_some_and(|line_break| source[..line_break].ends_with('\r')),
+            mark: source.starts_with('\u{FEFF}'),
+        }
+    }
+
+    /// Spell every line break of `formatted` as this layout does, whatever text the formatter copied from the source,
+    /// and start it with the source's byte-order mark.
+    fn apply(self, formatted: &str) -> String {
+        let body = formatted.strip_prefix('\u{FEFF}').unwrap_or(formatted);
+        let ending = if self.crlf { "\r\n" } else { "\n" };
+        let mut written = String::with_capacity(body.len() + body.len() / 32 + 3);
+        if self.mark {
+            written.push('\u{FEFF}');
+        }
+        for line in body.split_inclusive('\n') {
+            match line.strip_suffix('\n') {
+                Some(text) => {
+                    written.push_str(text.strip_suffix('\r').unwrap_or(text));
+                    written.push_str(ending);
+                }
+                None => written.push_str(line),
+            }
+        }
+        written
+    }
 }
 
 /// Check if source code is already formatted.

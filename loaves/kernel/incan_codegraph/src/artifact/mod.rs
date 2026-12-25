@@ -37,6 +37,17 @@ pub enum GraphArtifactError {
     /// The graph's source root names a file Windows cannot address without the verbatim prefix.
     #[error("cannot use the graph's source root: {0}")]
     Root(io::Error),
+    /// A source shares no ancestor with the graph's source root, as on another Windows drive, so it has no relative
+    /// form a portable graph can store.
+    #[error(
+        "source {path} has no path relative to the graph's source root {root}; move it under a folder the root shares"
+    )]
+    Unrelated {
+        /// The source's path as the record names it.
+        path: String,
+        /// The graph's source root.
+        root: String,
+    },
     /// The artifact's origins row, column envelope or a record violates the versioned layout.
     #[error("malformed graph artifact: {0}")]
     Malformed(String),
@@ -115,7 +126,7 @@ impl GraphEncoder {
     /// Add the next record in export order; the first must be the header.
     pub fn push(&mut self, record: &CodegraphRecord) -> Result<(), GraphArtifactError> {
         let mut wire = serde_json::to_value(record)?;
-        paths::portable(&mut wire, &self.root, &self.ids);
+        paths::portable(&mut wire, &self.root, &self.ids)?;
         let owner = match record {
             CodegraphRecord::Registry(registry) => registry.owner_types.as_ref(),
             _ => None,

@@ -438,7 +438,10 @@ pub(super) fn resolve_first_source_candidate(
             let logical_segments = rooted_segments
                 .or_else(|| logical_module_segments_from_file(base, &file_path))
                 .unwrap_or_else(|| candidate.clone());
-            return Some(SourceModuleRef::new(file_path, logical_segments, in_source_root));
+            return Some(
+                SourceModuleRef::new(file_path, logical_segments, in_source_root)
+                    .and_then(|module| named_as_on_disk(base, module)),
+            );
         }
     }
     None
@@ -507,6 +510,37 @@ pub fn logical_source_path_candidates(
         vec![relative, segments]
     } else {
         vec![relative]
+    }
+}
+
+/// Refuse a module file that an import reached through a file system that ignores case, under a name that differs
+/// from the file's own name only in case: `import helper` finding `Helper.incn`. Such an import finds no file on a
+/// host whose file names are case-sensitive. The names below `base` that the import spelled are compared with the
+/// same number of trailing names of the module's physical path, which spells each name as the file system stores it.
+/// Names that differ in more than case are a link to another name and are not compared.
+fn named_as_on_disk(base: &Path, module: SourceModuleRef) -> std::io::Result<SourceModuleRef> {
+    let Ok(spelled) = module.file_path.strip_prefix(base) else {
+        return Ok(module);
+    };
+    let spelled: Vec<_> = spelled.components().map(|part| part.as_os_str()).collect();
+    let stored: Vec<_> = module.physical_path.components().map(|part| part.as_os_str()).collect();
+    let Some(stored) = stored.len().checked_sub(spelled.len()).map(|start| &stored[start..]) else {
+        return Ok(module);
+    };
+    let other_case = spelled.iter().zip(stored).find(|(spelled, stored)| {
+        **spelled != **stored && spelled.to_string_lossy().to_lowercase() == stored.to_string_lossy().to_lowercase()
+    });
+    match other_case {
+        Some((spelled, stored)) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the import names `{}` as `{}`, which differs in case: on a host whose file names are case-sensitive \
+                 it finds no file; spell the import as the file is named, or rename the file",
+                stored.to_string_lossy(),
+                spelled.to_string_lossy()
+            ),
+        )),
+        None => Ok(module),
     }
 }
 

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use crate::diagnostics::module_file_name;
 use crate::error::{CliError, CliResult};
 use crate::session::CompilationAnalysis;
 use crate::unit::UnitDescription;
@@ -420,9 +421,7 @@ impl PublicationFacts {
             .map_err(|errors| {
                 let rendered = errors
                     .iter()
-                    .map(|error| {
-                        diagnostics::format_error(entry.file_path.to_string_lossy().as_ref(), &entry.source, error)
-                    })
+                    .map(|error| diagnostics::format_error(&module_file_name(entry), &entry.source, error))
                     .collect::<String>();
                 CliError::failure(rendered.trim_end())
             })?;
@@ -936,11 +935,7 @@ fn rendered_docstring_errors(
                 .iter()
                 .find(|module| module.path_segments == diagnostic.module_path)
             {
-                Some(module) => diagnostics::format_error(
-                    module.file_path.to_string_lossy().as_ref(),
-                    &module.source,
-                    &diagnostic.error,
-                ),
+                Some(module) => diagnostics::format_error(&module_file_name(module), &module.source, &diagnostic.error),
                 None => format!("{}\n", diagnostic.error.message),
             }
         })

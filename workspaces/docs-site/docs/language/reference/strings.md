@@ -42,7 +42,7 @@ def frozen(value: str) -> FrozenStr:
 | Literal | Value |
 | --- | --- |
 | `"text"`, `'text'` | A `str`; the quote style does not change the value. The literal ends on its line. |
-| `"""text"""`, `'''text'''` | A `str` that may span lines; line breaks inside the quotes are part of the value. |
+| `"""text"""`, `'''text'''` | A `str` that may span lines; line breaks inside the quotes are part of the value, each as one `\n`, also in a file with CRLF line breaks. |
 | `f"…{expr}…"`, `f'…{expr}…'` | An f-string: a `str` with each `{expr}` replaced by the formatted value of `expr` (see [F-strings](#f-strings)). `{{` and `}}` are a literal `{` and `}`. The literal ends on its line. |
 | `b"…"`, `b'…'` | A `bytes` literal of ASCII characters and the escapes below. The literal ends on its line. |
 

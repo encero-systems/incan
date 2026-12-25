@@ -19,7 +19,7 @@ use crate::unit::UnitCapabilityRequirement;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedCapability {
     /// The capability's name, in the vocabulary packages declare (`apple-clang`, `clang`, `android-ndk`, `macosx`,
-    /// `iphoneos`, `iphonesimulator`, `android`).
+    /// `iphoneos`, `iphonesimulator`, `android`, `windows`).
     pub capability: String,
     /// Its version, as the tool reports it.
     pub version: String,
@@ -72,6 +72,37 @@ pub fn selected_android_platform(executable: &Path) -> Option<SelectedCapability
     Some(SelectedCapability {
         capability: "android".to_string(),
         version: max.to_string(),
+    })
+}
+
+/// The Windows SDK a Clang compiles `target` against: the version of the `Windows Kits\10\Include` folder its
+/// driver puts on the include path, read from the commands it would run (`-###`), never from a search of the host.
+pub fn selected_windows_sdk(executable: &Path, target: &str) -> Option<SelectedCapability> {
+    let output = Command::new(executable)
+        .args(["-###", "-target", target, "-x", "c", "-fsyntax-only", "-"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    windows_sdk_in(&String::from_utf8_lossy(&output.stderr))
+}
+
+/// The `windows` SDK capability named by a Clang driver's command text: the version folder after the first
+/// `Windows Kits\10\Include`, whatever the text's case, separators and escaping. A developer prompt's `INCLUDE`,
+/// which Clang uses when it is set, spells that folder `10\include` and `10\\include`.
+fn windows_sdk_in(commands: &str) -> Option<SelectedCapability> {
+    let spelled = commands.to_ascii_lowercase().replace('\\', "/");
+    let names: Vec<&str> = spelled.split('/').filter(|name| !name.is_empty()).collect();
+    let folder = names
+        .windows(4)
+        .find(|names| names[0].ends_with("windows kits") && names[1] == "10" && names[2] == "include")?;
+    let version = folder[3].split(['"', ' ']).next()?;
+    (!version.is_empty()
+        && version
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.'))
+    .then(|| SelectedCapability {
+        capability: "windows".to_string(),
+        version: version.to_string(),
     })
 }
 
@@ -194,5 +225,27 @@ mod tests {
         assert!(none.is_err_and(|message| message.ends_with("none is selected")));
         let sdk = selected("macosx", "27.2");
         assert!(require("t", "SDK", &requirement("macosx", ">=26"), Some(&sdk), "").is_ok());
+    }
+
+    /// A Clang driver's command text names the Windows SDK by its include folder, in either escaping.
+    #[test]
+    fn the_windows_sdk_is_read_from_the_driver_commands() {
+        let escaped = r#""-internal-isystem" "C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.22621.0\\ucrt""#;
+        let plain = r"-internal-isystem C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um";
+        assert_eq!(
+            super::windows_sdk_in(escaped),
+            Some(selected("windows", "10.0.22621.0"))
+        );
+        assert_eq!(super::windows_sdk_in(plain), Some(selected("windows", "10.0.26100.0")));
+        // The two spellings a Visual Studio developer prompt puts in `INCLUDE`, plain and escaped.
+        for prompt in [
+            r#""C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt""#,
+            r#""C:\Program Files (x86)\Windows Kits\10\\include\10.0.26100.0\\um""#,
+            r#""C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\um""#,
+        ] {
+            let found = super::windows_sdk_in(prompt);
+            assert_eq!(found, Some(selected("windows", "10.0.26100.0")), "{prompt}");
+        }
+        assert_eq!(super::windows_sdk_in("-internal-isystem /usr/include"), None);
     }
 }
