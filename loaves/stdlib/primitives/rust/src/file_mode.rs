@@ -79,6 +79,30 @@ mod tests {
         Ok(())
     }
 
+    /// Through a link the folder it leads to takes the bit.
+    #[test]
+    fn a_link_passes_the_mode_on() -> TestResult {
+        let directory = tempdir()?;
+        let (folder, link) = (directory.path().join("folder"), directory.path().join("link"));
+        fs::create_dir(&folder)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &link)?;
+        #[cfg(windows)]
+        crate::links::create_junction(&folder, &link)?;
+        set_file_mode(&link, 0o555)?;
+        assert!(fs::metadata(&folder)?.permissions().readonly());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+
+            // `FILE_ATTRIBUTE_READONLY`, on the link itself.
+            assert_eq!(fs::symlink_metadata(&link)?.file_attributes() & 1, 0);
+        }
+        set_file_mode(&link, 0o755)?;
+        assert!(!fs::metadata(&folder)?.permissions().readonly());
+        Ok(())
+    }
+
     /// On Unix the whole mode is set; a missing path is not found on any host.
     #[test]
     fn the_mode_is_exact_and_a_missing_path_is_reported() -> TestResult {
