@@ -9,7 +9,8 @@ use std::fs::File;
 use std::io;
 
 pub use incan_std_primitives::ownership::{
-    create_private, only_owner_opens, only_owner_reaches, path_owner, refuse_writes, restrict_to_owner,
+    EntryStatus, create_private, entry_status, only_owner_opens, only_owner_reaches, path_owner, refuse_writes,
+    restrict_to_owner,
 };
 
 use crate::LocalStream;
@@ -19,6 +20,12 @@ use crate::windows_ownership as host;
 /// The user of the process at the other end of a connection, as the system reports it.
 pub fn peer_owner(stream: &LocalStream) -> io::Result<String> {
     host::peer_owner(stream)
+}
+
+/// The user this process runs as, read as a peer's owner is: the effective user id on Unix, the token's user on
+/// Windows, which is the account itself even when the process runs elevated.
+pub fn own_owner() -> io::Result<String> {
+    host::own_owner()
 }
 
 /// The system's source of random bytes, opened once so that a later read takes no descriptor.
@@ -58,6 +65,12 @@ mod host {
 
     use crate::LocalStream;
 
+    /// This process's effective user id.
+    pub(super) fn own_owner() -> io::Result<String> {
+        // SAFETY: the call takes nothing and cannot fail.
+        Ok(unsafe { libc::geteuid() }.to_string())
+    }
+
     /// The effective user id the kernel recorded for the peer.
     pub(super) fn peer_owner(stream: &LocalStream) -> io::Result<String> {
         crate::process_boundary::peer_uid(stream).map(|user| user.to_string())
@@ -66,7 +79,9 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntropySource, only_owner_reaches, path_owner, peer_owner, restrict_to_owner};
+    use super::{
+        EntropySource, entry_status, only_owner_reaches, own_owner, path_owner, peer_owner, restrict_to_owner,
+    };
     use crate::{LocalListener, LocalStream};
 
     /// A connection's peer and a file this process made have the same owner: this process's user.
@@ -158,6 +173,75 @@ mod tests {
         }
         assert_ne!(read[0], read[1]);
         assert_ne!(read[0], [0; 16]);
+        Ok(())
+    }
+
+    /// A socket's entry gives its identity and its owner in one observation. A link put in its place is seen as a
+    /// link, and the owner read is the link's own, never its target's: the target here is a folder another user owns.
+    #[test]
+    fn an_entry_is_observed_with_its_owner_and_a_link_is_never_followed() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let result = entry_cases(&folder);
+        std::fs::remove_dir_all(&folder)?;
+        result
+    }
+
+    /// The assertions of the test above, over a folder it removes afterwards.
+    fn entry_cases(folder: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let text = |path: &std::path::Path| path.to_str().map(str::to_owned).ok_or("not Unicode");
+        let own = path_owner(&text(folder)?)?;
+        let socket = folder.join("s");
+        let _listener = LocalListener::bind(text(&socket)?.as_str())?;
+        let entry = entry_status(&text(&socket)?)?;
+        assert!(!entry.status.link, "a socket file reads as a link");
+        assert_eq!(entry.owner, own);
+        let followed_not = incan_std_primitives::file_status::FileStatus::of_path(&socket, false)?;
+        assert!(entry.status.same_file(&followed_not));
+        // Windows refuses to open a socket file and to follow it; its status is then the file's own.
+        let followed = incan_std_primitives::file_status::FileStatus::of_path(&socket, true)?;
+        assert!(followed.same_file(&followed_not) && !followed.link);
+        // A folder of another user: root's on Unix, the system's on Windows.
+        let foreign = if cfg!(windows) {
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned())
+        } else {
+            "/".to_owned()
+        };
+        let foreign_owner = path_owner(&foreign)?;
+        let link = folder.join("l");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign, &link)?;
+        // A junction needs no privilege, which a symbolic link does on Windows.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&foreign)
+                .stdout(std::process::Stdio::null())
+                .status()?
+                .success()
+        );
+        let linked = entry_status(&text(&link)?)?;
+        assert!(linked.status.link, "a link was followed");
+        assert_eq!(linked.owner, own, "the link's owner is the user who made it");
+        if foreign_owner != own {
+            assert_ne!(linked.owner, foreign_owner, "the target's owner was read");
+        }
+        assert!(entry_status(&text(&folder.join("missing"))?).is_err());
+        Ok(())
+    }
+
+    /// This process and the peers it connects to itself have one owner, which also owns what it creates.
+    #[test]
+    fn this_process_owns_what_it_connects_and_creates() -> Result<(), Box<dyn std::error::Error>> {
+        let (near, _far) = LocalStream::pair()?;
+        assert_eq!(own_owner()?, peer_owner(&near)?);
+        let path = std::env::temp_dir().join(format!("incan-own-{}", std::process::id()));
+        std::fs::write(&path, "")?;
+        let owner = path_owner(path.to_str().ok_or("the temporary folder is not Unicode")?);
+        std::fs::remove_file(&path)?;
+        assert_eq!(owner?, own_owner()?);
         Ok(())
     }
 }

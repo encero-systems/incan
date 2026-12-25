@@ -1,9 +1,14 @@
 """Engine wire frames and message bodies keep their exact layouts and fail closed on malformed input."""
 
-from pub::incan_platform.ipc import dial, listen
+from pub::incan_platform.ipc import Connection, LocalStream, Owner, dial, listen
+from pub::incan_platform.entropy import open_entropy
+from rust::std::time import Instant
 from engine_channel import Channel, SendOutcome
 from engine_environment import decode_entries, encode_entries
+from engine_endpoint import endpoint, handshake
+from engine_service import greet
 from engine_messages import (
+    GREETING_SCHEMA,
     BindingOutcome,
     CompletionStatus,
     Resolution,
@@ -31,7 +36,8 @@ from engine_messages import (
     EnvironmentRequest,
 )
 from engine_wire import ENVIRONMENT_PAGE_BYTES, Header, Refusal, RefusalKind
-from engine_wire import zero_id, decode_header, encode_header, joined, scalar
+from engine_wire import zero_id, decode_header, encode_header, joined, scalar, text
+from engine_state import Identity, ServiceState
 from engine_settlement import Settlement
 from request_environment import EnvironmentEntry
 from engine_socket_fixtures import socket_directory
@@ -64,6 +70,54 @@ pub def test_header_round_trip_and_malformed_frames() -> Result[None, str]:
     assert kind(decode_header(joined([raw[:56], scalar(65537, 4), raw[60:]]))) == Some(RefusalKind.Oversized)
     assert kind(decode_header(joined([raw[:60], scalar(1, 4)]))) == Some(RefusalKind.Reserved)
     assert kind(decode_header(joined([raw[:14], scalar(2, 2), raw[16:]]))) == Some(RefusalKind.Flags)
+    return Ok(None)
+
+
+pub def test_greetings_of_another_body_schema_are_refused_in_both_directions() -> Result[None, str]:
+    """
+    Hello and Welcome name the peer's owner as text under body schema 2. A schema 1 body, with a 32-bit user id, is
+    refused as a version mismatch, and this tree's bodies state schema 2, which an engine or client of schema 1 refuses
+    the same way. Two Ovens never meet over one store anyway: their endpoints differ by service generation.
+    """
+    # 1. An older peer's greeting reaches this tree: refused by its version, before any field is read.
+    for tag in [1, 2]:
+        older = joined(
+            [
+                scalar(1, 2),
+                text("store").map_err(detail)?,
+                text("profile").map_err(detail)?,
+                text("service").map_err(detail)?,
+                text("compiler").map_err(detail)?,
+                scalar(501, 4),
+                scalar(8, 4),
+                scalar(65536, 4),
+            ],
+        )
+        match Message.decode(tag, older):
+            Ok(_) =>
+                assert false, "a schema 1 greeting was admitted"
+            Err(refusal) =>
+                assert refusal.kind == RefusalKind.Version
+                assert f"body schema 1; this side reads body schema {GREETING_SCHEMA}" in refusal.detail, refusal.detail
+    # 2. This tree's greeting reaches an older peer, which takes only schema 1 for tags 1 and 2.
+    identity = Identity(
+        store_id="store",
+        profile="profile",
+        service_generation="service",
+        compiler_generation="compiler",
+        owner=Owner("501"),
+    )
+    hello_tag, hello = Message.Hello(identity.hello()).encode().map_err(detail)?
+    assert hello_tag == 1
+    assert GREETING_SCHEMA != 1
+    assert hello[:2] == scalar(GREETING_SCHEMA, 2)
+    # 3. Another Oven over the same store has its own endpoint, so the two never exchange a greeting.
+    scratch = scratch_directory()?
+    mut other = identity.clone()
+    other.service_generation = "other service"
+    here = endpoint(scratch.path(), identity).map_err(detail)?
+    there = endpoint(scratch.path(), other).map_err(detail)?
+    assert here.socket != there.socket and here.lock != there.lock
     return Ok(None)
 
 
@@ -159,7 +213,7 @@ def check_bodies() -> Result[None, str]:
                 profile="descriptor",
                 service_generation="descriptor",
                 compiler_generation="descriptor",
-                peer_uid=1u32,
+                peer_owner=Owner("1"),
                 credits=1,
                 payload_limit=1,
             ),
@@ -170,7 +224,7 @@ def check_bodies() -> Result[None, str]:
                 profile="descriptor",
                 service_generation="descriptor",
                 compiler_generation="descriptor",
-                peer_uid=1u32,
+                peer_owner=Owner("1"),
                 credits=1,
                 payload_limit=1,
             ),
@@ -303,3 +357,109 @@ pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, 
         Err(refusal) =>
             assert refusal.kind == RefusalKind.Schema, refusal.detail
     return Ok(None)
+
+
+pub def test_an_engine_answers_a_hello_of_another_body_schema_with_a_refusal_naming_both() -> Result[None, str]:
+    """
+    A caller whose Hello has another body schema reads a version refusal that names both schemas, never a closed
+    stream: the refusal body keeps schema 1 under every greeting schema.
+    """
+    caller_side, engine_side = LocalStream.pair().map_err((error) => str(error))?
+    mut caller = Connection.from_stream(caller_side)?
+    caller.wait_at_most(5)
+    owner = caller.peer()?.owner
+    older = joined([scalar(1, 2), text("store").map_err(detail)?])
+    caller.write_part(encode_header(Header(tag=1, length=len(older))).map_err(detail)?, "older Hello header")?
+    caller.write_part(older, "older Hello body")?
+    state = ServiceState(identity=wire_identity(owner), last_active=0)
+    mut sessions = open_entropy()?
+    match greet(Channel(transport=Connection.from_stream(engine_side)?), state, sessions):
+        Ok(_) => return Err("an engine greeted a Hello of another body schema")
+        Err(refusal) => assert refusal.kind == RefusalKind.Version, refusal.detail
+    mut reading = Channel(transport=caller)
+    answer = reading.receive().map_err(detail)?
+    match answer.message:
+        Message.Refused(refused) =>
+            assert refused.code == 2 and refused.command == "Hello"
+            assert f"body schema 1; this side reads body schema {GREETING_SCHEMA}" in refused.detail, refused.detail
+        _ => return Err("the engine answered another body schema with something else than a refusal")
+    return Ok(None)
+
+
+pub def test_an_engine_closes_on_a_peer_of_another_user_before_reading_anything() -> Result[None, str]:
+    """
+    A peer the engine does not admit is closed before its Hello is read: it is sent no refusal, so it learns no schema
+    numbers, and its unread input is not read out, so the service loop is not held for the finishing bound.
+    """
+    caller_side, engine_side = LocalStream.pair().map_err((error) => str(error))?
+    mut caller = Connection.from_stream(caller_side)?
+    caller.wait_at_most(5)
+    owner = caller.peer()?.owner
+    older = joined([scalar(1, 2), text("store").map_err(detail)?])
+    caller.write_part(encode_header(Header(tag=1, length=len(older))).map_err(detail)?, "older Hello header")?
+    caller.write_part(older, "older Hello body")?
+    caller.write_part([120u8 for _index in range(4096)], "more input")?
+    # The engine serves another user: this caller is not admitted.
+    state = ServiceState(identity=wire_identity(Owner(f"{owner.0}-other")), last_active=0)
+    mut sessions = open_entropy()?
+    started = Instant.now()
+    match greet(Channel(transport=Connection.from_stream(engine_side)?), state, sessions):
+        Ok(_) => return Err("an engine greeted a peer of another user")
+        Err(refusal) => assert refusal.kind == RefusalKind.Identity, refusal.detail
+    assert started.elapsed().as_millis() < 500, "the engine read out a peer it does not admit"
+    assert caller.read_part(1, 1).is_err(), "a peer the engine does not admit was sent something"
+    return Ok(None)
+
+
+pub def test_a_caller_answers_a_welcome_of_another_body_schema_and_reports_both() -> Result[None, str]:
+    """
+    A Welcome of another body schema fails the caller's handshake by version, naming both schemas, and the engine
+    reads the same refusal back. An engine's version refusal reaches the caller as a version refusal too.
+    """
+    # 1. A Welcome of body schema 1 reaches this tree's caller.
+    caller_side, engine_side = LocalStream.pair().map_err((error) => str(error))?
+    mut engine = Connection.from_stream(engine_side)?
+    engine.wait_at_most(5)
+    owner = engine.peer()?.owner
+    session = joined([scalar(7, 8), scalar(9, 8)])
+    older = joined([scalar(1, 2), text("store").map_err(detail)?])
+    header = encode_header(Header(tag=2, session=session, length=len(older))).map_err(detail)?
+    engine.write_part(header, "older Welcome header")?
+    engine.write_part(older, "older Welcome body")?
+    match handshake(Channel(transport=Connection.from_stream(caller_side)?), wire_identity(owner)):
+        Ok(_) => return Err("a caller took a Welcome of another body schema")
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.Version
+            assert f"body schema 1; this side reads body schema {GREETING_SCHEMA}" in refusal.detail, refusal.detail
+    mut reading = Channel(transport=engine)
+    hello = reading.receive().map_err(detail)?
+    assert hello.header.tag == 1
+    reading.session = session
+    answer = reading.receive().map_err(detail)?
+    match answer.message:
+        Message.Refused(refused) =>
+            assert refused.code == 2 and refused.command == "Welcome"
+            assert f"body schema 1; this side reads body schema {GREETING_SCHEMA}" in refused.detail, refused.detail
+        _ => return Err("the caller answered another body schema with something else than a refusal")
+    # 2. An engine's version refusal stays a version refusal for the caller.
+    caller_side, engine_side = LocalStream.pair().map_err((error) => str(error))?
+    mut refusing = Channel(transport=Connection.from_stream(engine_side)?)
+    reason = "engine message 1 has body schema 3; this side reads body schema 2"
+    _ = refusing.send(zero_id(), Message.Refused(Refused(code=2, command="Hello", detail=reason))).map_err(detail)?
+    match handshake(Channel(transport=Connection.from_stream(caller_side)?), wire_identity(owner)):
+        Ok(_) => return Err("a caller took a refusal for a Welcome")
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.Version
+            assert refusal.detail == reason
+    return Ok(None)
+
+
+def wire_identity(owner: Owner) -> Identity:
+    """The identity of one engine and its caller, run by `owner`."""
+    return Identity(
+        store_id="store",
+        profile="profile",
+        service_generation="service",
+        compiler_generation="compiler",
+        owner=owner,
+    )

@@ -35,7 +35,7 @@ from native_jobs import withhold_request_jobs
 from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from pub::incan_platform.probes import process_tree_usage
 from pub::incan_platform.trace import Operation
 from pub::incan_worker_host import FOOTPRINT_SETTING, footprint_ceiling
@@ -737,7 +737,7 @@ def start_exchange(parent: Path) -> Result[tuple[TemporaryDirectory, Option[File
     store = bakery()?
     if parent.0 != staging_root(store).0:
         return Ok((io_result(TemporaryDirectory.try_new_with(f".{EXCHANGE_MARK}", "", Some(parent)))?, None))
-    identity = hexlify(sha256.digest(session_id()?))
+    identity = hexlify(sha256.digest(fresh_identity()?))
     owner = claim_file(store, identity)
     make_directory(owner.parent())?
     guard = io_result(owner.lock_exclusive())?

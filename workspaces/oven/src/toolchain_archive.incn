@@ -1,5 +1,6 @@
 """Pack the installed toolchain's named closure, rewriting paths at the archive boundary."""
 
+from pub::incan_platform.ipc import make_own_folder
 from pub::incan_platform.store import sync_durable
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from pub::incan_platform.trace import Operation
@@ -1086,7 +1087,8 @@ pub def install_toolchain(archive: Path) -> Result[None, str]:
         None => println(f"installing {archive.0} unverified: this incan is a local build and carries no release signer")
     # 2. Validate local Rust before creating the claim or allocating an installation.
     rust_root = local_sysroot()?
-    make_directory(carrier)?
+    # The home is this user's own from its creation, also when every process of the machine is elevated.
+    make_own_folder(carrier.0, "home")?
     held = io_result(carrier.joinpath(".toolchain-install.lock").lock_exclusive())?
     # 3. Only this writer can prepare and retire generations while it holds the claim.
     selection = install_switch(carrier, active)?

@@ -26,14 +26,20 @@ def test_a_resident_is_shared_through_the_store_or_home_it_names() -> Result[Non
     places = ["/stores/builder", "/homes/verify"]
     engine = "/homes/verify/bin/incan --internal-engine /stores/builder id profile service compiler 60"
     settlement = "/homes/verify/bin/incan --internal-engine-settlement /homes/verify/bakery producer records g"
-    worker = "/homes/verify/bin/incan-rustc-driver --resident /run/c.sock g /run/c.ready /homes/verify/owners"
+    # A worker names its socket, its generation, its readiness socket and its directory, as Oven starts it.
+    worker = "/homes/verify/bin/incan-rustc-driver --resident /run/idc0123 g /run/idr4567 /homes/verify/owners"
     console = "/stores/builder/engine/console"
-    snapshot = f"/homes/verify/bin/incan-rustc-driver --resident /run/s.sock g /run/s.ready {console}"
+    snapshot = f"/homes/verify/bin/incan-rustc-driver --resident /run/idc0123 g /run/idr4567 {console}"
     snapshot_worker = f"{snapshot} {console}/snapshot-authorities/identity"
+    spaced = "/homes/verify/bin/incan-rustc-driver --resident /my run/idc0123 g /my run/idr4567 /homes/verify/owners"
     assert shared_resident(engine, places)
     assert shared_resident(settlement, places)
     assert shared_resident(worker, places)
     assert shared_resident(snapshot_worker, places)
+    assert shared_resident(spaced, places)
+    # Sockets of two directories, or of two lengths, are not one worker's pair.
+    assert not shared_resident(worker.replace("/run/idr4567", "/ran/idr4567"), places)
+    assert not shared_resident(worker.replace("/run/idr4567", "/run/idr45678"), places)
     assert not shared_resident("/homes/verify/bin/incan --internal-engine /tmp/home/bakery id p s c 60", places)
     assert not shared_resident("/homes/verify/bin/incan --internal-engine /stores/builder-2 id p s c 60", places)
     assert not shared_resident("/homes/verify/bin/incan build /stores/builder/project", places)

@@ -22,7 +22,7 @@ from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
 from files import discard_file, json_text, open_stream, write
 from git_store import GitStore
 from home import owners_dir
-from pub::incan_worker_host.protocol import SCHEMA, compile_frame, read_completion, read_ready
+from pub::incan_worker_host.protocol import SCHEMA, compile_frame, read_completion, read_ready, ready_acknowledgment
 from pub::incan_worker_host.worker_packets import PREFIX
 from pub::incan_worker_host.record_protocol import (
     RECORD_SCHEMA,
@@ -36,7 +36,17 @@ from core_process import issuing_oven, resident_directory, set_environment, wait
 from exit_status import status_code
 from native_macro_handoff import capture_native_macro_handoff, prepare_detached_native_handoff
 from pub::incan_platform.children import ChildTerminal
-from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
+from resident_endpoints import (
+    READY_SOCKET,
+    WORKER_SOCKET,
+    Endpoint,
+    bindable,
+    prepare_directory,
+    record_socket,
+    resident_socket,
+    socket_prefix,
+    worker_record,
+)
 from decimal_text import digits_only
 from toolchain import Toolchain
 from request_directory import working_directory
@@ -548,9 +558,8 @@ model CompilerPool:
 
     def endpoint(self, slot: int) -> Result[Endpoint, str]:
         """Name this slot's socket, lock, and the readiness endpoint unique to its starting caller."""
-        readiness = fingerprint([self.generation, str(slot), str(id())])?[0:16]
         socket = worker_socket(self.prefix, self.generation, str(slot))?
-        ready = f"{self.prefix}r-{readiness}.ready"
+        ready = resident_socket(self.prefix, READY_SOCKET, [self.generation, str(slot), str(id())])?
         bindable(socket)?
         bindable(ready)?
         return Ok(Endpoint(
@@ -561,8 +570,7 @@ model CompilerPool:
 
 pub def worker_socket(prefix: str, generation: str, slot: str) -> Result[str, str]:
     """Name the listener paired with this generation's existing slot lock."""
-    worker = fingerprint([generation, slot])?[0:16]
-    return Ok(f"{prefix}c-{worker}.sock")
+    return resident_socket(prefix, WORKER_SOCKET, [generation, slot])
 
 
 def attach_worker(endpoint: Endpoint) -> Result[Option[Connection], str]:
@@ -711,20 +719,25 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
         # A ready worker outlives this request and is reaped once it retires (D.9).
         retain_child(child)?
     record(Operation.WorkerReady, toolchain.driver, waiting)
-    discard_file(Path(endpoint.ready[:-len(".ready")] + ".waiting"))
+    discard_file(Path(f"{endpoint.ready}.waiting"))
     discard_file(readiness_failure(endpoint))
     discard_file(Path(endpoint.ready))
     return started
 
 
 def await_ready(mut listener: Listener, mut child: BorrowedMut[Child], endpoint: Endpoint) -> Result[None, str]:
-    """Wait for this child through admission and require its protocol, generation and PID before submitting."""
+    """
+    Wait for this child through admission and require its protocol, generation and PID before submitting. The
+    announcement is then answered, so the worker knows a starter took it: a worker whose announcement nobody took
+    retires instead of serving where no caller will look.
+    """
     while true:
         match listener.poll()?:
             Some(waiting) =>
                 mut connected = waiting.clone()
                 connected.watch_process(int(child.id()), "starting compiler worker")?
                 read_ready(connected.receive()?, endpoint.generation, int(child.id()))?
+                acknowledge_ready(connected)?
                 trace(f"compiler worker: started pid {child.id()}")
                 return Ok(None)
             None => pass
@@ -735,6 +748,11 @@ def await_ready(mut listener: Listener, mut child: BorrowedMut[Child], endpoint:
         sleep(Duration.from_millis(2))
 
 
+pub def acknowledge_ready(connected: Connection) -> Result[None, str]:
+    """Answer a checked readiness announcement; a worker that is not answered does not serve."""
+    return connected.send(ready_acknowledgment()).map_err((error) => f"compiler worker readiness answer: {error}")
+
+
 def readiness_failure(endpoint: Endpoint) -> Path:
     """The private receipt a starting driver writes when it cannot acquire its budget."""
-    return Path(endpoint.ready[:-len(".ready")] + ".failed")
+    return Path(f"{endpoint.ready}.failed")
