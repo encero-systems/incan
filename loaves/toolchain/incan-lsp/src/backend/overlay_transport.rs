@@ -137,7 +137,7 @@ impl Transaction<'_> {
             return Err("the editor overlay session is closed".into());
         }
         let oven = oven()?;
-        let child = Command::new(&oven)
+        let child = without_window(&mut Command::new(&oven))
             .args(["check", "--overlay-serve", "--profile", profile])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -326,6 +326,19 @@ fn read_reply(output: &mut impl BufRead, limit: u64) -> Result<Value, String> {
         return Err("the overlay server stopped before sending a complete answer".into());
     }
     serde_json::from_slice(&line).map_err(|error| format!("overlay server answered no document ({error})"))
+}
+
+/// Keep a program the language server starts from opening a window on Windows. An editor may start the server without a
+/// console, and Windows gives a console program whose starter has none a new console in a visible window. The flag
+/// gives it a console that is not shown, which the programs it starts share. Elsewhere nothing changes.
+pub(super) fn without_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// Locate the Oven installed beside this language server.

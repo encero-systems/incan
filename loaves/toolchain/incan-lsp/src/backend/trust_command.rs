@@ -1,5 +1,6 @@
 //! Editor-mediated compile-time trust actions backed by Oven's user-configuration command.
 
+use super::overlay_transport::without_window;
 use super::{
     ADD_TRUST_COMMAND, CodeAction, CodeActionKind, CodeActionOrCommand, Command, Diagnostic, HashMap,
     IncanLanguageServer, MessageActionItem, MessageType, NumberOrString, Result, json,
@@ -168,7 +169,7 @@ fn trust_entry_from_arguments(arguments: &[serde_json::Value]) -> std::result::R
 fn run_trust_add(entry: &TrustEntry) -> std::result::Result<String, String> {
     let server = std::env::current_exe().map_err(|error| format!("cannot locate the language server: {error}"))?;
     let mut command = trust_add(&server, entry);
-    let output = command
+    let output = without_window(&mut command)
         .output()
         .map_err(|error| format!("cannot run {}: {error}", Path::new(command.get_program()).display()))?;
     if !output.status.success() {
