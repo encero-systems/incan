@@ -167,9 +167,68 @@ pub fn main_executable_headers() -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(base, size) })
 }
 
+/// The current path of the running program's file. Windows lets a running program be renamed or moved, and
+/// `std::env::current_exe` keeps the path it started from, where another program may be by now; this asks for the name
+/// the file has at the call.
+#[cfg(windows)]
+pub fn main_executable_path() -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+
+    /// The most UTF-16 units a Windows path takes.
+    const PATH_UNITS: u32 = 32_768;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// The handle by which a process names itself; it needs no closing.
+        fn GetCurrentProcess() -> *mut c_void;
+        /// Write the path of a process's program and replace `size` by its length without the ending zero.
+        fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    }
+    let mut size = PATH_UNITS;
+    let mut name = vec![0_u16; PATH_UNITS as usize];
+    // SAFETY: the buffer is writable for `size` units, and the call writes no more than that.
+    if unsafe { QueryFullProcessImageNameW(GetCurrentProcess(), 0, name.as_mut_ptr(), &raw mut size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    name.truncate(size as usize);
+    Ok(std::ffi::OsString::from_wide(&name).into())
+}
+
 #[cfg(all(test, windows, target_pointer_width = "64"))]
 mod tests {
-    use super::{main_executable_base, main_executable_headers};
+    use super::{main_executable_base, main_executable_headers, main_executable_path};
+
+    /// Names the file a copy of this test program moves itself to.
+    const MOVE_TO: &str = "INCAN_IMAGE_LOAD_TEST_MOVE_TO";
+
+    /// A running program that is moved, with another file put in its old place, still finds its own file. The test
+    /// starts a copy of its own program, which moves itself.
+    #[test]
+    fn a_moved_program_finds_its_own_file() -> Result<(), Box<dyn std::error::Error>> {
+        let started = std::env::current_exe()?;
+        if let Some(target) = std::env::var_os(MOVE_TO) {
+            assert_eq!(main_executable_path()?.canonicalize()?, started.canonicalize()?);
+            std::fs::rename(&started, &target)?;
+            std::fs::write(&started, b"another program")?;
+            assert_eq!(
+                main_executable_path()?.canonicalize()?,
+                std::path::Path::new(&target).canonicalize()?
+            );
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let copy = directory.path().join("moving_program.exe");
+        std::fs::copy(&started, &copy)?;
+        let moved = directory.path().join("moved_program.exe");
+        let output = std::process::Command::new(&copy)
+            .args(["--exact", "image_load::tests::a_moved_program_finds_its_own_file"])
+            .env(MOVE_TO, &moved)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(moved.is_file(), "the copy did not run this test");
+        assert_eq!(std::fs::read(&copy)?, b"another program");
+        Ok(())
+    }
 
     /// The section named `.text` in the mapped headers holds the address of a function of this program.
     #[test]
