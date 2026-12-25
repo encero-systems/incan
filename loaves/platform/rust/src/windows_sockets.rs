@@ -12,7 +12,6 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::windows_host::{poll_socket, start_winsock};
@@ -35,6 +34,8 @@ const PEER_PROCESS: u32 = 0x5800_0100;
 const PEEK: i32 = 0x2;
 /// `WSAENOBUFS`: a listener's queue is full.
 const QUEUE_FULL: i32 = 10_055;
+/// `WSAEPROVIDERFAILEDINIT`: the library that serves a kind of socket did not load.
+const NO_PROVIDER: i32 = 10_106;
 /// `SOL_SOCKET`.
 const SOCKET_LEVEL: i32 = 0xFFFF;
 /// `SO_RCVTIMEO`.
@@ -145,10 +146,20 @@ fn number(socket: &OwnedSocket) -> io::Result<usize> {
 }
 
 /// Open an unconnected Unix-domain stream socket.
+///
+/// Windows finds the library that serves a socket through `SystemRoot`. Its own error for a process without that
+/// variable does not say so, so this one does.
 fn open() -> io::Result<OwnedSocket> {
     start_winsock()?;
     // SAFETY: the call takes plain integers and a null protocol record, which selects the default.
-    owned(unsafe { WSASocketW(i32::from(FAMILY), STREAM, 0, std::ptr::null(), 0, SOCKET_FLAGS) })
+    owned(unsafe { WSASocketW(i32::from(FAMILY), STREAM, 0, std::ptr::null(), 0, SOCKET_FLAGS) }).map_err(|error| {
+        if error.raw_os_error() == Some(NO_PROVIDER) && std::env::var_os("SystemRoot").is_none() {
+            return io::Error::other(format!(
+                "SystemRoot is not set, and Windows makes no socket without it: {error}"
+            ));
+        }
+        error
+    })
 }
 
 /// The address of a socket path, or an error for one that is empty, holds a zero byte or is longer than 107 bytes.
@@ -157,7 +168,12 @@ fn address(path: &str) -> io::Result<(Address, i32)> {
         family: FAMILY,
         path: [0; PATH_BYTES],
     };
-    if path.is_empty() || path.len() >= PATH_BYTES || path.as_bytes().contains(&0) {
+    if path.len() >= PATH_BYTES {
+        let (length, most) = (path.len(), PATH_BYTES - 1);
+        let reason = format!("the socket path {path} takes {length} bytes; Windows has room for {most}");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+    }
+    if path.is_empty() || path.as_bytes().contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix socket path"));
     }
     for (out, byte) in address.path.iter_mut().zip(path.bytes()) {
@@ -187,22 +203,29 @@ pub struct PeerAddress;
 pub struct LocalStream(OwnedSocket);
 
 impl LocalStream {
-    /// Make two connected ends. They meet at a socket file in the user's temporary folder, which is removed before this
-    /// returns; a caller other than this process is refused.
+    /// Make two connected ends. They meet at a socket file with a random name in the user's private endpoint folder,
+    /// which no environment variable names. The file is gone before this returns, and a caller other than this process
+    /// is refused.
     pub fn pair() -> io::Result<(Self, Self)> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "incan-{}-{}.sock",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        let path = path
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the temporary folder is not Unicode"))?;
-        let listener = LocalListener::bind(path)?;
-        let ends = Self::connect(path).and_then(|near| Ok((near, listener.accept()?.0)));
-        let removed = std::fs::remove_file(path);
+        Self::pair_in(&crate::endpoint_folder()?, || {
+            let mut fresh = [0; 8];
+            crate::windows_ownership::random(&mut fresh)?;
+            Ok(format!("pair-{:016x}", u64::from_ne_bytes(fresh)))
+        })
+    }
+
+    /// Make two ends that meet in `folder` under the first name of `names` that nothing there has. A process that was
+    /// ended while it made a pair leaves its file, so a name in use says nothing about this pair.
+    fn pair_in(folder: &str, mut names: impl FnMut() -> io::Result<String>) -> io::Result<(Self, Self)> {
+        let (path, listener) = loop {
+            let path = format!("{folder}\\{}", names()?);
+            match LocalListener::bind(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                bound => break (path, bound?),
+            }
+        };
+        let ends = Self::connect(&path).and_then(|near| Ok((near, listener.accept()?.0)));
+        let removed = std::fs::remove_file(&path);
         let (near, far) = ends?;
         removed?;
         if peer_pid(&far)? != i64::from(std::process::id()) {
@@ -530,5 +553,116 @@ impl ProcessProbe {
             return Err(io::Error::last_os_error());
         }
         i64::try_from(*created).map(Some).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::process::Command;
+
+    use super::{LocalListener, LocalStream, address, short_endpoint_folder};
+
+    /// What a fallible test returns.
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Names the endpoint folder that [`pairs_with_few_variables`] must find.
+    const FOLDER: &str = "INCAN_TEST_ENDPOINT_FOLDER";
+    /// The variable without which Windows starts no socket.
+    const SYSTEM: &str = "SystemRoot";
+
+    /// A pair carries bytes both ways, and its file is gone once it is made.
+    fn assert_pair((mut near, mut far): (LocalStream, LocalStream)) -> TestResult {
+        let mut byte = [0];
+        near.write_all(b"a")?;
+        far.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"a");
+        far.write_all(b"b")?;
+        near.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"b");
+        Ok(())
+    }
+
+    /// Names in use are passed over, whether a listener has them, an ended one left them or they are plain files, and
+    /// what has them stays as it was.
+    #[test]
+    fn a_pair_takes_the_first_free_name() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-pair-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        let live = LocalListener::bind(&format!("{root}\\live"))?;
+        drop(LocalListener::bind(&format!("{root}\\left"))?);
+        std::fs::write(folder.join("plain"), "kept")?;
+        let mut names = ["live", "left", "plain", "free", "unused"].into_iter();
+        let pair = LocalStream::pair_in(root, || {
+            Ok(names.next().ok_or(std::io::ErrorKind::NotFound)?.to_owned())
+        });
+        let plain = std::fs::read_to_string(folder.join("plain"))?;
+        let left = std::fs::read_dir(&folder)?.count();
+        let reached = LocalStream::connect(&format!("{root}\\live")).is_ok();
+        drop(live);
+        std::fs::remove_dir_all(&folder)?;
+        assert_pair(pair?)?;
+        assert_eq!(names.next(), Some("unused"));
+        assert_eq!((plain.as_str(), left, reached), ("kept", 3, true));
+        Ok(())
+    }
+
+    /// Not a test of its own: a process that another test starts with the variables it chooses.
+    #[test]
+    #[ignore = "a process that another test starts"]
+    fn pairs_with_few_variables() -> TestResult {
+        let Some(folder) = std::env::var_os(FOLDER) else {
+            return Ok(());
+        };
+        assert!(std::env::vars_os().count() <= 2);
+        if std::env::var_os(SYSTEM).is_some() {
+            assert_eq!(folder.to_str(), Some(short_endpoint_folder("")?.as_str()));
+            return assert_pair(LocalStream::pair()?);
+        }
+        let refused = LocalStream::pair()
+            .err()
+            .ok_or("a socket was made without the variable")?;
+        assert!(refused.to_string().contains(SYSTEM), "{refused}");
+        Ok(())
+    }
+
+    /// A process that got only `SystemRoot` uses the same folder as its starter and makes a pair. Without that variable
+    /// too, the failure names it.
+    #[test]
+    fn a_pair_needs_only_the_system_variable() -> TestResult {
+        let folder = short_endpoint_folder("")?;
+        let system = std::env::var_os(SYSTEM).ok_or("this process has no SystemRoot")?;
+        for with_system in [true, false] {
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "windows_sockets::tests::pairs_with_few_variables",
+                ])
+                .env_clear()
+                .env(FOLDER, &folder);
+            if with_system {
+                child.env(SYSTEM, &system);
+            }
+            let output = child.output()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "with SystemRoot: {with_system}: {text}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+        Ok(())
+    }
+
+    /// The longest path a socket address holds has 107 bytes, counted in UTF-8. A longer one is refused by name.
+    #[test]
+    fn a_path_too_long_for_a_socket_is_named() -> TestResult {
+        let path = format!("C:\\{}", "\u{e9}".repeat(52));
+        assert_eq!(path.len(), 107);
+        address(&path)?;
+        let longer = format!("{path}x");
+        let refused = address(&longer).err().ok_or("a longer path was taken")?;
+        assert!(refused.to_string().contains(&longer) && refused.to_string().contains("107"));
+        Ok(())
     }
 }
