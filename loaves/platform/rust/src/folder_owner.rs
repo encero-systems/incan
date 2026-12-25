@@ -136,7 +136,8 @@ fn judged_folder(resolved: &Path, named: &str, role: &str, running: &str) -> Res
 }
 
 /// Refuse a folder whose owner `owner` is not `running`. On Windows a home, bakery or store the Administrators group
-/// owns is taken over first, where `take_over_from_administrators` allows it; when it does not, the refusal stays.
+/// owns is taken over first, where the folders that hold it pass and `take_over_from_administrators` allows it; when
+/// either does not, the refusal stays and nothing was changed.
 fn owned_by(owner: &str, path: &str, named: &str, role: &str, running: &str) -> Result<(), String> {
     if owner == running {
         return Ok(());
@@ -144,6 +145,9 @@ fn owned_by(owner: &str, path: &str, named: &str, role: &str, running: &str) -> 
     #[cfg(windows)]
     if owner == ADMINISTRATORS
         && matches!(role, "home" | "bakery" | "store")
+        && Path::new(path)
+            .parent()
+            .is_none_or(|holder| trusted_holders(holder, named, role, running).is_ok())
         && incan_std_primitives::ownership::take_over_from_administrators(path).unwrap_or(false)
     {
         return Ok(());
