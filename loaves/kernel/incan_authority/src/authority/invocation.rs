@@ -23,9 +23,12 @@ pub const LAUNCHER_RESERVED_ENVIRONMENT: [&str; 3] =
 /// its own, and the launcher replaces it only in a launch it gives a private directory, with that directory.
 pub const PRIVATE_DIRECTORY_VARIABLE: &str = "TMPDIR";
 
-/// Whether `name` is one of the launcher's reserved environment names.
+/// Whether `name` is one of the launcher's reserved environment names. Windows finds a variable under any case of its
+/// name, so there every case of a reserved name is reserved.
 pub fn launcher_reserved(name: &str) -> bool {
-    LAUNCHER_RESERVED_ENVIRONMENT.contains(&name)
+    LAUNCHER_RESERVED_ENVIRONMENT
+        .iter()
+        .any(|reserved| *reserved == name || cfg!(windows) && reserved.eq_ignore_ascii_case(name))
 }
 
 /// A resolved invocation policy bound to the executable payload selected by Oven.
@@ -98,5 +101,21 @@ impl InvocationAuthority {
             Some(ceiling) => source.with_scoped_ceiling(ceiling.into_iter().collect()),
             None => source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LAUNCHER_RESERVED_ENVIRONMENT, launcher_reserved};
+
+    /// A reserved name is reserved in every spelling that finds the same variable on this host, and in no other.
+    #[test]
+    fn a_reserved_name_is_reserved_in_every_spelling_that_finds_it() {
+        for name in LAUNCHER_RESERVED_ENVIRONMENT {
+            assert!(launcher_reserved(name));
+            assert_eq!(launcher_reserved(&name.to_ascii_lowercase()), cfg!(windows), "{name}");
+            assert!(!launcher_reserved(&format!("{name}S")));
+        }
+        assert!(!launcher_reserved(""));
     }
 }
