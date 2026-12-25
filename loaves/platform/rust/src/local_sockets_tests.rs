@@ -243,6 +243,21 @@ fn a_probe_reports_a_process_until_it_ends() -> TestResult {
     Ok(())
 }
 
+/// A number that no process has gives a probe that reports it gone, also one that Windows rounds to a running process;
+/// a number that no process can have is an error.
+#[test]
+fn a_probe_of_no_process_reports_none() -> TestResult {
+    if cfg!(windows) {
+        for near in 1..4 {
+            let pid = i64::from(std::process::id()) + near;
+            assert_eq!(ProcessProbe::open(pid)?.stamp()?, None, "{near} above this process");
+        }
+        assert_eq!(ProcessProbe::open(i64::from(u32::MAX - 3))?.stamp()?, None);
+    }
+    assert!(ProcessProbe::open(1 << 40).is_err());
+    Ok(())
+}
+
 /// A bound socket file reads as a socket and a plain file does not, also on Windows, where the standard library sees
 /// a socket file as a plain one. A missing entry is an error, never "not a socket".
 #[test]
