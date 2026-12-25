@@ -38,7 +38,8 @@ unsafe extern "system" {
 ///
 /// Windows refuses the exchange, and changes nothing, while another program has the new file open at all or the source
 /// open without letting others delete it. A scanner does the first for a moment, so the exchange is tried again
-/// ([`while_held`]), each time only after `still_current` found the source unchanged.
+/// ([`while_held`]), each time only after `still_current` found the source unchanged. An access that Windows denies is
+/// no holder's doing, and is returned at once.
 pub(super) fn publish(
     _source: &File,
     original: &Metadata,
@@ -56,6 +57,7 @@ pub(super) fn publish(
     backup.push(".original");
     let backup = Path::new(&backup);
     let [replaced, replacement, kept] = [path, &staged, backup].map(wide);
+    let mut denied = None;
     let exchanged = while_held(|| {
         still_current()?;
         // SAFETY: the three names are live, NUL-terminated UTF-16 strings, and both reserved pointers are null.
@@ -70,10 +72,18 @@ pub(super) fn publish(
             )
         };
         if exchanged == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                denied = Some(error);
+                return Ok(());
+            }
+            return Err(error);
         }
         Ok(())
     });
+    if let Some(error) = denied {
+        return Err(error);
+    }
     if let Err(error) = exchanged {
         if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
             while_held(|| std::fs::rename(backup, path)).map_err(|failed| {

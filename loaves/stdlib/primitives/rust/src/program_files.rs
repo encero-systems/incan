@@ -284,7 +284,7 @@ pub(crate) mod host {
     }
 
     /// The folder that holds `path`.
-    fn folder(path: &Path) -> &Path {
+    pub(crate) fn folder(path: &Path) -> &Path {
         match path.parent() {
             Some(folder) if folder != Path::new("") => folder,
             _ => Path::new("."),
