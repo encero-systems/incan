@@ -195,7 +195,8 @@ fn response_file(argument: &str) -> Option<&str> {
     }
 }
 
-/// The arguments one response file holds.
+/// The arguments one response file holds, one on each line. In a quoted line rustc escapes only a quote, and in a bare
+/// one only a backslash and a space, so a backslash before anything else is itself.
 fn response_arguments(bytes: &[u8]) -> Vec<String> {
     let text = match bytes.strip_prefix(&[0xFF, 0xFE]) {
         Some(wide) => {
@@ -208,15 +209,25 @@ fn response_arguments(bytes: &[u8]) -> Vec<String> {
         None => String::from_utf8_lossy(bytes).into_owned(),
     };
     text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            line.strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .unwrap_or(line)
-                .to_owned()
-        })
+        .map(
+            |line| match line.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+                Some(quoted) => quoted.replace("\\\"", "\""),
+                None => unescaped(line),
+            },
+        )
+        .filter(|argument| !argument.is_empty())
         .collect()
+}
+
+/// A bare line of a response file without the backslashes that escape a backslash or a space.
+fn unescaped(line: &str) -> String {
+    let mut argument = String::with_capacity(line.len());
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        let escaped = character == '\\' && matches!(characters.peek(), Some('\\' | ' '));
+        argument.extend(if escaped { characters.next() } else { Some(character) });
+    }
+    argument
 }
 
 #[cfg(test)]
@@ -237,6 +248,21 @@ mod tests {
         assert_eq!(
             response_arguments(&bytes),
             ["/NOLOGO", "C:\\a b\\symbols.o", "kernel32.lib"]
+        );
+    }
+
+    /// Each argument is recorded as rustc wrote it, not as it was escaped in the file, in both of rustc's forms.
+    #[test]
+    fn a_response_file_gives_arguments_without_their_escapes() {
+        let manifest = "/MANIFESTUAC:\"level='asInvoker' uiAccess='false'\"";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in format!("\"{}\"\n\"/PDBALTPATH:C:\\a\\\"\n", manifest.replace('"', "\\\"")).encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        assert_eq!(response_arguments(&bytes), [manifest, "/PDBALTPATH:C:\\a\\"]);
+        assert_eq!(
+            response_arguments(b"/a\\ b/c\\\\d.o\n\n-lm\nC:\\plain\\e.o\n"),
+            ["/a b/c\\d.o", "-lm", "C:\\plain\\e.o"]
         );
     }
 
