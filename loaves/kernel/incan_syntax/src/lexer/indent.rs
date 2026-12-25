@@ -46,7 +46,9 @@ impl<'a> Lexer<'a> {
                     return; // Stay at line start
                 }
                 '\r' => {
+                    let carriage_return = self.current_pos;
                     self.advance();
+                    self.refuse_stray_carriage_return(carriage_return);
                 }
                 _ => break,
             }

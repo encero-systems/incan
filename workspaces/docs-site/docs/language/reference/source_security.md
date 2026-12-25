@@ -19,6 +19,12 @@ Diagnostics, formatter output, hover and signature text, checked API documentati
 
 Oven applies the same refusal before compiling authored Rust and C-family source files in every selected local facet and dependency. Generated output directories and precompiled registry units are not authored native inputs.
 
+## Line breaks
+
+A line of Incan source ends with a line feed (LF) or with a carriage return and a line feed (CRLF). Both give the same program: a line break inside a triple-quoted string or an embedded fragment is one `\n` of its value either way. A UTF-8 byte-order mark at the start of a file is skipped and takes no column.
+
+A carriage return without a line feed ends no line, although many editors show the text after it on a line of its own. In code or in a comment it is refused (`INCAN-P0103`) unless only a line break or the end of the file follows it. Save such a file with LF or CRLF line breaks.
+
 ## Confusable identifiers
 
 Within one lexical scope, two different ASCII identifiers with the same [Unicode security skeleton](https://www.unicode.org/reports/tr39/) produce warning `INCAN-T0136`. The warning selects the later identifier and labels the earlier declaration. The skeleton maps ASCII `m` to `rn`, so `admin` and `adrnin` trigger the warning when declared in one scope.
