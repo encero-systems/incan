@@ -347,6 +347,26 @@ mod tests {
         Ok(())
     }
 
+    /// Make `link` lead to the folder `target`.
+    #[cfg(unix)]
+    fn link_folder(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    /// Make `link` lead to the folder `target`, as a junction: a symbolic link needs a privilege on Windows.
+    #[cfg(windows)]
+    fn link_folder(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()?;
+        if made.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("mklink /J ended with {}", made.status)))
+        }
+    }
+
     /// The toolchain's own library is the one that physically lies in it: a link under the toolchain to a library
     /// elsewhere stays governed, a link to the toolchain itself does not change what is shipped, and a unit that
     /// expands a macro is governed even when every library is the toolchain's.
@@ -364,10 +384,12 @@ mod tests {
         for library in [&shipped, &outside] {
             std::fs::write(library, b"").map_err(failed)?;
         }
-        let planted = toolchain.join("libplanted_macros.dylib");
-        std::os::unix::fs::symlink(&outside, &planted).map_err(failed)?;
+        // The links name folders, which Windows can link without a privilege, as a junction.
+        let planted_folder = toolchain.join("planted");
+        link_folder(&elsewhere, &planted_folder).map_err(failed)?;
+        let planted = planted_folder.join("libauthored_macros.dylib");
         let linked_root = scratch.path().join("selected");
-        std::os::unix::fs::symlink(&toolchain, &linked_root).map_err(failed)?;
+        link_folder(&toolchain, &linked_root).map_err(failed)?;
         let reach = |macro_library: &PathBuf| super::NativeMacroReach {
             artifacts: BTreeSet::from([macro_library.clone()]),
             macros: BTreeSet::from([macro_library.clone()]),
