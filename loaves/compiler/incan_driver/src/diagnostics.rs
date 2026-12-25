@@ -23,6 +23,23 @@ pub struct CliDiagnosticSource {
     pub source: String,
 }
 
+impl CliDiagnosticSource {
+    /// The module's source as a related file, named as every diagnostic names its module.
+    pub fn of_module(module: &ParsedModule) -> Self {
+        Self {
+            file_path: module_file_name(module),
+            source: module.source.clone(),
+        }
+    }
+}
+
+/// The name a diagnostic gives the file of `module`: the path the unit authors, which is what the developer typed and
+/// what the editor matches. The unit's paths take the host's separator when the unit is read, so the name never mixes
+/// separators.
+pub fn module_file_name(module: &ParsedModule) -> String {
+    module.file_path.to_string_lossy().into_owned()
+}
+
 /// Source files keyed by the semantic origins that own their declaration spans.
 pub type CliDiagnosticSources = HashMap<SymbolOrigin, CliDiagnosticSource>;
 /// One compiler diagnostic with enough source context for either human or machine-readable rendering.
@@ -32,6 +49,22 @@ pub struct CliDiagnostic {
     pub source: String,
     pub error: diagnostics::CompileError,
     pub phase: diagnostics::DiagnosticPhase,
+}
+
+impl CliDiagnostic {
+    /// One diagnostic at a span of `module`, which names the module's file and quotes its source.
+    pub fn in_module(
+        module: &ParsedModule,
+        error: diagnostics::CompileError,
+        phase: diagnostics::DiagnosticPhase,
+    ) -> Self {
+        Self {
+            file_path: module_file_name(module),
+            source: module.source.clone(),
+            error,
+            phase,
+        }
+    }
 }
 
 /// Structured failure produced by shared CLI collection/typechecking helpers.
@@ -67,6 +100,15 @@ impl CliDiagnosticFailure {
             related_sources: HashMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    /// Build one structured failure from errors that all belong to `module`, named as every diagnostic names it.
+    pub fn in_module(
+        module: &ParsedModule,
+        errors: Vec<diagnostics::CompileError>,
+        phase: diagnostics::DiagnosticPhase,
+    ) -> Self {
+        Self::from_errors(module_file_name(module), module.source.as_str(), errors, phase)
     }
 
     /// Build one structured failure from parser or typechecker errors that all belong to the same source file.
@@ -221,12 +263,7 @@ pub fn parser_warning_diagnostics(module: &ParsedModule) -> Vec<CliDiagnostic> {
         .ast
         .warnings
         .iter()
-        .map(|warning| CliDiagnostic {
-            file_path: module.file_path.to_string_lossy().to_string(),
-            source: module.source.clone(),
-            phase: diagnostics::DiagnosticPhase::Parse,
-            error: warning.clone(),
-        })
+        .map(|warning| CliDiagnostic::in_module(module, warning.clone(), diagnostics::DiagnosticPhase::Parse))
         .collect()
 }
 
@@ -241,15 +278,70 @@ pub fn typecheck_warning_diagnostics(
 ) -> Vec<CliDiagnostic> {
     warnings
         .iter()
-        .map(|warning| CliDiagnostic {
-            file_path: module.file_path.to_string_lossy().to_string(),
-            source: module.source.clone(),
-            phase: typecheck_diagnostic_phase(module, warning),
-            error: warning.clone(),
-        })
+        .map(|warning| CliDiagnostic::in_module(module, warning.clone(), typecheck_diagnostic_phase(module, warning)))
         .collect()
 }
 
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::{CliDiagnostic, CliDiagnosticFailure, CliDiagnosticSource, module_file_name};
+    use incan_frontend::ast::Span;
+    use incan_frontend::diagnostics::{CompileError, DiagnosticPhase, SourcePositionIndex};
+    use incan_frontend::parsed_module::ParsedModule;
+    use incan_frontend::{lexer, parser};
+    use std::path::PathBuf;
+
+    /// The module `main` with `source`, at the path the unit authors as `authored`.
+    fn module(authored: &str, source: &str) -> Result<ParsedModule, String> {
+        let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let ast = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        Ok(ParsedModule {
+            name: "main".into(),
+            path_segments: vec!["main".into()],
+            file_path: incan_loaf_names::authored(PathBuf::from(authored)),
+            physical_import_path: None,
+            native_trivia: Vec::new(),
+            source_positions: SourcePositionIndex::new(source),
+            source: source.to_string(),
+            document_tokens: None,
+            ast,
+            gated_exports: Vec::new(),
+        })
+    }
+
+    /// Every kind of diagnostic site names the module's file by the path the unit authors, on this host: a diagnostic,
+    /// a related source, a failure and a rendered message.
+    #[test]
+    fn every_diagnostic_names_its_module_as_the_unit_authors_it() -> Result<(), String> {
+        let source = "def main() -> None:\n    pass\n";
+        let authored = ["project", "src", "main.incn"].join(std::path::MAIN_SEPARATOR_STR);
+        let module = module(&authored, source)?;
+        let error = || CompileError::new("refused".to_string(), Span::default());
+
+        assert_eq!(module_file_name(&module), authored);
+        let diagnostic = CliDiagnostic::in_module(&module, error(), DiagnosticPhase::Typecheck);
+        assert_eq!(
+            (diagnostic.file_path.as_str(), diagnostic.source.as_str()),
+            (authored.as_str(), source)
+        );
+        let related = CliDiagnosticSource::of_module(&module);
+        assert_eq!(
+            (related.file_path.as_str(), related.source.as_str()),
+            (authored.as_str(), source)
+        );
+        let failure = CliDiagnosticFailure::in_module(&module, vec![error(), error()], DiagnosticPhase::Parse);
+        assert!(
+            failure
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.file_path == authored)
+        );
+        let rendered = incan_frontend::diagnostics::format_error(&module_file_name(&module), &module.source, &error());
+        assert!(rendered.contains(&authored), "{rendered}");
+        Ok(())
+    }
+}

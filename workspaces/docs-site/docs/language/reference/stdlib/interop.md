@@ -291,7 +291,9 @@ Before a module with a binding is checked, built or run, each binding is verifie
 | --- | --- | --- |
 | Linux x86-64 host | Default on that host | `x86_64-unknown-linux-gnu` |
 | macOS arm64 host | Default on that host | `arm64-apple-macos11` |
+| Windows x86-64 host | Default on that host | `x86_64-pc-windows-msvc` |
 | Declared `x86_64-unknown-linux-gnu` | `--interop-target x86_64-unknown-linux-gnu` | `x86_64-unknown-linux-gnu` |
+| Declared `x86_64-pc-windows-msvc` | `--interop-target x86_64-pc-windows-msvc` | `x86_64-pc-windows-msvc` |
 | Declared `aarch64-apple-darwin` | `--interop-target aarch64-apple-darwin` | `arm64-apple-macos11` |
 | Declared `aarch64-linux-android`, `api-level` N | `--interop-target aarch64-linux-android` | `aarch64-linux-androidN` |
 | Declared `aarch64-apple-ios`, `deployment-target` V | `--interop-target aarch64-apple-ios` | `arm64-apple-iosV` |
@@ -299,10 +301,12 @@ Before a module with a binding is checked, built or run, each binding is verifie
 
 - The host selects the target unless `--interop-target` selects a target the package declares in [`[interop.c]`](../../../tooling/reference/project_configuration.md#interopc); a declared target is verified with its `definitions`, and its `toolchain` and `sdk` requirements must be met by the selected Clang and SDK. A declared header, or a Clove public header, is read from the package; any other relative `header` is a system header, searched only on the target's system include path and never relative to the working directory.
 - A `c.loaf_library` binding is verified with the configuration's resolved `defines` and the Clove's `include` roots, as its archive was compiled.
-- `INCAN_C_ABI_CLANG`, when set, is the Clang executable; otherwise the installed toolchain's own Clang is, when the toolchain carries one. Either is used with no SDK selected unless it is an Android NDK Clang, whose NDK supplies the `android` SDK capability. Without either, the executable is Xcode's Clang with the target's SDK (`macosx`, `iphoneos` or `iphonesimulator`) as sysroot on macOS arm64, and `clang` on Linux x86-64. An Android target requires `INCAN_C_ABI_CLANG`.
-- The selected toolchain's capability and version are read from its `--version`: `apple-clang`, `clang`, or `android-ndk` with the NDK's own release. An Xcode SDK's version is the one it reports; an NDK's `android` version is the newest API level it carries.
+- `INCAN_C_ABI_CLANG`, when set, is the Clang executable; otherwise the installed toolchain's own Clang is, when the toolchain carries one. Either is used with no SDK selected unless it is an Android NDK Clang, whose NDK supplies the `android` SDK capability. Without either, the executable is Xcode's Clang with the target's SDK (`macosx`, `iphoneos` or `iphonesimulator`) as sysroot on macOS arm64, `clang` on Linux x86-64, and on Windows x86-64 `clang.exe` on `PATH`, else in the LLVM installer's `LLVM\bin` folder under `%ProgramFiles%`. An Android target requires `INCAN_C_ABI_CLANG`.
+- The selected toolchain's capability and version are read from its `--version`: `apple-clang`, `clang`, or `android-ndk` with the NDK's own release. An Xcode SDK's version is the one it reports; an NDK's `android` version is the newest API level it carries; for `x86_64-pc-windows-msvc` the `windows` SDK is the `Windows Kits\10\Include` version the selected Clang puts on its include path.
+- On `x86_64-pc-windows-msvc` a 32-bit integer (`c.i32`, `c.u32`) matches `int` or `long` of the same signedness, the types of Win32's `LONG` and `DWORD`.
+- A declared header path is included with `/` between its folders and without escaping, as C reads a header name; one that holds a quote or a line break is refused.
 - A `native` name, enum constant or struct field name is a C identifier; a struct or resource `native` may also be `struct tag`.
-- Refused (`INCAN-T0001`): a binding that fails verification; a name that is not a C identifier; a binding that Clang cannot verify; a declared target outside this table; a `toolchain` or `sdk` requirement the selection does not meet; and a host binding on a platform other than Linux x86-64 and macOS arm64.
+- Refused (`INCAN-T0001`): a binding that fails verification; a name that is not a C identifier; a binding that Clang cannot verify; a declared target outside this table; a `toolchain` or `sdk` requirement the selection does not meet; and a host binding on a platform other than Linux x86-64, macOS arm64 and Windows x86-64.
 
 ## Keyword constants
 

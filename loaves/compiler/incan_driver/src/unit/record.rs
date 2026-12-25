@@ -12,9 +12,15 @@ use super::{
     UnitKind, UnitLoaf, UnitNativeCrate,
 };
 
+/// A stored path string as the unit authors it: its own text with the host's separator between its components, so
+/// that a root and the names the compiler joins to it are spelled alike and no diagnostic mixes separators.
+fn path(value: String) -> PathBuf {
+    incan_loaf_names::authored(PathBuf::from(value))
+}
+
 /// The stored path strings as paths, in their order.
 fn paths(values: Vec<String>) -> Vec<PathBuf> {
-    values.into_iter().map(PathBuf::from).collect()
+    values.into_iter().map(path).collect()
 }
 
 impl UnitKind {
@@ -32,7 +38,7 @@ impl UnitDescription {
     /// directories become the description's own when the search index is merged.
     pub(super) fn taken(record: UnitRecord) -> Result<Self, String> {
         Ok(Self {
-            source: record.source.into(),
+            source: path(record.source),
             captured_sources: None,
             authored_source_inputs: None,
             kind: UnitKind::from_spelling(&record.kind)?,
@@ -41,15 +47,15 @@ impl UnitDescription {
             project_library: record.project_library,
             excluded_sources: paths(record.excluded_sources),
             program_checks: record.program_checks,
-            project_root: record.project_root.into(),
-            source_root: record.source_root.into(),
+            project_root: path(record.project_root),
+            source_root: path(record.source_root),
             package: record.package,
             standalone_script: record.standalone_script,
             registry_id: record.registry_id,
             version: record.version,
             profile: record.profile,
             checked_context: record.checked_context,
-            checked_products: record.checked_products.map(PathBuf::from),
+            checked_products: record.checked_products.map(path),
             declared_features: record.declared_features.into_iter().collect(),
             active_features: record.active_features.into_iter().collect(),
             loaves: record.loaves.into_iter().map(UnitLoaf::taken).collect(),
@@ -58,8 +64,8 @@ impl UnitDescription {
             c_headers: record.c_headers,
             cloves: record.cloves.into_iter().map(UnitClove::taken).collect(),
             c_abi_target: record.c_abi_target.map(UnitCAbiTarget::taken).transpose()?,
-            vocab: record.vocab.map(PathBuf::from),
-            vocab_entry: record.vocab_entry.map(PathBuf::from),
+            vocab: record.vocab.map(path),
+            vocab_entry: record.vocab_entry.map(path),
             vocabulary: record.vocabulary,
             vocab_admissions: record.vocab_admissions,
             vocab_policy: record.vocab_policy,
@@ -81,13 +87,13 @@ impl UnitDescription {
                 .into_iter()
                 .map(|native| UnitNativeCrate {
                     name: native.name,
-                    path: native.path.into(),
+                    path: path(native.path),
                 })
                 .collect(),
             search: paths(record.search),
-            search_index: record.search_index.map(PathBuf::from),
+            search_index: record.search_index.map(path),
             rust_abi: paths(record.rust_abi),
-            graph_rust_demand: record.graph_rust_demand.map(PathBuf::from),
+            graph_rust_demand: record.graph_rust_demand.map(path),
             toolchain_access: ToolchainAccess {
                 unstable_features: record.toolchain_access.unstable_features,
                 toolchain_components: record.toolchain_access.toolchain_components,
@@ -104,10 +110,10 @@ impl UnitLoaf {
         Self {
             key: record.key,
             name: record.name,
-            dir: record.dir.into(),
+            dir: path(record.dir),
             standard: record.standard,
             toolchain_provided: record.toolchain_provided,
-            source_root: record.source_root.map(PathBuf::from),
+            source_root: record.source_root.map(path),
             admitted_copy: record.admitted_copy,
         }
     }
@@ -118,7 +124,7 @@ impl UnitClove {
     fn taken(record: UnitCloveRecord) -> Self {
         Self {
             name: record.name,
-            root: record.root.into(),
+            root: path(record.root),
             library: record.library,
             public_headers: record.public_headers,
             include: paths(record.include),
@@ -130,7 +136,7 @@ impl UnitClove {
                 .map(|configuration| UnitCloveConfiguration {
                     name: configuration.name,
                     definitions: configuration.definitions,
-                    archive: configuration.archive.into(),
+                    archive: path(configuration.archive),
                     identity: configuration.identity,
                 })
                 .collect(),

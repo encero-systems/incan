@@ -47,12 +47,16 @@ fn live_cells() -> Option<(usize, usize)> {
     super::native_cells::live_section(&mut image, length)
 }
 
-/// Oven appends the table to the end of the native file on targets other than macOS.
+/// Oven appends the table to the end of the native file on targets other than macOS. A signed Windows program has its
+/// certificate table appended after it, so the search ends where that table starts.
 #[cfg(not(all(target_os = "macos", target_pointer_width = "64")))]
 fn index() -> Option<PositionIndex> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let (mut image, end) = open()?;
+    let (mut image, length) = open()?;
+    let mut header = vec![0; PE_HEADER_BYTES.min(usize::try_from(length).ok()?)];
+    image.read_exact(&mut header).ok()?;
+    let end = certificate_start(&header, length).unwrap_or(length);
     let mut tail = [0; TAIL_BYTES];
     let avail = usize::try_from(end.min(TAIL_BYTES as u64)).ok()?;
     let offset = end - avail as u64;
@@ -76,6 +80,38 @@ fn open() -> Option<(std::fs::File, u64)> {
     let image = std::fs::File::open(program).ok()?;
     let length = image.metadata().ok()?.len();
     Some((image, length))
+}
+
+/// How much of the file's start [`certificate_start`] reads: the DOS header and, at the offset it names, the PE
+/// headers up to the certificate table's entry.
+const PE_HEADER_BYTES: usize = 4096;
+
+/// Where a PE file's certificate table starts, when the file has one that ends the file: the table a code signature
+/// appends, whose data-directory entry holds a file offset rather than an address. `None` for any other file, an ELF
+/// program among them, and for a header that does not fit in `header`.
+fn certificate_start(header: &[u8], length: u64) -> Option<u64> {
+    const CERTIFICATE_ENTRY: usize = 4;
+    if header.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = usize::try_from(u32::from_le_bytes(header.get(0x3C..0x40)?.try_into().ok()?)).ok()?;
+    if header.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let optional = pe + 24;
+    let (count_at, directories) = match u16::from_le_bytes(header.get(optional..optional + 2)?.try_into().ok()?) {
+        0x10B => (optional + 92, optional + 96),
+        0x20B => (optional + 108, optional + 112),
+        _ => return None,
+    };
+    let count = u32::from_le_bytes(header.get(count_at..count_at + 4)?.try_into().ok()?);
+    if usize::try_from(count).ok()? <= CERTIFICATE_ENTRY {
+        return None;
+    }
+    let entry = directories + CERTIFICATE_ENTRY * 8;
+    let start = u64::from(u32::from_le_bytes(header.get(entry..entry + 4)?.try_into().ok()?));
+    let size = u64::from(u32::from_le_bytes(header.get(entry + 4..entry + 8)?.try_into().ok()?));
+    (start > 0 && size > 0 && start.checked_add(size)? == length).then_some(start)
 }
 
 /// Locate the rows of the footer that ends `tail`, which starts at `offset` and may end in Mach-O alignment zeros:
@@ -122,5 +158,33 @@ mod tests {
         let last = image.len() - 7;
         image[last] = b'X';
         assert_eq!(super::footer(&image[offset..], offset as u64), None);
+    }
+
+    /// Build a PE32+ header whose certificate table starts at `start` with `size` bytes.
+    fn pe_header(start: u32, size: u32) -> Vec<u8> {
+        let mut header = vec![0; 512];
+        header[..2].copy_from_slice(b"MZ");
+        header[0x3C..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        header[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let optional = 0x80 + 24;
+        header[optional..optional + 2].copy_from_slice(&0x20B_u16.to_le_bytes());
+        header[optional + 108..optional + 112].copy_from_slice(&16_u32.to_le_bytes());
+        let entry = optional + 112 + 4 * 8;
+        header[entry..entry + 4].copy_from_slice(&start.to_le_bytes());
+        header[entry + 4..entry + 8].copy_from_slice(&size.to_le_bytes());
+        header
+    }
+
+    /// A signed program's position table is found before the certificate table that ends the file; an unsigned PE
+    /// program, a certificate table that does not end the file, and an ELF program are searched to their end.
+    #[test]
+    fn a_signed_windows_program_is_searched_before_its_certificate_table() {
+        assert_eq!(super::certificate_start(&pe_header(9000, 1000), 10_000), Some(9000));
+        assert_eq!(super::certificate_start(&pe_header(0, 0), 10_000), None);
+        assert_eq!(super::certificate_start(&pe_header(8000, 1000), 10_000), None);
+        let mut elf = pe_header(9000, 1000);
+        elf[..4].copy_from_slice(b"\x7fELF");
+        assert_eq!(super::certificate_start(&elf, 10_000), None);
+        assert_eq!(super::certificate_start(b"MZ", 10_000), None);
     }
 }

@@ -1,9 +1,9 @@
 //! Native and file names for admitted Loaf package identities, shared with Oven through Rust interop.
-//! [`path_spelling`] holds the one physical and the one published spelling of a source path.
+//! [`path_spelling`] holds the one physical, the one published and the one authored spelling of a source path.
 
 pub mod path_spelling;
 
-pub use path_spelling::{UnaddressableName, is_unaddressable, physical, physical_or_unresolved, portable};
+pub use path_spelling::{UnaddressableName, authored, is_unaddressable, physical, physical_or_unresolved, portable};
 
 /// The version of the toolchain this checkout builds: this Loaf's manifest version, which Oven passes as
 /// `CARGO_PKG_VERSION`.

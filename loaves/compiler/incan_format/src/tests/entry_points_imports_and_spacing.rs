@@ -117,10 +117,26 @@ fn test_format_diff_trailing_newline_only_is_actionable() -> Result<(), FormatEr
     let blank = format_diff("def foo() -> int:\n    return 42\n\n")?
         .ok_or_else(|| FormatError::SyntaxError("expected a blank-line deletion".to_string()))?;
     assert!(blank.contains("-   3 | \n"), "{blank}");
-    let endings = format_diff("def foo() -> int:\r\n    return 42\r\n")?
+    let endings = format_diff("def foo() -> int:\r\n    return 42\n")?
         .ok_or_else(|| FormatError::SyntaxError("expected a line-ending change".to_string()))?;
-    assert!(endings.contains("-   1 | def foo() -> int: [CRLF]\n"), "{endings}");
-    assert!(endings.contains("+   1 | def foo() -> int:\n"), "{endings}");
+    assert!(endings.contains("-   2 |     return 42\n"), "{endings}");
+    assert!(endings.contains("+   2 |     return 42 [CRLF]\n"), "{endings}");
+    Ok(())
+}
+
+/// A file keeps its line breaks as its first line break spells them, a triple-quoted string's breaks included, and
+/// keeps a byte-order mark at its start: a formatted CRLF file is already formatted, and formats as its LF form does.
+#[test]
+fn a_formatted_file_keeps_its_line_breaks_and_byte_order_mark() -> Result<(), FormatError> {
+    let lf = "def text() -> str:\n    return \"\"\"first\n    second\"\"\"\n";
+    assert!(check_formatted(lf)?, "{:?}", format_source(lf)?);
+    let crlf = lf.replace('\n', "\r\n");
+    assert!(check_formatted(&crlf)?, "{:?}", format_source(&crlf)?);
+    let unformatted = "def text( ) -> str:\r\n  return \"\"\"first\r\n    second\"\"\"\r\n\r\n\r\n";
+    assert_eq!(format_source(unformatted)?, crlf);
+    assert_eq!(format_source(&unformatted.replace("\r\n", "\n"))?, lf);
+    let marked = format!("{}{crlf}", '\u{FEFF}');
+    assert!(check_formatted(&marked)?, "{:?}", format_source(&marked)?);
     Ok(())
 }
 

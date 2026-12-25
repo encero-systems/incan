@@ -132,7 +132,7 @@ pub fn collect_codegraph_with_interface(
                 };
                 builder.collect_parsed_module_with_degraded(
                     &module,
-                    diagnostics_for_file(&analysis.diagnostics, &module.file_path),
+                    diagnostics_for_file(&analysis.diagnostics, &module),
                     true,
                 );
             }
@@ -169,7 +169,7 @@ pub fn collect_codegraph_with_interface(
                 for module in &modules {
                     builder.collect_parsed_module_with_degraded(
                         module,
-                        diagnostics_for_file(&analysis.diagnostics, &module.file_path),
+                        diagnostics_for_file(&analysis.diagnostics, module),
                         !analysis.diagnostics.is_empty(),
                     );
                 }
@@ -430,9 +430,10 @@ pub(super) fn dedup_diagnostics(target: &mut Vec<StableDiagnostic>, diagnostics:
     }
 }
 
-/// Return the diagnostics whose primary span belongs to one parsed module file.
-pub(super) fn diagnostics_for_file(diagnostics: &[StableDiagnostic], file_path: &Path) -> Vec<StableDiagnostic> {
-    let file_path = file_path.to_string_lossy();
+/// Return the diagnostics whose primary span belongs to one parsed module, matched by the name every diagnostic
+/// gives that module's file.
+pub(super) fn diagnostics_for_file(diagnostics: &[StableDiagnostic], module: &ParsedModule) -> Vec<StableDiagnostic> {
+    let file_path = crate::diagnostics::module_file_name(module);
     diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.primary_span.file == file_path)
