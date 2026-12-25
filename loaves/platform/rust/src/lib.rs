@@ -77,6 +77,8 @@ mod request_jobs;
 mod search_path;
 mod stamp_clock;
 #[cfg(windows)]
+mod windows_build_tools;
+#[cfg(windows)]
 mod windows_host;
 #[cfg(windows)]
 mod windows_job_pool;
@@ -642,6 +644,25 @@ pub fn windows_boot_session() -> io::Result<String> {
 #[cfg(not(windows))]
 pub fn windows_physical_memory() -> io::Result<u64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+}
+
+/// The version of the Windows SDK, then that of the Microsoft C++ build tools, that a link by the pinned `rustc` with
+/// its own `rust-lld` uses on this computer, such as `10.0.26100.0` and `14.44.35207`.
+///
+/// Both are read from the library folders that `rustc` hands the linker, found by the rules `rustc` follows, so a
+/// change of either product, or of a variable that selects one, changes the answer. Where the C runtime comes from
+/// another SDK version than the system's libraries, the first text names both: `10.0.22621.0+ucrt.10.0.26100.0`. It
+/// needs no elevation and writes nothing. Without installed tools it is `NotFound`; on another host it is
+/// `Unsupported`.
+pub fn windows_build_tools() -> io::Result<(String, String)> {
+    #[cfg(windows)]
+    {
+        windows_build_tools::versions()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+    }
 }
 
 /// Identify a writable local APFS mount through the filesystem record returned for the selected directory.
