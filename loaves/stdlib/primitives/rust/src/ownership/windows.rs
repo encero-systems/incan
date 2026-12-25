@@ -277,6 +277,10 @@ pub(super) fn path_owner(path: &str) -> io::Result<String> {
 
 /// Make this process's user the owner and the only account with access. A path that another account owns is refused;
 /// one that this process created while elevated belongs to its group and is taken over.
+///
+/// The list goes first, because an owner may always replace it, whatever the list says. Naming an owner takes a right
+/// that a folder's inherited list need not give, so it is asked for only where the owner changes, and by then the new
+/// list gives it.
 pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
     // SAFETY: the call returns a constant that stands for this process.
     let this = unsafe { GetCurrentProcess() };
@@ -298,15 +302,30 @@ pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
         return Err(io::Error::other("Windows made no access list"));
     }
     let name = wide_path(path)?;
-    // SAFETY: the name is zero-ended, and owner and list lie inside the descriptor, which lives for the call.
+    // SAFETY: the name is zero-ended, and the list lies inside the descriptor, which lives for the call.
     check_code(unsafe {
         SetNamedSecurityInfoW(
             name.as_ptr(),
             FILE_OBJECT,
-            OWNER | ACCESS | PROTECTED,
-            owner_in(&descriptor)?,
+            ACCESS | PROTECTED,
+            std::ptr::null(),
             std::ptr::null(),
             access,
+            std::ptr::null(),
+        )
+    })?;
+    if current == user {
+        return Ok(());
+    }
+    // SAFETY: the name is zero-ended, and the owner lies inside the descriptor, which lives for the call.
+    check_code(unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            FILE_OBJECT,
+            OWNER,
+            owner_in(&descriptor)?,
+            std::ptr::null(),
+            std::ptr::null(),
             std::ptr::null(),
         )
     })
@@ -457,4 +476,34 @@ fn descriptor(text: &str) -> io::Result<Allocated> {
         )
     })?;
     Ok(Allocated(descriptor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOKEN_USER, account, restrict_to_owner};
+    use std::io;
+
+    /// This process's user.
+    fn user() -> io::Result<String> {
+        // SAFETY: the call returns a constant that stands for this process.
+        account(unsafe { super::GetCurrentProcess() }, TOKEN_USER)
+    }
+
+    /// The owner of a folder makes it private also where the folder's list gives its user no right to name an owner, as
+    /// the list a drive's root passes on does not.
+    #[test]
+    fn an_owner_restricts_a_folder_that_lets_it_only_modify() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("modify");
+        std::fs::create_dir(&folder)?;
+        let name = folder.to_str().ok_or("the folder's name is not Unicode")?;
+        let listed = std::process::Command::new("icacls")
+            .args([name, "/inheritance:r", "/grant:r"])
+            .arg(format!("*{}:(OI)(CI)M", user()?))
+            .output()?;
+        assert!(listed.status.success());
+        restrict_to_owner(name)?;
+        assert!(super::only_owner_reaches(name)?);
+        Ok(())
+    }
 }
