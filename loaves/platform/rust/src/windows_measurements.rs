@@ -23,18 +23,18 @@ const BOOT_ID: usize = 0x7FFE_0000 + 0x2C4;
 /// `PROCESS_MEMORY_COUNTERS_EX`.
 #[repr(C)]
 #[derive(Default)]
-struct ProcessMemory {
+pub(crate) struct ProcessMemory {
     size: u32,
     page_faults: u32,
     peak_working_set: usize,
-    working_set: usize,
+    pub(crate) working_set: usize,
     peak_paged_pool: usize,
     paged_pool: usize,
     peak_nonpaged_pool: usize,
     nonpaged_pool: usize,
     pagefile: usize,
-    peak_pagefile: usize,
-    private: usize,
+    pub(crate) peak_pagefile: usize,
+    pub(crate) private: usize,
 }
 
 /// `MEMORYSTATUSEX`.
@@ -92,16 +92,23 @@ pub fn raw_uptime_ns() -> io::Result<u64> {
 
 /// Read this process's private committed bytes: the memory it charges the system with, in use or paged out.
 pub fn current_process_footprint() -> io::Result<u64> {
+    // SAFETY: the call takes nothing and returns a handle that is valid everywhere and needs no closing.
+    let memory = process_memory(unsafe { GetCurrentProcess() })?;
+    u64::try_from(memory.private).map_err(io::Error::other)
+}
+
+/// Read what memory the process of an open handle uses. The handle needs the right to query limited information.
+pub(crate) fn process_memory(process: RawHandle) -> io::Result<ProcessMemory> {
     let size = u32::try_from(size_of::<ProcessMemory>()).map_err(io::Error::other)?;
     let mut memory = ProcessMemory {
         size,
         ..ProcessMemory::default()
     };
-    // SAFETY: the current process needs no opened handle, and the call writes at most `size` bytes.
-    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut memory, size) } == 0 {
+    // SAFETY: the call writes at most `size` bytes, and refuses a handle that is not a process's.
+    if unsafe { K32GetProcessMemoryInfo(process, &raw mut memory, size) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    u64::try_from(memory.private).map_err(io::Error::other)
+    Ok(memory)
 }
 
 /// Read the physical memory Windows can use, in bytes.

@@ -47,6 +47,8 @@ pub use windows_measurements::{
 #[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
 #[cfg(windows)]
+pub use windows_processes::{process_table_text, windows_process_readings};
+#[cfg(windows)]
 pub use windows_sockets::{
     LocalListener, LocalStream, ProcessProbe, dial_nonblocking, listener_descriptor, peer_pid, read_socket,
     stream_descriptor, wait_socket, write_socket,
@@ -78,6 +80,8 @@ mod windows_measurements;
 mod windows_ownership;
 #[cfg(windows)]
 mod windows_pipes;
+#[cfg(windows)]
+mod windows_processes;
 #[cfg(windows)]
 mod windows_sockets;
 
@@ -400,7 +404,7 @@ fn linux_process_row(pid: u32, status: &str, uid: u32) -> Option<String> {
 }
 
 /// Refuse process-table observation where the platform has no process-table implementation.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn process_table_text() -> io::Result<String> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -627,6 +631,12 @@ pub fn ordered_sync(path: &str) -> io::Result<()> {
 /// Refuse the Windows boot identity on another host.
 #[cfg(not(windows))]
 pub fn windows_boot_session() -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+}
+
+/// Refuse the Windows process readings on another host.
+#[cfg(not(windows))]
+pub fn windows_process_readings() -> io::Result<Vec<(u32, u32, u64, u64, u64)>> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
 }
 
