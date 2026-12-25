@@ -490,10 +490,11 @@ def describe_builtin_method_id() -> Description:
     ])
 
 def describe_bytes_method_id() -> Description:
-    """Distinguish decoding bytes from borrowing them as a slice."""
+    """Distinguish decoding bytes, borrowing them as a slice and measuring them."""
     return enum_schema(b"\x74\x76\xa7\xe2\xd4\xde\x00", "incan.graph.executable/1/BytesMethodId", [
         variant_schema(b"\x1a\xe3\xfc\xff\x1a\x58", "Decode", []),
         variant_schema(b"\xc6\x4a\x95\x3e\x4b\x13", "AsSlice", []),
+        variant_schema(b"\x58\xfa\x4b\xa6\xb2\xe3", "Len", []),
     ])
 
 def describe_callable_param() -> Description:
@@ -867,6 +868,9 @@ def describe_dict_method_id() -> Description:
         variant_schema(b"\x8a\xa3\x18\xeb\x7e\xaa", "Insert", []),
         variant_schema(b"\x20\x74\x01\x5b\xf3\x01", "ContainsKey", []),
         variant_schema(b"\x83\xb1\x2c\x22\x16\xef", "Clear", []),
+        variant_schema(b"\x4d\x61\x6d\x53\x98\x8e", "Pop", []),
+        variant_schema(b"\x2e\x1c\x96\x33\x09\x47", "SetDefault", []),
+        variant_schema(b"\xfb\x8e\x7a\x1a\x3c\xb7", "Items", []),
     ])
 
 def describe_enum_variant_target() -> Description:

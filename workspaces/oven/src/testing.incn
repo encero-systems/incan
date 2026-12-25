@@ -4,7 +4,7 @@ test in its own process, every invocation afresh, under the runner options of on
 """
 
 from rust::std::cell import RefCell
-from rust::std::env import temp_dir, var_os
+from rust::std::env import var_os
 from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::mem import take
@@ -23,6 +23,7 @@ from std.json import JsonValue
 from files import parse_json, read, read_bytes, write
 from bakery import bakery, fact_file
 from compiler_worker import TestWorker
+from ended_test_folders import remove_ended_test_folders
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
 from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
 from exit_status import signal_text
@@ -154,7 +155,7 @@ pub def run_tests(unit: UnitDescription, toolchain: Toolchain) -> Result[i32, st
     if made.code != 0:
         return Ok(made.code)
     file = Path(unit.source).name()
-    cases = selected_cases(made, tests_binary(unit), file, file)?
+    cases = selected_cases(made, tests_binary(unit), file, file, project=test_project(unit))?
     return run_session(cases, RunnerOptions(), 0)
 
 
@@ -182,9 +183,10 @@ pub model TestCase:
     pub native: str
     pub binary: str
     pub selected: Option[ProgramLaunch] = None
-    # The directory a Rust harness runs in; empty for an Incan test.
+    # The directory the test starts in: its project's root, or a Rust harness's project; empty for a test file of no
+    # project, which starts where the caller stands.
     pub project: str = ""
-    # The compiler that built this Rust harness.
+    # The compiler that built this Rust harness; none for an Incan test.
     pub rustc: Option[str] = None
     pub skip: Option[str] = None
     pub xfail: Option[str] = None
@@ -284,7 +286,7 @@ pub model TestCase:
             finished.note = f"{self.binary} has no test named {self.native}\n"
             return Ok(finished)
         # 2. The harness reports a Rust test it ignored as one ignored test.
-        if self.project != "" and passed and "1 ignored" in decoded(printed):
+        if self.rustc is not None and passed and "1 ignored" in decoded(printed):
             finished.outcome.status = Status.Skipped
             finished.outcome.reason = "Rust ignore attribute"
             return Ok(finished)
@@ -435,10 +437,24 @@ pub def collected_cases(binary: Path, file: str, label: str, path: str = "") -> 
     return cases_from_report(test_report(binary), binary, file, label, path, None)
 
 
+pub def test_project(unit: UnitDescription) -> str:
+    """
+    The folder a test of `unit` starts in: its project's root, so a relative path names the same file wherever the
+    caller stands. A test file that belongs to no project starts where the caller stands.
+    """
+    if unit.standalone_script:
+        return ""
+    return unit.project_root
+
+
 pub def selected_cases(
     made: Made, binary: Path, file: str, label: str, path: str = "", policy: ProgramPolicy = ProgramPolicy(),
+    project: str = "",
 ) -> Result[list[TestCase], str]:
-    """Read the report that belongs to the exact executable owned by every returned test case."""
+    """
+    Read the report that belongs to the exact executable owned by every returned test case; each case starts in
+    `project`.
+    """
     mut launch = ProgramLaunch.from_compilation(made, binary)?
     launch.select_authority(policy)?
     launch.check_test_provision()?
@@ -448,7 +464,12 @@ pub def selected_cases(
         match fact_file(bakery()?, fact, name):
             Some(payload) => report = payload
             None => return Err(f"the selected test executable {binary.0} has no report")
-    return cases_from_report(report, binary, file, label, path, Some(launch))
+    mut cases: list[TestCase] = []
+    for test_case in cases_from_report(report, binary, file, label, path, Some(launch))?:
+        mut started = test_case.clone()
+        started.project = project
+        cases.append(started)
+    return Ok(cases)
 
 
 def cases_from_report(
@@ -710,16 +731,6 @@ model Running:
     group: Option[Rc[RefCell[GroupCapture]]] = None
     monitor_group: bool = false
 
-    def discard_fixtures(self) -> None:
-        """
-        Remove the `incan-test-<pid>` directory the test process kept its built-in fixtures' directories in, when the
-        runner ended it at its time limit or a signal ended it, so its exit hook never ran. A contained test's directory
-        is in its private temporary directory, which the scratch removes with the rest.
-        """
-        directory = Path(str(temp_dir().display())).joinpath(f"incan-test-{self.child.borrow().id()}")
-        if directory.is_dir():
-            _ = directory.remove_tree()
-
 
 model Finished:
     """One settled test: its outcome, what it printed and why it failed when its output does not say."""
@@ -734,19 +745,24 @@ def execute(selected: list[TestCase], runner: RunnerOptions, mut owners: Dict[st
     """
     Run the selected tests, at most `--jobs` at once, each in a process of its own, and print each outcome in
     selection order as soon as every earlier one has settled. `--exitfirst` starts no test after a failure. A
-    runner-owned executable is retired once its last test has settled, or here when the run stops before that.
+    runner-owned executable is retired once its last test has settled, or here when the run stops before that. The
+    folders that test processes or runners which ended without removing them left beside the scratch are removed
+    before the first test starts and after the last one ended; a contained test's are in its private directory, which
+    goes with the scratch.
     """
     scratch = runner_scratch_directory()?
+    _ = remove_ended_test_folders(scratch)?
     mut active: list[Running] = []
     outcomes = execute_jobs(selected, runner, scratch, active, owners)
     for item in active:
         # A refused spawn, poll, or capture read leaves every previously started child here.
         _ = item.child.borrow_mut().kill()
         _ = item.child.borrow_mut().wait()
-        item.discard_fixtures()
+    ended = remove_ended_test_folders(scratch)
     retired = retire_remaining(selected, owners)
     cleanup = scratch.remove_tree().map_err((error) => f"test output directory: cannot {error.message()}")
     result = outcomes?
+    ended?
     retired?
     cleanup?
     return Ok(result)
@@ -875,8 +891,6 @@ def reaped(
             mut capture: BorrowedMut[GroupCapture] = held.deref_mut()
             ended = capture.observe(selected, item, runner, ended)?
             if let Some(terminal) = ended:
-                if let ChildTerminal.Signaled(_) = terminal:
-                    item.discard_fixtures()
                 settle_group(selected, item, terminal, elapsed, runner, capture, settled)?
                 for member in item.members:
                     if let Some(finished) = settled[member]:
@@ -888,8 +902,6 @@ def reaped(
         limit = selected[item.position].limit(runner)
         match ended:
             Some(terminal) =>
-                if let ChildTerminal.Signaled(_) = terminal:
-                    item.discard_fixtures()
                 finished = selected[item.position].judged(item, terminal, elapsed, runner)?
                 failed = failed or finished.outcome.failed()
                 settled[item.position] = Some(finished)
@@ -897,7 +909,6 @@ def reaped(
                 if limit > 0 and elapsed >= limit:
                     _ = item.child.borrow_mut().kill()
                     _ = item.child.borrow_mut().wait()
-                    item.discard_fixtures()
                     settled[item.position] = Some(selected[item.position].timed_out(item, elapsed, limit)?)
                     failed = true
                 else:

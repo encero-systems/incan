@@ -90,6 +90,14 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
         let error = CompileError::type_error(message.into(), operation.span).with_stable_code("INCAN-T0126");
         let error = match conflict.kind {
             ConflictKind::Permission => permission_origin(error, graph, facts, &operation.event),
+            ConflictKind::Moved(origin) if partial_kept_preset(graph, origin, facts) => error
+                .with_related_span(
+                    graph.nodes[origin].span,
+                    "a partial whose target keeps this value takes it here",
+                )
+                .with_hint(
+                    "Preset a copy the partial owns, `.clone()` of the value, or use the value before the partial",
+                ),
             ConflictKind::Moved(origin) => error
                 .with_related_span(graph.nodes[origin].span, "ownership transferred here")
                 .with_hint("Use the value before transferring it, or reinitialize the moved place before using it"),
@@ -266,25 +274,49 @@ fn builtin_result_conflict(
     ) && reader.span == operation.span
         && use_.as_ref().is_some_and(|use_| use_.span == operation.span)
     {
-        return CompileError::type_error(
+        let mut error = CompileError::type_error(
             format!("cannot let {subject} escape while it is still reading `{source}`"),
             operation.span,
         )
         .with_stable_code("INCAN-T0001")
-        .with_related_span(operation.span, format!("{subject} reads `{source}` and escapes here"))
-        .with_hint(reader.escape_hint(&source));
+        .with_related_span(operation.span, format!("{subject} reads `{source}` and escapes here"));
+        if let Some(clause) = later_clause_source(graph, loan, &reader) {
+            error = error.with_related_span(clause, format!("its later `for` clause iterates `{source}` here"));
+        }
+        return error.with_hint(reader.escape_hint(&source));
     }
     let mut error = CompileError::type_error(
         format!("cannot {action} `{source}` while {subject} is still reading it"),
         operation.span,
     )
     .with_stable_code("INCAN-T0001")
-    .with_related_span(reader.span, reader.origin_label(&source))
-    .with_related_span(operation.span, format!("`{source}` is {completed} here"));
+    .with_related_span(reader.span, reader.origin_label(&source));
+    if let Some(clause) = later_clause_source(graph, loan, &reader) {
+        error = error.with_related_span(clause, format!("its later `for` clause iterates `{source}` here"));
+    }
+    error = error.with_related_span(operation.span, format!("`{source}` is {completed} here"));
     if let Some(use_) = use_ {
         error = error.with_related_span(use_.span, reader.use_label());
     }
     error.with_hint(reader.hint(&source, ongoing))
+}
+
+/// The source span of the later `for` clause whose list the retained loan reads, when a generator retains a list one
+/// of its later clauses iterates: that clause's own loan is an ancestor held at its source, inside the generator.
+fn later_clause_source(graph: &Graph, loan: LoanId, reader: &LazyReader) -> Option<Span> {
+    if reader.kind != "generator expression" {
+        return None;
+    }
+    let reader = reader.span;
+    let source = &graph.loans.get(loan.0)?.source;
+    std::iter::successors(graph.loans.get(loan.0)?.parent, |id| graph.loans.get(id.0)?.parent).find_map(|id| {
+        let ancestor = graph.loans.get(id.0)?;
+        (ancestor.source == *source
+            && ancestor.span != reader
+            && reader.start <= ancestor.span.start
+            && ancestor.span.end <= reader.end)
+            .then_some(ancestor.span)
+    })
 }
 
 /// One source-level lazy reader, named when the retained value itself has a local binding, or the local alias whose
@@ -625,4 +657,12 @@ pub(super) struct DependentUse {
     pub(super) span: Span,
     loan: LoanId,
     holder: Option<incan_semantics_core::CanonicalSymbolId>,
+}
+
+/// Whether a graph node is the move of a local partial's preset into a partial whose target keeps it.
+pub(super) fn partial_kept_preset(graph: &Graph, node: usize, facts: &TypeCheckInfo) -> bool {
+    graph.nodes.get(node).is_some_and(|node| {
+        facts.expressions.local_partial_presets.get(&node.span)
+            == Some(&crate::typechecker::type_info::PresetHold::Kept)
+    })
 }

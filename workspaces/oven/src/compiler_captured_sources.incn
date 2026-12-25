@@ -46,6 +46,7 @@ from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
 from git_store import GitStore
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.path_components import place_below
 
 
 pub model PublishedSourceInputs:
@@ -709,11 +710,8 @@ def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
 
 
 def relative_to_root(path: str, root: str) -> Option[str]:
-    """Keep the selected spelling of a source beneath the given root."""
-    prefix = root + "/"
-    if path.startswith(prefix):
-        return Some(path[len(prefix):])
-    return None
+    """Keep the selected spelling of a source beneath the given root, its components joined with `/`."""
+    return place_below(path, root)
 
 
 def prefers_module_source(root: str, module: str, previous: str, current: str) -> Result[bool, str]:

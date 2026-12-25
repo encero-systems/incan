@@ -10,6 +10,7 @@ The authority is offline and committed: `scripts/registry-checksums.json` pins t
 tree, and each source archive's digest. Every fetched byte is checked against those pins before Oven reads it.
 """
 
+from host_programs import program_name
 from std.fs import Path
 from std.json import JsonValue
 from native_build import NativeContext, require_native_step, step
@@ -20,6 +21,7 @@ from release_git import command_text
 from release_helpers import manifest_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, make_directory
+from release_paths import placed_path
 
 const INDEX_REPOSITORY: str = "https://github.com/encero-systems/loaves.pub.git"
 # Source archives are OCI blobs of `<SOURCE_REGISTRY>/<scope>/<name>`, addressed by the digest the index pins.
@@ -265,16 +267,14 @@ pub def oven_surface(root: Path, launcher: Path) -> Result[Path, str]:
     """Expose the conductor as `oven`: the name a launcher runs as selects its surface, and only `oven` locks."""
     directory = root.joinpath("bin")
     io_result(directory.mkdir(false, false))?
-    oven = directory.joinpath("oven")
+    oven = directory.joinpath(program_name("oven"))
     io_result(oven.symlink_to(launcher))?
     return Ok(oven)
 
 
 def selected_path(toolchain: Path, path: str) -> Path:
     """A manifest's registry document, absolute or relative to its toolchain directory."""
-    if path.startswith("/"):
-        return Path(path)
-    return toolchain.joinpath(path)
+    return placed_path(toolchain, path)
 
 
 def rows(document: JsonValue, key: str) -> Result[list[JsonValue], str]:

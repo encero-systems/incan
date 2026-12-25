@@ -9,9 +9,9 @@
 //! the step returns that chain at once.
 
 use incan_mir_plan_native::{Operand, OperandKind, Place, PlanType, SourceSpan, place as plan_place};
-use incan_semantics_core::body_ir::{Block, Operand as SourceOperand, StorageAccess};
+use incan_semantics_core::body_ir::{Block, Operand as SourceOperand, OwnershipFact, StorageAccess};
 
-use crate::frame::{Builder, forget_owned, read_place, temporary};
+use crate::frame::{Builder, forget_owned, place_type, read_place, temporary};
 use crate::generator_expressions::{source_generator, step_capture_type};
 use crate::generators::generator_shape;
 use crate::lists::{is_owned_list, list_shape};
@@ -32,6 +32,35 @@ pub(crate) fn step_loans(block: &Block, captures: &[PlanType], bindings: &[i64])
             sources > 0 && is_owned_list(carrier) && reads(block, binding) == sources
         })
         .collect()
+}
+
+/// Lend the enclosing frame's list to a generator whose later clause iterates it, as the first source is lent
+/// (generators.md: a generator over a list place reads it in place, no whole-list snapshot): the capture holds a shared
+/// reference, and the checker retains the list's dependency for as long as the generator is used. A capture the frame
+/// moves at its last use keeps its owned storage, and any other capture keeps its carrier. Nothing is copied.
+pub(crate) fn outer_list_loan(
+    builder: &mut Builder,
+    block: &Block,
+    capture: &SourceOperand,
+    binding: i64,
+    span: &SourceSpan,
+) -> Result<Option<(Operand, PlanType)>, String> {
+    let SourceOperand::Place(read) = capture else {
+        return Ok(None);
+    };
+    if read.fact == OwnershipFact::Move
+        || !crate::generator_clauses::later_clauses(block)
+            .iter()
+            .any(|(_, source, _)| names_whole(source, binding))
+    {
+        return Ok(None);
+    }
+    let root = crate::checked_values::scalar_place(builder, &read.place, span)?;
+    let Some((leaf, depth)) = list_shape(&place_type(&builder.locals, &root)) else {
+        return Ok(None);
+    };
+    let reference = crate::list_values::list_borrow(builder, root, false, span)?;
+    Ok(Some((reference, PlanType::ListRef(leaf, depth))))
 }
 
 /// The input types of a step's captures: a shared list reference for a capture the step lends (`step_loans`), the

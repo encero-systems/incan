@@ -13,6 +13,7 @@ from check_support import (
     source_lines,
     write_stderr,
 )
+from release_paths import relative_text
 
 const USAGE: str = "usage: incan run scripts/check_reference_contract.incn -- [-h] [--base BASE] [--all] [paths ...]"
 const HELP: str = """
@@ -141,7 +142,7 @@ def selected_pages(root: Path, docs: Path, options: Options) -> Result[list[str]
         return changed_pages(root, options.base)
     mut pages: list[str] = []
     for path in docs.rglob("*.md").map_err(filesystem_error)?:
-        relative = path.0[len(docs.0) + 1:]
+        relative = relative_text(path.0, docs.0)
         if is_reference_page(relative):
             pages.append(relative)
     return Ok(sorted(pages))

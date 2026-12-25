@@ -5,6 +5,7 @@ declarations of a source or project, read from the same `c_binding` records its 
 """
 
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from std.json import JsonValue, parse
 from binding_receipt import binding_receipt
 from cli_help import refused_option
@@ -121,8 +122,8 @@ def relative_file(record: JsonValue, root: str) -> Result[str, str]:
     """The binding's file, relative to the inspected project when it is inside it."""
     span = json_result(record.require("span"))?
     file = required_text(span, "file")?
-    if file.startswith(root + "/"):
-        return Ok(file[len(root) + 1:])
+    if let Some(place) = place_below(file, root):
+        return Ok(place)
     return Ok(file)
 
 

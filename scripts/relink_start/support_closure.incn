@@ -2,6 +2,7 @@
 
 from bootstrap_io import toml_result
 from rust::std::fs import read_to_string
+from rust::std::path import Path as RustPath
 from std.fs import Path
 from std.toml import TomlErrorKind, TomlKind, TomlValue
 from release_git import command_text
@@ -77,7 +78,7 @@ def local_dependencies(source: str) -> Result[list[str], str]:
 
 def local_project(project: str, dependency: str) -> Result[str, str]:
     """Resolve a declared local edge within the archived Git tree without consulting the working filesystem."""
-    if dependency.startswith("/") or dependency == "":
+    if dependency == "" or RustPath.new(dependency).has_root() or RustPath.new(dependency).is_absolute():
         return Err(f"{project}: invalid local dependency {dependency}")
     mut parts = project.split("/")
     for component in dependency.split("/"):

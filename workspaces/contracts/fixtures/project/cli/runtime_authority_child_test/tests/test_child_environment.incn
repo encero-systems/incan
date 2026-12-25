@@ -47,7 +47,8 @@ def test_a_variable_set_at_run_time_reaches_a_child_only_when_readable(mut env: 
     env.set("INCAN_AUTHORITY_CEILING_FILE", "set-by-the-test")
     own = var(POLICY).map_err((_) => "precondition: the test has no launcher policy")?
     show("test child", printed("/usr/bin/env", [])?, own, list(NAMES))
-    show("test grandchild", printed("/bin/sh", ["-c", "/usr/bin/env"])?, own, [LATE_GRANTED, LATE_HIDDEN])
+    # `env` runs its argument with the environment it received, so the second `env` lists what the child passed on.
+    show("test grandchild", printed("/usr/bin/env", ["/usr/bin/env"])?, own, [LATE_GRANTED, LATE_HIDDEN])
     return Ok(None)
 
 
@@ -58,7 +59,7 @@ def test_a_policy_value_the_test_writes_never_reaches_its_child(mut env: TestEnv
     written value is `observe`, which would admit what the launch policy refuses.
     """
     own = var(POLICY).map_err((_) => "precondition: the test has no launcher policy")?
-    written = own.replace("\\"governed\\"", "\\"observe\\"")
+    written = own.replace('"governed"', '"observe"')
     assert written != own, "precondition: the written policy is the launch policy"
     env.set(POLICY, written)
     policies = [line for line in printed("/usr/bin/env", [])? if line.startswith(f"{POLICY}=")]

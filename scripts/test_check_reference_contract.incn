@@ -6,6 +6,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.regex import Regex
 from std.tempfile import TemporaryDirectory
+from develop import pre_commit_commands
 from check_reference_contract import page_findings, changed_pages
 from check_support import filesystem_error, git, read, repository_from_working_directory
 from check_test_support import Outcome, write
@@ -36,7 +37,7 @@ def require_specific_exception_phrases() -> Result[None, str]:
     root = temporary.path().resolve().map_err(filesystem_error)?
     repository = repository_from_working_directory()?
     write(root, "AGENTS.md", "")?
-    for file in ["check_reference_contract.incn", "check_support.incn"]:
+    for file in ["check_reference_contract.incn", "check_support.incn", "release_paths.incn"]:
         write(root, f"scripts/{file}", read(repository.joinpath(f"scripts/{file}"))?)?
 
     page = "tooling/reference/example.md"
@@ -124,13 +125,14 @@ def test_changed_pages_include_untracked_reference_pages() -> Result[None, str]:
 def test_make_checks_every_reference_page() -> Result[None, str]:
     """Both verification targets run the full reference scan, even if a comment mentions it."""
     root = repository_from_working_directory()?
-    for target in ["docs", "pre-commit"]:
+    for target in ["docs"]:
         mut command = Command.new("make")
         command.current_dir(root.0).arg("-n").arg(target).arg("INCAN=incan")
         output = command.output().map_err((error) => f"cannot inspect make {target}: {error}")?
         assert output.status.success()
         commands = RustString.from_utf8(output.stdout).map_err((error) => error.to_string())?
         assert invokes_full_reference_scan(commands), target
+    assert ["run", "scripts/check_reference_contract.incn", "--", "--all"] in pre_commit_commands()
     comment = "# " + FULL_REFERENCE_SCAN
     assert not invokes_full_reference_scan(comment), "a commented recipe cannot run the reference scan"
     check_repository_checker_usage(root)?

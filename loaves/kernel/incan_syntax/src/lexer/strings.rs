@@ -55,6 +55,11 @@ impl<'a> Lexer<'a> {
             Some('r') => EscapeResult::Char('\r'),
             Some('\\') => EscapeResult::Char('\\'),
             Some('u') if self.peek() == Some('{') => self.scan_unicode_scalar_escape(escape_start, quote),
+            // A backslash before a CRLF line break escapes the break, as one before LF does.
+            Some('\r') if self.peek() == Some('\n') => {
+                self.advance();
+                EscapeResult::Unknown('\n')
+            }
             Some(q) if q == quote => EscapeResult::Char(q),
             Some(c) => EscapeResult::Unknown(c),
             None => EscapeResult::Eof,
@@ -213,6 +218,10 @@ impl<'a> Lexer<'a> {
                     self.errors
                         .push(errors::unterminated_string_newline(Span::new(start, self.current_pos)));
                     break;
+                }
+                // A CRLF line break in a triple-quoted string is one `\n` of its value, as in a file with LF breaks.
+                Some('\r') if triple && self.peek_next() == Some('\n') => {
+                    self.advance();
                 }
                 Some('\\') => {
                     self.advance();

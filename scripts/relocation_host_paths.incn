@@ -8,7 +8,7 @@ audit learns those paths from the run instead of from a fixed list:
   home), as given;
 - the folder at the top of each of those paths (its first two components, such as `/Volumes/Builds` or
   `/home/runner`), which also holds the earlier build folders whose units a release reuses;
-- the builder's home folder (`HOME`), which holds its Rust toolchain;
+- the builder's home folder (`HOME`, or `USERPROFILE`), which holds its Rust toolchain;
 - the temporary folder, unless it is a folder every process of the host shares (`/tmp`, `/var/tmp`), whose paths
   cannot be told apart from the examples upstream crates write into their documentation.
 
@@ -20,6 +20,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.regex import Regex
 from check_support import regex_result
+from release_paths import is_absolute_path
 
 # Temporary folders every process of a host shares: a path below them names no particular build.
 const SHARED_TEMPORARY_FOLDERS: FrozenList[str] = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"]
@@ -61,7 +62,10 @@ pub def learned_host_paths(named: list[str]) -> list[HostPath]:
         if path != "":
             learned = with_spellings(learned, path, HostPathKind.Named)
             learned = with_spellings(learned, top_folder(path), HostPathKind.Volume)
-    learned = with_spellings(learned, get_or("HOME", ""), HostPathKind.UserHome)
+    mut user_home = get_or("HOME", "")
+    if user_home == "":
+        user_home = get_or("USERPROFILE", "")
+    learned = with_spellings(learned, user_home, HostPathKind.UserHome)
     temporary = str(temp_dir().display())
     if not shared_temporary(without_trailing_slash(temporary)):
         learned = with_spellings(learned, temporary, HostPathKind.Temporary)
@@ -86,12 +90,22 @@ def sorted_longest_first(hosts: list[HostPath]) -> list[HostPath]:
 def with_spellings(mut extended: list[HostPath], path: str, kind: HostPathKind) -> list[HostPath]:
     """`extended` with `path` and its resolved spelling, each once; the root folder alone is never a host path."""
     trimmed = without_trailing_slash(path)
-    if not trimmed.startswith("/"):
+    if not is_absolute_path(trimmed) and not windows_path(trimmed):
         return extended
     mut spellings = [trimmed]
-    match Path(trimmed).resolve():
-        Ok(resolved) => spellings.append(without_trailing_slash(resolved.0))
-        Err(_) => pass
+    if is_absolute_path(trimmed):
+        match Path(trimmed).resolve():
+            Ok(resolved) => spellings.append(without_trailing_slash(resolved.0))
+            Err(_) => pass
+    if windows_path(trimmed):
+        plain = plain_windows_path(trimmed)
+        spellings += [plain, plain.replace("\\", "/")]
+        if plain.startswith("\\\\"):
+            spellings.append("\\\\?\\UNC\\" + plain[2:])
+        else:
+            spellings.append("\\\\?\\" + plain)
+        spellings += [spelling.replace("\\", "/") for spelling in spellings]
+        spellings += [spelling.replace("\\", "\\\\") for spelling in spellings]
     for spelling in spellings:
         if spelling != "" and len([host for host in extended if host.path == spelling]) == 0:
             extended.append(HostPath(path=spelling, kind=kind))
@@ -101,13 +115,19 @@ def with_spellings(mut extended: list[HostPath], path: str, kind: HostPathKind) 
 def without_trailing_slash(path: str) -> str:
     """`path` without the slashes it ends with."""
     mut end = len(path)
-    while end > 0 and path[end - 1] == "/":
+    while end > 0 and (path[end - 1] == "/" or (windows_path(path) and path[end - 1] == "\\")):
         end -= 1
     return path[:end]
 
 
 def top_folder(path: str) -> str:
     """The first two components of an absolute path, or the path itself when it has fewer."""
+    if windows_path(path):
+        plain = plain_windows_path(path).replace("\\", "/")
+        parts = [part for part in plain.split("/") if part != ""]
+        if plain.startswith("//"):
+            return "//" + "/".join(parts[:2])
+        return "/".join(parts[:3])
     parts = path.split("/")
     if len(parts) < 3:
         return path
@@ -136,18 +156,24 @@ pub model HostScan:
         survives the replacement of the bytes around it.
         """
         mut found: list[HostOccurrence] = []
+        mut covered: list[tuple[int, int]] = []
         # A host path below another one is only searched for when the one above it occurs.
-        if len([host for host in self.hosts if not below_shorter_host(host, self.hosts) and host.path in text]) == 0:
+        if len([host for host in self.hosts if windows_path(host.path) or (
+            not below_shorter_host(host, self.hosts) and host.path in text
+        )]) == 0:
             return []
         for index in range(len(self.hosts)):
             host = self.hosts[index].clone()
             for occurrence in self.searches[index].find_iter(text):
                 quoted = occurrence.as_str()
+                if len([span for span in covered if occurrence.start() >= span[0] and occurrence.end() <= span[1]]) > 0:
+                    continue
                 # The host path is only a start of another name here, such as `/home/runner` in `/home/runner2`.
-                if len(quoted) > len(host.path) and quoted[len(host.path)] != "/":
+                if len(quoted) > len(host.path) and quoted[len(host.path)] not in ["/", "\\"]:
                     continue
                 if not inside_installation(quoted, installation) and not below_longer_host(quoted, host, self.hosts):
                     found.append(HostOccurrence(host=host, quoted=quoted))
+                    covered.append((occurrence.start(), occurrence.end()))
         return found
 
 
@@ -159,7 +185,10 @@ pub def host_scan(hosts: list[HostPath]) -> Result[HostScan, str]:
     tail += f"]{{0,{QUOTED_PATH_LIMIT}}}"
     mut searches: list[Regex] = []
     for host in hosts:
-        searches.append(regex_result(Regex(regex_literal(host.path) + tail))?)
+        flags = match windows_path(host.path):
+            true => "(?i)"
+            false => ""
+        searches.append(regex_result(Regex(flags + regex_literal(host.path) + tail))?)
     return Ok(HostScan(hosts=hosts, searches=searches))
 
 
@@ -176,7 +205,7 @@ def regex_literal(text: str) -> str:
 def below_longer_host(path: str, host: HostPath, hosts: list[HostPath]) -> bool:
     """Whether a longer host path than `host` also holds `path`, so the occurrence is counted under that one."""
     for longer in hosts:
-        if len(longer.path) > len(host.path) and (path == longer.path or path.startswith(longer.path + "/")):
+        if len(longer.path) > len(host.path) and spelling_contains(path, longer.path):
             return true
     return false
 
@@ -184,7 +213,7 @@ def below_longer_host(path: str, host: HostPath, hosts: list[HostPath]) -> bool:
 def below_shorter_host(host: HostPath, hosts: list[HostPath]) -> bool:
     """Whether another, shorter host path holds `host`, so `host` can only occur where that one does."""
     for shorter in hosts:
-        if len(shorter.path) < len(host.path) and host.path.startswith(shorter.path + "/"):
+        if len(shorter.path) < len(host.path) and spelling_contains(host.path, shorter.path):
             return true
     return false
 
@@ -192,6 +221,43 @@ def below_shorter_host(host: HostPath, hosts: list[HostPath]) -> bool:
 def inside_installation(path: str, installation: list[str]) -> bool:
     """Whether the path names the installation itself or a file inside it, by any of its spellings."""
     for root in installation:
-        if path == root or path.startswith(root + "/"):
+        if scan_contains(path, root):
             return true
     return false
+
+
+def windows_path(path: str) -> bool:
+    """Whether scanned text names a drive or network path, even when the audit itself runs on another host."""
+    return path.startswith("\\\\") or path.startswith("//") or (
+        len(path) >= 3 and path[0].lower() in "abcdefghijklmnopqrstuvwxyz" and path[1] == ":" and path[2] in ["/", "\\"]
+    )
+
+
+def plain_windows_path(path: str) -> str:
+    """The comparable plain spelling of drive, UNC and JSON-escaped Windows path text."""
+    mut plain = path.replace("/", "\\")
+    if "\\\\" in plain[2:]:
+        plain = plain.replace("\\\\", "\\")
+    if plain.lower().startswith("\\\\?\\unc\\"):
+        return "\\\\" + plain[8:]
+    if plain.startswith("\\\\?\\"):
+        return plain[4:]
+    return plain
+
+
+def scan_contains(path: str, root: str) -> bool:
+    """Compare audit text using the path format it carries; Windows spellings fold case and separators."""
+    if windows_path(root):
+        inner = plain_windows_path(path).replace("\\", "/").lower()
+        outer = plain_windows_path(root).replace("\\", "/").lower()
+        return inner == outer or inner.startswith(outer + "/")
+    return path == root or path.startswith(root + "/")
+
+
+def spelling_contains(path: str, root: str) -> bool:
+    """Whether one raw search spelling contains another, without treating an unmatched alias as an occurrence."""
+    if windows_path(root):
+        inner = path.lower()
+        outer = root.lower()
+        return inner == outer or inner.startswith(outer + "/") or inner.startswith(outer + "\\")
+    return path == root or path.startswith(root + "/")

@@ -1,6 +1,9 @@
 """Verify that release phases reclaim only products with no remaining reader."""
 
+from host_programs import program_name
 from rust::std::fs import Permissions, set_permissions
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_status import FileStatus
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::time import Instant
 from std.fs import Path
@@ -32,7 +35,7 @@ def test_fixed_point_retains_equal_bytes_once_and_keeps_mismatches() -> Result[N
     root = temporary.path()
     driver = root.joinpath("driver")
     floor = root.joinpath("floor")
-    oven = root.joinpath("oven")
+    oven = root.joinpath(program_name("oven"))
     artifacts = [
         Artifact(name="driver", path=driver), Artifact(name="floor", path=floor), Artifact(name="oven", path=oven),
     ]
@@ -44,15 +47,18 @@ def test_fixed_point_retains_equal_bytes_once_and_keeps_mismatches() -> Result[N
     second = snapshot_generation(root, artifacts, "two", first, for_successor=true)?
     third = snapshot_generation(root, artifacts, "three", second)?
     write(driver, "another driver")?
-    assert root.joinpath("two/driver").is_symlink()
+    assert not root.joinpath("two/driver").is_symlink()
+    first_file = FileStatus.of_path(RustPath.new(first["driver"].path.0), false).map_err((error) => str(error))?
+    second_file = FileStatus.of_path(RustPath.new(second["driver"].path.0), false).map_err((error) => str(error))?
+    assert first_file.same_file(second_file)
     assert second["driver"].sha256 == first["driver"].sha256
     assert read(root.joinpath("two/driver"))? == "unchanged driver"
     assert not root.joinpath("two/floor").is_symlink()
     assert first["floor"].sha256 != second["floor"].sha256
     assert read(first["floor"].path)? == "first floor"
     assert read(second["floor"].path)? == "changed floor"
-    assert not root.joinpath("two/oven").is_symlink()
-    assert third["oven"].path.is_symlink()
+    assert not root.joinpath(program_name("two/oven")).is_symlink()
+    assert not third["oven"].path.is_symlink()
     assert read(third["driver"].path)? == "unchanged driver"
     return Ok(None)
 
@@ -68,7 +74,7 @@ def test_packed_build_scratch_keeps_fixed_point_inputs_and_verifier_reuse() -> R
     oven_target = paths.source.joinpath("workspaces/oven/target")
     support = paths.lane.joinpath("support-build")
     lsp_target = paths.source.joinpath("loaves/toolchain/incan-lsp/target")
-    helper = paths.lane.joinpath("out/native-builds/toolchain-native")
+    helper = paths.lane.joinpath(program_name("out/native-builds/toolchain-native"))
     archive = paths.bundle.joinpath("toolchain.tar.zst")
     built_bakery = paths.home.joinpath("bakery")
     verifier_bakery = paths.output.joinpath("verification-home/bakery")
@@ -153,7 +159,8 @@ def test_verification_targets_stay_until_every_consumer_finishes() -> Result[Non
         write(evidence.joinpath("contracts.log"), "census")?
         home = temporary.path().joinpath("home")
         installation = Installation(
-            root=root, home=home, oven=home.joinpath("bin/incan"), lsp=home.joinpath("bin/incan-lsp"), run=evidence,
+            root=root, home=home, oven=home.joinpath(program_name("bin/incan")),
+            lsp=home.joinpath(program_name("bin/incan-lsp")), run=evidence,
             jobs=1, timeout_seconds=1,
         )
         if not rust_finishes_first:
@@ -278,7 +285,7 @@ def test_the_seed_census_bakes_into_a_store_the_release_retires_at_its_join() ->
     temporary = io_result(TemporaryDirectory.try_new())?
     paths = release_paths(temporary.path().joinpath("out"))
     seed = temporary.path().joinpath("seed")
-    oven = seed.joinpath("bin/incan")
+    oven = seed.joinpath(program_name("bin/incan"))
     for directory in [oven.parent(), reference_bakery(paths.output).joinpath("payloads"), paths.output.joinpath(
         "reference-contracts-scratch/case",
     )]:
@@ -297,7 +304,7 @@ def test_the_seed_census_bakes_into_a_store_the_release_retires_at_its_join() ->
         paths=paths,
         seed_home=seed,
         seed_oven=oven,
-        seed_lsp=seed.joinpath("bin/incan-lsp"),
+        seed_lsp=seed.joinpath(program_name("bin/incan-lsp")),
         target=host_target()?,
         started=Instant.now(),
         trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,

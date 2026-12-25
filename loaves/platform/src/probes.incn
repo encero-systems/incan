@@ -10,6 +10,7 @@ from rust::incan_platform_clock import (
     current_process_live_allocated as native_current_live_allocated,
     darwin_sysctl_number,
     process_table_text,
+    windows_physical_memory,
 )
 
 # Where each reading sits in a process row `PID\tPARENT\tFOOTPRINT\tPEAK\tRESIDENT\tNAME` of the platform adapter.
@@ -196,7 +197,8 @@ pub def allowed_cpus() -> Result[int, str]:
 
 pub def usable_physical_memory() -> Result[int, str]:
     """
-    The physical memory the running kernel can use, in bytes: `hw.memsize_usable` on macOS, `MemTotal` on Linux.
+    The physical memory the running kernel can use, in bytes: `hw.memsize_usable` on macOS, `MemTotal` on Linux, the
+    system's physical memory size on Windows.
 
     This is the capacity of the host, or of the virtual machine a guest kernel runs in; a limit the deployment enforces
     on this process is `deployment_memory`. Another platform, a failed read and a nonpositive reading are errors.
@@ -205,6 +207,9 @@ pub def usable_physical_memory() -> Result[int, str]:
         return positive_bytes(USABLE_MEMORY_KEY, darwin_reading(USABLE_MEMORY_KEY)?)
     if OS == "linux":
         return linux_total_memory()
+    if OS == "windows":
+        bytes = windows_physical_memory().map_err((error) => f"Windows physical memory: {error}")?
+        return positive_bytes("Windows physical memory", int(bytes))
     return Err(f"usable physical memory: no probe on {OS}")
 
 

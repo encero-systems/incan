@@ -481,6 +481,11 @@ impl Builder<'_> {
                     result.incoming = retained.incoming;
                     result.loans.extend(retained.loans);
                 }
+            } else if let crate::ast::ComprehensionClause::For { iter, .. } = clause
+                && let Some(retained) = self.later_clause_list(iter, span, result.incoming.clone(), escaping)?
+            {
+                result.incoming = retained.incoming;
+                result.loans.extend(retained.loans);
             }
         }
         if self.static_effects.is_some() {
@@ -493,6 +498,80 @@ impl Builder<'_> {
             return Ok(result);
         }
         self.carry_result(result.loans, span, result.incoming)
+    }
+
+    /// A later `for` clause over a whole list of the enclosing frame reads it in place, as the first source does
+    /// (generators.md): the generator retains a shared dependency on the list, held from the clause's source span so
+    /// a refusal can name the clause. An escaping generator takes a transferable local list's storage instead. Any
+    /// other later source, such as one a previous clause binds, is not a dependency of the generator's own.
+    fn later_clause_list(
+        &mut self,
+        iter: &Spanned<Expr>,
+        span: Span,
+        incoming: Vec<usize>,
+        escaping: bool,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        use incan_semantics_core::SemanticSourceTargetKind;
+
+        let facts = &self.checker.type_info;
+        let list = matches!(facts.expr_type(iter.span),
+            Some(ResolvedType::Generic(name, arguments))
+                if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1);
+        let Some(super::Place {
+            root: Root::Binding(identity),
+            projection,
+        }) = super::super::checked_graph_place(iter, facts)
+        else {
+            return Ok(None);
+        };
+        let enclosing = !(span.start <= identity.declaration_span.start && identity.declaration_span.end <= span.end);
+        if !list
+            || !enclosing
+            || !projection.is_empty()
+            || !matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
+            )
+        {
+            return Ok(None);
+        }
+        let Some(path) = self.optional_place(iter)? else {
+            return Ok(None);
+        };
+        let transferable = path.place.projection.is_empty()
+            && path.through.is_none()
+            && self
+                .graph
+                .permissions
+                .get(&path.place.root)
+                .is_some_and(|permission| permission.transferable);
+        if escaping && transferable {
+            let incoming = self.event(
+                incoming,
+                Event::Access {
+                    place: path.place,
+                    access: Access::Move,
+                    through: None,
+                },
+                span,
+            );
+            return Ok(Some(RetainedResult {
+                incoming,
+                loans: Vec::new(),
+            }));
+        }
+        let loan = LoanId(self.graph.loans.len());
+        self.graph.loans.push(Loan {
+            source: path.place,
+            kind: LoanKind::Shared,
+            writable: false,
+            parent: path.through,
+            span: iter.span,
+        });
+        Ok(Some(RetainedResult {
+            incoming: self.event(incoming, Event::Borrow(loan), span),
+            loans: vec![loan],
+        }))
     }
 
     /// Captured lazy values keep their existing sources and deferred effects through the outer reader. Inspect

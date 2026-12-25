@@ -111,6 +111,7 @@ impl TypeChecker {
                 |checker| &mut checker.lazy_result_bodies,
                 |checker| &mut checker.iteration_replacement_bodies,
                 |checker| &mut checker.dictionary_lookup_bodies,
+                |checker| &mut checker.entry_view_bodies,
                 |checker| &mut checker.loop_item_bodies,
             ] {
                 if bodies(self).contains(identity) {

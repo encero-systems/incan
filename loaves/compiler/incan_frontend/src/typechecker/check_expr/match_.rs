@@ -23,6 +23,11 @@ use super::match_coverage::{coverage_row_head_is_wild, expand_coverage_heads};
 mod enum_payloads;
 mod match_checking;
 mod patterns;
+
+#[cfg(test)]
+#[path = "match_/discarded_match_tests.rs"]
+mod discarded_match_tests;
+
 use crate::typechecker::check_stmt::{TupleShape, classify_tuple_shape};
 
 #[derive(Clone)]

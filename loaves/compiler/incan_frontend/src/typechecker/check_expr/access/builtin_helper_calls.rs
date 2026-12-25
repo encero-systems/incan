@@ -310,32 +310,33 @@ impl TypeChecker {
         }
     }
 
-    /// Validate `dict.get(key, default)`: two positional arguments, a key of the key type and a default of the value
-    /// type, since the call is the value itself (the entry's, or `default` when no entry holds `key`).
-    pub(super) fn validate_dict_get_with_default(
+    /// Validate `dict.get(key, default)`, `dict.pop(key, default)` or `dict.setdefault(key, default)`: two positional
+    /// arguments, a key of the key type and a default of the value type, since the call yields the entry's value or
+    /// `default` when no entry holds `key`. `callee` names the method in a refusal.
+    pub(super) fn validate_dict_key_and_default(
         &mut self,
+        callee: &'static str,
         key_ty: &ResolvedType,
         value_ty: &ResolvedType,
         args: &[CallArg],
         arg_types: &[ResolvedType],
     ) {
-        const CALLEE: &str = "Dict.get";
         for ((arg, actual), expected) in args.iter().zip(arg_types).zip([key_ty, value_ty]) {
             let expr = match arg {
                 CallArg::Positional(expr) => expr,
                 CallArg::Named(name, _) => {
                     self.errors
-                        .push(errors::unknown_keyword_argument(CALLEE, &name.node, name.span));
+                        .push(errors::unknown_keyword_argument(callee, &name.node, name.span));
                     continue;
                 }
                 CallArg::PositionalUnpack(expr) => {
                     self.errors
-                        .push(errors::call_unpack_without_rest(CALLEE, "*", expr.span));
+                        .push(errors::call_unpack_without_rest(callee, "*", expr.span));
                     continue;
                 }
                 CallArg::KeywordUnpack(expr) => {
                     self.errors
-                        .push(errors::call_unpack_without_rest(CALLEE, "**", expr.span));
+                        .push(errors::call_unpack_without_rest(callee, "**", expr.span));
                     continue;
                 }
             };
@@ -346,7 +347,7 @@ impl TypeChecker {
                 self.record_value_destination_if_compatible(expr.span, actual, expected);
             } else {
                 self.errors.push(errors::call_argument_type_mismatch(
-                    CALLEE,
+                    callee,
                     None,
                     &self.diagnostic_type(expected),
                     &self.diagnostic_type(actual),

@@ -23,7 +23,7 @@ fn counted(items: RosterItems, demands: Arc<AtomicUsize>) -> RosterItems {
 /// receiver read of the last function then opens one item.
 #[test]
 fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 24);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
     let largest_item = |count: usize| -> Result<(super::EncodedPlanRoster, usize), Box<dyn std::error::Error>> {
         let mut module = repeated(count, 1)?;
         let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
@@ -50,6 +50,7 @@ fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
     let items = counted(encoded.supplier(), Arc::clone(&demands));
     let view = internal_models_native::checker_records::decode_owned_namespace_view(
         &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],
             body_ir: encoded.directory.clone(),

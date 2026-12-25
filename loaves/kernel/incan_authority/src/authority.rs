@@ -21,7 +21,8 @@ use incan_lang::lang::stdlib::HostCapability;
 pub use grants::{AuthorityGrantSet, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant};
 pub use invocation::{
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority,
-    LAUNCHER_RESERVED_ENVIRONMENT, PRIVATE_DIRECTORY_VARIABLE, TEST_CASES_CHANNEL, launcher_reserved,
+    LAUNCHER_RESERVED_ENVIRONMENT, PRIVATE_DIRECTORY_VARIABLE, PRIVATE_DIRECTORY_VARIABLES, TEST_CASES_CHANNEL,
+    launcher_reserved, private_directory_variables, private_directory_variables_on,
 };
 pub use launch::{LaunchAuthority, prepare_launch_authority};
 pub use policy::{

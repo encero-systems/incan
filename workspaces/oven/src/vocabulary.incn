@@ -12,6 +12,7 @@ from observation import file_digest, observe
 from graph_queries import nested
 from publication import publish
 from rust_target import decoded
+from core_process import set_environment
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_compiler import compile_prepared_unit_completion
@@ -24,7 +25,7 @@ from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
 from error_text import json_result
 from target_selection import cross_target
-from pub::incan_platform.path_components import path_below
+from pub::incan_platform.path_components import place_below
 
 
 model RegistrationUnit:
@@ -166,8 +167,8 @@ def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
     """Name an entry in the authored source root there, or an external entry in the generated adapter's root."""
     relative = entry.replace(".", "/")
     path = Path(unit.project_root).joinpath(relative).0
-    if path.startswith(unit.source_root + "/"):
-        return "loaf." + path[len(unit.source_root) + 1:].replace("/", ".")
+    if let Some(place) = place_below(path, unit.source_root):
+        return "loaf." + place.replace("/", ".")
     return "loaf." + entry
 
 
@@ -292,9 +293,11 @@ pub def selected_vocabulary_entry(unit: UnitDescription) -> Result[Option[str], 
         Some(declared) =>
             root = Path(unit.project_root).resolve().map_err((error) => f"cannot {error.message()}")?
             entry = root.joinpath(declared).resolve().map_err((error) => f"cannot {error.message()}")?
-            if not path_below(entry.0, root.0) or not entry.is_file() or not entry.0.endswith(".incn"):
+            relative = match place_below(entry.0, root.0):
+                Some(place) => place
+                None => return Err("[vocab] entry must name an Incan module inside the Loaf")
+            if not entry.is_file() or not entry.0.endswith(".incn"):
                 return Err("[vocab] entry must name an Incan module inside the Loaf")
-            relative = entry.0[len(root.0) + 1:]
             for part in relative[:-5].split("/"):
                 if not valid_module_name(part):
                     return Err(f"[vocab] entry has an invalid module name: {part}")
@@ -330,7 +333,8 @@ def registration_main(entry: str) -> str:
 def run_registration(output: Path) -> Result[JsonValue, str]:
     """Capture one producer registration without ambient environment access and require a valid JSON payload."""
     mut command = Command.new(output.0)
-    _ = command.env_clear()
+    # The child environment every Oven child gets, without the caller's own variables.
+    set_environment(command, {})
     captured = command.output().map_err((error) => f"cannot run vocabulary registration: {error}")?
     if not captured.status.success():
         return Err(f"vocabulary registration failed: {captured.status}")

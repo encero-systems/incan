@@ -716,3 +716,7 @@ mod slice_inputs_tests;
 #[cfg(test)]
 #[path = "validation/owned_inputs_tests.rs"]
 mod owned_inputs_tests;
+
+#[cfg(test)]
+#[path = "validation/hashed_keys_tests.rs"]
+mod hashed_keys_tests;

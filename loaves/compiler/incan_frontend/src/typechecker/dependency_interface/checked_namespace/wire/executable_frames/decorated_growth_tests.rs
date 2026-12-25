@@ -174,6 +174,7 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
 
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        package_paths: Vec::new(),
         module: SOURCE.into(),
         interface: vec![1],
         body_ir: records.namespace.directory.clone(),
@@ -303,7 +304,7 @@ fn decorated_bindings_past_one_page_are_paged() -> Result<(), Box<dyn std::error
     use super::field;
 
     const COPIES: usize = 8_000;
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 24);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
     let mut module = checked_module(&functions(1, true))?;
     let binding = module.decorated_bindings[0].clone();
     let identity = binding.original_body.canonical.clone();
@@ -377,6 +378,7 @@ fn decorated_bindings_past_one_page_are_paged() -> Result<(), Box<dyn std::error
     // the rows; finishing the placement reads every row.
     let record =
         internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],
             body_ir: records.roster.directory.clone(),

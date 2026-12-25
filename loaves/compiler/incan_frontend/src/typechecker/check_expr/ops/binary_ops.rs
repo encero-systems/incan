@@ -801,6 +801,19 @@ impl TypeChecker {
             ResolvedType::Bool
         } else if (is_str_like)(&left_ty) && (is_str_like)(&right_ty) {
             ResolvedType::Bool
+        } else if is_bytes_like(&left_ty) && is_bytes_like(&right_ty) {
+            // Bytes compare as text does: owned and frozen in any combination, ordering byte by byte.
+            ResolvedType::Bool
+        } else if (is_bytes_like(&left_ty) && is_str_like(&right_ty))
+            || (is_str_like(&left_ty) && is_bytes_like(&right_ty))
+        {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(&left_ty),
+                &op.to_string(),
+                &self.diagnostic_type(&right_ty),
+                span,
+            ));
+            ResolvedType::Bool
         } else if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
             && left_ty.option_inner_type().is_some_and(is_str_like)
             && right_ty.option_inner_type().is_some_and(is_str_like)
@@ -892,6 +905,22 @@ impl TypeChecker {
         if lhs_is_str && rhs_is_str {
             return ResolvedType::Bool;
         }
+        // bytes in bytes asks, as text in text does, whether the needle occurs in the haystack; bytes has no
+        // single-element probe, as text has none, and bytes beside text is refused with both conversions.
+        let lhs_is_bytes = is_bytes_like(&left_ty);
+        let rhs_is_bytes = is_bytes_like(&right_ty);
+        if lhs_is_bytes && rhs_is_bytes {
+            return ResolvedType::Bool;
+        }
+        if (lhs_is_bytes && rhs_is_str) || (lhs_is_str && rhs_is_bytes) {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(&left_ty),
+                &op.to_string(),
+                &self.diagnostic_type(&right_ty),
+                span,
+            ));
+            return ResolvedType::Bool;
+        }
 
         // A `const` frozen collection answers membership as its mutable form does: an element of a
         // `FrozenList` or `FrozenSet`, a key of a `FrozenDict`. A text element or key takes any text probe.
@@ -976,7 +1005,7 @@ impl TypeChecker {
 
         // Fallback: keep previous permissive behavior but note mismatch.
         self.errors.push(errors::type_mismatch(
-            "supported membership (str, list, set, dict)",
+            "supported membership (str, bytes, list, set, dict)",
             &format!(
                 "{} {} {}",
                 self.diagnostic_type(&left_ty),
@@ -1070,3 +1099,7 @@ mod optional_text_tests {
 #[cfg(test)]
 #[path = "bytes_join_tests.rs"]
 mod bytes_join_tests;
+
+#[cfg(test)]
+#[path = "bytes_operator_tests.rs"]
+mod bytes_operator_tests;

@@ -9,7 +9,6 @@ main = "src/main.incn"
 allow = [
     "host.env.read:key=INCAN_CHILD_LATE_GRANTED",
     "host.process.spawn:executable=/usr/bin/env",
-    "host.process.spawn:executable=/bin/sh",
 ]
 
 [tool.incan.authority.targets.aarch64-unknown-linux-gnu]

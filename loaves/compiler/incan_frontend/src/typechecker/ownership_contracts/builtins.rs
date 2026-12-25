@@ -26,6 +26,12 @@ pub(super) fn selects_mutable_option_payload(facts: &TypeCheckInfo, span: Span) 
     facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Option(OptionMethodId::AsMut))
 }
 
+/// Whether the call at `span` is a builtin `dict.setdefault`, whose result is an exclusive view of the entry it
+/// selects, as `Option.as_mut` is of its payload.
+pub(super) fn selects_dictionary_entry(facts: &TypeCheckInfo, span: Span) -> bool {
+    facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Dict(DictMethodId::SetDefault))
+}
+
 /// Whether the checked builtin evaluates its receiver and inputs as reads. These families return independent
 /// storage, except for collection elements whose checked result can retain an existing loan.
 pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg]) -> bool {
@@ -33,12 +39,14 @@ pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg])
         operation,
         BuiltinMethodId::Str(_)
             | BuiltinMethodId::FrozenStr(_)
-            | BuiltinMethodId::Bytes(BytesMethodId::Decode)
+            | BuiltinMethodId::Bytes(BytesMethodId::Decode | BytesMethodId::Len)
             | BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Decode)
             | BuiltinMethodId::Float(..)
             | BuiltinMethodId::IntegerHelper(..)
             | BuiltinMethodId::NumericResize(..)
-            | BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values | DictMethodId::ContainsKey)
+            | BuiltinMethodId::Dict(
+                DictMethodId::Keys | DictMethodId::Values | DictMethodId::Items | DictMethodId::ContainsKey
+            )
             | BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr)
             | BuiltinMethodId::Option(OptionMethodId::Copied)
     ) || (operation == BuiltinMethodId::Dict(DictMethodId::Get) && arguments.len() == 1)
@@ -89,7 +97,9 @@ pub(super) fn retained_dictionary_iterator(facts: &TypeCheckInfo, span: Span) ->
 pub(super) fn dictionary_source(facts: &TypeCheckInfo, span: Span) -> bool {
     matches!(
         facts.resolved_builtin_method_call(span),
-        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values))
+        Some(BuiltinMethodId::Dict(
+            DictMethodId::Keys | DictMethodId::Values | DictMethodId::Items
+        ))
     )
 }
 
@@ -185,7 +195,9 @@ pub(super) fn builtin_place_method_writes(facts: &TypeCheckInfo, span: Span) -> 
     match facts.resolved_builtin_method_call(span)? {
         operation @ (BuiltinMethodId::List(_)
         | BuiltinMethodId::Set(_)
-        | BuiltinMethodId::Dict(DictMethodId::Clear)) => Some(operation.changes_receiver()),
+        | BuiltinMethodId::Dict(DictMethodId::Clear | DictMethodId::Pop | DictMethodId::SetDefault)) => {
+            Some(operation.changes_receiver())
+        }
         operation @ BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone) => {
             Some(operation.changes_receiver())
         }

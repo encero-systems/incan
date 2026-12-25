@@ -6,6 +6,7 @@ from std.environ import get_or
 from std.fs import Path
 from check_support import filesystem_error, read, repository_root, write_stderr
 from host_tools import executable_on_path
+from release_paths import place_in
 
 const CODEGRAPH_IMPORTER: str = "examples/pro/codegraph_importer/src/main.incn"
 
@@ -213,10 +214,12 @@ def working_directory(root: Path, source: Path) -> Path:
 
 def repository_path(root: Path, path: Path) -> Result[str, str]:
     """Return a normalized repository-relative spelling for a descendant path."""
-    prefix = root.0 + "/"
-    if not path.0.startswith(prefix):
-        return Err(f"example path is outside the repository: {path.0}")
-    return Ok(path.0[len(prefix):])
+    match place_in(path.0, root.0):
+        Some(place) =>
+            if place != "":
+                return Ok(place)
+        None => pass
+    return Err(f"example path is outside the repository: {path.0}")
 
 
 def capture_snapshot(root: Path, settings: Settings, plan: ExamplePlan, snapshot: Path, log: Path) -> Result[int, str]:

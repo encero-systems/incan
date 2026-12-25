@@ -6,7 +6,8 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from archive_registry_generation import (
-    RegistryProducerSelection, prepare_registry_generation, select_registry_generation, selected_document,
+    RegistryProducerSelection, prepare_registry_generation, registry_selection, select_registry_generation,
+    selected_document,
 )
 from check_support import io_result, json_result, read, required_items, required_text, write
 from native_build import (
@@ -65,7 +66,8 @@ pub def publish_registry_supply(
     index = match staged_index:
         Some(prepared) => prepared
         None => prepare_index(context, physical, supply.pins)?
-    publication = resolve_and_publish(context, physical, target, supply, closure, index)?
+    recorded = recorded_entries(registry_selection(toolchain, manifest)?)?
+    publication = resolve_and_publish(context, physical, target, supply, closure, index, recorded)?
     if len(publication.producers) == 0:
         qualified = qualify_registry_modes(closure, supply.offers, publication.modes, target)?
         complete = checked_offer_document(qualified, supply.offers, target)?
@@ -199,10 +201,10 @@ model RegistryPublication:
 
 def resolve_and_publish(
     context: NativeContext, root: Path, target: str, supply: PreparedRegistrySupply, closure: JsonValue,
-    index: RegistryIndex,
+    index: RegistryIndex, recorded: set[str],
 ) -> Result[RegistryPublication, str]:
     """Lock each distinct request in both modes and publish only graphs absent from compiled supply."""
-    screen = screen_registry(supply.offers, closure, index.alternatives, target)?
+    screen = screen_registry(supply.offers, closure, index.alternatives, target, recorded)?
     if len(screen.demands) == 0:
         return Ok(RegistryPublication(producers=[], modes=screen.entries))
     oven = oven_surface(root, Path(context.builder))?
@@ -231,6 +233,11 @@ def resolve_and_publish(
                 else:
                     modes[entry] = set([lock.mode])
     return Ok(RegistryPublication(producers=producers, modes=modes))
+
+
+def recorded_entries(selection: JsonValue) -> Result[set[str], str]:
+    """The registry entries the generation's own builds recorded as selected."""
+    return Ok(set([required_text(row, "entry")? for row in required_items(selection, "units")?]))
 
 
 def publisher_environment(context: NativeContext, index_root: Path) -> Dict[str, str]:

@@ -92,7 +92,7 @@ model_with_omissions! { Body {
 
 module_projection! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
-    decorator_applications: 0xec8cb90e5996,
+    decorator_applications: 0xdb84b9cb4eda,
     entrypoint_effects: 0x515c29b485ab,
     string_conversion_contract: 0x50568e7e9b8d,
     constant_declarations: 0xaddd2957ee60,
@@ -161,6 +161,7 @@ sum! { BuiltinMethodId {
 sum! { BytesMethodId {
     Decode = 0x1ae3fcff1a58,
     AsSlice = 0xc64a953e4b13,
+    Len = 0x58fa4ba6b2e3,
 } }
 
 model! { CallableParam {
@@ -331,8 +332,8 @@ model! { ConstructorTarget {
 model! { DecoratedBindingRow {
     frame: 0x9dff50df08c6,
     storage: 0x49a25f9feefa,
-    application: 0x81cff2a8c1d3,
-    relative: 0xedaf3a73817f,
+    application: 0x1fe289205936,
+    relative: 0xd2d9e1f13413,
     frame_scope: 0x093c63f0e426,
 } }
 
@@ -362,6 +363,9 @@ sum! { DictMethodId {
     Insert = 0x8aa318eb7eaa,
     ContainsKey = 0x2074015bf301,
     Clear = 0x83b12c2216ef,
+    Pop = 0x4d616d53988e,
+    SetDefault = 0x2e1c96330947,
+    Items = 0xfb8e7a1a3cb7,
 } }
 
 sum! { EntrypointEffect {
@@ -565,6 +569,8 @@ sum! { HelperOp {
     InstallPanicHook = 0xce3f1b1f2d41,
     RangeListFill = 0xf9670dffc3c6,
     BytesConcat = 0xd5af6ec70948,
+    BytesContains = 0xa8214e527f99,
+    BytesNotContains = 0x7e980b23eef3,
 } }
 
 model! { ImplementedTrait {

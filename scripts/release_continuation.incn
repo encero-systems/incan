@@ -14,6 +14,7 @@ installation's record still holds, and the verifier starts only the gates withou
 installation cannot be kept, it is installed again and every gate runs.
 """
 
+from host_programs import program_name
 from std.environ import get_or
 from std.fs import Path
 from driver_evidence import DriverEvidence
@@ -280,7 +281,8 @@ pub def gate_binding(run: ReleaseRun) -> Result[GateBinding, str]:
 
 pub def record_installation(binding: GateBinding, home: Path, manifest: Path) -> Result[None, str]:
     """Record the installed home the gates share, once the archive is installed and its inventory admitted."""
-    return record_gate(binding, INSTALLATION, [home.joinpath("bin/incan"), home.joinpath("bin/incan-lsp"), manifest])
+    outputs = [home.joinpath(program_name("bin/incan")), home.joinpath(program_name("bin/incan-lsp")), manifest]
+    return record_gate(binding, INSTALLATION, outputs)
 
 
 pub def continued_gates(run: ReleaseRun, selected: GateBinding) -> Result[list[str], str]:

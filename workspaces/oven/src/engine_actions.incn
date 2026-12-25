@@ -247,8 +247,9 @@ def measured_program(
 ) -> Result[ProgramOutcome, str]:
     """Produce the request's program, counting the store reads and frozen work it took into the outcome."""
     producing = begin()
-    toolchain = toolchain_directory()?.0 + "/"
-    standard = standard_library_dir()?.0 + "/"
+    # Joining an empty name ends each root with the host's separator, as the paths below it are spelled.
+    toolchain = toolchain_directory()?.joinpath("").0
+    standard = standard_library_dir()?.joinpath("").0
     count_frozen_work([toolchain, standard])
     reading = read_counts()
     begin_graph_demands(pending.proofs)

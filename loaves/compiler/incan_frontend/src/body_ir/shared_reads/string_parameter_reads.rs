@@ -9,6 +9,8 @@ use super::{
     walk,
 };
 use crate::typechecker::TypeCheckInfo;
+use incan_lang::lang::builtins::BuiltinMethodId;
+use incan_lang::lang::surface::dict_methods::DictMethodId;
 
 /// Retain a compiler-created text or nominal argument as a reference when its source and complete use are
 /// observations. This closes the representation gap between a callee that only reads its argument, an inferred-shared
@@ -199,7 +201,7 @@ fn reading_call_counts(
             let text = locals
                 .get(local.index())
                 .is_some_and(|declaration| declaration.ty == IncanType::Primitive(IncanPrimitiveType::Str));
-            if text && read_only_callee(callee)
+            if text && (read_only_callee(callee) || probed_dictionary_key(callee, index))
                 || call_input(callee, index, signatures, candidates)
                     .and_then(|input| input.shared_owner(candidates, || argument_type(args, 0, locals, field_types)))
                     .is_some_and(|owner| lendable_carrier(&owner))
@@ -209,4 +211,12 @@ fn reading_call_counts(
         }
     });
     counts
+}
+
+/// The key of `setdefault`, which the call probes with and copies only when it inserts. A text key the caller reads
+/// again is lent to the call rather than copied before it.
+fn probed_dictionary_key(callee: &bir::Callee, index: usize) -> bool {
+    index == 1
+        && matches!(callee, bir::Callee::Method(target)
+            if target.builtin_operation() == Some(BuiltinMethodId::Dict(DictMethodId::SetDefault)))
 }

@@ -422,6 +422,10 @@ pub fn lower_runtime_helper(
         HelperOp::BytesConcat => {
             return crate::bytes_plan::lower_bytes_concat(builder, arguments, destination, span);
         }
+        HelperOp::BytesContains | HelperOp::BytesNotContains => {
+            let negate = helper == HelperOp::BytesNotContains;
+            return crate::bytes_plan::lower_bytes_contains(builder, negate, arguments, destination, span);
+        }
         HelperOp::ListRepeat | HelperOp::RangeListFill => {
             return lower_list_repeat(builder, arguments, destination, span);
         }

@@ -310,7 +310,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         "add_indexed_set",
         &[
             "incan_std_primitives::collections::dict_get_mut_with_key_text",
-            "incan_native_runtime::insert_set",
+            "incan_native_runtime::add_set",
         ],
     )?;
     verify_stored_operations(&native)?;
@@ -473,12 +473,18 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             "incan_native_runtime::frozen_dict_str_get",
         ],
     )?;
-    for (body, snapshot) in [
-        ("set_from_frozen_ints", "incan_native_runtime::frozen_set_items"),
-        ("set_from_frozen_text", "incan_native_runtime::frozen_set_text_items"),
-        ("set_from_frozen_bytes", "incan_native_runtime::frozen_set_byte_items"),
-    ] {
-        verify_body_externals(native, body, &[snapshot, "incan_native_runtime::extend_list_set"])?;
+    // `set(x)` of a frozen set collects through the loop a `for` over it lowers to: it reads each item at its
+    // position and inserts it, with no snapshot list in between.
+    for body in ["set_from_frozen_ints", "set_from_frozen_text", "set_from_frozen_bytes"] {
+        verify_body_externals(
+            native,
+            body,
+            &[
+                "incan_native_runtime::frozen_set_length_ref",
+                "incan_native_runtime::frozen_set_item",
+                "incan_native_runtime::insert_set",
+            ],
+        )?;
     }
     verify_body_externals(
         native,

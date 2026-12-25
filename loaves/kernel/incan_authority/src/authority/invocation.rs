@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{AuthorityRestrictions, ScopedGrant, StaticAuthority};
 use crate::AuthorityMode;
+use crate::environment_names::same_environment_name;
 
 /// Companion suffix for the checked capability catalog of a linked executable.
 pub const AUTHORITY_CATALOG_SUFFIX: &str = ".authority.json";
@@ -19,13 +20,34 @@ pub const TEST_CASES_CHANNEL: &str = "INCAN_TEST_CASES";
 pub const LAUNCHER_RESERVED_ENVIRONMENT: [&str; 3] =
     [INVOCATION_AUTHORITY_CHANNEL, AUTHORITY_CEILING_FILE, TEST_CASES_CHANNEL];
 
-/// The variable that names a test launch's private directory. It is not reserved: a program may set it for a child of
-/// its own, and the launcher replaces it only in a launch it gives a private directory, with that directory.
-pub const PRIVATE_DIRECTORY_VARIABLE: &str = "TMPDIR";
+/// The variables that name a test launch's private directory on this host: `TMPDIR` on Unix, and on Windows `TEMP` and
+/// `TMP`, the two its programs read for their temporary folder. They are not reserved: a program may set them for a
+/// child of its own, and the launcher replaces them only in a launch it gives a private directory, with that directory.
+pub const PRIVATE_DIRECTORY_VARIABLES: &[&str] = private_directory_variables_on(cfg!(windows));
 
-/// Whether `name` is one of the launcher's reserved environment names.
+/// The first of [`PRIVATE_DIRECTORY_VARIABLES`]. Kept until the base toolchain is built from a tree whose standard
+/// modules no longer import this; then removed.
+pub const PRIVATE_DIRECTORY_VARIABLE: &str = PRIVATE_DIRECTORY_VARIABLES[0];
+
+/// The variables that name a private directory on Windows when `windows`, else on Unix.
+pub const fn private_directory_variables_on(windows: bool) -> &'static [&'static str] {
+    if windows { &["TEMP", "TMP"] } else { &["TMPDIR"] }
+}
+
+/// [`PRIVATE_DIRECTORY_VARIABLES`] as owned names, for a launcher written in Incan.
+pub fn private_directory_variables() -> Vec<String> {
+    PRIVATE_DIRECTORY_VARIABLES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+/// Whether `name` is one of the launcher's reserved environment names. Windows finds a variable under any case of its
+/// name, so there every case of a reserved name is reserved, compared as the host's lookup compares names.
 pub fn launcher_reserved(name: &str) -> bool {
-    LAUNCHER_RESERVED_ENVIRONMENT.contains(&name)
+    LAUNCHER_RESERVED_ENVIRONMENT
+        .iter()
+        .any(|reserved| same_environment_name(reserved, name))
 }
 
 /// A resolved invocation policy bound to the executable payload selected by Oven.
@@ -70,6 +92,12 @@ impl InvocationAuthority {
         }
     }
 
+    /// Read the policy a launcher encoded into its channel. This is the record's one reader: the runtime binds a
+    /// program's policy with it, and a launcher reads the policy it runs under with it.
+    pub fn decode(encoded: &str) -> Result<Self, String> {
+        serde_json::from_str(encoded).map_err(|error| format!("invalid launcher authority: {error}"))
+    }
+
     /// The policy of a program that no launcher selected one for: `observe`, with no grant and no ceiling.
     pub fn standalone() -> Self {
         Self {
@@ -98,5 +126,21 @@ impl InvocationAuthority {
             Some(ceiling) => source.with_scoped_ceiling(ceiling.into_iter().collect()),
             None => source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LAUNCHER_RESERVED_ENVIRONMENT, launcher_reserved};
+
+    /// A reserved name is reserved in every spelling that finds the same variable on this host, and in no other.
+    #[test]
+    fn a_reserved_name_is_reserved_in_every_spelling_that_finds_it() {
+        for name in LAUNCHER_RESERVED_ENVIRONMENT {
+            assert!(launcher_reserved(name));
+            assert_eq!(launcher_reserved(&name.to_ascii_lowercase()), cfg!(windows), "{name}");
+            assert!(!launcher_reserved(&format!("{name}S")));
+        }
+        assert!(!launcher_reserved(""));
     }
 }

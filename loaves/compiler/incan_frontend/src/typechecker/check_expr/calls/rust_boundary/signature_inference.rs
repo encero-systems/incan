@@ -176,6 +176,29 @@ impl TypeChecker {
         }
     }
 
+    /// Read a borrow's native target structurally when the borrowed value holds Callable storage. A mutable borrow's
+    /// target is still a rendered Rust path, inside which the argument's storage cannot be kept; left so, inference
+    /// would bind the owner's arguments to the display's function pointers and give the call a second layout of the
+    /// argument's own type. Every other target stays as recorded.
+    fn borrowed_native_target(&self, target: ResolvedType, checked: &ResolvedType) -> ResolvedType {
+        let holds_callable = std::cell::Cell::new(false);
+        map_resolved_type_leaves(checked, &|leaf| {
+            if leaf.stored_callable_signature().is_some() {
+                holds_callable.set(true);
+            }
+            None
+        });
+        if !holds_callable.get() {
+            return target;
+        }
+        match target {
+            ResolvedType::Ref(inner) => ResolvedType::Ref(Box::new(self.borrowed_native_target(*inner, checked))),
+            ResolvedType::RefMut(inner) => ResolvedType::RefMut(Box::new(self.borrowed_native_target(*inner, checked))),
+            ResolvedType::RustPath(display) => self.native_rust_signature_type(&display, ""),
+            other => other,
+        }
+    }
+
     /// Select the native argument carrier after an already approved boundary conversion, preserving the checked borrow
     /// or numeric conversion when a call is retained. A source range keeps ordinary storage; a half-open literal
     /// constructs Rust's public Range only at this boundary.
@@ -203,7 +226,9 @@ impl TypeChecker {
             // Both targets come from a parameter display, which spells a stored Callable as a function pointer. A
             // borrowed argument lends its own storage, so its checked Callable storage is kept.
             return Some(match (&coercion.kind, self.type_info.expr_type(expression.span)) {
-                (RustArgCoercionKind::Borrow { .. }, Some(checked)) => with_callable_storage(target, checked),
+                (RustArgCoercionKind::Borrow { .. }, Some(checked)) => {
+                    with_callable_storage(self.borrowed_native_target(target, checked), checked)
+                }
                 _ => target,
             });
         }

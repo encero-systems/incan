@@ -1,0 +1,39 @@
+"""An editor tree maps the paths the language server sends, in the host's own spelling, by their components."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from overlay_location import OverlayLocation
+
+
+def mapped(root: str, original: str, path: str) -> tuple[str, str]:
+    """The original placement of `path` in the editor tree at `root`, and the editor placement of `path`."""
+    location = OverlayLocation(root=Path(root), original=Path(original))
+    return (location.original_path(Path(path)).0, location.mirrored_path(Path(path)).0)
+
+
+pub def test_an_editor_path_maps_by_components_in_the_host_spelling() -> Result[None, str]:
+    """
+    1. A path below the editor tree maps to the same place below the original, and back; the roots map to each other.
+    2. A sibling whose name only starts with the root's name is not below it, and a hidden folder is not mirrored.
+    3. On Windows, a `\\` path, a drive root, a network root and a root spelled in another case map the same way.
+    """
+    # 1. Places joined in the host's spelling.
+    root = Path("/e/view-1")
+    original = Path("/p/app")
+    file = root.joinpath("src").joinpath("main.incn")
+    source = original.joinpath("src").joinpath("main.incn")
+    assert mapped(root.0, original.0, file.0)[0] == source.0
+    assert mapped(root.0, original.0, source.0)[1] == file.0
+    assert mapped(root.0, original.0, root.0)[0] == original.0
+    # 2. Components, not text prefixes.
+    assert mapped(root.0, original.0, "/e/view-10/src/main.incn")[0] == "/e/view-10/src/main.incn"
+    hidden = original.joinpath(".git").joinpath("config").0
+    assert mapped(root.0, original.0, hidden)[1] == hidden
+    # 3. Only Windows reads these spellings as paths; elsewhere `\` is part of a name.
+    if OS == "windows":
+        assert mapped("C:\\e\\view-1", "C:\\p\\app", "C:\\e\\view-1\\src\\a.incn")[0] == "C:\\p\\app\\src\\a.incn"
+        assert mapped("C:\\", "D:\\app", "C:\\src\\a.incn")[0] == "D:\\app\\src\\a.incn"
+        unc = mapped("\\\\server\\share\\view-1", "C:\\p\\app", "\\\\server\\share\\view-1\\a.incn")
+        assert unc[0] == "C:\\p\\app\\a.incn", unc[0]
+        assert mapped("C:\\E\\View-1", "C:\\p\\app", "c:\\e\\view-1\\a.incn")[0] == "C:\\p\\app\\a.incn"
+    return Ok(None)

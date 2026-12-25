@@ -1,0 +1,46 @@
+"""Check host-neutral discovery and command boundaries for the repository development entry."""
+
+from std.tempfile import TemporaryDirectory
+from check_support import git, io_result
+from check_test_support import write
+from rust::std::env::consts import EXE_SUFFIX
+from host_programs import program_name
+from develop import format_batches, pre_commit_commands, rust_facets, tracked_rust_sources
+
+
+def test_repository_discovery_preserves_files_facets_and_check_order() -> Result[None, str]:
+    """Git names stay literal, fixture crates stay excluded, and the gate keeps its full reference scan."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    _ = git(root, ["init", "-q"])?
+    write(root, "loaves/compiler/rust/src/a file.rs", "")?
+    write(root, "loaves/compiler/tests/fixtures/a.rs", "")?
+    write(root, "loaves/compiler/loaf.toml", '[project]\nname = "compiler"\n[rust]\ntype = "lib"\n')?
+    write(root, "loaves/macro/loaf.toml", '[project]\nname = "macro"\n[rust]\ntype = "proc-macro"\n')?
+    write(root, "loaves/program/loaf.toml", '[project]\nname = "program"\n[rust]\ntype = "bin"\n')?
+    write(root, "loaves/stdlib/primitives/loaf.toml", '[project]\nname = "primitives"\n[rust]\ntype = "lib"\n')?
+    _ = git(root, ["add", "loaves"])?
+    assert tracked_rust_sources(root)? == ["loaves/compiler/rust/src/a file.rs"]
+    assert rust_facets(root)? == ["loaves/stdlib/primitives", "loaves/compiler", "loaves/macro"]
+    checks = pre_commit_commands()
+    positions = [index for index in range(len(checks)) if checks[index] == ["run", "scripts/check_doc_paths.incn"]]
+    reference = [index for index in range(len(checks)) if checks[index] == [
+        "run", "scripts/check_reference_contract.incn", "--", "--all",
+    ]]
+    assert len(positions) == 1 and len(reference) == 1 and positions[0] < reference[0]
+    assert checks[-1] == ["run", "scripts/check_seed_facets.incn"]
+    return Ok(None)
+
+
+def test_format_batches_keep_literal_names_and_every_input_once() -> None:
+    """An empty selection starts no tool; larger selections split between arguments without losing a path."""
+    assert program_name("bin/incan") == "bin/incan" + EXE_SUFFIX
+    assert format_batches([]) == []
+    assert format_batches(["a file.rs", "b.rs"]) == [["a file.rs", "b.rs"]]
+    files = ["".join(["a" for _ in range(12000)]), "".join(["b" for _ in range(12000)]), "c.rs"]
+    batches = format_batches(files)
+    assert len(batches) == 2
+    mut flattened: list[str] = []
+    for batch in batches:
+        flattened += batch
+    assert flattened == files

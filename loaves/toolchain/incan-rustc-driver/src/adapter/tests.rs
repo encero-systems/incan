@@ -521,6 +521,7 @@ fn prepare_unit(
         &scope(crate_name, kind, &output),
         "target",
         state,
+        "producer",
         &[],
         &mut Timing::requested(),
     )
@@ -690,7 +691,7 @@ fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error
     let units = tempfile::tempdir()?;
     let compile = |finish: Option<&str>| -> Result<bool, Box<dyn std::error::Error>> {
         let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
-        let session = held.incremental_session(units.path(), "oven.abc", &[])?;
+        let session = held.incremental_session(units.path(), "oven.abc", "producer", &[])?;
         let finished = session.join("oven-crate/s-one-svh");
         let kept = finished.join("unit.o").is_file();
         held.session = Some(session);
@@ -775,20 +776,44 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     let working = legacy.join("crate/session-working");
     std::fs::create_dir_all(&working)?;
     let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
-    let first = held.incremental_session(units.path(), "oven.abc", &linked)?;
+    let first = held.incremental_session(units.path(), "oven.abc", "producer", &linked)?;
     assert!(first.is_dir());
     assert!(legacy.is_dir(), "the legacy session was still working");
     std::fs::remove_dir(working)?;
     let outside = units.path().join(".oven.abc.1111111111111111.rustc-incremental");
     std::fs::create_dir(&outside)?;
-    assert_eq!(held.incremental_session(units.path(), "oven.abc", &linked)?, first);
+    assert_eq!(held.incremental_session(units.path(), "oven.abc", "producer", &linked)?, first);
     assert!(!legacy.exists(), "the indexed legacy session finished");
     assert!(outside.is_dir(), "an entry outside the index was inspected");
     std::fs::write(&library, b"facet built under another metadata")?;
-    let second = held.incremental_session(units.path(), "oven.abc", &linked)?;
+    let second = held.incremental_session(units.path(), "oven.abc", "producer", &linked)?;
     assert_ne!(second, first, "a changed linked crate kept the earlier session");
     assert!(second.is_dir());
     assert!(!first.exists(), "the session named for the earlier crates was kept");
+    Ok(())
+}
+
+/// Rustc keeps a session's objects by the inputs it tracks, and a frame's tracked input is its checked meaning, not the
+/// lowering that produced it. A compile under another compiler generation therefore never opens the session that
+/// another generation left, even with the same linked crates: it finds none of that session's objects, and neither does
+/// the development link, which looks for its predecessor's objects only in the current session. The session it left
+/// is retired like any other finished session of the scope, so the scope keeps one finished session.
+#[test]
+fn another_compiler_generation_never_opens_the_session_one_left() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+    let first = held.incremental_session(units.path(), "oven.abc", "first", &[])?;
+    let finished = first.join("oven-crate/s-one-svh");
+    std::fs::create_dir_all(&finished)?;
+    std::fs::write(finished.join("unit.o"), b"lowered by the first generation")?;
+    held.session = Some(first.clone());
+    held.record_session();
+    assert_eq!(held.incremental_session(units.path(), "oven.abc", "first", &[])?, first);
+    assert!(finished.join("unit.o").is_file(), "the same generation lost its own session");
+    let second = held.incremental_session(units.path(), "oven.abc", "second", &[])?;
+    assert_ne!(second, first, "another compiler generation opened the first one's session");
+    assert!(!second.join("oven-crate").exists(), "the second generation's session holds the first one's objects");
+    assert!(!first.exists(), "the first generation's finished session outlived the switch: sessions would pile up");
     Ok(())
 }
 

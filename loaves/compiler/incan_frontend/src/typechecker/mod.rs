@@ -50,6 +50,7 @@ mod callable_defaults;
 pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
+mod partial_uses;
 mod stored_callable_contracts;
 mod stored_callable_threads;
 mod stored_callables;
@@ -57,6 +58,7 @@ pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]
 pub(crate) use body_check::CheckedBodyInputError;
 pub use check_work::CheckWork;
+pub use map_entry_lint::map_entry_sites;
 pub(crate) mod canonical_nodes;
 mod check_expr;
 mod check_stmt;
@@ -81,6 +83,7 @@ mod hash_key_inference;
 mod helpers;
 mod json_member_requirements;
 mod lowering_facts;
+mod map_entry_lint;
 mod member_bindings;
 mod member_owners;
 mod module_imports;
@@ -147,6 +150,7 @@ pub use transitive_layouts::TransitiveLayout;
 mod type_info;
 pub(crate) use type_info::CheckedCallTarget;
 pub(crate) use type_info::MethodReadDecorator;
+pub(crate) use type_info::PresetHold;
 pub(crate) use type_info::SelectedCallableBody;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
@@ -236,6 +240,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTarge
 pub(crate) use dependency_interface::{
     CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
 };
+pub use dependency_interface::{PackageRows, ResolvedRows, current_identity, stored_identity};
 pub use dependency_interface::{
     CheckedNamespaceError, CheckedNamespaceInterface, DependencyInterfacePreparationCache, DependencyInterfaceRelease,
     ModuleDependencyInterface, ModuleDependencyInterfaceSnapshot, NamespaceCell, NamespaceCrumb, executable_body_value,
@@ -588,6 +593,9 @@ pub struct TypeChecker {
     /// Callable bodies containing an optional dictionary lookup whose matched payload may borrow its stored entry.
     /// The marker only activates canonical graph construction and is consumed when that body is finalized.
     dictionary_lookup_bodies: HashSet<CanonicalSymbolId>,
+    /// Callable bodies that bind a new local to the entry `setdefault` returns. That local is a returned view, as a
+    /// local bound to a declared `Reference[T]` result is, so the marker activates the executable ownership proof.
+    entry_view_bodies: HashSet<CanonicalSymbolId>,
     /// Callable bodies containing a loop whose non-copyable item may be transferred by the body. The marker only
     /// activates canonical graph construction; the graph decides whether the transfer actually occurs.
     loop_item_bodies: HashSet<CanonicalSymbolId>,
@@ -699,6 +707,8 @@ pub struct TypeChecker {
     /// The branch value, a match arm or a `break` value, being checked without a destination of its own. A Result or
     /// Option constructor written as that whole value leaves its open side to the other branches.
     branch_value_without_destination: Option<Span>,
+    /// The match written as a statement that is being checked: its value is discarded, so its arms do not unify.
+    discarded_match: Option<Span>,
     /// Statement-block identities used to scope pending generic-call bindings.
     statement_blocks: StatementBlockState,
     /// Slot identities currently readable in the active control-flow path.

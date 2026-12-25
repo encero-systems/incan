@@ -15,7 +15,7 @@ from check_support import read
 pub const EXPECTED_LIST: str = "workspaces/contracts/oven-tests.txt"
 pub const ONLY_ON_LIST: str = "workspaces/contracts/oven-tests-only-on.txt"
 # The hosts a release verifies, as `std.testing.platform()` spells them; a row naming another host is a misspelling.
-const RELEASE_HOSTS: FrozenList[str] = ["linux", "macos"]
+const RELEASE_HOSTS: FrozenList[str] = ["linux", "macos", "windows"]
 
 
 pub def expected_on_this_host(root: Path) -> Result[list[str], str]:
@@ -59,4 +59,25 @@ pub def file_lines(text: str) -> list[str]:
     mut lines = text.split("\n")
     if len(lines) > 0 and lines[len(lines) - 1] == "":
         _ = lines.pop()
+    return lines
+
+
+pub def list_difference(expected: list[str], passed: list[str]) -> list[str]:
+    """
+    The lines that differ between two lists sorted in byte order: `-id` for an expected id that did not pass and
+    `+id` for a passed id that was not expected, in byte order of the ids. Empty when the lists are identical.
+    """
+    mut lines: list[str] = []
+    mut left = 0
+    mut right = 0
+    while left < len(expected) or right < len(passed):
+        if right == len(passed) or (left < len(expected) and expected[left] < passed[right]):
+            lines.append(f"-{expected[left]}")
+            left += 1
+        elif left == len(expected) or passed[right] < expected[left]:
+            lines.append(f"+{passed[right]}")
+            right += 1
+        else:
+            left += 1
+            right += 1
     return lines

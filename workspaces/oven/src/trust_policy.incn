@@ -9,6 +9,7 @@ through the one commit its lock pins.
 
 from request_environment import get_or
 from std.fs import Path
+from pub::incan_platform.path_places import is_absolute_path, joined_place, place_parts
 from std.toml import TomlValue
 from files import read
 from git_sources import commit_id, repository_url
@@ -157,14 +158,17 @@ def project_path(file: Path, value: str) -> Result[Path, str]:
     if value == "":
         return Err("project roots must be nonempty paths")
     mut selected = Path(value)
-    if value == "~" or value.startswith("~/"):
-        user = get_or("HOME", "")
+    if place_parts(value)[0] == "~":
+        # The user's folder as Oven's home is found: `HOME`, else the Windows profile folder.
+        mut user = get_or("HOME", "")
         if user == "":
-            return Err("`~` needs HOME to name a project root")
+            user = get_or("USERPROFILE", "")
+        if user == "":
+            return Err("`~` needs HOME, or USERPROFILE on Windows, to name a project root")
         selected = Path(user)
         if value != "~":
-            selected = selected.joinpath(value[2:])
-    elif not value.startswith("/"):
+            selected = Path(joined_place(user, value[2:]))
+    elif not is_absolute_path(value):
         selected = file.parent().joinpath(value)
     return authority_location(selected)
 
@@ -192,7 +196,7 @@ pub def normalize_entry(kind: str, value: str, relative_to: Path) -> Result[str,
 def validate_entry(kind: str, value: str) -> Result[None, str]:
     """Validate one entry without folding authored publisher or Loaf identities or repository URLs."""
     if kind == PROJECT:
-        if not value.startswith("/"):
+        if not is_absolute_path(value):
             return Err("project roots must resolve to absolute paths")
         return Ok(None)
     if kind == REPOSITORY or kind == COMMIT:

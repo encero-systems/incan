@@ -73,12 +73,7 @@ impl CallableInputChecks {
                     return None;
                 }
                 let error = check.refusal(frames.get(check.target()).copied().flatten())?;
-                Some(CliDiagnostic {
-                    file_path: source.file_path.to_string_lossy().into_owned(),
-                    source: source.source.clone(),
-                    phase: DiagnosticPhase::Typecheck,
-                    error,
-                })
+                Some(CliDiagnostic::in_module(source, error, DiagnosticPhase::Typecheck))
             }));
         }
         for (&index, info) in &self.place_aliases {
@@ -86,12 +81,7 @@ impl CallableInputChecks {
             failure.diagnostics.extend(
                 info.place_alias_refusals(|target| frames.get(target).copied().flatten())
                     .into_iter()
-                    .map(|error| CliDiagnostic {
-                        file_path: source.file_path.to_string_lossy().into_owned(),
-                        source: source.source.clone(),
-                        phase: DiagnosticPhase::Typecheck,
-                        error,
-                    }),
+                    .map(|error| CliDiagnostic::in_module(source, error, DiagnosticPhase::Typecheck)),
             );
         }
         if failure.diagnostics.is_empty() {

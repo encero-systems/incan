@@ -10,8 +10,8 @@ use std::sync::Arc;
 use crate::backend::c_abi::{CAbiVerificationPlan, ClangToolchain, verify_checked_c_binding};
 use crate::body_ir::CallableInputChecks;
 use crate::diagnostics::{
-    CliDiagnostic, CliDiagnosticFailure, CliDiagnosticSource, parser_warning_diagnostics, render_module_warnings,
-    typecheck_diagnostic_phase, typecheck_warning_diagnostics,
+    CliDiagnostic, CliDiagnosticFailure, CliDiagnosticSource, module_file_name, parser_warning_diagnostics,
+    render_module_warnings, typecheck_diagnostic_phase, typecheck_warning_diagnostics,
 };
 use crate::modules::{SourceModuleImports, register_module_path_segments};
 use crate::unit::UnitDescription;
@@ -253,12 +253,8 @@ fn record_rename_conflicts(modules: &[ParsedModule], unit: &UnitDescription, dia
         typechecker::declaration_rename_conflicts(module_asts, unit.record_package_identity().as_ref(), true)
     {
         let module = &modules[index];
-        diagnostics.push(CliDiagnostic {
-            file_path: module.file_path.to_string_lossy().to_string(),
-            source: module.source.clone(),
-            phase: typecheck_diagnostic_phase(module, &error),
-            error,
-        });
+        let phase = typecheck_diagnostic_phase(module, &error);
+        diagnostics.push(CliDiagnostic::in_module(module, error, phase));
     }
 }
 
@@ -478,7 +474,16 @@ impl CheckContext<'_> {
                         .map_err(refused)?
                         .map(NamespaceAdmission::Record),
                 };
-                Ok(admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments)))
+                let admitted =
+                    admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments));
+                // Its package roots name rows of its table: one whose path no longer resolves has the module checked.
+                Ok(admitted.filter(|admitted| match admitted.header().resolve_package_roots(self.loaves) {
+                    Ok(_) => true,
+                    Err(refusal) => {
+                        tracing::debug!(target: "incan::invocation", module = source.as_str(), reason = refusal.reason(), "incan_driver::package_path_refused");
+                        false
+                    }
+                }))
             })
             .collect()
     }
@@ -565,11 +570,9 @@ impl CheckContext<'_> {
                 }
                 products.type_infos.push(Arc::default());
                 products.namespace_bodies.push(None);
-                products.diagnostics.extend(errs.into_iter().map(|error| CliDiagnostic {
-                    file_path: module.file_path.to_string_lossy().to_string(),
-                    source: module.source.clone(),
-                    phase: typecheck_diagnostic_phase(module, &error),
-                    error,
+                products.diagnostics.extend(errs.into_iter().map(|error| {
+                    let phase = typecheck_diagnostic_phase(module, &error);
+                    CliDiagnostic::in_module(module, error, phase)
                 }));
             }
         }
@@ -726,7 +729,7 @@ impl CheckProducts {
                 self.namespace_bodies.push(Some(record.body_ir));
                 self.lowering_namespaces.push(Arc::clone(&record.header));
                 self.namespace_package_roots
-                    .extend(record.header.package_roots.iter().cloned());
+                    .extend(record.header.current_package_roots().iter().cloned());
             }
             NamespaceAdmission::Header(header) => {
                 self.namespace_bodies.push(None);
@@ -751,7 +754,7 @@ impl CheckProducts {
     /// Deliver the selected module warnings to the console and structured report using the current source path.
     fn record_typecheck_warnings(&mut self, module: &ParsedModule, warnings: &[diagnostics::CompileError]) {
         if !self.defer_warnings {
-            render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
+            render_module_warnings(&module_file_name(module), &module.source, warnings);
         }
         self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
     }
@@ -776,12 +779,8 @@ impl CheckProducts {
         let (stored_callable_contracts, errors) = StoredCallableContracts::settle(evidence);
         self.diagnostics.extend(errors.into_iter().map(|(index, error)| {
             let module = &modules[index];
-            CliDiagnostic {
-                file_path: module.file_path.to_string_lossy().into_owned(),
-                source: module.source.clone(),
-                phase: typecheck_diagnostic_phase(module, &error),
-                error,
-            }
+            let phase = typecheck_diagnostic_phase(module, &error);
+            CliDiagnostic::in_module(module, error, phase)
         }));
         if self.diagnostics.is_empty() {
             return Ok(TypecheckedModules {
@@ -807,13 +806,7 @@ impl CheckProducts {
                             module_path: module.path_segments.clone(),
                         })
                         .unwrap_or_else(|| SymbolOrigin::Module(module.path_segments.clone()));
-                    (
-                        origin,
-                        CliDiagnosticSource {
-                            file_path: module.file_path.to_string_lossy().to_string(),
-                            source: module.source.clone(),
-                        },
-                    )
+                    (origin, CliDiagnosticSource::of_module(module))
                 })
                 .collect(),
             warnings: self.warnings,
@@ -881,7 +874,7 @@ fn verify_checked_c_bindings(
         None => selected_plan.cloned().or_else(CAbiVerificationPlan::host),
     };
     let Some(plan) = plan else {
-        let message = "checked C bindings currently require a Linux x86-64 or macOS arm64 host verification target";
+        let message = "checked C bindings currently require a Linux x86-64, Windows x86-64 or macOS arm64 host verification target";
         for (_, module, binding) in bindings {
             diagnostics_out.push(binding_refusal(module, binding.span, message.to_string()));
         }
@@ -937,12 +930,11 @@ fn verify_checked_c_bindings(
 
 /// A checked C binding's refusal at its span in `module`.
 fn binding_refusal(module: &ParsedModule, span: incan_frontend::ast::Span, message: String) -> CliDiagnostic {
-    CliDiagnostic {
-        file_path: module.file_path.to_string_lossy().to_string(),
-        source: module.source.clone(),
-        phase: diagnostics::DiagnosticPhase::Typecheck,
-        error: diagnostics::CompileError::type_error(message, span),
-    }
+    CliDiagnostic::in_module(
+        module,
+        diagnostics::CompileError::type_error(message, span),
+        diagnostics::DiagnosticPhase::Typecheck,
+    )
 }
 
 /// Resolve a `c.loaf_library` binding against the Clove the unit describes (RFC 159).

@@ -1,0 +1,28 @@
+# behavior: a new local bound to setdefault is a view of the stored value while it lives, so changing it changes the dict, for a counted scalar and for a list
+# expect-stdout:
+#   2
+#   1
+#   3
+
+def count(mut counts: dict[str, int], word: str) -> None:
+    mut seen = counts.setdefault(word, 0)
+    seen += 1
+
+
+def gather(mut table: dict[str, list[int]], word: str, line: int) -> None:
+    mut lines = table.setdefault(word, [])
+    lines.append(line)
+
+
+def main() -> None:
+    mut counts: dict[str, int] = {}
+    count(counts, "a")
+    count(counts, "a")
+    count(counts, "b")
+    println(counts["a"])
+    println(counts["b"])
+    mut table: dict[str, list[int]] = {}
+    gather(table, "x", 1)
+    gather(table, "x", 2)
+    gather(table, "x", 3)
+    println(len(table["x"]))

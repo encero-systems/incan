@@ -1,5 +1,6 @@
 """Native release build steps over the existing Oven-owned unit-description authority."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -29,6 +30,7 @@ from release_support import (
 )
 from check_support import io_result, json_result, make_directory, read, write
 from repository_workspace import oven_copy_workspace
+from release_paths import placed_path
 
 const GIB: int = 1073741824
 pub const LOWERING_RESERVATION_BYTES: int = 6 * GIB
@@ -1012,8 +1014,8 @@ def support_plan(
         environment["INCAN_BAKERY"] = selected.0
     return NativeBuildPlan(
         name="support",
-        output=project.joinpath(f"target/incan/{program.profile}/bin/{executable}"),
-        destination=context.lane.joinpath("out/native-builds/toolchain-native"),
+        output=project.joinpath(program_name(f"target/incan/{program.profile}/bin/{executable}")),
+        destination=context.lane.joinpath(program_name("out/native-builds/toolchain-native")),
         child=step(
             context,
             "support-tool-build",
@@ -1078,7 +1080,9 @@ def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:
     make_directory(plan.destination.parent())?
     replace_copy(plan.output, plan.destination)?
     if plan.name == "lsp":
-        replace_symlink(Path("../oven-bin/incan"), plan.destination.parent().joinpath("incan"))?
+        replace_symlink(
+            Path(program_name("../oven-bin/incan")), plan.destination.parent().joinpath(program_name("incan")),
+        )?
     return Ok(plan.destination)
 
 
@@ -1087,16 +1091,16 @@ def tool_paths(context: NativeContext, name: str) -> Result[tuple[Path, Path, Pa
     program = bundle_programs().shipped
     if name == program.name:
         project = context.repo.joinpath(program.project)
-        output = project.joinpath(f"target/incan/{program.profile}/bin/{program.name}")
-        return Ok((project, output, context.lane.joinpath("oven-bin/incan")))
+        output = project.joinpath(program_name(f"target/incan/{program.profile}/bin/{program.name}"))
+        return Ok((project, output, context.lane.joinpath(program_name("oven-bin/incan"))))
     if name == "contracts":
         project = context.repo.joinpath("workspaces/contracts")
-        output = project.joinpath("target/incan/release/bin/contracts")
-        return Ok((project, output, context.lane.joinpath("contracts-bin/contracts")))
+        output = project.joinpath(program_name("target/incan/release/bin/contracts"))
+        return Ok((project, output, context.lane.joinpath(program_name("contracts-bin/contracts"))))
     if name == "lsp":
         project = context.repo.joinpath("loaves/toolchain/incan-lsp")
-        output = project.joinpath("target/incan/rust/release/bin/incan-lsp")
-        return Ok((project, output, context.lane.joinpath("lsp-bin/incan-lsp")))
+        output = project.joinpath(program_name("target/incan/rust/release/bin/incan-lsp"))
+        return Ok((project, output, context.lane.joinpath(program_name("lsp-bin/incan-lsp"))))
     return Err(f"unknown native tool: {name}")
 
 
@@ -1214,6 +1218,4 @@ def manifest_text(value: JsonValue, key: str) -> Result[str, str]:
 
 def absolute(value: str, base: Path) -> Path:
     """Resolve a manifest path against the directory that owns the document."""
-    if value.startswith("/"):
-        return Path(value)
-    return base.joinpath(value)
+    return placed_path(base, value)

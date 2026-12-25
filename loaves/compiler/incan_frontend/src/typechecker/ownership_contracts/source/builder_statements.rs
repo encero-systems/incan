@@ -377,8 +377,10 @@ impl Builder<'_> {
         root: &CanonicalSymbolId,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
-        // A new local initialized by a closure holds the closure's captured borrow, if it has one.
-        if matches!(assignment.value.node, Expr::Closure(..)) || self.bound_method_value(&assignment.value) {
+        // A new local initialized by a closure, a bound method or a local partial holds its captured borrows.
+        if matches!(assignment.value.node, Expr::Closure(..) | Expr::Partial(_))
+            || self.bound_method_value(&assignment.value)
+        {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
             return Ok((incoming, true));
         }
@@ -441,6 +443,16 @@ impl Builder<'_> {
             }
             let (incoming, loans) = self.evaluate_aggregate_view_call(&assignment.value, relation, incoming)?;
             self.retain_dependent_local(assignment, root, loans, "aggregate view")?;
+            return Ok((incoming, true));
+        }
+        // A new local initialized by `setdefault` aliases the stored entry under the call's exclusive loan, as a local
+        // initialized by a declared returned view aliases its substituted place.
+        if let Some((path, incoming)) = self.setdefault_receiver(value, &incoming)? {
+            let loan = path.through.ok_or(Unavailable {
+                span: value.span,
+                reason: "setdefault entry has no loan".into(),
+            })?;
+            self.retain_local_loan(assignment, root, loan, path)?;
             return Ok((incoming, true));
         }
         // A new local initialized by a returned view aliases its substituted place under the call's result loan.
@@ -1205,7 +1217,9 @@ impl Builder<'_> {
                 while let Expr::Paren(inner) = &expression.node {
                     expression = inner;
                 }
-                if matches!(expression.node, Expr::Closure(..)) || self.bound_method_value(expression) {
+                if matches!(expression.node, Expr::Closure(..) | Expr::Partial(_))
+                    || self.bound_method_value(expression)
+                {
                     self.return_closure(expression, incoming)?;
                 } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;

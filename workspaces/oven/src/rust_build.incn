@@ -44,7 +44,7 @@ from unit_publication import import_payload
 from rust_freshness import extern_paths
 from rust_manifest import RustFacet, rust_facet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
-from rust_registry import registry_selection
+from rust_registry import registry_selection, selected_source_registry
 from pub::incan_platform.error_text import io_result
 
 
@@ -246,6 +246,16 @@ pub def support_producers(
             return Err(f"native support generation has no unique {declared.crate_name} artifact")
         producers[facet.key()] = Path(artifacts[declared.crate_name][0]).parent()
     return Ok(producers)
+
+
+pub def selected_build_registry(request: RustBuild, facets: list[LocalFacet]) -> Result[RegistryUnits, str]:
+    """
+    The registry selection of a build of `facets`: every facet the installed generation built takes the entries its
+    build recorded, as the other routes bind it, so a consumer never selects their crates again.
+    """
+    toolchain = selected_toolchain(request)?
+    producers = support_producers(facets, toolchain, request.manifests)?
+    return selected_source_registry(request.registry, facets, request.profile, toolchain.native_closures, producers)
 
 
 pub def native_compiler_fingerprint(rustc: str) -> Result[str, str]:

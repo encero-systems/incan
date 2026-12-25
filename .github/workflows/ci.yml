@@ -66,6 +66,8 @@ jobs:
         run: incan run scripts/relink_start/check.incn -- scripts/check_agents_doc_sync.incn
       - name: Check the release-script inventory
         run: incan run scripts/relink_start/check.incn -- scripts/check_script_inventory.incn
+      - name: Check the executable projection against its schema
+        run: incan run scripts/relink_start/check.incn -- scripts/generate_executable_projection.incn --check
       - name: Check the Oven test list
         run: incan run scripts/relink_start/check.incn -- scripts/check_oven_test_list.incn
       - name: Check the launcher copies

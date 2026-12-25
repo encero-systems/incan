@@ -4,7 +4,7 @@ from rust::std::env::consts import OS
 from rust::std::fs import read_to_string
 from rust::std::process import Command
 from rust::std::time import Instant
-from rust::incan_platform_clock import raw_uptime_ns
+from rust::incan_platform_clock import raw_uptime_ns, windows_boot_session
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.store import sync_durable
@@ -156,6 +156,10 @@ pub def boot_session() -> Result[str, StoreError]:
         if output.status.success():
             if let Some(raw) = decode_text(output.stdout):
                 session = raw.strip()
+    elif str(OS) == "windows":
+        session = windows_boot_session().map_err(
+            (error) => failure(StoreFailure.Io, "retention boot identity", str(error)),
+        )?
     if not valid_session(session):
         return Err(failure(StoreFailure.Format, "retention clock", "boot identity unavailable"))
     return Ok(session)

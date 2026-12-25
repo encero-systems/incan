@@ -3,9 +3,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use internal_models_bindings::FileStatus;
+
+use super::stable_link::file_id;
 use super::{DriverError, PrivateOutput};
 
 const INDEX: &str = ".sessions-v1";
@@ -13,12 +15,15 @@ const INDEX: &str = ".sessions-v1";
 const FILES: &str = ".session-files-v1";
 
 impl PrivateOutput {
-    /// Select rustc's existing session path of `scope` for these linked crate generations, then retire older indexed
-    /// paths.
+    /// Select rustc's existing session path of `scope` for the compiler generation `producer` and these linked crate
+    /// generations, then retire older indexed paths. Rustc decides which objects of a session to keep by the inputs it
+    /// tracks, and a frame's tracked input is its checked meaning, not the lowering that produced it: a session is
+    /// therefore never shared between two compiler generations.
     pub(super) fn incremental_session(
         &self,
         parent: &Path,
         scope: &str,
+        producer: &str,
         linked: &[(String, PathBuf)],
     ) -> Result<PathBuf, DriverError> {
         let mut crates = linked
@@ -30,6 +35,7 @@ impl PrivateOutput {
             })
             .collect::<Vec<_>>();
         crates.sort();
+        crates.push(format!("producer\t{producer}"));
         let digest = incan_semantics_core::semantic_digest::semantic_digest(&crates)
             .map_err(|error| DriverError::Invocation(format!("cannot fingerprint linked crates: {error}")))?;
         let prefix = format!(".{scope}.");
@@ -128,7 +134,7 @@ fn remove_session(session: &Path) -> io::Result<()> {
     fs::remove_file(session)
 }
 
-/// Every file of a session's finished directories with its inode, size and modification time. A `-working` directory
+/// Every file of a session's finished directories with its file id, size and modification time. A `-working` directory
 /// belongs to a compile that did not finish: rustc never starts from one, and removes it by itself.
 fn finished_files(session: &Path) -> io::Result<BTreeSet<String>> {
     let mut files = BTreeSet::new();
@@ -139,14 +145,14 @@ fn finished_files(session: &Path) -> io::Result<BTreeSet<String>> {
             }
             for file in fs::read_dir(&finished)? {
                 let file = file?;
-                let metadata = file.metadata()?;
+                let status = FileStatus::of_path(&file.path(), false)?;
                 files.insert(format!(
                     "{}\t{}\t{}\t{}.{}",
                     file.path().strip_prefix(session).map_err(io::Error::other)?.display(),
-                    metadata.ino(),
-                    metadata.size(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
+                    file_id(&status),
+                    status.size,
+                    status.modified_seconds,
+                    status.modified_nanos,
                 ));
             }
         }
@@ -211,4 +217,45 @@ fn keep_working(session: &Path) -> io::Result<bool> {
     }
     remove_session(session)?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discard_damaged, finished_files, write_lines};
+    use std::fs;
+
+    /// A session stays while its finished files are the recorded ones, and goes when one was replaced or edited. A
+    /// directory of an unfinished compile does not count.
+    #[test]
+    fn a_session_is_kept_only_with_its_recorded_files() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (session, record) = (root.path().join("session"), root.path().join("files"));
+        let finished = session.join("unit-1/s-first-finalized");
+        let object = finished.join("unit.o");
+        let make = || -> std::io::Result<()> {
+            fs::create_dir_all(&finished)?;
+            fs::write(&object, "object")?;
+            write_lines(&record, &finished_files(&session)?)
+        };
+        make()?;
+        fs::create_dir_all(session.join("unit-1/s-second-working"))?;
+        discard_damaged(&session, &record)?;
+        assert!(object.is_file());
+
+        // The same bytes and times under another file are not the file that rustc wrote.
+        let times = fs::metadata(&object)?.modified()?;
+        let other = finished.join("other.o");
+        fs::write(&other, "object")?;
+        fs::File::options().write(true).open(&other)?.set_modified(times)?;
+        fs::rename(&other, &object)?;
+        discard_damaged(&session, &record)?;
+        assert!(!session.exists());
+
+        make()?;
+        fs::write(&object, "edited object")?;
+        discard_damaged(&session, &record)?;
+        assert!(!session.exists());
+        discard_damaged(&session, &record)?;
+        Ok(())
+    }
 }

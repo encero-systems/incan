@@ -47,10 +47,12 @@ pub(super) fn is_string_like(ty: &IncanType) -> bool {
     }
 }
 /// Map `+` between two checked bytes values, owned or frozen in any combination, to [`bir::HelperOp::BytesConcat`],
-/// or `None` for any other operator or operand pair.
+/// and `in` and `not in` to [`bir::HelperOp::BytesContains`] and [`bir::HelperOp::BytesNotContains`], or `None` for
+/// any other operator or operand pair.
 ///
-/// Only the join is a helper: comparison of bytes stays the primitive that reads both buffers in place, so this does
-/// not widen what reaches the string helpers or the collection helpers.
+/// Membership is a helper for the reason text membership is: between two bytes values `in` asks whether one run of
+/// bytes occurs in the other, which no element lookup means. Comparison of bytes stays the primitive that reads both
+/// buffers in place, so this does not widen what reaches the string helpers or the collection helpers.
 pub(super) fn bytes_helper_for_binop(
     op: ast::BinaryOp,
     lhs_ty: &IncanType,
@@ -62,7 +64,15 @@ pub(super) fn bytes_helper_for_binop(
             IncanType::Primitive(IncanPrimitiveType::Bytes | IncanPrimitiveType::FrozenBytes)
         )
     };
-    (op == ast::BinaryOp::Add && bytes(lhs_ty) && bytes(rhs_ty)).then_some(bir::HelperOp::BytesConcat)
+    if !bytes(lhs_ty) || !bytes(rhs_ty) {
+        return None;
+    }
+    match op {
+        ast::BinaryOp::Add => Some(bir::HelperOp::BytesConcat),
+        ast::BinaryOp::In => Some(bir::HelperOp::BytesContains),
+        ast::BinaryOp::NotIn => Some(bir::HelperOp::BytesNotContains),
+        _ => None,
+    }
 }
 /// Map a string-typed binary operator to its compiler-owned helper operation, or `None` for operators that have no
 /// string-specific helper (arithmetic-only operators never reach here because `lower_binary` only checks this for
@@ -111,8 +121,14 @@ pub(super) fn collection_comparison_borrows(op: ast::BinaryOp, lhs_ty: &IncanTyp
             | ast::BinaryOp::LtEq
             | ast::BinaryOp::Gt
             | ast::BinaryOp::GtEq
-    ) && shared_comparison_operand(lhs_ty)
-        && shared_comparison_operand(rhs_ty)
+    ) && ((shared_comparison_operand(lhs_ty) && shared_comparison_operand(rhs_ty)) || mixed_bytes(lhs_ty, rhs_ty))
+}
+
+/// Owned bytes beside frozen bytes, in either order: both are lent, as each compares through the byte slice it holds.
+fn mixed_bytes(lhs_ty: &IncanType, rhs_ty: &IncanType) -> bool {
+    let owned = IncanType::Primitive(IncanPrimitiveType::Bytes);
+    let frozen = IncanType::Primitive(IncanPrimitiveType::FrozenBytes);
+    (*lhs_ty == owned && *rhs_ty == frozen) || (*lhs_ty == frozen && *rhs_ty == owned)
 }
 
 /// Recognize checked comparison operands with owned collection storage, including bytes' primitive spelling.

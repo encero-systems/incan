@@ -1,6 +1,7 @@
 """Separate Rust compiler invocation facts from the locations used to deliver their inputs and outputs."""
 
 from std.fs import Path
+from pub::incan_platform.path_components import path_below
 from codegen import TOOLCHAIN_PREFIX, WORKSPACE_PREFIX
 
 
@@ -36,7 +37,7 @@ pub def invocation_facts(arguments: list[str], project: Path, directory: Path) -
         elif previous == "-C" and argument.startswith("metadata=incan-unit"):
             facts.append("metadata=<unit-identity>")
         # 3. Source locations become roles; source content is independently digested.
-        elif argument.startswith(project.0 + "/") or argument.startswith(directory.0 + "/"):
+        elif path_below(argument, project.0) or path_below(argument, directory.0):
             facts.append("<source>")
         else:
             facts.append(argument)

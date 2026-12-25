@@ -9,6 +9,7 @@ from release_support import digest, write_json
 from check_support import io_result, json_result, required_items
 from registry_pin_transition import RegistryPinTransition
 from registry_supply import qualify_registry_modes
+from release_paths import placed_path
 
 pub const ARCHIVE_REGISTRY_GENERATION: str = "registry-archive-writer"
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -156,7 +157,7 @@ pub def select_registry_generation(
     return Ok(None)
 
 
-def registry_selection(toolchain: Path, manifest: JsonValue) -> Result[JsonValue, str]:
+pub def registry_selection(toolchain: Path, manifest: JsonValue) -> Result[JsonValue, str]:
     """Keep the original producer choices, including the absence of preferences in older seeds."""
     if optional_string(manifest, "registry_lock")? == "":
         return Ok(JsonValue.object({"schema": JsonValue.string(CLOSURE_SCHEMA), "units": JsonValue.array([])}))
@@ -320,10 +321,7 @@ def place_registry_entries(
 
 pub def selected_document(toolchain: Path, manifest: JsonValue, key: str) -> Result[Path, str]:
     """Reopen the compiled registry input already selected by this private toolchain."""
-    path = manifest_string(manifest, key)?
-    if path.startswith("/"):
-        return Ok(Path(path))
-    return Ok(toolchain.joinpath(path))
+    return Ok(placed_path(toolchain, manifest_string(manifest, key)?))
 
 
 def closure_rows(document: JsonValue, field: str) -> Result[list[JsonValue], str]:

@@ -1,0 +1,78 @@
+"""Verify that the registry screen qualifies one covering entry per offer and profile, the same one each generation."""
+
+from std.json import JsonValue
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from check_support import json_result, required_items, required_text
+from registry_resolution_screen import screen_registry
+from registry_supply import qualify_registry_modes
+
+
+def libc_row(entry: str, profile: str, features: str) -> str:
+    """One compiled libc entry; rows differ only by their entry name, profile and features."""
+    return (
+        f'{{"entry":"{entry}","loaf":"crates-io/libc","version":"0.2.190","profile":"{profile}",'
+        + f'"features":[{features}],"dependencies":[]}}'
+    )
+
+
+def closure_of(rows: list[str]) -> Result[JsonValue, str]:
+    """A registry closure holding `rows`."""
+    return json_result(JsonValue.parse('{"units": [' + ",".join(rows) + "]}"))
+
+
+def libc_offer() -> list[RegistryOffer]:
+    """The declared offer of libc with its default features."""
+    request = RegistryRequest(loaf="crates-io/libc", requirement="0.2", features=[])
+    return [RegistryOffer(request=request, version="0.2.190", defines_default=true)]
+
+
+def qualified_modes(closure: JsonValue) -> Result[Dict[str, list[str]], str]:
+    """Each row's resolved modes, by entry, for the rows that hold any."""
+    mut modes: Dict[str, list[str]] = {}
+    for row in required_items(closure, "units")?:
+        held = [json_result(item.expect_str())? for item in required_items(row, "resolved_modes")?]
+        if len(held) > 0:
+            modes[required_text(row, "entry")?] = held
+    return Ok(modes)
+
+
+def test_four_equal_entries_qualify_one_per_mode_and_the_next_generation_keeps_it() -> Result[None, str]:
+    """
+    Four debug entries equal apart from their name go in; one entry per mode comes out, and a second screen of the
+    qualified closure qualifies the same one.
+
+    1. With nothing recorded, the first by name is qualified in both modes and the other three in none.
+    2. The qualified closure screened again, as the next generation does, qualifies the same entry.
+    """
+    target = "aarch64-apple-darwin"
+    offers = libc_offer()
+    closure = closure_of([libc_row(name, "debug", '"default","std"') for name in ["d", "b", "c", "a"]])?
+    # 1. One entry, both modes.
+    first = screen_registry(offers, closure, {}, target, set())?
+    assert len(first.demands) == 0
+    assert list(first.entries.keys()) == ["a"]
+    qualified = qualify_registry_modes(closure, offers, first.entries, target)?
+    assert qualified_modes(qualified)? == {"a": ["lowest", "newest"]}
+    # 2. The next generation keeps it.
+    second = screen_registry(offers, qualified, {}, target, set())?
+    assert list(second.entries.keys()) == ["a"]
+    return Ok(None)
+
+
+def test_a_recorded_entry_is_qualified_before_an_equal_or_narrower_one_and_each_profile_has_one() -> Result[None, str]:
+    """
+    An entry the generation's builds recorded as selected wins over unrecorded ones, even with more features, and a
+    release entry is qualified beside the debug one.
+    """
+    target = "aarch64-apple-darwin"
+    rows = [
+        libc_row("a", "debug", '"default","std"'),
+        libc_row("b", "debug", '"default","std"'),
+        libc_row("wide", "debug", '"default","extra_traits","std"'),
+        libc_row("r2", "release", '"default","std"'),
+        libc_row("r1", "release", '"default","std"'),
+    ]
+    screened = screen_registry(libc_offer(), closure_of(rows)?, {}, target, set(["wide", "r2"]))?
+    assert sorted(list(screened.entries.keys())) == ["r2", "wide"]
+    return Ok(None)

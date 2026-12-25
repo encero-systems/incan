@@ -1,12 +1,15 @@
 //! Resolved RFC 104 grants and task restrictions.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
+use incan_lang::lang::stdlib::HostCapability;
+use incan_loaf_names::path_spelling::physical_spelling;
 use serde::{Deserialize, Serialize};
 
-use super::{AuthorityRequest, CanonicalSymbolId};
+use super::{AuthorityRequest, CanonicalSymbolId, host_capability};
+use crate::environment_names::same_environment_name;
 
 /// A checked grant value and the relation the capability publisher uses to match it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,33 +23,73 @@ pub enum ScopeMatch {
 impl ScopeMatch {
     /// Compare an actual attribute against its grant using the dimension's declared matching rule.
     fn allows(&self, value: &str) -> bool {
+        self.allows_as(value, Values::Exact)
+    }
+
+    /// Compare an actual attribute against its grant, an exact value compared as `values` says.
+    fn allows_as(&self, value: &str, values: Values) -> bool {
         match self {
-            Self::Exact(expected) => expected == value,
-            Self::PathWithin(root) => {
-                let path = Path::new(value);
-                physical_path(root) && physical_path(path) && path.starts_with(root)
-            }
+            Self::Exact(expected) => match values {
+                Values::Exact => expected == value,
+                Values::VariableNames => same_environment_name(expected, value),
+            },
+            Self::PathWithin(root) => holds(root, Path::new(value)),
         }
     }
 
-    /// Find a single matcher that accepts exactly the values both of these matchers accept.
-    fn intersect<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {
+    /// Find a single matcher that accepts exactly the values both of these matchers accept, an exact value compared as
+    /// `values` says.
+    fn intersect<'a>(&'a self, other: &'a Self, values: Values) -> Option<&'a Self> {
         match (self, other) {
-            (Self::Exact(value), _) => other.allows(value).then_some(self),
-            (_, Self::Exact(value)) => self.allows(value).then_some(other),
+            (Self::Exact(value), _) => other.allows_as(value, values).then_some(self),
+            (_, Self::Exact(value)) => self.allows_as(value, values).then_some(other),
             (Self::PathWithin(left), Self::PathWithin(right)) => {
-                if !physical_path(left) || !physical_path(right) {
-                    return None;
-                }
-                if left.starts_with(right) {
+                if holds(right, left) {
                     Some(self)
-                } else if right.starts_with(left) {
+                } else if holds(left, right) {
                     Some(other)
                 } else {
                     None
                 }
             }
         }
+    }
+}
+
+/// How a dimension compares an exact value: as text, or as environment variable names, which on Windows are one name
+/// in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Values {
+    /// Equal text.
+    Exact,
+    /// The same environment variable on this host.
+    VariableNames,
+}
+
+impl Values {
+    /// How `capability`'s `dimension` compares its values: the key of reading the environment names a variable.
+    fn of(capability: &CanonicalSymbolId, dimension: &str) -> Self {
+        if dimension == "key" && host_capability(capability) == Some(HostCapability::EnvironmentRead) {
+            Self::VariableNames
+        } else {
+            Self::Exact
+        }
+    }
+}
+
+/// Whether the granted folder `root` holds `path`. Both are resolved paths in the spelling the file system stores, so
+/// their names are compared exactly: a Windows folder can keep names apart by case, and a grant on its `in` must not
+/// hold its `IN`. Both lose a Windows path's verbatim prefix first, which a resolved path has and a folder named by a
+/// person has not. A path that only the prefix can name, one without a text, a relative one and one that climbs lies in
+/// no granted folder.
+fn holds(root: &Path, path: &Path) -> bool {
+    let spelled = |path: &Path| {
+        let spelled = physical_spelling(path.to_str()?, MAIN_SEPARATOR).ok()?;
+        Some(PathBuf::from(spelled.as_ref()))
+    };
+    match (spelled(root), spelled(path)) {
+        (Some(root), Some(path)) => physical_path(&root) && physical_path(&path) && path.starts_with(root),
+        _ => false,
     }
 }
 
@@ -65,14 +108,16 @@ pub struct ScopeConstraint {
 }
 
 impl ScopeConstraint {
-    /// Require exactly one actual value for this dimension. Missing or ambiguous evidence cannot authorize a use.
+    /// Require exactly one actual value for this dimension. Missing or ambiguous evidence cannot authorize a use. An
+    /// environment variable's key is compared as the host finds variables.
     fn allows(&self, request: &AuthorityRequest) -> bool {
         let mut values = request
             .requested_scope
             .iter()
             .filter(|(dimension, _)| dimension == &self.dimension)
             .map(|(_, value)| value);
-        matches!((values.next(), values.next()), (Some(value), None) if self.matcher.allows(value))
+        let compared = Values::of(&request.capability, &self.dimension);
+        matches!((values.next(), values.next()), (Some(value), None) if self.matcher.allows_as(value, compared))
     }
 }
 
@@ -142,7 +187,7 @@ impl AuthorityGrantSet {
             requested.iter().flat_map(move |scope| {
                 cap.iter().filter_map(move |limit| {
                     Some(ScopedGrant {
-                        scope: intersect_scopes(scope, limit)?,
+                        scope: intersect_scopes(capability, scope, limit)?,
                         capability: capability.clone(),
                     })
                 })
@@ -153,13 +198,17 @@ impl AuthorityGrantSet {
 
 static UNSCOPED: [Vec<ScopeConstraint>; 1] = [Vec::new()];
 
-/// Conjoin two alternative scopes. A contradictory dimension makes the whole alternative unreachable.
-fn intersect_scopes(left: &[ScopeConstraint], right: &[ScopeConstraint]) -> Option<Vec<ScopeConstraint>> {
+/// Conjoin two alternative scopes of `capability`. A contradictory dimension makes the whole alternative unreachable.
+fn intersect_scopes(
+    capability: &CanonicalSymbolId,
+    left: &[ScopeConstraint],
+    right: &[ScopeConstraint],
+) -> Option<Vec<ScopeConstraint>> {
     let mut matched = BTreeMap::<&str, &ScopeMatch>::new();
     for constraint in left.iter().chain(right) {
         let dimension = constraint.dimension.as_str();
         let matcher = match matched.get(dimension) {
-            Some(prior) => prior.intersect(&constraint.matcher)?,
+            Some(prior) => prior.intersect(&constraint.matcher, Values::of(capability, dimension))?,
             None => &constraint.matcher,
         };
         matched.insert(dimension, matcher);
@@ -260,5 +309,107 @@ impl AuthorityRestrictions {
             scope = &frame.parent;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScopeMatch;
+    use std::path::Path;
+
+    /// A grant holds its folder and what lies below it by the exact names: neither a sibling whose name starts with the
+    /// folder's nor one that differs in case alone, which a case-sensitive folder can hold beside it.
+    #[test]
+    fn a_grant_compares_names_exactly() {
+        let base = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let slash = std::path::MAIN_SEPARATOR;
+        let grant = ScopeMatch::PathWithin(format!("{base}{slash}in").into());
+        for held in ["in", "in/secret", "in/IN/secret"] {
+            let path = format!("{base}/{held}").replace('/', &slash.to_string());
+            assert!(grant.allows(&path), "{path}");
+        }
+        for refused in ["IN", "IN/secret", "In/secret", "in2/secret", "other/in"] {
+            let path = format!("{base}/{refused}").replace('/', &slash.to_string());
+            assert!(!grant.allows(&path), "{path}");
+            assert_eq!(grant.intersect(&ScopeMatch::PathWithin(path.into())), None);
+        }
+    }
+
+    /// A Windows grant compares the verbatim forms of drive and network paths by their plain spelling.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_grant_holds_the_verbatim_forms_of_its_paths() {
+        for (root, held, refused) in [
+            (r"C:\work\in", r"\\?\C:\work\in\file", r"\\?\C:\work\IN\file"),
+            (
+                r"\\host\share\in",
+                r"\\?\UNC\host\share\in\file",
+                r"\\?\UNC\host\share\IN\file",
+            ),
+        ] {
+            let grant = ScopeMatch::PathWithin(root.into());
+            assert!(grant.allows(held), "{held}");
+            assert!(!grant.allows(refused), "{refused}");
+        }
+    }
+
+    /// A path a program spells in another case lies in the grant once it is resolved as a file operation resolves it:
+    /// the stored spelling of its deepest existing folder, joined with the names that do not exist yet.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_grant_holds_a_path_spelled_in_another_case_once_it_is_resolved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("incan-authority-Case-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Granted").join("Inner"))?;
+        std::fs::write(root.join("Granted").join("Inner").join("File.txt"), b"")?;
+        let grant = ScopeMatch::PathWithin(incan_loaf_names::physical(&root.join("GRANTED"))?);
+        let text = root.to_str().ok_or("the folder has no text")?.to_uppercase();
+        for asked in [
+            r"granted",
+            r"GRANTED\inner\FILE.TXT",
+            r"granted\INNER\new.txt",
+            r"granted\new\Deeper\new.txt",
+        ] {
+            let asked = Path::new(&text).join(asked);
+            let existing = asked
+                .ancestors()
+                .find(|folder| folder.exists())
+                .ok_or("no folder of the path exists")?;
+            let resolved = existing.canonicalize()?.join(asked.strip_prefix(existing)?);
+            let resolved = resolved.to_str().ok_or("the path has no text")?;
+            assert!(grant.allows(resolved.trim_end_matches('\\')), "{resolved}");
+        }
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// A Windows grant holds an operation's path in the spelling the system resolves it to, with the verbatim prefix,
+    /// also where the folder's plain spelling is longer than 260 characters; it holds no path beside the folder, none
+    /// that climbs out of it, and none that only the prefix can name.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_grant_holds_the_resolved_spelling_of_its_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("incan-authority-spelling-{}", std::process::id()));
+        for folder in [root.join("granted"), root.join("x".repeat(200)).join("y".repeat(200))] {
+            let verbatim = |path: &Path| std::path::absolute(path).map(|path| format!(r"\\?\{}", path.display()));
+            std::fs::create_dir_all(verbatim(&folder)?)?;
+            std::fs::write(verbatim(&folder.join("file"))?, b"")?;
+            let plain = incan_loaf_names::physical(Path::new(&verbatim(&folder)?))?;
+            let grant = ScopeMatch::PathWithin(plain.clone());
+            let resolved = Path::new(&verbatim(&folder.join("file"))?).canonicalize()?;
+            let resolved = resolved.to_str().ok_or("the folder has no text")?;
+            assert!(resolved.starts_with(r"\\?\"), "{resolved}");
+            assert!(grant.allows(resolved), "{resolved}");
+            let resolved_grant = ScopeMatch::PathWithin(verbatim(&folder)?.into());
+            let file = plain.join("file");
+            assert!(resolved_grant.allows(file.to_str().ok_or("the file has no text")?));
+            assert_eq!(resolved_grant.intersect(&grant), Some(&resolved_grant));
+            for refused in [r"\..\other", r"\..\granted2\file", r"\nul", r"\file. "] {
+                let path = format!("{}{refused}", verbatim(&folder)?);
+                assert!(!grant.allows(&path), "{path}");
+            }
+        }
+        std::fs::remove_dir_all(format!(r"\\?\{}", root.display()))?;
+        Ok(())
     }
 }

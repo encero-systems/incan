@@ -34,7 +34,9 @@ use incan_lang::lang::{
 const DICT_LOOKUP_CONTRACT: &str = "\
 #### Kept and in-place dict lookups
 
-A `get` result is kept, and holds its own copy of the stored value, unless the lookup is read in place. A `get(key)` on a `dict` is read in place when all of these hold:
+A `get` result refers to the stored value instead of holding its own copy whenever the statements after the lookup only read that value. The result can be named, matched, asked `is_some()` or `is_none()`, and opened with `unwrap` or `unwrap_or`; its value can be read, compared, printed and passed to a parameter that only reads it. The dict must stay in place and unchanged until the last read of the value; an arm that reads nothing of the value, such as the `None` arm that adds a missing key, can change it. Any other lookup, and every lookup in an `async` function or a generator, is kept: it holds its own copy of the stored value.
+
+A value that cannot be copied, such as a `Generator`, a task handle or a Rust type without `Clone`, can only be read in place by a `get(key)` on a `dict` when all of these hold:
 
 - the dict is not reached through a `static`, or through a local bound directly to a `static`;
 - the lookup is the subject of a `match`, `if let` or `while let`;
@@ -42,7 +44,7 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 - no closure captures a binding;
 - the name the dict is reached through is not used from the arm's guard up to the last statement that reads a binding.
 
-`get(key, default)` is always kept. A kept lookup whose value type cannot be copied, such as a `Generator`, a task handle or a Rust type without `Clone`, is refused with `INCAN-T0118`; a lookup read in place is accepted.
+Any other lookup of such a value is refused with `INCAN-T0118`: a named result (`found = streams.get(key)`), `streams.get(key).is_some()`, a binding passed to a function, and `get(key, default)`. To ask whether the key is present, write `key in streams`; to take the value out of the dict, write `streams.pop(key)`.
 
 ";
 

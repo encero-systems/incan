@@ -1,0 +1,24 @@
+"""
+Fresh random identities from the OS entropy source: for a new store, view, request or session. It takes no socket and
+no file name, so it works on every host: Unix reads its random device, Windows asks the system's generator.
+"""
+
+pub from rust::incan_platform_clock import EntropySource
+
+
+pub def fresh_identity() -> Result[bytes, str]:
+    """Obtain one fresh 128-bit identity from the OS entropy source."""
+    mut source = open_entropy()?
+    return read_identity(source)
+
+
+pub def open_entropy() -> Result[EntropySource, str]:
+    """Open the OS entropy source once, so later identities need no new descriptor, for example right after accept."""
+    return EntropySource.open().map_err((error) => f"cannot open OS entropy source: {error}")
+
+
+pub def read_identity(mut source: BorrowedMut[EntropySource]) -> Result[bytes, str]:
+    """Read exactly one fresh identity from an open OS entropy source."""
+    mut result: bytes = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    source.fill(result).map_err((error) => f"cannot read OS entropy: {error}")?
+    return Ok(result)

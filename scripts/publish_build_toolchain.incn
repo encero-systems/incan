@@ -1,4 +1,4 @@
-"""Publish both host bundles with oras and replace the checked-in immutable build-toolchain pins."""
+"""Publish every host bundle the pin names with oras and replace the checked-in immutable build-toolchain pins."""
 
 from rust::std::env import args
 from rust::std::process import Command, exit
@@ -6,19 +6,13 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from build_toolchain_pin import PIN_FILE, BuildToolchainPin, pin_text
-from check_support import io_result, json_result, repository_root, required_text, write, write_stderr
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin, pin_text, read_pin
+from check_support import io_result, json_result, repository_root, required_text, read, write, write_stderr
 from release_support import TOOLCHAIN_VERSION, full_sha
 
-# Where each operand sits on the command line
-# `COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP LINUX_ARCHIVE LINUX_OVEN LINUX_LSP`.
-const COMMIT_ARGUMENT: int = 0
-const MAC_ARCHIVE_ARGUMENT: int = 1
-const MAC_OVEN_ARGUMENT: int = 2
-const MAC_LSP_ARGUMENT: int = 3
-const LINUX_ARCHIVE_ARGUMENT: int = 4
-const LINUX_OVEN_ARGUMENT: int = 5
-const LINUX_LSP_ARGUMENT: int = 6
+# The operands of one host's bundle on the command line `COMMIT (TARGET ARCHIVE OVEN LSP)...`.
+const BUNDLE_OPERANDS: int = 4
+const USAGE: str = "usage: publish_build_toolchain.incn COMMIT (TARGET ARCHIVE OVEN LSP)..., a group per pinned host\n"
 
 
 pub model HostBundle:
@@ -33,50 +27,67 @@ pub model HostBundle:
 def main() -> None:
     """Publish complete host bundles, reporting usage refusals as status 2 and publication failures as status 1."""
     arguments = [argument for argument in args()][1:]
-    if len(arguments) != 7:
-        write_stderr(
-            "usage: publish_build_toolchain.incn COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP " + "LINUX_ARCHIVE LINUX_OVEN LINUX_LSP\n",
-        )
+    if len(arguments) < 1 or (len(arguments) - 1) % BUNDLE_OPERANDS != 0:
+        write_stderr(USAGE)
         exit(2)
     match publish(arguments):
         Ok(path) =>
-            println(f"Published both bundles; checked-in pins: {path.0}")
+            println(f"Published every host bundle; checked-in pins: {path.0}")
             exit(0)
         Err(message) =>
             write_stderr(message + "\n")
             exit(1)
 
 
+pub def host_bundles(operands: list[str], targets: list[str]) -> Result[list[HostBundle], str]:
+    """
+    One bundle per group of `TARGET ARCHIVE OVEN LSP`, in the pin's host order: each host the pin names exactly once,
+    and no other host.
+    """
+    if len(operands) % BUNDLE_OPERANDS != 0:
+        return Err("each host bundle needs TARGET ARCHIVE OVEN LSP")
+    mut given: dict[str, HostBundle] = {}
+    for start in range(0, len(operands), BUNDLE_OPERANDS):
+        target = operands[start]
+        if target not in targets:
+            hosts = ", ".join([host for host in targets])
+            return Err(f"{target} is not a host the pin names; the hosts are {hosts}")
+        if target in given:
+            return Err(f"{target} is given twice")
+        given[target] = HostBundle(
+            target=target,
+            archive=Path(operands[start + 1]),
+            oven=Path(operands[start + 2]),
+            lsp=Path(operands[start + 3]),
+        )
+    missing = [target for target in targets if target not in given]
+    if len(missing) > 0:
+        return Err(f"no bundle for {", ".join(missing)}; the pin names every host")
+    return Ok([given[target] for target in targets])
+
+
 pub def publish(arguments: list[str]) -> Result[Path, str]:
-    """Validate every input before publishing either host, then atomically replace `build-toolchain.comic`."""
-    commit = str(arguments[COMMIT_ARGUMENT])
+    """Validate every host's bundle before publishing any, then atomically replace `build-toolchain.comic`."""
+    if len(arguments) == 0:
+        return Err(USAGE)
+    commit = str(arguments[0])
     if not full_sha(commit):
         return Err("COMMIT must be the full source commit every bundle is built from")
-    mac = HostBundle(
-        target="aarch64-apple-darwin",
-        archive=Path(arguments[MAC_ARCHIVE_ARGUMENT]),
-        oven=Path(arguments[MAC_OVEN_ARGUMENT]),
-        lsp=Path(arguments[MAC_LSP_ARGUMENT]),
-    )
-    linux = HostBundle(
-        target="x86_64-unknown-linux-gnu",
-        archive=Path(arguments[LINUX_ARCHIVE_ARGUMENT]),
-        oven=Path(arguments[LINUX_OVEN_ARGUMENT]),
-        lsp=Path(arguments[LINUX_LSP_ARGUMENT]),
-    )
-    validate(mac)?
-    validate(linux)?
     root = repository_root()?
+    selected = read_pin(read(root.joinpath(PIN_FILE))?)?
+    bundles = host_bundles(arguments[1:], selected.targets())?
+    for bundle in bundles:
+        validate(bundle)?
     temporary = io_result(TemporaryDirectory.try_new_with("publish-toolchain.", "", Some(root)))?
-    mac_pin = publish_host(commit, mac, temporary.path())?
-    linux_pin = publish_host(commit, linux, temporary.path())?
-    pin = BuildToolchainPin(version=str(TOOLCHAIN_VERSION), references={mac.target: mac_pin, linux.target: linux_pin})
+    mut references: dict[str, str] = {}
+    for bundle in bundles:
+        references[bundle.target] = publish_host(commit, bundle, temporary.path())?
+    pin = BuildToolchainPin(version=str(TOOLCHAIN_VERSION), references=references)
     pins = root.joinpath(PIN_FILE)
     staged = root.joinpath(f"{PIN_FILE}.next")
     write(staged, pin_text(pin)?)?
-    if pins.is_file():
-        io_result(pins.unlink())?
-    _ = io_result(staged.move(pins))?
+    # One rename over the old pin: a reader sees the old pin or the new one, and a stop leaves one of them.
+    _ = io_result(staged.replace(pins))?
     return Ok(pins)
 
 

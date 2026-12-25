@@ -37,14 +37,14 @@ The toolchain version directory is named by the line's version because that is t
 
 ## Publication
 
-Publication is a separate maintainer operation. After both native hosts pass release qualification, authenticate oras and run:
+Publication is a separate maintainer operation. After every native host the pin names passes release qualification, authenticate oras and run, with one `TARGET ARCHIVE OVEN LSP` group per host:
 
 ```sh
 incan run scripts/publish_build_toolchain.incn -- \
-  COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP LINUX_ARCHIVE LINUX_OVEN LINUX_LSP
+  COMMIT aarch64-apple-darwin MAC_ARCHIVE MAC_OVEN MAC_LSP x86_64-unknown-linux-gnu LINUX_ARCHIVE LINUX_OVEN LINUX_LSP
 ```
 
-The program validates both complete bundles before publishing either, pushes each annotated OCI artifact once, reads the digest returned by that push, and atomically rewrites `build-toolchain.comic` only after both pushes succeed. It does not change repository variables. A failed second push can leave the first immutable artifact present, but the checked-in pin remains unchanged.
+The program refuses a host the pin does not name, a host given twice and a pinned host without a bundle. It validates every complete bundle before publishing any, pushes each annotated OCI artifact once, reads the digest returned by that push, and atomically rewrites `build-toolchain.comic` only after every push succeeds. It does not change repository variables. A failed later push can leave the earlier immutable artifacts present, but the checked-in pin remains unchanged.
 
 ## Baseline maintenance
 

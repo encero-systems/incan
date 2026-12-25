@@ -125,6 +125,17 @@ fn lowered_in(
     type_arguments: &[IncanType],
     tests: &[String],
 ) -> Result<LoweredFrame, String> {
+    lowered_as(module, body, type_arguments, tests, DecoratorFrame::Normal)
+}
+
+/// Lower `body` as [`lowered_in`] does, in the decorator `role` it has.
+fn lowered_as(
+    module: &BodyIrModule,
+    body: &Body,
+    type_arguments: &[IncanType],
+    tests: &[String],
+    role: DecoratorFrame,
+) -> Result<LoweredFrame, String> {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut program = synthetic_program_context(module, constructors);
     program.body_indices = crate::body_index::body_index(module);
@@ -136,7 +147,7 @@ fn lowered_in(
         unions: &[],
         file: "reads.incn",
         type_arguments,
-        role: DecoratorFrame::Normal,
+        role,
     };
     selection
         .prepare(" ", &[])
@@ -219,6 +230,54 @@ fn a_collected_test_declares_the_capturing_panic_hook() -> Result<(), String> {
     assert!(declared(&collected).contains(&test));
     assert_eq!(calls_of(&collected.0, test), 1);
     assert_eq!(calls_of(&collected.0, program), 0);
+    Ok(())
+}
+
+/// A collected test's entry binds its launcher's policy before its body, as a program entry does, so a value the test
+/// writes into its environment is never read as its policy; the same body uncollected binds nothing.
+#[test]
+fn a_collected_test_binds_its_launch_policy_on_entry() -> Result<(), String> {
+    let module = declarations();
+    let body = function("test_lookup");
+    let invocation = "incan_native_runtime::initialize_invocation";
+    let ordinary = lowered(&module, &body)?;
+    assert_eq!(calls_of(&ordinary.0, invocation), 0);
+    let collected = lowered_in(&module, &body, &[], &["test_lookup".to_owned()])?;
+    assert!(declared(&collected).contains(&invocation));
+    assert_eq!(calls_of(&collected.0, invocation), 1);
+    Ok(())
+}
+
+/// The entries a test runner registers besides a plain function bind the policy too: a file group's and a batch's
+/// entry function, and an async test, whose entry binds before its first poll runs the body.
+#[test]
+fn a_group_a_batch_and_an_async_test_bind_their_launch_policy_on_entry() -> Result<(), String> {
+    let module = declarations();
+    let invocation = "incan_native_runtime::initialize_invocation";
+    for name in ["incan_case_group", "incan_case_batch"] {
+        let collected = lowered_in(&module, &function(name), &[], &[name.to_owned()])?;
+        assert_eq!(calls_of(&collected.0, invocation), 1, "{name}");
+    }
+    let mut asynchronous = function("test_waits");
+    asynchronous.is_async = true;
+    let collected = lowered_in(&module, &asynchronous, &[], &["test_waits".to_owned()])?;
+    assert!(declared(&collected).contains(&invocation));
+    assert_eq!(calls_of(&collected.0, invocation), 1);
+    Ok(())
+}
+
+/// A decorated test binds the policy in the wrapper the runner registers, its ordinary frame, and not again in the
+/// decorated original the wrapper calls.
+#[test]
+fn a_decorated_test_binds_its_launch_policy_in_its_registered_wrapper() -> Result<(), String> {
+    let module = declarations();
+    let body = function("test_decorated");
+    let invocation = "incan_native_runtime::initialize_invocation";
+    let tests = ["test_decorated".to_owned()];
+    let wrapper = lowered_as(&module, &body, &[], &tests, DecoratorFrame::Normal)?;
+    assert_eq!(calls_of(&wrapper.0, invocation), 1);
+    let original = lowered_as(&module, &body, &[], &tests, DecoratorFrame::Original)?;
+    assert_eq!(calls_of(&original.0, invocation), 0);
     Ok(())
 }
 

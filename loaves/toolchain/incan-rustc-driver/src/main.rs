@@ -43,6 +43,7 @@ mod comparison_bridges;
 #[cfg(unix)]
 mod compiler_record_service;
 mod compiler_records;
+mod console;
 mod coroutines;
 mod cross_target;
 mod declarations;
@@ -63,6 +64,7 @@ mod identity;
 mod library_exports;
 mod library_native_reuse;
 mod lowered_call_check;
+mod memory_readings;
 mod model_debug;
 mod model_emit;
 mod native_attributes;
@@ -80,6 +82,7 @@ mod native_timing;
 mod native_trait_bridges;
 mod open_methods;
 mod open_traits;
+mod owner_scope;
 mod panic_hooks;
 mod plan;
 mod program_entries;
@@ -107,6 +110,8 @@ mod shape_metadata;
 mod shared_callables;
 mod signature_lifetimes;
 mod spans;
+#[cfg(windows)]
+mod standard_handles;
 mod static_native_names;
 mod statics;
 mod terminators;
@@ -115,6 +120,8 @@ mod test_cases;
 mod test_conftest;
 mod test_entries;
 mod test_groups;
+#[cfg(all(test, windows))]
+mod test_junction;
 mod test_planning;
 mod test_unit;
 mod types;
@@ -205,7 +212,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         ))
     });
     incan_driver::invocation_trace::initialize()?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = adapter::stable_link::received(std::env::args().skip(1).collect())?;
     if args
         .iter()
         .any(|argument| argument.starts_with(adapter::stable_link::STORE_ARGUMENT))
@@ -221,7 +228,6 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--select-native-carriers") => native_shared::governed::select(&args[1..]),
         Some("--produce-native-carrier") => native_shared::governed::carrier(&args[1..], false),
         Some("--publish-native-carrier") => native_shared::governed::carrier(&args[1..], true),
-        #[cfg(unix)]
         Some("--rustc-handoff-worker") => rustc_process::serve_worker(&args[1..]),
         Some("--source-interface") => frontend::source_interface(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),

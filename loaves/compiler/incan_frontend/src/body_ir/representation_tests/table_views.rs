@@ -212,3 +212,30 @@ def number(table: dict[str, int], key: str) -> int:
     }
     Ok(())
 }
+
+/// A lookup also lends what it finds to a parameter that only reads it, and while the frame reads the dictionary
+/// itself: a borrow serves every use that neither keeps the value nor changes the dictionary.
+#[test]
+fn a_dictionary_lookup_lends_to_reading_parameters() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def total(values: list[int]) -> int:
+    return len(values)
+
+def passed(table: dict[str, list[int]], key: str) -> int:
+    if let Some(values) = table.get(key):
+        return total(values)
+    return 0
+
+def read_beside(table: dict[str, list[int]], key: str) -> int:
+    found = table.get(key)
+    match found:
+        Some(values) => return len(values) + len(table)
+        None => return 0
+"#;
+    let module = settled(source)?;
+    for name in ["passed", "read_beside"] {
+        let body = body(&module, name)?;
+        assert_eq!(lent_lookups(body), [true], "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}

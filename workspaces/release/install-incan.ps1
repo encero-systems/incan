@@ -43,8 +43,9 @@ Usage: powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 [options]
   -Run NAME ...        Start incan or incan-lsp from the home, installing first if needed; the rest goes to it
   -Help                Show this help
 
-The home's bin folder is put first on your user PATH, for new terminals and for this one, so the installed incan is
-the one that starts.
+The home's bin folder is put first on your user PATH, for new terminals and for this one. Windows puts the machine's
+PATH before yours, so in new terminals an incan in one of the machine's folders starts instead; the installer names
+one it finds and leaves the machine's PATH as it is.
 
 PowerShell itself splits an argument of the form -name:value before this script starts. Under -File, -o:y arrives as
 -o and y, and an -o: loses its colon, or disappears when it is the last argument. At a prompt, -o:y arrives as -o:
@@ -185,6 +186,8 @@ doing: do not read success from an interrupted run.
 
     # A `PATH` value with `Directory` as its first entry: unchanged when its first entry already names it and no other
     # does; otherwise every entry that names it is removed and `Directory` put first. Other entries keep their text.
+    # Entries are compared by their characters: `-ieq` compares as a language does and takes `ss` for a sharp s, or
+    # skips a soft hyphen, and would remove the entry of another folder.
     function Get-PathWithFirst([string]$Value, [string]$Directory) {
         if (-not $Value) {
             return $Directory
@@ -192,7 +195,8 @@ doing: do not read success from an interrupted run.
         $key = Get-PathKey $Directory
         $entries = @($Value -split ";")
         $matching = @(for ($index = 0; $index -lt $entries.Count; $index++) {
-            if ($entries[$index] -and (Get-PathKey $entries[$index]) -ieq $key) { $index }
+            $same = [string]::Equals((Get-PathKey $entries[$index]), $key, [StringComparison]::OrdinalIgnoreCase)
+            if ($entries[$index] -and $same) { $index }
         })
         if ($matching.Count -eq 1 -and $matching[0] -eq 0) {
             return $Value
@@ -203,6 +207,15 @@ doing: do not read success from an interrupted run.
         return (@($Directory) + $rest) -join ";"
     }
 
+    # Refuses a home that cannot stand on `PATH`: a semicolon ends an entry, and a variable's name between percent signs
+    # is replaced by its value.
+    function Assert-PathHome([string]$IncanHome) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($IncanHome)
+        if ($IncanHome.Contains(";") -or -not [string]::Equals($expanded, $IncanHome, [StringComparison]::Ordinal)) {
+            Fail "choose a home without a semicolon or a %VARIABLE% in its name, which PATH cannot hold: $IncanHome"
+        }
+    }
+
     # Puts the home's `bin` folder first on the user's `PATH`, for new terminals and for this one, moving an entry that
     # already names it. The stored value is read and written as stored, unexpanded and with its own registry kind, so
     # entries such as `%USERPROFILE%\...` stay variables; running programs are then told that it changed.
@@ -210,7 +223,7 @@ doing: do not read success from an interrupted run.
         $environment = Get-Item -LiteralPath "HKCU:\Environment"
         $stored = [string]$environment.GetValue("Path", "", "DoNotExpandEnvironmentNames")
         $value = Get-PathWithFirst $stored $BinDir
-        if ($value -cne $stored) {
+        if (-not [string]::Equals($value, $stored, [StringComparison]::Ordinal)) {
             $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
             if ($environment.GetValueNames() -contains "Path") {
                 $kind = $environment.GetValueKind("Path")
@@ -222,6 +235,43 @@ doing: do not read success from an interrupted run.
             Say "  put first on your PATH for new terminals: $BinDir"
         }
         $env:Path = Get-PathWithFirst $env:Path $BinDir
+    }
+
+    # The `incan` a new terminal finds on the machine's `PATH`, which comes before the user's, or nothing. The search
+    # ends at `BinDir`, when the machine's `PATH` names it too. It looks for the kinds of file a terminal starts by
+    # name, `.ps1` among them for PowerShell.
+    function Get-EarlierIncan([string]$BinDir) {
+        $machine = Get-Item -ErrorAction SilentlyContinue -LiteralPath `
+            "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+        if (-not $machine) {
+            return
+        }
+        $key = Get-PathKey $BinDir
+        $programs = if ($env:PATHEXT) { $env:PATHEXT } else { ".COM;.EXE;.BAT;.CMD" }
+        $kinds = @("$programs;.ps1" -split ";" | Where-Object { $_ })
+        foreach ($entry in [string]$machine.GetValue("Path", "") -split ";") {
+            $folder = Get-PathKey $entry.Trim('"')
+            if ([string]::Equals($folder, $key, [StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+            if ($folder -notmatch '^([A-Za-z]:|\\\\)') {
+                continue
+            }
+            foreach ($kind in $kinds) {
+                if ([IO.File]::Exists("$folder\incan$kind")) {
+                    return "$folder\incan$($kind.ToLowerInvariant())"
+                }
+            }
+        }
+    }
+
+    # Says when new terminals will start another `incan` than the installed one, and what the user can do.
+    function Write-EarlierIncan([string]$BinDir) {
+        $earlier = Get-EarlierIncan $BinDir
+        if ($earlier) {
+            Say "  another incan is on the machine's PATH and will start instead in new terminals: $earlier"
+            Say "  to use this one, uninstall that one or have its folder removed from the machine's PATH"
+        }
     }
 
     # Runs `incan.exe toolchain install` with this home, leaving the caller's `INCAN_HOME` as it was. Its standard
@@ -243,6 +293,7 @@ doing: do not read success from an interrupted run.
         if ($Release -notmatch "^v[0-9][A-Za-z0-9.+-]*$") {
             Fail "use the generated installer for a qualified release"
         }
+        Assert-PathHome $Options.IncanHome
         $localTarget = if (-not $Options.DryRun -or -not $Options.Target) { Get-LocalTarget } else { "" }
         $selected = if ($Options.Target) { $Options.Target } else { $localTarget }
         if (-not $Options.DryRun -and $selected -ne $localTarget) {
@@ -287,6 +338,7 @@ doing: do not read success from an interrupted run.
             Invoke-NativeInstall $incan $archivePath
             Publish-LanguageServer $lsp $binDir
             Publish-Commands $binDir
+            Write-EarlierIncan $binDir
         } finally {
             Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
         }

@@ -1,8 +1,8 @@
-# behavior: a partial lends its preset on each call to a target that only reads it, so neither an omitted nor a supplied argument copies the preset; a target that keeps its preset behaves as before: each call copies the preset into the call and copies it again into the kept list (6 per call)
+# behavior: a partial lends its preset on each call to a target that only reads it, so neither an omitted nor a supplied argument copies the preset; a target that keeps its preset receives one copy of it at each call, which it keeps (3 per call)
 # expect-stdout:
 #   reads 3 3 3 clones 0
 #   supplied 1 clones 0
-#   keeps 3 3 clones 12
+#   keeps 3 3 clones 6
 
 from rust::clone_counter import Token, clones, token
 

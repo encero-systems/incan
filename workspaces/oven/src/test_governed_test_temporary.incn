@@ -99,7 +99,7 @@ pub def test_a_temporary_folder_others_may_rename_in_is_refused() -> Result[None
     """
     directory = scratch_directory()?
     root = directory.path().resolve().map_err((error) => error.message())?
-    cases = [("shared", 511, false), ("group", 504, false), ("sticky", 1023, true), ("own", 448, true)]
+    cases = [("shared", 511u32, false), ("group", 504u32, false), ("sticky", 1023u32, true), ("own", 448u32, true)]
     for name, mode, admitted in cases:
         folder = root.joinpath(name)
         make_directory(folder)?

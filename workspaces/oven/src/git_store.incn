@@ -21,7 +21,9 @@ from publication import publish
 from request_environment import GIT_CONFIG_INPUTS, environment_value
 from source_archive_codec import TarEntry, archive_digest, read_archive
 from unix_source_mode import set_unix_source_mode
+from pub::incan_platform.path_places import joined_place, place_parts
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import place_below
 
 # The store's directories: a bare mirror per repository, an extracted tree per commit, and private stages.
 const MIRRORS: str = "mirrors"
@@ -132,12 +134,12 @@ pub class GitStore:
         The extracted tree or admitted copy that `directory` lies in, with the record that names its digest; `None` for
         a directory in neither. The record, not the path, is what pins the root's contents.
         """
-        trees = self.root.joinpath(TREES).0 + "/"
-        if directory.startswith(trees):
-            parts = directory[len(trees):].split("/")
+        trees = self.root.joinpath(TREES)
+        if let Some(place) = place_below(directory, trees.0):
+            parts = place.split("/")
             if len(parts) >= 2:
-                record = self.root.joinpath(TREES).joinpath(parts[0]).joinpath(parts[1] + ".json")
-                return Some((trees + parts[0] + "/" + parts[1], record.0))
+                record = trees.joinpath(parts[0]).joinpath(parts[1] + ".json")
+                return Some((trees.joinpath(parts[0]).joinpath(parts[1]).0, record.0))
         if let Some(copy) = self.local_source_root(directory):
             return Some((copy.0, local_record(copy).0))
         return None
@@ -155,10 +157,9 @@ pub class GitStore:
 
     pub def origin(self, path: str) -> Result[Option[GitOrigin], str]:
         """The repository, commit and place of a directory inside an extracted tree; `None` for any other directory."""
-        prefix = self.root.joinpath(TREES).0 + "/"
-        if not path.startswith(prefix):
-            return Ok(None)
-        parts = path[len(prefix):].split("/")
+        parts = match place_below(path, self.root.joinpath(TREES).0):
+            Some(place) => place.split("/")
+            None => return Ok(None)
         if len(parts) < LOCATION_PARTS:
             return Ok(None)
         record = self.root.joinpath(TREES).joinpath(parts[REPOSITORY_PART]).joinpath(f"{parts[COMMIT_PART]}.json")
@@ -183,7 +184,21 @@ pub class GitStore:
         fetch_commit(mirror, pin)?
         # 2. Regular files only: a link or another entry kind in the commit's tree is refused by the archive reader.
         reading = f"cannot read {pin.commit} of {pin.repository}"
-        archive = git(["--git-dir", mirror.0, "archive", "--format=tar", pin.commit], reading)?
+        # The user's line-end settings never reach the archive, so every host reads the same bytes for one commit.
+        archive = git(
+            [
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "--git-dir",
+                mirror.0,
+                "archive",
+                "--format=tar",
+                pin.commit,
+            ],
+            reading,
+        )?
         entries = read_archive(archive).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
         digest = archive_digest(entries)?
         # 3. The repository answered a commit whose tree is not the one the lock pinned.
@@ -209,7 +224,7 @@ pub class GitStore:
     @staticmethod
     pub def admitted_copy(path: str) -> Result[bool, str]:
         """Whether `path` lies in a copy of a local Loaf this store admitted, whose record names it."""
-        if f"/{LOCAL}/" not in path:
+        if LOCAL not in place_parts(path):
             return Ok(false)
         match GitStore.existing()?:
             None => return Ok(false)
@@ -251,7 +266,8 @@ pub class GitStore:
             None => return Ok(None)
             Some(found) =>
                 mut kept: list[str] = []
-                for part in path[len(copy.0) + 1:].split("/"):
+                # `local_source_root` names a leading part of `path` itself.
+                for part in place_parts(path[len(copy.0) + 1:]):
                     if part == "..":
                         if len(kept) > 0 and kept[len(kept) - 1] != "..":
                             kept = kept[0:len(kept) - 1]
@@ -268,7 +284,7 @@ pub class GitStore:
         admitted copy names the same place in the directory the copy was admitted from, and any other path is kept.
         Content is still read from the copy only.
         """
-        if f"/{LOCAL}/" not in path:
+        if LOCAL not in place_parts(path):
             return Ok(path)
         match GitStore.existing()?:
             Some(store) => return store.authored(path)
@@ -277,7 +293,7 @@ pub class GitStore:
     @staticmethod
     pub def authored_spelling(text: str) -> Result[str, str]:
         """`text`, such as compiler diagnostics, with each admitted copy it names spelled as its original directory."""
-        if f"/{LOCAL}/" not in text:
+        if LOCAL not in place_parts(text):
             return Ok(text)
         match GitStore.existing()?:
             Some(store) => return store.authored_text(text)
@@ -290,23 +306,24 @@ pub class GitStore:
         match self.copy_member(path)?:
             Some(found) =>
                 relative, origin = found
-                return Ok(Path(origin).joinpath(relative).0)
+                return Ok(joined_place(origin, relative))
             None => return Ok(path)
 
     pub def authored_text(self, text: str) -> Result[str, str]:
         """`text` with every admitted copy it names spelled as the directory that copy was admitted from."""
-        prefix = self.root.joinpath(LOCAL).0 + "/"
+        # Joining an empty name ends a folder with the host's separator, as the text spells a path below it.
+        prefix = self.root.joinpath(LOCAL).joinpath("").0
         mut written = str(text)
         parts = text.split(prefix)
         mut seen: list[str] = []
         for part in parts[1:]:
-            name = part.split("/")[0]
+            name = place_parts(part)[0]
             if name == "" or name in seen:
                 continue
             seen.append(name)
             copy = Path(prefix).joinpath(name).joinpath(LOCAL_SOURCE).0
             if let Some(origin) = self.copy_origin(copy)?:
-                written = written.replace(copy + "/", origin + "/")
+                written = written.replace(Path(copy).joinpath("").0, Path(origin).joinpath("").0)
         return Ok(written)
 
     pub def admit(
@@ -434,15 +451,26 @@ pub class GitStore:
         return self.root.joinpath(LOCAL).joinpath(key)
 
     def local_source_root(self, path: str) -> Option[Path]:
-        """Recognize the copied source tree containing an admitted path by its place in the store."""
-        base = self.root.joinpath(LOCAL)
-        prefix = base.0 + "/"
-        if not path.startswith(prefix):
-            return None
-        parts = path[len(prefix):].split("/")
-        if len(parts) < 2 or parts[1] != LOCAL_SOURCE:
-            return None
-        return Some(base.joinpath(parts[0]).joinpath(LOCAL_SOURCE))
+        """
+        The copied source tree that holds `path`, found by its place in the store: the nearest folder of `path` whose
+        place below the store's local copies is `<generation>/source`. It is spelled as `path` spells it, so the rest
+        of `path` follows it after one separator; a `.` or `..` in that rest is resolved by `copy_member`.
+        """
+        base = self.root.joinpath(LOCAL).0
+        mut current = Path(path)
+        while true:
+            if let Some(place) = place_below(current.0, base):
+                parts = place.split("/")
+                if len(parts) < 2:
+                    return None
+                if len(parts) == 2:
+                    if parts[1] == LOCAL_SOURCE:
+                        return Some(current)
+                    return None
+            parent = current.parent()
+            if parent.0 == current.0 or parent.0 == "" or parent.0 == ".":
+                return None
+            current = parent
 
     def current_record(self, directory: str) -> Path:
         """Where the digest a local Loaf's directory is admitted at is recorded, keyed by that directory."""

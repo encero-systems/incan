@@ -1,6 +1,7 @@
 """Prepare the publisher's ordinary native compiler argv without starting a child."""
 
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from observation import file_digest
 from rust_fact_out import PreparedOut, publisher_tree_digest
 from rust_link_out import declared_out_reads, generated_link_path
@@ -8,6 +9,7 @@ from rust_link_owner import VerifiedLinkOwner
 from rust_link_records import LinkArgument, LinkInput, LinkObject, LinkRecord, used_sources
 from unit_freshness import fingerprint
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_places import is_absolute_path
 
 
 pub model LinkInvocation:
@@ -147,18 +149,18 @@ pub def verify_link_reads(invocation: LinkInvocation, observed: list[str]) -> Re
     """Require a complete compiler dependency receipt within the selected package, generated and owner inventories."""
     if len(observed) == 0:
         return Err("the native compiler did not produce a dependency read receipt")
-    prefix = invocation.generated_root.0 + "/"
     mut seen: set[str] = set()
     for name in observed:
         mut path = Path(name)
-        if not name.startswith("/"):
+        if not is_absolute_path(name):
             path = invocation.cwd.joinpath(name)
         physical = path.resolve().map_err((error) => f"{path.0}: {error.message()}")?
         if physical.0 in seen:
             continue
         seen.add(physical.0)
-        if physical.0.startswith(prefix) and physical.0[len(prefix):] not in invocation.generated_reads:
-            return Err(f"{path.0}: compiler read an undeclared generated input from OUT_DIR")
+        if let Some(generated) = place_below(physical.0, invocation.generated_root.0):
+            if generated not in invocation.generated_reads:
+                return Err(f"{path.0}: compiler read an undeclared generated input from OUT_DIR")
         expected = invocation.input_digests.get(physical.0, invocation.owner_digests.get(physical.0, ""))
         if expected == "":
             return Err(f"{path.0}: compiler read outside the declared source and owner closure")

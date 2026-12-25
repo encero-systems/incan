@@ -18,6 +18,7 @@ use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::decorator_caches::{BindingFrame, CachedBinding, DecoratorFrame, validate_binding_policy};
 use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
+use crate::generic_callable_defaults::name_default_instance;
 use crate::instance_products::{
     InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
 };
@@ -94,7 +95,9 @@ pub fn lower_instances(
     let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
-        let body = instantiate_declaration(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        let mut body = instantiate_declaration(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        // An instance that resolves a named item's omitted arguments is its own function, named for those items.
+        name_default_instance(&mut body, &request.callable_defaults)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let signature = InstanceSignature::new(templates, template_constructors, &request.body, &request.arguments)?;
@@ -366,7 +369,8 @@ fn lower_instance_frame(
     .prepare(frame.source, intrinsics)
     .with_instance_abi(abi)
     .open(NamespaceBodyDemand::GenericInstance)?;
-    let (function, runtime, pending, synthesized) = executable.lower(intrinsics).map_err(|refusal| {
+    let lowered = executable.lower_with_defaults(&frame.request.callable_defaults, intrinsics);
+    let (function, runtime, pending, synthesized) = lowered.map_err(|refusal| {
         if frame.source.is_empty()
             && let Some(identity) = &frame.body.canonical
             && let Some(diagnostic) = crate::method_refusals::instance_refusal(

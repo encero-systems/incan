@@ -122,10 +122,11 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
         [path, flag] if flag == "--watch-caller" => (path, true),
         _ => return Err("usage: incan-rustc-driver --rustc-handoff PATH [--watch-caller]".into()),
     };
-    #[cfg(unix)]
     if watched {
-        use std::os::fd::AsRawFd;
-        let caller = std::io::stdin().as_raw_fd();
+        #[cfg(unix)]
+        let caller = std::os::fd::AsRawFd::as_raw_fd(&std::io::stdin());
+        #[cfg(windows)]
+        let caller = std::io::stdin();
         std::thread::spawn(move || {
             if caller_pipe_closed(caller) {
                 eprintln!("the request that handed off this compile is gone");
@@ -167,15 +168,28 @@ pub(crate) fn caller_pipe_closed(caller: std::os::fd::RawFd) -> bool {
     }
 }
 
+/// Wait until every writer of the pipe `caller` has closed (true), or the pipe cannot be read (false). A caller writes
+/// nothing; bytes it writes anyway are read and dropped.
+#[cfg(windows)]
+pub(crate) fn caller_pipe_closed(mut caller: impl std::io::Read) -> bool {
+    loop {
+        match caller.read(&mut [0_u8; 1]) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Compile through an inherited request stream. One owner holds the exchange directory and supplies exactly one
 /// packet per turn. The OS grants this process the same filesystem and execution authority for its whole lifetime.
 /// `--native-session` names the one directory outside the exchange that this process may write: the unit's scratch,
 /// which stays when the worker retires.
-#[cfg(unix)]
 pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, Write, stdin, stdout};
 
-    let [directory, sysroot, options @ ..] = arguments else {
+    let [directory, sysroot, options @ ..] = crate::owner_scope::without_label(arguments) else {
         return Err(
             "usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [--native-session=DIR] [LINK OPTIONS]"
                 .into(),
@@ -193,7 +207,7 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
         if request? != "compile" {
             return Err("invalid native compiler worker request".into());
         }
-        let console = crate::worker::console::Capture::open_current(&output, &errors)?;
+        let console = crate::console::Capture::open_current(&output, &errors)?;
         let result = compile_packet(
             &packet,
             Some(crate::frontend::CheckedWorker {
@@ -220,7 +234,6 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
 }
 
 /// Separate the granted session from the options that follow it.
-#[cfg(unix)]
 fn native_session(options: &[String]) -> std::io::Result<(Option<PathBuf>, &[String])> {
     if let [first, rest @ ..] = options
         && let Some(directory) = first.strip_prefix("--native-session=")

@@ -13,10 +13,11 @@ from project_files import LOCK_NAME, MANIFEST_NAME, discover_project_file
 from observation import FileMetadata, ObservationClock, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_components import names_current_directory, place_below
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import HOME_VIEW
 from pub::incan_platform.store.view_layers import layered_view
+from pub::incan_platform.path_places import is_absolute_path, joined_place
 from intake import ManifestReader, entry_source
 from unit_freshness import fingerprint
 from error_text import json_result
@@ -62,13 +63,18 @@ def editor_project(document: Path) -> Result[Option[Path], str]:
     another case on the way, else none: the document stands alone.
     """
     mut directory = document.parent()
-    while directory.0.startswith("/") and directory.0 != "/":
+    if not is_absolute_path(directory.0):
+        return Ok(None)
+    while true:
+        # A root, whose parent is no folder, is never searched, as no project is the whole volume.
+        parent = directory.parent()
+        if parent.0 == directory.0 or parent.0 == "" or parent.0 == ".":
+            return Ok(None)
         manifest = directory.joinpath(MANIFEST_NAME)
         if discover_project_file(manifest)?:
             _ = discover_project_file(directory.joinpath(LOCK_NAME))?
             return Ok(Some(directory))
-        directory = directory.parent()
-    return Ok(None)
+        directory = parent
 
 
 pub def overlay_entry(document: Path, text: Option[str] = None) -> Result[Path, str]:
@@ -440,8 +446,8 @@ pub def document_path(path: str, overlay: str, program: str) -> Result[str, str]
     The editor's path of a file the check named: under the overlay root, the program's file it mirrors, and in a local
     Loaf's admitted copy, the file in the directory the Loaf was admitted from, which the user opens and edits.
     """
-    if path.startswith(overlay + "/"):
-        return Ok(program + path[len(overlay):])
+    if let Some(place) = place_below(path, overlay):
+        return Ok(joined_place(program, place))
     return GitStore.authored_path(path)
 
 

@@ -3,6 +3,7 @@
 from rust::std::process import Command
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.path_components import place_below
 from graph_cache import output_text
 from graph_coverage import coverage_facts
 from graph_queries import nested, text
@@ -82,9 +83,11 @@ def git_facts(root: Path, records: list[JsonValue]) -> Result[list[JsonValue], s
     make no defect predictions. Unavailable Git history produces no Git observations.
     """
     # 1. Read bounded local history.
-    repository = git(root, ["rev-parse", "--show-toplevel"]).strip()
-    if repository == "":
+    shown = git(root, ["rev-parse", "--show-toplevel"]).strip()
+    if shown == "":
         return Ok([])
+    # Git prints its own spelling (`C:/x` on Windows); the records name files by the resolved one.
+    repository = Path(shown).resolve().map_err((error) => f"cannot {error.message()}")?.0
     arguments = ["log", "-101", "--no-merges", "--no-renames", "--format=@%H%x09%an <%ae>", "--numstat"]
     commits = history(git(Path(repository), arguments))?
     if len(commits) == 0:
@@ -94,8 +97,10 @@ def git_facts(root: Path, records: list[JsonValue]) -> Result[list[JsonValue], s
     mut files: Dict[str, JsonValue] = {}
     for record in records:
         path = text(record, "path")
-        if text(record, "record") == "file" and path.startswith(f"{repository}/"):
-            files[path[len(repository) + 1:]] = record
+        if text(record, "record") != "file":
+            continue
+        if let Some(place) = place_below(path, repository):
+            files[place] = record
     mut facts: list[JsonValue] = []
     # 3. Attach raw, reproducible evidence.
     for path in sorted([key for key in files.keys()]):

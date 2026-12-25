@@ -42,15 +42,15 @@ fn list_method_arity(id: ListMethodId) -> usize {
     }
 }
 
-/// Return how many arguments a dict method takes, or `None` for `get`, whose one-key or key-and-default arity
-/// (#1561) the checker validates itself rather than through this table
-/// (`check_expr::access::validate_dict_get_with_default`).
+/// Return how many arguments a dict method takes, or `None` for `get` and `pop`, whose one-key or key-and-default
+/// arity (#1561) the checker validates itself rather than through this table
+/// (`check_expr::access::validate_dict_key_and_default`).
 fn dict_method_arity(id: DictMethodId) -> Option<usize> {
     match id {
-        DictMethodId::Keys | DictMethodId::Values | DictMethodId::Clear => Some(0),
+        DictMethodId::Keys | DictMethodId::Values | DictMethodId::Items | DictMethodId::Clear => Some(0),
         DictMethodId::ContainsKey => Some(1),
-        DictMethodId::Insert => Some(2),
-        DictMethodId::Get => None,
+        DictMethodId::Insert | DictMethodId::SetDefault => Some(2),
+        DictMethodId::Get | DictMethodId::Pop => None,
     }
 }
 

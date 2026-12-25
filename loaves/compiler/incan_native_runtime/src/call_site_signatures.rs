@@ -65,6 +65,8 @@ fn pin_functions_a_to_h() {
     let _: for<'a> fn(&'a String) -> String = crate::clone_text;
     // Call site: bytes_plan.rs: two byte slices, each lent from owned or frozen bytes.
     let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> Vec<u8> = crate::concat_bytes;
+    // Call site: bytes_plan.rs: the haystack, then the needle, each lent from owned or frozen bytes.
+    let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> bool = crate::contains_bytes;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> std::string::String = crate::concat_text;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::contains_text;
     // Call site: list_values.incn: [ty], a frozen bytes value.
@@ -203,6 +205,8 @@ fn pin_functions_i_to_o() {
     let _: fn(i32) -> i32 = crate::negate_i32;
     let _: fn(i8) -> i8 = crate::negate_i8;
     let _: fn(isize) -> isize = crate::negate_isize;
+    // Call site: bytes_plan.rs: the haystack, then the needle, each lent from owned or frozen bytes.
+    let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> bool = crate::not_contains_bytes;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::not_contains_text;
 }
 

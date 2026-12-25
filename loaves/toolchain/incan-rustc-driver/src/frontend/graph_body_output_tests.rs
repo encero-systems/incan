@@ -13,7 +13,10 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     let actual = root.join("actual");
     let alias = root.join("alias");
     std::fs::create_dir(&actual)?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&actual, &alias)?;
+    #[cfg(windows)]
+    crate::test_junction::make_junction(&alias, &actual)?;
     let output = Some(root.join(format!("bodies{}", ranked_executable_suffix())));
     let collector = GraphBodyOutput::prepare(output.clone(), alias, false)?;
     assert_eq!(collector.project_root, actual.canonicalize()?);
@@ -406,6 +409,7 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
 
     let source = "src/main.incn";
     let row = internal_models::GraphNamespaceValue {
+        package_paths: Vec::new(),
         module: source.into(),
         interface: vec![0],
         identity_proof: Vec::new(),

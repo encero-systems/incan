@@ -1,5 +1,6 @@
 """A relink's compiler home names each registry artifact where its builds read it, so its admission finds them all."""
 
+from host_programs import program_name
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
@@ -88,12 +89,12 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
     if installed_text == "":
         return Err("INCAN_HOME is required for the real compiler-home readmission regression")
     installed = io_result(Path(installed_text).resolve())?
-    builder = installed.joinpath("bin/incan")
+    builder = installed.joinpath(program_name("bin/incan"))
     if not builder.is_file():
         return Err(f"installed builder is missing: {builder.0}")
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
-    io_result(root.joinpath("oven").symlink_to(builder))?
+    io_result(root.joinpath(program_name("oven")).symlink_to(builder))?
     private_builder = root.joinpath("builder")
     executable(private_builder, handoff_builder())?
     compiler = root.joinpath("compiler-build")
@@ -200,7 +201,7 @@ def require_release_seed_runtime(scratch: Path) -> Result[None, str]:
     candidate_alias = candidate.joinpath("sysroot")
     assert manifest_path(candidate, "sysroot")? == candidate_alias.0
     assert io_result(candidate_alias.resolve())?.0 == root.0
-    assert manifest_path(candidate, "driver")? == seed.joinpath("bin/incan-rustc-driver-a").0
+    assert manifest_path(candidate, "driver")? == seed.joinpath(program_name("bin/incan-rustc-driver-a")).0
 
     compiler = candidate_home.joinpath("compiler-build")
     assert prepare_compiler_home(candidate_home, compiler)?

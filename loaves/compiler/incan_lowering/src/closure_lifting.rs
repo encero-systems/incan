@@ -888,10 +888,21 @@ pub fn lower_generator_expression(
         evaluated = read_place(snapshot, true, span);
     }
     let first = source_generator(builder, evaluated, span)?;
-    // The step's environment holds each capture by value, read once now, as legacy's `move` closure takes it.
+    let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
+        return Err("unsupported Body IR generator expression body shape".into());
+    };
+    // The step's environment holds each capture by value, read once now, as legacy's `move` closure takes it; a list a
+    // later clause iterates is lent instead (`clause_sources::outer_list_loan`).
     let mut operands = Vec::with_capacity(captures.len());
     let mut capture_types = Vec::with_capacity(captures.len());
     for (capture, &binding) in captures.iter().zip(&body.capture_locals) {
+        if let Some((operand, ty)) =
+            crate::clause_sources::outer_list_loan(builder, block, capture, i64::from(binding.0), span)?
+        {
+            operands.push(operand);
+            capture_types.push(ty);
+            continue;
+        }
         let ty = captured_value_carrier(builder, capture, binding)?;
         let operand = value_operand(builder, capture, span)?;
         if !step_capture_type(&ty) {
@@ -908,9 +919,6 @@ pub fn lower_generator_expression(
     crate::static_generator_loans::bind_item(builder, item_local, &first)?;
     crate::static_generator_loans::yielded_item(builder, &target, body, item_local, &first)?;
     let item = checked_step_item(builder, item_local, &first)?;
-    let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
-        return Err("unsupported Body IR generator expression body shape".into());
-    };
     let result = place_type(&builder.locals, &target);
     let loans = crate::clause_sources::step_loans(block, &capture_types, &bindings);
     let step = GeneratorStep {

@@ -1,5 +1,6 @@
 """Read the stock relink's options before selecting its bootstrap sources."""
 
+from host_programs import program_name
 from std.environ import get_or
 from std.fs import Path
 from bootstrap_io import io_result
@@ -23,7 +24,7 @@ pub def relink_location() -> Result[RelinkLocation, str]:
     if legacy_lane != "":
         lane = io_result(Path(legacy_lane).resolve())?
         home = io_result(Path(get_or("SELFBUILD_HOME", lane.joinpath("dev8-home").0)).resolve())?
-        builder = Path(get_or("SELFBUILD_OVEN", lane.joinpath("oven-bin/incan").0))
+        builder = Path(get_or("SELFBUILD_OVEN", lane.joinpath(program_name("oven-bin/incan")).0))
         helper = io_result(Path(get_or("SELFBUILD_HELPER_HOME", home.0)).resolve())?
         return Ok(
             RelinkLocation(repo=lane.joinpath("incan"), home=home, lane=lane, builder=builder, helper_home=helper),
@@ -32,7 +33,7 @@ pub def relink_location() -> Result[RelinkLocation, str]:
     if not repo.joinpath("scripts/relink_start/relink_driver.incn").is_file():
         return Err("start the stock relink from the root of the Incan checkout")
     home = io_result(Path(get_or("SELFBUILD_HOME", selected.0)).resolve())?
-    builder = Path(get_or("SELFBUILD_OVEN", home.joinpath("bin/incan").0))
+    builder = Path(get_or("SELFBUILD_OVEN", home.joinpath(program_name("bin/incan")).0))
     helper = io_result(Path(get_or("SELFBUILD_HELPER_HOME", home.0)).resolve())?
     return Ok(
         RelinkLocation(repo=repo, home=home, lane=home.joinpath("relink-work"), builder=builder, helper_home=helper),

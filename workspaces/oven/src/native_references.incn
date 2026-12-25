@@ -11,6 +11,8 @@ prefix is a legacy spelling: relative to the Loaf's directory, or absolute as wr
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import place_below, same_place
+from pub::incan_platform.path_places import is_absolute_path
 from home_paths import bakery, toolchain_directory
 from json_fields import field, strings
 from native_closure_input import NativeClosureInput
@@ -98,7 +100,7 @@ pub def closure_reference(directory: Path, reference: str, anchors: NativeAnchor
         if not reference.startswith(prefix):
             continue
         path = reference[len(prefix):]
-        if (anchor == NativeAnchor.Absolute) != path.startswith("/"):
+        if (anchor == NativeAnchor.Absolute) != is_absolute_path(path):
             return Err(f"native closure reference `{reference}` has the wrong path form")
         match anchor:
             NativeAnchor.Sibling => return Ok(located(directory, path))
@@ -111,11 +113,14 @@ pub def closure_reference(directory: Path, reference: str, anchors: NativeAnchor
 pub def anchored_reference(path: str, anchors: NativeAnchors) -> str:
     """The reference naming an absolute `path` from the toolchain or the bakery when it is under one of them."""
     for anchor, root in [(NativeAnchor.Toolchain, anchors.toolchain), (NativeAnchor.Bakery, anchors.bakery)]:
-        if root != "" and path.startswith(root + "/"):
-            return f"{anchor.value()}:{path[len(root) + 1:]}"
+        if root != "":
+            if let Some(place) = place_below(path, root):
+                return f"{anchor.value()}:{place}"
     for tree, target in anchors.linked:
-        if path == target or path.startswith(target + "/"):
-            return f"{NativeAnchor.Toolchain.value()}:{tree}{path[len(target):]}"
+        if let Some(place) = place_below(path, target):
+            return f"{NativeAnchor.Toolchain.value()}:{tree}/{place}"
+        if same_place(path, target):
+            return f"{NativeAnchor.Toolchain.value()}:{tree}"
     return f"{NativeAnchor.Absolute.value()}:{path}"
 
 

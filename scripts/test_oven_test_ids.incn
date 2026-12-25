@@ -21,6 +21,15 @@ def test_a_restricted_id_is_not_expected_on_a_host_its_row_omits() -> Result[Non
     return Ok(None)
 
 
+def test_windows_is_a_release_host_a_row_can_name() -> Result[None, str]:
+    """On Windows the ids restricted to other hosts leave the expected ids, and a row may keep an id to Windows."""
+    expected = expected_on_host(LISTED, ONLY_ON, "windows")?
+    assert expected == ["test_a.incn::test_any"], f"{expected}"
+    windows_only = expected_on_host(LISTED, "test_b.incn::test_mac\twindows\n", "windows")?
+    every = ["test_a.incn::test_any", "test_b.incn::test_mac", "test_c.incn::test_both"]
+    assert windows_only == every, f"{windows_only}"
+    return Ok(None)
+
 def test_a_restricted_id_that_passes_where_its_row_excludes_it_fails_the_gate() -> Result[None, str]:
     """On Linux the two expected passes match exactly; a third pass of the macOS-only id makes the ids differ."""
     expected = expected_on_host(LISTED, ONLY_ON, "linux")?

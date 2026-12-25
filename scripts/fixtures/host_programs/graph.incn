@@ -1,0 +1,29 @@
+"""Observe graph-case concurrency through directory claims on every host."""
+
+from rust::std::io import Write, stderr
+from rust::std::process import exit
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+
+
+def main() -> Result[None, str]:
+    """1. Claim the case's slot. 2. Record overlap and excess slots. 3. Release the claim and refuse the command."""
+    # 1. Directory creation is the same exclusive claim on every host.
+    root = Path(get_or("GRAPH_PROBE_ROOT", ""))
+    current = Path(".").resolve().map_err((error) => error.message())?
+    active = root.joinpath(f"{current.name()}.running")
+    active.mkdir(false, false).map_err((error) => error.message())?
+    # 2. Other active cases leave observable overlap, without timing assertions.
+    entries = root.glob("*.running").map_err((error) => error.message())?
+    count = len([path for path in entries if path.is_dir()])
+    if count > 1:
+        root.joinpath("overlap").write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+    if count > 2:
+        root.joinpath("overbudget").write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+    sleep(Duration.from_millis(100))
+    # 3. The graph contract expects this literal refusal and status.
+    active.rmdir().map_err((error) => error.message())?
+    stderr().write_all(b"unknown graph option\n").map_err((error) => str(error))?
+    exit(2)

@@ -1,11 +1,15 @@
 //! Project the selected program's physical grant into the shared platform containment.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use super::{Grant, canonical_paths};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::Grant;
+use super::canonical_paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process_boundary::spawn_unmasked;
 
@@ -17,6 +21,9 @@ pub struct ProgramContainment {
     pub write: Vec<String>,
     /// Physical executable files available for further process launches.
     pub execute: Vec<String>,
+    /// Files the program loads to start, such as its shared libraries, as recorded: readable, and never inside a write
+    /// grant of the launch, neither where they resolve nor at any folder or link their recorded path passes through.
+    pub startup: Vec<String>,
     /// The complete environment carried into the child.
     pub environment: Vec<(OsString, OsString)>,
 }
@@ -26,8 +33,8 @@ pub struct ProgramContainment {
 /// The selected executable is supplied separately from the grant, and the initial start is allowed whatever the
 /// process grants name: a spawn grant never has to name the launched executable. Callers must supply the already
 /// filtered environment and exclude network grants that the host cannot enforce. A launch whose spawn grant names an
-/// executable inside one of its write grants is refused before anything starts. The returned child is retained by the
-/// existing Oven launch owner.
+/// executable inside one of its write grants, or that loads a startup file from inside one, is refused before anything
+/// starts. The returned child is retained by the existing Oven launch owner.
 pub fn contained_program(
     command: &mut Command,
     program: String,
@@ -52,14 +59,19 @@ pub fn contained_program(
     }
     let write = canonical_paths(rights.write)?;
     refuse_writable_executables(&execute, &write)?;
+    refuse_writable_startup(&rights.startup, &write)?;
+    let startup = canonical_paths(rights.startup)?;
     // The process rights come from the grant alone. The launched executable belongs to the launch: the host executes it
     // inside the containment, so its execute rule is added here, with or without a grant to spawn.
     let may_spawn = !execute.is_empty();
     if !execute.contains(&program) {
         execute.push(program.clone());
     }
+    let mut read = canonical_paths(rights.read)?;
+    read.extend(startup);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let grant = Grant {
-        read: canonical_paths(rights.read)?,
+        read,
         directories: Vec::new(),
         write,
         execute,
@@ -81,7 +93,7 @@ pub fn contained_program(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (grant, may_spawn, stdin, stdout, stderr);
+        let _ = (read, write, may_spawn, stdin, stdout, stderr);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no governed program containment mechanism for this host",
@@ -119,5 +131,168 @@ fn refuse_writable_executables(execute: &[PathBuf], write: &[PathBuf]) -> io::Re
     Ok(())
 }
 
+/// The most links one startup path may pass through before the launch is refused.
+const STARTUP_LINK_LIMIT: usize = 40;
+
+/// Refuse a launch that loads a file to start from inside one of its write grants: the program could change that file,
+/// and the next program that loads it, one this program starts or a later launch, would run what it wrote. `startup`
+/// is each file as recorded and `write` the canonical physical grants. A recorded path that is relative, passes
+/// through an entry that cannot be read, or through more than [`STARTUP_LINK_LIMIT`] links is refused too.
+fn refuse_writable_startup(startup: &[String], write: &[PathBuf]) -> io::Result<()> {
+    for file in startup {
+        let refused = |reason: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the launch loads {file} to start, and {reason}"),
+            )
+        };
+        for place in startup_locations(Path::new(file)).map_err(refused)? {
+            if let Some(writable) = write.iter().find(|path| place.starts_with(path)) {
+                return Err(refused(format!(
+                    "reaches it through {}, which its grant of host.fs.write for {} contains: the program could \
+                     change what that path loads, and the next program that loads it would run what the program \
+                     wrote there. Narrow the write grant so that it leaves {} out",
+                    place.display(),
+                    writable.display(),
+                    place.display(),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every place the host's walk of `recorded` passes: each entry where it lies, a link before it is followed, and the
+/// file it ends at. The walk takes one component at a time and follows each link's own text the same way, so a link
+/// reached only through another link's target is found where it lies as well.
+fn startup_locations(recorded: &Path) -> Result<Vec<PathBuf>, String> {
+    if !recorded.is_absolute() {
+        return Err("its recorded path is not absolute".to_owned());
+    }
+    let mut pending: VecDeque<Step> = steps(recorded).collect();
+    let mut folder = PathBuf::from("/");
+    let mut places = Vec::new();
+    let mut links = 0;
+    while let Some(component) = pending.pop_front() {
+        let name = match component {
+            Step::Root => {
+                folder = PathBuf::from("/");
+                continue;
+            }
+            Step::Up => {
+                folder.pop();
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        let entry = folder.join(&name);
+        let unreadable = |error: io::Error| format!("{} on its path cannot be read: {error}", entry.display());
+        let metadata = fs::symlink_metadata(&entry).map_err(unreadable)?;
+        places.push(folder.canonicalize().map_err(unreadable)?.join(&name));
+        if !metadata.file_type().is_symlink() {
+            folder = entry;
+            continue;
+        }
+        links += 1;
+        if links > STARTUP_LINK_LIMIT {
+            return Err(format!(
+                "its recorded path passes through more than {STARTUP_LINK_LIMIT} links"
+            ));
+        }
+        let target = fs::read_link(&entry).map_err(unreadable)?;
+        let followed: Vec<Step> = steps(&target).collect();
+        for step in followed.into_iter().rev() {
+            pending.push_front(step);
+        }
+    }
+    places.push(
+        folder
+            .canonicalize()
+            .map_err(|error| format!("it cannot be resolved: {error}"))?,
+    );
+    Ok(places)
+}
+
+/// One step of a path walk.
+enum Step {
+    /// Start again at the root.
+    Root,
+    /// Go to the folder's parent.
+    Up,
+    /// Enter the entry of this name.
+    Name(OsString),
+}
+
+/// The steps of `path`, owned so a link's target can be queued in front of what is left.
+fn steps(path: &Path) -> impl Iterator<Item = Step> + '_ {
+    path.components().filter_map(|component| match component {
+        Component::Prefix(_) | Component::RootDir => Some(Step::Root),
+        Component::ParentDir => Some(Step::Up),
+        Component::CurDir => None,
+        Component::Normal(name) => Some(Step::Name(name.to_os_string())),
+    })
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
+
+/// Windows and every other host have no containment, so the rights `tests` proves separate do not exist there; what
+/// they promise instead is that a governed program never runs without them.
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+mod refusal_tests {
+    use std::process::{Command, Stdio};
+
+    use super::{ProgramContainment, contained_program};
+
+    /// Names the file the governed copy of this test writes when it runs.
+    const RAN: &str = "INCAN_TEST_PROGRAM_RAN";
+
+    /// A governed program is refused as unsupported and never starts, while the same command started plainly runs. A
+    /// wrong selection is still named first.
+    #[test]
+    fn a_governed_program_is_refused_and_never_starts() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-program-refusal-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let (governed, plain) = (folder.join("governed"), folder.join("plain"));
+        let program = std::env::current_exe()?;
+        let (_, module) = module_path!().split_once("::").ok_or("no module path")?;
+        let writer = format!("{module}::writes_that_it_ran");
+        let mut command = Command::new(&program);
+        command.args(["--exact", &writer, "--ignored"]);
+        let mut start = |selected: &std::path::Path| {
+            let rights = ProgramContainment {
+                read: Vec::new(),
+                write: vec![folder.to_string_lossy().into_owned()],
+                execute: Vec::new(),
+                environment: vec![(RAN.into(), governed.clone().into())],
+                startup: Vec::new(),
+            };
+            let selected = selected.to_string_lossy().into_owned();
+            contained_program(
+                &mut command,
+                selected,
+                rights,
+                Stdio::null(),
+                Stdio::null(),
+                Stdio::null(),
+            )
+            .map(|mut child| child.wait())
+            .map_err(|error| error.kind())
+        };
+        assert!(matches!(start(&folder), Err(std::io::ErrorKind::InvalidInput)));
+        assert!(matches!(start(&program), Err(std::io::ErrorKind::Unsupported)));
+        let ran = command.env(RAN, &plain).stdout(Stdio::null()).status()?;
+        let written = (governed.exists(), plain.exists());
+        std::fs::remove_dir_all(&folder)?;
+        assert!(ran.success());
+        assert_eq!(written, (false, true));
+        Ok(())
+    }
+
+    /// The program of the test above: it leaves a file where its environment says.
+    #[test]
+    #[ignore = "started by the refusal test"]
+    fn writes_that_it_ran() -> Result<(), Box<dyn std::error::Error>> {
+        Ok(std::fs::write(std::env::var_os(RAN).ok_or("no file named")?, "ran")?)
+    }
+}

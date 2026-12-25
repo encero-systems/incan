@@ -1,5 +1,6 @@
 """Verify the release's step completion records and how a run continues after its last completed step."""
 
+from host_programs import program_name
 from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -225,7 +226,8 @@ def test_a_continuation_after_packing_needs_the_bundle_and_records_not_the_condu
     driver = paths.output.joinpath("driver")
     write_step_record(paths.output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS)))?
     write_step_record(paths.output, StepRecord(
-        identity=identity(), step=str(CANDIDATE_COMPILER), conductor=paths.lane.joinpath("oven-bin/incan").0,
+        identity=identity(), step=str(CANDIDATE_COMPILER),
+        conductor=paths.lane.joinpath(program_name("oven-bin/incan")).0,
         driver=driver.0,
     ))?
     mut run = fixture_run(paths)?
@@ -236,8 +238,8 @@ def test_a_continuation_after_packing_needs_the_bundle_and_records_not_the_condu
     write_step_record(paths.output, StepRecord(identity=identity(), step=str(BUNDLE)))?
     run.continuation = completed_steps(paths.output, identity())?
     restored = restored_bundle(run)?
-    assert restored.oven.0 == paths.bundle.joinpath("incan").0
-    assert restored.lsp.0 == paths.bundle.joinpath("incan-lsp").0
+    assert restored.oven.0 == paths.bundle.joinpath(program_name("incan")).0
+    assert restored.lsp.0 == paths.bundle.joinpath(program_name("incan-lsp")).0
     assert restored.driver == Some(driver)
     return Ok(None)
 
@@ -324,8 +326,8 @@ def fixture_run(paths: ReleasePaths, options: list[str] = []) -> Result[ReleaseR
         options=parse_release_options([SHA, paths.output.0] + options)?,
         paths=paths,
         seed_home=paths.output.joinpath("seed"),
-        seed_oven=paths.output.joinpath("seed/bin/incan"),
-        seed_lsp=paths.output.joinpath("seed/bin/incan-lsp"),
+        seed_oven=paths.output.joinpath(program_name("seed/bin/incan")),
+        seed_lsp=paths.output.joinpath(program_name("seed/bin/incan-lsp")),
         target=host_target()?,
         started=Instant.now(),
         trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,

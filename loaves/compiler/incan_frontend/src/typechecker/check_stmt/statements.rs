@@ -199,7 +199,10 @@ impl TypeChecker {
             Statement::Surface(surface_stmt) => self.check_surface_stmt(surface_stmt, stmt.span),
             Statement::Expr(expr) => {
                 if matches!(expr.node, Expr::Match(..)) {
+                    // A match written as a statement discards its value, as an `if` statement does.
+                    let enclosing = self.discarded_match.replace(expr.span);
                     self.check_expr_with_expected(expr, Some(&ResolvedType::Unit));
+                    self.discarded_match = enclosing;
                 } else {
                     self.check_expr(expr);
                 }

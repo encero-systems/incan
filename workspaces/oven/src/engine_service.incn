@@ -1,8 +1,6 @@
 """Serve disposable engine control state from Oven under the physical store's lifetime lock."""
 
-from rust::std::fs import File, symlink_metadata
 from rust::std::mem import take
-from rust::std::os::unix::fs import FileTypeExt
 from rust::std::process import id as own_process
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -10,7 +8,8 @@ from std.encoding.hex import hexlify
 from std.environ import get_or as launch_setting
 from std.fs import Path
 from pub::incan_platform.file_limits import raise_open_file_limit
-from pub::incan_platform.ipc import AcceptError, Listener, listen, open_entropy, read_session_id, stale, wait_for_reads
+from pub::incan_platform.entropy import EntropySource, open_entropy, read_identity
+from pub::incan_platform.ipc import AcceptError, Listener, is_socket, listen, stale, wait_for_reads
 from pub::incan_platform.probes import memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
 from decimal_text import digits_only
@@ -20,7 +19,7 @@ from engine_endpoint import (
     HANDSHAKE_SECONDS,
     STARTUP_SECONDS,
     endpoint,
-    owner_uid,
+    store_owner,
     record_endpoint,
     record_identity,
     transport,
@@ -125,13 +124,13 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
             ),
         )
     root = Path(arguments[STORE_ARGUMENT])
-    uid = owner_uid(root)?
+    owner = store_owner(root)?
     identity = Identity(
         store_id=arguments[STORE_ID_ARGUMENT],
         profile=arguments[PROFILE_ARGUMENT],
         service_generation=arguments[SERVICE_GENERATION_ARGUMENT],
         compiler_generation=arguments[COMPILER_GENERATION_ARGUMENT],
-        uid=uid,
+        owner=owner,
     )
     if not whole_seconds(arguments[IDLE_SECONDS_ARGUMENT]):
         return Err(transport("engine idle timeout must be whole seconds"))
@@ -175,8 +174,7 @@ def withdraw_stale(path: str) -> Result[None, Refusal]:
     """Remove only an actual stale socket; ordinary files, symlinks and live endpoints are refused."""
     if not Path(path).exists():
         return Ok(None)
-    found = symlink_metadata(path).map_err((error) => transport(str(error)))?
-    if not found.file_type().is_socket() or not stale(path):
+    if not is_socket(path, false).map_err(transport)? or not stale(path):
         return Err(transport("engine endpoint is occupied; refusing to replace it"))
     discard_file(Path(path))
     return Ok(None)
@@ -193,7 +191,7 @@ def greet_ready(
     mut clients: list[Client],
     mut sessions: Dict[bytes, int],
     state: ServiceState,
-    mut entropy: BorrowedMut[File],
+    mut entropy: BorrowedMut[EntropySource],
     now: int,
 ) -> list[Greeting]:
     """
@@ -213,29 +211,37 @@ def greet_ready(
                     Ok(client) =>
                         sessions[client.channel.session] = len(clients)
                         clients.append(client)
-                    Err(_) => pass
+                    # A refused caller reads its refusal on every host only if its unread input is read out first.
+                    Err(_) => _ = greeting.channel.transport.finish()
             Ok(false) => waiting.append(greeting)
             Err(_) => _ = greeting.channel.transport.close()
     return waiting
 
 
-pub def greet(initial: Channel, state: ServiceState, mut entropy: BorrowedMut[File]) -> Result[Client, Refusal]:
-    """Authenticate OS credentials and Hello before assigning a fresh nonzero session id."""
+pub def greet(initial: Channel, state: ServiceState, mut entropy: BorrowedMut[EntropySource]) -> Result[Client, Refusal]:
+    """
+    Authenticate OS credentials and Hello before assigning a session id of 128 random bits. A Hello of another body
+    schema is answered with a refusal that names both schemas before the connection closes.
+    """
     mut channel = initial.clone()
     channel.transport.wait_at_most(HANDSHAKE_SECONDS)
     channel.transport.write_at_most(HANDSHAKE_SECONDS)
-    first = channel.receive()?
+    received = channel.receive()
+    if let Err(reason) = received.clone():
+        _ = channel.answer_unread(reason, "Hello")
+        return Err(reason)
+    first = received?
     if first.header.session != zero_id() or first.header.request != zero_id():
         return Err(Refusal(kind=RefusalKind.Identity, detail="initial Hello must have zero identities"))
     match first.message:
         Message.Hello(hello) =>
             peer = channel.transport.peer().map_err(transport)?
-            match state.negotiate(hello, peer.uid):
+            match state.negotiate(hello, peer.owner):
                 Err(reason) =>
                     send_refusal(channel, zero_id(), reason, "Hello")?
                     return Err(reason)
                 Ok(welcome) =>
-                    channel.session = read_session_id(entropy).map_err(transport)?
+                    channel.session = read_identity(entropy).map_err(transport)?
                     send(channel, zero_id(), Message.Welcome(welcome))?
                     channel.acknowledge(first)?
                     return Ok(Client(channel=channel))
@@ -288,7 +294,7 @@ class Coordinator:
         coordinator.shutdown()
         return served
 
-    def serve(mut self, mut listener: Listener, mut entropy: BorrowedMut[File], idle: int) -> Result[None, Refusal]:
+    def serve(mut self, mut listener: Listener, mut entropy: BorrowedMut[EntropySource], idle: int) -> Result[None, Refusal]:
         """
         1. Poll connections and admit control messages.
         2. Relay worker replies, then dispatch releases and, under the budget, independent units.

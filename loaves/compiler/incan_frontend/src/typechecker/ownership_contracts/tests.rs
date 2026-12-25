@@ -15,6 +15,7 @@ mod explicit_borrowed_twins;
 mod explicit_calls;
 mod index_hooks;
 mod invocations_and_accesses;
+mod later_clause_lists;
 mod lazy_reader_control_flow;
 pub(in crate::typechecker) mod one_type;
 mod owned_field_transfer;

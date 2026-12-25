@@ -13,6 +13,7 @@ from std import toml
 from std.fs import Path
 from project_files import MANIFEST_NAME, discover_project_file, project_file
 from std.fs.glob import matches
+from pub::incan_platform.path_components import path_within
 from std.json import JsonValue
 from std.toml import TomlValue
 from cli_help import render
@@ -124,7 +125,7 @@ pub model Workspace:
         working = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
         mut current = ""
         for member in self.members:
-            inside = working.0 == member.root.0 or working.0.startswith(member.root.0 + "/")
+            inside = path_within(working.0, member.root.0)
             if not member.is_root_member and inside and len(member.relative) > len(current):
                 current = member.relative
         if current != "":

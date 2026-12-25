@@ -1,0 +1,123 @@
+"""Run repository formatting, Rust-facet linting and the local pre-commit gate without a shell or make."""
+
+from rust::std::env import args
+from rust::std::process import Command, exit
+from std.environ import get_or
+from std.fs import Path
+from std.toml import TomlValue
+from check_support import git, read, repository_from_working_directory, write_stderr
+
+# Leave room for the tool name, quoting and a host's command-line encoding.
+const FORMAT_ARGUMENT_BYTES: int = 24000
+
+
+def main() -> None:
+    """Select one repository operation and return its first refusal, or lint's combined status."""
+    arguments = [argument for argument in args()][1:]
+    if len(arguments) != 1 or arguments[0] not in ["fmt", "lint", "pre-commit"]:
+        write_stderr("usage: incan run scripts/develop.incn -- fmt|lint|pre-commit\n")
+        exit(2)
+    match repository_from_working_directory().and_then((root) => run(root, arguments[0], get_or("INCAN_BIN", "incan"))):
+        Ok(code) => exit(code)
+        Err(reason) =>
+            write_stderr(f"repository checks: {reason}\n")
+            exit(1)
+
+
+pub def run(root: Path, operation: str, compiler: str) -> Result[i32, str]:
+    """1. Discover the selected inputs. 2. Run their native tools. 3. Stop the local gate at its first refusal."""
+    # 1. Git supplies the same tracked inputs on every host.
+    if operation == "lint":
+        mut failed = false
+        for loaf in rust_facets(root)?:
+            if invoke(root, compiler, ["lint", loaf])? != 0:
+                failed = true
+        if failed:
+            return Ok(1)
+        return Ok(0)
+    # 2. rustfmt owns Rust files only; Incan keeps its authored layout.
+    files = tracked_rust_sources(root)?
+    for batch in format_batches(files):
+        mut arguments = ["+nightly", "--edition", "2024", "--config", "skip_children=true"]
+        if operation == "pre-commit":
+            arguments.append("--check")
+        code = invoke(root, "rustfmt", arguments + batch)?
+        if code != 0:
+            return Ok(code)
+    # 3. A refused check prevents every following check from running.
+    if operation == "pre-commit":
+        for arguments in pre_commit_commands():
+            code = invoke(root, compiler, arguments)?
+            if code != 0:
+                return Ok(code)
+    return Ok(0)
+
+
+pub def tracked_rust_sources(root: Path) -> Result[list[str], str]:
+    """Tracked Rust sources outside fixture crates, as the former Make recipe selected them."""
+    text = git(root, ["ls-files", "-z", "loaves/*.rs", ":!:loaves/**/fixtures/**"])?
+    return Ok([name for name in text.split("\u{0}") if name != ""])
+
+
+pub def format_batches(files: list[str]) -> list[list[str]]:
+    """Keep file-scoped rustfmt calls below the host command-line limit without a shell argument splitter."""
+    mut batches: list[list[str]] = []
+    mut current: list[str] = []
+    mut size = 0
+    for file in files:
+        needed = len(file.encode()) + 3
+        if len(current) > 0 and size + needed > FORMAT_ARGUMENT_BYTES:
+            batches.append(current)
+            current = []
+            size = 0
+        current.append(file)
+        size += needed
+    if len(current) > 0:
+        batches.append(current)
+    return batches
+
+
+pub def rust_facets(root: Path) -> Result[list[str], str]:
+    """Read each tracked manifest once and lint library and procedural-macro facets, primitives first for the seed."""
+    text = git(root, ["ls-files", "-z", "loaves/**/loaf.toml", ":!:loaves/**/fixtures/**"])?
+    mut facets: list[str] = []
+    for file in text.split("\u{0}"):
+        if file == "":
+            continue
+        document = TomlValue.parse(read(root.joinpath(file))?).map_err((error) => f"{file}: {error.message()}")?
+        match document.get_value("rust"):
+            Ok(facet) =>
+                kind = facet.get_optional[str]("type").map_err((error) => f"{file}: {error.message()}")?
+                if kind in [Some("lib"), Some("proc-macro")]:
+                    facets.append(file[:len(file) - len("/loaf.toml")])
+            Err(_) => pass
+    return Ok([facet for facet in facets if facet == "loaves/stdlib/primitives"] + [
+        facet for facet in facets if facet != "loaves/stdlib/primitives"
+    ])
+
+
+pub def pre_commit_commands() -> list[list[str]]:
+    """The local checks in their existing fail-fast order, including the complete reference scan."""
+    return [
+        ["run", "scripts/check_us_english.incn"],
+        ["test", "scripts/test_check_changed_rustdocs.incn"],
+        ["run", "scripts/check_changed_rustdocs.incn"],
+        ["run", "scripts/check_agents_doc_sync.incn"],
+        ["run", "scripts/check_doc_paths.incn"],
+        ["run", "scripts/check_reference_contract.incn", "--", "--all"],
+        ["run", "scripts/check_std_reexports.incn"],
+        ["run", "scripts/check_oven_test_list.incn"],
+        ["run", "scripts/check_launcher_copies.incn"],
+        ["run", "scripts/check_tracked_links.incn"],
+        ["run", "scripts/check_script_inventory.incn"],
+        ["run", "scripts/relink_start/check.incn", "--", "scripts/generate_executable_projection.incn", "--check"],
+        ["run", "scripts/check_seed_facets.incn"],
+    ]
+
+
+def invoke(root: Path, executable: str, arguments: list[str]) -> Result[i32, str]:
+    """Run a tool with literal arguments and inherited output, preserving its refusal for the caller."""
+    status = Command.new(executable).current_dir(root.0).args(arguments).status().map_err(
+        (error) => f"cannot start {executable}: {error}",
+    )?
+    return Ok(status.code().unwrap_or(1))

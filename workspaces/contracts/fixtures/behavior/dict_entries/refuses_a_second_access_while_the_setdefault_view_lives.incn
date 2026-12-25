@@ -1,0 +1,7 @@
+# behavior: the view setdefault returns is the only access to its dict while it lives, so reading the dict for an argument of the call made through the view is refused
+# expect-diagnostic: INCAN-T0126
+
+def main() -> None:
+    mut table: dict[str, list[int]] = {}
+    table.setdefault("a", []).append(len(table))
+    println(len(table))

@@ -1,0 +1,103 @@
+"""A resident endpoint admits its owner alone: a directory or a peer of another owner is refused, never adopted."""
+
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import Owner, dial, listen, owner_of_path
+from engine_channel import Channel
+from std.fs import Path
+from engine_endpoint import foreign_store, handshake, store_owner
+from engine_socket_fixtures import socket_directory
+from engine_state import Identity
+from engine_wire import RefusalKind
+from resident_endpoints import (
+    ENGINE_SOCKET,
+    WORKER_SOCKET,
+    prepare_directory,
+    prepare_endpoints,
+    resident_socket,
+    socket_prefix,
+)
+from scratch import scratch_directory
+
+
+pub def test_an_endpoint_directory_of_another_owner_is_refused() -> Result[None, str]:
+    """The shared endpoint directory is used only when it belongs to the home's owner, and is private to that owner."""
+    scratch = scratch_directory()?
+    endpoints = scratch.path().joinpath("endpoints")
+    io_result(endpoints.mkdir(true, true))?
+    mine = owner_of_path(endpoints.0)?
+    prepare_endpoints(endpoints.0, mine)?
+    match prepare_endpoints(endpoints.0, Owner(f"{mine.0}-other")):
+        Ok(_) =>
+            assert false, "an endpoint directory of another owner was adopted"
+        Err(reason) =>
+            assert reason.endswith("belongs to another user")
+    # A private directory stays usable after it is made private once more.
+    prepare_directory(endpoints.0)?
+    return Ok(None)
+
+
+pub def test_a_client_refuses_an_engine_of_another_owner() -> Result[None, str]:
+    """A client that finds a peer whose owner is not the store's refuses it before it sends its Hello."""
+    scratch = scratch_directory()?
+    sockets = socket_directory(scratch.path())?
+    path = sockets.path().joinpath("other-owner.sock").0
+    mut listener = listen(path, true)?
+    connected = dial(path)?
+    mine = owner_of_path(scratch.path().0)?
+    identity = Identity(
+        store_id="store",
+        profile="profile",
+        service_generation="service",
+        compiler_generation="compiler",
+        owner=Owner(f"{mine.0}-other"),
+    )
+    match handshake(Channel(transport=connected), identity):
+        Ok(_) =>
+            assert false, "a client admitted an engine of another owner"
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.Identity
+    _ = listener.accept()?.close()
+    return Ok(None)
+
+
+pub def test_a_store_of_another_owner_is_refused_with_its_cause_and_remedy() -> Result[None, str]:
+    """
+    A store this process's user does not own is refused before any engine starts, and the refusal says which folder,
+    why no engine over it can serve, and what to do: an elevated process's store on Windows, another user's elsewhere.
+    """
+    scratch = scratch_directory()?
+    mine = owner_of_path(scratch.path().0)?
+    assert store_owner(scratch.path()).map_err((refusal) => refusal.detail)? == mine
+    bakery = Path("C:\\Users\\dev\\.incan\\bakery")
+    elevated = foreign_store(bakery, Owner("S-1-5-32-544"), Owner("S-1-5-21-1-2-3-1001"))
+    assert "C:\\Users\\dev\\.incan\\bakery belongs to the Administrators group" in elevated
+    assert "elevated process" in elevated and "once without elevation" in elevated
+    other = foreign_store(Path("/srv/bakery"), Owner("0"), Owner("501"))
+    assert "/srv/bakery belongs to the user 0, not to 501" in other and "make your user its owner" in other
+    # The root folder belongs to root on Unix; a process run as root, or any Windows account, has no such folder here.
+    if mine.0 != "0" and not mine.0.startswith("S-"):
+        match store_owner(Path("/")):
+            Ok(_) => return Err("a store of another owner was taken")
+            Err(refusal) =>
+                assert refusal.kind == RefusalKind.Identity
+                assert refusal.detail.startswith("the store folder / belongs to the user ")
+    return Ok(None)
+
+
+pub def test_resident_socket_names_are_short_and_kept_apart() -> Result[None, str]:
+    """
+    A resident's socket name is 21 bytes after its folder: the directory's 10 base32 characters, a kind letter and
+    the resident's own 10. Kinds and inputs keep names apart, and every name of a directory starts with its prefix.
+    """
+    scratch = scratch_directory()?
+    prefix = socket_prefix(scratch.path().0)?
+    engine = resident_socket(prefix, ENGINE_SOCKET, ["store", "profile"])?
+    named = Path(engine).name()
+    assert len(named.encode()) == 21, named
+    assert named.startswith(Path(prefix).name())
+    assert resident_socket(prefix, WORKER_SOCKET, ["store", "profile"])? != engine
+    assert resident_socket(prefix, ENGINE_SOCKET, ["store", "other"])? != engine
+    assert resident_socket(prefix, ENGINE_SOCKET, ["store", "profile"])? == engine
+    for character in named:
+        assert character in "abcdefghijklmnopqrstuvwxyz234567", named
+    return Ok(None)

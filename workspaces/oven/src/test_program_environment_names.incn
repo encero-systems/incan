@@ -1,0 +1,26 @@
+"""Verify that a contained launch compares environment variable names as the host finds variables."""
+
+from rust::std::env::consts import OS
+from rust::std::ffi import OsString
+from program_authority import admitted_key, provision_variable
+
+
+def windows() -> bool:
+    """Whether this host finds a variable under any letter case of its name."""
+    return str(OS) == "windows"
+
+
+def test_a_grant_for_a_key_admits_the_names_the_host_finds_it_under() -> None:
+    """An inherited `Path` is admitted under a grant for `PATH` on Windows alone; on Unix the two are two names."""
+    granted = Some(["PATH"])
+    assert admitted_key(OsString.from("PATH"), granted)
+    assert admitted_key(OsString.from("Path"), granted) == windows()
+    assert not admitted_key(OsString.from("PATHS"), granted)
+
+
+def test_an_inherited_spelling_of_a_private_directory_variable_is_replaced() -> None:
+    """An inherited `Tmp` does not survive beside the launcher's `TMP` on Windows; on Unix it is another variable."""
+    variables = ["TEMP", "TMP"]
+    assert provision_variable(OsString.from("TMP"), variables)
+    assert provision_variable(OsString.from("Tmp"), variables) == windows()
+    assert not provision_variable(OsString.from("TMPDIR2"), variables)

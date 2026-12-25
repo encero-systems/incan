@@ -2,7 +2,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use incan_mir_plan_native::{
@@ -12,6 +11,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::wire_digest::WireDigest;
 
 use super::headers::{DeclaredFrame, DeclaredFunction, FrameHeader, distinct_calls};
+use crate::positioned_read::read_exact_at;
 use crate::scalar_store::nominal_references;
 use crate::trace_channel::frame_body;
 
@@ -289,8 +289,7 @@ impl StagedProducts {
                 let staged = start.checked_add(extent.size).and_then(|end| bytes.get(start..end));
                 payload.copy_from_slice(staged.ok_or("staged frame product lies outside its store")?);
             }
-            ProductStore::File(file) => file
-                .read_exact_at(&mut payload, extent.offset)
+            ProductStore::File(file) => read_exact_at(file, &mut payload, extent.offset)
                 .map_err(|why| format!("cannot read a staged frame product: {why}"))?,
         }
         let mut digest = WireDigest::new(io::sink());

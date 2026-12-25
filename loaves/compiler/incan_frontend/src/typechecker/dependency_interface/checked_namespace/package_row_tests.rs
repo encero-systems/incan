@@ -185,3 +185,62 @@ fn rows_without_a_publication_restore_only_into_the_one_package_they_declare() -
     assert!(!installed.declares_only_package(None));
     Ok(())
 }
+
+/// A package function of `remote` declared at `span`.
+fn remote_function(name: &str, span: HirSourceSpan) -> CanonicalSymbolId {
+    CanonicalSymbolId {
+        namespace: incan_semantics_core::SymbolNamespace::OrdinaryLexical,
+        origin: SymbolOrigin::Package {
+            library: "remote".into(),
+            module_path: vec!["origin".into()],
+        },
+        declaration_name: name.into(),
+        kind: SemanticSourceTargetKind::Function,
+        scope_discriminant: None,
+        declaration_span: span,
+    }
+}
+
+/// A record written in two sittings keeps one table, and a byte field read back inside the table's restore names the
+/// declaration where its library declares it now; outside a scope the field keeps the identity it was given.
+#[test]
+fn a_byte_field_written_in_two_sittings_reads_back_at_the_current_span() -> TestResult {
+    use crate::package_paths::{PackageRows, ResolvedRows, current_identity, stored_identity};
+    use incan_semantics_core::{decode_checked_declaration_identity, encode_checked_declaration_identity};
+    let placed = HirSourceSpan::new(10, 40);
+    let moved = HirSourceSpan::new(90, 120);
+    let first = remote_function("first", placed);
+    let second = remote_function("second", placed);
+    let mut rows = PackageRows::default();
+    let early = rows.write(|| encode_checked_declaration_identity(&stored_identity(&first)))?;
+    let late = rows
+        .write(|| [&second, &first].map(|identity| encode_checked_declaration_identity(&stored_identity(identity))))?;
+    assert_eq!(late[1], early);
+    assert_eq!(rows.identities(), [first.clone(), second.clone()]);
+    let resolved = ResolvedRows::resolve(&rows.paths(path)?, declared_at(moved))?;
+    let read = |field: &str| -> Result<CanonicalSymbolId, String> {
+        let stored = decode_checked_declaration_identity(field)
+            .map_err(|error| error.to_string())?
+            .ok_or("not an identity field")?;
+        current_identity(stored)
+    };
+    assert_eq!(resolved.restore(|| read(&early))?, remote_function("first", moved));
+    assert_eq!(resolved.restore(|| read(&late[0]))?, remote_function("second", moved));
+    assert!(read(&early).is_err());
+    let unscoped = encode_checked_declaration_identity(&stored_identity(&first));
+    assert_eq!(read(&unscoped)?, first);
+    Ok(())
+}
+
+/// Two rows whose identities share one path cannot be told apart, so the table has no paths.
+#[test]
+fn two_rows_with_one_path_refuse_the_table() -> TestResult {
+    use crate::package_paths::{PackageRows, stored_identity};
+    let mut rows = PackageRows::default();
+    rows.write(|| {
+        stored_identity(&remote_function("same", HirSourceSpan::new(10, 40)));
+        stored_identity(&remote_function("same", HirSourceSpan::new(90, 120)));
+    })?;
+    assert!(matches!(rows.paths(path), Err(PackagePathRefusal::Ambiguous)));
+    Ok(())
+}

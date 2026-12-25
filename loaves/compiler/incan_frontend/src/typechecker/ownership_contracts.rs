@@ -157,9 +157,12 @@ impl TypeCheckInfo {
 }
 
 /// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
-fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict) -> bool {
+fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict, facts: &TypeCheckInfo) -> bool {
     match conflict.kind {
         flow::ConflictKind::ActiveLoan(_) | flow::ConflictKind::Outlives(_) => true,
+        // A local partial's kept preset moves its place in; an ordinary body reports a later use of that place, as it
+        // reports a conflict with a partial's loan.
+        flow::ConflictKind::Moved(origin) => report::partial_kept_preset(graph, origin, facts),
         flow::ConflictKind::Permission => {
             let flow::Event::Borrow(id) = graph.nodes[conflict.node].event else {
                 return false;
@@ -390,6 +393,7 @@ impl TypeChecker {
             }),
             _ => None,
         };
+        self.check_partial_uses(callable.body());
         self.collect_type_answers();
         if let Some(body) = body {
             self.keep_closure_thread_answers(body);
@@ -398,7 +402,8 @@ impl TypeChecker {
         self.retain_type_answers(&identity);
     }
 
-    /// Build and publish the input flow of the callable `identity`, when its `body` needs one.
+    /// Build and publish the input flow of the callable `identity`, when its `body` needs one. A call through a local
+    /// partial needs the explicit flow only for what it supplies itself, not for the presets the partial holds.
     fn record_input_flow(
         &mut self,
         callable: CallableSource<'_>,
@@ -408,6 +413,7 @@ impl TypeChecker {
     ) {
         let requires_declared_flow = self.type_info.declarations.ownership_contracts.contains_key(&identity)
             || self.type_info.protocols.explicit_local_modes.has_owner(&identity);
+        let binds_entry_view = self.entry_view_bodies.remove(&identity);
         let checked_environment = body.is_some_and(|body| {
             self.type_info.protocols.explicit_input_flow.keys().any(|nested| {
                 nested.declaration_span.start >= body.start
@@ -420,6 +426,7 @@ impl TypeChecker {
         });
         let requires_explicit_flow = requires_declared_flow
             || checked_environment
+            || binds_entry_view
             || self
                 .type_info
                 .protocols
@@ -433,9 +440,11 @@ impl TypeChecker {
                                 .resolved_operator_call(call.site)
                                 .is_some_and(|operation| operation.kind == ResolvedOperatorKind::ConsumingCall)
                                 || call.parameters.iter().any(|parameter| {
-                                    self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
-                                        access == incan_semantics_core::IncanInputAccess::Owned
-                                    })
+                                    // A local partial's preset was given when the partial was built, not by this call.
+                                    !parameter.is_partial_preset
+                                        && self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
+                                            access == incan_semantics_core::IncanInputAccess::Owned
+                                        })
                                 })))
                 });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
@@ -630,7 +639,7 @@ impl TypeChecker {
                             let mut loans = flow::Analysis::clone(&analysis);
                             loans
                                 .conflicts
-                                .retain(|conflict| native_borrow_conflict(&graph, conflict));
+                                .retain(|conflict| native_borrow_conflict(&graph, conflict, &self.type_info));
                             report::conflicts(&graph, &loans, &self.type_info)
                         } else {
                             report::conflicts(&graph, &analysis, &self.type_info)

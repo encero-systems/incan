@@ -5,6 +5,8 @@ from rust::incan_authority import SymbolNamespace, SymbolOrigin
 from rust::incan_semantics_core import decode_checked_declaration_identity
 from rust::incan_semantics_core::source_modules import is_incan_source_name
 from std.fs import Path
+from pub::incan_platform.path_places import joined_place
+from pub::incan_platform.path_components import place_below
 from cfg_predicate import identifier
 from unit import UnitDescription
 
@@ -82,11 +84,7 @@ def source_module_of(unit: UnitDescription, module: str) -> Option[str]:
 
 def source_root_relative(unit: UnitDescription, module: str) -> Option[str]:
     """Project a module's authored locator into the unit's authored source root."""
-    root = unit.source_root + "/"
-    file = unit.project_root + "/" + module
-    if file.startswith(root):
-        return Some(file[len(root):])
-    return None
+    return place_below(joined_place(unit.project_root, module), unit.source_root)
 
 
 pub def plan_module_origins(unit: UnitDescription, modules: list[str]) -> Option[set[str]]:
