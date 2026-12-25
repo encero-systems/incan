@@ -21,8 +21,8 @@ const FILE_OBJECT: u32 = 1;
 mod changers;
 mod takeover;
 
-pub(super) use changers::others_who_may_change;
 pub use changers::private_command;
+pub(super) use changers::{others_who_may_change, others_who_may_replace};
 pub use takeover::take_over_from_administrators;
 
 /// `OWNER_SECURITY_INFORMATION`.

@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 use incan_std_primitives::file_status::FileStatus;
 use incan_std_primitives::ownership::others_who_may_change;
+#[cfg(windows)]
+use incan_std_primitives::ownership::others_who_may_replace;
 
 use crate::{entry_status, own_owner};
 
@@ -170,8 +172,8 @@ fn only_owner_changes(path: &str, named: &str, role: &str) -> Result<(), String>
 /// Judge `lowest` and every folder above it, from the root down, as the folders that hold the folder `named`: each
 /// belongs to this user or to the system, and nobody else may replace what it holds. On Unix a folder others may
 /// change passes when it is sticky, since there only an entry's owner may replace it, and one only its group may
-/// change passes (see the module's text). On Windows a drive's root passes on its owner alone: everyone may add a
-/// folder there, but nobody else may replace one.
+/// change passes (see the module's text). On Windows everyone may add a folder to a drive's root, so the root passes
+/// unless its access list lets others replace what it holds.
 fn trusted_holders(lowest: &Path, named: &str, role: &str, running: &str) -> Result<(), String> {
     let chain: Vec<&Path> = lowest.ancestors().collect();
     for holder in chain.into_iter().rev() {
@@ -199,10 +201,14 @@ fn trusted_holder(holder: &Path, named: &str, role: &str, running: &str) -> Resu
         return Err(foreign_holder(&path, named, role, &found.owner, running));
     }
     #[cfg(windows)]
-    if holder.parent().is_none() {
-        return Ok(());
-    }
-    let others = others_who_may_change(&path).map_err(|error| format!("cannot read who may change {path}: {error}"))?;
+    let changers = if holder.parent().is_none() {
+        others_who_may_replace
+    } else {
+        others_who_may_change
+    };
+    #[cfg(not(windows))]
+    let changers = others_who_may_change;
+    let others = changers(&path).map_err(|error| format!("cannot read who may change {path}: {error}"))?;
     #[cfg(unix)]
     let others: Vec<String> = if found.status.mode & STICKY != 0 {
         Vec::new()

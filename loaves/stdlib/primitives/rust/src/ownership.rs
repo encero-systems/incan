@@ -72,6 +72,14 @@ pub fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
     host::others_who_may_change(path)
 }
 
+/// Who else may remove or rename what the folder at `path` holds, whatever that allows itself. It is a narrower
+/// question than [`others_who_may_change`], for a folder that must let everyone add to it, as a drive's root does: an
+/// account that may only add to the folder is not in the answer.
+#[cfg(windows)]
+pub fn others_who_may_replace(path: &str) -> io::Result<Vec<String>> {
+    host::others_who_may_replace(path)
+}
+
 /// Create the file at `path`, open for reading and writing, and let only its owner reach it from its first moment.
 ///
 /// A path that holds anything already is refused. Unix gives the file mode 0600. Windows creates it with one access
