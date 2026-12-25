@@ -290,13 +290,13 @@ impl TypeChecker {
     fn nominal_adopts_display(&self, type_name: &str, adoptions: &[TypeBoundInfo], derives: &[String]) -> bool {
         let display = core_traits::as_str(TraitId::Display);
         let adopted = adoptions.iter().any(|adoption| {
-            self.trait_name_matches(&adoption.name, display)
+            self.adoption_names_trait(adoption, display)
                 || adoption
                     .source_name
                     .as_deref()
                     .is_some_and(|source_name| self.trait_name_matches(source_name, display))
                 || self
-                    .semantic_supertrait_closure(&adoption.name)
+                    .adoption_supertrait_closure(adoption)
                     .iter()
                     .any(|(name, _)| self.trait_name_matches(name, display))
         });

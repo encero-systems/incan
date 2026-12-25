@@ -6,7 +6,7 @@
 //! records of the declarations the path names are read, and the index keeps each it read.
 
 use incan_semantics_core::stable_identity::package_path::PackageDeclarationPath;
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::write::declared_members;
 use crate::library_manifest::declaration_key;
@@ -35,6 +35,12 @@ pub enum PackagePathRefusal {
     /// More than one current declaration has the path: an overload the path does not tell apart.
     #[error("more than one declaration has the path")]
     Ambiguous,
+    /// No indexed Loaf is the package the path starts in.
+    #[error("no indexed Loaf is the package `{0}`")]
+    LoafAbsent(String),
+    /// More than one indexed Loaf is the package the path starts in; each is named.
+    #[error("more than one indexed Loaf is the package `{library}`: {}", keys.join(", "))]
+    LoafAmbiguous { library: String, keys: Vec<String> },
     /// The library's records could not be read.
     #[error("the library's records are unreadable: {0}")]
     Unreadable(String),
@@ -48,8 +54,8 @@ impl PackagePathRefusal {
             Self::Binder => "binder",
             Self::NoOwner => "no-owner",
             Self::Nested => "nested",
-            Self::Absent => "absent",
-            Self::Ambiguous => "ambiguous",
+            Self::Absent | Self::LoafAbsent(_) => "absent",
+            Self::Ambiguous | Self::LoafAmbiguous { .. } => "ambiguous",
             Self::Unreadable(_) => "unreadable",
         }
     }
@@ -62,36 +68,49 @@ impl From<LoafIndexError> for PackagePathRefusal {
 }
 
 impl TypeChecker {
-    /// The identity the library declares now at `path`, read from this checker's Loaf index.
+    /// The identity the library declares now at `path`, read from this checker's Loaf index. A method step names the
+    /// one method of its name whose overload signature, as the Loaf lays its owner out, is the step's.
     pub fn resolve_package_path(&self, path: &PackageDeclarationPath) -> Result<CanonicalSymbolId, PackagePathRefusal> {
         let (library, _) = path.package().ok_or(PackagePathRefusal::NotPackage)?;
-        let keys = self
-            .loaves
-            .package_names()
-            .filter(|(_, name)| *name == library)
-            .map(|(key, _)| key.to_owned())
-            .collect::<Vec<_>>();
-        let [key] = keys.as_slice() else {
-            return Err(PackagePathRefusal::Absent);
-        };
+        let key = self.package_key(library)?;
         let top = PackageDeclarationPath::new(path.declaration().clone(), Vec::new())
             .ok_or(PackagePathRefusal::NotPackage)?;
         let owner = self.current_top_level(key, &top)?;
         match path.steps() {
             [] => Ok(owner),
             [step] if step.generated => Ok(owner.generated_member(step.name.clone(), step.kind.clone())),
-            [_] => {
-                let layout = self
-                    .package_owner_layout(key, &owner)
-                    .ok_or(PackagePathRefusal::Absent)?;
-                single(
-                    declared_members(&layout)
-                        .into_iter()
-                        .filter(|member| path.names(member))
-                        .cloned(),
-                )
+            [step] => {
+                let owner = self.package_owner(key, &owner)?;
+                if step.kind != SemanticSourceTargetKind::Method {
+                    return single(
+                        declared_members(owner.layout())
+                            .into_iter()
+                            .filter(|member| path.names(member, None))
+                            .cloned(),
+                    );
+                }
+                let mut found = Vec::new();
+                for method in owner.methods(&step.name) {
+                    let Some(identity) = &method.identity else { continue };
+                    if path.names(identity, owner.overload_signature(method)?.as_ref()) {
+                        found.push(identity.clone());
+                    }
+                }
+                single(found.into_iter())
             }
             _ => Err(PackagePathRefusal::Nested),
+        }
+    }
+
+    /// The key of the one indexed Loaf whose package is `library`.
+    pub(super) fn package_key(&self, library: &str) -> Result<&str, PackagePathRefusal> {
+        match self.loaves.package_keys(library) {
+            [] => Err(PackagePathRefusal::LoafAbsent(library.to_owned())),
+            [key] => Ok(key.as_str()),
+            keys => Err(PackagePathRefusal::LoafAmbiguous {
+                library: library.to_owned(),
+                keys: keys.to_vec(),
+            }),
         }
     }
 
@@ -102,7 +121,6 @@ impl TypeChecker {
         key: &str,
         path: &PackageDeclarationPath,
     ) -> Result<CanonicalSymbolId, PackagePathRefusal> {
-        let signature = path.declaration().signature.as_ref();
         let record = self.loaves.install_record(key)?;
         let graph = match &record {
             Some(record) => Some(&record.identity_graph.exports),
@@ -114,9 +132,9 @@ impl TypeChecker {
         let exported = graph
             .into_iter()
             .flatten()
-            .filter(|export| export.source_signature.as_ref() == signature)
-            .filter_map(|export| export.canonical.as_ref()?.hydrate())
-            .filter(|identity| path.names(identity));
+            .filter_map(|export| Some((export.canonical.as_ref()?.hydrate()?, export.source_signature.as_ref())))
+            .filter(|(identity, signature)| path.names(identity, *signature))
+            .map(|(identity, _)| identity);
         match single(exported) {
             Err(PackagePathRefusal::Absent) => {}
             found => return found,

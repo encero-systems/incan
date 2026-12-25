@@ -5,7 +5,11 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
+from pub::internal_models.executable_scope import executable_scope_key
+from pub::internal_models.records import encode_record_key
+from compiler_executable_scopes import ExecutableScopeInputs, ExecutableScopePayload
 from files import make_directory, write
+from keyed_test_scopes import stage_keyed_scopes
 from lowering_record_fixtures import stop_example_engine
 from scratch import scratch_directory
 
@@ -59,6 +63,15 @@ def test_open() -> Result[None, str]:
     return Ok(None)
 """
 
+const GENERIC_TEST: str = """from helpers import pick
+
+
+def test_pick() -> Result[None, str]:
+    if pick(5) != 1:
+        return Err("pick returned another value")
+    return Ok(None)
+"""
+
 
 model Steps:
     """One project, the test command, and the `src/helpers.incn` text of each run with its expected test checks."""
@@ -70,6 +83,8 @@ model Steps:
     pub expected: list[int]
     # Whether the keyed scope values are collected after the runs, once with the project and twice without it.
     pub collect: bool = false
+    # Whether each run's tests pass; every run passes when this is empty.
+    pub passes: list[bool] = []
 
 
 pub def test_a_test_module_is_served_its_stored_check_across_plain_library_edits() -> Result[None, str]:
@@ -111,6 +126,44 @@ pub def test_keyed_test_scope_values_leave_with_the_namespaces_that_name_them() 
     collection removes them all and the second finds nothing left to keep or remove.
     """
     return run_steps(scoped_steps([1], collect=true))
+
+
+pub def test_a_body_edit_of_a_library_generic_is_observed_by_a_warm_test_run() -> Result[None, str]:
+    """
+    `src/test_cells.incn` calls the library generic `helpers.pick`, whose instance the test module's compile makes from
+    the library's body. A cold run passes; then only the value `pick` returns changes, and the warm run must observe it:
+    the test fails, and is not served a stored check made from the old body. What keys this: the library's published
+    declaration record of an observable body, a generic's, carries that body's digest (`authored_record` in the
+    frontend's `library_manifest/compiler_records.rs`), and the semantic facts digest the namespace key names covers
+    that record, so the edit checks the test module again.
+    """
+    header = "\"\"\"Helpers.\"\"\"\n\n\npub def pick[T](value: T) -> int:\n"
+    return run_steps(Steps(
+        manifest=PROGRAM,
+        sources=[("src/main.incn", "def main() -> None:\n    pass\n"), ("src/test_cells.incn", GENERIC_TEST)],
+        command=["test", "src/test_cells.incn"],
+        libraries=[f"{header}    return 1\n", f"{header}    return 2\n"],
+        expected=[1, 1],
+        passes=[true, false],
+    ))
+
+
+pub def test_a_scope_value_the_view_holds_is_not_staged_again() -> Result[None, str]:
+    """Staging the same namespaces twice writes their one value once: the second stage finds it in the view."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    digest = "".join(list.repeat("a", 64))
+    key = executable_scope_key("origin", "src/test_cells.incn", digest)?
+    address = encode_record_key(key)?
+    scopes = ExecutableScopeInputs(
+        namespaces={"src/test_cells.incn": [key]},
+        values={address: ExecutableScopePayload(digest=digest, value=b"scope")},
+    )
+    modules = ["src/test_cells.incn"]
+    first = stage_keyed_scopes(store, "origin", modules, scopes)?
+    second = stage_keyed_scopes(store, "origin", modules, scopes)?
+    assert first == 1 and second == 0, f"staged {first} values, then {second} of the same namespaces"
+    return Ok(None)
 
 
 def scoped_steps(expected: list[int], collect: bool) -> Steps:
@@ -157,7 +210,10 @@ def run_libraries(binary: str, root: Path, store: Path, observations: Path, step
         stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
         stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
         assert "refused" not in stdout + stderr, f"run {step} was refused: {stdout}{stderr}"
-        assert ran.status.success(), f"run {step}: {stdout}{stderr}"
+        if len(steps.passes) == 0 or steps.passes[step]:
+            assert ran.status.success(), f"run {step}: {stdout}{stderr}"
+        else:
+            assert not ran.status.success(), f"run {step} passed with the old library body: {stdout}{stderr}"
         after = checks_of_the_test_module(observations)?
         checked = after - before
         wanted = steps.expected[step]
