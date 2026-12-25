@@ -17,7 +17,7 @@ from std.fs import Path
 from intake import read_project
 from loaf_local_graph import LocalDemand, LocalFacet
 from rust_activation import DependencyDomain
-from rust_build import BuiltUnit, RustBuild, prepared_build, rust_output
+from rust_build import BuiltUnit, RustBuild, prepared_build, rust_output, selected_build_registry
 from rust_caller_plan import plan_callers
 from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_release_pin import RUST_LINT_COMPONENT, RUST_RELEASE
@@ -75,6 +75,9 @@ pub def lint_rust(request: RustBuild) -> Result[i32, str]:
         return Err(missing_clippy(clippy))
     # 2. The same order and the same libraries the build linked, keyed by facet as linking reads them.
     facets, built, search = built_facets(prepared, root, output)?
+    # Each library is checked against the registry entries its build linked, so none is selected again.
+    mut linting = prepared.clone()
+    linting.registry = selected_build_registry(prepared, facets)?
     mut failed: list[str] = []
     mut total = 0
     for facet in facets:
@@ -82,7 +85,7 @@ pub def lint_rust(request: RustBuild) -> Result[i32, str]:
         if declared.kind not in ["lib", "proc-macro"]:
             continue
         # 3. One clippy check per Rust library.
-        report = lint_library(clippy, facet, declared, output, prepared, built, search)?
+        report = lint_library(clippy, facet, declared, output, linting, built, search)?
         if report.output != "":
             println(report.output)
         println(report.summary())
