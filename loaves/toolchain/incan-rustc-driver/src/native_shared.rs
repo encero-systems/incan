@@ -8,7 +8,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use rustc_ast as ast;
@@ -24,7 +23,6 @@ use crate::identity::DriverIdentity;
 
 type Inputs = Vec<(PathBuf, String)>;
 type Record = (PathBuf, String, Inputs);
-static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 /// Content identities already proved for an exact filesystem generation in this resident compiler worker.
 static CONTENT_IDENTITIES: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -281,14 +279,32 @@ fn prepared(
     }
 
     // ---- New shared library ----
-    let number = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
-    let staging = store.join(format!(".staged-{}-{number}", std::process::id()));
-    fs::create_dir(&staging).map_err(io_error)?;
-    let built = build(root, recipe, externs, directories, identity, store, &staging, shared);
+    let staging = staging_folder(store).map_err(io_error)?;
+    let built = build(
+        root,
+        recipe,
+        externs,
+        directories,
+        identity,
+        store,
+        staging.path(),
+        shared,
+    );
     let result = built.and_then(|library| publish(store, &index, library, home));
     // This directory and every file in it belong to this invocation; no completed store entry is removed here.
-    let _ = fs::remove_dir_all(&staging);
+    drop(staging);
     result
+}
+
+/// Make a folder in `store` that only this preparation uses, whatever a stopped one with the same process id left. It
+/// goes with the result.
+fn staging_folder(store: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix(".staged-").tempdir_in(store)
+}
+
+/// Install a completed carrier's index in one step, also while another process reads the earlier one.
+fn write_index(index: &Path, record: &Record) -> std::io::Result<()> {
+    crate::adapter::stable_link::whole_file::publish(index, [serde_json::to_vec(record)?])
 }
 
 /// Bind a carrier recipe to its exact input generation, pinned compiler, target, SDK and preceding carriers.
@@ -665,7 +681,7 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
             crate::adapter::replace_program(&library.path, &path).map_err(io_error)?;
         }
     } else {
-        fs::rename(&library.path, &path).map_err(io_error)?;
+        crate::adapter::rename_staged(&library.path, &path).map_err(io_error)?;
     }
     // The files consumers link through and debug with go beside the carrier, wherever it was placed from.
     for companion in carrier_companions(&library.path) {
@@ -684,10 +700,7 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
         .map(|(input, generation)| (recorded(input, home), generation.clone()))
         .collect::<Inputs>();
     let record = (recorded(&path, home), stamp, inputs);
-    let bytes = serde_json::to_vec(&record).map_err(|error| refusal(&error.to_string()))?;
-    let temporary = index.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes).map_err(io_error)?;
-    fs::rename(temporary, index).map_err(io_error)?;
+    write_index(index, &record).map_err(io_error)?;
     Ok(Library {
         path,
         inputs: library.inputs,
@@ -765,6 +778,49 @@ fn native_input_digest(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 #[path = "native_shared_carrier_tests.rs"]
 mod carrier_tests;
+
+#[cfg(test)]
+mod staging_tests {
+    use super::{staging_folder, write_index};
+    use std::path::PathBuf;
+
+    /// A preparation gets a folder of its own beside those that stopped ones with the same process id left.
+    #[test]
+    fn a_leftover_folder_stops_no_preparation() -> Result<(), Box<dyn std::error::Error>> {
+        let store = tempfile::tempdir()?;
+        let leftovers = (0..64).map(|number| store.path().join(format!(".staged-{}-{number}", std::process::id())));
+        let leftovers: Vec<PathBuf> = leftovers.collect();
+        for leftover in &leftovers {
+            std::fs::create_dir(leftover)?;
+        }
+        let (first, second) = (staging_folder(store.path())?, staging_folder(store.path())?);
+        assert_ne!(first.path(), second.path());
+        drop((first, second));
+        assert_eq!(std::fs::read_dir(store.path())?.count(), leftovers.len());
+        Ok(())
+    }
+
+    /// An index that another process holds open for a moment, as a scanner does, is replaced once it lets go.
+    #[cfg(windows)]
+    #[test]
+    fn an_index_held_for_a_moment_is_replaced() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let store = tempfile::tempdir()?;
+        let index = store.path().join("key.json");
+        std::fs::write(&index, "old")?;
+        // Read sharing alone: the holder lets nobody replace the file.
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(1).open(&index)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        write_index(&index, &(PathBuf::from("carrier"), "stamp".into(), Vec::new()))?;
+        assert_eq!(std::fs::read_to_string(&index)?, r#"["carrier","stamp",[]]"#);
+        release.join().map_err(|_| "the holder failed")?;
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod relocation_tests {

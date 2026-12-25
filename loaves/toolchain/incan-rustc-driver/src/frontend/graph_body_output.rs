@@ -1207,7 +1207,7 @@ fn publish(path: &Path, frames: Vec<Vec<u8>>) -> Result<(), String> {
     let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
-    super::whole_file::publish(path, frames)
+    crate::adapter::stable_link::whole_file::publish(path, frames)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 

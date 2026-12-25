@@ -53,7 +53,6 @@ mod native_loaf_receipt;
 mod signature_documentation;
 pub(crate) mod source_keys;
 mod unit_compilation;
-mod whole_file;
 
 use checked_program::{
     RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,

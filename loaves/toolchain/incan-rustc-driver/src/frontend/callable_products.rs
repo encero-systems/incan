@@ -212,7 +212,7 @@ fn publish(
     let bytes = super::callable_crumb::encode(&products, module, source)?;
     drop(products);
     std::fs::create_dir_all(path.parent().ok_or("callable products have no owning directory")?)?;
-    super::whole_file::publish(path, [bytes])?;
+    crate::adapter::stable_link::whole_file::publish(path, [bytes])?;
     Ok(())
 }
 
