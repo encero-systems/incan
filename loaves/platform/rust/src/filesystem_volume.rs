@@ -42,13 +42,20 @@ pub fn opened_volume(file: &File, device: i64, inode: i64) -> String {
     }
 }
 
-/// Join seconds and nanoseconds into nanoseconds since the Unix epoch. An out-of-range time becomes 0, which no
-/// freshness proof accepts.
-pub fn timestamp_ns(seconds: i64, nanos: i64) -> i64 {
+/// Join seconds and nanoseconds into nanoseconds since the Unix epoch.
+///
+/// A time that does not fit is an error, never another time: a file whose changes all had one stand-in time would look
+/// unchanged and long settled after each of them.
+pub fn timestamp_ns(seconds: i64, nanos: i64) -> io::Result<i64> {
     seconds
         .checked_mul(NANOSECONDS)
         .and_then(|time| time.checked_add(nanos))
-        .unwrap_or(0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a file time is outside the years 1677 to 2262",
+            )
+        })
 }
 
 /// Read an entry's stored name and whether it is a regular file or a link, without following a final link, on macOS
@@ -89,8 +96,8 @@ pub fn anonymous_input_clock(directory: &str) -> Option<(i64, i64)> {
             .open(directory)
             .ok()?;
         let info = file.metadata().ok()?;
-        let modified = timestamp_ns(info.mtime(), info.mtime_nsec());
-        let changed = timestamp_ns(info.ctime(), info.ctime_nsec());
+        let modified = timestamp_ns(info.mtime(), info.mtime_nsec()).ok()?;
+        let changed = timestamp_ns(info.ctime(), info.ctime_nsec()).ok()?;
         Some((info.dev().cast_signed(), modified.min(changed)))
     }
     #[cfg(not(target_os = "linux"))]
@@ -552,5 +559,22 @@ mod darwin {
             let name = CStr::from_ptr(name);
             name.to_str().ok().map(str::to_owned)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_ns;
+
+    /// A time is joined exactly up to the last nanosecond that fits, and is refused beyond it instead of replaced.
+    #[test]
+    fn a_time_that_does_not_fit_is_refused() -> std::io::Result<()> {
+        assert_eq!(timestamp_ns(0, 0)?, 0);
+        assert_eq!(timestamp_ns(-1, 5)?, -999_999_995);
+        assert_eq!(timestamp_ns(9_223_372_036, 854_775_807)?, i64::MAX);
+        for (seconds, nanos) in [(9_223_372_036, 854_775_808), (9_223_372_037, 0), (i64::MIN, 0)] {
+            assert!(timestamp_ns(seconds, nanos).is_err(), "{seconds} {nanos}");
+        }
+        Ok(())
     }
 }

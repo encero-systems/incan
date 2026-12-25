@@ -19,7 +19,8 @@ pub(super) struct FileStamp {
 }
 
 impl FileStamp {
-    /// Observe the handle the reader will actually read, even if its pathname has since been replaced.
+    /// Observe the handle the reader will actually read, even if its pathname has since been replaced. A file whose
+    /// times do not fit a stamp has none, so its ranges are authenticated on every read.
     pub(super) fn opened(file: &File) -> Option<Self> {
         let status = FileStatus::of_file(file).ok()?;
         Some(Self {
@@ -28,8 +29,8 @@ impl FileStamp {
             inode_high: status.file_id_high,
             length: status.size,
             mode: status.mode,
-            modified: timestamp_ns(status.modified_seconds, status.modified_nanos),
-            changed: timestamp_ns(status.changed_seconds, status.changed_nanos),
+            modified: timestamp_ns(status.modified_seconds, status.modified_nanos).ok()?,
+            changed: timestamp_ns(status.changed_seconds, status.changed_nanos).ok()?,
             volume: opened_volume(file, status.volume, status.file_id),
         })
     }
@@ -75,7 +76,7 @@ impl FileStamp {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn clock(&self, _path: &Path) -> Option<i64> {
         let (seconds, nanos) = incan_platform_clock::stamp_clock()?;
-        Some(timestamp_ns(seconds, nanos))
+        timestamp_ns(seconds, nanos).ok()
     }
 }
 
@@ -92,4 +93,28 @@ fn scratch_stamp(directory: &Path) -> Option<FileStamp> {
     drop(file);
     std::fs::remove_file(path).ok()?;
     stamp
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::FileStamp;
+    use std::fs::File;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// NTFS keeps times that do not fit nanoseconds. A file with one has no stamp, so no two such files or changes
+    /// compare equal; the same file has a stamp again once its time fits.
+    #[test]
+    fn a_file_from_beyond_the_range_has_no_stamp() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("incan-stamp-{}", std::process::id()));
+        let file = File::create(&path)?;
+        let stamped = |seconds| {
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
+            std::io::Result::Ok(FileStamp::opened(&file).is_some())
+        };
+        let found = [1_000_000_000, 10_000_000_000, 1_000_000_001].map(stamped);
+        std::fs::remove_file(path)?;
+        let [before, beyond, after] = found;
+        assert_eq!([before?, beyond?, after?], [true, false, true]);
+        Ok(())
+    }
 }

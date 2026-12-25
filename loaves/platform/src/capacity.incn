@@ -25,13 +25,17 @@ pub def followed_status(
     """
     Return a single status observation of the followed object, allowing a missing object only when it is optional: the
     device, the file id, the high half of a Windows file id, the size, the mode and the two times in nanoseconds, with
-    the physical volume the object lives on.
+    the physical volume the object lives on. A time that does not fit nanoseconds is an error that names the path.
     """
     match FileStatus.of_path(RustPath.new(path), true):
         Ok(found) =>
             volume = str(followed_volume(path, found.volume, found.file_id))
-            modified = int(timestamp_ns(found.modified_seconds, found.modified_nanos))
-            changed = int(timestamp_ns(found.changed_seconds, found.changed_nanos))
+            modified = int(
+                timestamp_ns(found.modified_seconds, found.modified_nanos).map_err((error) => f"{path}: {error}")?
+            )
+            changed = int(
+                timestamp_ns(found.changed_seconds, found.changed_nanos).map_err((error) => f"{path}: {error}")?
+            )
             identity = (int(found.volume), int(found.file_id), int(found.file_id_high))
             device, inode, inode_high = identity
             return Ok(Some(((device, inode, inode_high, int(found.size), int(found.mode), modified, changed), volume)))
