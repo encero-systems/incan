@@ -39,20 +39,15 @@ impl SessionFixture {
     /// The key the runner groups test modules by: the conftest's path below the project root, as a stored unit's
     /// report is reused wherever the project lies, and the fixture's name.
     pub(crate) fn key(&self, project_root: &Path) -> String {
-        let root = incan_loaf_names::physical(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-        let path = crate::frontend::source_keys::source_key(&root, &self.conftest)
-            .unwrap_or_else(|| incan_loaf_names::portable(&self.conftest));
-        format!("{path}::{}", self.name)
+        format!("{}::{}", reported_name(&self.conftest, project_root), self.name)
     }
 }
 
-/// A path below the project root, or the path itself outside it.
-pub(crate) fn project_path<'a>(path: &'a Path, project_root: &Path) -> &'a Path {
+/// The name reports give a test source: its path below the project root, or its whole path outside it, with `/` between
+/// its components on every host, as the runner names the modules it lists.
+pub(crate) fn reported_name(path: &Path, project_root: &Path) -> String {
     let root = incan_loaf_names::physical(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    match path.strip_prefix(&root) {
-        Ok(below) => below,
-        Err(_) => path,
-    }
+    crate::frontend::source_keys::source_key(&root, path).unwrap_or_else(|| incan_loaf_names::portable(path))
 }
 
 /// One module's place in its unit's batch: its position in run order, every module's path, and the batch's frame.

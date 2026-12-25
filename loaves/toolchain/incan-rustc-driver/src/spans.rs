@@ -250,17 +250,24 @@ struct AuthoredCapture {
 /// Select the logical source path rustc supplied from an Incan library span. The source loader remaps Loaf
 /// files into this namespace. Joined Crates also carry rustc's delimiters for custom file names.
 pub(crate) fn caller_artifact_path(file: rustc_span::Symbol) -> Option<rustc_span::Symbol> {
-    let written = file.as_str();
+    loaf_source_name(file.as_str()).map(|name| rustc_span::Symbol::intern(&name))
+}
+
+/// The name `source/loaves/<loaf>/<path>.incn` of a Loaf's source in the spelling rustc gives it, or `None` for any
+/// other file. On Windows rustc joins the logical prefix and the file's place below it with `\`
+/// (`source/loaves/models\src\keys.incn`), so the name is first spelled with `/`, as every published record has it.
+fn loaf_source_name(written: &str) -> Option<String> {
     let path = written
         .strip_prefix('<')
         .and_then(|path| path.strip_suffix('>'))
         .unwrap_or(written);
+    let path = incan_loaf_names::portable(Path::new(path));
     let qualified = path.strip_prefix("source/loaves/")?;
     let (loaf, source) = qualified.split_once('/')?;
     if loaf.is_empty() || !source.ends_with(".incn") || source.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return None;
     }
-    Some(rustc_span::Symbol::intern(path))
+    Some(path)
 }
 
 /// Translate a rustc span at the diagnostic boundary without changing the span in the compiled unit.
@@ -533,7 +540,30 @@ impl<'a> Sources<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, checked_source, checked_texts, retain_checked_sources};
+    use super::{PathBuf, checked_source, checked_texts, loaf_source_name, retain_checked_sources};
+
+    /// A Loaf's source has one name in both spellings rustc gives it: with the delimiters of a custom file name, and on
+    /// Windows with `\` below the logical prefix. Any other file, and a place outside the Loaf, has none.
+    #[test]
+    fn a_loaf_source_has_one_name() {
+        let name = Some("source/loaves/models/src/keys.incn".to_owned());
+        assert_eq!(loaf_source_name("source/loaves/models/src/keys.incn"), name);
+        assert_eq!(loaf_source_name("<source/loaves/models/src/keys.incn>"), name);
+        for file in [
+            "source/loaves/models",
+            "source/loaves/models/src/keys.rs",
+            "source/loaves/models/../keys.incn",
+            "source/src/main.incn",
+            "/work/source/loaves/models/src/keys.incn",
+        ] {
+            assert_eq!(loaf_source_name(file), None, "{file}");
+        }
+        let joined = r"source/loaves/models\src\keys.incn";
+        let expected = name.filter(|_| cfg!(windows));
+        assert_eq!(loaf_source_name(joined), expected);
+        assert_eq!(loaf_source_name(&format!("<{joined}>")), expected);
+        assert_eq!(loaf_source_name(r"source/loaves/models\..\keys.incn"), None);
+    }
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
     /// restores the text with the generated entries, under the same name, and nothing is written under that name.

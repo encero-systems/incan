@@ -12,9 +12,12 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::windows_host::{poll_socket, start_winsock};
+use ending::Ending;
+
+mod ending;
 
 /// The Unix-domain address family.
 const FAMILY: u16 = 1;
@@ -300,11 +303,17 @@ fn clear_meeting_points(folder: &str) {
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddress;
 
-/// One end of a connection between two processes of this computer.
+/// One end of a connection between two processes of this computer. Beside its socket it keeps which directions it shut
+/// down itself, which its clones share.
 #[derive(Debug)]
-pub struct LocalStream(OwnedSocket);
+pub struct LocalStream(OwnedSocket, Arc<Ending>);
 
 impl LocalStream {
+    /// The end that a new connection's socket is.
+    fn new(socket: OwnedSocket) -> Self {
+        Self(socket, Arc::default())
+    }
+
     /// Make two connected ends. They meet at a socket file with a random name in the user's private endpoint folder,
     /// which no environment variable names. The file is gone before this returns, and a caller other than this process
     /// is refused.
@@ -345,7 +354,7 @@ impl LocalStream {
             }
             return Err(error);
         }
-        Ok(Self(socket))
+        Ok(Self::new(socket))
     }
 
     /// Switch this end between blocking and nonblocking calls.
@@ -378,20 +387,26 @@ impl LocalStream {
         })
     }
 
-    /// End one or both directions. Waits on this end wake, and the peer reads the end of the stream.
+    /// End one or both directions. What waits in them on this end or a clone of it wakes, also while the peer keeps its
+    /// own end open, and the peer reads the end of the stream. Ending only the reading can also end a send that another
+    /// thread is blocked in, with an error.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        let how = match how {
-            Shutdown::Read => 0,
-            Shutdown::Write => 1,
-            Shutdown::Both => 2,
+        let (how, reading, writing) = match how {
+            Shutdown::Read => (0, true, false),
+            Shutdown::Write => (1, false, true),
+            Shutdown::Both => (2, true, true),
         };
+        let socket = number(&self.0)?;
         // SAFETY: the socket is open.
-        check(unsafe { shutdown(number(&self.0)?, how) })
+        check(unsafe { shutdown(socket, how) })?;
+        self.1
+            .end(std::ptr::with_exposed_provenance_mut(socket), reading, writing);
+        Ok(())
     }
 
     /// Another handle of the same end.
     pub fn try_clone(&self) -> io::Result<Self> {
-        self.0.try_clone().map(Self)
+        Ok(Self(self.0.try_clone()?, Arc::clone(&self.1)))
     }
 
     /// Read waiting bytes without consuming them.
@@ -401,9 +416,12 @@ impl LocalStream {
 
     /// Read what is waiting; zero bytes are the end of the stream.
     fn receive(&self, buffer: &mut [u8], flags: i32) -> io::Result<usize> {
-        // SAFETY: the buffer is writable for the length given, and the socket is open.
-        let count = unsafe { recv(number(&self.0)?, buffer.as_mut_ptr(), length(buffer.len()), flags) };
-        usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        let socket = number(&self.0)?;
+        self.1.receive(|| {
+            // SAFETY: the buffer is writable for the length given, and the socket is open.
+            let count = unsafe { recv(socket, buffer.as_mut_ptr(), length(buffer.len()), flags) };
+            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        })
     }
 }
 
@@ -424,9 +442,12 @@ impl Read for &LocalStream {
 impl Write for &LocalStream {
     /// Send what the connection takes.
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        // SAFETY: the buffer is readable for the length given, and the socket is open.
-        let count = unsafe { send(number(&self.0)?, buffer.as_ptr(), length(buffer.len()), 0) };
-        usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        let socket = number(&self.0)?;
+        self.1.send(|| {
+            // SAFETY: the buffer is readable for the length given, and the socket is open.
+            let count = unsafe { send(socket, buffer.as_ptr(), length(buffer.len()), 0) };
+            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        })
     }
 
     /// A socket holds no buffered bytes.
@@ -481,7 +502,7 @@ impl LocalListener {
         let socket = owned(unsafe { accept(number(&self.0)?, std::ptr::null_mut(), std::ptr::null_mut()) })?;
         // Windows gives the connection the listener's mode.
         set_nonblocking(&socket, false)?;
-        Ok((LocalStream(socket), PeerAddress))
+        Ok((LocalStream::new(socket), PeerAddress))
     }
 }
 
@@ -561,9 +582,16 @@ pub fn dial_nonblocking(path: &str) -> io::Result<LocalStream> {
     Ok(stream)
 }
 
-/// Wait on one borrowed socket for input or output. A closed socket, hangup or error wakes its owner.
+/// Wait on one borrowed socket for input or output. A closed socket, hangup, error or shutdown of either end wakes its
+/// owner.
 pub fn wait_socket(stream: &LocalStream, writing: bool, milliseconds: i64) -> io::Result<bool> {
-    poll_socket(number(&stream.0)?, writing, milliseconds.max(0))
+    let socket = number(&stream.0)?;
+    let started = Instant::now();
+    stream.1.wait(writing, || {
+        // A wait that starts again waits only for the rest of its time.
+        let passed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        poll_socket(socket, writing, milliseconds.saturating_sub(passed).max(0))
+    })
 }
 
 /// Write the remaining borrowed slice once and report how far the nonblocking send progressed.
@@ -680,6 +708,51 @@ mod tests {
         far.write_all(b"b")?;
         near.read_exact(&mut byte)?;
         assert_eq!(&byte, b"b");
+        Ok(())
+    }
+
+    /// Ending the writing wakes a send and a wait for room that a full connection holds, and both then report the end.
+    /// A read that is blocked meanwhile goes on and still takes what the peer sends.
+    #[test]
+    fn an_ended_direction_leaves_the_other() -> TestResult {
+        let (near, mut far) = LocalStream::pair()?;
+        let (mut sender, mut reader, waiter) = (near.try_clone()?, near.try_clone()?, near.try_clone()?);
+        let (sent, received) = std::sync::mpsc::channel();
+        let (read, taken) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            let block = [7; 65_536];
+            loop {
+                if let Err(error) = sender.write(&block) {
+                    return error.kind();
+                }
+                let _ = sent.send(());
+            }
+        });
+        // The connection is full once no block has gone for a while.
+        while received.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        let waiting = std::thread::spawn(move || super::wait_socket(&waiter, true, 10_000));
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            read.send(reader.read(&mut byte).map(|count| (count, byte[0])))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        near.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(
+            sending.join().map_err(|_| "the sender panicked")?,
+            ErrorKind::BrokenPipe
+        );
+        assert!(waiting.join().map_err(|_| "the waiter panicked")??);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a wait outlasted the shutdown"
+        );
+        assert!(
+            taken.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the read ended too"
+        );
+        far.write_all(b"x")?;
+        assert_eq!(taken.recv_timeout(Duration::from_secs(5))??, (1, b'x'));
         Ok(())
     }
 

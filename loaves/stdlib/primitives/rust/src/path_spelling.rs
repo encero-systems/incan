@@ -17,9 +17,12 @@ const VERBATIM_SHARE: &str = r"\\?\UNC\";
 /// does not expect, and which `git` refuses. The prefix is kept only where the plain spelling would name another file
 /// or would be too long to open: a final dot or space, a device name such as `nul`, a `/` inside a name, or more than
 /// 259 UTF-16 units.
+///
+/// A Windows name can hold half a character pair, which no text can. Such a path is refused with
+/// [`io::ErrorKind::InvalidData`], since a text with another character there would name another file.
 pub fn canonical_path(path: &str) -> io::Result<String> {
-    let resolved = std::fs::canonicalize(path)?;
-    Ok(plain_spelling(&resolved.to_string_lossy(), host::spells_itself))
+    let resolved = host::path_text(std::fs::canonicalize(path)?)?;
+    Ok(plain_spelling(&resolved, host::spells_itself))
 }
 
 /// `text` without its verbatim prefix when the plain spelling is the same path, which `spells_itself` decides.
@@ -69,6 +72,7 @@ pub fn home_directory() -> io::Result<String> {
 #[cfg(unix)]
 mod host {
     use std::io;
+    use std::path::PathBuf;
 
     /// The home markers of a path.
     pub(super) const HOME_MARKERS: [&str; 1] = ["~/"];
@@ -76,6 +80,11 @@ mod host {
     /// A Unix path has no verbatim form, so every spelling is its own.
     pub(super) fn spells_itself(_plain: &str) -> bool {
         true
+    }
+
+    /// The path as the modules always gave it, with a replacement for what is no text.
+    pub(super) fn path_text(path: PathBuf) -> io::Result<String> {
+        Ok(path.to_string_lossy().into_owned())
     }
 
     /// The `HOME` variable, as the modules read it.
@@ -88,22 +97,33 @@ mod host {
 #[cfg(windows)]
 mod host {
     use std::io;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     /// Windows separates with either slash.
     pub(super) const HOME_MARKERS: [&str; 2] = ["~/", r"~\"];
 
+    /// The path as text, or a refusal where it is none.
+    pub(super) fn path_text(path: PathBuf) -> io::Result<String> {
+        path.into_os_string().into_string().map_err(|name| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not Unicode", name.to_string_lossy()),
+            )
+        })
+    }
+
     /// Ask the running Windows for the absolute form of the plain spelling: it is the path only when nothing changes.
+    /// The texts are compared, since paths are equal also where one has `/` for the other's `\`.
     pub(super) fn spells_itself(plain: &str) -> bool {
-        std::path::absolute(plain).is_ok_and(|absolute| absolute == Path::new(plain))
+        std::path::absolute(plain).is_ok_and(|absolute| absolute.as_os_str() == plain)
     }
 
     /// The profile folder (`USERPROFILE`); `HOME` is usually unset on Windows.
     pub(super) fn home_directory() -> io::Result<String> {
         std::env::home_dir()
             .filter(|folder| !folder.as_os_str().is_empty())
-            .map(|folder| folder.to_string_lossy().into_owned())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the user has no profile folder"))
+            .and_then(path_text)
     }
 }
 
@@ -208,9 +228,30 @@ mod tests {
                 "{name}"
             );
         }
-        for name in ["trail.", "trail ", "nul"] {
+        for name in ["trail.", "trail ", "nul", "a/b"] {
             let text = format!(r"\\?\C:\work\{name}");
             assert_eq!(plain_spelling(&text, super::host::spells_itself), text, "{name}");
         }
+        for (text, expected) in [(r"\\?\C:\", r"C:\"), (r"\\?\UNC\server\share\x", r"\\server\share\x")] {
+            assert_eq!(plain_spelling(text, super::host::spells_itself), expected);
+        }
+    }
+
+    /// A path that leads to a name no text can hold is refused and not given as the name of another file.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_no_text_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let folder = directory.path().join(std::ffi::OsString::from_wide(&[0x61, 0xd800]));
+        std::fs::create_dir(&folder)?;
+        let link = directory.path().join("link");
+        crate::links::create_junction(&folder, &link)?;
+        let refused = canonical_path(link.to_str().ok_or("not Unicode")?)
+            .err()
+            .ok_or("another path was given")?;
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        Ok(())
     }
 }

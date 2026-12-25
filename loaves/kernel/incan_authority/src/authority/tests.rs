@@ -381,5 +381,7 @@ fn an_environment_key_ceiling_meets_its_grant_as_the_host_names_it() {
     let requested: super::AuthorityGrantSet = [keyed("Path")].into_iter().collect();
     let ceiling: super::AuthorityGrantSet = [keyed("PATH")].into_iter().collect();
     let met: Vec<ScopedGrant> = requested.intersect(Some(&ceiling)).collect();
-    assert_eq!(met.len(), usize::from(cfg!(windows)));
+    // The grant's own spelling stays, by which the launcher names the variable.
+    let kept = if cfg!(windows) { vec![keyed("Path")] } else { Vec::new() };
+    assert_eq!(met, kept);
 }

@@ -128,12 +128,15 @@ fn relative(root: &Path, path: &str) -> Result<String, GraphArtifactError> {
 }
 
 /// A stored source anchor rebased at `root` on a host whose separator is `separator`: the root's text, then each
-/// stored name, every one after `separator`. A stored `.` is the root itself. An empty root leaves the anchor
-/// relative: its names joined by `separator`, and `.` for the root. An absolute anchor, which a graph written before
-/// sources on another drive were refused can hold, keeps its own names, a network one with both its leading
-/// separators. A drive alone keeps the separator after its colon, without which Windows reads that drive's current
-/// folder.
+/// stored name, every one after `separator`. A stored `.` is the root itself. An empty root asks for the portable
+/// record: the anchor stays as it is stored, with `/` on every host, so that a re-encoded graph is the same graph on
+/// each of them. An absolute anchor, which a graph written before sources on another drive were refused can hold,
+/// keeps its own names, a network one with both its leading separators. A drive alone keeps the separator after its
+/// colon, without which Windows reads that drive's current folder.
 fn restored(root: &str, stored: &str, separator: char) -> String {
+    if root.is_empty() {
+        return stored.to_owned();
+    }
     let absolute = stored.starts_with('/') || stored.as_bytes().get(1) == Some(&b':');
     let mut names = stored.split('/');
     let mut path = if stored.starts_with("//") {
@@ -143,16 +146,13 @@ fn restored(root: &str, stored: &str, separator: char) -> String {
     } else {
         root.trim_end_matches(['/', separator]).to_owned()
     };
-    let relative = !absolute && root.is_empty();
     for name in names.filter(|name| !name.is_empty() && *name != ".") {
-        if !(relative && path.is_empty()) {
-            path.push(separator);
-        }
+        path.push(separator);
         path.push_str(name);
     }
     let drive_alone = separator == '\\' && path.len() == 2 && path.ends_with(':');
     if path.is_empty() || drive_alone {
-        path.push(if relative { '.' } else { separator });
+        path.push(separator);
     }
     path
 }
@@ -276,7 +276,9 @@ mod tests {
         assert_eq!(restored("/work/app", "/elsewhere/a.incn", '/'), "/elsewhere/a.incn");
         assert_eq!(restored("", "src/a.incn", '/'), "src/a.incn");
         assert_eq!(restored("", ".", '/'), ".");
-        assert_eq!(restored("", "../x.incn", '\\'), r"..\x.incn");
+        assert_eq!(restored("", "../x.incn", '\\'), "../x.incn");
+        assert_eq!(restored("", ".", '\\'), ".");
+        assert_eq!(restored("", "D:/lib/x.incn", '\\'), "D:/lib/x.incn");
     }
 
     /// A source that shares an ancestor with the root is stored relative to it; on Unix every absolute source does.

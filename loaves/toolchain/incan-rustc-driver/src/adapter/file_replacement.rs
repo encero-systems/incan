@@ -1,15 +1,14 @@
 //! Naming a compiled program the way its target names programs, and moving finished files to where they are read.
 //!
-//! A staged temporary file is published by one rename after it is closed: Windows refuses to rename a file over one
-//! that another process holds open while the staged file itself is still open, where Unix and a plain rename of a
-//! closed file succeed.
-//!
 //! A program that may be running is replaced through the platform layer's one route for it
 //! (`incan_platform_clock::replace_running_program`): one rename on Unix, and on Windows, which refuses to replace a
 //! running program, the old file is moved aside first.
 
 use std::io;
 use std::path::Path;
+
+use super::stable_link::whole_file::while_held;
+pub(crate) use super::stable_link::whole_file::{publish_staged, rename_staged};
 
 /// The file name rustc is given for a program `stem` of `target`: with the target's executable suffix (`.exe` on
 /// Windows), since rustc writes exactly the name it is given and derives the program's debug file from it.
@@ -20,100 +19,6 @@ pub(crate) fn program_file_name(stem: &str, target: &str) -> String {
     }
 }
 
-/// Publish the staged temporary file `staged` at `destination` by [`rename_staged`], after closing it. A failed rename
-/// removes the staged file. On Unix this is the rename `NamedTempFile::persist` makes. Windows is told first that the
-/// file is no longer temporary ([`mark_lasting`]), which a rename alone leaves unsaid.
-pub(crate) fn publish_staged(staged: tempfile::NamedTempFile, destination: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    mark_lasting(staged.as_file())?;
-    let staged = staged.into_temp_path();
-    rename_staged(&staged, destination)?;
-    // The rename moved the file; only the removal on drop is given up here.
-    let _ = staged.keep();
-    Ok(())
-}
-
-/// Give the staged `file` the attributes of any new file. A staged file is made with the temporary attribute, for which
-/// Windows puts off writing the contents to the disk and which programs that copy folders may leave out.
-#[cfg(windows)]
-fn mark_lasting(file: &std::fs::File) -> io::Result<()> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-
-    /// `FileBasicInfo`, the times and attributes of a file.
-    const FILE_BASIC_INFO: i32 = 0;
-    /// `FILE_ATTRIBUTE_ARCHIVE`, the one attribute that Windows gives a new file.
-    const ARCHIVE: u32 = 0x20;
-
-    /// `FILE_BASIC_INFO`: four times, where 0 leaves one as it is, and the attributes.
-    #[repr(C)]
-    struct BasicInfo {
-        times: [i64; 4],
-        attributes: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        /// Change one property of an open file; 0 on failure.
-        fn SetFileInformationByHandle(file: *mut c_void, class: i32, information: *const c_void, bytes: u32) -> i32;
-    }
-
-    let information = BasicInfo {
-        times: [0; 4],
-        attributes: ARCHIVE,
-    };
-    let bytes = u32::try_from(size_of::<BasicInfo>()).map_err(io::Error::other)?;
-    // SAFETY: the handle is open for the whole call, and the record is initialized for the length given.
-    let changed = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FILE_BASIC_INFO,
-            (&raw const information).cast(),
-            bytes,
-        )
-    };
-    if changed == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Rename the staged folder or file `from` to `to`. Windows refuses the rename while another process (a scanner, an
-/// indexer) has a file in it open, and lets it once that process lets go, so there a refusal is retried for up to
-/// [`RENAME_PATIENCE`], waiting twice as long each time. Elsewhere it is one rename.
-pub(crate) fn rename_staged(from: &Path, to: &Path) -> io::Result<()> {
-    while_held(|| std::fs::rename(from, to))
-}
-
-/// Take `step`, and on Windows take it again while another process's open file refuses it, for up to
-/// [`RENAME_PATIENCE`]. Windows refuses with one of two errors: access denied when a file to be replaced, or one in a
-/// folder to be renamed, is open or running, and a sharing violation when the renamed file itself is open.
-pub(super) fn while_held(mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    /// `ERROR_SHARING_VIOLATION`, which has no error kind of its own.
-    const SHARING_VIOLATION: i32 = 32;
-
-    let mut wait = std::time::Duration::from_millis(5);
-    let mut waited = std::time::Duration::ZERO;
-    loop {
-        match step() {
-            Err(error)
-                if cfg!(windows)
-                    && (error.kind() == io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(SHARING_VIOLATION))
-                    && waited < RENAME_PATIENCE =>
-            {
-                std::thread::sleep(wait);
-                waited += wait;
-                wait *= 2;
-            }
-            result => return result,
-        }
-    }
-}
-
-/// How long a Windows rename that another process's open file refuses is retried.
-const RENAME_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// Move the finished file `new` to `output`, also while `output` is a program that runs, through
 /// `incan_platform_clock::replace_running_program`. A file that another process holds open for a moment, which Windows
 /// lets nobody move aside either, is waited for ([`while_held`]).
@@ -121,50 +26,71 @@ pub(crate) fn replace(new: &Path, output: &Path) -> io::Result<()> {
     while_held(|| incan_platform_clock::replace_running_program(new, output))
 }
 
+/// Publish the staged temporary file `staged` at `destination`, where no file may be yet: one that is there stays, and
+/// the staged file is removed. The staged file is closed first, and one that another process holds open for a moment is
+/// waited for ([`while_held`]).
+pub(crate) fn publish_new(staged: tempfile::NamedTempFile, destination: &Path) -> io::Result<()> {
+    let mut staged = Some(staged.into_temp_path());
+    while_held(|| {
+        let Some(path) = staged.take() else {
+            return Ok(());
+        };
+        path.persist_noclobber(destination).map_err(|refused| {
+            staged = Some(refused.path);
+            refused.error
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{program_file_name, publish_staged};
+    use super::{program_file_name, publish_new, publish_staged};
     use std::fs;
 
-    /// A staged file is published by name while the destination is open for reading, and a refused rename leaves
-    /// no staged file behind.
+    /// A new file takes a free name and never one that is taken, whose file stays; neither leaves a staged file.
     #[test]
-    fn a_staged_file_is_published_closed() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_new_file_never_replaces_one() -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Write;
+
         let folder = tempfile::tempdir()?;
-        let destination = folder.path().join("graph");
-        fs::write(&destination, "old")?;
-        let _reader = fs::File::open(&destination)?;
-        let mut staged = tempfile::NamedTempFile::new_in(folder.path())?;
-        staged.write_all(b"new")?;
-        publish_staged(staged, &destination)?;
-        assert_eq!(fs::read_to_string(&destination)?, "new");
-        let staged = tempfile::NamedTempFile::new_in(folder.path())?;
-        assert!(publish_staged(staged, &folder.path().join("missing/graph")).is_err());
+        let output = folder.path().join("packet");
+        for (text, published) in [("first", true), ("second", false)] {
+            let mut staged = tempfile::NamedTempFile::new_in(folder.path())?;
+            staged.write_all(text.as_bytes())?;
+            match publish_new(staged, &output) {
+                Ok(()) => assert!(published),
+                Err(error) => assert_eq!((published, error.kind()), (false, std::io::ErrorKind::AlreadyExists)),
+            }
+        }
+        assert_eq!(fs::read_to_string(&output)?, "first");
         assert_eq!(fs::read_dir(folder.path())?.count(), 1);
         Ok(())
     }
 
-    /// A published file has the attributes and the modification time of a file written in place: Windows no longer
-    /// treats it as a temporary one.
+    /// A staged file that another process opens before it has its name, as a scanner does, is waited for.
     #[cfg(windows)]
     #[test]
-    fn a_published_file_is_no_longer_temporary() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::MetadataExt;
+    fn a_new_file_held_for_a_moment_is_published() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
 
-        /// `FILE_ATTRIBUTE_TEMPORARY`.
-        const TEMPORARY: u32 = 0x100;
+        /// Read and write sharing: the holder lets others use the file and nobody rename it.
+        const SHARE_READ_WRITE: u32 = 3;
 
         let folder = tempfile::tempdir()?;
-        let (plain, published) = (folder.path().join("plain"), folder.path().join("published"));
-        fs::write(&plain, "plain")?;
+        let output = folder.path().join("packet");
         let staged = tempfile::NamedTempFile::new_in(folder.path())?;
-        assert_ne!(fs::metadata(staged.path())?.file_attributes() & TEMPORARY, 0);
-        let modified = fs::metadata(staged.path())?.modified()?;
-        publish_staged(staged, &published)?;
-        let status = fs::metadata(&published)?;
-        assert_eq!(status.file_attributes(), fs::metadata(&plain)?.file_attributes());
-        assert_eq!(status.modified()?, modified);
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(staged.path())?;
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        publish_new(staged, &output)?;
+        holder.join().map_err(|_| "the holder failed")?;
+        assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        assert!(output.is_file());
         Ok(())
     }
 

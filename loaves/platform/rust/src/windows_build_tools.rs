@@ -61,24 +61,23 @@ pub(super) fn versions() -> io::Result<(String, String)> {
 
 /// The installed versions of Visual Studio, from the installer's query interface or else from `vswhere.exe`.
 fn installed() -> Vec<Instance> {
-    setup_query::instances().unwrap_or_else(|| {
-        let answer = std::env::var_os("ProgramFiles(x86)")
-            .or_else(|| std::env::var_os("ProgramFiles"))
-            .map(|programs| Path::new(&programs).join(r"Microsoft Visual Studio\Installer\vswhere.exe"))
-            .filter(|program| program.is_file())
-            .and_then(|program| {
-                std::process::Command::new(program)
-                    .args(["-latest", "-products", "*", "-requires", vswhere_component()])
-                    .args(["-format", "text", "-nologo"])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .ok()
-            });
-        answer
-            .and_then(|answer| vswhere_instance(&String::from_utf8_lossy(&answer.stdout)))
-            .into_iter()
-            .collect()
-    })
+    setup_query::instances().unwrap_or_else(|| ask_vswhere().into_iter().collect())
+}
+
+/// The newest installed Visual Studio with build tools, from `vswhere.exe` where that is installed. No window opens.
+fn ask_vswhere() -> Option<Instance> {
+    let programs = std::env::var_os("ProgramFiles(x86)").or_else(|| std::env::var_os("ProgramFiles"))?;
+    let program = Path::new(&programs).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    if !program.is_file() {
+        return None;
+    }
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["-latest", "-products", "*", "-requires", vswhere_component()])
+        .args(["-format", "text", "-nologo"])
+        .stdin(std::process::Stdio::null());
+    let answer = crate::without_window(&mut command).output().ok()?;
+    vswhere_instance(&String::from_utf8_lossy(&answer.stdout))
 }
 
 /// The part of Visual Studio that holds the build tools for this processor.

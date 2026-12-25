@@ -264,6 +264,7 @@ pub fn set_nofile(_soft: u64, _hard: u64) -> io::Result<()> {
 /// Wait until one of the sockets `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms`
 /// passes; a negative timeout waits without bound. Whether one did. A negative descriptor is ignored, as a closed
 /// connection's is. Nothing is read or consumed. The descriptors are socket handles: `WSAPoll` waits on nothing else.
+/// A connection that this process itself shuts down does not end the wait, as it ends that of `wait_socket`.
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     start_winsock()?;
     // `WSAPoll` reports an ignored entry as an invalid one, so closed descriptors are left out.

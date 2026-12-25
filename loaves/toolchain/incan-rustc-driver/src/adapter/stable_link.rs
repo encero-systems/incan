@@ -8,7 +8,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "completed_objects.rs"]
 mod completed_objects;
@@ -16,6 +15,8 @@ mod completed_objects;
 mod file_stamps;
 #[path = "issued_note.rs"]
 pub(crate) mod issued_note;
+#[path = "whole_file.rs"]
+pub(crate) mod whole_file;
 #[cfg(windows)]
 #[path = "windows_link_command.rs"]
 mod windows_link_command;
@@ -47,7 +48,6 @@ struct CompletedLink {
     linked: Vec<LinkedObject>,
 }
 
-static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 /// The system's `ld` launcher, which finds the selected toolchain's linker on every start.
 const LAUNCHER: &str = "/usr/bin/ld";
 
@@ -474,8 +474,7 @@ fn stable_input_from(store: &Path, admitted: Option<&Path>, source: &Path, suffi
         None
     };
 
-    let number = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(".{}.{}.{number}.tmp", source.digest, std::process::id()));
+    let temporary = whole_file::draw_name(&directory, &format!(".{}.", source.digest))?;
     let copied = copy_object(&mut source, &temporary).and_then(|()| {
         if damaged {
             replace_read_only(&temporary, &target)?;
@@ -853,14 +852,7 @@ fn record_identity(record: &Path, text: &str) {
     let Some(directory) = record.parent() else {
         return;
     };
-    if fs::create_dir_all(directory).is_err() {
-        return;
-    }
-    let number = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(".{}.{number}.tmp", std::process::id()));
-    if fs::write(&temporary, text).is_err() || fs::rename(&temporary, record).is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
+    let _ = fs::create_dir_all(directory).and_then(|()| whole_file::publish(record, [text.into()]));
 }
 
 /// Hash one link input, as an invocation span a test can count: the linker's every read of an input's bytes.
@@ -1055,6 +1047,21 @@ pub(super) mod tests {
             linker(&link_naming(&root.join("MacOSX.sdk")), false),
             Path::new(LAUNCHER)
         );
+        fs::remove_dir_all(root)
+    }
+
+    /// A link publishes its input although stopped links with the same process id left their temporary files.
+    #[test]
+    fn a_leftover_temporary_file_stops_no_link() -> io::Result<()> {
+        let root = scratch("leftover")?;
+        let (store, object) = (root.join("store"), root.join("unit.o"));
+        fs::write(&object, b"object bytes")?;
+        let digest = super::file_digest(&object)?;
+        let shard = store.join("link-inputs/sha256").join(&digest[..2]);
+        fs::create_dir_all(&shard)?;
+        let left = format!(".{digest}.{}", std::process::id());
+        (0..256).try_for_each(|number| fs::write(shard.join(format!("{left}.{number}.tmp")), ""))?;
+        assert_eq!(fs::read(stable_input(&store, &object, "o")?)?, b"object bytes");
         fs::remove_dir_all(root)
     }
 

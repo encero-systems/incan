@@ -80,7 +80,7 @@ impl<P: Serialize, A: Serialize> PositionedNativeHandoff<P, A> {
         postcard::to_io(self, &mut writer)?;
         writer.flush()?;
         let (size, digest) = writer.finish();
-        file.persist_noclobber(path)?;
+        crate::adapter::publish_new(file, path)?;
         if observes_packet() {
             self.record_packet("writer", path, size, digest);
         }
@@ -354,7 +354,7 @@ pub(super) fn publish_detached_staging(
             "checked_stage": stage,
         }),
     )?;
-    issuer.persist_noclobber(packet.with_extension("rustc-checked-stage"))?;
+    crate::adapter::publish_new(issuer, &packet.with_extension("rustc-checked-stage"))?;
     Ok(())
 }
 

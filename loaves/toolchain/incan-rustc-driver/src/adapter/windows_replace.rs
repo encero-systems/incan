@@ -9,7 +9,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use crate::adapter::file_replacement::while_held;
+use super::whole_file::while_held;
 
 /// `DELETE`, the right to rename or remove the opened file.
 const DELETE: u32 = 0x0001_0000;
