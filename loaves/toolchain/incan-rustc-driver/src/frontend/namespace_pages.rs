@@ -1026,6 +1026,8 @@ fn admit_namespace(
         )?,
         interface: checked,
         package_roots: super::namespace_admission::checked_package_roots(record.package_roots)?,
+        package_paths: super::namespace_admission::checked_package_paths(&record.package_paths)?,
+        resolved_rows: Default::default(),
         lowering_inputs: lowering_inputs.into(),
         planning: None,
     });

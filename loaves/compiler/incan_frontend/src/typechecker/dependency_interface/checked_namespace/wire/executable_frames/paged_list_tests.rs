@@ -222,6 +222,7 @@ fn a_module_past_one_stored_write_stores_and_reads_back() -> Result<(), Box<dyn 
     let demands = Arc::new(AtomicUsize::new(0));
     let view = internal_models_native::checker_records::decode_owned_namespace_view(
         &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],
             body_ir: roster.directory.clone(),

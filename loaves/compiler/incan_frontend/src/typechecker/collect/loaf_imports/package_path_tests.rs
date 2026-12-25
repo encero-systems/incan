@@ -276,3 +276,73 @@ fn an_absent_and_an_ambiguous_package_are_two_answers() -> TestResult {
     assert!(!package_interfaces_current(&placed, &resolved));
     Ok(())
 }
+
+/// A namespace's roots, stored as rows of its table with paths written by a path book after the consumer's checker is
+/// gone, read back after an edit moved every declaration as the identities the library declares now. The book writes
+/// the paths the checker's own writer writes. A table whose path names nothing now, or whose library two indexed
+/// Loaves both are, refuses the namespace, so its module is checked again.
+#[test]
+fn stored_namespace_roots_resolve_to_where_the_library_declares_them_now() -> TestResult {
+    use crate::checker_records::resolve_namespace_rows;
+    use crate::package_paths::{PackagePathBook, PackageRows, stored_identity};
+    use incan_semantics_core::stable_identity::package_path::PackageDeclarationPath;
+    let root = tempfile::tempdir()?;
+    let placed = library(&root.path().join("placed"), PLACED)?;
+    let moved = library(&root.path().join("moved"), MOVED)?;
+    let changed = library(&root.path().join("changed"), CHANGED)?;
+    let before = consumer(&placed, CONSUMER)?;
+    let recorded = reached(&before, &placed)?;
+    let writer = before.package_path_writer();
+    let mut book = PackagePathBook::new(Arc::clone(&placed));
+    writer.record(&mut book, &recorded);
+    drop(writer);
+    drop(before);
+    let mut rows = PackageRows::default();
+    let stored = rows.write(|| recorded.iter().map(stored_identity).collect::<Vec<_>>())?;
+    let paths = rows.paths(|identity| book.path(identity))?;
+    let writer = consumer(&placed, CONSUMER)?;
+    let own = recorded
+        .iter()
+        .map(|identity| writer.package_path_writer().path(identity))
+        .collect::<Result<Vec<PackageDeclarationPath>, _>>()?;
+    assert_eq!(paths, own);
+    assert!(
+        stored
+            .iter()
+            .all(|identity| identity.declaration_span.expansion.is_some())
+    );
+    // A reader of the stored roots that keys on their libraries alone, as Oven's provider bindings do, reads one set.
+    let libraries = |roots: &[CanonicalSymbolId]| -> TestResult<Vec<String>> {
+        let mut found = Vec::new();
+        for root in roots {
+            let encoded = incan_semantics_core::encode_checked_declaration_identity(root);
+            let decoded =
+                incan_semantics_core::decode_checked_declaration_identity(&encoded)?.ok_or("not an identity")?;
+            if let SymbolOrigin::Package { library, .. } = decoded.origin {
+                found.push(library);
+            }
+        }
+        Ok(found)
+    };
+    assert_eq!(libraries(&stored)?, libraries(&recorded)?);
+    let now = reached(&consumer(&moved, CONSUMER)?, &moved)?;
+    let resolved = resolve_namespace_rows(&paths, &stored, &moved)?;
+    assert_eq!(resolved.package_roots.as_ref(), now.as_slice());
+    assert_ne!(now, recorded);
+    // `lookup` gained a parameter: its path names no declaration now. With the library indexed twice, every path names
+    // two declarations.
+    assert_eq!(
+        resolve_namespace_rows(&paths[..1], &stored[..1], &changed).err(),
+        Some(PackagePathRefusal::Absent)
+    );
+    let directory = root.path().join("moved").join("kit");
+    let twice = Arc::new(LoafIndex::new([
+        LoafIndex::dependency("kit", "kit", &directory)?,
+        LoafIndex::dependency("kit_copy", "kit", &directory)?,
+    ])?);
+    assert!(matches!(
+        resolve_namespace_rows(&paths, &stored, &twice).err(),
+        Some(PackagePathRefusal::LoafAmbiguous { .. })
+    ));
+    Ok(())
+}

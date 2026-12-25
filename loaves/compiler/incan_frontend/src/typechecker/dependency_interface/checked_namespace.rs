@@ -27,6 +27,7 @@ use declarations::{
 };
 use member_identities::NamespaceMemberIdentities;
 pub use wire::executable_frames;
+pub use wire::package_rows::{PackageRows, ResolvedRows, current_identity, stored_identity};
 pub use wire::{
     CheckedNamespaceError, NamespaceCell, NamespaceCrumb, executable_body_value, executable_module_value,
     executable_scope_value, restore_executable_body_value, restore_executable_module_value,
@@ -916,6 +917,9 @@ mod overloads;
 
 #[cfg(test)]
 mod package_row_tests;
+
+#[cfg(test)]
+mod seal_routes;
 
 #[cfg(test)]
 mod tests {

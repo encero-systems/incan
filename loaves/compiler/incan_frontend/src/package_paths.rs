@@ -6,6 +6,7 @@ mod member_signatures;
 mod resolve;
 mod write;
 
+pub use crate::typechecker::{PackageRows, ResolvedRows, current_identity, stored_identity};
 pub use interfaces::{PackageInterface, PackageInterfaces, package_interfaces, package_interfaces_current};
 pub use resolve::PackagePathRefusal;
-pub use write::PackagePathWriter;
+pub use write::{PackagePathBook, PackagePathWriter};

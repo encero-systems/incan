@@ -123,7 +123,7 @@ impl CompilationAnalysis {
     ) -> impl Iterator<Item = &str> {
         self.lowering_namespaces
             .iter()
-            .filter(move |header| header.package_roots.contains(identity))
+            .filter(move |header| header.current_package_roots().contains(identity))
             .map(|header| header.source.as_str())
     }
 
@@ -662,7 +662,7 @@ impl CompilationSession {
                     module.file_path.clone(),
                     NamespaceBody::selected(header.source.clone(), header.planning.clone()),
                 );
-                namespace_package_roots.extend(header.package_roots.iter().cloned());
+                namespace_package_roots.extend(header.current_package_roots().iter().cloned());
                 lowering_namespace_positions.insert(header.source.clone(), lowering_namespaces.len());
                 lowering_namespaces.push(header);
             } else if let Some(body) = namespace_body {
