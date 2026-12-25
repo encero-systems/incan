@@ -50,17 +50,21 @@ pub(crate) fn publish_staged(staged: tempfile::NamedTempFile, destination: &Path
     Ok(())
 }
 
-/// Give the staged `file` the attributes of any new file. A staged file is made with the temporary attribute, for which
-/// Windows puts off writing the contents to the disk and which programs that copy folders may leave out.
+/// Give the staged `file` the attributes of any new file, and leave it read-only where its writer made it so. A staged
+/// file is made with the temporary attribute, for which Windows puts off writing the contents to the disk and which
+/// programs that copy folders may leave out.
 #[cfg(windows)]
 fn mark_lasting(file: &std::fs::File) -> io::Result<()> {
     use std::ffi::c_void;
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
 
     /// `FileBasicInfo`, the times and attributes of a file.
     const FILE_BASIC_INFO: i32 = 0;
     /// `FILE_ATTRIBUTE_ARCHIVE`, the one attribute that Windows gives a new file.
     const ARCHIVE: u32 = 0x20;
+    /// `FILE_ATTRIBUTE_READONLY`: programs may not write the file.
+    const READ_ONLY: u32 = 0x1;
 
     /// `FILE_BASIC_INFO`: four times, where 0 leaves one as it is, and the attributes.
     #[repr(C)]
@@ -77,7 +81,7 @@ fn mark_lasting(file: &std::fs::File) -> io::Result<()> {
 
     let information = BasicInfo {
         times: [0; 4],
-        attributes: ARCHIVE,
+        attributes: ARCHIVE | (file.metadata()?.file_attributes() & READ_ONLY),
     };
     let bytes = u32::try_from(size_of::<BasicInfo>()).map_err(io::Error::other)?;
     // SAFETY: the handle is open for the whole call, and the record is initialized for the length given.
