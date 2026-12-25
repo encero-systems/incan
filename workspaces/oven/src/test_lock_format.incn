@@ -575,7 +575,7 @@ def verify_installed_standard_registry_lock() -> Result[None, str]:
     write(project.joinpath("loaf.toml"), manifest + script + dependency)?
     binary = get_or("OVEN_ENGINE_BINARY", home()?.joinpath("bin/incan").0)
     description = standard_source_command(binary, root, ["describe-unit", source.0, "--profile", "release"])?
-    externs = read_unit_document_text(description.strip())?.externs
+    externs = read_unit_document_text(description)?.externs
     bound = [item.path for item in externs if item.name == alias]
     assert bound == [artifact], f"installed registry artifact {artifact}, selected {bound}"
 

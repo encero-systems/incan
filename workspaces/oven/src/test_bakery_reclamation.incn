@@ -204,7 +204,7 @@ def observed_start() -> Option[Clock]:
     return begin_span(true)
 
 
-def observed_finish(operation: Operation, _key: str, _clock: Option[Clock], _bytes: int) -> None:
+def observed_finish(operation: Operation, _key: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count one finished store operation by kind."""
     store_work[operation.value()] = store_work.get(operation.value(), 0) + 1
 

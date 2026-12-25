@@ -1,0 +1,78 @@
+"""The temporary folders that test processes and test runners leave behind when they end without removing them."""
+
+from rust::std::fs import symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import ProcessWatch
+
+# A test process keeps its fixtures' folders in `incan-test-<pid>`; a runner's scratch is `incan-test-<pid>-<random>`.
+const FOLDER_PREFIX: str = "incan-test-"
+const DIGITS: str = "0123456789"
+const HEX_DIGITS: str = "0123456789abcdef"
+# The runner scratch's random part: sixteen bytes as lowercase hexadecimal text.
+const RANDOM_LENGTH: int = 32
+# More digits than any process id has.
+const PID_DIGITS: int = 10
+
+
+pub def remove_ended_test_folders(scratch: Path) -> Result[int, str]:
+    """
+    Remove each folder beside `scratch`, the run's own scratch in the temporary folder, that a test process or a test
+    runner named after its process id when that process no longer exists: a process that was killed or died never ran
+    the exit step that removes its own folder. A folder whose process is alive, one the scratch's owner does not own,
+    and a link are left as they are, and so is a folder that cannot be removed whole, such as one a test made
+    read-only: it is not the run's to repair, and the run goes on. Returns how many folders were removed.
+
+    It reads the temporary folder's entries once and probes the process of each folder named in that form.
+    """
+    owner = symlink_metadata(scratch.0).map((found) => found.uid()).map_err((error) => f"{scratch.0}: {error}")?
+    temporary = scratch.parent()
+    mut removed = 0
+    for entry in io_result(temporary.iterdir())?:
+        match folder_process(entry.name()):
+            None => continue
+            Some(pid) =>
+                found = match symlink_metadata(entry.0):
+                    Ok(metadata) => metadata
+                    Err(_) => continue
+                if found.file_type().is_symlink() or not found.is_dir() or found.uid() != owner:
+                    continue
+                if ProcessWatch.observe(pid, "test process")? is not None:
+                    continue
+                if entry.remove_tree().is_ok():
+                    removed += 1
+    return Ok(removed)
+
+
+pub def folder_process(name: str) -> Option[int]:
+    """The process id a folder named `incan-test-<pid>` or `incan-test-<pid>-<random>` names; none for another name."""
+    if not name.startswith(FOLDER_PREFIX):
+        return None
+    parts = name[len(FOLDER_PREFIX):].split("-")
+    if len(parts) > 2 or len(parts[0]) == 0 or len(parts[0]) > PID_DIGITS:
+        return None
+    if len(parts) == 2 and not spelled_in(parts[1], HEX_DIGITS, RANDOM_LENGTH):
+        return None
+    mut pid = 0
+    for character in parts[0]:
+        mut digit = -1
+        for index in range(len(DIGITS)):
+            if DIGITS[index] == character:
+                digit = index
+        if digit < 0:
+            return None
+        pid = pid * 10 + digit
+    if pid == 0:
+        return None
+    return Some(pid)
+
+
+def spelled_in(text: str, alphabet: str, length: int) -> bool:
+    """Whether `text` has exactly `length` characters, each one of `alphabet`."""
+    if len(text) != length:
+        return false
+    for character in text:
+        if character not in alphabet:
+            return false
+    return true

@@ -57,6 +57,8 @@ const SDK_LINK_REPORT: str = "sdk-link-dependencies"
 const SDK_COMPILE_REPORT: str = "sdk-compile-dependencies"
 const LEGACY_TRACE: str = "OVEN_TRACE"
 const LEGACY_TRACE_FILE: str = "native-worker.oven-trace"
+# A native compiler's exchange in a Bakery's staging is named `<owner>.native-compiler-<suffix>`.
+pub const EXCHANGE_MARK: str = "native-compiler-"
 
 
 model Handoff:
@@ -734,12 +736,12 @@ def start_exchange(parent: Path) -> Result[tuple[TemporaryDirectory, Option[File
     """Lock the Bakery claim named by the exchange before its directory becomes visible to collection."""
     store = bakery()?
     if parent.0 != staging_root(store).0:
-        return Ok((io_result(TemporaryDirectory.try_new_with(".native-compiler-", "", Some(parent)))?, None))
+        return Ok((io_result(TemporaryDirectory.try_new_with(f".{EXCHANGE_MARK}", "", Some(parent)))?, None))
     identity = hexlify(sha256.digest(session_id()?))
     owner = claim_file(store, identity)
     make_directory(owner.parent())?
     guard = io_result(owner.lock_exclusive())?
-    temporary = io_result(TemporaryDirectory.try_new_with(f"{identity}.native-compiler-", "", Some(parent)))?
+    temporary = io_result(TemporaryDirectory.try_new_with(f"{identity}.{EXCHANGE_MARK}", "", Some(parent)))?
     return Ok((temporary, Some(guard)))
 
 
