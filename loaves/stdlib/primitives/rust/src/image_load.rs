@@ -117,3 +117,106 @@ pub fn main_executable_load_bias() -> Option<usize> {
     let result = unsafe { dl_iterate_phdr(first, (&raw mut bias).cast()) };
     (result == 1).then_some(bias)
 }
+
+/// The address where Windows mapped the main executable, also when the caller is in a DLL. A section of the running
+/// program starts at this address plus the section's own relative address from its header. The slide from the address
+/// the linker chose is not needed for that, and cannot be read here: the loader writes the actual address into the
+/// mapped header. `None` only when Windows reports no main module.
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub fn main_executable_base() -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Read the base address of a loaded module; a null name selects the program's executable.
+        fn GetModuleHandleW(name: *const u16) -> *const u8;
+    }
+    // SAFETY: a null name is the documented request for the program's own executable, which is never unloaded.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) }.addr();
+    (base != 0).then_some(base)
+}
+
+/// The main executable's mapped headers: the DOS and PE headers and the section table. `None` when the image does not
+/// start with a 64-bit PE header.
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub fn main_executable_headers() -> Option<&'static [u8]> {
+    /// The DOS header, whose last field gives the offset of the PE header.
+    const DOS_HEADER_BYTES: usize = 64;
+    /// The PE signature, the file header and the optional header up to and including `SizeOfHeaders`.
+    const PE_HEADER_BYTES: usize = 24 + 64;
+    /// The smallest page, all of which is mapped at the image's start.
+    const PAGE_BYTES: usize = 4096;
+    let base = main_executable_base()? as *const u8;
+    // SAFETY: Windows maps the headers of the main executable at its base for the life of the process, one page at
+    // least.
+    let page = unsafe { std::slice::from_raw_parts(base, PAGE_BYTES) };
+    let field = |offset: usize| {
+        Some(u32::from_le_bytes(
+            page.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    if page.get(..2)? != b"MZ" {
+        return None;
+    }
+    let start = usize::try_from(field(DOS_HEADER_BYTES - 4)?).ok()?;
+    let header = page.get(start..start.checked_add(PE_HEADER_BYTES)?)?;
+    if header.get(..4)? != b"PE\0\0" || header.get(24..26)? != [0x0b, 0x02] {
+        return None;
+    }
+    let size = usize::try_from(field(start + 24 + 60)?).ok()?;
+    // SAFETY: the loader accepted this image, so its `SizeOfHeaders` bytes are mapped at the base for the life of the
+    // process.
+    Some(unsafe { std::slice::from_raw_parts(base, size) })
+}
+
+/// The current path of the running program's file. Windows lets a running program be renamed or moved, and
+/// `std::env::current_exe` keeps the path it started from, where another program may be by now; this asks for the name
+/// the file has at the call.
+#[cfg(windows)]
+pub fn main_executable_path() -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+
+    /// The most UTF-16 units a Windows path takes.
+    const PATH_UNITS: u32 = 32_768;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// The handle by which a process names itself; it needs no closing.
+        fn GetCurrentProcess() -> *mut c_void;
+        /// Write the path of a process's program and replace `size` by its length without the ending zero.
+        fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    }
+    let mut size = PATH_UNITS;
+    let mut name = vec![0_u16; PATH_UNITS as usize];
+    // SAFETY: the buffer is writable for `size` units, and the call writes no more than that.
+    if unsafe { QueryFullProcessImageNameW(GetCurrentProcess(), 0, name.as_mut_ptr(), &raw mut size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    name.truncate(size as usize);
+    Ok(std::ffi::OsString::from_wide(&name).into())
+}
+
+#[cfg(all(test, windows, target_pointer_width = "64"))]
+mod tests {
+    use super::{main_executable_base, main_executable_headers};
+
+    /// The section named `.text` in the mapped headers holds the address of a function of this program.
+    #[test]
+    fn a_section_starts_at_the_base_plus_its_relative_address() -> Result<(), &'static str> {
+        let base = main_executable_base().ok_or("no base")?;
+        let headers = main_executable_headers().ok_or("no headers")?;
+        let name = headers
+            .windows(8)
+            .position(|name| name == b".text\0\0\0")
+            .ok_or("no .text section")?;
+        let field = |at: usize| {
+            let bytes = headers
+                .get(name + at..name + at + 4)
+                .and_then(|bytes| bytes.try_into().ok());
+            bytes.map(u32::from_le_bytes).ok_or("short section header")
+        };
+        let size = usize::try_from(field(8)?).map_err(|_| "size")?;
+        let start = base + usize::try_from(field(12)?).map_err(|_| "address")?;
+        let function = main_executable_base as fn() -> Option<usize> as usize;
+        assert!((start..start + size).contains(&function));
+        Ok(())
+    }
+}

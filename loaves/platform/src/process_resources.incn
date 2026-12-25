@@ -1,13 +1,11 @@
 """Sample the live process trees a build coordinator currently needs."""
 
 from rust::std::env::consts import OS
-from rust::std::fs import read_dir, read_to_string
-from rust::std::path import Path as RustPath
-from rust::incan_platform_clock import darwin_child_pids, darwin_process_usage, linux_cpu_time
+from rust::incan_platform_clock import darwin_child_pids, darwin_process_usage
+from processes import ProcessRecord, process_records
 
 
 const TREE_PROCESS_LIMIT: int = 4096
-const KIB: int = 1024
 
 
 pub model TreeUsage:
@@ -28,11 +26,12 @@ pub model TreeSample:
 
 
 model ProcessStatus:
-    """The live process fields Linux supplies together in one status row."""
+    """The fields of one process that the Platform's walk of the process list read together."""
 
     parent: int = 0
     footprint: int = 0
     peak: int = 0
+    cpu: int = 0
 
 
 model ProcessReading:
@@ -51,6 +50,8 @@ class Observation:
     children: dict[int, list[int]] = {}
     child_failures: dict[int, str] = {}
     readings: dict[int, Result[ProcessReading, str]] = {}
+    # True once one walk of every process gave the rows: on Linux and Windows, or in a test of a recorded walk.
+    recorded: bool = false
 
     @staticmethod
     pub def sample(roots: list[int]) -> TreeSample:
@@ -58,53 +59,68 @@ class Observation:
         if len(roots) == 0:
             return TreeSample(trees=[])
         mut observation = Observation()
-        if OS == "linux":
-            if let Err(reason) = observation.capture_linux():
-                return TreeSample(trees=[Err(reason) for root in roots])
+        if OS == "linux" or OS == "windows":
+            match process_records():
+                Ok(records) => observation.record_walk(records)
+                Err(reason) => return TreeSample(trees=[Err(reason) for root in roots])
+        return observation.trees(roots)
+
+    @staticmethod
+    pub def from_records(roots: list[int], records: list[ProcessRecord]) -> TreeSample:
+        """Sample the trees from one recorded walk of the process list."""
+        if len(roots) == 0:
+            return TreeSample(trees=[])
+        mut observation = Observation()
+        observation.record_walk(records)
+        return observation.trees(roots)
+
+    def trees(mut self, roots: list[int]) -> TreeSample:
+        """Return the readings of the captured or selected processes in the caller's root order."""
         mut trees: list[Result[TreeUsage, str]] = []
         for root in roots:
-            trees.append(observation.tree(root).map_err((error) => f"process tree of {root}: {error}"))
-        return TreeSample(trees=trees, status_rows=observation.status_rows, usage_reads=len(observation.readings))
+            trees.append(self.tree(root).map_err((error) => f"process tree of {root}: {error}"))
+        return TreeSample(trees=trees, status_rows=self.status_rows, usage_reads=len(self.readings))
 
-    def capture_linux(mut self) -> Result[None, str]:
-        """Read each readable Linux status row once and index the live edges by parent."""
-        directory = read_dir(RustPath.new("/proc")).map_err((error) => str(error))?
-        for child in directory:
-            if let Ok(entry) = child:
-                name = str(entry.file_name().to_string_lossy())
-                if not pid_name(name):
-                    continue
-                path = entry.path().join("status")
-                if let Ok(text) = read_to_string(path):
-                    self.status_rows += 1
-                    if let Some(fields) = linux_status(str(text)):
-                        pid = int(name)
-                        self.status[pid] = fields
-                        if fields.parent not in self.children:
-                            self.children[fields.parent] = []
-                        self.children[fields.parent].append(pid)
-        return Ok(None)
+    def record_walk(mut self, records: list[ProcessRecord]) -> None:
+        """
+        Keep each record whose footprints and processor time were read and index the live edges by parent. A process
+        whose readings are missing is still an edge of its tree, but it and what it started are not counted.
+        """
+        self.recorded = true
+        for record in records:
+            self.status_rows += 1
+            if record.parent not in self.children:
+                self.children[record.parent] = []
+            self.children[record.parent].append(record.pid)
+            if let Some(footprint) = record.footprint:
+                if let Some(peak) = record.peak:
+                    if let Some(cpu) = record.cpu_ns:
+                        self.status[record.pid] = ProcessStatus(
+                            parent=record.parent, footprint=footprint, peak=peak, cpu=cpu,
+                        )
 
     def reading(mut self, pid: int) -> Result[ProcessReading, str]:
         """Read the selected process once, sharing both its reading and its disappearance."""
         if let Some(prior) = self.readings.get(pid):
             return prior
-        result = match OS == "linux":
-            true => self.linux_reading(pid)
-            false => mac_reading(pid)
-        if OS == "macos" and result.is_ok():
+        # macOS reads only the selected processes, so a sample does not enumerate the host's whole table.
+        mut result: Result[ProcessReading, str] = Err(f"process {pid} has ended")
+        if self.recorded:
+            result = self.recorded_reading(pid)
+        else:
+            result = mac_reading(pid)
+        if OS == "macos" and not self.recorded and result.is_ok():
             match mac_children(pid):
                 Ok(children) => self.children[pid] = children
                 Err(reason) => self.child_failures[pid] = reason
         self.readings[pid] = result
         return result
 
-    def linux_reading(self, pid: int) -> Result[ProcessReading, str]:
-        """Combine captured Linux memory with the selected process's live scheduler clock."""
+    def recorded_reading(self, pid: int) -> Result[ProcessReading, str]:
+        """Give the selected process's record of the one recorded walk, processor time included."""
         if let Some(fields) = self.status.get(pid):
-            if let Some(cpu) = linux_cpu_time(pid):
-                return Ok(ProcessReading(footprint=fields.footprint, peak=fields.peak, cpu=int(cpu)))
-        return Err(f"process {pid} has ended")
+            return Ok(ProcessReading(footprint=fields.footprint, peak=fields.peak, cpu=fields.cpu))
+        return Err(f"process {pid} has ended or its readings cannot be read")
 
     def tree(mut self, root: int) -> Result[TreeUsage, str]:
         """Visit only this root and its live descendants, using the batch's shared readings."""
@@ -145,38 +161,9 @@ pub def process_tree_usages(roots: list[int]) -> TreeSample:
     return Observation.sample(roots)
 
 
-def linux_status(text: str) -> Option[ProcessStatus]:
-    """Extract the parent and memory of a live Linux process in one pass."""
-    mut fields = ProcessStatus(parent=-1)
-    for line in text.split("\n"):
-        if line.startswith("State:"):
-            state = line[6:].strip()
-            if state.startswith("Z") or state.startswith("X"):
-                return None
-        elif line.startswith("PPid:"):
-            fields.parent = int(line[5:].strip())
-        elif line.startswith("VmRSS:"):
-            fields.footprint = status_bytes(line[6:])
-        elif line.startswith("VmHWM:"):
-            fields.peak = status_bytes(line[6:])
-    if fields.parent < 0:
-        return None
-    return Some(fields)
-
-
-def status_bytes(field: str) -> int:
-    """Convert the leading KiB count from one kernel memory field."""
-    return int(field.strip().split(" ")[0]) * KIB
-
-
-def pid_name(name: str) -> bool:
-    """Distinguish a numeric Linux process directory from static proc entries."""
-    if len(name) == 0 or len(name) > 10:
-        return false
-    for character in name:
-        if character not in "0123456789":
-            return false
-    return true
+pub def recorded_process_usages(roots: list[int], records: list[ProcessRecord]) -> TreeSample:
+    """Sum the trees of `roots` from one recorded walk of the process list, as Linux and Windows sum a live walk."""
+    return Observation.from_records(roots, records)
 
 
 def mac_reading(pid: int) -> Result[ProcessReading, str]:

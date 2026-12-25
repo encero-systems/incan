@@ -4,7 +4,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
 from options import RelinkLocation
-from projection import prepare_bootstrap, prepare_seed_scripts
+from projection import platform_copy, prepare_bootstrap, prepare_seed_scripts
 from release_git import command_text
 
 
@@ -22,7 +22,7 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     ]:
         fixture_file(repo.joinpath(path), path)?
     for selected in [platform, newer]:
-        fixture_file(selected.joinpath("loaf.toml"), selected.0)?
+        fixture_file(selected.joinpath("loaf.toml"), f"# {selected.0}\n")?
     # The scripts keep their own copies of the shared seed search and the Rust pin, as the checkout does.
     fixture_file(repo.joinpath("scripts/relink_start/relink_seed_search.incn"), "shared search")?
     fixture_file(repo.joinpath("scripts/relink_seed_search.incn"), "shared search")?
@@ -68,7 +68,7 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     prepare_seed_scripts(repo, project, newer)?
     # The projection builds its own copy of the selected Platform, so no build writes into the installed sources.
     selected_platform = io_result(project.joinpath("loaves/platform").resolve())?
-    assert read(selected_platform.joinpath("loaf.toml"))? == newer.0
+    assert read(selected_platform.joinpath("loaf.toml"))? == f"# {newer.0}\n"
     assert not selected_platform.0.startswith(io_result(newer.resolve())?.0), selected_platform.0
     assert read(witness)? != edited
     assert read(target)? == "reusable unit"
@@ -128,6 +128,56 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     assert not platform.joinpath("target").exists(), "the Platform copy took the installation's build output"
     assert read(projected.joinpath("binding/src/lib.rs"))? == "live binding\n"
     assert read(projected.joinpath("new-binding/loaf.toml"))? == "# new binding\n"
+    return Ok(None)
+
+
+def test_platform_copy_carries_the_installed_path_dependencies() -> Result[None, str]:
+    """
+    The Platform's copy holds each installed Loaf its manifests reach by path, where the installed generation holds it,
+    so every relative edge resolves in the copy; a dependency the installation does not hold is refused by its name.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    generation = root.joinpath("toolchains/.generation-a")
+    fixture_file(generation.joinpath("platform/loaf.toml"),
+        '[dependencies]\nhelper = { path = "../loaves/helper" }\nlibc = { version = "0.2" }\n'
+        + 'primitives = { loaf = "std/primitives", path = "../stdlib/primitives" }\n')?
+    fixture_file(generation.joinpath("loaves/helper/loaf.toml"),
+        '[dependencies]\nauthority = { path = "../../kernel/authority" }\n')?
+    fixture_file(generation.joinpath("loaves/helper/target/stale"), "build output\n")?
+    fixture_file(generation.joinpath("kernel/authority/loaf.toml"), "# authority\n")?
+    fixture_file(generation.joinpath("stdlib/primitives/loaf.toml"),
+        '[dependencies]\nlang = { path = "../../kernel/lang" }\n')?
+    fixture_file(generation.joinpath("kernel/lang/loaf.toml"), "# lang\n")?
+    fixture_file(generation.joinpath("kernel/unrelated/loaf.toml"), "# unrelated\n")?
+    projection = root.joinpath("projection")
+    copy = platform_copy(projection, generation.joinpath("platform"))?
+    assert copy.0 == projection.joinpath("installed-platform/generation-a/platform").0, copy.0
+    copied = copy.parent()
+    assert read(copied.joinpath("kernel/authority/loaf.toml"))? == "# authority\n"
+    assert copied.joinpath("loaves/helper/loaf.toml").is_file()
+    assert not copied.joinpath("loaves/helper/target").exists(), "the copy took a dependency's build output"
+    assert not copied.joinpath("kernel/unrelated").exists(), "the copy took a Loaf no manifest reaches"
+    # The toolchain's standard Loaf stays the installation's, so it is read as the installed standard library.
+    standard = copied.joinpath("stdlib/primitives")
+    assert standard.is_symlink(), "the copy took a standard Loaf"
+    assert io_result(standard.resolve())?.0 == io_result(generation.joinpath("stdlib/primitives").resolve())?.0
+    assert not copied.joinpath("kernel/lang").exists(), "the copy took a standard Loaf's own dependency"
+
+    # A copy of the earlier shape, the Platform alone under the generation's name, is made again in this shape.
+    io_result(copied.remove_tree())?
+    fixture_file(copied.joinpath("loaf.toml"), "# platform alone\n")?
+    assert platform_copy(projection, generation.joinpath("platform"))?.0 == copy.0
+    assert copied.joinpath("kernel/authority/loaf.toml").is_file()
+    assert copied.joinpath("stdlib/primitives").is_symlink()
+
+    missing = root.joinpath("toolchains/.generation-b")
+    fixture_file(missing.joinpath("platform/loaf.toml"),
+        '[dependencies]\nprimitives = { path = "../stdlib/primitives" }\n')?
+    match platform_copy(projection, missing.joinpath("platform")):
+        Ok(path) => assert false, f"a copy without its dependency was made at {path.0}"
+        Err(error) => assert "`primitives`" in error, error
+    assert not projection.joinpath("installed-platform/generation-b").exists()
     return Ok(None)
 
 
