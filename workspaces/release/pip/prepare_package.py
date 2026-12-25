@@ -24,7 +24,9 @@ def pep440_version(version: str) -> str:
 
 
 def replace_line(path: Path, pattern: str, replacement: str) -> None:
-    path.write_text(re.sub(pattern, replacement, path.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
+    text = re.sub(pattern, replacement, path.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    with path.open("w", encoding="utf-8", newline="\n") as output:
+        output.write(text)
 
 
 def prepare_package(dist_dir: Path, skip_build: bool = False) -> None:

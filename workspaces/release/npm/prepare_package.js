@@ -71,8 +71,17 @@ packageJson.version = version;
 delete packageJson.scripts;
 fs.writeFileSync(packageJsonPath, `${JSON.stringify(packageJson, null, 2)}\n`);
 
+// npm's own program beside this Node: `npm` on PATH is a command script on Windows, which Node starts only through a
+// shell.
+function npmProgram() {
+  const prefix = path.dirname(process.execPath);
+  const modules =
+    process.platform === "win32" ? path.join(prefix, "node_modules") : path.join(prefix, "..", "lib", "node_modules");
+  return path.join(modules, "npm", "bin", "npm-cli.js");
+}
+
 if (!skipPack) {
-  childProcess.execFileSync("npm", ["pack", stageDir, "--pack-destination", distDir], {
+  childProcess.execFileSync(process.execPath, [npmProgram(), "pack", stageDir, "--pack-destination", distDir], {
     stdio: "inherit",
   });
 }

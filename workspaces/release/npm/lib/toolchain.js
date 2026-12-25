@@ -7,7 +7,16 @@ const root = path.resolve(__dirname, "..");
 
 const installer = path.join(root, "vendor", "install-incan.sh");
 
+// The bundled installer is a bash program. Windows has no bash of its own, and where WSL is installed `bash` starts
+// it, which would install the Linux toolchain inside WSL. Windows installs with the release's install.ps1.
+const WINDOWS_REFUSAL =
+  "this package installs the toolchain on macOS and Linux; on Windows, run the release's installer with " +
+  "powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1, or install this package inside WSL";
+
 function runInstaller(args) {
+  if (process.platform === "win32") {
+    throw new Error(WINDOWS_REFUSAL);
+  }
   const env = {
     ...process.env,
     INCAN_HOME: process.env.INCAN_NPM_TOOLCHAIN_HOME || path.join(root, ".incan", "home"),
