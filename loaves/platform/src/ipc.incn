@@ -26,12 +26,15 @@ from rust::incan_platform_clock import (
     inherited_stream,
     is_socket as host_is_socket,
     listener_descriptor,
+    make_own_folder as host_make_own_folder,
     only_owner_reaches as host_only_owner_reaches,
+    own_folder as host_own_folder,
     own_owner,
     path_owner,
     peer_owner,
     peer_pid,
     read_socket,
+    require_own_folder as host_require_own_folder,
     restrict_to_owner as host_restrict_to_owner,
     short_endpoint_folder as host_short_endpoint_folder,
     stream_as_stdio,
@@ -707,6 +710,28 @@ pub def owner_of_path(path: str) -> Result[Owner, str]:
 pub def process_owner() -> Result[Owner, str]:
     """The user this process runs as, read as a peer's owner is; on Windows the account even when elevated."""
     return own_owner().map((owner) => Owner(owner)).map_err((error) => f"cannot read the user of this process: {error}")
+
+
+pub def require_own_folder(folder: str, role: str) -> Result[None, str]:
+    """
+    Refuse `folder` unless the user this process runs as owns it or it does not exist yet, with the cause and the
+    remedy. `role` names it to the developer: `home`, `bakery`, `store`, or any other folder in them. A home, a bakery
+    and every folder in them are used by the user who owns them.
+    """
+    return host_require_own_folder(folder, role)
+
+
+pub def make_own_folder(folder: str) -> Result[None, str]:
+    """
+    Create `folder` and its missing parents as the own folders of the user this process runs as: on Windows, each
+    folder an elevated process creates is taken over by its account, so `require_own_folder` admits what Oven made.
+    """
+    return host_make_own_folder(folder).map_err((error) => f"cannot create {folder}: {error}")
+
+
+pub def own_folder(folder: str, role: str, running: Owner) -> Result[None, str]:
+    """`require_own_folder` for the user `running`: a test names a user that owns none of its folders."""
+    return host_own_folder(folder, role, running.0)
 
 
 pub def restrict_to_owner(path: str) -> Result[None, str]:

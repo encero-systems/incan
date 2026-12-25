@@ -482,7 +482,7 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             &[
                 "incan_native_runtime::frozen_set_length_ref",
                 "incan_native_runtime::frozen_set_item",
-                "incan_native_runtime::insert_set",
+                "incan_native_runtime::add_set",
             ],
         )?;
     }

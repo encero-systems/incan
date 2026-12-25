@@ -310,6 +310,7 @@ impl AuthorityRestrictions {
 #[cfg(test)]
 mod tests {
     use super::{ScopeMatch, Values};
+    #[cfg(windows)]
     use std::path::Path;
 
     /// A grant holds its folder and what lies below it by the exact names: neither a sibling whose name starts with the

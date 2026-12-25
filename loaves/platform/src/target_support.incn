@@ -1,0 +1,242 @@
+"""
+The typed record of one installed target support component (RFC 163, "Target support" and "Linking and platform
+files"): who makes the target's final link, with which designated linker, against which platform requirement, and
+which pinned Rust components the support's libraries come from.
+
+The record is one Crumb row, `target-support.crumb`, in the support component's directory beside its description. A
+program writes it when it assembles the support; nothing writes it by hand. Oven reads it once per decision that needs
+it: `cross_link()` asks only `final_link`, so the list of target triples that link elsewhere never lives in Oven.
+"""
+
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from loaf.error_text import store_result
+from loaf.store.record_rows import StoreRow
+
+# The record's file name inside a target support component.
+pub const SUPPORT_RECORD: str = "target-support.crumb"
+const SUPPORT_SHAPE: str = "incan.target-support/1"
+const SUPPORT_SELECTOR: bytes = b"tgtsup\x00"
+const COMPONENT_SHAPE: str = "incan.target-support-component/1"
+const COMPONENT_SELECTOR: bytes = b"tgtcmp\x00"
+const HEX_DIGITS: str = "0123456789abcdef"
+
+
+pub enum FinalLink(str):
+    """Where the final link of a program, dynamic library or procedural macro for the target runs."""
+
+    # On this build host, against the platform files the support names (a Linux GNU target).
+    Here = "here"
+    # On a host of the target itself, from the link plan this host records (a Windows target).
+    TargetHost = "target-host"
+
+
+pub enum CRuntime(str):
+    """How a program for the target links the C runtime: one choice per target, read from its support record."""
+
+    # Through the runtime's dynamic library, which the target host's system must then provide.
+    Dynamic = "dynamic"
+    # Statically, so a program starts on a host without the runtime's dynamic library.
+    Static = "static"
+
+
+pub model SupportComponent:
+    """One pinned Rust distribution component the support's libraries come from, by its archive's digest."""
+
+    # The component's name in the release's channel manifest, such as `rust-std` or `rustc-dev`.
+    pub name: str
+    # The sha256 of the component's `.tar.xz` archive: the manifest's `xz_hash`.
+    pub archive_sha256: str
+
+
+pub model TargetSupportRecord:
+    """
+    The support facts of one target, read by both halves of a link that runs on the target host.
+
+    The build host reads `final_link` to choose the link route. A host of the target that links a recorded plan
+    checks these fields before it links, in this order:
+    1. `target` is its own platform, and `release` and `rust_commit` match its installed toolchain;
+    2. `linker_sha256` is the digest of the linker it holds under the name `linker`; a plan whose linker digest
+       differs is refused;
+    3. its installed platform SDK and build tools are at least `minimum_sdk` and `minimum_build_tools`, the lowest
+       versions tested, else it refuses, names that minimum and says it is the lowest tested;
+    4. every system library a plan names is a bare name listed in `system_libraries`, and the plan's C runtime
+       libraries are those `c_runtime` selects;
+    5. every runtime library a plan places beside its output comes from one of `components`, by that archive's digest.
+    """
+
+    pub target: str
+    # The toolchain release the support belongs to, as its description names it.
+    pub release: str
+    # The pinned Rust compiler's commit, which fixes the ABI of every Rust library the support holds.
+    pub rust_commit: str
+    pub final_link: FinalLink
+    # The designated linker's file name on the target host, such as `rust-lld.exe`; empty when the link runs here.
+    pub linker: str
+    # The sha256 of that linker's bytes; empty when the link runs here.
+    pub linker_sha256: str
+    # The lowest platform SDK and build tools versions tested for a link for the target, such as the Windows SDK and the
+    # MSVC build tools whose libraries a Windows link reads: the versions the target host's linker proof used. A newer
+    # installed version is accepted; an older one is refused as untested, not because a link with it is known to fail,
+    # and the refusal names the minimum. Empty when the link runs here.
+    pub minimum_sdk: str
+    pub minimum_build_tools: str
+    pub c_runtime: CRuntime
+    # Every system library a link for the target may read, as bare file names such as `kernel32.lib`, including those
+    # the compiler leaves implicit and the C runtime pulls in, such as `vcruntime.lib` and `ucrt.lib`.
+    pub system_libraries: list[str]
+    pub components: list[SupportComponent]
+
+    pub def code_options(self) -> list[str]:
+        """
+        The rustc options every target-domain compile for this target carries. A static C runtime is a code choice,
+        not only a link choice: code that tests `target_feature = "crt-static"` is fixed when it compiles, so every
+        program and every dynamic library built for the target compiles with it.
+        """
+        match self.c_runtime:
+            CRuntime.Static => return ["-C", "target-feature=+crt-static"]
+            CRuntime.Dynamic => return []
+
+    pub def checked(self) -> Result[TargetSupportRecord, str]:
+        """
+        This record when it states a complete link contract, else the first missing or malformed fact: a target link
+        needs its linker by name and digest and its platform requirement; every digest is 64 lowercase hex digits and
+        every system library a bare file name.
+        """
+        if self.target == "" or self.release == "" or self.rust_commit == "":
+            return Err("a target support record names its target, release and Rust commit")
+        if self.final_link == FinalLink.TargetHost:
+            if self.linker == "" or self.minimum_sdk == "" or self.minimum_build_tools == "":
+                return Err(f"the {self.target} support links on the target host but names no linker or requirement")
+            if not bare_name(self.linker):
+                return Err(f"the {self.target} support's linker `{self.linker}` is not a bare file name")
+            if not sha256_text(self.linker_sha256):
+                return Err(f"the {self.target} support's linker digest `{self.linker_sha256}` is not a sha256")
+        for library in self.system_libraries:
+            if not bare_name(library):
+                return Err(f"the {self.target} support's system library `{library}` is not a bare file name")
+        for component in self.components:
+            if component.name == "" or not sha256_text(component.archive_sha256):
+                return Err(f"the {self.target} support's component `{component.name}` has no archive sha256")
+        return Ok(self.clone())
+
+    pub def encode(self) -> Result[bytes, str]:
+        """The record's one Crumb row, after `checked()` accepts it."""
+        record = self.checked()?
+        component = component_row()
+        cells = [
+            Value.Text(record.target),
+            Value.Text(record.release),
+            Value.Text(record.rust_commit),
+            Value.Text(record.final_link.value()),
+            Value.Text(record.linker),
+            Value.Text(record.linker_sha256),
+            Value.Text(record.minimum_sdk),
+            Value.Text(record.minimum_build_tools),
+            Value.Text(record.c_runtime.value()),
+            Value.List([Value.Text(library) for library in record.system_libraries]),
+            Value.List([
+                store_result(component.record(
+                    SUPPORT_RECORD, [Value.Text(item.name), Value.Text(item.archive_sha256)],
+                ))?
+                for item in record.components
+            ]),
+        ]
+        return store_result(support_row(component).encode(SUPPORT_RECORD, cells, [component]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[TargetSupportRecord, str]:
+        """
+        Read the record from its row; a row of another shape, a field of another type or an unknown link route is
+        refused, and so is a record `checked()` refuses.
+        """
+        component = component_row()
+        cells = store_result(support_row(component).decode(SUPPORT_RECORD, data, [component]))?
+        mut components: list[SupportComponent] = []
+        for row in cell_list(cells[10])?:
+            fields = store_result(component.cells(SUPPORT_RECORD, row))?
+            components.append(SupportComponent(name=cell_text(fields[0])?, archive_sha256=cell_text(fields[1])?))
+        spelling = cell_text(cells[3])?
+        final_link = match FinalLink.from_value(spelling):
+            Some(route) => route
+            None => return Err(f"{SUPPORT_RECORD}: unknown final link `{spelling}`")
+        runtime = cell_text(cells[8])?
+        c_runtime = match CRuntime.from_value(runtime):
+            Some(choice) => choice
+            None => return Err(f"{SUPPORT_RECORD}: unknown C runtime `{runtime}`")
+        return TargetSupportRecord(
+            target=cell_text(cells[0])?, release=cell_text(cells[1])?, rust_commit=cell_text(cells[2])?,
+            final_link=final_link, linker=cell_text(cells[4])?, linker_sha256=cell_text(cells[5])?,
+            minimum_sdk=cell_text(cells[6])?, minimum_build_tools=cell_text(cells[7])?, c_runtime=c_runtime,
+            system_libraries=[cell_text(item)? for item in cell_list(cells[9])?], components=components,
+        ).checked()
+
+    pub def write(self, directory: Path) -> Result[None, str]:
+        """Write the record into a support component's directory, replacing an earlier one."""
+        path = directory.joinpath(SUPPORT_RECORD)
+        return path.write_bytes(self.encode()?).map_err((error) => f"{path.0}: {error.message()}")
+
+    @staticmethod
+    pub def read(directory: Path) -> Result[Option[TargetSupportRecord], str]:
+        """The record of the support component in `directory`, or none when the component has none."""
+        path = directory.joinpath(SUPPORT_RECORD)
+        if not path.is_file():
+            return Ok(None)
+        data = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
+        return Ok(Some(TargetSupportRecord.decode(data).map_err((error) => f"{path.0}: {error}")?))
+
+
+def support_row(component: Borrowed[StoreRow]) -> StoreRow:
+    """The support record's shape, with its components as nested rows."""
+    return StoreRow.define(SUPPORT_SELECTOR, SUPPORT_SHAPE, [
+        ("target", "string"),
+        ("release", "string"),
+        ("rust_commit", "string"),
+        ("final_link", "string"),
+        ("linker", "string"),
+        ("linker_sha256", "string"),
+        ("minimum_sdk", "string"),
+        ("minimum_build_tools", "string"),
+        ("c_runtime", "string"),
+        ("system_libraries", "list<string>"),
+        ("components", f"list<{component.selector()}>"),
+    ])
+
+
+def component_row() -> StoreRow:
+    """The shape of one pinned component."""
+    return StoreRow.define(COMPONENT_SELECTOR, COMPONENT_SHAPE, [("name", "string"), ("archive_sha256", "string")])
+
+
+def cell_text(value: Value) -> Result[str, str]:
+    """One required text field of the record."""
+    if let Value.Text(found) = value:
+        return Ok(found)
+    return Err(f"{SUPPORT_RECORD}: a text field holds another type")
+
+
+def cell_list(value: Value) -> Result[list[Value], str]:
+    """One list field of the record."""
+    if let Value.List(items) = value:
+        return Ok(items)
+    return Err(f"{SUPPORT_RECORD}: a list field holds another type")
+
+
+pub def bare_name(name: str) -> bool:
+    """Whether `name` is a plain file name on every host: no folder, drive or parent step, and not empty."""
+    if name == "" or name == "." or name == "..":
+        return false
+    for separator in ["/", "\\", ":"]:
+        if separator in name:
+            return false
+    return true
+
+
+def sha256_text(text: str) -> bool:
+    """Whether `text` is a sha256 written as 64 lowercase hex digits."""
+    if len(text) != 64:
+        return false
+    for character in text:
+        if character not in HEX_DIGITS:
+            return false
+    return true

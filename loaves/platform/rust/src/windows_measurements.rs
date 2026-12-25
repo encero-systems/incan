@@ -215,7 +215,9 @@ fn open_to_flush(path: &str) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_process_footprint, raw_uptime_ns, windows_boot_session, windows_physical_memory};
+    use super::{
+        barrier_sync, current_process_footprint, raw_uptime_ns, windows_boot_session, windows_physical_memory,
+    };
     use std::io;
     use std::time::{Duration, Instant};
 
@@ -244,6 +246,37 @@ mod tests {
         assert!(before > 0 && after >= before + (24 << 20), "{before} {after}");
         assert!(windows_physical_memory()? > after);
         drop(block);
+        Ok(())
+    }
+
+    /// A read-only file that another program holds without sharing writes cannot be flushed; it is read-only again when
+    /// the refusal arrives.
+    #[test]
+    fn a_refused_flush_leaves_the_file_read_only() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// Read sharing alone: the holder lets nobody open the file for writing.
+        const SHARE_READ: u32 = 1;
+
+        let path = std::env::temp_dir().join(format!("incan-refused-flush-{}", std::process::id()));
+        std::fs::write(&path, "x")?;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone())?;
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(&path)?;
+        let refused = barrier_sync(path.to_str().ok_or("not Unicode")?);
+        let sealed = std::fs::metadata(&path)?.permissions().readonly();
+        drop(holder);
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions)?;
+        std::fs::remove_file(&path)?;
+        // `ERROR_SHARING_VIOLATION`: the first open is refused for the read-only mark, the second for the holder.
+        assert_eq!(refused.err().and_then(|error| error.raw_os_error()), Some(32));
+        assert!(sealed, "the refused flush left the file writable");
         Ok(())
     }
 

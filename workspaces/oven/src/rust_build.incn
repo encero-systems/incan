@@ -29,9 +29,10 @@ from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
-from target_link import ShippedHostUnit, cross_link, shipped_host_units
+from target_link import ShippedHostUnit, cross_link, shipped_host_units, target_code_options
 from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
+from pub::incan_platform.target_names import TargetNames, is_any_dynamic_library
 from retained_readings import installed_digest
 from rust_target import (
     compiler_sysroot, compiler_version, decoded, deployment_target, host_triple,
@@ -502,7 +503,8 @@ pub def linking_with_profile(
     # 4. Both unit languages read their flags from one profile table.
     arguments = arguments + rust_arguments(profile)
     # 5. A cross build compiles target-domain units for its target; host-domain units run here during the build.
-    return Ok(arguments + rustc_target_arguments(facet.domain == DependencyDomain.Host))
+    host_domain = facet.domain == DependencyDomain.Host
+    return Ok(arguments + rustc_target_arguments(host_domain) + target_code_options(host_domain)?)
 
 
 def local_externs(
@@ -614,7 +616,7 @@ def with_shipped_macros(
     mut result: list[NativeCrate] = []
     for binding in bindings:
         result.append(binding)
-        if not binding.path.endswith(".dylib") and not binding.path.endswith(".so"):
+        if not is_any_dynamic_library(binding.path):
             continue
         match shipped_build(binding, built, shipped, registry)?:
             Some(path) => result.append(NativeCrate(name=binding.name, path=path))
@@ -787,7 +789,7 @@ def admitted_runtime_root(rustc: str, runtime: InstalledRuntime) -> Result[Tuple
 
 pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None) -> Result[ToolchainLibraries, str]:
     """
-    The pinned toolchain's one `rustc_driver` library (in `lib`) and its identity.
+    The pinned toolchain's one `rustc_driver` library (in `lib`, or `bin` on Windows) and its identity.
 
     1. Use the admitted runtime root, or ask the bootstrap compiler for its own, and read the compiler host.
     2. The toolchain's `lib` holds exactly one `rustc_driver`. The rustc-dev component keeps a byte-identical copy in
@@ -805,13 +807,13 @@ pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None
     for line in compiler.split("\n"):
         if line.startswith("host: "):
             host = line[6:].strip()
-    relative = "lib"
+    names = TargetNames(triple=host)
+    relative = names.runtime_folder()
     directory = Path(sysroot).joinpath(relative)
     # 2. Two `rustc_driver` libraries, or none, leave it unsaid which one the binary is built against.
     mut found: list[Path] = []
     for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
-        name = candidate.name()
-        if name.startswith("librustc_driver-") and is_dynamic_library(name):
+        if names.is_compiler_library(candidate.name()):
             found.append(candidate)
     if len(found) != 1:
         holds = f"{directory.0} holds {len(found)} rustc_driver libraries"
@@ -820,14 +822,11 @@ pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None
     library = found[0]
     digest = installed_digest(library)?
     environment: Dict[str, str] = {"INCAN_DRIVER_RUSTC_IDENTITY": compiler, "INCAN_DRIVER_LIBRARY": f"{relative}/{library.name()}", "INCAN_DRIVER_LIBRARY_DIGEST": digest}
-    mut origin = "$ORIGIN"
-    if host.endswith("apple-darwin"):
-        origin = "@loader_path"
     return Ok(
         ToolchainLibraries(
             directories=[relative, f"lib/rustlib/{host}/lib"],
             sysroot=sysroot,
-            origin=origin,
+            origin=names.runpath_origin(),
             environment=environment,
             admitted_runtime=runtime,
             runtime_stamp=runtime_stamp,
@@ -841,12 +840,13 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
     component, for a binary built here to run on that target. The target's compiler identity is this release's version
     output for that host: the release prints the same lines on every host but its `host`.
     """
+    names = TargetNames(triple=target)
     directory = Path(sysroot).joinpath("lib").joinpath("rustlib").joinpath(target).joinpath("lib")
     if not directory.is_dir():
         return Err(f"the target sysroot holds no libraries for {target}: {directory.0}")
     mut found: list[Path] = []
     for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
-        if candidate.name().startswith("librustc_driver-") and is_dynamic_library(candidate.name()):
+        if names.is_compiler_library(candidate.name()):
             found.append(candidate)
     if len(found) != 1:
         count = len(found)
@@ -857,17 +857,15 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
             lines.append(f"host: {target}")
         else:
             lines.append(line)
-    mut origin = "$ORIGIN"
-    if target.endswith("apple-darwin"):
-        origin = "@loader_path"
     environment: Dict[str, str] = {
         "INCAN_DRIVER_RUSTC_IDENTITY": "\n".join(lines),
-        "INCAN_DRIVER_LIBRARY": f"lib/{found[0].name()}",
+        "INCAN_DRIVER_LIBRARY": f"{names.runtime_folder()}/{found[0].name()}",
         "INCAN_DRIVER_LIBRARY_DIGEST": installed_digest(found[0])?,
     }
     return Ok(
         ToolchainLibraries(
-            directories=["lib", f"lib/rustlib/{target}/lib"], sysroot=sysroot, origin=origin, environment=environment,
+            directories=[names.runtime_folder(), f"lib/rustlib/{target}/lib"], sysroot=sysroot,
+            origin=names.runpath_origin(), environment=environment,
             target=target,
         ),
     )

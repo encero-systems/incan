@@ -204,6 +204,7 @@ def resolve_and_publish(
     index: RegistryIndex, recorded: set[str],
 ) -> Result[RegistryPublication, str]:
     """Lock each distinct request in both modes and publish only graphs absent from compiled supply."""
+    index.refuse_stale_pins()?
     screen = screen_registry(supply.offers, closure, index.alternatives, target, recorded)?
     if len(screen.demands) == 0:
         return Ok(RegistryPublication(producers=[], modes=screen.entries))

@@ -175,8 +175,12 @@ fn startup_locations(recorded: &Path) -> Result<Vec<PathBuf>, String> {
     let mut links = 0;
     while let Some(component) = pending.pop_front() {
         let name = match component {
+            Step::Volume(root) => {
+                folder = root;
+                continue;
+            }
             Step::Root => {
-                folder = PathBuf::from("/");
+                folder = folder.ancestors().last().unwrap_or(&folder).to_path_buf();
                 continue;
             }
             Step::Up => {
@@ -215,7 +219,9 @@ fn startup_locations(recorded: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// One step of a path walk.
 enum Step {
-    /// Start again at the root.
+    /// Start again at the root of the volume that a Windows path names, such as `D:\`.
+    Volume(PathBuf),
+    /// Go to the root of the volume that the walk is on.
     Root,
     /// Go to the folder's parent.
     Up,
@@ -226,7 +232,12 @@ enum Step {
 /// The steps of `path`, owned so a link's target can be queued in front of what is left.
 fn steps(path: &Path) -> impl Iterator<Item = Step> + '_ {
     path.components().filter_map(|component| match component {
-        Component::Prefix(_) | Component::RootDir => Some(Step::Root),
+        Component::Prefix(volume) => {
+            let mut root = volume.as_os_str().to_os_string();
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            Some(Step::Volume(PathBuf::from(root)))
+        }
+        Component::RootDir => Some(Step::Root),
         Component::ParentDir => Some(Step::Up),
         Component::CurDir => None,
         Component::Normal(name) => Some(Step::Name(name.to_os_string())),
@@ -242,7 +253,89 @@ mod tests;
 mod refusal_tests {
     use std::process::{Command, Stdio};
 
-    use super::{ProgramContainment, contained_program};
+    use super::{ProgramContainment, contained_program, refuse_writable_executable_grants, startup_locations};
+
+    /// A spawn grant for a file inside a write grant is refused in every spelling of either path, and one beside it is
+    /// not.
+    #[test]
+    fn an_executable_the_program_can_write_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-writable-executable-{}", std::process::id()));
+        let (tools, beside) = (folder.join("Tools"), folder.join("Tools-kept"));
+        for place in [&tools, &beside] {
+            std::fs::create_dir_all(place)?;
+            std::fs::write(place.join("Run.exe"), "")?;
+        }
+        let check = |write: &std::path::Path, execute: &std::path::Path| {
+            let text = |path: &std::path::Path| vec![path.to_string_lossy().into_owned()];
+            refuse_writable_executable_grants(text(write), text(execute)).map_err(|error| error.kind())
+        };
+        let refused = check(&tools, &tools.join("Run.exe"));
+        let other_case = check(&folder.join("TOOLS"), &tools.join("run.EXE"));
+        let slashes = check(&tools, &folder.join("Tools/../Tools/Run.exe"));
+        let allowed = check(&tools, &beside.join("Run.exe"));
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!(refused, Err(std::io::ErrorKind::InvalidInput));
+        assert_eq!(slashes, refused);
+        #[cfg(windows)]
+        assert_eq!(other_case, refused);
+        #[cfg(not(windows))]
+        let _ = other_case;
+        assert_eq!(allowed, Ok(()));
+        Ok(())
+    }
+
+    /// The walk to a startup file stays on the drive that its path names: the same folders on this process's own drive
+    /// say nothing about a file on another one.
+    #[cfg(windows)]
+    #[test]
+    fn a_startup_file_is_looked_for_on_its_own_drive() -> Result<(), Box<dyn std::error::Error>> {
+        let program = std::env::current_exe()?;
+        let places = startup_locations(&program)?;
+        assert_eq!(places.last(), Some(&program.canonicalize()?));
+        assert_eq!(
+            places.first().and_then(|place| place.parent()),
+            places[0].ancestors().last()
+        );
+        let text = program.to_str().ok_or("the test program's path is not Unicode")?;
+        let (_, below) = text.split_once(':').ok_or("the test program is on no drive")?;
+        let free = ('D'..='Z')
+            .find(|letter| !std::path::Path::new(&format!(r"{letter}:\")).exists())
+            .ok_or("every drive letter is in use")?;
+        let elsewhere = format!("{free}:{below}");
+        let refused = startup_locations(std::path::Path::new(&elsewhere))
+            .err()
+            .ok_or("a file on a drive that does not exist was found")?;
+        assert!(refused.contains(&format!(r"{free}:\")), "{refused}");
+        Ok(())
+    }
+
+    /// A junction on the way to a startup file is reported where it lies, and so is the folder it leads to.
+    #[cfg(windows)]
+    #[test]
+    fn a_startup_path_through_a_junction_names_both_places() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-startup-junction-{}", std::process::id()));
+        let (target, junction) = (folder.join("target"), folder.join("junction"));
+        std::fs::create_dir_all(&target)?;
+        std::fs::write(target.join("startup.dll"), "")?;
+        let made = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&junction, &target])
+            .stdout(Stdio::null())
+            .status()?;
+        let physical = folder.canonicalize()?;
+        let places = startup_locations(&junction.join("startup.dll"));
+        std::fs::remove_dir(&junction)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert!(made.success());
+        let places = places?;
+        for expected in ["junction", "target", r"target\startup.dll"] {
+            assert!(
+                places.contains(&physical.join(expected)),
+                "{expected} is not in {places:?}"
+            );
+        }
+        Ok(())
+    }
 
     /// Names the file the governed copy of this test writes when it runs.
     const RAN: &str = "INCAN_TEST_PROGRAM_RAN";

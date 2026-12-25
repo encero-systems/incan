@@ -2,11 +2,11 @@
 //! which a contained test run refuses; the Platform's tests run uncontained.
 
 use super::replace_running_program;
+use crate::test_folder::TestFolder;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// What a fallible test returns.
@@ -14,32 +14,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Tells a child process of this file what to do.
 const TASK: &str = "INCAN_TEST_PROGRAM_TASK";
-
-/// A folder of one test's own, removed with what it holds when the test ends.
-struct Folder(PathBuf);
-
-impl Folder {
-    /// Where the folder is.
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Folder {
-    /// Remove the folder; a program that still runs from it may keep a file there on Windows.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Make a new empty folder under the host's temporary folder.
-fn tempdir() -> std::io::Result<Folder> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("incan-replace-{}-{number}", std::process::id()));
-    fs::create_dir(&path)?;
-    Ok(Folder(path))
-}
 
 /// The name of a program on this host.
 fn program_name(name: &str) -> String {
@@ -129,7 +103,7 @@ fn a_program_that_waits() -> TestResult {
 /// the same name, and the old files are gone once their programs have ended.
 #[test]
 fn a_running_program_is_replaced() -> TestResult {
-    let directory = tempdir()?;
+    let directory = TestFolder::new("replace")?;
     let (program, staged) = (
         directory.path().join(program_name("tool")),
         directory.path().join("staged"),
@@ -164,7 +138,7 @@ fn a_running_program_is_replaced() -> TestResult {
 fn a_failed_replacement_restores_the_program() -> TestResult {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let directory = tempdir()?;
+    let directory = TestFolder::new("replace")?;
     let (program, staged) = (directory.path().join("tool.exe"), directory.path().join("staged"));
     write_program(&program, b'1')?;
     write_program(&staged, b'2')?;
@@ -185,7 +159,7 @@ fn a_failed_replacement_restores_the_program() -> TestResult {
 #[cfg(windows)]
 #[test]
 fn an_old_file_that_may_be_needed_stays() -> TestResult {
-    let directory = tempdir()?;
+    let directory = TestFolder::new("replace")?;
     let (program, staged) = (directory.path().join("tool"), directory.path().join("staged"));
     let publisher = start_waiting(&std::env::current_exe()?)?;
     let theirs = directory.path().join(format!(".tool.old-{}-0", publisher.id()));
@@ -247,7 +221,7 @@ fn a_process_that_publishes() -> TestResult {
 /// complete program is there at the end.
 #[test]
 fn two_processes_replace_one_running_program() -> TestResult {
-    let directory = tempdir()?;
+    let directory = TestFolder::new("replace")?;
     let program = directory.path().join(program_name("tool"));
     write_program(&program, b'0')?;
     let first = start_waiting(&program)?;

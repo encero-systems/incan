@@ -36,7 +36,7 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
         stamp = selection.joinpath("identity")
         let held = io_result(recorded.lock_exclusive())?
         compiler = compiler_fingerprint(toolchain)?
-        arguments = selection_arguments(unit, selected)
+        arguments = selection_arguments(unit, selected)?
         environment = package_environment(unit.project_root, selected, selected.crate_name)
         mut key = observed(unit, toolchain, selected, recorded, arguments, environment, compiler)?
         # 2. Discovery uses a private output so a refused expansion cannot replace the last usable hint.
@@ -99,7 +99,7 @@ pub def verify_mixed_rust(unit: UnitDescription, toolchain: Toolchain, output: P
         directory = Path(unit.project_root).joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
         let held = io_result(directory.joinpath("inputs.d").lock_exclusive())?
         key = observed(
-            unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected),
+            unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected)?,
             package_environment(unit.project_root, selected, selected.crate_name), compiler_fingerprint(toolchain)?,
         )?
         if key.refusal != unit.mixed_rust_refusal:

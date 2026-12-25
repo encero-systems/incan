@@ -4,6 +4,7 @@ from std.fs import Path
 from rust_activation import version_matches
 from semver_req import compare_version_order, parse_version
 from error_text import intake_result
+from pub::incan_platform.target_names import is_any_dynamic_library
 pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
 from pub::incan_registry_contract.registry_offers import RegistryOffers
 pub from registry_demand import RegistryDemand
@@ -414,5 +415,5 @@ pub def is_rust_library(name: str) -> bool:
 
 
 pub def is_dynamic_library(name: str) -> bool:
-    """Recognize the supported native dynamic library suffixes."""
-    return name.endswith(".dylib") or name.endswith(".so")
+    """Recognize a native dynamic library of any supported platform."""
+    return is_any_dynamic_library(name)

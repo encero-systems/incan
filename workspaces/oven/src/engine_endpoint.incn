@@ -14,6 +14,7 @@ from pub::incan_platform.ipc import (
     dial,
     dial_pending,
     dial_socket,
+    own_folder,
     owner_of_path,
     process_owner,
 )
@@ -177,35 +178,16 @@ pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refu
     )
 
 
-# The security identifier of the Administrators group, which owns what an elevated process creates on Windows.
-const ADMINISTRATORS: str = "S-1-5-32-544"
-
-
 pub def store_owner(root: Path) -> Result[Owner, Refusal]:
     """
     The user that owns the store directory, the only peer an engine over it admits. Unreadable, it refuses. A store
-    that another user owns is refused here, with its cause and its remedy: no engine over it could admit this process.
+    that another user owns is refused here, with its cause and its remedy, as a home or a bakery of another user is:
+    no engine over it could admit this process.
     """
     owner = owner_of_path(root.0).map_err(transport)?
     running = process_owner().map_err(transport)?
-    if owner != running:
-        return Err(Refusal(kind=RefusalKind.Identity, detail=foreign_store(root, owner, running)))
+    own_folder(root.0, "store", running).map_err((detail) => Refusal(kind=RefusalKind.Identity, detail=detail))?
     return Ok(owner)
-
-
-pub def foreign_store(root: Path, owner: Owner, running: Owner) -> str:
-    """Why a store of another owner cannot be used, and how to make it usable, in the developer's terms."""
-    if owner.0 == ADMINISTRATORS:
-        return (
-            f"the store folder {root.0} belongs to the Administrators group, so an elevated process (Run as "
-            + "administrator) created it, and an engine over it admits no one. Remove that folder, or make your "
-            + "account its owner, then run the same command once without elevation"
-        )
-    return (
-        f"the store folder {root.0} belongs to the user {owner.0}, not to {running.0}, the user this command runs as, "
-        + "and an engine over it admits only its owner. A folder created with sudo belongs to root. Remove that "
-        + "folder, or make your user its owner, then run the same command again as your own user"
-    )
 
 
 pub def connect(root: Path, identity: Identity, idle: int = 600) -> Result[Channel, Refusal]:
@@ -477,8 +459,9 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
         SendOutcome.Sent(_) => pass
     received = channel.receive()
     if let Err(reason) = received.clone():
-        _ = channel.answer_unread(reason, "Welcome")
-        _ = channel.transport.finish()
+        match channel.answer_unread(reason, "Welcome"):
+            Ok(true) => _ = channel.transport.finish()
+            _ => pass
         return Err(reason)
     reply = received?
     match reply.message:

@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::{path_owner, restrict_to_owner};
+use crate::{own_owner, path_owner, restrict_to_owner};
 
 /// The user's private folder for sockets whose own folder has too long a path, made if it is missing.
 ///
@@ -41,7 +41,7 @@ fn private_folder(root: &str, name: &str) -> io::Result<String> {
         return Err(refused(&folder, "is not a folder"));
     }
     restrict_to_owner(&folder)?;
-    if path_owner(&folder)? != host::user()? {
+    if path_owner(&folder)? != own_owner()? {
         return Err(refused(&folder, "belongs to another user"));
     }
     Ok(folder)
@@ -59,13 +59,7 @@ mod host {
 
     /// The folder that holds the endpoint folder, and its name.
     pub(super) fn location() -> io::Result<(String, String)> {
-        Ok(("/tmp".to_owned(), format!("i-{}", user()?)))
-    }
-
-    /// The user id that new files of this process get.
-    pub(super) fn user() -> io::Result<String> {
-        // SAFETY: the call reads this process's effective user id and cannot fail.
-        Ok(unsafe { libc::geteuid() }.to_string())
+        Ok(("/tmp".to_owned(), format!("i-{}", crate::own_owner()?)))
     }
 }
 
@@ -73,9 +67,7 @@ mod host {
 #[cfg(windows)]
 mod host {
     use std::io;
-    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-
-    use incan_std_primitives::ownership::process_owner;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
     /// `TOKEN_QUERY`: the right to read a token.
     const QUERY: u32 = 0x8;
@@ -119,13 +111,6 @@ mod host {
         let profile =
             String::from_utf16(&folder[..end]).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Ok((profile, ".incan-run".to_owned()))
-    }
-
-    /// The account of this process.
-    pub(super) fn user() -> io::Result<String> {
-        // SAFETY: the call returns a constant that stands for this process, which needs no closing.
-        let this = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(GetCurrentProcess()) };
-        process_owner(this.as_handle().try_clone_to_owned()?)
     }
 }
 
@@ -246,7 +231,7 @@ mod tests {
             root.len()
         };
         assert!(longest + 1 + name.len() + 22 <= 100);
-        assert!(!host::user()?.is_empty());
+        assert!(!crate::own_owner()?.is_empty());
         Ok(())
     }
 }

@@ -231,12 +231,22 @@ fn child_environment(command: &Command) -> Vec<(OsString, OsString)> {
 
 /// A contained program's child receives a variable whose name is not Unicode only under a grant without a key, and
 /// never a name the launcher reserves.
-#[cfg(unix)]
 #[test]
 fn a_name_that_is_not_unicode_reaches_a_child_only_under_a_grant_without_a_key()
 -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::unix::ffi::OsStringExt;
-    let raw = OsString::from_vec(b"INCAN_\xffNAME".to_vec());
+    #[cfg(unix)]
+    let raw: OsString = std::os::unix::ffi::OsStringExt::from_vec(b"INCAN_\xffNAME".to_vec());
+    // Half of a UTF-16 pair, which a Windows name may hold and Unicode text may not.
+    #[cfg(windows)]
+    let raw: OsString = {
+        let units: Vec<u16> = "INCAN_"
+            .encode_utf16()
+            .chain([0xD800])
+            .chain("NAME".encode_utf16())
+            .collect();
+        std::os::windows::ffi::OsStringExt::from_wide(&units)
+    };
+    assert!(raw.to_str().is_none());
     let variables = || {
         vec![
             (raw.clone(), OsString::from("raw")),
@@ -310,6 +320,38 @@ fn an_uncontained_program_under_a_restriction_gives_its_child_the_narrowed_polic
         assert_eq!(policy.ceiling, Some(vec![spawn.clone()]));
         assert!(policy.contained(), "the child's policy has no ceiling");
     }
+    Ok(())
+}
+
+/// A child that may read no variable still receives `SystemRoot` on Windows, whatever the case of the name, and no
+/// other. Elsewhere the name is one like any other.
+#[test]
+fn a_contained_child_on_windows_receives_the_system_root() -> Result<(), Box<dyn std::error::Error>> {
+    let selected = program(
+        InvocationAuthority {
+            executable_digest: "first".into(),
+            mode: AuthorityMode::Governed,
+            grants: Vec::new(),
+            ceiling: None,
+        },
+        true,
+    )?;
+    let mut command = Command::new("child");
+    let variables = ["systemroot", "SystemRootOther"].map(|name| (OsString::from(name), OsString::from("held")));
+    assert!(prepare_child(
+        &selected,
+        &AuthorityRestrictions::default(),
+        &mut command,
+        variables
+    ));
+    let received = child_environment(&command);
+    let held: Vec<&OsString> = received
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| *name != INVOCATION_AUTHORITY_CHANNEL)
+        .collect();
+    assert_eq!(held.is_empty(), cfg!(not(windows)), "{held:?}");
+    assert_eq!(held.len(), usize::from(cfg!(windows)));
     Ok(())
 }
 

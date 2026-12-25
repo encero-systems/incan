@@ -21,12 +21,60 @@ pub(crate) fn program_file_name(stem: &str, target: &str) -> String {
 }
 
 /// Publish the staged temporary file `staged` at `destination` by [`rename_staged`], after closing it. A failed rename
-/// removes the staged file. On Unix this is the rename `NamedTempFile::persist` makes.
+/// removes the staged file. On Unix this is the rename `NamedTempFile::persist` makes. Windows is told first that the
+/// file is no longer temporary ([`mark_lasting`]), which a rename alone leaves unsaid.
 pub(crate) fn publish_staged(staged: tempfile::NamedTempFile, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    mark_lasting(staged.as_file())?;
     let staged = staged.into_temp_path();
     rename_staged(&staged, destination)?;
     // The rename moved the file; only the removal on drop is given up here.
     let _ = staged.keep();
+    Ok(())
+}
+
+/// Give the staged `file` the attributes of any new file. A staged file is made with the temporary attribute, for which
+/// Windows puts off writing the contents to the disk and which programs that copy folders may leave out.
+#[cfg(windows)]
+fn mark_lasting(file: &std::fs::File) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `FileBasicInfo`, the times and attributes of a file.
+    const FILE_BASIC_INFO: i32 = 0;
+    /// `FILE_ATTRIBUTE_ARCHIVE`, the one attribute that Windows gives a new file.
+    const ARCHIVE: u32 = 0x20;
+
+    /// `FILE_BASIC_INFO`: four times, where 0 leaves one as it is, and the attributes.
+    #[repr(C)]
+    struct BasicInfo {
+        times: [i64; 4],
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Change one property of an open file; 0 on failure.
+        fn SetFileInformationByHandle(file: *mut c_void, class: i32, information: *const c_void, bytes: u32) -> i32;
+    }
+
+    let information = BasicInfo {
+        times: [0; 4],
+        attributes: ARCHIVE,
+    };
+    let bytes = u32::try_from(size_of::<BasicInfo>()).map_err(io::Error::other)?;
+    // SAFETY: the handle is open for the whole call, and the record is initialized for the length given.
+    let changed = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_BASIC_INFO,
+            (&raw const information).cast(),
+            bytes,
+        )
+    };
+    if changed == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -40,7 +88,7 @@ pub(crate) fn rename_staged(from: &Path, to: &Path) -> io::Result<()> {
 /// Take `step`, and on Windows take it again while another process's open file refuses it, for up to
 /// [`RENAME_PATIENCE`]. Windows refuses with one of two errors: access denied when a file to be replaced, or one in a
 /// folder to be renamed, is open or running, and a sharing violation when the renamed file itself is open.
-fn while_held(mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+pub(super) fn while_held(mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     /// `ERROR_SHARING_VIOLATION`, which has no error kind of its own.
     const SHARING_VIOLATION: i32 = 32;
 
@@ -94,6 +142,29 @@ mod tests {
         let staged = tempfile::NamedTempFile::new_in(folder.path())?;
         assert!(publish_staged(staged, &folder.path().join("missing/graph")).is_err());
         assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        Ok(())
+    }
+
+    /// A published file has the attributes and the modification time of a file written in place: Windows no longer
+    /// treats it as a temporary one.
+    #[cfg(windows)]
+    #[test]
+    fn a_published_file_is_no_longer_temporary() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::MetadataExt;
+
+        /// `FILE_ATTRIBUTE_TEMPORARY`.
+        const TEMPORARY: u32 = 0x100;
+
+        let folder = tempfile::tempdir()?;
+        let (plain, published) = (folder.path().join("plain"), folder.path().join("published"));
+        fs::write(&plain, "plain")?;
+        let staged = tempfile::NamedTempFile::new_in(folder.path())?;
+        assert_ne!(fs::metadata(staged.path())?.file_attributes() & TEMPORARY, 0);
+        let modified = fs::metadata(staged.path())?.modified()?;
+        publish_staged(staged, &published)?;
+        let status = fs::metadata(&published)?;
+        assert_eq!(status.file_attributes(), fs::metadata(&plain)?.file_attributes());
+        assert_eq!(status.modified()?, modified);
         Ok(())
     }
 

@@ -64,15 +64,15 @@ pub class Channel:
                 self.retired = true
                 return Err(reason)
 
-    pub def answer_unread(mut self, reason: Refusal, command: str) -> Result[None, Refusal]:
+    pub def answer_unread(mut self, reason: Refusal, command: str) -> Result[bool, Refusal]:
         """
         Tell the peer why its frame was not read before this retired connection closes, so it learns the reason
         instead of meeting a closed stream. Only a body of another schema is answered: its header was valid, so the
         peer reads frames, and a Refused body keeps schema 1 whatever the greeting schema. A refusal is a control frame
-        and needs no credit. Anything else malformed closes without an answer.
+        and needs no credit. Anything else malformed closes without an answer. The result says whether one was sent.
         """
         if reason.kind != RefusalKind.Version:
-            return Ok(None)
+            return Ok(false)
         self.retired = false
         answered = self.send(
             zero_id(),
@@ -80,7 +80,7 @@ pub class Channel:
         )
         self.retired = true
         match answered:
-            Ok(_) => return Ok(None)
+            Ok(_) => return Ok(true)
             Err(failure) => return Err(failure)
 
     def read_frame(mut self) -> Result[Envelope, Refusal]:

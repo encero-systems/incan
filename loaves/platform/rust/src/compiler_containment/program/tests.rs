@@ -380,7 +380,8 @@ fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
 }
 
 /// A startup file reached through a link inside a write grant is refused, though the file it names lies outside: the
-/// program could repoint the link. The refusal names the link.
+/// program could repoint the link. The refusal names the first writable place on the recorded path, the granted folder
+/// that holds the link.
 #[test]
 fn a_startup_file_through_a_link_inside_a_write_grant_is_refused() -> io::Result<()> {
     let folder = tool_folder("linked-startup")?;
@@ -390,7 +391,8 @@ fn a_startup_file_through_a_link_inside_a_write_grant_is_refused() -> io::Result
     std::os::unix::fs::symlink(&folder.0, &link)?;
     let refused = startup_refusal(Vec::new(), vec![written.clone()], vec![link.join("notes")])?;
     assert!(
-        refused.contains(&format!("through {},", link.display()))
+        refused.contains(&format!("loads {} to start", link.join("notes").display()))
+            && refused.contains(&format!("through {},", written.display()))
             && refused.contains(&format!("host.fs.write for {}", written.display())),
         "{refused}"
     );

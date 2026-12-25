@@ -577,7 +577,7 @@ fn store_result(receipt: &File, output: &Path, native_store: &Path, incremental:
     drop(writer);
     let mut member = name.to_owned();
     member.push(".native-objects.json");
-    if file.persist(parent.join(member)).is_ok() {
+    if super::publish_staged(file, &parent.join(member)).is_ok() {
         let _ = slots.publish(incremental);
     }
 }

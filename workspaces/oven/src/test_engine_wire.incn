@@ -2,6 +2,7 @@
 
 from pub::incan_platform.ipc import Connection, LocalStream, Owner, dial, listen
 from pub::incan_platform.entropy import open_entropy
+from rust::std::time import Instant
 from engine_channel import Channel, SendOutcome
 from engine_environment import decode_entries, encode_entries
 from engine_endpoint import endpoint, handshake
@@ -382,6 +383,31 @@ pub def test_an_engine_answers_a_hello_of_another_body_schema_with_a_refusal_nam
             assert refused.code == 2 and refused.command == "Hello"
             assert f"body schema 1; this side reads body schema {GREETING_SCHEMA}" in refused.detail, refused.detail
         _ => return Err("the engine answered another body schema with something else than a refusal")
+    return Ok(None)
+
+
+pub def test_an_engine_closes_on_a_peer_of_another_user_before_reading_anything() -> Result[None, str]:
+    """
+    A peer the engine does not admit is closed before its Hello is read: it is sent no refusal, so it learns no schema
+    numbers, and its unread input is not read out, so the service loop is not held for the finishing bound.
+    """
+    caller_side, engine_side = LocalStream.pair().map_err((error) => str(error))?
+    mut caller = Connection.from_stream(caller_side)?
+    caller.wait_at_most(5)
+    owner = caller.peer()?.owner
+    older = joined([scalar(1, 2), text("store").map_err(detail)?])
+    caller.write_part(encode_header(Header(tag=1, length=len(older))).map_err(detail)?, "older Hello header")?
+    caller.write_part(older, "older Hello body")?
+    caller.write_part([120u8 for _index in range(4096)], "more input")?
+    # The engine serves another user: this caller is not admitted.
+    state = ServiceState(identity=wire_identity(Owner(f"{owner.0}-other")), last_active=0)
+    mut sessions = open_entropy()?
+    started = Instant.now()
+    match greet(Channel(transport=Connection.from_stream(engine_side)?), state, sessions):
+        Ok(_) => return Err("an engine greeted a peer of another user")
+        Err(refusal) => assert refusal.kind == RefusalKind.Identity, refusal.detail
+    assert started.elapsed().as_millis() < 500, "the engine read out a peer it does not admit"
+    assert caller.read_part(1, 1).is_err(), "a peer the engine does not admit was sent something"
     return Ok(None)
 
 

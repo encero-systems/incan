@@ -1159,7 +1159,7 @@ def produced_fact(found: Option[Fact]) -> Result[Fact, str]:
         None => return Err("producer completed without a native fact")
 
 
-def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Option[str], str]:
+pub def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Option[str], str]:
     """
     Index an exact standalone input selection without redefining its native unit identity.
 

@@ -191,8 +191,7 @@ fn write_lines(file: &Path, lines: &BTreeSet<String>) -> io::Result<()> {
         writeln!(staged, "{line}")?;
     }
     let staged = staged.into_inner().map_err(|error| error.into_error())?;
-    staged.persist(file).map_err(|error| error.error)?;
-    Ok(())
+    super::publish_staged(staged, file)
 }
 
 /// Keep a rustc session with a live working directory. Retire a finished session, or whatever took its place, and

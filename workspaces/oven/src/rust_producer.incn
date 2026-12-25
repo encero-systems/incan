@@ -28,6 +28,7 @@ from rust_library_items import publish_rust_graph
 from rust_macro_files import macro_receipt_name, place_macro_receipt
 from rust_manifest import RustFacet
 from rust_publisher_inputs import publisher_paths
+from pub::incan_platform.target_names import is_any_dynamic_library
 from toolchain import Toolchain
 from unit_freshness import Key
 
@@ -170,6 +171,6 @@ pub def library_artifact(directory: Path, crate_name: str, unit: str, kind: str)
             continue
         if kind in ["lib", "rlib"] and name.endswith(".rlib"):
             return Ok(Some(candidate))
-        if kind not in ["lib", "rlib"] and (name.endswith(".dylib") or name.endswith(".so")):
+        if kind not in ["lib", "rlib"] and is_any_dynamic_library(name):
             return Ok(Some(candidate))
     return Ok(None)

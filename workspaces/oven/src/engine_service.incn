@@ -196,8 +196,8 @@ def greet_ready(
 ) -> list[Greeting]:
     """
     Admit every ready Hello while silent peers wait independently until their bounded handshake expires. A peer whose
-    Hello is refused, or whose connection fails, is dropped: `greet` sends it the refusal where the protocol has one,
-    and the service keeps serving every other peer.
+    Hello is refused, or whose connection fails, is dropped: `greet` sends an admitted peer the refusal where the
+    protocol has one and finishes its connection, and the service keeps serving every other peer.
     """
     mut waiting: list[Greeting] = []
     for index in range(len(greetings)):
@@ -211,8 +211,8 @@ def greet_ready(
                     Ok(client) =>
                         sessions[client.channel.session] = len(clients)
                         clients.append(client)
-                    # A refused caller reads its refusal on every host only if its unread input is read out first.
-                    Err(_) => _ = greeting.channel.transport.finish()
+                    # `greet` finished a connection it answered; closing a finished connection does nothing.
+                    Err(_) => _ = greeting.channel.transport.close()
             Ok(false) => waiting.append(greeting)
             Err(_) => _ = greeting.channel.transport.close()
     return waiting
@@ -220,25 +220,39 @@ def greet_ready(
 
 pub def greet(initial: Channel, state: ServiceState, mut entropy: BorrowedMut[EntropySource]) -> Result[Client, Refusal]:
     """
-    Authenticate OS credentials and Hello before assigning a session id of 128 random bits. A Hello of another body
-    schema is answered with a refusal that names both schemas before the connection closes.
+    Admit one caller, then assign it a session id of 128 random bits.
+
+    1. The OS-reported owner of the peer is checked before anything is read. A peer of another user is closed at once,
+       with no refusal and no read-out: it learns nothing about this engine, not even its schemas, and costs the
+       service loop nothing.
+    2. An admitted peer's Hello is checked next. A refusal it is sent, for another body schema or another identity, is
+       followed by the bounded finish, so it reads that refusal on every host. Any other failure leaves the connection
+       to the caller, which closes it.
     """
     mut channel = initial.clone()
     channel.transport.wait_at_most(HANDSHAKE_SECONDS)
     channel.transport.write_at_most(HANDSHAKE_SECONDS)
+    # 1. Identity before anything else.
+    peer = channel.transport.peer().map_err(transport)?
+    if peer.owner != state.identity.owner:
+        _ = channel.transport.close()
+        return Err(Refusal(kind=RefusalKind.Identity, detail="engine peer user mismatch"))
+    # 2. The admitted peer's Hello.
     received = channel.receive()
     if let Err(reason) = received.clone():
-        _ = channel.answer_unread(reason, "Hello")
+        match channel.answer_unread(reason, "Hello"):
+            Ok(true) => _ = channel.transport.finish()
+            _ => pass
         return Err(reason)
     first = received?
     if first.header.session != zero_id() or first.header.request != zero_id():
         return Err(Refusal(kind=RefusalKind.Identity, detail="initial Hello must have zero identities"))
     match first.message:
         Message.Hello(hello) =>
-            peer = channel.transport.peer().map_err(transport)?
             match state.negotiate(hello, peer.owner):
                 Err(reason) =>
                     send_refusal(channel, zero_id(), reason, "Hello")?
+                    _ = channel.transport.finish()
                     return Err(reason)
                 Ok(welcome) =>
                     channel.session = read_identity(entropy).map_err(transport)?

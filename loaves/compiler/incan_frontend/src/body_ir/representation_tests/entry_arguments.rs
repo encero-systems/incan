@@ -101,3 +101,30 @@ fn a_plain_parameter_refuses_an_uncopyable_lookup_payload() -> Result<(), Box<dy
     assert!(!errors.iter().any(|error| error.contains("INCAN-T0123")), "{errors:?}");
     Ok(())
 }
+
+/// An `Owned[T]` parameter cannot take the view `setdefault` returns, bound or not: the call is refused with
+/// `INCAN-T0126`, as for a bound entry, instead of being checked and then failing to lower.
+#[test]
+fn an_owned_parameter_refuses_a_direct_setdefault_entry() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def take(values: Owned[list[int]]) -> int:\n    return len(values)\n\ndef f(mut table: dict[str, list[int]], word: str) -> int:\n    return take(table.setdefault(word, []))\n";
+    let errors = refusals(source)?;
+    assert!(errors.iter().any(|error| error.contains("INCAN-T0126")), "{errors:?}");
+    Ok(())
+}
+
+/// No other way of reaching a dict's value moves it out of the dict into an `Owned[T]` parameter: an index, of a
+/// parameter, a `mut` parameter or a local, and a `get` payload are each refused.
+#[test]
+fn an_owned_parameter_takes_no_stored_dict_value() -> Result<(), Box<dyn std::error::Error>> {
+    let take = "def take(values: Owned[list[int]]) -> int:\n    return len(values)\n\n";
+    for body in [
+        "def f(table: dict[str, list[int]], word: str) -> int:\n    return take(table[word])\n",
+        "def f(mut table: dict[str, list[int]], word: str) -> int:\n    return take(table[word])\n",
+        "def f(word: str) -> int:\n    table = {\"a\": [1]}\n    return take(table[word])\n",
+        "def f(table: dict[str, list[int]], word: str) -> int:\n    if let Some(found) = table.get(word):\n        return take(found)\n    return 0\n",
+    ] {
+        let errors = refusals(&format!("{take}{body}"))?;
+        assert!(!errors.is_empty(), "{body}");
+    }
+    Ok(())
+}

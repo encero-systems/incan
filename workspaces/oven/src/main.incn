@@ -47,8 +47,10 @@ from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import installed_libraries, load_toolchain, readmit_relinked_installation, rust_compiler
-from home_paths import created_generation_line, release_directory
-from target_selection import TargetRequest, require_target_support, run_for_target, supported_targets, target_request
+from home_paths import created_generation_line, release_directory, require_own_folders
+from target_selection import (
+    TargetRequest, compile_only, require_target_support, run_for_target, supported_targets, target_request,
+)
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
     directory_test_sources,
@@ -202,6 +204,12 @@ def targeted_run(request: TargetRequest) -> Result[i32, str]:
 
 def dispatch(command: str, rest: list[str]) -> None:
     """Execute one command, preserving syntax status two separately from runtime failures."""
+    # A home and a bakery are used by the user who owns them. Every command but the version report refuses one of
+    # another user before it reads or starts anything; engines, workers and direct runs alike start only here.
+    if not (command in ["--version", "version"] and len(rest) == 0):
+        match require_own_folders():
+            Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            Ok(_) => pass
     if command == "build" and SOURCE_OPTION in rest:
         describe_build_sources(rest)
         return
@@ -698,6 +706,9 @@ def records_command(command: str, arguments: list[str]) -> None:
                 view_source,
                 authority,
             )
+            if command == "build" and compile_only() and built.is_ok():
+                # RFC 163: a build with `--no-link` says that its programs were not linked.
+                println("compiled, not linked: each program's link plan is in its place in target/incan")
             finish(command, records_library_graph(command, options, source, built), format)
 
 

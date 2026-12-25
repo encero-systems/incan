@@ -9,6 +9,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
+use crate::adapter::file_replacement::while_held;
+
 /// `DELETE`, the right to rename or remove the opened file.
 const DELETE: u32 = 0x0001_0000;
 /// Open a link itself, never what it leads to.
@@ -36,7 +38,8 @@ unsafe extern "system" {
 /// Rename `finished` onto `damaged`, a file in the same volume that may be read-only and open elsewhere.
 ///
 /// `std::fs::rename` asks for the same rename without the read-only flag, and Windows refuses it with "access denied".
-/// Removing the old file first would leave a moment in which a linker finds no file.
+/// Removing the old file first would leave a moment in which a linker finds no file. A file that another process, such
+/// as a scanner, holds open for a moment is waited for ([`while_held`]).
 pub(super) fn replace_read_only(finished: &Path, damaged: &Path) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "a file to replace has no usable name");
     let folder = damaged.parent().ok_or_else(invalid)?;
@@ -61,12 +64,15 @@ pub(super) fn replace_read_only(finished: &Path, damaged: &Path) -> io::Result<(
         .access_mode(DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(finished)?;
-    // SAFETY: the handle is open for the whole call, and the record is initialized for the length given.
-    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FILE_RENAME_INFO_EX, information.cast(), bytes) } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    while_held(|| {
+        // SAFETY: the handle is open for the whole call, and the record is initialized for the length given.
+        let renamed =
+            unsafe { SetFileInformationByHandle(file.as_raw_handle(), FILE_RENAME_INFO_EX, information.cast(), bytes) };
+        if renamed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -98,6 +104,32 @@ mod tests {
         let mut old = String::new();
         reader.read_to_string(&mut old)?;
         assert_eq!(old, "damaged");
+        Ok(())
+    }
+
+    /// A damaged file that another process holds open for a moment, as a scanner does, is waited for.
+    #[test]
+    fn a_damaged_file_held_for_a_moment_is_waited_for() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// Read sharing alone: the holder lets nobody replace the file.
+        const SHARE_READ: u32 = 1;
+
+        let folder = tempfile::tempdir()?;
+        let (finished, damaged) = (folder.path().join("finished.tmp"), folder.path().join("damaged.o"));
+        fs::write(&finished, "whole")?;
+        fs::write(&damaged, "damaged")?;
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(&damaged)?;
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        replace_read_only(&finished, &damaged)?;
+        released.join().map_err(|_| "the holder panicked")?;
+        assert_eq!(fs::read_to_string(&damaged)?, "whole");
         Ok(())
     }
 

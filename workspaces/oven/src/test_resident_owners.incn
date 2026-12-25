@@ -1,10 +1,13 @@
 """A resident endpoint admits its owner alone: a directory or a peer of another owner is refused, never adopted."""
 
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.ipc import Owner, dial, listen, owner_of_path
-from engine_channel import Channel
+from pub::incan_platform.ipc import Owner, dial, listen, own_folder, owner_of_path, process_owner
+from rust::std::process import Command
+from std.environ import get_or
 from std.fs import Path
-from engine_endpoint import foreign_store, handshake, store_owner
+from std.testing import feature, skipif
+from engine_channel import Channel
+from engine_endpoint import handshake, store_owner
 from engine_socket_fixtures import socket_directory
 from engine_state import Identity
 from engine_wire import RefusalKind
@@ -12,6 +15,7 @@ from resident_endpoints import (
     ENGINE_SOCKET,
     WORKER_SOCKET,
     prepare_directory,
+    prepare_directory_for,
     prepare_endpoints,
     resident_socket,
     socket_prefix,
@@ -30,7 +34,7 @@ pub def test_an_endpoint_directory_of_another_owner_is_refused() -> Result[None,
         Ok(_) =>
             assert false, "an endpoint directory of another owner was adopted"
         Err(reason) =>
-            assert reason.endswith("belongs to another user")
+            assert reason.startswith(f"this folder {endpoints.0} belongs to the user {mine.0}, not to {mine.0}-other")
     # A private directory stays usable after it is made private once more.
     prepare_directory(endpoints.0)?
     return Ok(None)
@@ -62,25 +66,65 @@ pub def test_a_client_refuses_an_engine_of_another_owner() -> Result[None, str]:
 
 pub def test_a_store_of_another_owner_is_refused_with_its_cause_and_remedy() -> Result[None, str]:
     """
-    A store this process's user does not own is refused before any engine starts, and the refusal says which folder,
-    why no engine over it can serve, and what to do: an elevated process's store on Windows, another user's elsewhere.
+    A home, a bakery, a store and a resident folder this process's user does not own are refused by one routine, with
+    the same cause and remedy; a store of its own is admitted. The user that owns none of them is named through the
+    routine's seam, so no test needs another user or root.
     """
     scratch = scratch_directory()?
-    mine = owner_of_path(scratch.path().0)?
-    assert store_owner(scratch.path()).map_err((refusal) => refusal.detail)? == mine
-    bakery = Path("C:\\Users\\dev\\.incan\\bakery")
-    elevated = foreign_store(bakery, Owner("S-1-5-32-544"), Owner("S-1-5-21-1-2-3-1001"))
-    assert "C:\\Users\\dev\\.incan\\bakery belongs to the Administrators group" in elevated
-    assert "elevated process" in elevated and "once without elevation" in elevated
-    other = foreign_store(Path("/srv/bakery"), Owner("0"), Owner("501"))
-    assert "/srv/bakery belongs to the user 0, not to 501" in other and "make your user its owner" in other
-    # The root folder belongs to root on Unix; a process run as root, or any Windows account, has no such folder here.
-    if mine.0 != "0" and not mine.0.startswith("S-"):
-        match store_owner(Path("/")):
-            Ok(_) => return Err("a store of another owner was taken")
-            Err(refusal) =>
-                assert refusal.kind == RefusalKind.Identity
-                assert refusal.detail.startswith("the store folder / belongs to the user ")
+    folder = scratch.path()
+    mine = process_owner()?
+    assert store_owner(folder).map_err((refusal) => refusal.detail)? == owner_of_path(folder.0)?
+    other = Owner(f"{mine.0}-other")
+    cause = f"{folder.0} belongs to the user {owner_of_path(folder.0)?.0}, not to {other.0}; make it yours"
+    bakery = "INCAN_BAKERY to a bakery"
+    for role, variable in [("home", "INCAN_HOME to a home"), ("bakery", bakery), ("store", bakery)]:
+        match own_folder(folder.0, role, other):
+            Ok(_) => return Err(f"a {role} of another owner was taken")
+            Err(reason) => assert reason == f"this {role} {cause}, or set {variable} you own", reason
+    match prepare_directory_for(folder.0, other):
+        Ok(_) => return Err("a resident folder of another owner was made private")
+        Err(reason) => assert reason.startswith(f"this folder {cause}"), reason
+    # A folder that does not exist yet passes: this process creates it, so its user owns it.
+    own_folder(folder.joinpath("later").0, "home", other)?
+    return Ok(None)
+
+
+@skipif(feature("running-as-root"), "root owns every system folder, so none of another owner is at hand")
+pub def test_every_command_route_refuses_a_home_or_bakery_of_another_owner() -> Result[None, str]:
+    """
+    A direct run, a build, which starts compiler workers and an engine, and an engine started on its own all refuse a
+    home of another owner with the same message, before they read or start anything; a bakery of another owner is
+    refused the same way. The system's own folder belongs to the system, never to a test's user.
+    """
+    scratch = scratch_directory()?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut system = get_or("SystemRoot", "")
+    if system == "":
+        system = "/"
+    assert owner_of_path(system)? != process_owner()?, "the test's user owns the system folder"
+    for arguments in [["run", "--direct", "main.incn"], ["build", "main.incn"], ["--internal-engine"]]:
+        result = Command
+            .new(binary)
+            .current_dir(scratch.path().0)
+            .args(arguments)
+            .env("INCAN_HOME", system)
+            .env_remove("INCAN_BAKERY")
+            .output()
+            .map_err((error) => str(error))?
+        said = result.stderr.decode("utf-8", "replace").unwrap_or("")
+        assert not result.status.success(), f"{arguments[0]} ran over a home of another owner"
+        assert ": this home " in said and "make it yours, or set INCAN_HOME to a home you own" in said, said
+    result = Command
+        .new(binary)
+        .current_dir(scratch.path().0)
+        .args(["build", "main.incn"])
+        .env("INCAN_HOME", scratch.path().joinpath("home").0)
+        .env("INCAN_BAKERY", system)
+        .output()
+        .map_err((error) => str(error))?
+    said = result.stderr.decode("utf-8", "replace").unwrap_or("")
+    assert not result.status.success(), "a build ran over a bakery of another owner"
+    assert ": this bakery " in said and "set INCAN_BAKERY to a bakery you own" in said, said
     return Ok(None)
 
 

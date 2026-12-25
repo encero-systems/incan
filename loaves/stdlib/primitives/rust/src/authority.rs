@@ -79,7 +79,9 @@ fn selected_invocation() -> &'static Invocation {
 /// Incan program therefore runs within exactly what its parent may do at the call, in every mode, as RFC 104's limits
 /// do. The policy is asked without recording a decision, so selecting the child's variables is none of the program's
 /// decisions. Names and values are the host's own strings: a name that is not Unicode passes only under a grant
-/// without a key, as no key grant can name it. Nothing selected is handed back to the caller: the values and the
+/// without a key, as no key grant can name it. On Windows the child also receives `SystemRoot`, which no policy
+/// decides: a program there cannot open a socket without it, and some cannot start, and it only names the folder the
+/// system is installed in. Nothing selected is handed back to the caller: the values and the
 /// policy go into the command alone.
 pub fn prepare_contained_child(command: &mut Command) -> bool {
     let restrictions = active_restrictions().unwrap_or_default();
@@ -165,11 +167,12 @@ fn prepare_child(
             })
         });
     command.env_clear();
-    if let Some(capability) = identity {
-        for (name, value) in variables {
-            if readable_variable(&selected.source, &capability, &name, restrictions) {
-                command.env(name, value);
-            }
+    for (name, value) in variables {
+        let readable = identity
+            .as_ref()
+            .is_some_and(|capability| readable_variable(&selected.source, capability, &name, restrictions));
+        if readable || cfg!(windows) && name.eq_ignore_ascii_case("SystemRoot") {
+            command.env(name, value);
         }
     }
     command.env(INVOCATION_AUTHORITY_CHANNEL, child);

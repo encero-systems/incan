@@ -33,6 +33,7 @@ test_release_paths.incn	-	-	-	-
 test_release_pin.incn	tool:git	-	-	-
 test_release_pin_graph.incn	-	-	-	-
 test_release_receipt_record.incn	-	-	-	-
+test_release_registry_index.incn	-	-	-	-
 test_release_relocation.incn	-	-	-	-
 test_release_seed.incn	tool:git	-	-	-
 test_release_script_tests.incn	tool:/bin/sleep	-	-	-

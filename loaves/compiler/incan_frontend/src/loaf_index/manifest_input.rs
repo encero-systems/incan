@@ -162,7 +162,9 @@ impl Drop for TestHome {
     }
 }
 
-/// Use an explicit absolute home, or an installed executable's toolchain home; never write into a build directory.
+/// Use an explicit absolute home, or an installed executable's toolchain home; never write into a build directory. A
+/// home another user owns has no records here: a compiler started outside Oven's own check of the home neither reads
+/// nor writes records in it.
 pub(super) fn cache_path(key: &str) -> Option<PathBuf> {
     #[cfg(test)]
     let explicit = TEST_HOME.with(|selected| selected.borrow().clone());
@@ -179,7 +181,21 @@ pub(super) fn cache_path(key: &str) -> Option<PathBuf> {
         let root = bin.parent()?;
         (bin.file_name()? == "bin" && root.join("toolchain.json").is_file()).then(|| root.to_owned())
     })?;
-    Some(manifest_cache_directory(&root).join(format!("{key}.identity.crumb")))
+    own_home(&root).then(|| manifest_cache_directory(&root).join(format!("{key}.identity.crumb")))
+}
+
+/// Whether the user this process runs as owns `home`, or it does not exist yet, as Oven checks every home: read once
+/// per process, whose home does not change while it runs, and on every call in tests, which select their own.
+fn own_home(home: &Path) -> bool {
+    let checked = || {
+        home.to_str()
+            .is_some_and(|folder| incan_platform_clock::require_own_folder(folder, "home").is_ok())
+    };
+    if cfg!(test) {
+        return checked();
+    }
+    static OWNED: OnceLock<bool> = OnceLock::new();
+    *OWNED.get_or_init(checked)
 }
 
 /// An optional private Crumb is selected only by current observations. Legacy filenames are independent.

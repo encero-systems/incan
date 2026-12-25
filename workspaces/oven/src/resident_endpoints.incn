@@ -18,8 +18,10 @@ from pub::incan_platform.ipc import (
     Owner,
     dial_live,
     is_socket,
+    make_own_folder,
     only_owner_reaches,
-    owner_of_path,
+    own_folder,
+    process_owner,
     restrict_to_owner,
     short_endpoint_folder,
 )
@@ -187,38 +189,49 @@ pub def socket_prefix(directory: str) -> Result[str, str]:
     # The separator, the directory's digest and the longest resident name.
     if len(resolved.0.encode()) + 1 + DIRECTORY_CHARACTERS + RESIDENT_NAME <= MAX_SOCKET_PATH:
         return Ok(resolved.joinpath(identity).0)
-    # 3. Device and inode identify the directory independently of its spelling.
-    owner = owner_of_path(directory)?
+    # 3. Device and inode identify the directory independently of its spelling. The short folder is the one this
+    #    process's user owns, the same user the Platform's endpoint folder is named after.
+    owner = process_owner()?
     endpoints = short_endpoint_folder(owner)?
     prepare_endpoints(endpoints, owner)?
     return Ok(Path(endpoints).joinpath(identity).0)
 
 
 pub def prepare_directory(directory: str) -> Result[None, str]:
-    """
-    Make a resident's private directory, and refuse one that anyone else can enter.
+    """Make a resident's private directory for the user this process runs as; see `prepare_directory_for`."""
+    return prepare_directory_for(directory, process_owner()?)
 
-    1. Create it, with its parents.
-    2. Restrict it to the user.
-    3. Refuse it when group or others can still enter it.
+
+pub def prepare_directory_for(directory: str, running: Owner) -> Result[None, str]:
     """
-    # 1. The directory exists, with the parents it needs.
-    Path(directory).mkdir(true, true).map_err((error) => f"{directory}: {error.message()}")?
-    # 2. Only the user can enter it, whatever mode or access list it was created with.
+    Make a resident's private directory for the user `running`, and refuse one that another user owns or that anyone
+    else can enter.
+
+    1. Create it, with its parents, as the user's own: on Windows what an elevated process creates is taken over by
+       its account, so a machine whose every process is elevated can use it.
+    2. Refuse it when another user owns it, before anything about it changes.
+    3. Restrict it to the user.
+    4. Refuse it when group or others can still enter it.
+    """
+    # 1. The directory exists, with the parents it needs; a directory that existed is left as it is.
+    make_own_folder(directory)?
+    # 2. A process never makes another user's directory its own: root would change it, anyone else would fail midway.
+    own_folder(directory, "folder", running)?
+    # 3. Only the user can enter it, whatever mode or access list it was created with.
     restrict_to_owner(directory)?
-    # 3. A directory that group or others can still enter is never trusted with a socket.
+    # 4. A directory that group or others can still enter is never trusted with a socket.
     if not only_owner_reaches(directory)?:
         return Err(f"{directory} is accessible to others")
     return Ok(None)
 
 
-pub def prepare_endpoints(directory: str, owner: Owner) -> Result[None, str]:
+pub def prepare_endpoints(directory: str, running: Owner) -> Result[None, str]:
     """
-    Make the user's endpoint directory and refuse one that is a link, belongs to another user, or is open to others.
+    Make the endpoint directory of the user `running` and refuse one that is a link, belongs to another user, or is
+    open to others.
 
     1. A link in its place is never followed.
-    2. Make it private, as any resident directory.
-    3. It must belong to the user who owns the home.
+    2. Make it private, as any resident directory, which refuses one that another user owns.
     """
     # 1. A link could be swapped for another user's directory after the checks, so none is accepted.
     match symlink_metadata(f"{directory}"):
@@ -227,12 +240,9 @@ pub def prepare_endpoints(directory: str, owner: Owner) -> Result[None, str]:
                 return Err(f"{directory} is a link")
         # Nothing is there yet: step 2 creates it, and reports any other reason it cannot.
         Err(_) => pass
-    # 2. Creation, the mode and the refusal of a directory others can enter are those of every resident directory.
-    prepare_directory(directory)?
-    # 3. A directory made by another user is refused even when its mode is private.
-    if owner_of_path(directory)? != owner:
-        return Err(f"{directory} belongs to another user")
-    return Ok(None)
+    # 2. Creation, the owner, the mode and the refusal of a directory others can enter are those of every resident
+    #    directory.
+    return prepare_directory_for(directory, running)
 
 
 def require_socket(path: str) -> Result[None, str]:

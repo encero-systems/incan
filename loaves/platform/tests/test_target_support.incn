@@ -1,0 +1,78 @@
+"""A target support's typed record states who links for the target and the contract the linking host checks."""
+
+from std.primitives.crumb.values import Value
+from std.tempfile import TemporaryDirectory
+from loaf.store.record_rows import StoreRow
+from loaf.target_support import CRuntime, FinalLink, SupportComponent, TargetSupportRecord
+
+const DIGEST: str = "81d123f834111ebeaf8b1eed0e93b0b66ea4bcf4cc1d3836d9a0314d4ea94a73"
+# rust-lld.exe of Rust 1.98.0 for Windows. Measured on the Windows host, and the same in the pinned `rustc` component
+# for x86_64-pc-windows-msvc (archive xz_hash a29cdefc01c747e15270ec64878adba4b0a88afaa7f19e3abf9231106fbd381b),
+# below `lib/rustlib/x86_64-pc-windows-msvc/bin`.
+const LINKER_DIGEST: str = "f436ddda2f519c5ad18b7c7b09a3eadc2d4fc1be88cd9280cc472740fc3b7389"
+
+
+def windows_record() -> TargetSupportRecord:
+    """A complete record of a target whose final link runs on the target host."""
+    return TargetSupportRecord(
+        target="x86_64-pc-windows-msvc", release="0.6.0-dev.17", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
+        final_link=FinalLink.TargetHost, linker="rust-lld.exe", linker_sha256=LINKER_DIGEST, minimum_sdk="10.0.26100.0",
+        minimum_build_tools="14.44.35207", c_runtime=CRuntime.Static,
+        system_libraries=["kernel32.lib", "ntdll.lib", "libcmt.lib", "libvcruntime.lib", "libucrt.lib"],
+        components=[SupportComponent(name="rust-std", archive_sha256=DIGEST)],
+    )
+
+
+pub def test_a_support_record_reads_back_what_was_written() -> Result[None, str]:
+    """
+    1. A target-host record written into a support directory reads back field for field.
+    2. A directory without a record has none.
+    """
+    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    directory = scratch.path()
+    # 1. The written row round-trips.
+    assert TargetSupportRecord.read(directory)? is None
+    written = windows_record()
+    written.write(directory)?
+    match TargetSupportRecord.read(directory)?:
+        None => return Err("the written support record was not found")
+        Some(found) =>
+            assert found.final_link == FinalLink.TargetHost
+            assert found.linker == "rust-lld.exe"
+            assert found.linker_sha256 == LINKER_DIGEST
+            assert found.minimum_sdk == "10.0.26100.0"
+            assert found.system_libraries == windows_record().system_libraries
+            assert found.c_runtime == CRuntime.Static
+            assert found.code_options() == ["-C", "target-feature=+crt-static"]
+            assert len(found.components) == 1
+            assert found.components[0].name == "rust-std"
+            assert found.encode()? == written.encode()?
+    return Ok(None)
+
+
+pub def test_a_support_record_refuses_an_incomplete_link_contract() -> Result[None, str]:
+    """
+    1. A target-host record without its linker digest or with a path for a system library is refused.
+    2. A record that links here needs no linker.
+    3. A row of another shape is refused as a support record.
+    """
+    # 1. The contract the linking host checks is complete before it is written.
+    mut missing = windows_record()
+    missing.linker_sha256 = ""
+    assert missing.encode().is_err()
+    mut pathed = windows_record()
+    pathed.system_libraries = ["C:\\sdk\\kernel32.lib"]
+    assert pathed.encode().is_err()
+    # 2. A link on this host takes its tools from the description's platform files.
+    mut here = windows_record()
+    here.final_link = FinalLink.Here
+    here.linker = ""
+    here.linker_sha256 = ""
+    here.minimum_sdk = ""
+    here.minimum_build_tools = ""
+    assert TargetSupportRecord.decode(here.encode()?)?.final_link == FinalLink.Here
+    # 3. Another record's bytes are not a support record.
+    other = StoreRow.define(b"tgtoth\x00", "incan.target-support-other/1", [("target", "string")])
+    data = other.encode("other", [Value.Text("x86_64-pc-windows-msvc")]).map_err((error) => error.message())?
+    assert TargetSupportRecord.decode(data).is_err()
+    return Ok(None)

@@ -11,7 +11,8 @@ use std::path::Path;
 /// then, a reader finds no file at `destination`. A read-only program is replaced this way, as Unix replaces it.
 ///
 /// The old program runs to its end from its new name. Each call first deletes the old files of this program that are
-/// free; one that still runs, or that belongs to another process that still runs, stays for a later call.
+/// free; one that still runs, or that belongs to another process that still runs, stays for a later call. To find them,
+/// each call on Windows lists the folder of `destination`.
 ///
 /// 1. A failure of the first rename for any other reason is returned as it is, and so is a refusal when `destination`
 ///    is not a regular file or cannot be renamed. Nothing has changed then.

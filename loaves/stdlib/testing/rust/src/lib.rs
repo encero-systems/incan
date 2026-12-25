@@ -5,8 +5,9 @@
 
 #![deny(clippy::unwrap_used)]
 
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Mutex, Once, OnceLock, PoisonError, TryLockError};
 
 pub use incan_lang::lang::testing::{
     RUNNER_ONLY_MARKER_NAMES, TESTING_MARKER_FIXTURE, TESTING_MARKER_MARK, TESTING_MARKER_PARAMETRIZE,
@@ -160,19 +161,13 @@ static FIXTURE_REMOVAL: Once = Once::new();
 /// The process's working directory before any built-in fixture made a directory, where the exit hook returns to.
 static FIRST_WORKING_DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-unsafe extern "C" {
-    /// The C library's exit hook. `std::process::exit` and a return from `main` run it, so it runs when libtest's
-    /// harness ends, whether its tests passed or failed.
-    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
-}
-
 /// Remove `path`, a directory built-in fixtures made, when the test process exits; registering it again does nothing. A
-/// failed or panicking test is caught by the harness, which still exits through the hook, so its directories go too.
+/// failed or panicking test is caught by the harness, which still exits through the hook, so its directories go too. A
+/// process that is killed or aborts runs no hook, and its directories stay.
 pub fn remove_at_exit(path: PathBuf) {
     FIXTURE_REMOVAL.call_once(|| {
         let _ = FIRST_WORKING_DIRECTORY.set(std::env::current_dir().ok());
-        // SAFETY: the callback is a plain function that captures nothing and does not unwind.
-        let _ = unsafe { atexit(remove_fixture_directories) };
+        exit_hook::install();
     });
     let mut directories = FIXTURE_DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner);
     if !directories.contains(&path) {
@@ -180,18 +175,105 @@ pub fn remove_at_exit(path: PathBuf) {
     }
 }
 
-/// Remove every directory registered with [`remove_at_exit`]. A directory that is already gone is no failure. A
-/// `tmp_workdir` test leaves the process inside its directory, which Windows does not remove while it is any process's
-/// working directory, so the process first returns to the directory it started in.
-extern "C" fn remove_fixture_directories() {
-    let directories = std::mem::take(&mut *FIXTURE_DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner));
+/// Remove every directory registered with [`remove_at_exit`], and name one that stays behind on standard error. A
+/// directory that is already gone is no failure. A process inside one first returns to the directory it started in,
+/// because Windows does not remove a working directory.
+fn remove_fixture_directories() {
+    // On Windows the other threads are gone by now, and one may have ended while it held the lock.
+    let mut registered = match FIXTURE_DIRECTORIES.try_lock() {
+        Ok(registered) => registered,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            report("incan: the test directories of this process stay behind: their list is in use\n");
+            return;
+        }
+    };
+    let directories = std::mem::take(&mut *registered);
     let current = std::env::current_dir().ok();
     let first = FIRST_WORKING_DIRECTORY.get().and_then(Option::as_deref);
     if let Some(first) = return_directory(&directories, current.as_deref(), first) {
         let _ = std::env::set_current_dir(first);
     }
     for directory in directories {
-        let _ = std::fs::remove_dir_all(directory);
+        match std::fs::remove_dir_all(&directory) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                report(&format!(
+                    "incan: the test directory {} stays behind: {error}\n",
+                    directory.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Write a message to standard error without its lock, which a thread that has ended may still hold.
+fn report(message: &str) {
+    #[cfg(unix)]
+    let stream = std::os::fd::AsFd::as_fd(&std::io::stderr()).try_clone_to_owned();
+    #[cfg(windows)]
+    let stream = std::os::windows::io::AsHandle::as_handle(&std::io::stderr()).try_clone_to_owned();
+    if let Ok(stream) = stream {
+        let _ = std::fs::File::from(stream).write_all(message.as_bytes());
+    }
+}
+
+#[cfg(not(windows))]
+mod exit_hook {
+    //! The C library's exit hook, which `std::process::exit` and a return from `main` both run.
+
+    unsafe extern "C" {
+        /// Run `callback` when the process exits.
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+
+    /// Remove the fixture directories when libtest's harness ends, whether its tests passed or failed.
+    pub(super) fn install() {
+        // SAFETY: the callback is a plain function that captures nothing and does not unwind.
+        let _ = unsafe { atexit(remove) };
+    }
+
+    /// The callback the C library runs.
+    extern "C" fn remove() {
+        super::remove_fixture_directories();
+    }
+}
+
+#[cfg(windows)]
+mod exit_hook {
+    //! The loader's notice that the process ends. On Windows `std::process::exit`, with which the harness reports a
+    //! failed test, does not run the C library's exit hooks, but every regular exit gives this notice to the callbacks
+    //! listed in the image's `.CRT$XL*` sections.
+
+    use std::ffi::c_void;
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const DLL_PROCESS_DETACH: u32 = 0;
+
+    /// One entry of the callback list. The linker sorts the list by section name between the C runtime's own `$XLA`
+    /// and `$XLZ`.
+    type Callback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+
+    // SAFETY: the C runtime reserves this section for pointers of exactly this function type.
+    #[used]
+    #[unsafe(link_section = ".CRT$XLI")]
+    static CALLBACK: Callback = notice;
+
+    /// Set once a directory is registered, so the callback does nothing in any other program.
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// Let the callback remove the fixture directories, and keep it in the linked program.
+    pub(super) fn install() {
+        black_box(&raw const CALLBACK);
+        INSTALLED.store(true, Ordering::Release);
+    }
+
+    /// Runs on every thread start and end, and at the process's end after Windows ended the other threads.
+    unsafe extern "system" fn notice(_image: *mut c_void, reason: u32, _reserved: *mut c_void) {
+        if reason == DLL_PROCESS_DETACH && INSTALLED.load(Ordering::Acquire) {
+            super::remove_fixture_directories();
+        }
     }
 }
 
@@ -333,6 +415,43 @@ mod tests {
         assert_marker_runtime_misuse(TESTING_MARKER_PARAMETRIZE, || {
             parametrize("value".to_string(), vec![1]);
         })?;
+        Ok(())
+    }
+
+    /// The variable that hands [`a_process_uses_a_fixture_directory`] its directory and how to end.
+    const ENDING: &str = "INCAN_TEST_FIXTURE_ENDING";
+
+    /// Started by the test below as a process of its own: work inside a registered directory, then pass or fail.
+    #[test]
+    #[ignore = "started as a child process by a_process_that_ends_removes_its_fixture_directories"]
+    fn a_process_uses_a_fixture_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let (ending, directory) = std::env::var(ENDING)?
+            .split_once(' ')
+            .map(|(ending, directory)| (ending.to_owned(), std::path::PathBuf::from(directory)))
+            .ok_or("no directory")?;
+        std::fs::create_dir_all(directory.join("inside"))?;
+        remove_at_exit(directory.clone());
+        std::env::set_current_dir(directory.join("inside"))?;
+        std::fs::write("file", "x")?;
+        assert_ne!(ending, "fails");
+        Ok(())
+    }
+
+    /// The directory goes when the harness ends, after a passed and after a failed test, also when it was the
+    /// working directory.
+    #[test]
+    fn a_process_that_ends_removes_its_fixture_directories() -> Result<(), Box<dyn std::error::Error>> {
+        for ending in ["passes", "fails"] {
+            let directory = std::env::temp_dir().join(format!("incan-test-{}-{ending}", std::process::id()));
+            let ended = std::process::Command::new(std::env::current_exe()?)
+                .args(["tests::a_process_uses_a_fixture_directory", "--exact", "--ignored"])
+                .env(ENDING, format!("{ending} {}", directory.display()))
+                .output()?;
+            let output = String::from_utf8_lossy(&ended.stdout);
+            assert!(output.contains("running 1 test"), "{output}");
+            assert_eq!(ended.status.success(), ending == "passes", "{output}");
+            assert!(!directory.exists(), "{} stays behind", directory.display());
+        }
         Ok(())
     }
 

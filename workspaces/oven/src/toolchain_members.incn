@@ -8,6 +8,7 @@ from compiler_facts import rust_fact_files
 from json_fields import required_items, required_text, string_value
 from toolchain import Toolchain
 from toolchain_switch import DECOMPRESSED_ARCHIVE, SIGNER_DIRECTORY
+from pub::incan_platform.target_names import program_spellings
 
 
 # The modes a pack gives its members: a directory's, and a file's by whether it runs and whether it is read-only.
@@ -78,10 +79,14 @@ pub def admit_archive_member(member: str) -> Result[None, str]:
 
 
 pub def admit_toolchain_path(path: str) -> Result[None, str]:
-    """Admit a portable relative path inside a toolchain that names none of the entries an installation binds itself."""
+    """
+    Admit a portable relative path inside a toolchain that names none of the entries an installation binds itself. The
+    bound Oven is reserved under both program spellings, `bin/incan` and `bin/incan.exe`, on every host: a Windows host
+    starts `bin/incan.exe` in place of `bin/incan` when both exist, and an archive is read on hosts other than its own.
+    """
     if let Some(problem) = portable_path_problem(path):
         return Err(f"{path} {problem}")
-    for reserved in ["sysroot", SIGNER_DIRECTORY, DECOMPRESSED_ARCHIVE, OVEN_MEMBER]:
+    for reserved in ["sysroot", SIGNER_DIRECTORY, DECOMPRESSED_ARCHIVE] + program_spellings(OVEN_MEMBER):
         if starts_with_entry(path, reserved):
             return Err(f"{path} names the entry `{reserved}`, which the installation binds itself")
     return Ok(None)

@@ -7,6 +7,7 @@ from rust_macro_compiler import capture_rust_compiler
 from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import macro_artifacts
 from rust_manifest import RustFacet, package_environment
+from target_link import target_code_options
 from target_selection import cross_target
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -30,7 +31,7 @@ pub def capture_mixed_compiler(
     if let Some(selected) = unit.mixed_rust:
         if mixed_macro_process(unit, toolchain)?:
             reads = unit_compiler_reads(unit, toolchain, descriptor)?
-            mut flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
+            mut flags = selection_arguments(unit, selected)? + ["--out-dir", output.parent().0]
             if analysis_only:
                 flags.extend(["--emit", "metadata"])
             else:
@@ -58,8 +59,11 @@ pub def feature_arguments(unit: UnitDescription) -> list[str]:
     return arguments
 
 
-pub def selection_arguments(unit: UnitDescription, selected: RustFacet) -> list[str]:
-    """Frame the same Rust input, crate kind and dependency bindings for its dep-info request."""
+pub def selection_arguments(unit: UnitDescription, selected: RustFacet) -> Result[list[str], str]:
+    """
+    Frame the same Rust input, crate kind and dependency bindings for its dep-info request, with the target's code
+    options (`target_code_options`), which decide what a `cfg` sees as every other compile for the target does.
+    """
     kind = match unit.kind:
         "program" => "bin"
         _ => "lib"
@@ -72,5 +76,5 @@ pub def selection_arguments(unit: UnitDescription, selected: RustFacet) -> list[
     for directory in unit.search:
         arguments.extend(["-L", f"dependency={directory}"])
     if cross_target() != "":
-        arguments.extend(["--target", cross_target()])
-    return arguments
+        arguments.extend(["--target", cross_target()] + target_code_options(false)?)
+    return Ok(arguments)

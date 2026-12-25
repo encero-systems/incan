@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1208,23 +1207,7 @@ fn publish(path: &Path, frames: Vec<Vec<u8>>) -> Result<(), String> {
     let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
-    let temporary = path.with_extension(format!("pending-{}", std::process::id()));
-    let mut output = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| format!("cannot open compiled graph output {}: {error}", temporary.display()))?;
-    for frame in frames {
-        output
-            .write_all(&frame)
-            .map_err(|error| format!("cannot write compiled graph output {}: {error}", temporary.display()))?;
-    }
-    output
-        .flush()
-        .map_err(|error| format!("cannot flush compiled graph output {}: {error}", temporary.display()))?;
-    drop(output);
-    std::fs::rename(&temporary, path)
+    super::whole_file::publish(path, frames)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 

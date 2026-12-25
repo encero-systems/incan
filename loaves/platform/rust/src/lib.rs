@@ -25,6 +25,7 @@ pub use endpoint_folder::endpoint_folder;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
+pub use folder_owner::{foreign_folder, make_own_folder, own_folder, require_own_folder};
 pub use mirror_path::mirror_relative;
 pub use named_program::named_program;
 pub use ownership::{
@@ -74,11 +75,14 @@ mod compiler_containment;
 mod detached_process;
 mod endpoint_folder;
 mod filesystem_volume;
+mod folder_owner;
 #[cfg(test)]
 mod local_sockets_tests;
 mod mirror_path;
 mod named_program;
 mod ownership;
+#[cfg(test)]
+mod primitive_children;
 #[cfg(unix)]
 mod process_boundary;
 mod process_group;
@@ -90,6 +94,8 @@ mod programs;
 mod request_jobs;
 mod search_path;
 mod stamp_clock;
+#[cfg(test)]
+mod test_folder;
 #[cfg(windows)]
 mod windows_build_tools;
 #[cfg(windows)]
@@ -757,6 +763,7 @@ mod tests {
         use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            /// Open the process numbered `process` with the rights `access`; returns null when there is none to open.
             fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
         }
         /// `PROCESS_QUERY_LIMITED_INFORMATION`.
