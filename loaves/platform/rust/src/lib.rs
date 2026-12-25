@@ -35,6 +35,7 @@ pub use process_boundary::{
 };
 pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
 pub use process_leases::{hold_lease, open_free_lease};
+pub use programs::{find_program, is_program};
 pub use search_path::{join_search_path, split_search_path};
 pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
@@ -68,6 +69,7 @@ mod ownership;
 mod process_boundary;
 mod process_group;
 mod process_leases;
+mod programs;
 mod search_path;
 mod stamp_clock;
 #[cfg(windows)]
