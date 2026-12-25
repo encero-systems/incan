@@ -242,6 +242,7 @@ pub use dependency_interface::{
     executable_frames, executable_module_value, executable_scope_value, restore_executable_body_value,
     restore_executable_module_value, restore_executable_scope_value, to_atom, to_cell,
 };
+pub use dependency_interface::{PackageRows, ResolvedRows, current_identity, stored_identity};
 
 /// Immutable public-export projections for source dependencies, keyed by the same canonical module names as the
 /// dependency AST closure.

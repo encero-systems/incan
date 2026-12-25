@@ -97,6 +97,7 @@ fn a_module_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
         assert_eq!(restored, module);
 
         let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],
             body_ir: stored.directory.clone(),

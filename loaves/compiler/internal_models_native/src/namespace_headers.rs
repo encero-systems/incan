@@ -12,6 +12,8 @@ use internal_models_bindings::{Description, Value};
 const OLD_SELECTOR: &[u8] = b"grnmh1\x00";
 const SELECTOR: &[u8] = b"grnmh2\x00";
 const STORAGE_SELECTOR: &[u8] = b"grnmh3\x00";
+/// A header whose package roots name rows of its package path table in place of their spans.
+const PATHS_SELECTOR: &[u8] = b"grnmh4\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
 /// The most package roots a header lists. Its lowering witnesses, one per body, are bounded by the record's bytes.
 const MAX_ENTRIES: usize = 4096;
@@ -27,6 +29,8 @@ pub struct NamespaceHeaderValue {
     pub package_roots: Vec<String>,
     pub call_reads: Vec<SettledCallRead>,
     pub stored_callable_evidence: Vec<u8>,
+    /// The namespace's package path table, one encoded path per row; empty in a predecessor's header.
+    pub package_paths: Vec<Vec<u8>>,
 }
 crate::incan_debug::incan_debug!(NamespaceHeaderValue {
     module,
@@ -34,7 +38,8 @@ crate::incan_debug::incan_debug!(NamespaceHeaderValue {
     lowering_inputs,
     package_roots,
     call_reads,
-    stored_callable_evidence
+    stored_callable_evidence,
+    package_paths
 });
 
 /// Describe the header and the diagnostics that can be delivered without opening the checked namespace frame.
@@ -45,6 +50,9 @@ fn description(version: u8) -> Description {
         ModelField::new(b"module", "module", "string"),
         ModelField::new(b"roots_", "package_roots", "list<string>"),
     ];
+    if version >= 4 {
+        fields.insert(3, ModelField::new(b"paths_", "package_paths", "list<binary>"));
+    }
     if version >= 3 {
         fields.push(ModelField::new(b"stores", "stored_callable_evidence", "binary"));
     }
@@ -52,7 +60,9 @@ fn description(version: u8) -> Description {
         fields.push(ModelField::new(b"warn__", "warnings", "binary"));
     }
     fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
-    let (selector, path) = if version >= 3 {
+    let (selector, path) = if version >= 4 {
+        (PATHS_SELECTOR, "incan.checker-graph-namespace-header/4")
+    } else if version >= 3 {
         (STORAGE_SELECTOR, "incan.checker-graph-namespace-header/3")
     } else if version == 2 {
         (SELECTOR, "incan.checker-graph-namespace-header/2")
@@ -69,6 +79,8 @@ fn validate(value: &NamespaceHeaderValue) -> Result<(), String> {
         || value.identity_proof.is_empty()
         || value.identity_proof.len() > MAX_PROOF_BYTES
         || value.package_roots.len() > MAX_ENTRIES
+        || value.package_paths.len() > MAX_ENTRIES
+        || value.package_paths.iter().any(Vec::is_empty)
     {
         return Err("invalid checked namespace header".into());
     }
@@ -117,7 +129,16 @@ fn encode_header(value: &NamespaceHeaderValue, warnings: &[u8]) -> Result<Vec<u8
             Value::List(value.package_roots.iter().cloned().map(Value::Text).collect()),
         ),
     ];
-    let (selector, version) = if !value.stored_callable_evidence.is_empty() {
+    let (selector, version) = if !value.package_paths.is_empty() {
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(3, required_value(b"paths_", Value::List(paths)));
+        fields.push(required_value(
+            b"stores",
+            Value::Binary(value.stored_callable_evidence.clone()),
+        ));
+        fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        (PATHS_SELECTOR, 4)
+    } else if !value.stored_callable_evidence.is_empty() {
         fields.push(required_value(
             b"stores",
             Value::Binary(value.stored_callable_evidence.clone()),
@@ -143,7 +164,7 @@ pub fn decode_namespace_header(encoded: &[u8]) -> Result<NamespaceHeaderValue, S
 pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(NamespaceHeaderValue, Vec<u8>), String> {
     let [row]: [_; 1] = decode_rows(
         encoded,
-        &vec![description(3), description(2), description(1)],
+        &vec![description(4), description(3), description(2), description(1)],
         MAX_GRAPH_RECORD_BYTES,
     )?
     .try_into()
@@ -151,16 +172,32 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
     let Value::Record(mut fields) = row.value else {
         return Err("checked namespace header is not a record".into());
     };
-    let stored_callable_evidence = if row.key.as_slice() == STORAGE_SELECTOR && fields.len() == 7 {
+    let package_paths = if row.key.as_slice() == PATHS_SELECTOR && fields.len() == 8 {
+        let paths = items(&fields.remove(3).value)?
+            .iter()
+            .map(|value| match value {
+                Value::Binary(path) => Ok(path.clone()),
+                _ => Err("checked namespace header has an invalid package path".to_owned()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if paths.is_empty() {
+            return Err("checked namespace header has an empty package path table".into());
+        }
+        paths
+    } else {
+        Vec::new()
+    };
+    let has_paths = row.key.as_slice() == PATHS_SELECTOR;
+    let stored_callable_evidence = if (has_paths || row.key.as_slice() == STORAGE_SELECTOR) && fields.len() == 7 {
         match fields.remove(4).value {
-            Value::Binary(evidence) if !evidence.is_empty() => evidence,
+            Value::Binary(evidence) if has_paths || !evidence.is_empty() => evidence,
             _ => return Err("checked namespace header has no stored callable evidence".into()),
         }
     } else {
         Vec::new()
     };
     let warnings = match row.key.as_slice() {
-        STORAGE_SELECTOR if fields.len() == 6 => match fields.remove(4).value {
+        STORAGE_SELECTOR | PATHS_SELECTOR if fields.len() == 6 => match fields.remove(4).value {
             Value::Binary(warnings) => warnings,
             _ => return Err("checked namespace header has invalid warnings".into()),
         },
@@ -188,6 +225,7 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
         package_roots: items(&roots.value)?.iter().map(text).collect::<Result<Vec<_>, _>>()?,
         call_reads: decoded_call_reads(&calls.value).map_err(|fault| format!("{fault:?}"))?,
         stored_callable_evidence,
+        package_paths,
     };
     validate(&value)?;
     Ok((value, warnings))
@@ -224,6 +262,7 @@ fn header_from_view(view: GraphNamespaceView) -> Result<(Option<Vec<u8>>, Vec<St
         package_roots: view.package_roots,
         call_reads: view.call_reads,
         stored_callable_evidence: view.stored_callable_evidence,
+        package_paths: view.package_paths,
     };
     let encoded = encode_header(&header, warnings)?;
     Ok((Some(encoded), header.package_roots))

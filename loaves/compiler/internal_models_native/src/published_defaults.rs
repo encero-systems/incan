@@ -71,6 +71,7 @@ published_defaults!(GraphNamespaceValue {
     __incan_default_call_reads_known -> bool = true,
     __incan_default_identity_proof -> Vec<u8> = Vec::new(),
     __incan_default_stored_callable_evidence -> Vec<u8> = Vec::new(),
+    __incan_default_package_paths -> Vec<Vec<u8>> = Vec::new(),
 });
 
 published_defaults!(CompiledBodyValue {

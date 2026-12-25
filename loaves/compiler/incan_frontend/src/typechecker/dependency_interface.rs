@@ -39,6 +39,7 @@ pub use checked_namespace::{
     executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,
     restore_executable_scope_value, to_atom, to_cell,
 };
+pub use checked_namespace::{PackageRows, ResolvedRows, current_identity, stored_identity};
 use serde::Serialize;
 use stable_encoding::stable_encode;
 

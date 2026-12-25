@@ -9,6 +9,7 @@ use crate::{
     CanonicalSymbolId, HirSourceSpan, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
+use crate::stable_identity::package_path::{PackageDeclarationPath, PackagePathStep};
 use crate::stable_identity::{DeclarationSignature, StableDeclarationId, StableDeclarationLocation};
 
 /// Logical projection format for position-independent Incan names.
@@ -236,6 +237,66 @@ pub fn decode_checked_declaration_bytes(bytes: &[u8]) -> Result<CanonicalSymbolI
         scope_discriminant,
         declaration_span,
     })
+}
+
+/// Encode a package declaration path for a binary field: its top-level declaration as its library's declaration row is
+/// keyed, then each named member step below it. The bytes hold no span and no ordinal.
+pub fn encode_package_path_bytes(path: &PackageDeclarationPath) -> Vec<u8> {
+    let mut payload = Vec::new();
+    encode_component(&mut payload, path.declaration());
+    write_usize(&mut payload, path.steps().len());
+    for step in path.steps() {
+        payload.push(namespace_tag(step.namespace));
+        write_string(&mut payload, &step.name);
+        encode_kind(&mut payload, &step.kind);
+        match &step.signature {
+            Some(signature) => {
+                payload.push(1);
+                write_string(&mut payload, signature.as_str());
+            }
+            None => payload.push(0),
+        }
+        payload.push(u8::from(step.generated));
+    }
+    payload
+}
+
+/// Read one package declaration path written by [`encode_package_path_bytes`].
+pub fn decode_package_path_bytes(bytes: &[u8]) -> Result<PackageDeclarationPath, EmittedSymbolDecodeError> {
+    let mut reader = PayloadReader::new(bytes);
+    let declaration = decode_component(&mut reader, StableDeclarationLocation::ModuleLevel)?;
+    let count = reader.usize("step_count")?;
+    // Every step occupies more than one byte. Reject an unbounded allocation or loop.
+    if count > reader.remaining().len() {
+        return Err(EmittedSymbolDecodeError::InvalidPayload("step_count"));
+    }
+    let mut steps = Vec::with_capacity(count);
+    for _ in 0..count {
+        let namespace = decode_namespace(reader.byte("step.namespace")?)?;
+        let name = reader.string("step.name")?;
+        let kind = decode_kind(&mut reader)?;
+        let signature = match reader.byte("step.signature_presence")? {
+            0 => None,
+            1 => Some(DeclarationSignature::from_wire(reader.string("step.signature")?)),
+            _ => return Err(EmittedSymbolDecodeError::InvalidPayload("step.signature_presence")),
+        };
+        let generated = match reader.byte("step.generated")? {
+            0 => false,
+            1 => true,
+            _ => return Err(EmittedSymbolDecodeError::InvalidPayload("step.generated")),
+        };
+        steps.push(PackagePathStep {
+            namespace,
+            name,
+            kind,
+            signature,
+            generated,
+        });
+    }
+    if !reader.remaining().is_empty() {
+        return Err(EmittedSymbolDecodeError::TrailingPayload);
+    }
+    PackageDeclarationPath::new(declaration, steps).ok_or(EmittedSymbolDecodeError::InvalidPayload("declaration"))
 }
 
 /// Decode an exact lowercase hexadecimal payload shared by the two boundaries.
@@ -657,5 +718,37 @@ mod tests {
             decode_emitted_symbol("__incan_v3_ffffffffffffffff"),
             Err(EmittedSymbolDecodeError::InvalidPayload("owner_count") | EmittedSymbolDecodeError::IntegerOverflow)
         ));
+    }
+
+    #[test]
+    fn a_package_path_reads_back_as_it_was_written() -> Result<(), EmittedSymbolDecodeError> {
+        use crate::stable_identity::package_path::{PackageDeclarationPath, PackagePathStep};
+        let owner = CanonicalSymbolId {
+            namespace: SymbolNamespace::OrdinaryLexical,
+            origin: SymbolOrigin::Package {
+                library: "widgets".to_string(),
+                module_path: vec!["api".to_string()],
+            },
+            declaration_name: "Relay".to_string(),
+            kind: SemanticSourceTargetKind::Model,
+            scope_discriminant: None,
+            declaration_span: HirSourceSpan::new(40, 90),
+        };
+        let top =
+            PackageDeclarationPath::top_level(&owner, None).ok_or(EmittedSymbolDecodeError::InvalidPayload("top"))?;
+        let path = top.member(PackagePathStep {
+            namespace: SymbolNamespace::Member,
+            name: "send".to_string(),
+            kind: SemanticSourceTargetKind::Method,
+            signature: Some(DeclarationSignature::from_wire("(int) -> None".to_string())),
+            generated: false,
+        });
+        let bytes = super::encode_package_path_bytes(&path);
+        assert_eq!(super::decode_package_path_bytes(&bytes)?, path);
+        assert_eq!(
+            super::decode_package_path_bytes(&bytes[..bytes.len() - 1]),
+            Err(EmittedSymbolDecodeError::InvalidPayload("step.generated"))
+        );
+        Ok(())
     }
 }

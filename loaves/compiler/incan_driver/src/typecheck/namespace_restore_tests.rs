@@ -84,6 +84,8 @@ impl GraphBodyRecordSource for OfferedBase {
             warnings: Arc::default(),
             interface: Arc::clone(&self.0) as Arc<dyn GraphNamespaceInterface>,
             package_roots: Arc::default(),
+            package_paths: Arc::default(),
+            resolved_rows: Default::default(),
             lowering_inputs: Arc::default(),
             planning: None,
         })))

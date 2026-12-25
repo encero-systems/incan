@@ -478,7 +478,16 @@ impl CheckContext<'_> {
                         .map_err(refused)?
                         .map(NamespaceAdmission::Record),
                 };
-                Ok(admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments)))
+                let admitted =
+                    admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments));
+                // Its package roots name rows of its table: one whose path no longer resolves has the module checked.
+                Ok(admitted.filter(|admitted| match admitted.header().resolve_package_roots(self.loaves) {
+                    Ok(_) => true,
+                    Err(refusal) => {
+                        tracing::debug!(target: "incan::invocation", module = source.as_str(), reason = refusal.reason(), "incan_driver::package_path_refused");
+                        false
+                    }
+                }))
             })
             .collect()
     }
@@ -726,7 +735,7 @@ impl CheckProducts {
                 self.namespace_bodies.push(Some(record.body_ir));
                 self.lowering_namespaces.push(Arc::clone(&record.header));
                 self.namespace_package_roots
-                    .extend(record.header.package_roots.iter().cloned());
+                    .extend(record.header.current_package_roots().iter().cloned());
             }
             NamespaceAdmission::Header(header) => {
                 self.namespace_bodies.push(None);
