@@ -417,9 +417,14 @@ pub fn foreign_holder(holder: &str, folder: &str, role: &str, owner: &str, runni
 /// Why a folder that holds the folder `folder` and that `others` may change is not safe, and what to do.
 pub fn open_holder(holder: &str, folder: &str, role: &str, others: &[String]) -> String {
     let name = role_name(role);
+    let place = if cfg!(windows) {
+        ", such as your profile folder, or directly at the root of a drive"
+    } else {
+        ""
+    };
     format!(
         "the folder {holder}, which holds this {name} {folder}, can be changed by {}, who could replace the {name}; \
-         set {} to a {} in a folder that only you and the system can change",
+         set {} to a {} in a folder that only you and the system can change{place}",
         who(others),
         role_variable(role),
         role_selected(role)
@@ -505,12 +510,12 @@ fn role_selected(role: &str) -> &'static str {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{
-        created_level, folder_identity, foreign_folder, foreign_holder, make_folder_as, make_own_folder, own_folder,
-        require_own_folder,
-    };
     #[cfg(unix)]
-    use super::{open_holder, writable_folder};
+    use super::writable_folder;
+    use super::{
+        created_level, folder_identity, foreign_folder, foreign_holder, make_folder_as, make_own_folder, open_holder,
+        own_folder, require_own_folder,
+    };
     use crate::own_owner;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -821,6 +826,40 @@ mod tests {
                 .ok_or("a folder everyone may change passed")?;
             assert!(refused.contains("can be changed by the accounts S-1-1-0"), "{refused}");
             assert!(refused.contains("run `icacls "), "{refused}");
+            Ok(())
+        })
+    }
+
+    /// On Windows a folder made by hand at a drive's root lets every signed-in account change it, and so does a build
+    /// machine's work folder. A home in one is refused before anything is created, also when the home itself is
+    /// private, and the refusal names a place that works: the same home passes directly at the root.
+    #[cfg(windows)]
+    #[test]
+    fn a_home_in_a_folder_every_account_can_change_is_refused() -> TestResult {
+        in_fresh("shared-holder", |root, _| {
+            let holder = root.join("a");
+            std::fs::create_dir(&holder)?;
+            let granted = std::process::Command::new("icacls")
+                .arg(&holder)
+                .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+                .output()?;
+            assert!(granted.status.success());
+            let (home, running) = (holder.join("home"), own_owner()?);
+            let expected = open_holder(text(&holder)?, text(&home)?, "home", &["S-1-5-11".to_owned()]);
+            assert_eq!(make_own_folder(text(&home)?, "home"), Err(expected.clone()));
+            assert!(!home.exists());
+            incan_std_primitives::ownership::create_private_folder(text(&home)?)?;
+            assert!(
+                crate::only_owner_reaches(text(&home)?)?,
+                "the shared folder was passed on"
+            );
+            assert_eq!(own_folder(text(&home)?, "home", &running), Err(expected));
+            let at_root = format!(
+                r"{}\incan-{}-missing",
+                std::env::var("SystemDrive")?,
+                std::process::id()
+            );
+            assert_eq!(own_folder(&at_root, "home", &running), Ok(String::new()));
             Ok(())
         })
     }
