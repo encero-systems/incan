@@ -1,7 +1,9 @@
 """Exercise the installed driver's compiler-identity boundary without modifying the supplied toolchain."""
 
 from rust::std::env::consts import OS
+from rust::incan_platform_clock import refuse_writes
 from rust::std::fs import File
+from rust::std::path import Path as RustPath
 from rust::std::process import Child, Command, Stdio, exit
 from rust::std::string import String as RustString
 from std.encoding.hex import EncodingError, unhexlify
@@ -133,12 +135,12 @@ pub def verify(settings: Settings) -> Result[None, str]:
     require_same(context.proof, expected)?
     before_unwritable = context.scratch.joinpath("before_unwritable.proof")
     _ = io_result(context.proof.move(before_unwritable))?
-    io_result(context.home.chmod(true))?
+    refuse_entries(context.home, true)?
     compile(context, "unwritable")?
     require_cached(context, "unwritable", false)?
     if context.proof.exists():
         return Err("an unwritable home unexpectedly stored its proof")
-    io_result(context.home.chmod(false))?
+    refuse_entries(context.home, false)?
     concurrent(context)?
     require_same(context.proof, expected)?
     compile(context, "after_concurrent")?
@@ -247,15 +249,15 @@ def prepare(settings: Settings) -> Result[Context, str]:
 
 def require_binding_permissions(scratch: Path) -> Result[None, str]:
     """
-    Refuse a user whom a read-only directory does not stop from writing. The unwritable-store check makes the home
-    read-only and expects the driver's proof write to fail; root ignores permission bits, so under root that check
-    would prove nothing.
+    Refuse a user whom a directory that refuses new entries does not stop from writing. The unwritable-store check
+    makes the home refuse them and expects the driver's proof write to fail; root ignores permission bits, so under
+    root that check would prove nothing.
     """
     directory = scratch.joinpath("read-only")
     make_directory(directory)?
-    io_result(directory.chmod(true))?
+    refuse_entries(directory, true)?
     created = directory.joinpath("witness").mkdir(false, false)
-    io_result(directory.chmod(false))?
+    refuse_entries(directory, false)?
     io_result(directory.remove_tree())?
     if created.is_ok():
         return Err(
@@ -505,6 +507,15 @@ def read_json(path: Path) -> Result[JsonValue, str]:
 def json_text(value: JsonValue, key: str) -> Result[str, str]:
     """Return one required JSON string field."""
     return json_result(value.require(key).and_then((entry) => entry.expect_str()))
+
+
+def refuse_entries(directory: Path, refused: bool) -> Result[None, str]:
+    """
+    Make `directory` refuse new entries from this user, or accept them again. Unix clears its write bits; Windows,
+    where a folder's read-only mark protects nothing, adds a deny entry to the folder's own access list.
+    """
+    refuse_writes(RustPath.new(directory.0), refused).map_err((error) => f"{directory.0}: {error}")?
+    return Ok(None)
 
 
 def io_result[T](result: Result[T, IoError]) -> Result[T, str]:

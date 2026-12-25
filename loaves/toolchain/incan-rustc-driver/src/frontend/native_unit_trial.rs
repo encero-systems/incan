@@ -18,7 +18,7 @@ use crate::adapter::{CheckedNativeCompilation, CheckedNativeInputs, CompilationS
 use crate::frontend::{
     LoafNativeClosure, LoafSurfaceFragments, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program,
     macro_externs, prepare_native_executable_surface, prepare_runtime_layouts, prepare_runtime_requirements,
-    publication_sources, reached_names, report_uncovered_declarations,
+    publication_keys, publication_sources, reached_names, report_uncovered_declarations,
 };
 use crate::library_exports::{FacadeDeclarations, resolve_facades};
 use crate::native_declarations::CallableDeclarations;
@@ -109,8 +109,8 @@ impl CheckedUnit<'_> {
                 keep_resident: retained.next_if_eq(&offset).is_some(),
                 retained_meanings: self.dependencies.namespace_pages.as_ref().and_then(|pages| {
                     let file = std::path::Path::new(&program.files[program.own + offset]);
-                    let source = file.strip_prefix(&self.project_root).ok()?.to_str()?;
-                    pages.native_meanings(source)
+                    let source = crate::frontend::source_keys::source_key(&self.project_root, file)?;
+                    pages.native_meanings(&source)
                 }),
                 native_meanings: Some(&selected_native_meanings),
             });
@@ -136,10 +136,12 @@ impl CheckedUnit<'_> {
             for retained in &program.retained_namespaces {
                 let offset = program.own + retained.authored_offset();
                 if let Some(meanings) = recorded.authored_frame_meanings(program.modules[offset].module_id.path())
-                    && let Ok(source) = std::path::Path::new(&program.files[offset]).strip_prefix(&self.project_root)
-                    && let Some(source) = source.to_str()
+                    && let Some(source) = crate::frontend::source_keys::source_key(
+                        &self.project_root,
+                        std::path::Path::new(&program.files[offset]),
+                    )
                 {
-                    pages.retain_native_meanings(source, meanings);
+                    pages.retain_native_meanings(&source, meanings);
                 }
             }
         }
@@ -615,12 +617,8 @@ fn stage_trial_publication(
             if let Some(bodies) = bodies {
                 bodies.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
             }
-            let sources = publication_sources(
-                &modules,
-                &program.files[authored.clone()],
-                &program.sources[authored.clone()],
-                project,
-            );
+            let keys = publication_keys(&program.files[authored.clone()], project);
+            let sources = publication_sources(&modules, &keys, &program.sources[authored.clone()]);
             let native_exports: std::collections::BTreeMap<_, _> = declarations
                 .exports
                 .iter()

@@ -51,6 +51,7 @@ pub(crate) mod namespace_pages;
 mod namespace_preparation;
 mod native_loaf_receipt;
 mod signature_documentation;
+pub(crate) mod source_keys;
 mod unit_compilation;
 
 use checked_program::{
@@ -864,28 +865,36 @@ fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<
         .map_err(|error| error.to_string())
 }
 
-/// Lend each publishing fragment the exact source that the check retained for its module.
+/// The published name of each checked file: its key below `project_root`, or a relative file's own path with `/`.
+/// `None` for a file outside the project, which publishes no source.
+fn publication_keys(files: &[String], project_root: &Path) -> Vec<Option<String>> {
+    files
+        .iter()
+        .map(|file| {
+            let file = Path::new(file);
+            crate::frontend::source_keys::source_key(project_root, file)
+                .or_else(|| file.is_relative().then(|| incan_loaf_names::portable(file)))
+        })
+        .collect()
+}
+
+/// Lend each publishing fragment the exact source that the check retained for its module, under the published name
+/// [`publication_keys`] gave its file.
 fn publication_sources<'a>(
     authored: &'a [BodyIrModule],
-    files: &'a [String],
+    keys: &'a [Option<String>],
     sources: &'a [String],
-    project_root: &Path,
 ) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
     use incan_semantics_core::executable_representation::PublicationSource;
 
     authored
         .iter()
-        .zip(files.iter().zip(sources))
-        .filter_map(|(module, (file, text))| {
-            let file = Path::new(file);
-            let relative = file
-                .strip_prefix(project_root)
-                .ok()
-                .or_else(|| file.is_relative().then_some(file))?;
+        .zip(keys.iter().zip(sources))
+        .filter_map(|(module, (key, text))| {
             Some((
                 module.module_id.path(),
                 PublicationSource {
-                    file: relative.to_str()?,
+                    file: key.as_deref()?,
                     text,
                 },
             ))

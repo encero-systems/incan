@@ -911,7 +911,7 @@ impl IncanLanguageServer {
         let overlay = Arc::clone(&self.overlay);
         let span = occurrence.span;
         let (source, signature) = tokio::task::spawn_blocking(move || {
-            let path = path.canonicalize().unwrap_or(path);
+            let path = super::live_documents::resolved(&path);
             let signature = overlay
                 .private_function_signature(&path, &source, version, span)
                 .ok()??;
