@@ -371,6 +371,7 @@ fn start_error(error: io::Error, context: &str) -> io::Error {
     io::Error::new(error.kind(), format!("{context}: {error}"))
 }
 
+/// Windows starts no contained compiler, so none is handed a job pipe there; `tests` proves the refusal.
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod handover_tests;
 

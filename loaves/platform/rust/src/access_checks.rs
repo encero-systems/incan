@@ -186,7 +186,8 @@ mod windows {
 mod tests {
     use super::access_checks_bypassed;
 
-    /// The answer agrees with what an open does: where the checks bind, a file without rights is refused.
+    /// The answer agrees with what an open does: where the checks bind, a file without rights is refused. The Windows
+    /// test below uses a folder of the system, as Windows has no mode to take a file's rights with.
     #[cfg(unix)]
     #[test]
     fn a_bound_process_is_refused_a_file_without_rights() -> std::io::Result<()> {

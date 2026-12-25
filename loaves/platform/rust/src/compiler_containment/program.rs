@@ -96,3 +96,63 @@ pub fn contained_program(
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
+
+/// Windows and every other host have no containment, so the rights `tests` proves separate do not exist there; what
+/// they promise instead is that a governed program never runs without them.
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+mod refusal_tests {
+    use std::process::{Command, Stdio};
+
+    use super::{ProgramContainment, contained_program};
+
+    /// Names the file the governed copy of this test writes when it runs.
+    const RAN: &str = "INCAN_TEST_PROGRAM_RAN";
+
+    /// A governed program is refused as unsupported and never starts, while the same command started plainly runs. A
+    /// wrong selection is still named first.
+    #[test]
+    fn a_governed_program_is_refused_and_never_starts() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-program-refusal-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let (governed, plain) = (folder.join("governed"), folder.join("plain"));
+        let program = std::env::current_exe()?;
+        let (_, module) = module_path!().split_once("::").ok_or("no module path")?;
+        let writer = format!("{module}::writes_that_it_ran");
+        let mut command = Command::new(&program);
+        command.args(["--exact", &writer, "--ignored"]);
+        let mut start = |selected: &std::path::Path| {
+            let rights = ProgramContainment {
+                read: Vec::new(),
+                write: vec![folder.to_string_lossy().into_owned()],
+                execute: Vec::new(),
+                environment: vec![(RAN.into(), governed.clone().into())],
+            };
+            let selected = selected.to_string_lossy().into_owned();
+            contained_program(
+                &mut command,
+                selected,
+                rights,
+                Stdio::null(),
+                Stdio::null(),
+                Stdio::null(),
+            )
+            .map(|mut child| child.wait())
+            .map_err(|error| error.kind())
+        };
+        assert!(matches!(start(&folder), Err(std::io::ErrorKind::InvalidInput)));
+        assert!(matches!(start(&program), Err(std::io::ErrorKind::Unsupported)));
+        let ran = command.env(RAN, &plain).stdout(Stdio::null()).status()?;
+        let written = (governed.exists(), plain.exists());
+        std::fs::remove_dir_all(&folder)?;
+        assert!(ran.success());
+        assert_eq!(written, (false, true));
+        Ok(())
+    }
+
+    /// The program of the test above: it leaves a file where its environment says.
+    #[test]
+    #[ignore = "started by the refusal test"]
+    fn writes_that_it_ran() -> Result<(), Box<dyn std::error::Error>> {
+        Ok(std::fs::write(std::env::var_os(RAN).ok_or("no file named")?, "ran")?)
+    }
+}

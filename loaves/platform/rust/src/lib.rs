@@ -730,7 +730,8 @@ mod tests {
     }
 
     /// A Linux process's CPU time advances in steps far finer than a clock tick (10 ms at 100 a second), and a process
-    /// that has ended and been reaped has none.
+    /// that has ended and been reaped has none. Windows has no such test because the Platform reads no other process's
+    /// CPU time there: `linux_cpu_time` answers none.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_linux_cpu_time_reads_below_one_clock_tick() -> Result<(), Box<dyn std::error::Error>> {
@@ -753,6 +754,8 @@ mod tests {
     }
 
     /// A started child that leads its own process group ends at its owner's group kill, with that signal as its status.
+    /// Windows has no group with a number; `process_group` proves on every host that a group kill ends the child and
+    /// what it started, and `windows_host` that a numbered group is refused.
     #[cfg(unix)]
     #[test]
     fn a_group_kill_ends_the_child_that_leads_it() -> Result<(), Box<dyn std::error::Error>> {
@@ -777,6 +780,8 @@ mod tests {
     }
 
     /// The Darwin readings the coordinator's budget starts from are present: usable memory and a known pressure flag.
+    /// On Windows the Platform reads the machine's memory size, which `windows_measurements` tests, and neither a
+    /// pressure flag nor another process's memory.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_darwin_host_readings_are_present() -> Result<(), Box<dyn std::error::Error>> {
