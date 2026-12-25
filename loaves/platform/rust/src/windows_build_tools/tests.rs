@@ -259,3 +259,15 @@ fn this_computers_build_tools_are_found() -> TestResult {
     assert!(listed.iter().all(|instance| parse_version(&instance.version).is_some()));
     Ok(())
 }
+
+/// `vswhere.exe`, asked only where the query interface is missing, names an installation that the interface lists too.
+#[test]
+fn vswhere_names_a_listed_installation() -> TestResult {
+    let Some(listed) = super::setup_query::instances() else {
+        return Ok(());
+    };
+    if let Some(found) = super::ask_vswhere() {
+        assert!(listed.contains(&found), "{found:?} is not in {listed:?}");
+    }
+    Ok(())
+}
