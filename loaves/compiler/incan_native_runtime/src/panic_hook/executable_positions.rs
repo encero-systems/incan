@@ -40,8 +40,16 @@ fn index() -> Option<PositionIndex> {
     PositionIndex::parse(std::str::from_utf8(region.get(start..start.checked_add(length)?)?).ok()?)
 }
 
+/// The caller-cell section named by the headers Windows mapped with the program.
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn live_cells() -> Option<(usize, usize)> {
+    use incan_std_primitives::__private::{main_executable_base, main_executable_headers};
+
+    super::native_cells::live_section(main_executable_headers()?, main_executable_base()?)
+}
+
 /// The caller-cell section named by the running program's file.
-#[cfg(not(all(target_os = "macos", target_pointer_width = "64")))]
+#[cfg(not(all(any(target_os = "macos", windows), target_pointer_width = "64")))]
 fn live_cells() -> Option<(usize, usize)> {
     let (mut image, length) = open()?;
     super::native_cells::live_section(&mut image, length)
@@ -66,12 +74,15 @@ fn index() -> Option<PositionIndex> {
 }
 
 /// Open the running program with its length. On Linux that is `/proc/self/exe`, the inode the kernel runs, which no
-/// rename or replacement of the program's path can change.
+/// rename or replacement of the program's path can change. On Windows it is the path the running file has now, as a
+/// running program can be moved there and another put in its place.
 #[cfg(not(all(target_os = "macos", target_pointer_width = "64")))]
 fn open() -> Option<(std::fs::File, u64)> {
     #[cfg(target_os = "linux")]
     let program = std::path::PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let program = incan_std_primitives::__private::main_executable_path().ok()?;
+    #[cfg(not(any(target_os = "linux", windows)))]
     let program = std::env::current_exe().ok()?;
     let image = std::fs::File::open(program).ok()?;
     let length = image.metadata().ok()?.len();
