@@ -15,7 +15,7 @@ mod windows;
 #[cfg(windows)]
 use windows as host;
 #[cfg(windows)]
-pub use windows::process_owner;
+pub use windows::{create_private_folder, process_owner};
 
 /// The owner of the file or folder at `path`, following a link.
 pub fn path_owner(path: &str) -> io::Result<String> {
