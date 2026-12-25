@@ -7,9 +7,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use incan_platform_clock::path_owner;
+use incan_std_primitives::held_files::{remove_file_when_free, replace_file_when_free, when_free};
 use tempfile::NamedTempFile;
-
-use crate::adapter::stable_link::whole_file::while_held;
 
 /// The new file is in place under its own name, but the original already has another one.
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
@@ -38,7 +37,7 @@ unsafe extern "system" {
 ///
 /// Windows refuses the exchange, and changes nothing, while another program has the new file open at all or the source
 /// open without letting others delete it. A scanner does the first for a moment, so the exchange is tried again
-/// ([`while_held`]), each time only after `still_current` found the source unchanged. An access that Windows denies is
+/// ([`when_free`]), each time only after `still_current` found the source unchanged. An access that Windows denies is
 /// no holder's doing, and is returned at once.
 pub(super) fn publish(
     _source: &File,
@@ -58,7 +57,7 @@ pub(super) fn publish(
     let backup = Path::new(&backup);
     let [replaced, replacement, kept] = [path, &staged, backup].map(wide);
     let mut denied = None;
-    let exchanged = while_held(|| {
+    let exchanged = when_free(&[path, &staged], || {
         still_current()?;
         // SAFETY: the three names are live, NUL-terminated UTF-16 strings, and both reserved pointers are null.
         let exchanged = unsafe {
@@ -86,13 +85,13 @@ pub(super) fn publish(
     }
     if let Err(error) = exchanged {
         if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
-            while_held(|| std::fs::rename(backup, path)).map_err(|failed| {
+            replace_file_when_free(backup, path).map_err(|failed| {
                 io::Error::other(format!("{error}; the original is now {}: {failed}", backup.display()))
             })?;
         }
         return Err(error);
     }
-    while_held(|| std::fs::remove_file(backup)).map_err(|error| {
+    remove_file_when_free(backup).map_err(|error| {
         io::Error::other(format!(
             "formatted, but the original remains as {}: {error}",
             backup.display()

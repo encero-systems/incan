@@ -5,10 +5,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use internal_models_bindings::FileStatus;
 
 use super::stable_link::file_id;
-use super::stable_link::whole_file::while_held;
 use super::{DriverError, PrivateOutput};
 
 const INDEX: &str = ".sessions-v1";
@@ -128,12 +128,12 @@ fn discard_damaged(session: &Path, record: &Path) -> io::Result<()> {
 }
 
 /// Remove a session, or whatever took its place, without following a symbolic link. On Windows a program that holds a
-/// file in it for a moment is waited for ([`while_held`]).
+/// file in it for a moment is waited for ([`when_free`]).
 fn remove_session(session: &Path) -> io::Result<()> {
     if fs::symlink_metadata(session)?.is_dir() {
-        return while_held(|| fs::remove_dir_all(session));
+        return when_free(&[session], || fs::remove_dir_all(session));
     }
-    while_held(|| fs::remove_file(session))
+    remove_file_when_free(session)
 }
 
 /// Every file of a session's finished directories with its file id, size and modification time. A `-working` directory

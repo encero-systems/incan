@@ -8,10 +8,10 @@ use std::sync::Arc;
 use incan_driver::loaf_publication::StagedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 use incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX;
+use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::adapter::stable_link::whole_file::while_held;
 use crate::adapter::{CheckedNativeReceipt, CompilationSession, NativePlacement};
 use crate::library_exports::LibraryFacade;
 use crate::native_plan_report::PlanDigest;
@@ -313,8 +313,8 @@ pub(crate) fn compile_positioned_handoff(
     let result = receipt.compile(path, worker);
     if let Some(staging) = staging {
         // A scanner that reads a file here for a moment must not turn a finished compilation into a failure.
-        let packet = while_held(|| std::fs::remove_file(path));
-        let stage = while_held(|| std::fs::remove_dir_all(&staging));
+        let packet = remove_file_when_free(path);
+        let stage = when_free(&[&staging], || std::fs::remove_dir_all(&staging));
         result?;
         packet?;
         stage?;

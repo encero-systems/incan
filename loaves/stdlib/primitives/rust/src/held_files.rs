@@ -12,8 +12,8 @@ use std::path::Path;
 /// Rename the closed file `staged` over `destination` in one step, so a reader finds the old file or the new one.
 ///
 /// On Windows a refusal because either file is held is tried again for two seconds, and then returned; nothing has
-/// changed then. A read-only `destination`, a file that this user may not remove and a folder that this user may not
-/// add to are refused at once, as is every other error. A program that runs counts as held.
+/// changed then. A read-only `destination`, a folder in its place, a file that this user may not remove and a folder
+/// that this user may not add to are refused at once, as is every other error. A program that runs counts as held.
 pub fn replace_file_when_free(staged: &Path, destination: &Path) -> io::Result<()> {
     host::replace(staged, destination)
 }
@@ -23,6 +23,15 @@ pub fn replace_file_when_free(staged: &Path, destination: &Path) -> io::Result<(
 /// [`io::ErrorKind::NotFound`] on every host.
 pub fn remove_file_when_free(path: &Path) -> io::Result<()> {
     host::remove(path)
+}
+
+/// Take `step`, one call that renames, exchanges or removes the entries `moved`. On Windows a refusal because a program
+/// holds one of them, or a file in one that is a folder, is tried again as [`replace_file_when_free`] does; one because
+/// this user may not remove an entry of `moved` is returned at once. Elsewhere the step is taken once.
+///
+/// For a step that neither [`replace_file_when_free`] nor [`remove_file_when_free`] is.
+pub fn when_free(moved: &[&Path], step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    host::take(moved, step)
 }
 
 #[cfg(not(windows))]
@@ -40,6 +49,11 @@ mod host {
     /// Remove once.
     pub(super) fn remove(path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
+    }
+
+    /// Take the step once.
+    pub(super) fn take(_: &[&Path], mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        step()
     }
 }
 
@@ -81,7 +95,8 @@ mod host {
         when_free(
             || fs::rename(staged, destination),
             || {
-                fs::symlink_metadata(destination).is_ok_and(|found| found.permissions().readonly())
+                fs::symlink_metadata(destination)
+                    .is_ok_and(|found| found.permissions().readonly() || (found.is_dir() && !staged.is_dir()))
                     || is_denied(destination, DELETE)
                     || is_denied(staged, DELETE)
                     || is_denied(folder(destination), FILE_ADD_FILE)
@@ -92,6 +107,11 @@ mod host {
     /// Remove until the file is not held.
     pub(super) fn remove(path: &Path) -> io::Result<()> {
         when_free(|| fs::remove_file(path), || is_denied(path, DELETE))
+    }
+
+    /// Take the step until no entry of `moved` is held.
+    pub(super) fn take(moved: &[&Path], step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        when_free(step, || moved.iter().any(|entry| is_denied(entry, DELETE)))
     }
 
     /// Whether this user may not have `right` on the entry `path`. The access list is asked before the holders are, so
@@ -108,7 +128,7 @@ mod host {
 
     /// Take `step` until it is not refused for a holder, or the time is over. An access that Windows denies may also be
     /// refused for good, which `is_final` tells.
-    fn when_free(step: impl Fn() -> io::Result<()>, is_final: impl Fn() -> bool) -> io::Result<()> {
+    fn when_free(mut step: impl FnMut() -> io::Result<()>, is_final: impl Fn() -> bool) -> io::Result<()> {
         let started = Instant::now();
         let mut pause = FIRST_PAUSE;
         loop {
@@ -129,7 +149,7 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{remove_file_when_free, replace_file_when_free};
+    use super::{remove_file_when_free, replace_file_when_free, when_free};
     use incan_stdlib_tempfile::tempdir;
     use std::fs;
     use std::io::ErrorKind;
@@ -284,6 +304,63 @@ mod tests {
             assert!(took < AT_ONCE, "{case} took {took:?}");
             assert_eq!(fs::read_to_string(&file)?, "old", "{case}");
         }
+        Ok(())
+    }
+
+    /// A file never takes the name of a folder. Windows gives that the error of a held file, and it is refused at once.
+    #[test]
+    fn a_folder_is_not_replaced_by_a_file() -> TestResult {
+        let folder = tempdir()?;
+        let (staged, taken) = (folder.path().join("staged"), folder.path().join("taken"));
+        fs::write(&staged, "new")?;
+        fs::create_dir(&taken)?;
+        let started = std::time::Instant::now();
+        assert!(replace_file_when_free(&staged, &taken).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(staged.exists() && taken.is_dir());
+        Ok(())
+    }
+
+    /// A step on a folder is tried again while a file in it is held, and once where this user may not remove the
+    /// folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_step_of_the_caller_is_taken_until_it_is_free() -> TestResult {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let outer = tempdir()?;
+        let (tree, moved) = (outer.path().join("tree"), outer.path().join("moved"));
+        fs::create_dir(&tree)?;
+        fs::write(tree.join("file"), "text")?;
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(tree.join("file"))?;
+        let mut taken = 0_u32;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(holder);
+            });
+            when_free(&[&tree], || {
+                taken += 1;
+                fs::rename(&tree, &moved)
+            })
+        })?;
+        assert!(taken > 1 && moved.join("file").exists());
+        access(&moved, &["/deny", "*S-1-1-0:(DE)"])?;
+        access(outer.path(), &["/deny", "*S-1-1-0:(DC)"])?;
+        taken = 0;
+        let refused = when_free(&[&moved], || {
+            taken += 1;
+            fs::rename(&moved, &tree)
+        });
+        access(outer.path(), &["/reset", "/t", "/q"])?;
+        assert_eq!(
+            (refused.map_err(|error| error.kind()), taken),
+            (Err(ErrorKind::PermissionDenied), 1)
+        );
         Ok(())
     }
 
