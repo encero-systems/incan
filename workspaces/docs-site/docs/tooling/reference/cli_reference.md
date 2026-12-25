@@ -723,6 +723,18 @@ These variables select parts of the same records. Each variable that is set prod
 
 A requested trace that cannot be written produces one `incan: trace incomplete: REASON` warning on stderr after command or program output. Write, text-bound, record-bound and invalid-span failures are reported without changing the command's exit status. A program terminated by a signal while Oven waits to report a failed trace returns the shell status `128 + signal`.
 
+## Text encoding of output
+
+The commands, and `println` in a program, write UTF-8 to a file or a pipe on every host. A Windows console shows the text whole whatever its code page is.
+
+Windows PowerShell 5.1 decodes the output of every native program with the console's code page, so a letter outside ASCII is changed by `|` and by `>`: at code page 437, `größe` becomes `gr├╢├ƒe` in the file that `Out-File` writes. Set UTF-8 first to keep it:
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+```
+
+`cmd` hands the bytes on as they are. PowerShell 7 decodes a pipe between its commands in the same way. <!-- known from its documentation, not run: PowerShell 7 -->
+
 ## Exit codes
 
 `0` indicates success, including help. Unknown commands, unknown options and commands given to the other name exit `2`; the error is followed by ``Run `oven --help` for usage.`` or ``Run `incan --help` for usage.``, naming the invoked command. Invalid unit-command syntax also exits `2`. Other argument-value refusals, preparation and compilation failures return nonzero. `run` returns the program's status. `test` returns nonzero when any collected test fails.
