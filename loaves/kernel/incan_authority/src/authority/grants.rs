@@ -1,7 +1,6 @@
 //! Resolved RFC 104 grants and task restrictions.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,68 +45,20 @@ impl ScopeMatch {
     }
 }
 
-/// Whether the granted folder `root` holds `path`. Both lose a Windows path's verbatim prefix first, which a resolved
-/// path has and a folder named by a person has not. A path that only the prefix can name, one without a text, a
-/// relative one and one that climbs lies in no granted folder.
+/// Whether the granted folder `root` holds `path`. Both are resolved paths in the spelling the file system stores, so
+/// their names are compared exactly: a Windows folder can keep names apart by case, and a grant on its `in` must not
+/// hold its `IN`. Both lose a Windows path's verbatim prefix first, which a resolved path has and a folder named by a
+/// person has not. A path that only the prefix can name, one without a text, a relative one and one that climbs lies in
+/// no granted folder.
 fn holds(root: &Path, path: &Path) -> bool {
     let spelled = |path: &Path| {
         let spelled = physical_spelling(path.to_str()?, MAIN_SEPARATOR).ok()?;
         Some(PathBuf::from(spelled.as_ref()))
     };
     match (spelled(root), spelled(path)) {
-        (Some(root), Some(path)) => physical_path(&root) && physical_path(&path) && within(&path, &root, same_name),
+        (Some(root), Some(path)) => physical_path(&root) && physical_path(&path) && path.starts_with(root),
         _ => false,
     }
-}
-
-/// Whether `path` is `root` or lies below it, comparing whole components with `same_name`, the host's rule for two
-/// names of one file.
-fn within(path: &Path, root: &Path, same_name: fn(&OsStr, &OsStr) -> bool) -> bool {
-    let mut path = path.components();
-    root.components().all(|root| {
-        path.next()
-            .is_some_and(|part| same_name(part.as_os_str(), root.as_os_str()))
-    })
-}
-
-/// Whether two names are one file name on this host: where file names keep case, only equal names are.
-#[cfg(not(windows))]
-fn same_name(left: &OsStr, right: &OsStr) -> bool {
-    left == right
-}
-
-/// Whether two names are one file name on Windows, by the system's own uppercase table, one UTF-16 unit at a time, as
-/// its file systems compare names. Unicode's case rules join more names than that, the Kelvin sign and `k` among them,
-/// so a grant compared by them would also hold another folder. Names that cannot be compared are not the same.
-#[cfg(windows)]
-fn same_name(left: &OsStr, right: &OsStr) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-
-    /// The result of `CompareStringOrdinal` for two equal texts.
-    const CSTR_EQUAL: i32 = 2;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CompareStringOrdinal(
-            left: *const u16,
-            left_length: i32,
-            right: *const u16,
-            right_length: i32,
-            ignore_case: i32,
-        ) -> i32;
-    }
-
-    if left == right {
-        return true;
-    }
-    let left: Vec<u16> = left.encode_wide().collect();
-    let right: Vec<u16> = right.encode_wide().collect();
-    let (Ok(left_length), Ok(right_length)) = (i32::try_from(left.len()), i32::try_from(right.len())) else {
-        return false;
-    };
-    // SAFETY: each pointer is valid for the number of units passed with it; the call keeps neither.
-    let order = unsafe { CompareStringOrdinal(left.as_ptr(), left_length, right.as_ptr(), right_length, 1) };
-    order == CSTR_EQUAL
 }
 
 /// Refuse relative paths and unresolved parent components at the decision boundary.
@@ -325,66 +276,72 @@ impl AuthorityRestrictions {
 
 #[cfg(test)]
 mod tests {
-    use super::within;
-    use std::ffi::OsStr;
+    use super::ScopeMatch;
     use std::path::Path;
 
-    /// Where file names are compared without case, a path spelled in another case is within its root, and a sibling
-    /// whose name only starts with the root's is not; where case counts, the root's own spelling is required.
+    /// A grant holds its folder and what lies below it by the exact names: neither a sibling whose name starts with the
+    /// folder's nor one that differs in case alone, which a case-sensitive folder can hold beside it.
     #[test]
-    fn a_path_in_another_case_is_within_its_root_where_case_is_ignored() {
-        let ignoring: fn(&OsStr, &OsStr) -> bool = |left, right| left.eq_ignore_ascii_case(right);
-        let keeping: fn(&OsStr, &OsStr) -> bool = |left, right| left == right;
-        let root = Path::new("/Data/Reports");
-        for path in ["/Data/Reports", "/data/reports/2026.txt", "/DATA/REPORTS/q1"] {
-            assert!(within(Path::new(path), root, ignoring), "{path}");
+    fn a_grant_compares_names_exactly() {
+        let base = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let slash = std::path::MAIN_SEPARATOR;
+        let grant = ScopeMatch::PathWithin(format!("{base}{slash}in").into());
+        for held in ["in", "in/secret", "in/IN/secret"] {
+            let path = format!("{base}/{held}").replace('/', &slash.to_string());
+            assert!(grant.allows(&path), "{path}");
         }
-        for path in ["/data/reports2/q1", "/data", "/other/reports"] {
-            assert!(!within(Path::new(path), root, ignoring), "{path}");
+        for refused in ["IN", "IN/secret", "In/secret", "in2/secret", "other/in"] {
+            let path = format!("{base}/{refused}").replace('/', &slash.to_string());
+            assert!(!grant.allows(&path), "{path}");
+            assert_eq!(grant.intersect(&ScopeMatch::PathWithin(path.into())), None);
         }
-        assert!(within(Path::new("/Data/Reports/q1"), root, keeping));
-        assert!(!within(Path::new("/data/reports/q1"), root, keeping));
     }
 
-    /// A Windows grant holds its folder in any case and no folder Windows keeps apart from it: each pair of names is
-    /// decided as the file system decides it, by looking one up after creating the other.
+    /// A Windows grant compares the verbatim forms of drive and network paths by their plain spelling.
     #[cfg(windows)]
     #[test]
-    fn a_windows_grant_joins_only_the_names_the_file_system_joins() -> Result<(), Box<dyn std::error::Error>> {
-        use super::{ScopeMatch, same_name};
+    fn a_windows_grant_holds_the_verbatim_forms_of_its_paths() {
+        for (root, held, refused) in [
+            (r"C:\work\in", r"\\?\C:\work\in\file", r"\\?\C:\work\IN\file"),
+            (
+                r"\\host\share\in",
+                r"\\?\UNC\host\share\in\file",
+                r"\\?\UNC\host\share\IN\file",
+            ),
+        ] {
+            let grant = ScopeMatch::PathWithin(root.into());
+            assert!(grant.allows(held), "{held}");
+            assert!(!grant.allows(refused), "{refused}");
+        }
+    }
 
-        let root = std::env::temp_dir().join(format!("incan-authority-names-{}", std::process::id()));
-        std::fs::create_dir_all(&root)?;
-        let pairs = [
-            ("k", "K", true),
-            ("\u{e9}", "\u{c9}", true),
-            ("\u{44f}", "\u{42f}", true),
-            ("k", "\u{212a}", false),
-            ("\u{df}", "\u{1e9e}", false),
-            ("\u{3c9}", "\u{2126}", false),
-            ("\u{e5}", "\u{212b}", false),
-        ];
-        let mut found = Vec::new();
-        for (index, (created, asked, _)) in pairs.iter().enumerate() {
-            let folder = root.join(index.to_string());
-            std::fs::create_dir_all(folder.join(created))?;
-            found.push(folder.join(asked).try_exists()?);
+    /// A path a program spells in another case lies in the grant once it is resolved as a file operation resolves it:
+    /// the stored spelling of its deepest existing folder, joined with the names that do not exist yet.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_grant_holds_a_path_spelled_in_another_case_once_it_is_resolved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("incan-authority-Case-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Granted").join("Inner"))?;
+        std::fs::write(root.join("Granted").join("Inner").join("File.txt"), b"")?;
+        let grant = ScopeMatch::PathWithin(incan_loaf_names::physical(&root.join("GRANTED"))?);
+        let text = root.to_str().ok_or("the folder has no text")?.to_uppercase();
+        for asked in [
+            r"granted",
+            r"GRANTED\inner\FILE.TXT",
+            r"granted\INNER\new.txt",
+            r"granted\new\Deeper\new.txt",
+        ] {
+            let asked = Path::new(&text).join(asked);
+            let existing = asked
+                .ancestors()
+                .find(|folder| folder.exists())
+                .ok_or("no folder of the path exists")?;
+            let resolved = existing.canonicalize()?.join(asked.strip_prefix(existing)?);
+            let resolved = resolved.to_str().ok_or("the path has no text")?;
+            assert!(grant.allows(resolved.trim_end_matches('\\')), "{resolved}");
         }
         std::fs::remove_dir_all(&root)?;
-        for ((created, asked, same), found) in pairs.into_iter().zip(found) {
-            assert_eq!(found, same, "the file system on {created} and {asked}");
-            assert_eq!(
-                same_name(OsStr::new(created), OsStr::new(asked)),
-                same,
-                "{created} {asked}"
-            );
-            let grant = ScopeMatch::PathWithin(format!(r"C:\work\{created}").into());
-            assert_eq!(
-                grant.allows(&format!(r"C:\work\{asked}\file")),
-                same,
-                "{created} {asked}"
-            );
-        }
         Ok(())
     }
 
@@ -394,8 +351,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_windows_grant_holds_the_resolved_spelling_of_its_paths() -> Result<(), Box<dyn std::error::Error>> {
-        use super::ScopeMatch;
-
         let root = std::env::temp_dir().join(format!("incan-authority-spelling-{}", std::process::id()));
         for folder in [root.join("granted"), root.join("x".repeat(200)).join("y".repeat(200))] {
             let verbatim = |path: &Path| std::path::absolute(path).map(|path| format!(r"\\?\{}", path.display()));
@@ -418,17 +373,5 @@ mod tests {
         }
         std::fs::remove_dir_all(format!(r"\\?\{}", root.display()))?;
         Ok(())
-    }
-
-    /// Two different names that no Unicode text can spell stay different names.
-    #[cfg(windows)]
-    #[test]
-    fn two_names_without_a_text_are_not_one_name() {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-
-        let (left, right) = (OsString::from_wide(&[0xD800]), OsString::from_wide(&[0xD801]));
-        assert!(super::same_name(&left, &left));
-        assert!(!super::same_name(&left, &right));
     }
 }
