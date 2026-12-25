@@ -102,7 +102,14 @@ fn mark_lasting(file: &std::fs::File) -> io::Result<()> {
 /// Rename the staged folder or file `from` to `to`. Windows refuses the rename while another process (a scanner, an
 /// indexer) has a file in it open, and lets it once that process lets go, so there a refusal is retried for up to
 /// [`RENAME_PATIENCE`], waiting twice as long each time. Elsewhere it is one rename.
+///
+/// A read-only file at `to` is replaced on every host: Unix asks only the folder, and Windows, whose ordinary rename
+/// refuses it for good, has a rename that replaces it.
 pub(crate) fn rename_staged(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if std::fs::symlink_metadata(to).is_ok_and(|found| found.is_file() && found.permissions().readonly()) {
+        return super::windows_replace::replace_read_only(from, to);
+    }
     while_held(|| std::fs::rename(from, to))
 }
 
@@ -227,6 +234,37 @@ mod tests {
         let status = fs::metadata(&published)?;
         assert_eq!(status.file_attributes(), fs::metadata(&plain)?.file_attributes());
         assert_eq!(status.modified()?, modified);
+        Ok(())
+    }
+
+    /// A read-only file is replaced, at once and also in a folder with a long or awkward path, as Unix replaces it. The
+    /// new file is writable like any other.
+    #[test]
+    fn a_read_only_file_is_replaced_wherever_it_lies() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let long = root.path().join("x".repeat(150)).join("y".repeat(150));
+        for folder in [
+            root.path().join("a b"),
+            root.path().join("\u{e9} \u{65e5}"),
+            root.path().join("CON"),
+            long,
+        ] {
+            fs::create_dir_all(&folder)?;
+            let path = folder.join("graph");
+            fs::write(&path, "old")?;
+            let mut permissions = fs::metadata(&path)?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&path, permissions)?;
+            let begun = std::time::Instant::now();
+            publish(&path, [b"new".to_vec()])?;
+            assert!(
+                begun.elapsed() < super::RENAME_PATIENCE,
+                "the rename waited for a file nobody holds"
+            );
+            assert_eq!(fs::read_to_string(&path)?, "new", "{}", folder.display());
+            assert!(!fs::metadata(&path)?.permissions().readonly());
+            assert_eq!(fs::read_dir(&folder)?.count(), 1);
+        }
         Ok(())
     }
 }
