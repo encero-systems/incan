@@ -601,6 +601,8 @@ mod tests {
             links: u32,
             index: [u32; 2],
         }
+        // The record above is declared apart from the one under test, so that a wrong field there is seen here.
+        #[allow(clashing_extern_declarations)]
         #[link(name = "kernel32")]
         unsafe extern "system" {
             /// Write what the system records about an open file.

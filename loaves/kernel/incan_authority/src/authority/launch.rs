@@ -303,6 +303,8 @@ enum ProvisionBound {
     Launcher,
 }
 
+/// Words the refusal of a test launch whose private temporary directory lacks the grants in `missing`, naming
+/// the bound that withholds them.
 fn private_directory_refusal(directory: &str, missing: &[String], bound: ProvisionBound) -> String {
     let missing = missing.join(", ");
     match bound {

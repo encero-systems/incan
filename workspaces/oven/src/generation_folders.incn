@@ -72,7 +72,7 @@ pub def provision_generation(location: Path, generation: int) -> Result[Option[s
         return Ok(None)
     others = [found for found in present_generations(location)? if found != generation]
     # The store is this user's own from its creation, also when every process of the machine is elevated.
-    make_own_folder(folder.0)?
+    make_own_folder(folder.0, "store")?
     if len(others) == 0:
         return Ok(None)
     named = ", ".join([f"generation {found} at {generation_folder(location, found).0}" for found in others])

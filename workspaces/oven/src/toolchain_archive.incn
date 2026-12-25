@@ -1088,7 +1088,7 @@ pub def install_toolchain(archive: Path) -> Result[None, str]:
     # 2. Validate local Rust before creating the claim or allocating an installation.
     rust_root = local_sysroot()?
     # The home is this user's own from its creation, also when every process of the machine is elevated.
-    make_own_folder(carrier.0)?
+    make_own_folder(carrier.0, "home")?
     held = io_result(carrier.joinpath(".toolchain-install.lock").lock_exclusive())?
     # 3. Only this writer can prepare and retire generations while it holds the claim.
     selection = install_switch(carrier, active)?

@@ -15,6 +15,7 @@ from rust_bakery import rust_unit_name
 from rust_macro_files import macro_receipt_name, macro_sdk_receipt
 from unit_publication import verified_payload
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import make_own_folder
 
 
 pub def retain_release_driver_facts(
@@ -24,7 +25,10 @@ pub def retain_release_driver_facts(
     if driver.name() != "incan-rustc-driver" or linker.name() != "incan-link":
         return Err("release compiler evidence requires the reported driver and development linker views")
     # Readmission itself uses the candidate home. The compiler's build resolved its Bakery using the compiler home.
-    store = select_bakery(get_or("INCAN_BAKERY", ""), Ok(compiler_home))?.path
+    selected = select_bakery(get_or("INCAN_BAKERY", ""), Ok(compiler_home))?
+    # The Bakery is this user's own from its creation, as every Bakery Oven creates is.
+    make_own_folder(selected.resolved().0, "bakery")?
+    store = selected.path
     _ = retain_binary_pair(store, driver, linker, destination)?
     return Ok(None)
 

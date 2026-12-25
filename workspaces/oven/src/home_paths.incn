@@ -78,11 +78,13 @@ model OwnedFolders:
     bakery: str = ""
 
     def own_home(mut self, home: Path) -> Result[None, str]:
-        """Refuse a home of another user; one this process found its own is not read again."""
+        """
+        Refuse a home of another user, and create a missing one as this user's own: every command that uses a home
+        gets it here first, so no other code is the first to create it. One found its own is not read again.
+        """
         if self.home != home.0:
-            require_own_folder(home.0, "home")?
-            if home.exists():
-                self.home = home.0
+            make_own_folder(home.0, "home")?
+            self.home = home.0
         return Ok(None)
 
     def own_bakery(mut self, bakery: Path) -> Result[None, str]:
@@ -146,7 +148,8 @@ pub def home() -> Result[Path, str]:
     its own unless `INCAN_HOME` names it.
 
     A home is used by the user who owns it: one another user owns is refused here, before anything in it is read.
-    One that does not exist yet passes, since this process creates it.
+    One that does not exist yet is created here, one checked level at a time, as this user's own; this is the only
+    place a home is first created.
     """
     selected = selected_home()?
     OWNED.own_home(selected)?
@@ -227,7 +230,7 @@ pub def bakery_location() -> Result[BakeryLocation, str]:
     location = selected_bakery()?
     if PROVISIONED.path != location.path.0:
         # The bakery is this user's own from its creation, also when every process of the machine is elevated.
-        make_own_folder(location.resolved().0)?
+        make_own_folder(location.resolved().0, "bakery")?
         mut said = ""
         if let Some(line) = provision_generation(location.resolved(), location.generation)?:
             said = line
@@ -246,8 +249,8 @@ pub def created_generation_line() -> Option[str]:
 pub def require_own_folders() -> Result[None, str]:
     """
     Refuse the home or the bakery this process selected when another user owns it, before a command reads or starts
-    anything. A home or a bakery that cannot be selected at all is left to the command that needs it, which reports
-    why; one that does not exist yet passes.
+    anything. A missing home is created as this user's own; a missing bakery passes until `bakery_location` creates
+    it. A home or a bakery that cannot be selected at all is left to the command that needs it, which reports why.
     """
     if let Ok(selected) = selected_home():
         OWNED.own_home(selected)?

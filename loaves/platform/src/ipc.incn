@@ -26,6 +26,7 @@ from rust::incan_platform_clock import (
     inherited_stream,
     is_socket as host_is_socket,
     listener_descriptor,
+    make_folder_as as host_make_folder_as,
     make_own_folder as host_make_own_folder,
     only_owner_reaches as host_only_owner_reaches,
     own_folder as host_own_folder,
@@ -721,12 +722,20 @@ pub def require_own_folder(folder: str, role: str) -> Result[None, str]:
     return host_require_own_folder(folder, role)
 
 
-pub def make_own_folder(folder: str) -> Result[None, str]:
+pub def make_own_folder(folder: str, role: str) -> Result[None, str]:
     """
-    Create `folder` and its missing parents as the own folders of the user this process runs as: on Windows, each
-    folder an elevated process creates is taken over by its account, so `require_own_folder` admits what Oven made.
+    Create `folder` and its missing parents as the own folders of the user this process runs as, one checked level at
+    a time: a level that someone else put in its place is refused with `require_own_folder`'s text and nothing is
+    created below it, a new level is private from its creation, and an existing `folder` must pass
+    `require_own_folder`. On Windows each level this call created is taken over by the account, so a machine whose
+    every process is elevated can use what Oven made.
     """
-    return host_make_own_folder(folder).map_err((error) => f"cannot create {folder}: {error}")
+    return host_make_own_folder(folder, role)
+
+
+pub def make_folder_as(folder: str, role: str, running: Owner) -> Result[None, str]:
+    """`make_own_folder` for the user `running`: a test names a user that owns none of its folders."""
+    return host_make_folder_as(folder, role, running.0)
 
 
 pub def own_folder(folder: str, role: str, running: Owner) -> Result[None, str]:

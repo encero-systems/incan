@@ -184,12 +184,15 @@ pub(super) fn cache_path(key: &str) -> Option<PathBuf> {
     own_home(&root).then(|| manifest_cache_directory(&root).join(format!("{key}.identity.crumb")))
 }
 
-/// Whether the user this process runs as owns `home`, or it does not exist yet, as Oven checks every home: read once
-/// per process, whose home does not change while it runs, and on every call in tests, which select their own.
+/// Whether `home` exists and the user this process runs as owns it, as Oven checks every home: read once per process,
+/// whose home does not change while it runs, and on every call in tests, which select their own. A compiler never
+/// creates a home: Oven does, and a missing one has no records.
 fn own_home(home: &Path) -> bool {
     let checked = || {
-        home.to_str()
-            .is_some_and(|folder| incan_platform_clock::require_own_folder(folder, "home").is_ok())
+        home.is_dir()
+            && home
+                .to_str()
+                .is_some_and(|folder| incan_platform_clock::require_own_folder(folder, "home").is_ok())
     };
     if cfg!(test) {
         return checked();

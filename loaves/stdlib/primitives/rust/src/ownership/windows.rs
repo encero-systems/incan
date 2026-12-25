@@ -68,6 +68,8 @@ unsafe extern "system" {
         flags: u32,
         template: RawHandle,
     ) -> RawHandle;
+    /// Create the folder `name` with the given owner and access list; 0 on failure, also where the name is in use.
+    fn CreateDirectoryW(name: *const u16, security: *const CreationSecurity) -> i32;
     /// A constant that stands for this process and needs no closing.
     fn GetCurrentProcess() -> RawHandle;
     /// Free memory that one of the calls here returned.
@@ -454,6 +456,37 @@ pub(super) fn create_private(path: &str) -> io::Result<File> {
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
+/// Create the folder at `path`, of which this process's user is the owner and the only account with access from its
+/// first moment, also when the process runs elevated. What is created in it is as private.
+///
+/// A name that holds anything already, a link among it, is refused and left as it is. On a file system that keeps no
+/// such rights the folder is removed again and the call fails.
+pub fn create_private_folder(path: &str) -> io::Result<()> {
+    // SAFETY: the call returns a constant that stands for this process.
+    let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
+    let descriptor = private_security(&user, true)?;
+    let security = CreationSecurity {
+        size: u32::try_from(size_of::<CreationSecurity>()).map_err(io::Error::other)?,
+        descriptor: descriptor.0,
+        inherit: 0,
+    };
+    let name = wide_path(path)?;
+    // SAFETY: the name is zero-ended, and the security and its descriptor live for the call.
+    check(unsafe { CreateDirectoryW(name.as_ptr(), &raw const security) })?;
+    match only_owner_reaches(path) {
+        Ok(true) => Ok(()),
+        kept => {
+            std::fs::remove_dir(path)?;
+            Err(kept.err().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("the file system does not keep {path} private"),
+                )
+            }))
+        }
+    }
+}
+
 /// The security of an open file.
 fn open_security(file: &File) -> io::Result<Allocated> {
     let mut descriptor = std::ptr::null_mut();
@@ -665,6 +698,43 @@ mod tests {
         assert_ne!(super::access_list(&inner)?, own);
         restrict_to_owner(&inner)?;
         assert_eq!(super::access_list(&inner)?, own);
+        Ok(())
+    }
+
+    /// A folder is private from its creation, with the list that restricting it would give and in a folder that others
+    /// reach, and never takes the place of what has the name.
+    #[test]
+    fn a_folder_is_created_private_and_replaces_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let shared = root.path().join("shared é").join("a".repeat(130)).join("b".repeat(130));
+        std::fs::create_dir_all(&shared)?;
+        let first = root.path().join("shared é");
+        let granted = std::process::Command::new("icacls")
+            .arg(&first)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()?;
+        assert!(granted.status.success());
+        for parent in [&first, &shared] {
+            let folder = parent.join("private");
+            let name = folder.to_str().ok_or("not Unicode")?;
+            super::create_private_folder(name)?;
+            assert_eq!(super::path_owner(name)?, user()?);
+            let list = super::access_list(name)?;
+            assert_eq!(list, format!("D:P(A;OICI;FA;;;{})", user()?));
+            restrict_to_owner(name)?;
+            assert_eq!(super::access_list(name)?, list);
+            std::fs::write(folder.join("file"), "x")?;
+            assert!(super::only_owner_reaches(
+                folder.join("file").to_str().ok_or("not Unicode")?
+            )?);
+        }
+        let taken = first.to_str().ok_or("not Unicode")?;
+        let before = super::access_list(taken)?;
+        let refused = super::create_private_folder(taken)
+            .err()
+            .ok_or("a folder was replaced")?;
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(super::access_list(taken)?, before);
         Ok(())
     }
 
