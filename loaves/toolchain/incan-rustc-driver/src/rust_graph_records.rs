@@ -140,7 +140,9 @@ pub fn kind(kind: DefKind) -> &'static str {
     }
 }
 
-/// Project a real source span, including byte offsets relative to its own source file; expansions use call sites.
+/// Project a real source span, including byte offsets relative to its own source file; expansions use call sites. The
+/// file is spelled with `/` on every host: record IDs hold it, and the graph finds the source root in them by that
+/// spelling, so that no published ID keeps the producer's own path.
 pub fn span(tcx: TyCtxt<'_>, span: Span) -> Option<CodegraphSourceSpan> {
     let map = tcx.sess.source_map();
     let span = span.source_callsite();
@@ -153,7 +155,7 @@ pub fn span(tcx: TyCtxt<'_>, span: Span) -> Option<CodegraphSourceSpan> {
         return None;
     };
     Some(CodegraphSourceSpan {
-        file: file.local_path()?.to_string_lossy().into_owned(),
+        file: incan_loaf_names::portable(file.local_path()?),
         start: (span.lo() - start.file.start_pos).to_usize(),
         end: (span.hi() - start.file.start_pos).to_usize(),
         start_line: start.line,
@@ -377,5 +379,72 @@ fn imports(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
                 degraded: false,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodegraphFileRecord, CodegraphLanguage, CodegraphProvenance, CodegraphRecord, TyCtxt, span};
+    use std::collections::BTreeSet;
+
+    /// The files rustc gives the definitions of one crate.
+    #[derive(Default)]
+    struct Files(BTreeSet<String>);
+
+    impl rustc_driver::Callbacks for Files {
+        /// Read each definition's file and stop before code generation.
+        fn after_analysis(
+            &mut self,
+            _compiler: &rustc_interface::interface::Compiler,
+            tcx: TyCtxt<'_>,
+        ) -> rustc_driver::Compilation {
+            for id in tcx.hir_crate_items(()).free_items() {
+                self.0
+                    .extend(span(tcx, tcx.def_span(id.owner_id.to_def_id())).map(|span| span.file));
+            }
+            rustc_driver::Compilation::Stop
+        }
+    }
+
+    /// rustc joins a module's file to its crate's folder with the host's separator. The graph's file is spelled with
+    /// `/` all the same, still names the file, and its published ID does not keep the folder it was built in.
+    #[test]
+    fn a_rust_file_is_published_without_the_folder_it_was_built_in() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = incan_loaf_names::physical(directory.path())?;
+        std::fs::create_dir(root.join("inner"))?;
+        std::fs::write(root.join("lib.rs"), "pub mod inner;\npub struct Outer;\n")?;
+        std::fs::write(root.join("inner/mod.rs"), "pub mod deep;\n")?;
+        std::fs::write(root.join("inner/deep.rs"), "pub struct Deep;\n")?;
+        let arguments = [
+            "incan-rustc-driver".to_owned(),
+            "--sysroot".to_owned(),
+            crate::identity::loaded_test_sysroot()?.display().to_string(),
+            "--edition=2024".to_owned(),
+            "--crate-type=rlib".to_owned(),
+            "--crate-name=files".to_owned(),
+            root.join("lib.rs").display().to_string(),
+        ];
+        let mut files = Files::default();
+        rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&arguments, &mut files))
+            .map_err(|_| "rustc refused the crate")?;
+        let expected = ["inner/deep.rs", "inner/mod.rs", "lib.rs"]
+            .map(|name| format!("{}/{name}", incan_loaf_names::portable(&root)));
+        assert_eq!(files.0, BTreeSet::from(expected));
+        for file in files.0 {
+            assert!(std::path::Path::new(&file).is_file(), "{file}");
+            let id = format!("file:{file}");
+            let record = CodegraphRecord::File(CodegraphFileRecord {
+                id: id.clone(),
+                language: CodegraphLanguage::Rust,
+                path: file,
+                size_bytes: 0,
+                provenance: CodegraphProvenance::Source,
+                degraded: false,
+            });
+            let ids = incan_codegraph::artifact::graph_identities(&[record], &root)?;
+            assert!(ids[&id].starts_with("graph:"), "{ids:?}");
+        }
+        Ok(())
     }
 }
