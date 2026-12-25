@@ -1,0 +1,83 @@
+"""The file names of a target's programs and libraries follow the target, not the build host (RFC 163)."""
+
+from loaf.target_names import TargetNames, is_any_dynamic_library, program_spellings
+
+const WINDOWS: str = "x86_64-pc-windows-msvc"
+const LINUX: str = "x86_64-unknown-linux-gnu"
+const APPLE: str = "aarch64-apple-darwin"
+
+
+pub def test_windows_names_the_compiler_library_without_a_prefix() -> Result[None, str]:
+    """
+    1. The Windows compiler library is `rustc_driver-<hash>.dll`, loaded from `bin`, with no runpath.
+    2. Its import library, its debug file and a prefixed name are not the compiler library.
+    3. Programs end in `.exe`; archives keep their `lib` prefix.
+    """
+    names = TargetNames(triple=WINDOWS)
+    # 1. The library the rustc-dev component ships.
+    assert names.is_compiler_library("rustc_driver-7a414a5d7a84f668.dll")
+    assert names.runtime_folder() == "bin"
+    assert names.runpath_origin() == ""
+    assert names.dynamic_library("std-f01d16aa207effe6") == "std-f01d16aa207effe6.dll"
+    # 2. The files beside it are not loaded.
+    for name in [
+        "rustc_driver-7a414a5d7a84f668.dll.lib",
+        "rustc_driver-7a414a5d7a84f668.pdb",
+        "librustc_driver-7a414a5d7a84f668.dll",
+        "librustc_driver-7a414a5d7a84f668.so",
+    ]:
+        assert not names.is_compiler_library(name), name
+    assert not names.is_dynamic_library("std-f01d16aa207effe6.dll.lib")
+    # 3. Program and archive names.
+    assert names.executable("incan") == "incan.exe"
+    assert names.executable("bin/incan") == "bin/incan.exe"
+    # A reserved program is reserved in both spellings, whatever the host.
+    assert program_spellings("bin/incan") == ["bin/incan", "bin/incan.exe"]
+    assert not names.is_dynamic_library("libstd-f01d16aa207effe6.rlib")
+    return Ok(None)
+
+
+pub def test_unix_targets_keep_their_names() -> Result[None, str]:
+    """
+    1. Linux and Apple compiler libraries carry the `lib` prefix and their platform's suffix, loaded from `lib`.
+    2. Each runpath starts at the platform's own origin token, and programs have no suffix.
+    3. A procedural macro build of any platform is a dynamic library; an archive and an import library are not.
+    """
+    linux = TargetNames(triple=LINUX)
+    apple = TargetNames(triple=APPLE)
+    # 1. The compiler library of each Unix target.
+    assert linux.is_compiler_library("librustc_driver-0123456789abcdef.so")
+    assert not linux.is_compiler_library("librustc_driver-0123456789abcdef.dylib")
+    assert apple.is_compiler_library("librustc_driver-0123456789abcdef.dylib")
+    assert not apple.is_compiler_library("rustc_driver-0123456789abcdef.dll")
+    assert linux.runtime_folder() == "lib"
+    assert apple.runtime_folder() == "lib"
+    # 2. Runpaths and program names.
+    assert linux.runpath_origin() == "$ORIGIN"
+    assert apple.runpath_origin() == "@loader_path"
+    assert linux.executable("incan") == "incan"
+    assert apple.dynamic_library("std-61f27fb94867ea3a") == "libstd-61f27fb94867ea3a.dylib"
+    # 3. Builds of other platforms.
+    for name in ["libserde_derive-1.dylib", "libserde_derive-1.so", "serde_derive-1.dll"]:
+        assert is_any_dynamic_library(name), name
+    for name in ["libserde-1.rlib", "serde_derive-1.dll.lib", "serde_derive-1.pdb"]:
+        assert not is_any_dynamic_library(name), name
+    return Ok(None)
+
+
+pub def test_only_an_msvc_target_names_the_toolchain_linker() -> Result[None, str]:
+    """
+    Check the linker a program link names.
+
+    1. A Windows MSVC target names the rust-lld.exe in its own rustlib folder.
+    2. macOS, Linux and a GNU Windows target name none: the host's linker serves.
+    """
+    # 1. The sysroot-relative path, for the target's own triple.
+    windows = TargetNames(triple="x86_64-pc-windows-msvc")
+    assert windows.toolchain_linker() == "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+    arm = TargetNames(triple="aarch64-pc-windows-msvc")
+    assert arm.toolchain_linker() == "lib/rustlib/aarch64-pc-windows-msvc/bin/rust-lld.exe"
+    # 2. Every other target keeps its host linker.
+    for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]:
+        assert TargetNames(triple=triple).toolchain_linker() == ""
+    return Ok(None)

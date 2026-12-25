@@ -109,7 +109,8 @@ from shared_link import carrier_paths, carriers_present, development_link, libra
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
-from target_selection import cross_target, output_profile
+from target_selection import PLAN_SUFFIX, compile_only, cross_target, output_profile, plan_inputs, selected_target
+from pub::incan_platform.target_names import TargetNames
 from program_authority import ProgramPolicy, catalog_path, start_governed, transport_policy
 from pub::incan_platform.children import check_program_grants, spawn_unmasked
 
@@ -910,6 +911,10 @@ pub def view_executable(
     bundle = bundle_path(Path(output.name())).0
     if not authored_debug and has_files_under(fact, bundle):
         view_directory(store, fact, bundle_path(output), bundle)?
+    # A link plan keeps the files its link reads beside it.
+    inputs = plan_inputs(Path(output.name())).0
+    if has_files_under(fact, inputs):
+        view_directory(store, fact, plan_inputs(output), inputs)?
     return Ok(None)
 
 
@@ -1137,8 +1142,15 @@ pub def test_source_name(unit: UnitDescription) -> str:
 
 
 pub def executable_view(project: Path, profile: str, directory: str, name: str) -> Path:
-    """The ordinary derived output location of a named executable, independent of how its unit was obtained."""
-    return project.joinpath("target/incan").joinpath(output_profile(profile)).joinpath(directory).joinpath(name)
+    """
+    The ordinary derived output location of a named executable, independent of how its unit was obtained. The file
+    name is the selected target's program name (`<name>.exe` on Windows); a build that records the final link for
+    the target host (`--no-link`) places the link plan under that name with `.link-plan` added.
+    """
+    mut file = TargetNames(triple=selected_target()).executable(name)
+    if compile_only():
+        file = file + PLAN_SUFFIX
+    return project.joinpath("target/incan").joinpath(output_profile(profile)).joinpath(directory).joinpath(file)
 
 
 pub def executable_project_root(binary: Path) -> str:

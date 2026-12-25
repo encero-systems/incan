@@ -90,13 +90,13 @@ pub class StoreRow:
             (error) => failure(StoreFailure.Format, key, error.message()),
         )
 
-    pub def decode(self, key: str, data: bytes) -> Result[list[Value], StoreError]:
-        """Read one complete row from an owned envelope."""
+    pub def decode(self, key: str, data: bytes, nested: list[StoreRow] = []) -> Result[list[Value], StoreError]:
+        """Read one complete row from an owned envelope, with the rows its fields nest (as `encode` was given)."""
         mapped = MappedFile.owned(data).map_err((error) => failure(StoreFailure.Integrity, key, error))?
         view = match mapped.view(0, mapped.len()):
             Some(found) => found
             None => return Err(failure(StoreFailure.Integrity, key, "invalid row backing range"))
-        return self.decode_view(key, view)
+        return self.decode_view(key, view, nested)
 
     pub def decode_view(
         self, key: str, view: MappedView, nested: list[StoreRow] = [],
