@@ -1,5 +1,6 @@
 //! The contract model emit command.
 
+use super::live_documents::file_path;
 use super::{
     ContractModelCommandFormat, EMIT_CONTRACT_MODEL_COMMAND, EmitContractModelCommandArgs, Path, PathBuf, Url,
     engine_overlay, json,
@@ -35,16 +36,15 @@ pub(super) fn parse_emit_contract_model_command_args(
     })
 }
 
-/// Convert a file URI or raw client path into a local filesystem path.
+/// Convert a file URI or raw client path into a local filesystem path. An address of another scheme names no file, and
+/// a scheme of one letter is a Windows drive, so such a text is a path.
 pub(super) fn path_from_lsp_uri_or_path(value: &str) -> std::result::Result<PathBuf, String> {
-    if let Ok(uri) = Url::parse(value)
-        && uri.scheme() == "file"
-    {
-        return uri
-            .to_file_path()
-            .map_err(|_| format!("file URI `{value}` could not be converted to a local path"));
+    match Url::parse(value) {
+        Ok(uri) if uri.scheme().len() > 1 => {
+            file_path(&uri).ok_or_else(|| format!("URI `{value}` does not name a local file"))
+        }
+        _ => Ok(PathBuf::from(value)),
     }
-    Ok(PathBuf::from(value))
 }
 
 /// The command's response for one model the installed compiler selected through the overlay: `source` for `incan`,

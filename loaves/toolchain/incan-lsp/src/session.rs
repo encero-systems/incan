@@ -123,6 +123,8 @@ mod tests {
         input: DuplexStream,
         output: DuplexStream,
         read: Vec<u8>,
+        /// The addresses diagnostics were published for, in order.
+        published: Vec<String>,
     }
 
     impl Client {
@@ -141,6 +143,10 @@ mod tests {
                     let length: usize = head.rsplit(' ').next().unwrap_or_default().parse()?;
                     if let Some(message) = body.get(..length) {
                         let message: serde_json::Value = serde_json::from_str(message)?;
+                        if message["method"] == "textDocument/publishDiagnostics" {
+                            let uri = message["params"]["uri"].as_str().unwrap_or_default();
+                            self.published.push(uri.to_owned());
+                        }
                         self.read.drain(..head.len() + 4 + length);
                         return Ok(message);
                     }
@@ -169,6 +175,24 @@ mod tests {
                 }
             }
         }
+
+        /// Open a document and return the first diagnostic the server publishes next, with the address it is for.
+        async fn open(&mut self, uri: &str, text: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
+            let document = serde_json::json!({"uri": uri, "languageId": "incan", "version": 1, "text": text});
+            let params = serde_json::json!({"textDocument": document});
+            self.send(serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": params}))
+                .await?;
+            loop {
+                let message = self.next().await?;
+                if message["method"] == "textDocument/publishDiagnostics" {
+                    let uri = message["params"]["uri"].as_str().unwrap_or_default();
+                    let said = message["params"]["diagnostics"][0]["message"]
+                        .as_str()
+                        .unwrap_or_default();
+                    return Ok((uri.to_owned(), said.to_owned()));
+                }
+            }
+        }
     }
 
     /// Serve one client whose side `act` plays, and return how the session ended with what `act` returned. What `act`
@@ -184,6 +208,7 @@ mod tests {
                 input,
                 output,
                 read: Vec::new(),
+                published: Vec::new(),
             });
             let served = serve(server_input, server_output, Arc::from("debug"));
             let both = async { tokio::join!(client, served) };
@@ -247,5 +272,40 @@ mod tests {
         let outcome = end.recv_timeout(Duration::from_secs(20));
         drop(release);
         outcome.map_err(|_| "the runtime waited for the blocked thread".into())
+    }
+
+    /// A document of another scheme at an open file's path changes neither that file's text nor its diagnostics. It is
+    /// said not to be a file, and its outline and highlighting come from its own text.
+    #[test]
+    fn a_document_that_is_no_file_leaves_the_file_at_its_path_alone() -> Result<(), Box<dyn std::error::Error>> {
+        /// What the server says of a document it cannot check.
+        const NO_FILE: &str = "Incan analyzes documents that are files";
+
+        let path = std::env::temp_dir().join(format!("incan-lsp-session-{}.incn", std::process::id()));
+        let file = tower_lsp::lsp_types::Url::from_file_path(path).map_err(|()| "the fixture path is not absolute")?;
+        let earlier = format!("git:{}", file.path());
+        let file = file.to_string();
+        let (_, ()) = session(|mut client| async move {
+            client
+                .ask("initialize", serde_json::json!({"capabilities": {}}))
+                .await?;
+            let current = client.open(&file, "def current() -> int:\n    return 1\n").await?;
+            // A file is asked about; without an Oven beside the test its answer is that there is none.
+            assert_eq!(current.0, file);
+            assert_ne!(current.1, NO_FILE);
+            let other = client.open(&earlier, "def earlier() -> int:\n    return 2\n").await?;
+            assert_eq!(other, (earlier.clone(), NO_FILE.to_owned()));
+            for (uri, name) in [(&file, "current"), (&earlier, "earlier")] {
+                let document = serde_json::json!({"textDocument": {"uri": uri}});
+                let outline = client.ask("textDocument/documentSymbol", document.clone()).await?;
+                assert_eq!(outline[0]["name"], name, "{uri}");
+                let tokens = client.ask("textDocument/semanticTokens/full", document).await?;
+                assert!(tokens["data"].as_array().is_some_and(|data| !data.is_empty()), "{uri}");
+            }
+            // Every request above was answered after any diagnostics the second document could have caused.
+            assert_eq!(client.published, [file, earlier]);
+            Ok(())
+        })?;
+        Ok(())
     }
 }

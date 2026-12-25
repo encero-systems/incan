@@ -45,14 +45,20 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// The file on disk that `uri` names. Only a `file` address names one: an address of any other scheme can spell the
+/// same path, as an earlier version in source control (`git:/work/a.incn`) does, and its text is not that file's.
+pub(super) fn file_path(uri: &Url) -> Option<PathBuf> {
+    (uri.scheme() == "file").then(|| uri.to_file_path().ok()).flatten()
+}
+
 /// The open document that `uri` names. Clients write one file's address in more than one way (`file:///c%3A/a.incn`
 /// and `file:///C:/a.incn`), so where no document has the same address, the files the addresses name are compared.
 pub(super) fn open_document<'a, D>(documents: &'a HashMap<Url, D>, uri: &Url) -> Option<&'a D> {
     documents.get(uri).or_else(|| {
-        let path = uri.to_file_path().ok()?;
+        let path = file_path(uri)?;
         documents
             .iter()
-            .find(|(open, _)| open.to_file_path().is_ok_and(|open| open == path))
+            .find(|(open, _)| file_path(open).is_some_and(|open| open == path))
             .map(|(_, document)| document)
     })
 }
@@ -79,7 +85,7 @@ impl LiveDocuments {
     /// Install the new buffer and its revision together. Only an open notification can create a document.
     pub(super) fn update(&mut self, uri: &Url, source: String, version: i32, opening: bool) -> Option<LiveBuffer> {
         let path = if opening {
-            uri.to_file_path().ok().map(|nominal| {
+            file_path(uri).map(|nominal| {
                 Arc::new(OpenPath {
                     nominal,
                     canonical: OnceLock::new(),
@@ -179,7 +185,37 @@ impl LiveSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, LiveDocuments, Url, open_document, resolved};
+    use super::{HashMap, LiveDocuments, Url, file_path, open_document, resolved};
+
+    /// A document of another scheme at an open file's path is a document of its own: it neither takes the file's place
+    /// among the texts Oven is sent nor is found by the file's address, whichever of the two was opened last.
+    #[test]
+    fn only_a_file_address_names_a_file() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("incan-lsp-scheme-{}.incn", std::process::id()));
+        let file = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
+        assert_eq!(file_path(&file), Some(path.clone()));
+        for scheme in ["git", "untitled", "vscode-vfs"] {
+            let other = Url::parse(&format!("{scheme}:{}", file.path()))?;
+            assert_eq!(file_path(&other), None, "{other}");
+            for order in [[&file, &other], [&other, &file]] {
+                let mut live = LiveDocuments::default();
+                for uri in order {
+                    let text = if uri == &file { "file" } else { "other" };
+                    live.update(uri, text.into(), 1, true).ok_or("open was ignored")?;
+                }
+                live.update(&other, "edited".into(), 2, false)
+                    .ok_or("edit was ignored")?;
+                let sources = live.snapshot().sources();
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources.get(&resolved(&path)).map(AsRef::as_ref), Some("file"));
+                assert!(live.get(&other).is_some_and(|buffer| buffer.path().is_none()));
+            }
+            let documents = HashMap::from([(other.clone(), "other")]);
+            assert_eq!(open_document(&documents, &file), None);
+            assert_eq!(open_document(&documents, &other), Some(&"other"));
+        }
+        Ok(())
+    }
 
     /// An open file is found by any address a client may write for it, and another file is not.
     #[test]

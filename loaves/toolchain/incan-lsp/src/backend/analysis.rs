@@ -40,12 +40,20 @@ impl IncanLanguageServer {
         // ---- Check and parse the immutable buffer off the async lane ----
         let result = tokio::task::spawn_blocking(move || {
             let Some(path) = buffer.path() else {
-                return (
-                    vec![lsp_root_error_diagnostic(
-                        "Incan analyzes documents that are files".to_string(),
-                    )],
-                    None,
-                );
+                // A document that is not a file belongs to no project, so Oven is not asked about it. Its outline and
+                // highlighting need only its own text.
+                let state = authored_program(None, &buffer.source, &previous_context).map(|ast| {
+                    let facts = DocumentFacts {
+                        source: buffer.source,
+                        ast,
+                        version,
+                        analysis_ticket,
+                        parse_context: previous_context,
+                    };
+                    facts.state(None, None)
+                });
+                let unchecked = lsp_root_error_diagnostic("Incan analyzes documents that are files".to_string());
+                return (vec![unchecked], state);
             };
             let (diagnostics, document) =
                 match overlay.diagnostics(path, &analysis_uri, &buffer.source, version, &snapshot.sources()) {
@@ -59,7 +67,7 @@ impl IncanLanguageServer {
                 .as_ref()
                 .map(|document| document.parse_context.clone())
                 .unwrap_or(previous_context);
-            let state = authored_program(path, &buffer.source, &parse_context).map(|ast| {
+            let state = authored_program(Some(path), &buffer.source, &parse_context).map(|ast| {
                 let facts = DocumentFacts {
                     source: buffer.source,
                     ast,
@@ -173,16 +181,16 @@ impl DocumentFacts {
 }
 
 /// The authored program, inactive feature declarations and vocabulary blocks as written, parsed with the vocabulary
-/// and DSL surfaces the program's Loaves register; None when the buffer does not parse. The engine's answer carries
-/// the diagnostics.
-fn authored_program(path: &Path, source: &str, context: &ParseContext) -> Option<Program> {
+/// and DSL surfaces the program's Loaves register, under the path of the file it is in, if it is one; None when the
+/// buffer does not parse. The engine's answer carries the diagnostics.
+fn authored_program(path: Option<&Path>, source: &str, context: &ParseContext) -> Option<Program> {
     let vocab: parser::ImportedLibraryVocab = context.vocab.clone().into_iter().collect();
     let surfaces: parser::ImportedLibraryDslSurfaces = context.dsl_surfaces.clone().into_iter().collect();
-    let module_path = path.to_string_lossy();
+    let module_path = path.map(Path::to_string_lossy);
     let (tokens, lex_errors) = lexer::lex_tolerant(source);
     parser::parse_with_source_and_lex_errors(
         &tokens,
-        Some(&module_path),
+        module_path.as_deref(),
         Some(&vocab),
         Some(&surfaces),
         source,
