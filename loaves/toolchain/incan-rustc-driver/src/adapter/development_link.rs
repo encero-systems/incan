@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use rustc_target::spec::{Target, TargetTuple};
+use rustc_target::spec::{Os, Target, TargetTuple};
 
 use super::stable_link::{NATIVE_LINKER_ARGUMENT, STORE_ARGUMENT};
 
@@ -30,7 +30,7 @@ impl LinkRoute {
             Some(Self::Darwin)
         } else if target.is_like_msvc {
             Some(Self::Msvc)
-        } else if target.os.desc_symbol().as_str() == "linux" {
+        } else if target.os == Os::Linux {
             Some(Self::Gnu)
         } else {
             None

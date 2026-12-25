@@ -86,9 +86,9 @@ impl CellFormat {
         if target.is_like_msvc {
             return Some(Self::Coff);
         }
-        match target.os.desc_symbol().as_str() {
-            "macos" => Some(Self::MachO),
-            "linux" => Some(Self::Elf),
+        match target.os {
+            rustc_target::spec::Os::MacOs => Some(Self::MachO),
+            rustc_target::spec::Os::Linux => Some(Self::Elf),
             _ => None,
         }
     }
