@@ -17,9 +17,13 @@ The diagnostic selects the exact control, names it and shows its visible lowerca
 
 Diagnostics, formatter output, hover and signature text, checked API documentation and inspection output render a control held by a decoded value as its visible scalar escape. They do not reproduce the raw control.
 
-Diagnostics show every other control character of the source the same way: the C0 and C1 characters and DEL, such as the escape character as `\u{1b}`. A tab and a line break stay as they are. A source file therefore cannot send commands to the terminal that shows a diagnostic about it.
-
 Oven applies the same refusal before compiling authored Rust and C-family source files in every selected local facet and dependency. Generated output directories and precompiled registry units are not authored native inputs.
+
+## Other control characters
+
+The C0 and C1 control characters and DEL are refused in code (`INCAN-P0104`), except for a tab and the line breaks below. A comment and a string may hold them; in a string, the visible escape, such as `"\u{1b}"`, shows the reader what the value holds.
+
+Diagnostics, hover and signature text, checked API documentation and inspection output show such a character as its escape too. A source file therefore cannot send commands to the terminal that shows a diagnostic about it.
 
 ## Line breaks
 

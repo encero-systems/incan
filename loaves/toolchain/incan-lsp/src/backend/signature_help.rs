@@ -40,7 +40,7 @@ pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, 
         }
     }
 
-    incan_syntax::source_security::escape_bidirectional_controls(&sig).into_owned()
+    incan_syntax::source_security::escape_controls(&sig).into_owned()
 }
 
 /// Format a module-level partial declaration for hover, completion detail, and document symbols.
@@ -63,7 +63,7 @@ pub(super) fn format_partial_decl_signature(partial: &incan_syntax::ast::Partial
         partial.target.segments.join("."),
         args
     );
-    incan_syntax::source_security::escape_bidirectional_controls(&signature).into_owned()
+    incan_syntax::source_security::escape_controls(&signature).into_owned()
 }
 
 /// Format one AST parameter with the same local default-expression display used by hover, completion, and signature
@@ -82,7 +82,7 @@ pub(super) fn format_local_param(param: &Spanned<Param>, source: &str) -> String
         param.node.name,
         format_type(&param.node.ty.node)
     );
-    incan_syntax::source_security::escape_bidirectional_controls(&parameter).into_owned()
+    incan_syntax::source_security::escape_controls(&parameter).into_owned()
 }
 
 /// Return a trimmed source slice for a known parser span.
@@ -657,5 +657,30 @@ pub(super) fn format_type(ty: &Type) -> String {
         Type::Unit => "()".to_string(),
         Type::SelfType => "Self".to_string(),
         Type::Infer => "_".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::format_partial_decl_signature;
+
+    /// A control character that a default or an argument holds in a string is shown as its escape.
+    #[test]
+    fn a_signature_shows_control_characters() -> Result<(), String> {
+        let source = "def paint(code: str) -> str:\n    return code\n\nred = partial paint(code=\"\u{1b}[31m\")\n";
+        let tokens = incan_syntax::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = incan_syntax::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let shown = program
+            .declarations
+            .iter()
+            .find_map(|declaration| match &declaration.node {
+                incan_syntax::ast::Declaration::Partial(partial) => {
+                    Some(format_partial_decl_signature(partial, source))
+                }
+                _ => None,
+            })
+            .ok_or("no partial declaration")?;
+        assert_eq!(shown, "red = partial paint(code=\"\\u{1b}[31m\")");
+        Ok(())
     }
 }
