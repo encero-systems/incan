@@ -43,8 +43,9 @@ Usage: powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 [options]
   -Run NAME ...        Start incan or incan-lsp from the home, installing first if needed; the rest goes to it
   -Help                Show this help
 
-The home's bin folder is put first on your user PATH, for new terminals and for this one, so the installed incan is
-the one that starts.
+The home's bin folder is put first on your user PATH, for new terminals and for this one. Windows puts the machine's
+PATH before yours, so in new terminals an incan in one of the machine's folders starts instead; the installer names
+one it finds and leaves the machine's PATH as it is.
 
 PowerShell itself splits an argument of the form -name:value before this script starts. Under -File, -o:y arrives as
 -o and y, and an -o: loses its colon, or disappears when it is the last argument. At a prompt, -o:y arrives as -o:
@@ -236,6 +237,43 @@ doing: do not read success from an interrupted run.
         $env:Path = Get-PathWithFirst $env:Path $BinDir
     }
 
+    # The `incan` a new terminal finds on the machine's `PATH`, which comes before the user's, or nothing. The search
+    # ends at `BinDir`, when the machine's `PATH` names it too. It looks for the kinds of file a terminal starts by
+    # name, `.ps1` among them for PowerShell.
+    function Get-EarlierIncan([string]$BinDir) {
+        $machine = Get-Item -ErrorAction SilentlyContinue -LiteralPath `
+            "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+        if (-not $machine) {
+            return
+        }
+        $key = Get-PathKey $BinDir
+        $programs = if ($env:PATHEXT) { $env:PATHEXT } else { ".COM;.EXE;.BAT;.CMD" }
+        $kinds = @("$programs;.ps1" -split ";" | Where-Object { $_ })
+        foreach ($entry in [string]$machine.GetValue("Path", "") -split ";") {
+            $folder = Get-PathKey $entry.Trim('"')
+            if ([string]::Equals($folder, $key, [StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+            if ($folder -notmatch '^([A-Za-z]:|\\\\)') {
+                continue
+            }
+            foreach ($kind in $kinds) {
+                if ([IO.File]::Exists("$folder\incan$kind")) {
+                    return "$folder\incan$($kind.ToLowerInvariant())"
+                }
+            }
+        }
+    }
+
+    # Says when new terminals will start another `incan` than the installed one, and what the user can do.
+    function Write-EarlierIncan([string]$BinDir) {
+        $earlier = Get-EarlierIncan $BinDir
+        if ($earlier) {
+            Say "  another incan is on the machine's PATH and will start instead in new terminals: $earlier"
+            Say "  to use this one, uninstall that one or have its folder removed from the machine's PATH"
+        }
+    }
+
     # Runs `incan.exe toolchain install` with this home, leaving the caller's `INCAN_HOME` as it was. Its standard
     # output goes where the installer's own lines go.
     function Invoke-NativeInstall([string]$Incan, [string]$ArchivePath) {
@@ -300,6 +338,7 @@ doing: do not read success from an interrupted run.
             Invoke-NativeInstall $incan $archivePath
             Publish-LanguageServer $lsp $binDir
             Publish-Commands $binDir
+            Write-EarlierIncan $binDir
         } finally {
             Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
         }

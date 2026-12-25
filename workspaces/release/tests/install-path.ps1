@@ -2,15 +2,18 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File workspaces/release/tests/install-path.ps1
 #
-# It runs the installer's own PATH functions, taken from the script, with the user's environment key replaced by a
-# scratch key and the announcement to running programs replaced by a counter. It installs nothing, and refuses to run
-# when the functions still name the real key.
+# It runs the installer's own PATH functions, taken from the script, with the user's and the machine's
+# environment keys replaced by scratch keys and the announcement to running programs replaced by a counter. It installs
+# nothing, and refuses to run when the functions still name a real key.
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 3.0
 
 $Key = "HKCU:\Software\IncanInstallPathTest-$PID"
-$Names = @("Get-PathKey", "Get-PathWithFirst", "Assert-PathHome", "Publish-Commands")
+$MachineKey = "$Key-machine"
+$Names = @(
+    "Get-PathKey", "Get-PathWithFirst", "Assert-PathHome", "Publish-Commands", "Get-EarlierIncan", "Write-EarlierIncan"
+)
 $Installer = Join-Path (Split-Path -Parent $PSScriptRoot) "install-incan.ps1"
 $tokens = $null
 $errors = $null
@@ -23,11 +26,13 @@ $functions = $tree.FindAll({
 if (@($functions).Count -ne $Names.Count) { throw "install-incan.ps1 no longer has the functions $Names" }
 $source = @($functions | ForEach-Object { $_.Extent.Text }) -join "`n"
 $source = $source.Replace("HKCU:\Environment", $Key)
+$source = $source.Replace("HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment", $MachineKey)
 $source = [regex]::Replace($source, '\[Environment\]::SetEnvironmentVariable\(.*?\)', '$script:Announced += 1')
 if ($source -match 'HKCU:\\Environment|HKLM|SetEnvironmentVariable|"User"') {
     throw "the functions still name the real environment"
 }
-function Say([string]$Line) { }
+$script:Said = @()
+function Say([string]$Line) { $script:Said += $Line }
 function Fail([string]$Message) { throw [System.InvalidOperationException]::new($Message) }
 . ([scriptblock]::Create($source))
 
@@ -68,6 +73,25 @@ function Test-Home([string]$Name, [string]$IncanHome, [bool]$Accepted) {
     Check $Name (($refusal -eq "") -eq $Accepted) $refusal
 }
 
+# Compare the earlier `incan` named for a machine's PATH, and that this PATH stays as it was.
+function Test-Earlier([string]$Name, $MachinePath, [string]$Bin, [string]$Expected) {
+    if (Test-Path -LiteralPath $MachineKey) { Remove-Item -LiteralPath $MachineKey -Recurse }
+    New-Item -Path $MachineKey | Out-Null
+    if ($null -ne $MachinePath) {
+        New-ItemProperty -LiteralPath $MachineKey -Name "Path" -Value $MachinePath -PropertyType "ExpandString" | Out-Null
+    }
+    $script:Said = @()
+    Write-EarlierIncan $Bin
+    $kept = (Get-Item -LiteralPath $MachineKey).GetValue("Path", $null, "DoNotExpandEnvironmentNames")
+    $passed = if ($Expected) {
+        $script:Said.Count -eq 2 -and $script:Said[0].EndsWith(": $Expected")
+    } else {
+        $script:Said.Count -eq 0
+    }
+    Check $Name ($passed -and [string]::Equals($kept, $MachinePath, "Ordinal")) ($script:Said -join " / ")
+}
+
+$folders = Join-Path ([IO.Path]::GetTempPath()) "incan-install-path-$PID"
 $bin = "C:\Users\someone\.incan\bin"
 $sharp = "C:\stra$([char]0xDF)e\bin"
 $hyphen = "C:\in$([char]0xAD)can\bin"
@@ -91,9 +115,33 @@ try {
     Test-Home "a percent sign alone" "C:\100% mine\.incan" $true
     Test-Home "a semicolon" "C:\a;b\.incan" $false
     Test-Home "a variable's name" "C:\%TEMP%\.incan" $false
+
+    foreach ($file in "home\incan.exe", "program\incan.exe", "script\incan.cmd", "shell\incan.ps1", "other\incan-lsp.exe") {
+        $path = "$folders\$file"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+        [IO.File]::WriteAllText($path, "")
+    }
+    New-Item -ItemType Directory -Force -Path "$folders\folder\incan.exe" | Out-Null
+    $own = "$folders\home"
+    $env:INCAN_INSTALL_PATH_TEST = $folders
+    Test-Earlier "a machine without a PATH" $null $own ""
+    Test-Earlier "no other incan" "$folders\missing;;$folders\other;$folders\folder" $own ""
+    Test-Earlier "a program" "$folders\other;$folders\program\;$folders\script" $own "$folders\program\incan.exe"
+    Test-Earlier "a command script" "$folders\script;$folders\program" $own "$folders\script\incan.cmd"
+    Test-Earlier "a PowerShell script" "$folders\shell" $own "$folders\shell\incan.ps1"
+    Test-Earlier "a folder written with a variable" "%INCAN_INSTALL_PATH_TEST%\program" $own "$folders\program\incan.exe"
+    Test-Earlier "the home itself comes first" "$folders\HOME\;$folders\program" $own ""
+    Test-Earlier "the home comes later" "$folders\program;$own" $own "$folders\program\incan.exe"
+    Test-Earlier "entries that name no folder" "bin;C:\a|b;Q:\none;\\.\none" $own ""
+    Test-Earlier "a folder in quotes" "`"$folders\program`"" $own "$folders\program\incan.exe"
+    Remove-Item -LiteralPath $MachineKey -Recurse
+    Check "no key to read" ($null -eq (Get-EarlierIncan $own)) "an incan or an error"
 } finally {
     $env:Path = $terminal
-    if (Test-Path -LiteralPath $Key) { Remove-Item -LiteralPath $Key -Recurse }
+    $env:INCAN_INSTALL_PATH_TEST = $null
+    foreach ($made in $Key, $MachineKey, $folders) {
+        if (Test-Path -LiteralPath $made) { Remove-Item -LiteralPath $made -Recurse }
+    }
 }
 if ($script:Failures) {
     "$script:Failures failed"
