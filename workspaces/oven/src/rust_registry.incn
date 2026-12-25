@@ -23,7 +23,7 @@ from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, recorded_bindings
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput, native_bindings
-from native_references import closure_reference, native_anchors
+from native_references import NativeAnchors, closure_reference, native_anchors
 from observation import Observation, ObservationClock, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
@@ -368,11 +368,27 @@ pub def selected_source_registry(
     facets: list[LocalFacet],
     profile: str,
     readings: NativeClosureInput,
+    producers: Dict[str, Path],
 ) -> Result[RegistryUnits, str]:
-    """Resolve and import source registry inputs after binding the selected standard generation."""
+    """Resolve and import source registry inputs after binding the installed generation."""
+    return selected_registry(installed_source_registry(registry, facets, readings, producers)?, facets, profile)
+
+
+pub def installed_source_registry(
+    registry: RegistryUnits,
+    facets: list[LocalFacet],
+    readings: NativeClosureInput,
+    producers: Dict[str, Path],
+) -> Result[RegistryUnits, str]:
+    """
+    `registry` with the installed generation's registry edges bound. A facet the native support generation built
+    (`producers`, by facet key) and a standard Loaf's facet take the entries their installed build recorded, so a
+    consumer never selects their crates again; the project's own selection decides the rest.
+    """
     mut source_registry = registry.clone()
+    bind_support_registry_facets(source_registry, facets, producers, readings)?
     bind_installed_standard_registry(source_registry, facets, readings)?
-    return selected_registry(source_registry, facets, profile)
+    return Ok(source_registry)
 
 
 pub def bind_installed_standard_registry(
@@ -414,28 +430,69 @@ pub def bind_standard_registry_facets(
         closure = directory.joinpath(f"{artifact_stem(facet.package)}.native.json")
         if not closure.is_file():
             continue
-        externs = native_bindings(closure, readings)?
-        for index in range(len(facet.registry)):
-            alias = facet.registry_aliases[index].replace("-", "_")
-            demand = RegistryDemand(selection=registry_selection(facet.registry[index])?, domain=facet.domain.value())
-            paths = [path for name, path in externs if name == alias]
-            if len(paths) != 1:
-                return Err(f"{closure.0}: expected one installed registry binding for `{alias}`")
-            path = closure_reference(directory, paths[0], anchors)?
-            found = bindings.find(registry.units, Path(path)).map_err(
-                (reason) => f"{closure.0}: installed registry binding for `{alias}`: {reason}",
-            )?
-            slot = match found:
-                Some(index) => index
-                None => return Err(f"{closure.0}: installed registry binding for `{alias}` names no registry entry")
-            request = restrict_demands([demand], registry.offers)?[0]
-            if not request.qualifies(registry.units[slot])?:
-                return Err(f"{closure.0}: installed registry binding for `{alias}` does not satisfy its declaration")
-            key = demand.key()
-            entry = str(registry.units[slot].entry)
-            if key in registry.bindings and registry.bindings[key] != entry:
-                return Err(f"{closure.0}: conflicting installed registry binding for `{alias}`")
-            registry.bindings[key] = entry
+        bind_recorded_aliases(registry, bindings, facet, closure, readings, anchors)?
+    return Ok(None)
+
+
+pub def bind_support_registry_facets(
+    mut registry: BorrowedMut[RegistryUnits],
+    facets: Borrowed[list[LocalFacet]],
+    producers: Dict[str, Path],
+    readings: NativeClosureInput,
+) -> Result[None, str]:
+    """
+    Keep the native support generation's exact registry edges for the facets it built. `producers` maps a facet's
+    key to the directory of its installed support artifact. Support selects the registry closure of all its facets
+    together, so a standard Loaf that describes its own Rust facet (the Platform's among them) binds that facet's
+    registry aliases to the entries its producer was compiled against: one build of the crate serves every closure,
+    instead of a second build against the entries the facet's own requests would select alone.
+    """
+    if len(producers) == 0:
+        return Ok(None)
+    mut bindings = RegistryBindings.index(registry.units, readings)
+    anchors = native_anchors()?
+    for facet in facets:
+        if len(facet.registry) == 0 or facet.key() not in producers:
+            continue
+        closure = producers[facet.key()].joinpath("native.json")
+        if not closure.is_file():
+            return Err(f"installed native support producer has no native closure: {closure.0}")
+        bind_recorded_aliases(registry, bindings, facet, closure, readings, anchors)?
+    return Ok(None)
+
+
+def bind_recorded_aliases(
+    mut registry: BorrowedMut[RegistryUnits],
+    mut bindings: BorrowedMut[RegistryBindings],
+    facet: Borrowed[LocalFacet],
+    closure: Path,
+    readings: NativeClosureInput,
+    anchors: NativeAnchors,
+) -> Result[None, str]:
+    """Bind each declared registry alias of `facet` to the exact catalog entry its producer's `closure` recorded."""
+    directory = closure.parent()
+    externs = native_bindings(closure, readings)?
+    for index in range(len(facet.registry)):
+        alias = facet.registry_aliases[index].replace("-", "_")
+        demand = RegistryDemand(selection=registry_selection(facet.registry[index])?, domain=facet.domain.value())
+        paths = [path for name, path in externs if name == alias]
+        if len(paths) != 1:
+            return Err(f"{closure.0}: expected one installed registry binding for `{alias}`")
+        path = closure_reference(directory, paths[0], anchors)?
+        found = bindings.find(registry.units, Path(path)).map_err(
+            (reason) => f"{closure.0}: installed registry binding for `{alias}`: {reason}",
+        )?
+        slot = match found:
+            Some(index) => index
+            None => return Err(f"{closure.0}: installed registry binding for `{alias}` names no registry entry")
+        request = restrict_demands([demand], registry.offers)?[0]
+        if not request.qualifies(registry.units[slot])?:
+            return Err(f"{closure.0}: installed registry binding for `{alias}` does not satisfy its declaration")
+        key = demand.key()
+        entry = str(registry.units[slot].entry)
+        if key in registry.bindings and registry.bindings[key] != entry:
+            return Err(f"{closure.0}: conflicting installed registry binding for `{alias}`")
+        registry.bindings[key] = entry
     return Ok(None)
 
 

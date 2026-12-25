@@ -96,6 +96,7 @@ from rust_build import (
     ordered,
     prepared_build,
     rust_output,
+    selected_build_registry,
     selected_toolchain,
 )
 from rust_binaries import compile_binary
@@ -153,7 +154,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     facets = caller_graph(demand, configuration, graph_request)?
     validate_native_sources([facet.project for facet in facets], graph_request.source_pass)?
     mut build_request = graph_request
-    build_request.registry = selected_registry(build_request.registry, facets, build_request.profile)?
+    build_request.registry = selected_build_registry(build_request, facets)?
     validate_incan_packages(facets, root.0, build_request.manifests)?
     # A source build that would mix native generations is refused before any unit compiles; a check keeps them apart.
     build_request = admitted_generation(facets, build_request)?
@@ -372,7 +373,7 @@ pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: 
         all_features=worker_request.all_features,
     )
     facets = caller_graph(demand, target_configuration(worker_request.rustc)?, worker_request)?
-    worker_request.registry = selected_registry(worker_request.registry, facets, worker_request.profile)?
+    worker_request.registry = selected_build_registry(worker_request, facets)?
     mut selected: Option[LocalFacet] = None
     for facet in facets:
         if facet.key() == facet_key:
