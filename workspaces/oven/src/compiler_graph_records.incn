@@ -49,6 +49,7 @@ pub from compiler_graph_witnesses import witness_request, witnesses_validate
 pub from compiler_receipt_projections import ReceiptProjectionCache
 from compiler_receipt_projections import authenticated_receipt, receipt_record_key, validate_receipt_authority
 from compiler_evaluation_history import SupersededOutput, retained_evaluation, stage_superseded
+from compiler_slot_renewal import SlotRenewal
 from compiler_graph_rows import (
     Evaluation,
     IncomingEdge,
@@ -970,17 +971,22 @@ pub def supersede_outputs(
     grows with edits. Each earlier evaluation then leaves the current view with its value and receipt, readable from
     the generation a retained row names, unless another slot's current evaluation still reads its record
     (`stage_superseded`).
+
+    A slot evaluated again to exactly what the view holds publishes only its output entry, which renews it, and a
+    changed slot publishes only the reverse edges whose bytes change (`SlotRenewal`).
     """
     if selected.index == "":
         return Ok(None)
     writing, slots, renewed_scopes = output_replacements(transaction.writes)
+    mut renewal = SlotRenewal.open(transaction.writes)
     mut removed_scope_edges: set[str] = set()
     mut superseded: list[SupersededOutput] = []
     for slot in sorted([key for key in slots]):
         # An earlier Oven keyed a slot's outputs by their context as well; the slot's own entry replaces them.
         for old in store_result(keys_with_prefix(selected, slot + "\t"))?:
             stage_delete(transaction, old)
-        if let Some(prior) = retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads)?:
+        retiring = retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads, renewal)?
+        if let Some(prior) = retiring:
             superseded.append(prior)
     # Independently addressed scope and Rust facts stay while the active graph has a reader.
     candidates = set(["\t".join(key.split("\t")[1:6]) for key in removed_scope_edges])
@@ -994,7 +1000,9 @@ pub def supersede_outputs(
         if not retained:
             stage_delete(transaction, slot + "\t")
     # Every reverse entry the transaction retires is staged, so a reader that remains is a current one.
-    return stage_superseded(selected, transaction, superseded)
+    stage_superseded(selected, transaction, superseded)?
+    renewal.drop_held(transaction)
+    return Ok(None)
 
 
 pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str, int], set[str], set[str]]:
@@ -1034,10 +1042,11 @@ def retire_edges(
     writing: Dict[str, int],
     mut removed_scope_edges: set[str],
     plan_reads: PlanReads,
+    mut renewal: SlotRenewal,
 ) -> Result[Option[SupersededOutput], str]:
     """
     Remove the incoming entries of an output slot's earlier evaluation that this transaction does not write again, and
-    return that evaluation.
+    return that evaluation, unless the slot is evaluated again to exactly that evaluation.
 
     The earlier evaluation is the one the selected output index names for `slot`. Its reads are its receipt's
     witnesses, normalized exactly as `prepare_evaluation` normalized them, so its reverse entries are found without a
@@ -1064,8 +1073,17 @@ def retire_edges(
     superseded = match prior_pointer:
         Some(pointer) => Some(prior_evaluation_reads(selected, profile, slot, pointer, plan_reads, earlier)?)
         None => None
+    incoming_edges = incoming_keys(earlier)?
+    if let Some(prior) = superseded:
+        if let Some(pointer) = prior_pointer:
+            if renewal.keeps_slot(
+                selected, transaction, profile, slot, pointer, prior.evaluation_key, prior.receipt_key, prior.output,
+                incoming_edges, plan_reads,
+            )?:
+                return Ok(None)
+    renewal.keep_held_edges(transaction, profile, earlier, incoming_edges, writing)?
     mut retired: set[str] = set()
-    for incoming in incoming_keys(earlier)?:
+    for incoming in incoming_edges:
         if incoming not in writing and incoming not in retired:
             stage_delete(transaction, incoming)
             retired.add(incoming)

@@ -16,6 +16,11 @@ use std::process::{Child, Command, Stdio};
 /// console, and the starter's three standard handles can no longer be inherited, now or later: a service would hold
 /// them open, and whoever reads the starter's output would wait for the service to end. A stream that the starter
 /// passes to another child on purpose still reaches it. A service that is started inside a job stays in it.
+///
+/// On Windows Ctrl+C, Ctrl+Break and a closing window in the starter's console do not reach the service, and it
+/// outlives a starter that exits or is ended. Signing out ends it, and so does the end of a job that it was started in,
+/// such as one that a terminal or a build server ends with its last program: Windows lets a process leave a job only
+/// where the job allows it. The service and what it starts ignore Ctrl+C, also in a console of their own.
 pub fn spawn_detached(command: &mut Command, errors: Option<String>) -> io::Result<Child> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
@@ -120,6 +125,10 @@ mod windows {
 /// A console for the tests, read and typed into as a person would.
 #[cfg(all(test, windows))]
 mod console_tests;
+
+/// What a starter leaves running.
+#[cfg(all(test, windows))]
+mod survival_tests;
 
 #[cfg(test)]
 mod tests {

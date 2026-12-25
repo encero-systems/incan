@@ -580,7 +580,7 @@ pub fn enum_value_display(value: &EnumValueExport) -> String {
 
 /// Escape a short metadata value as inline markdown code.
 pub fn inline_code(value: &str) -> String {
-    let value = incan_syntax::source_security::escape_bidirectional_controls(value);
+    let value = incan_syntax::source_security::escape_controls(value);
     if !value.contains('`') {
         return format!("`{value}`");
     }
@@ -602,12 +602,13 @@ pub fn inline_code(value: &str) -> String {
 mod source_security_tests {
     use super::inline_code;
 
-    /// Hover metadata shows bidirectional controls as source escapes rather than terminal control characters.
+    /// Hover metadata shows control characters as source escapes.
     #[test]
-    fn inline_code_escapes_bidirectional_controls() {
+    fn inline_code_escapes_control_characters() {
         let rendered = inline_code("left\u{202e}`right`");
         assert_eq!(rendered, "`` left\\u{202e}`right` ``");
         assert!(!rendered.contains('\u{202e}'));
+        assert_eq!(inline_code("left\u{1b}right"), "`left\\u{1b}right`");
     }
 }
 

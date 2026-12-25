@@ -138,6 +138,11 @@ pub model SourceProjectionRecord:
         """Return the semantic identity of this slice without folding file-wide coordinates into it."""
         return hexlify(sha256.digest(self.text.encode("utf-8")))
 
+    pub def basis_name(self) -> Result[str, str]:
+        """Name the key and the value of a record every receipt reads, as the content those receipts' scope names."""
+        named = encode_record_key(self.key)? + "\n" + self.text
+        return Ok(hexlify(sha256.digest(named.encode("utf-8"))))
+
 
 pub model OwnerSelection:
     """Resolve owner facets to their first source-ordered ordinal and remember ambiguous default suffixes."""

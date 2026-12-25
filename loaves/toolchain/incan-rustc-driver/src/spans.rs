@@ -1,4 +1,4 @@
-//! Register Incan source files and map one-based scalar plan locations to rustc spans.
+//! Register Incan source files and map one-based plan locations, whose columns count bytes, to rustc spans.
 
 use incan_semantics_core::native_positions::{NativePositionMap, SourceCoordinate};
 
@@ -292,16 +292,13 @@ pub(crate) fn authored_span(map: &SourceMap, span: Span) -> Span {
             source.registered = Some(map.new_source_file(name, text).stable_id);
         }
         let file = map.source_file_by_stable_id(source.registered?)?;
-        let authored_pos = |location: rustc_span::Loc| {
-            let at = positions.authored(SourceCoordinate {
-                line: i64::try_from(location.line).ok()?,
-                column: i64::try_from(location.col.to_usize()).ok()? + 1,
-            });
-            char_pos(&file, at)
+        let authored_pos = |location: rustc_span::Loc, position: BytePos| {
+            let at = positions.authored(byte_coordinate(&location, position)?);
+            byte_pos(&file, at)
         };
         Some(Span::new(
-            authored_pos(lo)?,
-            authored_pos(hi)?,
+            authored_pos(lo, span.lo())?,
+            authored_pos(hi, span.hi())?,
             SyntaxContext::root(),
             None,
         ))
@@ -309,8 +306,20 @@ pub(crate) fn authored_span(map: &SourceMap, span: Span) -> Span {
     project().unwrap_or(span)
 }
 
-/// Resolve a mapped scalar coordinate through rustc's authored line-start index.
-fn char_pos(file: &SourceFile, at: SourceCoordinate) -> Option<BytePos> {
+/// The one-based line and byte column of `position`, which rustc located as `location`.
+fn byte_coordinate(location: &rustc_span::Loc, position: BytePos) -> Option<SourceCoordinate> {
+    let file = &location.file;
+    let start = file.lines().get(location.line.checked_sub(1)?)?.to_usize();
+    let offset = (position - file.start_pos).to_usize().checked_sub(start)?;
+    Some(SourceCoordinate {
+        line: i64::try_from(location.line).ok()?,
+        column: i64::try_from(offset).ok()?.checked_add(1)?,
+    })
+}
+
+/// Resolve a mapped byte coordinate through rustc's authored line-start index. A column past the line, or inside a
+/// character, names no position.
+fn byte_pos(file: &SourceFile, at: SourceCoordinate) -> Option<BytePos> {
     let line = usize::try_from(at.line - 1).ok()?;
     let column = usize::try_from(at.column - 1).ok()?;
     let text = file.src.as_ref()?;
@@ -318,12 +327,8 @@ fn char_pos(file: &SourceFile, at: SourceCoordinate) -> Option<BytePos> {
     let start = lines.get(line)?.to_usize();
     let end = lines.get(line + 1).map_or(text.len(), Pos::to_usize);
     let slice = text.get(start..end)?;
-    let relative = slice
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(slice.len()))
-        .nth(column)?;
-    Some(file.start_pos + BytePos(u32::try_from(start + relative).ok()?))
+    slice.is_char_boundary(column).then_some(())?;
+    Some(file.start_pos + BytePos(u32::try_from(start + column).ok()?))
 }
 
 /// Keep the invocation's capture available to rustc query threads only while its source map is active.
@@ -487,7 +492,8 @@ impl<'a> Sources<'a> {
         self.map.load_file(path).map_err(|error| failed(error.to_string()))
     }
 
-    /// Map a character column into its source line's byte offset, refusing out-of-range coordinates.
+    /// Map a byte column into its source line's byte offset, refusing a coordinate outside its line or inside a
+    /// character: no valid program produces one, so it stays an internal error.
     /// The origin of an empty file is its EOF and maps to a zero-width span in that file.
     /// Published package identities have no source file; preserve that absence with a dummy span instead of loading
     /// a canonical identity as a path or attributing the declaration to the consumer.
@@ -531,8 +537,11 @@ impl<'a> Sources<'a> {
         };
         let end = starts.get(line + 1).map_or(text.len(), Pos::to_usize);
         let text = text.get(offset..end).ok_or_else(invalid)?;
-        let (within, character) = text.char_indices().nth(column).ok_or_else(invalid)?;
-        let start = source.start_pos + BytePos(u32::try_from(offset + within).map_err(|_| invalid())?);
+        let character = text
+            .get(column..)
+            .and_then(|rest| rest.chars().next())
+            .ok_or_else(invalid)?;
+        let start = source.start_pos + BytePos(u32::try_from(offset + column).map_err(|_| invalid())?);
         let width = u32::try_from(character.len_utf8()).map_err(|_| invalid())?;
         Ok(Span::new(start, start + BytePos(width), SyntaxContext::root(), None))
     }
@@ -563,6 +572,66 @@ mod tests {
         assert_eq!(loaf_source_name(joined), expected);
         assert_eq!(loaf_source_name(&format!("<{joined}>")), expected);
         assert_eq!(loaf_source_name(r"source/loaves/models\..\keys.incn"), None);
+    }
+
+    /// A plan column counts bytes: after characters of two, three and four bytes and a combining mark, behind a
+    /// byte-order mark and with CRLF breaks, each column names the character that starts there. A column inside a
+    /// character or past the line's break names none, and stays an internal error.
+    #[test]
+    fn a_plan_column_counts_bytes() {
+        use incan_mir_plan_native::SpanFile;
+        use rustc_span::FileName;
+        use rustc_span::source_map::{FilePathMapping, SourceMap};
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        use super::{Sources, byte_coordinate, byte_pos};
+        use crate::plan::SourceSpan;
+
+        rustc_span::create_default_session_globals_then(|| {
+            let map = SourceMap::new(FilePathMapping::empty());
+            let text = "\u{FEFF}x = 1\r\ny = \"é日😀e\u{301}\" + z\r\n".to_owned();
+            let file = map.new_source_file(FileName::Custom("main.incn".into()), text);
+            let sources = Sources {
+                map: &map,
+                documentation: None,
+                files: RefCell::new(BTreeMap::from([("main.incn".to_owned(), std::sync::Arc::clone(&file))])),
+            };
+            let at = |line, column| {
+                sources.span(&SourceSpan {
+                    file: SpanFile::new("main.incn".to_owned()),
+                    line,
+                    column,
+                })
+            };
+            for (line, column, expected) in [
+                (1, 1, "x"),
+                (1, 5, "1"),
+                (2, 5, "\""),
+                (2, 6, "é"),
+                (2, 8, "日"),
+                (2, 11, "😀"),
+                (2, 15, "e"),
+                (2, 16, "\u{301}"),
+                (2, 18, "\""),
+                (2, 20, "+"),
+                (2, 22, "z"),
+            ] {
+                let span = at(line, column).map_err(|error| format!("{error:?}"));
+                let snippet = span.and_then(|span| map.span_to_snippet(span).map_err(|error| format!("{error:?}")));
+                assert_eq!(snippet.as_deref(), Ok(expected), "{line}:{column}");
+                let span = at(line, column).unwrap_or(rustc_span::DUMMY_SP);
+                let location = map.lookup_char_pos(span.lo());
+                let coordinate = byte_coordinate(&location, span.lo());
+                assert_eq!(coordinate.map(|at| (at.line, at.column)), Some((line, column)));
+                assert_eq!(coordinate.and_then(|at| byte_pos(&file, at)), Some(span.lo()));
+            }
+            for (line, column) in [(2, 7), (2, 9), (2, 12), (2, 17), (2, 24), (3, 2), (0, 1), (2, 0)] {
+                assert!(at(line, column).is_err(), "{line}:{column}");
+            }
+            let inside = super::SourceCoordinate { line: 2, column: 9 };
+            assert_eq!(byte_pos(&file, inside), None);
+        });
     }
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded

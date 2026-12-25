@@ -294,6 +294,11 @@ impl<'a> Lexer<'a> {
                 ));
             }
 
+            _ if c.is_control() => {
+                self.errors
+                    .push(errors::control_character_in_code(c, Span::new(start, self.current_pos)));
+            }
+
             _ => {
                 self.errors
                     .push(errors::unexpected_character(c, Span::new(start, self.current_pos)));
@@ -946,6 +951,32 @@ mod tests {
         let errors = lex_err("π = 1")?;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("Unexpected character"));
+        Ok(())
+    }
+
+    /// A control character is refused in code by its own code and named by its escape, and a comment and a string hold
+    /// it.
+    #[test]
+    fn a_control_character_belongs_in_comments_and_strings() -> Result<(), String> {
+        for (character, escape) in [
+            ('\0', "\\u{0}"),
+            ('\u{7}', "\\u{7}"),
+            ('\u{c}', "\\u{c}"),
+            ('\u{1b}', "\\u{1b}"),
+            ('\u{7f}', "\\u{7f}"),
+            ('\u{9b}', "\\u{9b}"),
+        ] {
+            let errors = lex_err(&format!("x = 1 {character}\n"))?;
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].stable_code(), Some("INCAN-P0104"));
+            assert_eq!(errors[0].message, format!("Control character `{escape}` in code"));
+            assert_eq!(
+                (errors[0].span.start, errors[0].span.end),
+                (6, 6 + character.len_utf8())
+            );
+            assert!(errors[0].hints().iter().any(|hint| hint.contains(escape)));
+            assert!(super::lex(&format!("# a{character}b\nx = \"a{character}b\"\n")).is_ok());
+        }
         Ok(())
     }
 

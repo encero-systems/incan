@@ -659,7 +659,11 @@ fn render_source_annotations(
     };
     let (line, start, text) = get_line_info(source, location.start);
     // A reader counts characters, as the JSON report does.
-    let column = text[..start].chars().count() + 1;
+    // `start` begins a character inside the line's text, so it always has a column.
+    let column = i64::try_from(start + 1)
+        .ok()
+        .and_then(|bytes| incan_semantics_core::native_positions::scalar_column(text, bytes))
+        .map_or(1, |column| usize::try_from(column).unwrap_or(usize::MAX));
     let file_name = crate::source_security::escape_controls(file_name);
     out.push_str(&format!("  {cyan}-->{reset} {file_name}:{line}:{column}\n"));
     annotations.sort_by_key(|annotation| {

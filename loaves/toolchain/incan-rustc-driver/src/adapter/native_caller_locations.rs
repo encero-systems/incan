@@ -10,10 +10,11 @@ use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{Pointer, Scalar};
 use rustc_middle::ty::{TyCtxt, TypingEnv};
 use rustc_session::Session;
-use rustc_span::{DUMMY_SP, RemapPathScopeComponents, Span, Symbol, sym};
+use rustc_span::{BytePos, DUMMY_SP, Pos, RemapPathScopeComponents, SourceFile, Span, Symbol, sym};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::Mutex;
 use thin_vec::{ThinVec, thin_vec};
 
@@ -43,6 +44,8 @@ struct Locations {
     foreign: Option<DefId>,
     slots: BTreeMap<Site, usize>,
     sites: Vec<Site>,
+    /// Each Incan source a caller location named, found once among the session's files.
+    sources: HashMap<Symbol, Option<Arc<SourceFile>>>,
 }
 
 /// Own the codegen query's invocation state through publication or refusal.
@@ -136,6 +139,7 @@ pub(super) fn declare(session: &Session, krate: &mut ast::Crate) {
         foreign: None,
         slots: BTreeMap::new(),
         sites: Vec::new(),
+        sources: HashMap::new(),
     });
 }
 
@@ -201,12 +205,21 @@ fn foreign_static(name: &str, span: Span) -> Box<ast::Item> {
     module
 }
 
-/// Select an allocation only for a file the checker registered as a projected Incan library source.
+/// Select an allocation only for a file the checker registered as a projected Incan library source. rustc gives the
+/// column as the display width of the text before it (a wide character counts two); a caller location is shown to a
+/// person, so the column of an Incan source counts characters, in a cell and in rustc's own location alike.
 pub(super) fn caller_location(tcx: TyCtxt<'_>, file: Symbol, line: u32, column: u32) -> ConstValue {
     let projected = crate::spans::caller_artifact_path(file);
     let mut active = ACTIVE
         .lock()
         .unwrap_or_else(|_| tcx.dcx().fatal("cannot select caller-location state"));
+    let column = character_column(
+        tcx,
+        file,
+        line,
+        column,
+        active.as_mut().map(|locations| &mut locations.sources),
+    );
     let (Some(projected), Some(locations)) = (projected, active.as_mut()) else {
         return (DEFAULT_QUERY_PROVIDERS.hooks.const_caller_location)(tcx, file, line, column);
     };
@@ -233,6 +246,72 @@ pub(super) fn caller_location(tcx: TyCtxt<'_>, file: Symbol, line: u32, column: 
         Pointer::new(allocation.into(), Size::from_bytes(offset)),
         &tcx,
     ))
+}
+
+/// The one-based character column of the Incan source position rustc reports as display column `column` of `line`.
+/// A Rust source, and a file rustc holds no text for, keeps rustc's column. Of the characters at that display column
+/// the last one is the position: a combining mark shares its display column with the character after it, and no
+/// location starts at a combining mark.
+fn character_column(
+    tcx: TyCtxt<'_>,
+    file: Symbol,
+    line: u32,
+    column: u32,
+    sources: Option<&mut HashMap<Symbol, Option<Arc<SourceFile>>>>,
+) -> u32 {
+    if !file.as_str().ends_with(".incn") || line == 0 || column == 0 {
+        return column;
+    }
+    let find = || {
+        tcx.sess
+            .source_map()
+            .files()
+            .iter()
+            .find(|source| source.name.display(RemapPathScopeComponents::MACRO).to_string_lossy() == file.as_str())
+            .cloned()
+    };
+    let found = match sources {
+        Some(sources) => sources.entry(file).or_insert_with(find).clone(),
+        None => find(),
+    };
+    let Some(source) = found else {
+        return column;
+    };
+    if source.src.is_none() {
+        return column;
+    }
+    character_at_display(&source, line, column).unwrap_or_else(|| {
+        tcx.dcx().fatal(format!(
+            "native caller location {file}:{line}:{column} names no character of its line"
+        ))
+    })
+}
+
+/// The one-based character column of one-based display column `column` on one-based `line` of `source`, as rustc
+/// counts display columns, or `None` when no character of the line starts there.
+fn character_at_display(source: &SourceFile, line: u32, column: u32) -> Option<u32> {
+    let text = source.src.as_deref()?;
+    let lines = source.lines();
+    let index = usize::try_from(line.checked_sub(1)?).ok()?;
+    let start = lines.get(index)?.to_usize();
+    let end = lines.get(index + 1).map_or(text.len(), |end| end.to_usize());
+    let target = usize::try_from(column.checked_sub(1)?).ok()?;
+    let mut found = None;
+    for (offset, _) in text
+        .get(start..end)?
+        .char_indices()
+        .chain(std::iter::once((end - start, ' ')))
+    {
+        let position = source.start_pos + BytePos(u32::try_from(start + offset).ok()?);
+        let (_, character, display) = source.lookup_file_pos_with_col_display(position);
+        if display > target {
+            break;
+        }
+        if display == target {
+            found = Some(character.to_usize());
+        }
+    }
+    u32::try_from(found? + 1).ok()
 }
 
 /// Represent the EOF span of an empty projected file by the one-based origin used by its authored map.
@@ -477,6 +556,42 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    /// rustc counts a wide character two display columns and a combining mark none; a caller location's column
+    /// names the character that starts there.
+    #[test]
+    fn a_display_column_names_its_character() {
+        use rustc_span::FileName;
+        use rustc_span::source_map::{FilePathMapping, SourceMap};
+
+        rustc_span::create_default_session_globals_then(|| {
+            let map = SourceMap::new(FilePathMapping::empty());
+            let text = "\u{FEFF}x = 1\r\ny = f(\"é日😀e\u{301}\", v[i])\r\n".to_owned();
+            let file = map.new_source_file(FileName::Custom("main.incn".into()), text);
+            // Characters: y=1, f=5, é=8, 日=9, 😀=10, e=11, mark=12, `"`=13, v=16, i=18.
+            // Display columns: 日 and 😀 count two each and the mark none, so `"` shares column 14 with the mark.
+            for (display, character) in [
+                (1, 1),
+                (5, 5),
+                (8, 8),
+                (9, 9),
+                (11, 10),
+                (13, 11),
+                (14, 13),
+                (17, 16),
+                (19, 18),
+            ] {
+                assert_eq!(
+                    super::character_at_display(&file, 2, display),
+                    Some(character),
+                    "{display}"
+                );
+            }
+            assert_eq!(super::character_at_display(&file, 1, 1), Some(1));
+            assert_eq!(super::character_at_display(&file, 2, 10), None);
+            assert_eq!(super::character_at_display(&file, 4, 1), None);
+        });
     }
 
     /// The table and one shared name may fill the extent, and neither component may overflow it.

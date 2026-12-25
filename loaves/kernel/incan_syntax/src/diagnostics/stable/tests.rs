@@ -1006,3 +1006,36 @@ fn nongeneric_call_type_arguments_use_a_distinct_stable_code() -> Result<(), Box
     assert_eq!(entry.phase, "typecheck");
     Ok(())
 }
+
+/// A diagnostic's column counts characters, and the compiler's position counts bytes: after characters of two, three
+/// and four bytes and a combining mark, behind a byte-order mark and with CRLF breaks.
+#[test]
+fn a_diagnostic_counts_characters_and_the_compiler_bytes() {
+    let source = "\u{FEFF}x = 1\r\ny = \"é日😀e\u{301}\" + z\r\n";
+    let positions = SourcePositionIndex::new(source);
+    let line = source.find("y =").unwrap_or_default();
+    // Byte column, then character column, of `y`, `é`, `日`, `😀`, `e`, the mark, `"`, `+` and `z`.
+    for (bytes, characters) in [
+        (1, 1),
+        (6, 6),
+        (8, 7),
+        (11, 8),
+        (15, 9),
+        (16, 10),
+        (18, 11),
+        (20, 13),
+        (22, 15),
+    ] {
+        let offset = line + bytes - 1;
+        let shown = positions.position_for_offset(source, offset);
+        assert_eq!((shown.line, shown.column), (2, characters), "{bytes}");
+        let inside = positions.byte_coordinate_for_offset(source, offset);
+        assert_eq!(
+            (inside.line, inside.column),
+            (2, i64::try_from(bytes).unwrap_or_default()),
+            "{bytes}"
+        );
+    }
+    let x = positions.byte_coordinate_for_offset(source, 3);
+    assert_eq!((x.line, x.column), (1, 1));
+}

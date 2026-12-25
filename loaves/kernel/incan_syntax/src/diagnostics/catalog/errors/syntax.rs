@@ -62,6 +62,17 @@ pub fn stray_carriage_return(span: Span) -> CompileError {
         .with_stable_code("INCAN-P0103")
 }
 
+/// Refuse a control character in code, naming it by the escape that a string may hold instead.
+pub fn control_character_in_code(character: char, span: Span) -> CompileError {
+    let escape = unicode_scalar_escape(character);
+    CompileError::syntax(format!("Control character `{escape}` in code"), span)
+        .with_primary_label("most editors do not show this character")
+        .with_hint(format!(
+            "Delete it; only a comment or a string may hold one, and a string can spell it `{escape}`"
+        ))
+        .with_stable_code("INCAN-P0104")
+}
+
 // -- Token-level -------------------------------------------------------------
 
 pub fn expected_token(expected: &str, found: &str, span: Span) -> CompileError {

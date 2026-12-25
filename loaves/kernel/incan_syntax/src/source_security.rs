@@ -26,22 +26,28 @@ pub fn unicode_scalar_escape(character: char) -> String {
     format!("\\u{{{:x}}}", u32::from(character))
 }
 
-/// Replace every bidirectional control in displayed text with its visible Incan escape.
-///
-/// The borrowed fast path keeps ordinary hover text and metadata allocation-free. Callers that display source-derived
-/// values must use this boundary so an escaped value can never reorder the surrounding tool output. Text for a terminal
-/// goes through [`escape_controls`] instead.
-pub fn escape_bidirectional_controls(text: &str) -> Cow<'_, str> {
-    escape_where(text, |_, character| bidirectional_control_name(character).is_some())
-}
-
 /// Replace every character that could drive the reader's terminal with its visible Incan escape: the C0 and C1 control
 /// characters, DEL and the bidirectional controls. A tab and a line break, LF or CRLF, stay as they are.
 ///
-/// Everything a diagnostic shows of the source, or of a name or value from it, goes through here, so that a source file
-/// can neither recolor, move nor hide what a tool prints about it.
+/// Everything that a diagnostic, hover and signature text, checked API documentation and an inspection record show of
+/// the source, or of a name or value from it, goes through here, so that a source file can neither recolor, move,
+/// reorder nor hide what a tool shows about it. Text without such a character is borrowed.
 pub fn escape_controls(text: &str) -> Cow<'_, str> {
-    escape_where(text, |index, character| drives_terminal(text, index, character))
+    if !text
+        .char_indices()
+        .any(|(index, character)| drives_terminal(text, index, character))
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for (index, character) in text.char_indices() {
+        if drives_terminal(text, index, character) {
+            escaped.push_str(&unicode_scalar_escape(character));
+        } else {
+            escaped.push(character);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// Whether [`escape_controls`] shows `character`, found at byte `index` of `text`, as an escape.
@@ -51,22 +57,6 @@ fn drives_terminal(text: &str, index: usize, character: char) -> bool {
         '\r' => !text[index..].starts_with("\r\n"),
         _ => character.is_control() || bidirectional_control_name(character).is_some(),
     }
-}
-
-/// Replace the characters that `is_shown` selects, given their byte offset, with their visible Incan escape.
-fn escape_where(text: &str, is_shown: impl Fn(usize, char) -> bool) -> Cow<'_, str> {
-    if !text.char_indices().any(|(index, character)| is_shown(index, character)) {
-        return Cow::Borrowed(text);
-    }
-    let mut escaped = String::with_capacity(text.len());
-    for (index, character) in text.char_indices() {
-        if is_shown(index, character) {
-            escaped.push_str(&unicode_scalar_escape(character));
-        } else {
-            escaped.push(character);
-        }
-    }
-    Cow::Owned(escaped)
 }
 
 /// Project one source byte offset into the text that [`escape_controls`] gives for the source.
@@ -88,10 +78,7 @@ pub fn escaped_offset(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        bidirectional_control_name, escape_bidirectional_controls, escape_controls, escaped_offset,
-        unicode_scalar_escape,
-    };
+    use super::{bidirectional_control_name, escape_controls, escaped_offset, unicode_scalar_escape};
 
     /// The RFC 175 control set is complete and display never returns a raw control.
     #[test]
@@ -103,7 +90,7 @@ mod tests {
         for control in controls {
             assert!(bidirectional_control_name(control).is_some());
             let source = format!("left{control}right");
-            let displayed = escape_bidirectional_controls(&source);
+            let displayed = escape_controls(&source);
             assert_eq!(displayed, format!("left{}right", unicode_scalar_escape(control)));
         }
         assert_eq!(escaped_offset("a\u{202e}b", 4), 9);

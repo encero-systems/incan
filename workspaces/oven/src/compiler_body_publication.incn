@@ -694,19 +694,22 @@ def stage_compiled_body_sources(
     Stage the source, dependency and declaration records that authenticate compiler output rows, and the
     unit's compiler generation, which every receipt of this publication reads.
     """
-    scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
+    mut bindings: list[str] = []
+    if let Some(selected_interfaces) = unit.checked_interfaces:
+        bindings = selected_interfaces.as_ref().bindings
+    generation = compiler_generation_record(origin, compiler, unit.declared_registries(), bindings)
+    # Receipts name the compiler basis they all read, never this process, request or the store's position, so the
+    # same inputs give the same receipt bytes in every request.
+    scope = ReadScope(snapshot=generation.basis_name()?, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     mut prepared, _ = transaction, 0
-    mut bindings: list[str] = []
     mut interfaces: list[RecordKey] = []
     if let Some(selected_interfaces) = unit.checked_interfaces:
         provider_inputs = selected_interfaces.as_ref()
-        bindings = provider_inputs.bindings
         for package in sorted([name for name in provider_inputs.packages.keys()]):
             record = dependency_interface_record(package, provider_inputs.packages[package])
             stage_source_record(prepared, source, record)?
             interfaces.append(record.key)
-    generation = compiler_generation_record(origin, compiler, unit.declared_registries(), bindings)
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key, interfaces)
     projecting = begin_work()
@@ -1127,8 +1130,8 @@ def prepare_lowering_records(
     3. Publish the native interface only for the report that covers its exact Plan products.
     """
     # 1. One report and one pinned selection supply every staged producer.
-    scope = ReadScope(snapshot=prepared.id, profile=LOWERING_PROFILE)
     source.bind_profile(LOWERING_PROFILE)
+    scope = source.read_scope()
     mut bodies: Dict[str, LoweringBody] = {}
     for value in report.bodies:
         if value.symbol == "":

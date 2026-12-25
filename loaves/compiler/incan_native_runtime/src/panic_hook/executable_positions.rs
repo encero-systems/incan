@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 
 use super::position_index::PositionIndex;
 
-const MAGIC: &[u8; 8] = b"INCNPOS1";
+/// 2: each point of a row holds its line, byte column and character column; 1 held a line and a character column.
+const MAGIC: &[u8; 8] = b"INCNPOS2";
 const FOOTER_LENGTH: usize = 16;
 const TAIL_BYTES: usize = FOOTER_LENGTH + 16;
 const MAX_POSITION_BYTES: usize = 64 * 1024 * 1024;
@@ -161,7 +162,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_program_reads_the_table_appended_to_its_file() -> Result<(), Box<dyn std::error::Error>> {
-        let rows = format!("{SOURCE}\t3\t5\t3\t9\t40\t1\t40\t12\n");
+        let rows = format!("{SOURCE}\t3\t5\t5\t3\t9\t9\t40\t1\t1\t40\t12\t12\n");
         let mut table = rows.clone().into_bytes();
         table.extend((rows.len() as u64).to_le_bytes());
         table.extend(super::MAGIC);
@@ -200,6 +201,27 @@ mod tests {
             assert_eq!(status?, (*name, Some(*code)));
         }
         Ok(())
+    }
+
+    /// A table of the earlier form, whose points hold one column, is not read: its magic names no table, and its rows
+    /// under the current magic are refused rather than read as other positions.
+    #[test]
+    fn a_table_of_the_earlier_form_is_not_read() {
+        let rows = b"src/a.incn\t3\t5\t3\t9\t40\t1\t40\t12\n";
+        let table = |magic: &[u8; 8]| {
+            let mut image = b"code".to_vec();
+            image.extend_from_slice(rows);
+            image.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+            image.extend_from_slice(magic);
+            image
+        };
+        let earlier = table(b"INCNPOS1");
+        let offset = earlier.len() - super::TAIL_BYTES.min(earlier.len());
+        assert_eq!(super::footer(&earlier[offset..], offset as u64), None);
+        let current = table(super::MAGIC);
+        assert_eq!(super::footer(&current[offset..], offset as u64), Some((4, rows.len())));
+        let text = std::str::from_utf8(rows).unwrap_or_default();
+        assert!(super::PositionIndex::parse(text).is_none());
     }
 
     /// A footer names the rows before it, and Mach-O alignment zeros after its magic are skipped.

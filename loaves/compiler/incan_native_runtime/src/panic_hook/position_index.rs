@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-/// One authored range and the native range the compiler generated for it, as `(line, column)` points.
+/// One authored range and the native range the compiler generated for it, as `(line, column)` points whose columns
+/// count characters, as a caller location of the program does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Anchor {
     authored_start: (i64, i64),
@@ -58,16 +59,22 @@ impl PositionIndex {
 }
 
 impl Anchor {
-    /// Read the eight tab-separated coordinates that follow a row's file name.
+    /// Read the four points that follow a row's file name, each as its line, its byte column and its character
+    /// column, and keep the line and the character column. A row with more or fewer values is refused.
     fn parse(values: &str) -> Option<Self> {
         let mut values = values.split('\t').map(str::parse::<i64>);
-        let mut point = || Some((values.next()?.ok()?, values.next()?.ok()?));
-        Some(Self {
+        let mut point = || {
+            let line = values.next()?.ok()?;
+            let _bytes = values.next()?.ok()?;
+            Some((line, values.next()?.ok()?))
+        };
+        let anchor = Self {
             authored_start: point()?,
             authored_end: point()?,
             native_start: point()?,
             native_end: point()?,
-        })
+        };
+        values.next().is_none().then_some(anchor)
     }
 }
 
@@ -76,11 +83,13 @@ mod tests {
     use super::PositionIndex;
 
     /// Rows of two files, the first file's rows split across two runs as two Loaf records would write them.
+    /// Each point is its line, byte column and character column; the byte columns differ where text of several bytes
+    /// comes before the point.
     const ROWS: &str = concat!(
-        "src/a.incn\t3\t5\t3\t9\t40\t1\t40\t12\n",
-        "src/b.incn\t1\t1\t1\t4\t10\t1\t10\t4\n",
-        "src/a.incn\t1\t1\t1\t8\t20\t5\t20\t9\n",
-        "src/a.incn\t7\t2\t8\t6\t60\t3\t62\t4\n",
+        "src/a.incn\t3\t7\t5\t3\t13\t9\t40\t1\t1\t40\t12\t12\n",
+        "src/b.incn\t1\t1\t1\t1\t4\t4\t10\t1\t1\t10\t4\t4\n",
+        "src/a.incn\t1\t1\t1\t1\t8\t8\t20\t5\t5\t20\t9\t9\n",
+        "src/a.incn\t7\t2\t2\t8\t9\t6\t60\t3\t3\t62\t4\t4\n",
     );
 
     /// A point inside a native range reports its authored start; one after it keeps its offset from the range's end.
@@ -108,8 +117,10 @@ mod tests {
     /// A row with a missing or unreadable coordinate refuses the table instead of selecting a wrong anchor.
     #[test]
     fn a_malformed_row_refuses_the_table() {
-        assert!(PositionIndex::parse("src/a.incn\t1\t1\t1\t8\t20\t5\t20\n").is_none());
-        assert!(PositionIndex::parse("src/a.incn\t1\t1\t1\t8\t20\tfive\t20\t9\n").is_none());
+        assert!(PositionIndex::parse("src/a.incn\t1\t1\t1\t1\t8\t8\t20\t5\t5\t20\t9\n").is_none());
+        assert!(PositionIndex::parse("src/a.incn\t1\t1\t1\t1\t8\t8\t20\t5\tfive\t20\t9\t9\n").is_none());
+        assert!(PositionIndex::parse("src/a.incn\t1\t1\t1\t8\t20\t5\t20\t9\n").is_none());
+        assert!(PositionIndex::parse("src/a.incn\t1\t1\t1\t1\t8\t8\t20\t5\t5\t20\t9\t9\t1\n").is_none());
         assert!(PositionIndex::parse("").is_some_and(|index| index.files.is_empty()));
     }
 }

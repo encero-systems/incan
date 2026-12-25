@@ -29,8 +29,9 @@ pub(crate) enum RootOrigin {
 }
 
 impl RootOrigin {
-    /// The origin in words, with a runtime operation's location relative to the project.
-    fn render(&self, project_root: &Path) -> String {
+    /// The origin in words, with a runtime operation's location relative to the project and its column in characters,
+    /// read from the checked text of its file in `sources`.
+    fn render(&self, project_root: &Path, sources: &BTreeMap<String, &str>) -> String {
         match self {
             Self::Source => "checked source".to_owned(),
             Self::ComparisonDefault => "a selected comparison default".to_owned(),
@@ -41,9 +42,24 @@ impl RootOrigin {
                 line,
                 column,
             } => {
+                let at = incan_semantics_core::native_positions::SourceCoordinate {
+                    line: *line,
+                    column: *column,
+                };
+                let shown = sources
+                    .get(file)
+                    .and_then(|source| incan_semantics_core::native_positions::scalar_coordinate(source, at));
                 let file = Path::new(file);
                 let file = file.strip_prefix(project_root).unwrap_or(file);
-                format!("runtime operation `{path}` at {}:{line}:{column}", file.display())
+                match shown {
+                    Some(shown) => format!(
+                        "runtime operation `{path}` at {}:{}:{}",
+                        file.display(),
+                        shown.line,
+                        shown.column
+                    ),
+                    None => format!("runtime operation `{path}` at {}:{line}", file.display()),
+                }
             }
         }
     }
@@ -58,6 +74,7 @@ pub(crate) fn render(
     origins: &BTreeMap<CanonicalSymbolId, RootOrigin>,
     native: &BTreeMap<String, RootOrigin>,
     project_root: &Path,
+    sources: &BTreeMap<String, &str>,
 ) -> String {
     let mut native_by_package: BTreeMap<&str, Vec<(&String, &RootOrigin)>> = BTreeMap::new();
     for (path, origin) in native {
@@ -80,12 +97,12 @@ pub(crate) fn render(
             text.push_str("  selected by an uncovered root; no declaration is loaded\n");
         }
         for chain in entries {
-            render_chain(&mut text, chain, origins, project_root);
+            render_chain(&mut text, chain, origins, project_root, sources);
         }
         // A natively linked runtime function is the Rust item its plan calls; it has no Incan declaration chain.
         for (path, origin) in natives {
             text.push_str(&format!("  function rust::{path}\n"));
-            text.push_str(&format!("    requested by {}\n", origin.render(project_root)));
+            text.push_str(&format!("    requested by {}\n", origin.render(project_root, sources)));
         }
     }
     text
@@ -97,6 +114,7 @@ fn render_chain(
     chain: &[CanonicalSymbolId],
     origins: &BTreeMap<CanonicalSymbolId, RootOrigin>,
     project_root: &Path,
+    sources: &BTreeMap<String, &str>,
 ) {
     let Some((declaration, requesters)) = chain.split_last() else {
         return;
@@ -106,10 +124,10 @@ fn render_chain(
         let via = requesters.iter().map(declaration_name).collect::<Vec<_>>().join(" -> ");
         text.push_str(&format!("    via {via}\n"));
     }
-    let origin = chain
-        .first()
-        .and_then(|root| origins.get(root))
-        .map_or_else(|| "an unrecorded root".to_owned(), |origin| origin.render(project_root));
+    let origin = chain.first().and_then(|root| origins.get(root)).map_or_else(
+        || "an unrecorded root".to_owned(),
+        |origin| origin.render(project_root, sources),
+    );
     text.push_str(&format!("    requested by {origin}\n"));
 }
 

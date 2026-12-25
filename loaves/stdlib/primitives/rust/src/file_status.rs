@@ -74,6 +74,11 @@ impl FileStatus {
     }
 
     /// Whether two observations name the same file: the same volume and the same whole file id.
+    ///
+    /// The answer holds while one of the two files is open or keeps its name. Of an earlier observation of a file that
+    /// is gone since, a new file can have the same id: on many Unix filesystems the next one does. NTFS gives the next
+    /// file the same place with a counter in the id, which returns to its first value after 65,535 files of that place.
+    /// FAT has no lasting id. A caller that keeps an observation for longer compares size and times as well.
     pub fn same_file(&self, other: &Self) -> bool {
         self.volume == other.volume && self.file_id == other.file_id && self.file_id_high == other.file_id_high
     }
@@ -706,6 +711,27 @@ mod tests {
         permissions.set_readonly(false);
         fs::set_permissions(&path, permissions)?;
         assert!(status.readonly && status.regular && !status.link);
+        Ok(())
+    }
+
+    /// A new file is never taken for the deleted one whose place it has. While a program holds a deleted file open, no
+    /// new file gets its id at all, which is what a lock that compares its open file with the file at its name needs.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_is_not_the_deleted_one_it_replaces() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = incan_stdlib_tempfile::tempdir()?;
+        let path = folder.path().join("file");
+        std::fs::write(&path, "content")?;
+        let held = std::fs::File::open(&path)?;
+        let first = FileStatus::of_file(&held)?;
+        let mut seen = std::collections::BTreeSet::from([(first.file_id_high, first.file_id)]);
+        for _ in 0..500 {
+            std::fs::remove_file(&path)?;
+            std::fs::write(&path, "content")?;
+            let next = FileStatus::of_path(&path, true)?;
+            assert!(!next.same_file(&first));
+            assert!(seen.insert((next.file_id_high, next.file_id)), "an id was given twice");
+        }
         Ok(())
     }
 }

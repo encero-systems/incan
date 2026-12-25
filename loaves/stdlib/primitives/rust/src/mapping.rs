@@ -43,6 +43,10 @@ impl MappedFile {
     /// The backing inode must not be modified or truncated until this mapping and every view derived from it have been
     /// dropped; `std.primitives.fs` states this as the contract of `map_read`. Replacing the path with another inode
     /// does not change this mapping.
+    ///
+    /// Windows refuses to shorten the file or to write it anew while the mapping lives, whichever
+    /// program does it, and to rename a folder that holds it. It refuses no write into the file, so the contract is the
+    /// caller's there too. Replacing, renaming and removing the file work, and so does removing its folder.
     pub fn open(path: &str) -> Result<Self, String> {
         Self::map_open(&File::open(path).map_err(|error| error.to_string())?)
     }
@@ -226,6 +230,47 @@ mod tests {
         drop(file);
         assert_eq!(mapping.as_bytes(), b"first");
         assert_eq!(mapping.len(), 5);
+        Ok(())
+    }
+
+    /// While a file is mapped, Windows refuses to write it anew, to shorten it and to rename its folder. The file can
+    /// be replaced by a rename, and its folder can be removed; the mapping keeps the old bytes throughout.
+    #[cfg(windows)]
+    #[test]
+    fn a_mapped_file_is_replaced_and_removed_but_not_rewritten() -> Result<(), Box<dyn std::error::Error>> {
+        /// `ERROR_ACCESS_DENIED` and `ERROR_USER_MAPPED_FILE`.
+        const REFUSALS: [i32; 2] = [5, 1224];
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let folder = directory.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let (path, staged) = (folder.join("pack"), folder.join("staged"));
+        std::fs::write(&path, "first")?;
+        std::fs::write(&staged, "second")?;
+        let mapping = MappedFile::open(path.to_str().ok_or("test path is not UTF-8")?)?;
+        let shortened = std::fs::OpenOptions::new().write(true).open(&path)?.set_len(1);
+        let refused = [
+            (std::fs::write(&path, "again"), REFUSALS[1]),
+            (std::fs::copy(&staged, &path).map(|_| ()), REFUSALS[1]),
+            (shortened, REFUSALS[1]),
+            (std::fs::rename(&folder, directory.path().join("moved")), REFUSALS[0]),
+        ];
+        for (step, code) in refused {
+            assert_eq!(step.err().and_then(|error| error.raw_os_error()), Some(code));
+        }
+        std::fs::rename(&staged, &path)?;
+        assert_eq!(std::fs::read(&path)?, b"second");
+        assert_eq!(mapping.as_bytes(), b"first");
+        // The replaced file has no name now, so what is mapped next is what the folder holds.
+        let mapping = (
+            mapping,
+            MappedFile::open(path.to_str().ok_or("test path is not UTF-8")?)?,
+        );
+        std::fs::remove_dir_all(&folder)?;
+        assert!(!folder.exists());
+        assert_eq!(
+            (mapping.0.as_bytes(), mapping.1.as_bytes()),
+            (&b"first"[..], &b"second"[..])
+        );
         Ok(())
     }
 
