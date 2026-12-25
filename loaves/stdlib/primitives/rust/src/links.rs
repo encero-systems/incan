@@ -51,9 +51,17 @@ pub fn remove_hard_link(link: impl AsRef<Path>, original: impl AsRef<Path>) -> i
 }
 
 /// Whether two paths of one file are the same directory entry: the same folder, and the same name in it. On Windows
-/// names that differ only in case are taken as the same entry, the answer that removes nothing.
+/// names that differ only in case are taken as the same entry, the answer that removes nothing. A Windows file can also
+/// have a short name, such as `ORIGIN~1.TXT`, in the same entry; the resolved path has the long one.
 fn same_name(left: &Path, right: &Path) -> io::Result<bool> {
-    let (left, right) = (std::path::absolute(left)?, std::path::absolute(right)?);
+    let resolved = |path: &Path| {
+        if cfg!(windows) {
+            std::fs::canonicalize(path)
+        } else {
+            std::path::absolute(path)
+        }
+    };
+    let (left, right) = (resolved(left)?, resolved(right)?);
     let names = (left.file_name(), right.file_name());
     let same = match names {
         (Some(left), Some(right)) if cfg!(windows) => {
@@ -332,6 +340,45 @@ mod tests {
             .err()
             .ok_or("linked a folder")?;
         assert_eq!(folder.kind(), ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    /// The short name of a file is the file's own entry and is never removed as a second name, while the second name
+    /// is.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_is_no_second_name() -> TestResult {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Write the path with short names, where the volume keeps them, and return its length; 0 on failure.
+            fn GetShortPathNameW(path: *const u16, short: *mut u16, size: u32) -> u32;
+        }
+        let directory = tempdir()?;
+        let original = directory.path().join("original long name.txt");
+        let link = directory.path().join("second long name.txt");
+        fs::write(&original, "x")?;
+        create_hard_link(&original, &link)?;
+        let path = original.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let mut name = [0_u16; 1024];
+        // SAFETY: the path is zero-ended, and the buffer is writable for the size given.
+        let length = unsafe { GetShortPathNameW(path.as_ptr(), name.as_mut_ptr(), 1024) };
+        let name = name.get(..usize::try_from(length)?).ok_or("a long short name")?;
+        let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(name));
+        if short.file_name() == original.file_name() {
+            eprintln!("not tested: this volume keeps no short names");
+            return Ok(());
+        }
+        for (removed, kept) in [(&short, &original), (&original, &short)] {
+            let error = remove_hard_link(removed, kept)
+                .err()
+                .ok_or("removed the file's own entry")?;
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(original.exists());
+        }
+        remove_hard_link(&link, &short)?;
+        assert!(!link.exists() && original.exists());
         Ok(())
     }
 
