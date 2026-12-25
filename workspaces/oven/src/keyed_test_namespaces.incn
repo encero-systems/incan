@@ -3,9 +3,11 @@ A test module's checked namespace, kept across project library edits that leave 
 
 A test unit that links its project's shared library has no source graph, so no graph receipt can witness its checked
 namespace. It is keyed instead on what its check reads: the test modules and fixture files the compiler reads, the
-selected compiler, the unit's profile and features, and each linked Loaf's published interface. The library's
-artifact is not part of the key; a body edit of the library rebuilds and relinks the executable, whose own key names
-the artifact, and leaves this key equal.
+selected compiler, the unit's profile and features, and each linked Loaf's published interface. That interface is
+the Loaf's semantic facts digest, which covers the body digest of each body a consumer observes, such as a generic's
+that the test module instantiates, so an edit of such a body changes this key. The library's artifact is not part of
+the key; any other body edit of the library rebuilds and relinks the executable, whose own key names the artifact,
+and leaves this key equal.
 """
 
 from rust::incan_loaf_names import artifact_stem
@@ -130,12 +132,16 @@ pub def publish_test_namespaces(
             remove_dir_all(output.0).map_err((error) => f"cannot discard {output.0}: {error}")?
         return Ok(None)
     authenticated = authenticate_compiled_bodies(unit, output, [], [], [], CoveredBodyOwners(), {})?
-    # The scope view may lack the values of namespaces already sealed, so they are staged before the seal is looked up.
-    _ = stage_keyed_scopes(store, authenticated.origin, selected.modules, authenticated.scopes)?
+    # The claim and its staging reservation come first: while they are held, a collection keeps every scope value.
     held = claim(store, selected.identity)?
-    if find(store, selected.identity)? is not None:
+    sealed = find(store, selected.identity)? is not None
+    mut staged = Path("")
+    if not sealed:
+        staged = staging(store, selected.identity, claimed=selected.identity)?
+    # The scope view may lack the values of namespaces already sealed, so they are staged either way.
+    _ = stage_keyed_scopes(store, authenticated.origin, selected.modules, authenticated.scopes)?
+    if sealed:
         return Ok(None)
-    staged = staging(store, selected.identity, claimed=selected.identity)?
     mut published = 0
     for namespace in authenticated.outputs.namespaces:
         if namespace.module not in selected.modules:

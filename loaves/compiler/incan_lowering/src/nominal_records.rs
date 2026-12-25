@@ -697,11 +697,37 @@ pub(crate) fn encode_named_scalar(
     frames: &[Function],
     requests: &[Vec<u8>],
 ) -> Result<(Vec<NominalReference>, Vec<u8>), String> {
-    let references = product_nominals(function, runtime, frames)?;
-    let nominals = describe_nominals(&references, unit)?;
+    let captured = product_nominals(function, runtime, frames)?;
+    let nominals = describe_nominals(&captured, unit)?;
     let encoded =
         crate::scalar_store::encoded_record(inputs, function, runtime, &nominals, positions, frames.iter(), requests)?;
+    let references = captured
+        .into_iter()
+        .map(|reference| unit_binding(unit, reference))
+        .collect::<Result<_, _>>()?;
     Ok((references, encoded))
+}
+
+/// Name a captured position the way restoring the product binds it: a model or enum by the native name the unit
+/// gives that position, a static cell unnamed.
+///
+/// A capture keeps only the names the function spells, so a declaration it uses by position alone, such as a field
+/// metadata query's model, has none, while restoration names every declaration from the unit's table. The events and
+/// module notes a body records are then the same whether this build lowered the body or restored its product.
+fn unit_binding(unit: &UnitNominals, reference: NominalReference) -> Result<NominalReference, String> {
+    let name = match reference.kind {
+        NominalKind::Static => Some(""),
+        NominalKind::Model => usize::try_from(reference.index)
+            .ok()
+            .and_then(|position| unit.model_names.get(position))
+            .map(String::as_str),
+        NominalKind::Enum => unit.enum_at(reference.index).map(|(_, name)| name),
+    }
+    .ok_or("plan product names a declaration the unit does not describe")?;
+    Ok(NominalReference {
+        name: name.to_owned(),
+        ..reference
+    })
 }
 
 /// Combine an admitted declaration identity with its closed specialization and complete checked version.
