@@ -335,7 +335,7 @@ def start_observation() -> Option[Clock]:
     return begin_span(true)
 
 
-def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes: int) -> None:
+def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count every authenticated manifest read by physical filename."""
     if operation == Operation.StoreManifestRead and clock is not None:
         reads[key] = reads.get(key, 0) + 1

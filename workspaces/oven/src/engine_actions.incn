@@ -14,7 +14,6 @@ from rust::std::mem import drop, take
 from std.encoding.hex import hexlify
 from engine_channel import Channel
 from compiler_graph_records import ReceiptProjectionCache
-from compiler_owner_retirement import retire_stale_readers
 from engine_messages import BindingOutcome, Captured, Complete, CompletionStatus, Message
 from engine_overlay import is_editor_view, preparation_stop_report
 from files import discard_file, write
@@ -25,16 +24,18 @@ from engine_programs import (
     prepare_selection, program_handle, view_sealed,
 )
 from selection_owners import capture_owner
-from graph_view_moves import holding_evaluations, settle_on_moved_view
+pub from graph_publication import GraphAttempts
+from graph_publication import observe_release_maintenance, published_program
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, admit_compiler_inputs, after_projection, initial_program_epoch
 from compiler_observations import begin_compiler_observations, finish_compiler_observations
 from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
-from engine_proofs import retain, prepare_report
+from engine_proofs import retain
 from pub::incan_platform.store import (
-    HOME_VIEW, Publication, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin as begin_selection,
+    HOME_VIEW, Snapshot, SnapshotAdmission, Transaction, begin as begin_selection,
     commit, read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
+    begin_own_publications, end_own_publications,
 )
 from observation import FileDigest, trace
 from jec import begin, record
@@ -88,26 +89,21 @@ pub model Ready:
     pub pin: Option[ExecutionLease] = None
 
 
-pub model GraphAttempts:
-    """Publication work already performed for a request, including any earlier stale attempts."""
-
-    pub reruns: int = 0
-    pub moves: int = 0
-    pub validations: int = 0
-
-
 pub def finish_request(
     store: Path, mut admission: SnapshotAdmission, mut pending: Pending, mut channel: BorrowedMut[Channel],
     mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[Ready, str]:
     """
     Capture installed facts once for this activation and resume reconciliation before the next request. The unit
-    reasons the request records travel back with its completion, so they reach the caller's own trace channel.
+    reasons the request records travel back with its completion, so they reach the caller's own trace channel. What
+    the request publishes itself while it runs, such as its Bakery seals, is recorded as its own (`moved_only_by_own`).
     """
     begin_command()
     serve_from(pending.directory)
     collect_reasons()
+    begin_own_publications()
     settled = settled_request(store, admission, pending, channel, receipts)
+    end_own_publications()
     notes = "\n".join(collected_reasons())
     served()
     end_command()
@@ -365,69 +361,6 @@ def request_group(
     if let Some(transaction) = take(produced.view_transaction):
         group.append(transaction)
     return (group, graph)
-
-
-def published_program(
-    admission: SnapshotAdmission, mut group: list[Transaction], graph: int, view: str, proofs: bool,
-    run: str, counters: CaptureCounters,
-    mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
-) -> Result[Option[Publication], str]:
-    """
-    Publish the request's views under one switch. Validate a moved graph and commit against the same revision under the
-    store's publication lock. A stale input leaves the independent evaluations available to the next attempt.
-    """
-    mut order = store_result(PublicationOrder.acquire(admission))?
-    published = reconcile_publication(order, group, graph, view, proofs, run, counters, produced, attempts)
-    order.release()
-    return published
-
-
-def reconcile_publication(
-    mut order: BorrowedMut[PublicationOrder], mut group: list[Transaction], graph: int, view: str, proofs: bool,
-    run: str, counters: CaptureCounters, mut produced: BorrowedMut[ProgramOutcome],
-    mut attempts: BorrowedMut[GraphAttempts],
-) -> Result[Option[Publication], str]:
-    """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
-    if let Some(base) = produced.graph_base:
-        if graph < 0:
-            return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
-        current = store_result(order.home())?
-        # Move the graph transaction out for reconciliation, then restore its place in the group.
-        last = len(group) - 1
-        group.swap(graph, last)
-        mut transaction = group.pop()
-        kept = set(produced.kept_bodies)
-        if current.index == base.index:
-            unchanged_sources: set[str] = set()
-            produced.stale_readers_retired = retire_stale_readers(
-                current, transaction, produced.graph_readers, kept, unchanged_sources,
-            )?
-        else:
-            moved = settle_on_moved_view(
-                base, current, transaction, produced.changed_records, kept, produced.carried_evaluations,
-            )?
-            attempts.moves += 1
-            attempts.validations += moved.validated
-            if len(moved.stale) > 0:
-                if not moved.profile_moved:
-                    if let Some(holding) = holding_evaluations(current, transaction)?:
-                        held = store_result(order.commit([holding]))?
-                        observe_release_maintenance(held)
-                return Ok(None)
-            produced.graph_view_moves = attempts.moves
-            produced.graph_view_validations = attempts.validations
-            produced.stale_readers_retired = moved.retired
-        group.append(transaction)
-        group.swap(graph, last)
-    if proofs and produced.incomplete_provider_proof == "":
-        group.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
-    return store_result(order.commit(take(group), view)).map((selected) => Some(selected))
-
-
-def observe_release_maintenance(publication: Borrowed[Publication]) -> None:
-    """Keep release failures visible without changing the engine's committed selection."""
-    if let Some(notice) = publication.maintenance_notice():
-        trace(notice)
 
 
 def settled_failure(
@@ -712,8 +645,8 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
 
 
 def published_check(
-    admission: SnapshotAdmission, capture: Borrowed[Option[Transaction]], projections: CheckProjections, proofs: bool,
-    run: str, counters: CaptureCounters, mut checked: BorrowedMut[ProgramOutcome],
+    mut admission: SnapshotAdmission, capture: Borrowed[Option[Transaction]], projections: CheckProjections,
+    proofs: bool, run: str, counters: CaptureCounters, mut checked: BorrowedMut[ProgramOutcome],
 ) -> Result[Option[Snapshot], str]:
     """
     Publish a successful check's source projections with its capture in one generation, reconciled under the

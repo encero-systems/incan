@@ -1,6 +1,7 @@
 """Keep the existing JEC call surface as an adapter over platform observations."""
 
 from rust::std::string import String as RustString
+from pub::incan_platform.store import Transaction
 from pub::incan_platform.trace import Clock, Operation
 from trace_adapter import work_clock, work
 
@@ -10,9 +11,24 @@ pub def begin() -> Option[Clock]:
     return work_clock()
 
 
-pub def record(category: Operation, input: str, clock: Option[Clock], bytes: int = 0) -> None:
-    """Record measured work through the platform; the JEC switch selects its compatibility export."""
-    work(category, input, clock, bytes)
+pub def record(category: Operation, input: str, clock: Option[Clock], bytes: int = 0, records: int = 0) -> None:
+    """Record measured work and what it wrote through the platform; the JEC switch selects its compatibility export."""
+    work(category, input, clock, bytes, records)
+
+
+pub def record_staged(
+    category: Operation, input: str, clock: Option[Clock], transaction: Borrowed[Transaction], since: int,
+) -> None:
+    """
+    Record a staging step with the records it added to `transaction` after its first `since` writes, and their payload
+    bytes. Only an enabled observation reads the writes, once each.
+    """
+    if clock is None:
+        return
+    mut bytes = 0
+    for index in range(since, len(transaction.writes)):
+        bytes += transaction.writes[index].as_ref().payload_length()
+    work(category, input, clock, bytes, len(transaction.writes) - since)
 
 
 pub def text_size(content: Borrowed[str], clock: Option[Clock]) -> int:

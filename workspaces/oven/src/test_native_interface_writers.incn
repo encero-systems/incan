@@ -1,0 +1,85 @@
+"""A stored native interface is offered only to the records generation that wrote it."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.primitives.hash import sha256
+from pub::incan_mir_plan import INTERFACE_REPORT, NativeInterface, encode_native_interface
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import Snapshot, begin, commit, keys_with_prefix
+from pub::incan_platform.store import snapshot as platform_snapshot
+from pub::incan_platform.store.memory import root as memory_store
+from compiler_native_interface import INDEX, PART, SelectedInterface
+from compiler_plan_reads import PlanReads
+from files import write
+from scratch import scratch_directory
+from unit import UnitDescription
+
+const ORIGIN: str = "standalone:/checkout/main.incn"
+const PART_NAME: str = "unit-enums"
+const FIRST: str = "records-generation-a"
+const SECOND: str = "records-generation-b"
+
+
+def interface_unit() -> UnitDescription:
+    """A program unit whose native interface bank the test selects."""
+    return UnitDescription(
+        source="/checkout/main.incn",
+        project_root="/checkout",
+        source_root="/checkout",
+        package="",
+        version="0.1.0",
+        profile="debug",
+        declared_features=[],
+        active_features=[],
+        loaves=[],
+        rust_crates=[],
+        contract_models=[],
+        c_headers=[],
+    )
+
+
+def write_report(report: Path) -> Result[None, str]:
+    """Leave a completed unit's interface root, its index and its one part in `report`, as the compiler does."""
+    value = b"an interface part"
+    root = encode_native_interface(NativeInterface(plan=b"plan"))?
+    io_result(report.joinpath(INTERFACE_REPORT).write_bytes(root))?
+    write(report.joinpath(INDEX), f"{PART_NAME}\t{hexlify(sha256.digest(value))}\n")?
+    io_result(report.joinpath(PART_NAME + PART).write_bytes(value))?
+    return Ok(None)
+
+
+def published(graph: Snapshot, writer: str, report: Path) -> Result[Snapshot, str]:
+    """Publish the report's interface as `writer` and return the graph that holds it."""
+    selected = SelectedInterface.select(graph, ORIGIN, interface_unit(), writer)?
+    mut transaction = begin(graph)
+    selected.publish(transaction, graph, report)?
+    return store_result(commit(transaction))
+
+
+def offered(graph: Snapshot, writer: str) -> Result[list[str], str]:
+    """The names of the interface pages a request of `writer` sends its compiler."""
+    selected = SelectedInterface.select(graph, ORIGIN, interface_unit(), writer)?
+    return Ok([page.key for page in selected.inputs(graph, PlanReads())?])
+
+
+pub def test_a_native_interface_of_another_records_generation_is_a_miss() -> Result[None, str]:
+    """
+    One Bakery, two compilers: the interface the first wrote is offered to the first again and never to the second,
+    and the second's publication takes the same bank over, so that the first then misses once and the bank does not
+    grow.
+    """
+    scratch = scratch_directory()?
+    report = scratch.path()
+    write_report(report)?
+    empty = store_result(platform_snapshot(memory_store()))?
+    assert offered(empty, FIRST)? == []
+    first = published(empty, FIRST, report)?
+    assert offered(first, FIRST)? == [INDEX, PART_NAME + PART]
+    assert offered(first, SECOND)? == []
+    second = published(first, SECOND, report)?
+    assert offered(second, SECOND)? == [INDEX, PART_NAME + PART]
+    assert offered(second, FIRST)? == []
+    banks = store_result(keys_with_prefix(second, "incan.engine.native-interface/"))?
+    assert len(banks) == len(store_result(keys_with_prefix(first, "incan.engine.native-interface/"))?)
+    assert SelectedInterface.select(second, ORIGIN, interface_unit(), "").is_err()
+    return Ok(None)

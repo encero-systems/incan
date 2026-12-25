@@ -21,7 +21,16 @@ from runner_options import RunnerOptions
 from rust_activation import ActivationPurpose
 from rust_target import decoded
 from scratch import scratch_directory
-from testing import TestCase, compile_tests, decode_cases, matching_cases, may_select, selected_cases, tests_binary
+from testing import (
+    TestCase,
+    compile_tests,
+    decode_cases,
+    matching_cases,
+    may_select,
+    selected_cases,
+    test_project,
+    tests_binary,
+)
 from toolchain import Toolchain
 from unit import UnitDescription, describe, with_c_abi_target
 from unit_options import Options
@@ -212,9 +221,7 @@ def module_contexts(
         mut unit = with_c_abi_target(described, options.interop_target)?
         unit.kind = "test"
         unit = with_testing_features(unit, runner.features)
-        project = match unit.standalone_script:
-            true => ""
-            false => unit.project_root
+        project = test_project(unit)
         # Filesystem paths cannot contain NUL, so the two context names stay distinct.
         key = toolchain_for(unit)?.driver + "\x00" + project
         if key not in indexed:
@@ -256,9 +263,11 @@ def compile_partition(
         return Ok(Collected(compiled=made.code))
     policy = program_policy(options, lead, "test")?
     if len(partition) == 1:
-        cases = selected_cases(made, binary, relative_name(lead, root), lead.name(), relative_name(lead, here), policy)?
+        cases = selected_cases(
+            made, binary, relative_name(lead, root), lead.name(), relative_name(lead, here), policy, test_project(unit),
+        )?
         return Ok(Collected(cases=cases))
-    selected = selected_cases(made, binary, "", "", "", policy)?
+    selected = selected_cases(made, binary, "", "", "", policy, test_project(unit))?
     mut names = BatchModules.index(Path(unit.project_root), [modules[member].source for member in partition])
     mut cases: list[TestCase] = []
     for test_case in selected:

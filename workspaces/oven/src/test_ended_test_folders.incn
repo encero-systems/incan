@@ -1,0 +1,83 @@
+"""A test runner removes the folders that ended test processes and runners left in the temporary folder."""
+
+from rust::std::os::unix::fs import symlink
+from rust::std::process import Command, id as process_id
+from std.fs import Path
+from ended_test_folders import folder_process, remove_ended_test_folders
+from files import make_directory, write
+from scratch import scratch_directory
+
+
+pub def test_a_folder_whose_process_ended_is_removed_and_one_whose_process_lives_is_kept() -> Result[None, str]:
+    """
+    1. A killed test process's `incan-test-<pid>` folder and an ended runner's `incan-test-<pid>-<random>` scratch are
+       removed.
+    2. The folders of a living process, the run's own scratch, other names, a file and a link at such a name stay.
+    3. An ended process's folder that cannot be removed whole stays, and the run goes on.
+    """
+    directory = scratch_directory()?
+    temporary = directory.path().resolve().map_err((error) => error.message())?
+    killed = ended_process()?
+    ours = process_id()
+    random = "0123456789abcdef0123456789abcdef"
+    scratch = temporary.joinpath(f"incan-test-{ours}-{random}")
+    ended_test = temporary.joinpath(f"incan-test-{killed}")
+    ended_runner = temporary.joinpath(f"incan-test-{killed}-{random}")
+    living = temporary.joinpath(f"incan-test-{ours}")
+    unrelated = [
+        temporary.joinpath("incan-test-provision"),
+        temporary.joinpath(f"incan-test-{killed}-removed-at-exit"),
+        temporary.joinpath(f"incan-test-{killed}x"),
+    ]
+    for folder in [scratch, ended_test, ended_runner, living] + unrelated:
+        make_directory(folder.joinpath("fixture"))?
+    file = temporary.joinpath(f"incan-test-{killed}-{random}".replace("0123", "4567"))
+    write(file, "a file, not a folder")?
+    link = temporary.joinpath(f"incan-test-{killed}-{random}".replace("0123", "89ab"))
+    symlink(living.0, link.0).map_err((error) => str(error))?
+    stuck = temporary.joinpath(f"incan-test-{killed}-{random}".replace("0123", "cdef"))
+    make_directory(stuck.joinpath("fixture"))?
+    write(stuck.joinpath("fixture/kept"), "a file in a folder the test made read-only")?
+    chmod("0555", stuck.joinpath("fixture"))?
+    # 1. The folders of ended processes go.
+    assert remove_ended_test_folders(scratch)? == 2
+    assert not ended_test.exists() and not ended_runner.exists()
+    # 2. Everything else stays.
+    for kept in [scratch, living, file, link] + unrelated:
+        assert kept.exists() or kept.is_symlink(), f"{kept.0} was removed"
+    assert living.joinpath("fixture").is_dir()
+    # 3. A folder that cannot be removed whole stays where it is.
+    assert stuck.joinpath("fixture/kept").is_file()
+    assert remove_ended_test_folders(scratch)? == 0
+    chmod("0755", stuck.joinpath("fixture"))?
+    return Ok(None)
+
+
+pub def test_only_a_process_id_folder_name_names_a_process() -> Result[None, str]:
+    """A folder names a process only as `incan-test-<pid>` or `incan-test-<pid>-<32 lowercase hexadecimal digits>`."""
+    assert folder_process("incan-test-42") == Some(42)
+    assert folder_process("incan-test-42-0123456789abcdef0123456789abcdef") == Some(42)
+    for name in [
+        "incan-test-", "incan-test-0", "incan-test-provision", "incan-test-42-removed-at-exit",
+        "incan-test-42-0123456789ABCDEF0123456789ABCDEF", "incan-test-42-0123", "incan-test-4-2-0", "other-42",
+        "incan-test-12345678901",
+    ]:
+        assert folder_process(name) is None, name
+    return Ok(None)
+
+
+def chmod(mode: str, path: Path) -> Result[None, str]:
+    """Set the permission bits of `path`."""
+    status = Command.new("/bin/chmod").args([mode, path.0]).status().map_err((error) => str(error))?
+    if not status.success():
+        return Err(f"chmod {mode} {path.0} failed")
+    return Ok(None)
+
+
+def ended_process() -> Result[u32, str]:
+    """The id of a process that ran and ended, as a killed test process has."""
+    mut child = Command.new("/bin/sleep").arg("60").spawn().map_err((error) => str(error))?
+    pid = child.id()
+    child.kill().map_err((error) => str(error))?
+    _ = child.wait().map_err((error) => str(error))?
+    return Ok(pid)
