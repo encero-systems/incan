@@ -757,6 +757,7 @@ mod tests {
         use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            /// Open the process numbered `process` with the rights `access`; returns null when there is none to open.
             fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
         }
         /// `PROCESS_QUERY_LIMITED_INFORMATION`.
