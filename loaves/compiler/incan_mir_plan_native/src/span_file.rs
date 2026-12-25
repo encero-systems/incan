@@ -163,15 +163,25 @@ fn logical_name<'a>(path: &'a str, root: Option<&Path>, separator: char) -> Cow<
     let portable = portable_spelling(path, separator);
     if separator == '\\' {
         let root = portable_spelling(&root.to_string_lossy(), separator).into_owned();
+        let root = root.trim_end_matches('/');
         let below = portable
-            .strip_prefix(root.trim_end_matches('/'))
-            .and_then(|below| below.strip_prefix('/'))
+            .split_at_checked(root.len())
+            .filter(|(head, _)| same_root(head, root))
+            .and_then(|(_, below)| below.strip_prefix('/'))
             .filter(|below| !below.is_empty());
         if let Some(below) = below {
             return Cow::Owned(below.to_owned());
         }
     }
     portable
+}
+
+/// Whether two roots spelled with `/` are one: the same text, but for the case of a drive letter, which Windows
+/// ignores and which no name shares.
+fn same_root(left: &str, right: &str) -> bool {
+    let drive = |text: &str| text.as_bytes().get(1) == Some(&b':');
+    left == right
+        || drive(left) && drive(right) && left[..1].eq_ignore_ascii_case(&right[..1]) && left[1..] == right[1..]
 }
 
 impl Serialize for SpanFile {
@@ -231,9 +241,14 @@ mod tests {
             r"C:\work\app\src\main.incn",
             r"C:/work/app/src\main.incn",
             r"\\?\C:\work\app\src\main.incn",
+            r"\\?\c:\work\app\src\main.incn",
+            r"c:\work\app\src\main.incn",
         ] {
             assert_eq!(logical_name(path, Some(windows), '\\'), "src/main.incn", "{path}");
         }
+        let drive = Some(Path::new(r"C:\"));
+        assert_eq!(logical_name(r"\\?\c:\main.incn", drive, '\\'), "main.incn");
+        assert_eq!(logical_name("é", Some(windows), '\\'), "é");
         assert_eq!(logical_name(r"D:\lib\x.incn", Some(windows), '\\'), "D:/lib/x.incn");
         assert_eq!(
             logical_name(r"C:\work\apps\x.incn", Some(windows), '\\'),
