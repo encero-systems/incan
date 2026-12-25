@@ -67,7 +67,7 @@ pub(in crate::ownership) fn others_who_may_change(path: &str) -> io::Result<Vec<
 /// The accounts other than `user`, the system and the administrators that the list in `descriptor` lets change its
 /// object. An entry that is only passed on to what a folder holds counts, and so does one that another entry refuses
 /// in part. A missing list is everyone.
-fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<String>> {
+pub(super) fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<String>> {
     let (mut present, mut list, mut defaulted) = (0, std::ptr::null_mut(), 0);
     // SAFETY: the descriptor is valid and every output is writable.
     check(unsafe { GetSecurityDescriptorDacl(descriptor.0, &raw mut present, &raw mut list, &raw mut defaulted) })?;
