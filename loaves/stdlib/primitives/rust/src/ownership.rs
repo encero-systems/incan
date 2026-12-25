@@ -1,0 +1,322 @@
+//! Who owns a file or folder, and what only that owner may reach.
+//!
+//! An owner is an opaque text that is compared, never read: the user id on Unix, the account's security identifier on
+//! Windows, which has no user numbers.
+
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+use windows as host;
+#[cfg(windows)]
+pub use windows::process_owner;
+
+/// The owner of the file or folder at `path`, following a link.
+pub fn path_owner(path: &str) -> io::Result<String> {
+    host::path_owner(path)
+}
+
+/// Let only the owner reach the file, folder or socket at `path`; what is created in a folder afterwards is as private.
+///
+/// Unix sets mode 0700 on a folder and 0600 on anything else. Windows replaces the access list with one entry for the
+/// user and takes nothing over from the parent folder. A path that belongs to another user is refused, and so is a file
+/// system that keeps no such rights and ignores the change. An administrator can still take access, as root can on
+/// Unix.
+pub fn restrict_to_owner(path: &str) -> io::Result<()> {
+    host::restrict_to_owner(path)?;
+    if !host::only_owner_reaches(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("the file system does not keep {path} private"),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether only its owner can reach the file or folder at `path`.
+pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
+    host::only_owner_reaches(path)
+}
+
+/// Create the file at `path`, open for reading and writing, and let only its owner reach it from its first moment.
+///
+/// A path that holds anything already is refused. Unix gives the file mode 0600. Windows creates it with one access
+/// entry, for the user, whatever the folder would pass on. On a file system that keeps no such rights the file is
+/// removed again and the call fails.
+pub fn create_private(path: &str) -> io::Result<File> {
+    let file = host::create_private(path)?;
+    match only_owner_opens(&file) {
+        Ok(true) => Ok(file),
+        kept => {
+            drop(file);
+            std::fs::remove_file(path)?;
+            Err(kept.err().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("the file system does not keep {path} private"),
+                )
+            }))
+        }
+    }
+}
+
+/// Make the folder at `path` refuse writes, or take the refusal back. A link is followed.
+///
+/// On Unix this clears or sets the write bits, as a read-only mark does. On Windows that mark protects nothing in a
+/// folder, so this adds one entry to the folder's access list that denies this process's user to create a file or
+/// folder in it, to delete through the folder's own right, and to change its attributes. `false` removes exactly that
+/// entry, and does nothing where it is missing; `true` twice leaves one entry. A volume without access lists is
+/// [`io::ErrorKind::Unsupported`].
+///
+/// It is no protection from the user: the folder's owner can take the entry back. The entry covers this folder alone.
+/// Files in it can still be read, and also written or deleted where their own access lists allow it, and folders below
+/// it still take new files. By the rules of Windows the entry stops an elevated process of the same user too, since it
+/// names the user and is read first; a process that opens with an enabled restore privilege is not stopped.
+pub fn refuse_writes(path: &Path, refused: bool) -> io::Result<()> {
+    host::refuse_writes(path, refused)
+}
+
+/// Whether only its owner can reach the open `file`. It judges the file itself, so no other file can take its name
+/// between this check and a read. The file must be open for reading.
+pub fn only_owner_opens(file: &File) -> io::Result<bool> {
+    host::only_owner_opens(file)
+}
+
+/// The Unix side: numbers of users, and permission bits.
+#[cfg(unix)]
+mod host {
+    use std::fs::{File, OpenOptions, Permissions};
+    use std::io;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    /// The rights of the group and of others.
+    const SHARED: u32 = 0o077;
+
+    /// The user id that owns the path.
+    pub(super) fn path_owner(path: &str) -> io::Result<String> {
+        Ok(std::fs::metadata(path)?.uid().to_string())
+    }
+
+    /// Give a folder mode 0700 and anything else 0600.
+    pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
+        let mode = if std::fs::metadata(path)?.is_dir() {
+            0o700
+        } else {
+            0o600
+        };
+        std::fs::set_permissions(path, Permissions::from_mode(mode))
+    }
+
+    /// Whether the group and others have no right.
+    pub(super) fn only_owner_reaches(path: &str) -> io::Result<bool> {
+        Ok(std::fs::metadata(path)?.permissions().mode() & SHARED == 0)
+    }
+
+    /// Clear or set the write bits, as a read-only mark does.
+    pub(super) fn refuse_writes(path: &Path, refused: bool) -> io::Result<()> {
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_readonly(refused);
+        std::fs::set_permissions(path, permissions)
+    }
+
+    /// Create a file with mode 0600, which the process's mask can only narrow.
+    pub(super) fn create_private(path: &str) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+
+    /// Whether the group and others have no right to the open file.
+    pub(super) fn only_owner_opens(file: &File) -> io::Result<bool> {
+        Ok(file.metadata()?.permissions().mode() & SHARED == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_private, only_owner_opens, only_owner_reaches, path_owner, refuse_writes, restrict_to_owner};
+    use incan_stdlib_tempfile::tempdir;
+    use std::fs;
+    use std::io::Write;
+
+    /// A refusing folder takes no new file or folder while its files stay readable; afterwards its access list is what
+    /// it was, whatever kind of list it has.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_refuses_writes_and_takes_them_again() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        // One list from the parent folder, one of the folder's own, and one under a path of more than 260 characters.
+        let (plain, own) = (directory.path().join("plain"), directory.path().join("own"));
+        let deep = directory.path().join("a".repeat(130)).join("b".repeat(130));
+        for folder in [&plain, &own, &deep] {
+            fs::create_dir_all(fs::canonicalize(directory.path())?.join(folder.strip_prefix(directory.path())?))?;
+        }
+        restrict_to_owner(own.to_str().ok_or("not Unicode")?)?;
+        for folder in [plain, own, deep] {
+            let text = folder.to_str().ok_or("not Unicode")?;
+            fs::write(folder.join("file"), "x")?;
+            fs::create_dir(folder.join("sub"))?;
+            let (before, inside) = (
+                super::windows::access_list(text)?,
+                super::windows::access_list(folder.join("file").to_str().ok_or("not Unicode")?)?,
+            );
+            refuse_writes(&folder, false)?;
+            assert_eq!(super::windows::access_list(text)?, before);
+            refuse_writes(&folder, true)?;
+            refuse_writes(&folder, true)?;
+            let refusing = super::windows::access_list(text)?;
+            assert_eq!(refusing.matches("(D;").count(), before.matches("(D;").count() + 1);
+            for refused in [fs::write(folder.join("new"), "x"), fs::create_dir(folder.join("newer"))] {
+                assert_eq!(
+                    refused.err().map(|error| error.kind()),
+                    Some(std::io::ErrorKind::PermissionDenied)
+                );
+            }
+            assert_eq!(fs::read(folder.join("file"))?, b"x");
+            assert_eq!(fs::read_dir(&folder)?.count(), 2);
+            assert_eq!(
+                super::windows::access_list(folder.join("file").to_str().ok_or("not Unicode")?)?,
+                inside
+            );
+            refuse_writes(&folder, false)?;
+            assert_eq!(super::windows::access_list(text)?, before);
+            fs::write(folder.join("new"), "x")?;
+        }
+        Ok(())
+    }
+
+    /// The write bits go and come back.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_refuses_writes_and_takes_them_again() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        refuse_writes(directory.path(), true)?;
+        assert!(fs::metadata(directory.path())?.permissions().readonly());
+        refuse_writes(directory.path(), false)?;
+        assert!(!fs::metadata(directory.path())?.permissions().readonly());
+        Ok(())
+    }
+
+    /// A folder that others could reach is the owner's alone afterwards, with what is created in it.
+    #[test]
+    fn a_restricted_folder_is_its_owners_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let folder = root.path().join("private é");
+        fs::create_dir(&folder)?;
+        let name = folder.to_str().ok_or("the folder's name is not Unicode")?;
+        let owner = path_owner(name)?;
+        open_to_others(name)?;
+        assert!(!only_owner_reaches(name)?);
+
+        restrict_to_owner(name)?;
+        assert!(only_owner_reaches(name)?);
+        assert_eq!(path_owner(name)?, owner);
+        let inner = folder.join("inner");
+        fs::create_dir(&inner)?;
+        fs::write(inner.join("file"), "kept")?;
+        assert_eq!(fs::read_to_string(inner.join("file"))?, "kept");
+        assert_private(name, &inner)?;
+        assert!(restrict_to_owner(&format!("{name}/missing")).is_err());
+        Ok(())
+    }
+
+    /// A private file is its owner's alone in a folder that others reach, and never takes the place of another file.
+    #[test]
+    fn a_private_file_is_its_owners_alone_from_the_start() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let folder = root.path().join("shared é");
+        fs::create_dir(&folder)?;
+        open_to_others(folder.to_str().ok_or("the folder's name is not Unicode")?)?;
+        let path = folder.join("note");
+        let name = path.to_str().ok_or("the file's name is not Unicode")?;
+
+        let mut file = create_private(name)?;
+        file.write_all(b"kept")?;
+        assert!(only_owner_opens(&file)?);
+        assert!(only_owner_reaches(name)?);
+        assert_eq!(fs::read_to_string(&path)?, "kept");
+        let taken = create_private(name).err().ok_or("a file was replaced")?;
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path)?, "kept");
+
+        let shared = folder.join("shared");
+        fs::write(&shared, "seen")?;
+        assert!(!only_owner_opens(&fs::File::open(&shared)?)?);
+        #[cfg(windows)]
+        assert_eq!(
+            super::windows::access_list(name)?,
+            format!("D:P(A;;FA;;;{})", path_owner(name)?)
+        );
+        Ok(())
+    }
+
+    /// A path longer than Windows takes in its short form works as it does for the standard library's file calls.
+    #[test]
+    fn a_long_path_is_judged_like_a_short_one() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let folder = root.path().join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&folder)?;
+        let name = folder.to_str().ok_or("the folder's name is not Unicode")?;
+        restrict_to_owner(name)?;
+        assert!(only_owner_reaches(name)?);
+
+        let path = folder.join("note");
+        let name = path.to_str().ok_or("the file's name is not Unicode")?;
+        assert!(only_owner_opens(&create_private(name)?)?);
+        assert!(only_owner_reaches(name)?);
+        assert_eq!(
+            path_owner(name)?,
+            path_owner(root.path().to_str().ok_or("not Unicode")?)?
+        );
+        Ok(())
+    }
+
+    /// Let everyone read the folder.
+    #[cfg(unix)]
+    fn open_to_others(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        Ok(fs::set_permissions(folder, fs::Permissions::from_mode(0o755))?)
+    }
+
+    /// Everyone's right is gone, and nobody passes the folder to reach what is in it.
+    #[cfg(unix)]
+    fn assert_private(folder: &str, _inner: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(fs::metadata(folder)?.permissions().mode() & 0o777, 0o700);
+        Ok(())
+    }
+
+    /// Give the folder an entry for everyone, beside those it takes from its parent.
+    #[cfg(windows)]
+    fn open_to_others(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let granted = std::process::Command::new("icacls")
+            .args([folder, "/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()?;
+        assert!(granted.status.success());
+        assert!(super::windows::access_list(folder)?.contains(";;;WD)"));
+        Ok(())
+    }
+
+    /// The list holds one entry, for the owner, set on the folder itself; what is created inside takes that entry over.
+    #[cfg(windows)]
+    fn assert_private(folder: &str, inner: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let owner = path_owner(folder)?;
+        assert_eq!(
+            super::windows::access_list(folder)?,
+            format!("D:PAI(A;OICI;FA;;;{owner})")
+        );
+        let inner = inner.to_str().ok_or("the folder's name is not Unicode")?;
+        assert!(only_owner_reaches(inner)?);
+        Ok(())
+    }
+}
