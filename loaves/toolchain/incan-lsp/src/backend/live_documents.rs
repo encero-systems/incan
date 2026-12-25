@@ -22,11 +22,27 @@ impl LiveBuffer {
     /// Windows without the verbatim prefix, so Oven is sent the form its own answers use.
     pub(super) fn path(&self) -> Option<&Path> {
         let path = self.path.as_ref()?;
-        Some(
-            path.canonical
-                .get_or_init(|| incan_loaf_names::physical(&path.nominal).unwrap_or_else(|_| path.nominal.clone())),
-        )
+        Some(path.canonical.get_or_init(|| resolved(&path.nominal)))
     }
+}
+
+/// The one form in which the editor's files, Oven's answers and the open buffers are compared: the path in its physical
+/// spelling, or as it was named when it cannot be resolved. A path resolved in any other way may not equal it: on
+/// Windows `canonicalize` alone adds the verbatim prefix.
+pub(super) fn resolved(path: &Path) -> PathBuf {
+    incan_loaf_names::physical(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The open document that `uri` names. Clients write one file's address in more than one way (`file:///c%3A/a.incn`
+/// and `file:///C:/a.incn`), so where no document has the same address, the files the addresses name are compared.
+pub(super) fn open_document<'a, D>(documents: &'a HashMap<Url, D>, uri: &Url) -> Option<&'a D> {
+    documents.get(uri).or_else(|| {
+        let path = uri.to_file_path().ok()?;
+        documents
+            .iter()
+            .find(|(open, _)| open.to_file_path().is_ok_and(|open| open == path))
+            .map(|(_, document)| document)
+    })
 }
 
 /// Path identity shared by every revision of one open buffer.
@@ -146,5 +162,50 @@ impl LiveSnapshot {
             .into_iter()
             .map(|(path, buffer)| (path, Arc::clone(&buffer.source)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, LiveDocuments, Url, open_document, resolved};
+
+    /// An open file is found by any address a client may write for it, and another file is not.
+    #[test]
+    fn an_open_document_is_found_by_any_of_its_addresses() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(windows)]
+        let (open, same, other) = (
+            "file:///c%3A/work/a.incn",
+            "file:///C:/work/a.incn",
+            "file:///d%3A/work/a.incn",
+        );
+        #[cfg(not(windows))]
+        let (open, same, other) = ("file:///work/%61.incn", "file:///work/a.incn", "file:///work/b.incn");
+        let documents = HashMap::from([(Url::parse(open)?, "buffer")]);
+        assert_eq!(open_document(&documents, &Url::parse(open)?), Some(&"buffer"));
+        assert_eq!(open_document(&documents, &Url::parse(same)?), Some(&"buffer"));
+        assert_eq!(open_document(&documents, &Url::parse(other)?), None);
+        assert_eq!(open_document(&documents, &Url::parse("untitled:one")?), None);
+        Ok(())
+    }
+
+    /// The path a buffer is known by is the one its file resolves to however the client wrote it, so a path in
+    /// Oven's answer, resolved the same way, equals it.
+    #[test]
+    fn a_buffer_and_an_answer_name_one_file_alike() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("incan-lsp-live-{}.incn", std::process::id()));
+        std::fs::write(&path, "")?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let uri = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
+            #[cfg(windows)]
+            let uri = Url::parse(&format!("file://{}", uri.path().replacen(':', "%3A", 1)))?;
+            let buffer = LiveDocuments::default()
+                .update(&uri, String::new(), 1, true)
+                .ok_or("open was ignored")?;
+            assert_eq!(buffer.path(), Some(resolved(&path).as_path()));
+            assert_eq!(resolved(&std::fs::canonicalize(&path)?), resolved(&path));
+            Ok(())
+        })();
+        std::fs::remove_file(path)?;
+        result
     }
 }

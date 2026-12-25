@@ -475,7 +475,7 @@ fn document_diagnostics(
         };
         let matching = matching_paths
             .entry(named)
-            .or_insert_with(|| named == path || named.canonicalize().is_ok_and(|canonical| canonical == path));
+            .or_insert_with(|| named == path || super::live_documents::resolved(named) == path);
         if *matching {
             found.push(lsp_diagnostic(entry, path, uri, source, &lines)?);
         }
