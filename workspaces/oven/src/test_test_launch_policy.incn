@@ -1,5 +1,6 @@
 """A test run decides from its selected policy what a launch gets and what it refuses before the first launch."""
 
+from rust::std::env import temp_dir
 from rust::std::process import Command
 from std.fs import Path
 from files import make_directory, write
@@ -88,4 +89,55 @@ pub def test_only_a_contained_file_group_keeps_its_stop_marker_in_a_private_dire
     assert held.0 == made.joinpath("stop").0, f"a contained group's stop marker is at {held.0}"
     assert kept is not None, "a contained file group was given no private directory"
     assert made.is_dir(), "a contained file group's private directory was not made"
+    return Ok(None)
+
+
+pub def test_a_program_started_by_a_contained_program_holds_no_grant_that_program_lacks() -> Result[None, str]:
+    """
+    A policy Oven selects while it runs contained holds nothing Oven's own policy does not: a governed selection keeps
+    only the grants both hold, and an observing one becomes contained with the launcher's grants. Under an uncontained
+    launcher the selection is unchanged.
+    """
+    directory = scratch_directory()?
+    root = directory.path().resolve().map_err((error) => error.message())?
+    make_directory(root.joinpath("shared"))?
+    make_directory(root.joinpath("own"))?
+    catalog = rust_harness_catalog("debug")?
+    launcher = ProgramPolicy(mode="governed", sources=[(root.0, ["host.fs.read:path=shared"])]).resolve(catalog, "a")?
+    uncontained = ProgramPolicy().resolve(catalog, "a")?
+    reads = ["host.fs.read:path=shared", "host.fs.read:path=own"]
+    requested = ProgramPolicy(mode="governed", sources=[(root.0, reads)])
+    alone = requested.resolve(catalog, "b")?
+    assert len(alone.read) == 2, "precondition: the selection reads two folders"
+    mut bounded = requested.clone()
+    bounded.launcher = Some(launcher.policy)
+    assert bounded.resolve(catalog, "b")?.read == [root.joinpath("shared").0]
+    observing = ProgramPolicy(launcher=Some(launcher.policy))
+    assert observing.requested(), "a selection under a contained launcher carries no policy"
+    contained = observing.resolve(catalog, "b")?
+    assert contained.contained
+    assert contained.read == [root.joinpath("shared").0]
+    mut unbounded = requested.clone()
+    unbounded.launcher = Some(uncontained.policy)
+    assert unbounded.resolve(catalog, "b")?.policy == alone.policy
+    return Ok(None)
+
+
+pub def test_a_test_run_started_by_a_program_that_cannot_read_the_temporary_folder_is_refused() -> Result[None, str]:
+    """
+    A test run that a contained program starts gets its private temporary directory only where that program holds
+    it: a starter that may write the host's temporary folder but not read it has the run refused before its first
+    launch, and the refusal names the starter's policy.
+    """
+    catalog = rust_harness_catalog("debug")?
+    temporary = Path(str(temp_dir().display())).resolve().map_err((error) => error.message())?
+    variables = [f"host.env.read:key={name}" for name in ["TMPDIR", "TEMP", "TMP"]]
+    grants = [f"host.fs.write:path={temporary.0}"] + variables
+    starter = ProgramPolicy(mode="governed", sources=[(temporary.0, grants)]).resolve(catalog, "a")?
+    mut launch = ProgramLaunch.rust_harness("/bin/sh", "/bin/sh", None)
+    launch.select_authority(ProgramPolicy(mode="governed", launcher=Some(starter.policy)), Some(catalog))?
+    refusal = match launch.check_test_provision():
+        Ok(_) => return Err("a test run its starter cannot read the temporary folder for was admitted")
+        Err(message) => message
+    assert "the policy of the program that started this run does not allow reading it," in refusal, refusal
     return Ok(None)

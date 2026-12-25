@@ -6,8 +6,9 @@ use std::path::Path;
 use incan_lang::lang::stdlib::HostCapability;
 
 use super::{
-    AUTHORITY_CEILING_FILE, CapabilityGrantDeclaration, GrantCatalog, InvocationAuthority, PRIVATE_DIRECTORY_VARIABLE,
-    ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant, capability_policy_path, host_capability,
+    AUTHORITY_CEILING_FILE, AuthorityGrantSet, AuthorityRestrictions, CapabilityGrantDeclaration, GrantCatalog,
+    InvocationAuthority, PRIVATE_DIRECTORY_VARIABLES, ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant,
+    capability_policy_path, host_capability,
 };
 use crate::AuthorityMode;
 
@@ -33,6 +34,8 @@ pub struct LaunchAuthority {
     /// The executable's checked filesystem read and write and environment read declarations, which name a launcher's
     /// private directory and the variable that names it.
     pub provision: Vec<CapabilityGrantDeclaration>,
+    /// Whether the policy of the program that selected this launch bounds it, through its ceiling.
+    launcher_bound: bool,
 }
 
 /// Resolve checked declarations against grant sources, with each source's physical policy base directory.
@@ -104,6 +107,7 @@ impl LaunchAuthority {
             environment: contained.then(Vec::new),
             invocation,
             provision,
+            launcher_bound: false,
         };
         if contained {
             let source = launch.invocation.clone().into_source(None);
@@ -119,8 +123,8 @@ impl LaunchAuthority {
     }
 
     /// Add the launcher's provision for a directory it made for this launch alone, `directory`, directly inside the
-    /// run's `scratch`: reading and writing exactly that directory and what is below it, and reading
-    /// [`PRIVATE_DIRECTORY_VARIABLE`], which names it. The path is taken as given and never resolved: the launcher made
+    /// run's `scratch`: reading and writing exactly that directory and what is below it, and reading each of
+    /// [`PRIVATE_DIRECTORY_VARIABLES`], which name it. The path is taken as given and never resolved: the launcher made
     /// the directory without following a link and joined its name to the scratch's physical path.
     ///
     /// The grants join the launch's own layer, so a host ceiling bounds them. The containment is projected from the
@@ -140,33 +144,60 @@ impl LaunchAuthority {
                 continue;
             };
             for (dimension, kind) in &declaration.scope {
-                let matcher = match host {
+                let matchers = match host {
                     HostCapability::FileRead | HostCapability::FileWrite if *kind == ScopeValueKind::PhysicalPath => {
-                        ScopeMatch::PathWithin(physical.to_path_buf())
+                        vec![ScopeMatch::PathWithin(physical.to_path_buf())]
                     }
-                    HostCapability::EnvironmentRead if dimension == "key" => {
-                        ScopeMatch::Exact(PRIVATE_DIRECTORY_VARIABLE.to_owned())
-                    }
+                    HostCapability::EnvironmentRead if dimension == "key" => PRIVATE_DIRECTORY_VARIABLES
+                        .iter()
+                        .map(|name| ScopeMatch::Exact((*name).to_owned()))
+                        .collect(),
                     _ => continue,
                 };
-                invocation.grants.push(ScopedGrant {
-                    capability: declaration.identity.clone(),
-                    scope: vec![ScopeConstraint {
-                        dimension: dimension.clone(),
-                        matcher,
-                    }],
-                });
+                for matcher in matchers {
+                    invocation.grants.push(ScopedGrant {
+                        capability: declaration.identity.clone(),
+                        scope: vec![ScopeConstraint {
+                            dimension: dimension.clone(),
+                            matcher,
+                        }],
+                    });
+                }
             }
         }
-        let selected = Self::select(invocation, self.provision.clone())?;
+        let mut selected = Self::select(invocation, self.provision.clone())?;
+        selected.launcher_bound = self.launcher_bound;
         let missing = selected.missing_provision(directory);
         if !missing.is_empty() {
-            return Err(private_directory_refusal(
-                directory,
-                &missing,
-                selected.invocation.ceiling.is_some(),
-            ));
+            let bound = match (self.launcher_bound, selected.invocation.ceiling.is_some()) {
+                (true, _) => ProvisionBound::Launcher,
+                (false, true) => ProvisionBound::Ceiling,
+                (false, false) => ProvisionBound::Declarations,
+            };
+            return Err(private_directory_refusal(directory, &missing, bound));
         }
+        Ok(selected)
+    }
+
+    /// This launch bounded by `launcher`, the encoded policy of the program that selected it, when that program itself
+    /// runs contained: its grants are narrowed to what the launcher's own policy grants, and its ceiling becomes what
+    /// the launcher holds, intersected with any ceiling it already had. A grant added after the bound, such as a test
+    /// launch's private directory, is therefore bounded too, and a launch never holds what its launcher does not. The
+    /// mode stays this launch's; with a ceiling, the launch is contained. Under an uncontained launcher it is
+    /// unchanged.
+    pub fn within_launcher(&self, launcher: &str) -> Result<Self, String> {
+        let parent = InvocationAuthority::decode(launcher)?;
+        if !parent.contained() {
+            return Ok(self.clone());
+        }
+        let held: Vec<ScopedGrant> = parent.into_source(None).effective_scoped_grants().collect();
+        let bound = AuthorityRestrictions::default().restrict(held.iter().cloned().collect::<AuthorityGrantSet>());
+        let mut invocation = self.invocation.narrowed(&bound);
+        if invocation.ceiling.is_none() {
+            invocation.ceiling = Some(held);
+        }
+        let mut selected = Self::select(invocation, self.provision.clone())?;
+        selected.launcher_bound = true;
         Ok(selected)
     }
 
@@ -184,21 +215,22 @@ impl LaunchAuthority {
     }
 
     /// The parts of a private directory's provision this launch's effective grant does not hold.
-    fn missing_provision(&self, directory: &str) -> Vec<&'static str> {
+    fn missing_provision(&self, directory: &str) -> Vec<String> {
         let held = |paths: &[String]| paths.iter().any(|path| path == directory);
-        let variable = self
-            .environment
-            .as_ref()
-            .is_none_or(|keys| keys.iter().any(|key| key == PRIVATE_DIRECTORY_VARIABLE));
+        let variables = self.environment.as_ref().is_none_or(|keys| {
+            PRIVATE_DIRECTORY_VARIABLES
+                .iter()
+                .all(|name| keys.iter().any(|key| key == name))
+        });
         let mut missing = Vec::new();
         if !held(&self.read) {
-            missing.push("reading it");
+            missing.push("reading it".to_owned());
         }
         if !held(&self.write) {
-            missing.push("writing it");
+            missing.push("writing it".to_owned());
         }
-        if !variable {
-            missing.push("reading TMPDIR");
+        if !variables {
+            missing.push(format!("reading {}", variable_names()));
         }
         missing
     }
@@ -252,21 +284,53 @@ fn physical_scope(grant: &ScopedGrant, host: HostCapability, allow_root: bool) -
     }
 }
 
+/// The host's private directory variables as a refusal names them: `TMPDIR` on Unix, `TEMP and TMP` on Windows.
+fn variable_names() -> String {
+    PRIVATE_DIRECTORY_VARIABLES.join(" and ")
+}
+
 /// The refusal of a test launch whose effective grant cannot hold its private directory. Under a host ceiling it names
-/// the ceiling file and the way to allow the directory: a folder reserved for test runs as `TMPDIR`, which the ceiling
-/// allows, so that no ceiling has to allow the system's shared temporary folder.
-fn private_directory_refusal(directory: &str, missing: &[&str], ceiling: bool) -> String {
+/// the ceiling file and the way to allow the directory: a folder reserved for test runs as the host's private
+/// directory variables, which the ceiling allows, so that no ceiling has to allow the system's shared temporary
+/// folder.
+/// What keeps a test launch's private directory from its effective grant.
+enum ProvisionBound {
+    /// The executable declares no capability for part of it.
+    Declarations,
+    /// The host ceiling does not allow part of it.
+    Ceiling,
+    /// The policy of the program that started the run does not hold part of it.
+    Launcher,
+}
+
+/// Words the refusal of a test launch whose private temporary directory lacks the grants in `missing`, naming
+/// the bound that withholds them.
+fn private_directory_refusal(directory: &str, missing: &[String], bound: ProvisionBound) -> String {
     let missing = missing.join(", ");
-    if !ceiling {
-        return format!(
-            "this test launch needs its private temporary directory {directory}, and its executable declares no \
-             capability for {missing}"
-        );
+    match bound {
+        ProvisionBound::Declarations => {
+            return format!(
+                "this test launch needs its private temporary directory {directory}, and its executable declares no \
+                 capability for {missing}"
+            );
+        }
+        ProvisionBound::Launcher => {
+            return format!(
+                "this test launch needs its private temporary directory {directory}, and the policy of the program \
+                 that started this run does not allow {missing}, so no test is launched; a test run started by a \
+                 contained program needs that program to hold reading and writing the run's temporary folder and \
+                 reading {names}",
+                names = variable_names()
+            );
+        }
+        ProvisionBound::Ceiling => {}
     }
     format!(
         "this test launch needs its private temporary directory {directory}, and the host ceiling \
-         ({AUTHORITY_CEILING_FILE}) does not allow {missing}, so no test is launched; run the tests with TMPDIR set \
-         to a folder reserved for test runs, and allow reading and writing that folder and reading TMPDIR in the ceiling"
+         ({AUTHORITY_CEILING_FILE}) does not allow {missing}, so no test is launched; run the tests with {names} set \
+         to a folder reserved for test runs, and allow reading and writing that folder and reading {names} in the \
+         ceiling",
+        names = variable_names()
     )
 }
 
@@ -288,7 +352,8 @@ fn unrepresentable(grant: &ScopedGrant) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapabilityGrantDeclaration, prepare_launch_authority};
+    use super::{CapabilityGrantDeclaration, PRIVATE_DIRECTORY_VARIABLES, prepare_launch_authority, variable_names};
+    use crate::authority::private_directory_variables_on;
     use crate::authority::{AuthorityRequest, AuthorityRestrictions, ScopeValueKind};
     use crate::{AuthorityMode, CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -367,7 +432,7 @@ mod tests {
     /// it, with reading the variable that names it.
     #[test]
     fn a_private_launch_folder_is_granted_for_exactly_that_folder() -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = std::env::temp_dir().canonicalize()?.join("incan-launch-private");
+        let scratch = incan_loaf_names::physical(&std::env::temp_dir())?.join("incan-launch-private");
         let (inside, beside, unchanged) = private_folder_decisions(&scratch.join("1.tmp"), None)?;
         assert_eq!(inside, [None, None]);
         assert!(beside.iter().all(Option::is_some));
@@ -394,18 +459,21 @@ mod tests {
             .to_string();
         assert!(refusal.contains("INCAN_AUTHORITY_CEILING_FILE"), "{refusal}");
         assert!(
-            refusal.contains("does not allow reading it, writing it, reading TMPDIR"),
+            refusal.contains(&format!(
+                "does not allow reading it, writing it, reading {}",
+                variable_names()
+            )),
             "{refusal}"
         );
         assert!(
-            refusal.contains("TMPDIR set to a folder reserved for test runs"),
+            refusal.contains(&format!("{} set to a folder reserved for test runs", variable_names())),
             "{refusal}"
         );
         assert!(!refusal.contains("path="), "{refusal}");
         Ok(())
     }
 
-    /// The directory and its variable are one provision: a ceiling that allows the directory but not reading `TMPDIR`
+    /// The directory and its variables are one provision: a ceiling that allows the directory but not reading them
     /// refuses the launch and names only that part.
     #[test]
     fn a_ceiling_that_excludes_only_the_variable_refuses_the_launch() -> Result<(), Box<dyn std::error::Error>> {
@@ -416,24 +484,24 @@ mod tests {
         );
         let outcome = private_folder_decisions(&root.join("run").join("1.tmp"), Some(ceiling));
         std::fs::remove_dir_all(&root)?;
-        let refusal = outcome.err().ok_or("a launch without TMPDIR was admitted")?.to_string();
-        assert!(refusal.contains("does not allow reading TMPDIR,"), "{refusal}");
+        let refusal = outcome
+            .err()
+            .ok_or("a launch without its variables was admitted")?
+            .to_string();
+        assert!(
+            refusal.contains(&format!("does not allow reading {},", variable_names())),
+            "{refusal}"
+        );
         Ok(())
     }
 
-    /// A ceiling that allows a folder reserved for test runs and reading `TMPDIR` admits the private directory, and the
-    /// launch's grant and containment hold exactly that one directory, though the ceiling allows the folder above it.
+    /// A ceiling that allows a folder reserved for test runs and reading its variables admits the private directory,
+    /// and the launch's grant and containment hold exactly that one directory, though the ceiling allows the folder
+    /// above it.
     #[test]
     fn a_ceiling_that_allows_the_private_folder_holds_exactly_that_folder() -> Result<(), Box<dyn std::error::Error>> {
         let root = ceiling_root("allowed")?;
-        let ceiling = (
-            root.to_string_lossy().into_owned(),
-            vec![
-                "host.fs.read:path=.".into(),
-                "host.fs.write:path=.".into(),
-                "host.env.read:key=TMPDIR".into(),
-            ],
-        );
+        let ceiling = (root.to_string_lossy().into_owned(), provision_ceiling());
         let outcome = private_folder_decisions(&root.join("run").join("1.tmp"), Some(ceiling));
         std::fs::remove_dir_all(&root)?;
         let (inside, beside, unchanged) = outcome?;
@@ -455,17 +523,11 @@ mod tests {
             prepare_launch_authority(&catalog, mode, "first", Vec::new(), ceiling)?.check_private_provision(&base)
         };
         let excluded = check("governed", Some(vec!["host.fs.read:path=.".into()]));
-        let allowed = check(
-            "observe",
-            Some(vec![
-                "host.fs.read:path=.".into(),
-                "host.fs.write:path=.".into(),
-                "host.env.read:key=TMPDIR".into(),
-            ]),
-        );
+        let allowed = check("observe", Some(provision_ceiling()));
         let uncontained = check("observe", None);
         std::fs::remove_dir_all(&root)?;
-        assert!(excluded.is_err_and(|reason| reason.contains("does not allow writing it, reading TMPDIR")));
+        let excluded_text = format!("does not allow writing it, reading {}", variable_names());
+        assert!(excluded.is_err_and(|reason| reason.contains(&excluded_text)));
         assert_eq!(allowed, Ok(()));
         assert_eq!(uncontained, Ok(()));
         Ok(())
@@ -475,19 +537,20 @@ mod tests {
     #[test]
     fn a_private_directory_lies_directly_inside_its_scratch() -> Result<(), Box<dyn std::error::Error>> {
         let launch = prepare_launch_authority(&provision_catalog()?, "governed", "first", Vec::new(), None)?;
-        let scratch = std::env::temp_dir().canonicalize()?.join("incan-launch-scratch");
+        let scratch = incan_loaf_names::physical(&std::env::temp_dir())?.join("incan-launch-scratch");
         let scratch = scratch.to_string_lossy().into_owned();
+        let slash = std::path::MAIN_SEPARATOR;
         assert!(
             launch
-                .with_private_directory(&format!("{scratch}/1.tmp"), &scratch)
+                .with_private_directory(&format!("{scratch}{slash}1.tmp"), &scratch)
                 .is_ok()
         );
         for directory in [
             "1.tmp".to_owned(),
-            format!("{scratch}/run/1.tmp"),
-            format!("{scratch}/../1.tmp"),
-            format!("{scratch}/./1.tmp"),
-            format!("{scratch}-other/1.tmp"),
+            format!("{scratch}{slash}run{slash}1.tmp"),
+            format!("{scratch}{slash}..{slash}1.tmp"),
+            format!("{scratch}{slash}.{slash}1.tmp"),
+            format!("{scratch}-other{slash}1.tmp"),
             scratch.clone(),
         ] {
             assert!(
@@ -506,10 +569,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let catalog = serde_json::to_string(&[declaration("env", "read", &["key"])])?;
         let launch = prepare_launch_authority(&catalog, "governed", "first", Vec::new(), None)?;
-        let scratch = std::env::temp_dir().canonicalize()?.join("incan-launch-undeclared");
+        let scratch = incan_loaf_names::physical(&std::env::temp_dir())?.join("incan-launch-undeclared");
         let scratch = scratch.to_string_lossy().into_owned();
+        let slash = std::path::MAIN_SEPARATOR;
         let refusal = launch
-            .with_private_directory(&format!("{scratch}/1.tmp"), &scratch)
+            .with_private_directory(&format!("{scratch}{slash}1.tmp"), &scratch)
             .err()
             .ok_or("a launch whose executable declares no filesystem capability was given a private directory")?;
         assert!(
@@ -519,11 +583,112 @@ mod tests {
         Ok(())
     }
 
+    /// A private directory is named by `TMPDIR` on Unix and by both `TEMP` and `TMP` on Windows, the variables each
+    /// host's programs read for their temporary folder.
+    #[test]
+    fn each_host_names_the_private_directory_by_its_own_variables() {
+        assert_eq!(private_directory_variables_on(false), ["TMPDIR"]);
+        assert_eq!(private_directory_variables_on(true), ["TEMP", "TMP"]);
+    }
+
+    /// On Windows the launch grants reading `TEMP` and `TMP`, and a refusal names both. Runs on the native host.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_launch_names_its_private_directory_by_temp_and_tmp() {
+        assert_eq!(PRIVATE_DIRECTORY_VARIABLES, ["TEMP", "TMP"]);
+        assert_eq!(variable_names(), "TEMP and TMP");
+    }
+
     /// A physical folder for one test's ceiling, made fresh under the host's temporary folder.
     fn ceiling_root(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("incan-launch-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
-        Ok(root.canonicalize()?)
+        Ok(incan_loaf_names::physical(&root)?)
+    }
+
+    /// A launch selected by a program that runs contained holds no grant that program lacks: a governed launch keeps
+    /// only the grants both hold, and an observing one becomes contained with the launcher's grants. Under an
+    /// uncontained launcher the launch is unchanged.
+    #[test]
+    fn a_launch_holds_no_grant_its_contained_launcher_lacks() -> Result<(), Box<dyn std::error::Error>> {
+        let root = ceiling_root("launcher")?;
+        std::fs::create_dir_all(root.join("shared"))?;
+        std::fs::create_dir_all(root.join("own"))?;
+        let base = root.to_string_lossy().into_owned();
+        let catalog = provision_catalog()?;
+        let shared = vec!["host.fs.read:path=shared".to_owned()];
+        let both = vec![
+            "host.fs.read:path=shared".to_owned(),
+            "host.fs.read:path=own".to_owned(),
+        ];
+        let launcher = prepare_launch_authority(&catalog, "governed", "launcher", vec![(base.clone(), shared)], None)?;
+        let uncontained = prepare_launch_authority(&catalog, "observe", "launcher", Vec::new(), None)?;
+        let launch = prepare_launch_authority(&catalog, "governed", "launch", vec![(base, both)], None)?;
+        let observing = prepare_launch_authority(&catalog, "observe", "launch", Vec::new(), None)?;
+        let bounded = launch.within_launcher(&launcher.policy)?;
+        let contained = observing.within_launcher(&launcher.policy)?;
+        let unchanged = launch.within_launcher(&uncontained.policy)?;
+        std::fs::remove_dir_all(&root)?;
+        let folder = root.join("shared").to_string_lossy().into_owned();
+        assert_eq!(launch.read.len(), 2);
+        assert_eq!(bounded.read, [folder.clone()]);
+        assert!(!observing.contained);
+        assert!(contained.contained);
+        assert_eq!(contained.read, [folder]);
+        assert_eq!(unchanged.read, launch.read);
+        assert_eq!(unchanged.policy, launch.policy);
+        Ok(())
+    }
+
+    /// A test run started by a contained program gets a private directory only where that program holds it: a
+    /// launcher that may write the run's temporary folder but not read it refuses the launch and names the launcher's
+    /// policy, and one that holds the whole provision admits it, though the launch's own policy names nothing.
+    #[test]
+    fn a_private_folder_its_launcher_cannot_read_refuses_the_test_launch() -> Result<(), Box<dyn std::error::Error>> {
+        let root = ceiling_root("launcher-provision")?;
+        let base = root.to_string_lossy().into_owned();
+        let catalog = provision_catalog()?;
+        let scratch = root.join("run");
+        let private = scratch.join("1.tmp").to_string_lossy().into_owned();
+        let scratch = scratch.to_string_lossy().into_owned();
+        let variables = PRIVATE_DIRECTORY_VARIABLES
+            .iter()
+            .map(|name| format!("host.env.read:key={name}"));
+        let mut writing = vec!["host.fs.write:path=.".to_owned()];
+        writing.extend(variables);
+        let held = provision_ceiling();
+        let writer = prepare_launch_authority(&catalog, "governed", "launcher", vec![(base.clone(), writing)], None)?;
+        let holder = prepare_launch_authority(&catalog, "governed", "launcher", vec![(base, held)], None)?;
+        let launch = prepare_launch_authority(&catalog, "governed", "launch", Vec::new(), None)?;
+        let refused = launch
+            .within_launcher(&writer.policy)?
+            .with_private_directory(&private, &scratch);
+        let admitted = launch
+            .within_launcher(&holder.policy)?
+            .with_private_directory(&private, &scratch);
+        std::fs::remove_dir_all(&root)?;
+        let refusal = refused
+            .err()
+            .ok_or("a private folder its launcher cannot read was admitted")?;
+        assert!(
+            refusal.contains("the policy of the program that started this run does not allow reading it,"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("writing it"), "{refusal}");
+        assert_eq!(admitted?.read, [private]);
+        Ok(())
+    }
+
+    /// A ceiling's terms that allow the private directory's provision: reading and writing its folder and reading each
+    /// of the host's variables that name it.
+    fn provision_ceiling() -> Vec<String> {
+        let mut terms = vec!["host.fs.read:path=.".to_owned(), "host.fs.write:path=.".to_owned()];
+        terms.extend(
+            PRIVATE_DIRECTORY_VARIABLES
+                .iter()
+                .map(|name| format!("host.env.read:key={name}")),
+        );
+        terms
     }
 
     /// The host declarations a private directory's provision draws on.
@@ -551,7 +716,9 @@ mod tests {
         let folder = private.to_string_lossy().into_owned();
         assert_eq!(granted.read, [folder.clone()]);
         assert_eq!(granted.write, [folder]);
-        assert_eq!(granted.environment, Some(vec!["TMPDIR".to_owned()]));
+        let mut variables = crate::authority::private_directory_variables();
+        variables.sort();
+        assert_eq!(granted.environment, Some(variables));
         assert_ne!(granted.decision, launch.decision);
         let inside = private.join("probe.txt").to_string_lossy().into_owned();
         let beside = private.with_file_name("other").to_string_lossy().into_owned();

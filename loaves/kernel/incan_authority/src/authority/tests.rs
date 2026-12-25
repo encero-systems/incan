@@ -314,3 +314,72 @@ fn a_restriction_binds_the_child_in_every_mode() -> Result<(), Box<dyn std::erro
     }
     Ok(())
 }
+
+/// The host's own capability for reading the environment.
+fn environment_read() -> CanonicalSymbolId {
+    let module_path: Vec<String> = vec!["runtime".into(), "host".into(), "env".into()];
+    let mut identity = CanonicalSymbolId::module_declaration(
+        module_path.clone(),
+        "read",
+        SemanticSourceTargetKind::Capability,
+        HirSourceSpan::new(0, 0),
+    );
+    identity.origin = crate::SymbolOrigin::Package {
+        library: incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE.into(),
+        module_path,
+    };
+    identity
+}
+
+/// A grant for an environment key covers every spelling the host finds the same variable under: on Windows every case
+/// of its name, on Unix the exact name alone. Other dimensions and other capabilities stay exact on every host.
+#[test]
+fn an_environment_key_grant_covers_the_names_the_host_finds_it_under() {
+    let limits = AuthorityRestrictions::default();
+    let keyed = |capability: &CanonicalSymbolId, key: &str| ScopedGrant {
+        capability: capability.clone(),
+        scope: vec![ScopeConstraint {
+            dimension: "key".into(),
+            matcher: ScopeMatch::Exact(key.into()),
+        }],
+    };
+    let asked = |capability: &CanonicalSymbolId, key: &str| {
+        let mut request = request();
+        request.capability = capability.clone();
+        request.requested_scope = vec![("key".into(), key.into())];
+        request
+    };
+    let environment = environment_read();
+    assert_eq!(
+        super::host_capability(&environment),
+        Some(incan_lang::lang::stdlib::HostCapability::EnvironmentRead)
+    );
+    let granted = StaticAuthority::with_grants(
+        AuthorityMode::Governed,
+        [keyed(&environment, "PATH")].into_iter().collect(),
+    );
+    assert!(granted.permits(&asked(&environment, "PATH"), &limits));
+    assert_eq!(granted.permits(&asked(&environment, "Path"), &limits), cfg!(windows));
+    assert!(!granted.permits(&asked(&environment, "PATHS"), &limits));
+    let other = request().capability;
+    let exact = StaticAuthority::with_grants(AuthorityMode::Governed, [keyed(&other, "PATH")].into_iter().collect());
+    assert!(!exact.permits(&asked(&other, "Path"), &limits));
+}
+
+/// A ceiling and a grant that name one variable in two spellings meet on Windows, where they are one variable, and
+/// not on Unix.
+#[test]
+fn an_environment_key_ceiling_meets_its_grant_as_the_host_names_it() {
+    let environment = environment_read();
+    let keyed = |key: &str| ScopedGrant {
+        capability: environment.clone(),
+        scope: vec![ScopeConstraint {
+            dimension: "key".into(),
+            matcher: ScopeMatch::Exact(key.into()),
+        }],
+    };
+    let requested: super::AuthorityGrantSet = [keyed("Path")].into_iter().collect();
+    let ceiling: super::AuthorityGrantSet = [keyed("PATH")].into_iter().collect();
+    let met: Vec<ScopedGrant> = requested.intersect(Some(&ceiling)).collect();
+    assert_eq!(met.len(), usize::from(cfg!(windows)));
+}
