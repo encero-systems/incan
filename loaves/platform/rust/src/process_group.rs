@@ -28,8 +28,8 @@ pub fn without_window(command: &mut Command) -> &mut Command {
 
 /// The child [`ProcessGroup::spawn`] started and every process that child has started since.
 ///
-/// Dropping the group ends nothing. On Unix a process leaves the group by starting its own; on Windows none leaves the
-/// job.
+/// Dropping the group ends nothing, and the group outlives a starter that is ended, unless `end_with_owner`, which only
+/// Windows has, was called. On Unix a process leaves the group by starting its own; on Windows none leaves the job.
 #[derive(Debug)]
 pub struct ProcessGroup {
     /// The process group, named by its leader's process id.
@@ -75,6 +75,17 @@ impl ProcessGroup {
             let (child, job) = crate::windows_host::spawn_in_job(command, window)?;
             Ok((child, Self { job }))
         }
+    }
+
+    /// From now on, end every process of the group when this value is dropped, or when this process ends, however it
+    /// ends. Without it a child outlives an owner that is ended from outside, and one with a hidden console also
+    /// outlives the interrupt that ends its owner.
+    ///
+    /// Such an end leaves the status 0, which [`ended_by_kill`] does not recognize: an owner that still waits for the
+    /// child calls [`ProcessGroup::kill`]. Only Windows can do this; Unix has no group that ends with its starter.
+    #[cfg(windows)]
+    pub fn end_with_owner(&self) -> io::Result<()> {
+        self.job.end_with_its_handle()
     }
 
     /// End every process of the group at once. A group whose processes have all ended is not an error.
