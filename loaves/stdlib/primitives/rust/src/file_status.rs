@@ -67,6 +67,12 @@ impl FileStatus {
         host::of_path(path, follow)
     }
 
+    /// The status the `stat` fields of `info` give, for a caller that needs other fields of the same observation.
+    #[cfg(unix)]
+    pub(crate) fn of_metadata(info: &std::fs::Metadata) -> Self {
+        host::project(info)
+    }
+
     /// Whether two observations name the same file: the same volume and the same whole file id.
     pub fn same_file(&self, other: &Self) -> bool {
         self.volume == other.volume && self.file_id == other.file_id && self.file_id_high == other.file_id_high
@@ -102,7 +108,7 @@ mod host {
     }
 
     /// The status the `stat` fields of `info` give.
-    fn project(info: &Metadata) -> FileStatus {
+    pub(super) fn project(info: &Metadata) -> FileStatus {
         FileStatus {
             volume: info.dev().cast_signed(),
             file_id: info.ino().cast_signed(),

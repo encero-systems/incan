@@ -3,6 +3,7 @@
 from engine_messages import Hello, Welcome
 from engine_wire import DATA_CREDITS, MAX_PAYLOAD, Refusal, RefusalKind, zero_id
 from std.fs import Path
+from pub::incan_platform.ipc import Owner
 from retained_readings import installed_digest
 from unit_freshness import fingerprint
 
@@ -16,7 +17,8 @@ pub model Identity:
     pub profile: str
     pub service_generation: str
     pub compiler_generation: str
-    pub uid: u32
+    # The owner of the store directory: the only user whose connection the engine and its clients admit.
+    pub owner: Owner
 
     pub def hello(self) -> Hello:
         """Offer the exact engine identity and fixed v1 transport limits."""
@@ -25,7 +27,7 @@ pub model Identity:
             profile=self.profile,
             service_generation=self.service_generation,
             compiler_generation=self.compiler_generation,
-            peer_uid=self.uid,
+            peer_owner=self.owner,
             credits=DATA_CREDITS,
             payload_limit=MAX_PAYLOAD,
         )
@@ -53,10 +55,13 @@ pub class ServiceState:
     pub stopping: bool = false
     pub last_active: int = 0
 
-    pub def negotiate(self, hello: Hello, peer_uid: u32) -> Result[Welcome, Refusal]:
-        """Check OS identity and all full protocol/profile/generation/store identities before work."""
+    pub def negotiate(self, hello: Hello, peer: Owner) -> Result[Welcome, Refusal]:
+        """
+        Check OS identity and all full protocol/profile/generation/store identities before work. The OS-reported owner
+        of the peer and the owner its Hello names must both be the store's owner.
+        """
         expected = self.identity
-        if peer_uid != expected.uid or hello.peer_uid != peer_uid:
+        if peer != expected.owner or hello.peer_owner != peer:
             return Err(Refusal(kind=RefusalKind.Identity, detail="engine peer user mismatch"))
         if hello.store_id != expected.store_id:
             return Err(Refusal(kind=RefusalKind.Identity, detail="engine store mismatch"))
@@ -74,7 +79,7 @@ pub class ServiceState:
                 profile=expected.profile,
                 service_generation=expected.service_generation,
                 compiler_generation=expected.compiler_generation,
-                peer_uid=expected.uid,
+                peer_owner=expected.owner,
                 credits=DATA_CREDITS,
                 payload_limit=MAX_PAYLOAD,
             ),

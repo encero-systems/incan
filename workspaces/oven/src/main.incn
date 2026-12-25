@@ -47,7 +47,7 @@ from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import installed_libraries, load_toolchain, readmit_relinked_installation, rust_compiler
-from home_paths import created_generation_line, release_directory
+from home_paths import created_generation_line, release_directory, require_own_folders
 from target_selection import (
     TargetRequest, compile_only, require_target_support, run_for_target, supported_targets, target_request,
 )
@@ -204,6 +204,12 @@ def targeted_run(request: TargetRequest) -> Result[i32, str]:
 
 def dispatch(command: str, rest: list[str]) -> None:
     """Execute one command, preserving syntax status two separately from runtime failures."""
+    # A home and a bakery are used by the user who owns them. Every command but the version report refuses one of
+    # another user before it reads or starts anything; engines, workers and direct runs alike start only here.
+    if not (command in ["--version", "version"] and len(rest) == 0):
+        match require_own_folders():
+            Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            Ok(_) => pass
     if command == "build" and SOURCE_OPTION in rest:
         describe_build_sources(rest)
         return

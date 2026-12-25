@@ -201,14 +201,40 @@ pub def worker_home(command: str) -> Option[str]:
 
 
 def worker_arguments(command: str) -> Option[str]:
-    """Read the worker directory and optional snapshot authority following the readiness socket."""
+    """
+    Read the worker directory and optional snapshot authority, which follow the worker's socket, its generation and
+    its readiness socket.
+
+    The two sockets are residents of one directory and their names have one length, so the readiness socket is the
+    text of the socket's length, in the socket's directory, that follows the generation. A path may hold spaces: every
+    space is tried as the end of the socket and the first reading that fits is taken.
+    """
     role = command.split(COMPILER_ROLE)
     if len(role) != 2:
         return None
-    ready = role[1].split(".ready ")
-    if len(ready) > 1 and absolute_text(ready[1]):
-        return Some(".ready ".join(ready[1:]))
+    words = role[1].split(" ")
+    for end in range(1, len(words) - 2):
+        socket = " ".join(words[:end])
+        # The generation is one word; the readiness socket starts after it.
+        rest = " ".join(words[end + 1:])
+        width = len(socket)
+        if len(rest) > width + 1 and rest[width] == " " and same_directory(socket, rest[:width]):
+            arguments = rest[width + 1:]
+            if absolute_text(arguments):
+                return Some(arguments)
     return None
+
+
+def same_directory(left: str, right: str) -> bool:
+    """Whether two different paths name entries of one directory, by their text."""
+    if left == right:
+        return false
+    for separator in separators():
+        mine = left.split(separator)
+        theirs = right.split(separator)
+        if len(mine) > 1 and mine[:-1] == theirs[:-1]:
+            return true
+    return false
 
 
 def separators() -> list[str]:

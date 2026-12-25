@@ -36,6 +36,14 @@ const SHORT_PATH: usize = 248;
 const REFUSED_WRITES: u32 = 0x2 | 0x4 | 0x40 | 0x100;
 /// The group of administrators (`DOMAIN_ALIAS_RID_ADMINS`).
 const ADMINISTRATORS: &str = "S-1-5-32-544";
+/// `READ_CONTROL`: the right to read an object's security.
+const READ_CONTROL: u32 = 0x2_0000;
+/// `FILE_READ_ATTRIBUTES`.
+const READ_ATTRIBUTES: u32 = 0x80;
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link or a socket file itself.
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_FLAG_BACKUP_SEMANTICS`: a folder can be opened as well.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// The one version of the security text format.
 const TEXT_REVISION: u32 = 1;
 
@@ -49,6 +57,8 @@ struct CreationSecurity {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Create the file `name` with the given owner and access list and open it; the value of an invalid handle on
+    /// failure.
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -58,7 +68,11 @@ unsafe extern "system" {
         flags: u32,
         template: RawHandle,
     ) -> RawHandle;
+    /// Create the folder `name` with the given owner and access list; 0 on failure, also where the name is in use.
+    fn CreateDirectoryW(name: *const u16, security: *const CreationSecurity) -> i32;
+    /// A constant that stands for this process and needs no closing.
     fn GetCurrentProcess() -> RawHandle;
+    /// Free memory that one of the calls here returned.
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
 
@@ -66,9 +80,14 @@ unsafe extern "system" {
 unsafe extern "system" {
     /// Set the parts of `descriptor` that `parts` names on one file or folder, exactly as given, and nothing below it.
     fn SetFileSecurityW(name: *const u16, parts: u32, descriptor: *const c_void) -> i32;
+    /// Open the token of a process, which names its account; 0 on failure.
     fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
+    /// Write the user or the owner of new files that a token names into `buffer`; 0 on failure, with the size `needed`.
     fn GetTokenInformation(token: RawHandle, class: u32, buffer: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    /// Write an account's identifier as new text, such as `S-1-5-18`; 0 on failure.
     fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
+    /// Read the owner or the access list of the file or folder `name` into a new descriptor; an error code, 0 on
+    /// success.
     fn GetNamedSecurityInfoW(
         name: *const u16,
         kind: u32,
@@ -79,6 +98,7 @@ unsafe extern "system" {
         audit: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    /// Read the owner and the access list of an open file into a new descriptor; an error code, 0 on success.
     fn GetSecurityInfo(
         object: RawHandle,
         kind: u32,
@@ -89,6 +109,7 @@ unsafe extern "system" {
         audit: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    /// Set the owner or the access list of `name` and pass a list on to what is below it; an error code, 0 on success.
     fn SetNamedSecurityInfoW(
         name: *const u16,
         kind: u32,
@@ -98,6 +119,7 @@ unsafe extern "system" {
         access: *const c_void,
         audit: *const c_void,
     ) -> u32;
+    /// Write the parts of a descriptor that `parts` names as new text; 0 on failure.
     fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
         descriptor: *const c_void,
         revision: u32,
@@ -105,13 +127,16 @@ unsafe extern "system" {
         text: *mut *mut u16,
         length: *mut u32,
     ) -> i32;
+    /// Make a new descriptor from its text; 0 on failure.
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         text: *const u16,
         revision: u32,
         descriptor: *mut *mut c_void,
         size: *mut u32,
     ) -> i32;
+    /// Point `owner` at the owner inside a descriptor; 0 on failure.
     fn GetSecurityDescriptorOwner(descriptor: *const c_void, owner: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    /// Point `access` at the access list inside a descriptor and say whether it has one; 0 on failure.
     fn GetSecurityDescriptorDacl(
         descriptor: *const c_void,
         present: *mut i32,
@@ -290,6 +315,40 @@ pub(super) fn path_owner(path: &str) -> io::Result<String> {
     identifier(owner_in(&descriptor)?)
 }
 
+/// The entry's status and owner, both read from one handle of the entry itself: a reparse point such as a link or a
+/// socket file is opened, never followed.
+pub(super) fn entry_status(path: &str) -> io::Result<super::EntryStatus> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let entry = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | READ_ATTRIBUTES)
+        .share_mode(SHARED)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path)?;
+    let status = crate::file_status::FileStatus::of_file(&entry)?;
+    let owner = identifier(owner_in(&owner_security(&entry)?)?)?;
+    Ok(super::EntryStatus { status, owner })
+}
+
+/// The owner part of an open entry's security. The handle needs `READ_CONTROL` only.
+fn owner_security(file: &File) -> io::Result<Allocated> {
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the handle is open, the unused outputs may be null, and the descriptor is one writable pointer.
+    check_code(unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            FILE_OBJECT,
+            OWNER,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    })?;
+    Ok(Allocated(descriptor))
+}
+
 /// Make this process's user the owner and the only account with access. A path that another account owns is refused;
 /// one that this process created while elevated belongs to its group and is taken over.
 ///
@@ -395,6 +454,37 @@ pub(super) fn create_private(path: &str) -> io::Result<File> {
     }
     // SAFETY: the call returned a new handle that nothing else owns.
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+}
+
+/// Create the folder at `path`, of which this process's user is the owner and the only account with access from its
+/// first moment, also when the process runs elevated. What is created in it is as private.
+///
+/// A name that holds anything already, a link among it, is refused and left as it is. On a file system that keeps no
+/// such rights the folder is removed again and the call fails.
+pub fn create_private_folder(path: &str) -> io::Result<()> {
+    // SAFETY: the call returns a constant that stands for this process.
+    let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
+    let descriptor = private_security(&user, true)?;
+    let security = CreationSecurity {
+        size: u32::try_from(size_of::<CreationSecurity>()).map_err(io::Error::other)?,
+        descriptor: descriptor.0,
+        inherit: 0,
+    };
+    let name = wide_path(path)?;
+    // SAFETY: the name is zero-ended, and the security and its descriptor live for the call.
+    check(unsafe { CreateDirectoryW(name.as_ptr(), &raw const security) })?;
+    match only_owner_reaches(path) {
+        Ok(true) => Ok(()),
+        kept => {
+            std::fs::remove_dir(path)?;
+            Err(kept.err().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("the file system does not keep {path} private"),
+                )
+            }))
+        }
+    }
 }
 
 /// The security of an open file.
@@ -608,6 +698,43 @@ mod tests {
         assert_ne!(super::access_list(&inner)?, own);
         restrict_to_owner(&inner)?;
         assert_eq!(super::access_list(&inner)?, own);
+        Ok(())
+    }
+
+    /// A folder is private from its creation, with the list that restricting it would give and in a folder that others
+    /// reach, and never takes the place of what has the name.
+    #[test]
+    fn a_folder_is_created_private_and_replaces_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let shared = root.path().join("shared é").join("a".repeat(130)).join("b".repeat(130));
+        std::fs::create_dir_all(&shared)?;
+        let first = root.path().join("shared é");
+        let granted = std::process::Command::new("icacls")
+            .arg(&first)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()?;
+        assert!(granted.status.success());
+        for parent in [&first, &shared] {
+            let folder = parent.join("private");
+            let name = folder.to_str().ok_or("not Unicode")?;
+            super::create_private_folder(name)?;
+            assert_eq!(super::path_owner(name)?, user()?);
+            let list = super::access_list(name)?;
+            assert_eq!(list, format!("D:P(A;OICI;FA;;;{})", user()?));
+            restrict_to_owner(name)?;
+            assert_eq!(super::access_list(name)?, list);
+            std::fs::write(folder.join("file"), "x")?;
+            assert!(super::only_owner_reaches(
+                folder.join("file").to_str().ok_or("not Unicode")?
+            )?);
+        }
+        let taken = first.to_str().ok_or("not Unicode")?;
+        let before = super::access_list(taken)?;
+        let refused = super::create_private_folder(taken)
+            .err()
+            .ok_or("a folder was replaced")?;
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(super::access_list(taken)?, before);
         Ok(())
     }
 

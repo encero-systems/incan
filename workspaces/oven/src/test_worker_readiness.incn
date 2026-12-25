@@ -1,0 +1,16 @@
+"""A starter answers a compiler worker's checked readiness announcement with the bytes the worker waits for."""
+
+from pub::incan_platform.ipc import Connection, LocalStream
+from pub::incan_worker_host.protocol import read_ready_acknowledgment
+from compiler_worker import acknowledge_ready
+
+
+pub def test_a_starter_answers_readiness_with_the_acknowledgment_the_worker_takes() -> Result[None, str]:
+    """The answer `await_ready` sends after checking an announcement is exactly what the worker host accepts."""
+    starter_side, worker_side = LocalStream.pair().map_err((error) => str(error))?
+    starter = Connection.from_stream(starter_side)?
+    mut worker = Connection.from_stream(worker_side)?
+    worker.wait_at_most(5)
+    acknowledge_ready(starter)?
+    read_ready_acknowledgment(worker.receive()?)?
+    return Ok(None)

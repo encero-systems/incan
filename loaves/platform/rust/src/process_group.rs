@@ -445,6 +445,7 @@ mod tests {
     fn reports_its_console() -> Result<(), Box<dyn std::error::Error>> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            /// The window of this process's console; null when it has none.
             fn GetConsoleWindow() -> *mut std::ffi::c_void;
         }
         let starter: u32 = std::env::var("INCAN_CONSOLE_TEST")?.parse()?;
@@ -464,6 +465,7 @@ mod tests {
     fn console_processes() -> Result<Vec<u32>, std::num::TryFromIntError> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            /// Write the processes that use this process's console and return how many there are; 0 without a console.
             fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
         }
         let mut processes = vec![0; 256];

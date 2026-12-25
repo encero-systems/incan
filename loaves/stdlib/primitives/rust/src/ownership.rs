@@ -7,17 +7,35 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+use crate::file_status::FileStatus;
+
 #[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
 use windows as host;
 #[cfg(windows)]
-pub use windows::process_owner;
+pub use windows::{create_private_folder, process_owner};
 
 /// The owner of the file or folder at `path`, following a link.
 pub fn path_owner(path: &str) -> io::Result<String> {
     host::path_owner(path)
+}
+
+/// What the entry at `path` is and who owns it, both from one observation of the entry itself.
+#[derive(Clone, Debug)]
+pub struct EntryStatus {
+    /// The entry's identity and kind. A link is observed as a link, never through to its target.
+    pub status: FileStatus,
+    /// The entry's owner, read as [`path_owner`] reads one.
+    pub owner: String,
+}
+
+/// Observe the entry at `path` without following a link: its status and its owner come from the same observation, so
+/// a link put in its place is seen as a link and its target's owner is never read. Unix reads one `lstat`; Windows
+/// opens the entry itself and reads both from that handle.
+pub fn entry_status(path: &str) -> io::Result<EntryStatus> {
+    host::entry_status(path)
 }
 
 /// Let only the owner reach the file, folder or socket at `path`; what is created in a folder afterwards is as private.
@@ -100,6 +118,15 @@ mod host {
     /// The user id that owns the path.
     pub(super) fn path_owner(path: &str) -> io::Result<String> {
         Ok(std::fs::metadata(path)?.uid().to_string())
+    }
+
+    /// The entry's status and owner from one `lstat`.
+    pub(super) fn entry_status(path: &str) -> io::Result<super::EntryStatus> {
+        let info = std::fs::symlink_metadata(path)?;
+        Ok(super::EntryStatus {
+            status: super::FileStatus::of_metadata(&info),
+            owner: info.uid().to_string(),
+        })
     }
 
     /// Give a folder mode 0700 and anything else 0600.

@@ -6,7 +6,7 @@ from rust::std::ops import Deref
 from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from bakery import bind_library_fact, claim, fact_file, find, seal, staging
@@ -194,7 +194,7 @@ def prepare_rust_records(
             ]
     mut context = unit.rust_facts_context.clone()
     if transient:
-        context = hexlify(session_id()?)
+        context = hexlify(fresh_identity()?)
     elif context == "":
         context = rust_record_context(unit, toolchain)?
     native_options = rust_target_arguments()?
