@@ -56,8 +56,8 @@ pub fn require_own_folder(folder: &str, role: &str) -> Result<String, String> {
 /// A folder whose last component is a link is judged at its target, as a home linked onto another volume is an
 /// ordinary setup, and a refusal names the target. A link whose target is missing is refused: nothing creates a
 /// folder through it. A home, bakery or store that anyone but its owner may change is refused, as ssh refuses such a
-/// folder of its own; on Windows one the Administrators group owns is taken over where the rules of
-/// `take_over_from_administrators` allow, and a drive's root is refused. A missing folder is judged by the folders
+/// folder of its own; on Windows one the Administrators group owns passes unchanged where
+/// `left_by_administrators` allows it, and a drive's root is refused. A missing folder is judged by the folders
 /// that would hold it.
 pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<String, String> {
     let named = judged_name(folder);
@@ -73,6 +73,10 @@ pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<String, Str
         }
         Err(error) => return Err(format!("cannot resolve {folder}: {error}")),
     };
+    #[cfg(windows)]
+    if left_by_administrators(folder, role, running, ADMINISTRATORS, Administrators::Accept) {
+        return folder_identity(folder);
+    }
     let identity = judged_folder(&resolved, &named, role, running)?;
     if let Some(holder) = resolved.parent() {
         trusted_holders(holder, &named, role, running)?;
@@ -130,33 +134,106 @@ fn judged_folder(resolved: &Path, named: &str, role: &str, running: &str) -> Res
     if guarded && resolved.parent().is_none() {
         return Err(drive_root(named, role));
     }
-    owned_by(&found.owner, &path, named, role, running)?;
+    owned_by(&found.owner, named, role, running)?;
     if guarded {
         only_owner_changes(&path, named, role)?;
     }
     Ok(identity(&found.status))
 }
 
-/// Refuse a folder whose owner `owner` is not `running`. On Windows a home, bakery or store the Administrators group
-/// owns is taken over first, where the folders that hold it pass and `take_over_from_administrators` allows it; when
-/// either does not, the refusal stays and nothing was changed.
-fn owned_by(owner: &str, path: &str, named: &str, role: &str, running: &str) -> Result<(), String> {
+/// Refuse a folder whose owner `owner` is not `running`.
+fn owned_by(owner: &str, named: &str, role: &str, running: &str) -> Result<(), String> {
     if owner == running {
         return Ok(());
     }
-    #[cfg(windows)]
-    if owner == ADMINISTRATORS
-        && matches!(role, "home" | "bakery" | "store")
-        && Path::new(path)
-            .parent()
-            .is_none_or(|holder| trusted_holders(holder, named, role, running).is_ok())
-        && incan_std_primitives::ownership::take_over_from_administrators(path).unwrap_or(false)
-    {
-        return Ok(());
-    }
-    #[cfg(not(windows))]
-    let _ = path;
     Err(foreign_folder(named, role, owner, running))
+}
+
+/// What a command does with a home, bakery or store that the Administrators group owns.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Administrators {
+    /// A command that only reads uses the folder as it is.
+    Accept,
+    /// A command that writes makes this process's user its owner first.
+    TakeOver,
+}
+
+/// Whether the home, bakery or store `folder`, which `administrators` owns, is one that an elevated command of this
+/// user left behind, and so may be used; with [`Administrators::TakeOver`] it then belongs to this process's user. The
+/// one place that decides it:
+///
+/// 1. the folders that hold it pass [`trusted_holders`];
+/// 2. it is empty, or [`made_by_oven`] knows its contents;
+/// 3. the conditions of `take_over_from` hold, among them that nobody else may change it and that no part of `folder`,
+///    as it is written, is a link or a drive that stands for a folder.
+///
+/// Whatever fails or cannot be read is a no, and the ordinary refusal with its remedy follows. `administrators` is the
+/// group's account; a test names the owner its folder has.
+#[cfg(windows)]
+fn left_by_administrators(folder: &str, role: &str, running: &str, administrators: &str, then: Administrators) -> bool {
+    use incan_std_primitives::ownership::{take_over_from, would_take_over_from};
+
+    let path = Path::new(folder);
+    if !matches!(role, "home" | "bakery" | "store") || crate::path_owner(folder).ok().as_deref() != Some(administrators)
+    {
+        return false;
+    }
+    let holders = std::fs::canonicalize(path).is_ok_and(|resolved| {
+        plain(resolved)
+            .parent()
+            .is_some_and(|holder| trusted_holders(holder, folder, role, running).is_ok())
+    });
+    holders
+        && made_by_oven(path, role).unwrap_or(false)
+        && match then {
+            Administrators::Accept => would_take_over_from(folder, administrators),
+            Administrators::TakeOver => take_over_from(folder, administrators),
+        }
+        .unwrap_or(false)
+}
+
+/// Whether `folder` is empty, as Oven creates a home, a bakery and a store, or holds the entry that marks one:
+///
+/// - a store, and a bakery whose store is the bakery itself: the file `FORMAT` that its first commit places;
+/// - a bakery with stores of later generations: a folder `g<number>` that holds that file;
+/// - a home: its default bakery, or the file `HOME`.
+#[cfg(windows)]
+fn made_by_oven(folder: &Path, role: &str) -> io::Result<bool> {
+    let marked = |folder: &Path| starts_with(&folder.join("FORMAT"), b"incan.segment-store/");
+    let bakery = |folder: &Path| -> io::Result<bool> {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let generation = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix('g'))
+                .is_some_and(|number| !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()));
+            if generation && entry.file_type()?.is_dir() && marked(&entry.path()) {
+                return Ok(true);
+            }
+        }
+        Ok(marked(folder))
+    };
+    if std::fs::read_dir(folder)?.next().is_none() {
+        return Ok(true);
+    }
+    match role {
+        "store" => Ok(marked(folder)),
+        "bakery" => bakery(folder),
+        _ => Ok(starts_with(&folder.join("HOME"), b"incan.home/") || bakery(&folder.join("bakery")).unwrap_or(false)),
+    }
+}
+
+/// Whether `file` is a regular file, not a link, whose contents start with `start`.
+#[cfg(windows)]
+fn starts_with(file: &Path, start: &[u8]) -> bool {
+    use std::io::Read;
+
+    let mut found = vec![0; start.len()];
+    std::fs::symlink_metadata(file).is_ok_and(|found| found.is_file())
+        && std::fs::File::open(file).is_ok_and(|mut file| file.read_exact(&mut found).is_ok())
+        && found == start
 }
 
 /// Refuse the folder at `path`, named `named`, when anyone but its owner may change it.
@@ -245,7 +322,8 @@ pub fn make_own_folder(folder: &str, role: &str) -> Result<String, String> {
 ///
 /// 1. The deepest part of `folder` that exists is found and resolved first: a link there leads where it leads, as
 ///    `/tmp` does on macOS and a home linked onto another volume does, and a link whose target is missing fails.
-///    Nothing that exists is taken over or changed.
+///    Nothing that exists is changed, except that on Windows a `folder` the Administrators group owns becomes this
+///    user's where `left_by_administrators` allows it.
 /// 2. That part and every folder above it must hold the new folder safely, as for [`own_folder`], before anything is
 ///    created: a process running as root creates nothing below a folder another user owns.
 /// 3. The missing levels are created below that resolved place, one at a time, each private from its creation: mode
@@ -258,6 +336,8 @@ pub fn make_own_folder(folder: &str, role: &str) -> Result<String, String> {
 pub fn make_folder_as(folder: &str, role: &str, running: &str) -> Result<String, String> {
     let (present, missing) = deepest_existing(folder)?;
     if missing.is_empty() {
+        #[cfg(windows)]
+        left_by_administrators(folder, role, running, ADMINISTRATORS, Administrators::TakeOver);
         return own_folder(folder, role, running);
     }
     trusted_holders(&present, folder, role, running)?;
@@ -366,7 +446,7 @@ fn created_level(name: &str, role: &str, running: &str) -> Result<String, String
              command again"
         ));
     }
-    owned_by(&found.owner, name, name, role, running)?;
+    owned_by(&found.owner, name, role, running)?;
     only_owner_changes(name, name, role)?;
     Ok(identity(&found.status))
 }
@@ -874,6 +954,85 @@ mod tests {
                 .ok_or("a folder everyone may change passed")?;
             assert!(refused.contains("can be changed by the accounts S-1-1-0"), "{refused}");
             assert!(refused.contains("run `icacls "), "{refused}");
+            Ok(())
+        })
+    }
+
+    /// On Windows a home, bakery or store that the Administrators group owns is used, and by a writing command taken
+    /// over, only where it is empty or holds what Oven puts there, and only by its own path. A reading command
+    /// changes nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_of_the_administrators_is_used_only_where_it_is_ovens() -> TestResult {
+        use super::Administrators::{Accept, TakeOver};
+
+        in_fresh("administrators", |root, _| {
+            let running = own_owner()?;
+            // The owner of the test's folders stands in for the group.
+            let left = |path: &Path, role: &str, then| -> Result<bool, Box<dyn std::error::Error>> {
+                Ok(super::left_by_administrators(
+                    text(path)?,
+                    role,
+                    &running,
+                    &running,
+                    then,
+                ))
+            };
+            let changed = |path: &Path| -> std::io::Result<(i64, i64)> {
+                let status = incan_std_primitives::file_status::FileStatus::of_path(path, false)?;
+                Ok((status.changed_seconds, status.changed_nanos))
+            };
+            let made = |name: &str, entries: &[(&str, &str)]| -> Result<PathBuf, Box<dyn std::error::Error>> {
+                let folder = root.join(name);
+                std::fs::create_dir(&folder)?;
+                for (entry, contents) in entries {
+                    let path = folder.join(entry);
+                    std::fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+                    std::fs::write(path, contents)?;
+                }
+                Ok(folder)
+            };
+            let store = "incan.segment-store/4\n";
+            for (name, entries, roles) in [
+                ("empty", &[][..], &["home", "bakery", "store"][..]),
+                ("app", &[("app.exe", "MZ"), ("bin/incan.exe", "MZ")], &[]),
+                ("format", &[("FORMAT", "another program's")], &[]),
+                ("store", &[("FORMAT", store), ("CURRENT", "1")], &["bakery", "store"]),
+                ("generations", &[("g7/FORMAT", store)], &["bakery"]),
+                ("other-g", &[("gx/FORMAT", store)], &[]),
+                ("home", &[("bakery/FORMAT", store)], &["home"]),
+                ("marked", &[("HOME", "incan.home/1\n")], &["home"]),
+            ] {
+                let folder = made(name, entries)?;
+                for role in ["home", "bakery", "store", "folder"] {
+                    let before = changed(&folder)?;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    assert_eq!(left(&folder, role, Accept)?, roles.contains(&role), "{name} as {role}");
+                    assert_eq!(changed(&folder)?, before, "{name}: reading changed the folder");
+                    assert_eq!(
+                        left(&folder, role, TakeOver)?,
+                        roles.contains(&role),
+                        "{name} as {role}"
+                    );
+                    assert_eq!(changed(&folder)? != before, roles.contains(&role), "{name} as {role}");
+                }
+            }
+            // The same home through a junction, as its last part and before it.
+            let link = root.join("link");
+            link_folder(root, &link)?;
+            assert!(!left(&link.join("home"), "home", TakeOver)?);
+            remove_link(&link)?;
+            link_folder(&root.join("home"), &link)?;
+            assert!(!left(&link, "home", TakeOver)? && !left(&link, "home", Accept)?);
+            remove_link(&link)?;
+            // Another account may not own a folder that holds it.
+            assert!(!super::left_by_administrators(
+                text(&root.join("home"))?,
+                "home",
+                "someone-else",
+                &running,
+                TakeOver
+            ));
             Ok(())
         })
     }

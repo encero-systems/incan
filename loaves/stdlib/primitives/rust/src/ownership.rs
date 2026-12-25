@@ -16,7 +16,7 @@ mod windows;
 use windows as host;
 #[cfg(windows)]
 pub use windows::{
-    create_private_folder, entry_and_place, private_command, process_owner, take_over_from_administrators,
+    create_private_folder, entry_and_place, private_command, process_owner, take_over_from, would_take_over_from,
 };
 
 /// The owner of the file or folder at `path`, following a link.

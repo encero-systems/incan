@@ -23,7 +23,7 @@ mod takeover;
 
 pub use changers::private_command;
 pub(super) use changers::{others_who_may_change, others_who_may_replace};
-pub use takeover::take_over_from_administrators;
+pub use takeover::{take_over_from, would_take_over_from};
 
 /// `OWNER_SECURITY_INFORMATION`.
 const OWNER: u32 = 0x1;
