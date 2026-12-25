@@ -255,8 +255,14 @@ mod spelling_tests {
         let module = resolved_source(&tests.join("../tests/test_a.incn"))?;
         assert_eq!(module, root.join("tests").join("test_a.incn"));
         assert_eq!(resolved_source(&tests.canonicalize()?.join("test_a.incn"))?, module);
-        let below = crate::test_batch::project_path(&module, project.path());
-        assert_eq!(below, std::path::Path::new("tests").join("test_a.incn"));
+        assert_eq!(
+            crate::test_batch::reported_name(&module, project.path()),
+            "tests/test_a.incn"
+        );
+        let beside = crate::test_batch::reported_name(&module, &tests.join("absent"));
+        assert_eq!(beside, incan_loaf_names::portable(&module));
+        #[cfg(windows)]
+        assert!(!beside.contains('\\'));
         for conftest in fixture_directories(&module).map(fixture_source) {
             assert_eq!(resolved_source(&conftest)?, conftest);
         }
