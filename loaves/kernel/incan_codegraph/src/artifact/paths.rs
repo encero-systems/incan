@@ -1,9 +1,11 @@
 //! Portable graph source anchors and export-local links; semantic identities are never reconstructed here.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 
+use incan_loaf_names::path_spelling::physical_spelling;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -86,9 +88,10 @@ fn stable_declaration(record: &CodegraphRecord) -> Result<Option<Vec<u8>>, Graph
 /// Relativize a source anchor lexically, including legitimate shared sources outside a Loaf's own directory, and
 /// spell it with `/` between components on every host. A source that shares no ancestor with the root, one on
 /// another Windows drive, has no relative form and is refused: a portable graph never stores the producer's
-/// absolute path.
+/// absolute path. The root has no verbatim prefix, so a Windows source loses its own before the two are compared.
 fn relative(root: &Path, path: &str) -> Result<String, GraphArtifactError> {
-    let source = Path::new(path);
+    let spelled = physical_spelling(path, MAIN_SEPARATOR).unwrap_or(Cow::Borrowed(path));
+    let source = Path::new(spelled.as_ref());
     if !source.is_absolute() {
         return Ok(incan_loaf_names::portable(source));
     }
@@ -127,11 +130,15 @@ fn relative(root: &Path, path: &str) -> Result<String, GraphArtifactError> {
 /// A stored source anchor rebased at `root` on a host whose separator is `separator`: the root's text, then each
 /// stored name, every one after `separator`. A stored `.` is the root itself. An empty root leaves the anchor
 /// relative: its names joined by `separator`, and `.` for the root. An absolute anchor, which a graph written before
-/// sources on another drive were refused can hold, keeps its own names.
+/// sources on another drive were refused can hold, keeps its own names, a network one with both its leading
+/// separators. A drive alone keeps the separator after its colon, without which Windows reads that drive's current
+/// folder.
 fn restored(root: &str, stored: &str, separator: char) -> String {
     let absolute = stored.starts_with('/') || stored.as_bytes().get(1) == Some(&b':');
     let mut names = stored.split('/');
-    let mut path = if absolute {
+    let mut path = if stored.starts_with("//") {
+        separator.to_string()
+    } else if absolute {
         names.next().unwrap_or_default().to_owned()
     } else {
         root.trim_end_matches(['/', separator]).to_owned()
@@ -143,7 +150,8 @@ fn restored(root: &str, stored: &str, separator: char) -> String {
         }
         path.push_str(name);
     }
-    if path.is_empty() {
+    let drive_alone = separator == '\\' && path.len() == 2 && path.ends_with(':');
+    if path.is_empty() || drive_alone {
         path.push(if relative { '.' } else { separator });
     }
     path
@@ -228,7 +236,7 @@ pub(super) fn portable(
 pub(super) fn restore(value: &mut Value, root: &Path) {
     let root = root.to_string_lossy();
     let Ok(()) = source_paths(value, &mut |path| {
-        Ok::<_, Infallible>(restored(&root, path, std::path::MAIN_SEPARATOR))
+        Ok::<_, Infallible>(restored(&root, path, MAIN_SEPARATOR))
     });
 }
 
@@ -251,6 +259,17 @@ mod tests {
         );
         assert_eq!(restored(r"C:\work\app", ".", '\\'), r"C:\work\app");
         assert_eq!(restored(r"C:\work\app", "D:/lib/x.incn", '\\'), r"D:\lib\x.incn");
+        assert_eq!(restored(r"C:\", ".", '\\'), r"C:\");
+        assert_eq!(restored(r"C:\", "src/a.incn", '\\'), r"C:\src\a.incn");
+        assert_eq!(restored(r"C:\work\app", "D:/", '\\'), r"D:\");
+        assert_eq!(
+            restored(r"\\server\share\app", "src/a.incn", '\\'),
+            r"\\server\share\app\src\a.incn"
+        );
+        assert_eq!(
+            restored(r"C:\work\app", "//server/share/x.incn", '\\'),
+            r"\\server\share\x.incn"
+        );
         assert_eq!(restored("/work/app", "src/a.incn", '/'), "/work/app/src/a.incn");
         assert_eq!(restored("/work/app", ".", '/'), "/work/app");
         assert_eq!(restored("/", "src/a.incn", '/'), "/src/a.incn");
@@ -261,12 +280,33 @@ mod tests {
     }
 
     /// A source that shares an ancestor with the root is stored relative to it; on Unix every absolute source does.
+    #[cfg(unix)]
     #[test]
     fn a_source_is_stored_relative_to_the_root() -> Result<(), GraphArtifactError> {
         let root = Path::new("/work/app");
         assert_eq!(relative(root, "/work/app/src/a.incn")?, "src/a.incn");
         assert_eq!(relative(root, "/work/shared/x.incn")?, "../shared/x.incn");
         assert_eq!(relative(root, "/work/app")?, ".");
+        Ok(())
+    }
+
+    /// A Windows source is stored relative to the root in every spelling of its drive, the verbatim one that a
+    /// resolved path has included.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_source_is_stored_relative_to_the_root() -> Result<(), GraphArtifactError> {
+        let root = Path::new(r"C:\work\app");
+        for source in [
+            r"C:\work\app\src\a.incn",
+            r"\\?\C:\work\app\src\a.incn",
+            r"c:\work\app\src\a.incn",
+        ] {
+            assert_eq!(relative(root, source)?, "src/a.incn", "{source}");
+        }
+        assert_eq!(relative(root, r"\\?\C:\work\shared\x.incn")?, "../shared/x.incn");
+        assert_eq!(relative(root, r"\\?\C:\work\app")?, ".");
+        let share = Path::new(r"\\server\share\app");
+        assert_eq!(relative(share, r"\\?\UNC\server\share\app\a.incn")?, "a.incn");
         Ok(())
     }
 
