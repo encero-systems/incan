@@ -480,8 +480,10 @@ impl Write for LocalStream {
 pub struct LocalListener(OwnedSocket);
 
 impl LocalListener {
-    /// Listen at a path that does not exist yet. The socket file takes its access rights from its folder.
+    /// Listen at a path that does not exist yet. The socket file takes its access rights from its folder. A name that
+    /// Windows would silently turn into another one is refused.
     pub fn bind(path: &str) -> io::Result<Self> {
+        incan_std_primitives::path_spelling::check_new_name(path.as_ref())?;
         let (address, size) = address(path)?;
         let socket = open()?;
         // SAFETY: the socket is open and the address is complete and lives for the call.

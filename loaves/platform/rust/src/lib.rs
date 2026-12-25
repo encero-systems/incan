@@ -40,7 +40,9 @@ pub use process_boundary::{
     descriptors_exhausted, dial_nonblocking, inherited_stream, is_socket, listener_descriptor, peer_pid, read_socket,
     short_endpoint_folder, spawn_unmasked, stream_as_stdio, stream_descriptor, wait_socket, write_socket,
 };
-pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name, without_window};
+pub use process_group::{
+    ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, signal_name, without_window,
+};
 pub use process_leases::{hold_lease, open_free_lease};
 pub use process_list::process_arguments;
 pub use process_table::{ProcessRecord, process_records, process_table_text};
