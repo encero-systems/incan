@@ -210,3 +210,35 @@ fn add(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes.len().to_le_bytes());
     digest.update(bytes);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Candidate;
+    use sha2::{Digest, Sha256};
+
+    /// A retained archive is copied to its output when its receipt has the requested key and both files have the
+    /// recorded digests. Another key places nothing, and changed bytes refuse and place nothing.
+    #[test]
+    fn a_retained_archive_is_placed_only_for_its_own_key_and_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let store = tempfile::tempdir()?;
+        let (key, archive) = (store.path().join("inputs"), store.path().join("libunit.rlib"));
+        std::fs::write(&key, "key")?;
+        std::fs::write(&archive, "archive")?;
+        let candidate = |archive_text: &str| Candidate {
+            key: key.clone(),
+            key_digest: hex::encode(Sha256::digest("key")),
+            archive: archive.clone(),
+            archive_digest: hex::encode(Sha256::digest(archive_text)),
+        };
+        let output = tempfile::tempdir()?;
+        let placed = output.path().join("libunit.rlib");
+        assert_eq!(candidate("archive").select(&placed, "other"), Ok(false));
+        assert!(candidate("changed").select(&placed, "key").is_err());
+        assert_eq!(std::fs::read_dir(output.path())?.count(), 0);
+        assert_eq!(candidate("archive").select(&placed, "key"), Ok(true));
+        assert_eq!(std::fs::read(&placed)?, b"archive");
+        assert_eq!(std::fs::read(&archive)?, b"archive");
+        assert_eq!(std::fs::read_dir(output.path())?.count(), 1);
+        Ok(())
+    }
+}
