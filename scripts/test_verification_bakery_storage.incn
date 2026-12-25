@@ -1,5 +1,6 @@
 """Verify terminal installed Bakery collection with a private Bakery and real Oven test units."""
 
+from host_programs import program_name
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -21,10 +22,10 @@ def test_gate_reclaims_completed_worker_payloads_and_keeps_shared_units() -> Res
     root = io_result(scratch.path().resolve())?
     home = root.joinpath("home")
     installed = Path(get_or("INCAN_HOME", ""))
-    oven = home.joinpath("bin/oven")
+    oven = home.joinpath(program_name("bin/oven"))
     make_directory(oven.parent())?
     io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
-    io_result(oven.symlink_to(installed.joinpath("bin/incan")))?
+    io_result(oven.symlink_to(installed.joinpath(program_name("bin/incan"))))?
     bakery = home.joinpath("bakery")
     residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
     residents.finish(check_collected_payloads(residents, root))?

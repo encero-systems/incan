@@ -1,5 +1,6 @@
 """The seed's tools come from the seed's commit alone."""
 
+from host_programs import program_name
 from rust::std::time import Instant
 from std.environ import get_or
 from std.fs import Path
@@ -70,7 +71,7 @@ def test_a_manifest_form_the_seed_cannot_read_stops_the_release_before_any_build
     sha = commit_sources(repository, "release")?
     run = fixture_run(paths, repository, sha, sha, Path(home))?
     # 1. The refusal names the project, the form and the rule.
-    match require_seed_manifest_forms(run, Path(home).joinpath("bin/oven")):
+    match require_seed_manifest_forms(run, Path(home).joinpath(program_name("bin/oven"))):
         Ok(_) => return Err("the seed's Oven read a manifest form it does not know")
         Err(message) =>
             assert "loaves/toolchain/incan-rustc-driver" in message, message
@@ -103,7 +104,7 @@ def test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_
     sha = commit_sources(repository, "release")?
     run = fixture_run(paths, repository, sha, sha, Path(home))?
     # 2. Every manifest reads, the standard Loaf's among them, and nothing was built.
-    require_seed_manifest_forms(run, Path(home).joinpath("bin/oven"))?
+    require_seed_manifest_forms(run, Path(home).joinpath(program_name("bin/oven")))?
     assert not paths.home.exists()
     assert not paths.lane.exists()
     return Ok(None)
@@ -165,8 +166,8 @@ def fixture_run(paths: ReleasePaths, repository: Path, qualified: str, seed: str
         options=options,
         paths=paths,
         seed_home=home,
-        seed_oven=home.joinpath("bin/incan"),
-        seed_lsp=paths.bundle.joinpath("incan-lsp"),
+        seed_oven=home.joinpath(program_name("bin/incan")),
+        seed_lsp=paths.bundle.joinpath(program_name("incan-lsp")),
         target=host_target()?,
         started=Instant.now(),
         trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,

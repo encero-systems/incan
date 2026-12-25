@@ -1,0 +1,54 @@
+"""Verify the host path text the release scripts read: absolute paths, placed manifest paths and places below a root."""
+
+from rust::std::env::consts import OS
+from rust::std::env import temp_dir
+from std.fs import Path
+from release_paths import folded_path, is_absolute_path, is_within, place_in, placed_path, relative_text
+
+
+def test_absolute_paths_follow_the_host() -> Result[None, str]:
+    """A rooted path is absolute and a relative one is placed below the folder of the document that names it."""
+    root = Path(str(temp_dir().display()))
+    assert is_absolute_path(root.0)
+    assert not is_absolute_path("toolchains/0.6")
+    assert not is_absolute_path("")
+    assert placed_path(root, root.joinpath("rust").0).0 == root.joinpath("rust").0
+    assert placed_path(root, "registry/closure.json").0 == root.joinpath("registry/closure.json").0
+    if OS == "windows":
+        assert is_absolute_path("C:\\Users\\incan")
+        assert is_absolute_path("C:/Users/incan")
+        assert is_absolute_path("\\\\?\\C:\\Users\\incan")
+        assert is_absolute_path("\\\\server\\share\\incan")
+        assert not is_absolute_path("C:incan")
+        assert placed_path(Path("C:\\home"), "D:\\rust").0 == "D:\\rust"
+    return Ok(None)
+
+
+def test_a_place_below_a_root_is_read_by_component() -> Result[None, str]:
+    """A place is joined with `/`, a sibling with a longer name is not below, and `..` steps out."""
+    assert place_in("/out/run/gate.log", "/out") == Some("run/gate.log")
+    assert place_in("/out", "/out") == Some("")
+    assert place_in("/output/gate.log", "/out") == None
+    assert place_in("/out/../etc/passwd", "/out") == None
+    assert place_in("/out//run/./gate.log", "/out/") == Some("run/gate.log")
+    assert is_within("/out/run", "/out")
+    assert not is_within("/outside", "/out")
+    assert relative_text("/repo/docs/page.md", "/repo") == "docs/page.md"
+    assert relative_text("/elsewhere/page.md", "/repo") == "/elsewhere/page.md"
+    assert relative_text("/repo", "/repo") == "/repo"
+    if OS == "windows":
+        assert place_in("C:\\out\\run\\gate.log", "C:\\out") == Some("run/gate.log")
+        assert place_in("C:/out/run/gate.log", "C:\\out") == Some("run/gate.log")
+        assert place_in("D:\\out\\gate.log", "C:\\out") == None
+    return Ok(None)
+
+
+def test_a_folded_path_drops_its_dot_components() -> Result[None, str]:
+    """`.` and `..` fold away against the base, and an absolute path replaces the base."""
+    root = Path(str(temp_dir().display()))
+    assert folded_path(root.joinpath("loaves/data").0, "../../stdlib/./core") == root.joinpath("stdlib/core").0
+    assert folded_path(root.0, root.joinpath("opt/../stdlib").0) == root.joinpath("stdlib").0
+    assert folded_path(root.0, "loaves") == root.joinpath("loaves").0
+    if OS == "windows":
+        assert folded_path("C:\\repo\\loaves", "..\\stdlib") == "C:\\repo\\stdlib"
+    return Ok(None)

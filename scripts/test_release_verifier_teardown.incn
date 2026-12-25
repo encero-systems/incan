@@ -4,6 +4,7 @@ A request a client had to submit again
 because its engine went away refuses the release too, and so does a request its engine ran again over a stale record.
 """
 
+from host_programs import program_name
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
@@ -28,7 +29,7 @@ def test_a_compiler_worker_that_outlives_the_owner_stop_is_named() -> Result[Non
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
     home = root.joinpath("verification home")
-    oven = home.joinpath("bin/incan")
+    oven = home.joinpath(program_name("bin/incan"))
     make_directory(oven.parent())?
     installed = Path(get_or("INCAN", get_or("INCAN_HOME", "") + "/bin/incan"))
     _ = io_result(installed.copy(oven, true, true))?
@@ -47,7 +48,7 @@ def test_a_compiler_worker_that_outlives_the_owner_stop_is_named() -> Result[Non
         Ok(_) => return Err("a verification with a stale-record retry passed the teardown")
         Err(message) => assert "again over a stale record" in message and "absent-input" in message, message
     io_result(retries.unlink())?
-    worker = home.joinpath("toolchains/0.0.0/bin/incan-rustc-driver-test")
+    worker = home.joinpath(program_name("toolchains/0.0.0/bin/incan-rustc-driver-test"))
     make_directory(worker.parent())?
     # A link, not a copy: macOS refuses to run a copied system program, and the command still names the home's file.
     io_result(worker.symlink_to(Path("/bin/sleep")))?
@@ -117,7 +118,8 @@ def test_a_finished_gate_leaves_the_engine_another_gate_uses() -> Result[None, s
     write(root.joinpath("before.incn"), "def main() -> None:\n    println(\"before gate settlement\")\n")?
     write(root.joinpath("after.incn"), "def main() -> None:\n    println(\"after gate settlement\")\n")?
     installation = Installation(
-        root=root, home=home, oven=oven, lsp=home.joinpath("bin/incan-lsp"), run=root, jobs=2, timeout_seconds=6,
+        root=root, home=home, oven=oven, lsp=home.joinpath(program_name("bin/incan-lsp")),
+        run=root, jobs=2, timeout_seconds=6,
     )
     return finish_installed_verifier(oven.0, exercise_gate_settlement(installation))
 
@@ -125,10 +127,10 @@ def test_a_finished_gate_leaves_the_engine_another_gate_uses() -> Result[None, s
 def private_launcher(home: Path) -> Result[Path, str]:
     """Borrow the installed toolchain files while keeping owner stops inside the fixture home."""
     installed = Path(get_or("INCAN_HOME", ""))
-    oven = home.joinpath("bin/incan")
+    oven = home.joinpath(program_name("bin/incan"))
     make_directory(oven.parent())?
     io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
-    return io_result(installed.joinpath("bin/incan").copy(oven, true, true))
+    return io_result(installed.joinpath(program_name("bin/incan")).copy(oven, true, true))
 
 
 def exercise_gate_settlement(installation: Installation) -> Result[None, str]:

@@ -5,6 +5,7 @@ it replaces.
 The stock entry builds this implementation together with its seed native support helper.
 """
 
+from host_programs import program_name
 from rust::std::fs import read_link
 from rust::std::process import Command, id
 from rust::std::string import String as RustString
@@ -55,6 +56,7 @@ from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
 )
 from relink_timing import record_step, relink_timing_lines, relink_timings
+from release_paths import place_in, placed_path
 
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
 const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
@@ -128,7 +130,7 @@ pub model Relink:
 
     pub def in_candidate(self, candidate: Path) -> Relink:
         """This relink building in the candidate home `candidate`, with every later step run by its own Oven."""
-        mut building = self.built_by(candidate.joinpath("bin/incan"))
+        mut building = self.built_by(candidate.joinpath(program_name("bin/incan")))
         building.toolchain_home = candidate
         building.private_home = true
         return building
@@ -238,7 +240,7 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
             tools = context.with_repo(seed_tool_source(relink, seed)?)
             tools.stdlib = tools.repo.joinpath("loaves/stdlib").0
     if relink.install and installs()?:
-        answer = ask_oven_sources(context, relink.toolchain_home.joinpath("bin/incan"))?
+        answer = ask_oven_sources(context, relink.toolchain_home.joinpath(program_name("bin/incan")))?
         source = Some(oven_source_decision(manifest, answer))
     mut helper: Option[Path] = None
     # A tree that changes the installed native sources builds its driver against private providers on either form.
@@ -331,8 +333,11 @@ def prepare_relink_build(
             bootstrap.seed_driver_home = relink.toolchain_home.0
             bootstrap.private_home = true
             match publish_relink_providers(bootstrap, toolchain, seed_version, seed, support):
-                Ok(stdlib) =>
-                    bootstrap.stdlib = stdlib
+                Ok(standards) =>
+                    # The tree's Loaves name standard Loaves by path, so they are read from the checkout whose
+                    # standard library is the selected one: a standard Loaf outside it is refused.
+                    bootstrap.stdlib = standards.stdlib
+                    bootstrap.repo = standards.repo
                     return Ok(bootstrap)
                 Err(reason) =>
                     remove_resident_scratch(Path(context.builder), scratch)?
@@ -341,8 +346,11 @@ def prepare_relink_build(
 
 def publish_relink_providers(
     context: NativeContext, seed: Path, seed_version: str, seed_source: str, support: Path,
-) -> Result[str, str]:
-    """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
+) -> Result[NativeContext, str]:
+    """
+    Build the candidate's native support, then qualify the seed compiler's standard Loaf publications. Return the
+    context of the standard Loaves: the checkout and standard library that later builds read their sources from.
+    """
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain, private=true)?
     bind_seed_version(toolchain, seed_version)?
@@ -353,7 +361,7 @@ def publish_relink_providers(
     standards = seed_standard_context(context, seed_source, seed.joinpath("stdlib"))?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
     build_standard_packages(standards, support, "relink-bootstrap-", profiles, bootstrap=true)?
-    return Ok(standards.stdlib)
+    return Ok(standards)
 
 
 model CompiledRelink:
@@ -379,6 +387,8 @@ def compile_relink(
         compiler_home = tools.home
     prepared = started.elapsed().as_secs_f64()
     mut selected = relink.built_by(Path(tools.builder))
+    # The driver is read from the checkout that holds the selected standard library, as its standard Loaves are.
+    selected.repo = tools.repo
     selected.stdlib = tools.stdlib
     built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log, tools.private_home)?
     mut compiled = CompiledRelink(built=built, prepared=prepared, compiled=started.elapsed().as_secs_f64())
@@ -455,7 +465,7 @@ def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result
     Build the home's next generation in a candidate home and commit it (steps 3 to 6 of `run`). A stop before the
     commit leaves the home's installation as it was, and the candidate stays until the next relink removes it.
     """
-    oven = relinked.conductor.unwrap_or(relink.toolchain_home.joinpath("bin/incan"))
+    oven = relinked.conductor.unwrap_or(relink.toolchain_home.joinpath(program_name("bin/incan")))
     candidate = open_candidate(relink.toolchain_home, oven)?
     building = relink.in_candidate(candidate)
     archive = build_candidate(building, relinked, relink.toolchain_home.0).map_err(
@@ -464,12 +474,12 @@ def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result
     # 6. The commit, then the compiler home follows the installation, which names its natives inside it now.
     home = standard_context(relink)?
     commit_candidate(standard_context(building)?, home, archive)?
-    installed = relink.toolchain_home.joinpath("bin/incan")
+    installed = relink.toolchain_home.joinpath(program_name("bin/incan"))
     refresh_compiler_home(
         installed.0, relink.toolchain_home, relinked.compiler_home, relink.toolchain_home.0, home.timings,
     )?
     require_relinked_generation(home, relink.repo, relinked.conductor)?
-    return remove_resident_scratch(candidate.joinpath("bin/incan"), candidate)
+    return remove_resident_scratch(candidate.joinpath(program_name("bin/incan")), candidate)
 
 
 def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str) -> Result[Path, str]:
@@ -516,7 +526,9 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     build_rust_std_dispatch(building.repo, toolchain)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive, seed_home)?
-    install_release_archive(context, context.home.joinpath("bin/incan"), archive, "relink-candidate-install")?
+    install_release_archive(
+        context, context.home.joinpath(program_name("bin/incan")), archive, "relink-candidate-install",
+    )?
     require_relinked_generation(context, building.repo, relinked.conductor)?
     return Ok(archive)
 
@@ -545,8 +557,8 @@ pub def open_candidate(home: Path, oven: Path) -> Result[Path, str]:
         remove_resident_scratch(oven, candidate)?
     seed_candidate_toolchain(installed_toolchain(home)?, candidate.joinpath(TOOLCHAIN_DIRECTORY))?
     make_directory(candidate.joinpath("bin"))?
-    place_tool(oven, candidate.joinpath("bin/incan"))?
-    io_result(candidate.joinpath("bin/oven").symlink_to(Path("incan")))?
+    place_tool(oven, candidate.joinpath(program_name("bin/incan")))?
+    io_result(candidate.joinpath(program_name("bin/oven")).symlink_to(Path(program_name("incan"))))?
     return Ok(candidate)
 
 
@@ -780,9 +792,10 @@ def bind_compiler_tree(
 
 def compiler_tree_link(target: str, prefix: str, member: str) -> bool:
     """Recognize only the spelling this compiler home writes for the same member of its installation."""
-    if not target.startswith(prefix):
-        return false
-    parts = target[len(prefix):].split("/")
+    place = match place_in(target, prefix):
+        Some(found) => found
+        None => return false
+    parts = place.split("/")
     return len(parts) == 2 and parts[1] == member and (parts[0] == TOOLCHAIN_VERSION or generation_name(parts[0]))
 
 
@@ -950,7 +963,7 @@ def build_driver(
     make_directory(log.parent())?
     mut command = Command.new(builder)
     command.current_dir(relink.repo.0).arg("build").arg(str(DRIVER_LOAF)).arg("--profile").arg(relink.profile)
-    command.env("OVEN_TRACE", "-").env("RUSTC", f"{sysroot}/bin/rustc")
+    command.env("OVEN_TRACE", "-").env("RUSTC", program_name(f"{sysroot}/bin/rustc"))
     command.env("INCAN_STDLIB", relink.stdlib).env("INCAN_HOME", compiler_home.0)
     command.env("OVEN_ENGINE_BINARY", builder)
     if private:
@@ -975,8 +988,8 @@ def build_driver(
 pub def selected_driver_build(output: str, compiler_home: Path = Path("")) -> Result[DriverBuild, str]:
     """Read the driver and linker paths the ordinary Rust build reports for this invocation."""
     binaries = [Path(line[8:]) for line in output.split("\n") if line.startswith("binary: ")]
-    drivers = [path for path in binaries if path.name() == "incan-rustc-driver"]
-    linkers = [path for path in binaries if path.name() == "incan-link"]
+    drivers = [path for path in binaries if path.name() == program_name("incan-rustc-driver")]
+    linkers = [path for path in binaries if path.name() == program_name("incan-link")]
     if len(drivers) != 1 or len(linkers) != 1:
         return Err("driver build must report one incan-rustc-driver and one incan-link")
     for binary in [drivers[0], linkers[0]]:
@@ -1017,8 +1030,8 @@ pub def install_driver[Extractor with RustRecordExtractor](
         return Err(f"driver and development linker generation needs a built companion: {companion.0}")
     companion_digest = digest(companion)?
     suffix = paired_driver_suffix(driver_digest, companion_digest)
-    driver = toolchain.joinpath(f"bin/incan-rustc-driver-{suffix}")
-    linker = toolchain.joinpath(f"bin/incan-link-{suffix}")
+    driver = toolchain.joinpath(program_name(f"bin/incan-rustc-driver-{suffix}"))
+    linker = toolchain.joinpath(program_name(f"bin/incan-link-{suffix}"))
     driver_present = installed_pair_member(driver, driver_digest)?
     linker_present = installed_pair_member(linker, companion_digest)?
     if driver_present and not linker_present:
@@ -1204,9 +1217,7 @@ def manifest_entries(manifest: JsonValue, key: str) -> Result[list[JsonValue], s
 
 def absolute(path: str, base: str) -> str:
     """A manifest path made absolute against the toolchain directory that names it."""
-    if path.startswith("/"):
-        return path
-    return f"{base}/{path}"
+    return placed_path(Path(base), path).0
 
 
 def read_text(path: Path) -> Result[str, str]:

@@ -1,4 +1,4 @@
-"""The relocation audit reads ELF and Mach-O loader entries and every build-host path the run teaches it."""
+"""The relocation audit reads ELF, Mach-O and PE loader entries and every build-host path the run teaches it."""
 
 from std.environ import get_or
 from std.fs import Path
@@ -6,8 +6,8 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, write
 from release_relocation import audit_relocation, relocation_audit
 from release_support import TOOLCHAIN_DIRECTORY
-from relocation_binary_fixture import ElfImage, MachOImage, elf_image, mach_o_image
-from relocation_host_paths import HostPath, HostPathKind, host_scan
+from relocation_binary_fixture import ElfImage, MachOImage, elf_image, mach_o_image, pe_image
+from relocation_host_paths import HostPath, HostPathKind, host_scan, learned_host_paths
 
 
 def installation(temporary: Path) -> Result[Path, str]:
@@ -109,6 +109,14 @@ def test_relative_loader_entries_must_stay_inside_the_installation() -> Result[N
     folder = refusal(home, [])?
     working_folder = "resolves from the working folder"
     assert folder == f"{TOOLCHAIN_DIRECTORY}/bin/linker: LC_LOAD_DYLIB libfoo.dylib {working_folder}", folder
+    for wide in [false, true]:
+        for delayed in [false, true]:
+            place(home, "bin/linker", pe_image(wide, "C:\\build\\private.dll", "program.pdb", delayed)?)?
+            assert "names a path instead of a portable file name" in refusal(home, [])?
+            place(home, "bin/linker", pe_image(wide, "KERNEL32.dll", "C:/build/program.pdb", delayed)?)?
+            assert "CODEVIEW_PDB C:/build/program.pdb" in refusal(home, [])?
+    place(home, "bin/linker", b"MZ")?
+    assert "beyond the file" in refusal(home, [])?
     return Ok(None)
 
 
@@ -131,6 +139,10 @@ def test_clean_binaries_pass_and_report_the_build_paths_they_carry_as_data() -> 
         data=location,
     )
     place(home, "lib/libsupport.so", elf_image(library)?)?
+    for wide in [false, true]:
+        for delayed in [false, true]:
+            place(home, "bin/program.exe", pe_image(wide, "KERNEL32.dll", "program.pdb", delayed)?)?
+            audit_relocation(home, [build.0])?
     audit_relocation(home, [build.0])?
     audit = relocation_audit(home, [build.0])?
     assert len(audit.entry_refusals) == 0
@@ -189,4 +201,10 @@ def test_the_host_scan_quotes_each_path_once_per_occurrence_and_skips_longer_nam
     assert found == expected, str(found)
     assert len(scan.occurrences(text, ["/build/home"])) == 2
     assert len(scan.occurrences("no host path here: /usr/lib", [])) == 0
+    windows = host_scan(learned_host_paths(["C:\\build\\home"]))?
+    for spelling in ["c:\\BUILD\\home", "C:/build/home", "\\\\?\\C:\\build\\home", "C:\\\\build\\\\home"]:
+        spelled = windows.occurrences(spelling + "/file.rs:12", [])
+        assert len(spelled) == 1, str([item.quoted for item in spelled])
+        assert len(windows.occurrences(spelling + "/file.rs:12", ["C:/BUILD"])) == 0
+    assert len(windows.occurrences("C:\\builder\\elsewhere", [])) == 0
     return Ok(None)

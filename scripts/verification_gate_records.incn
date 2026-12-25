@@ -26,6 +26,7 @@ from release_steps import (
 )
 from release_gate_totals import CENSUS_COUNTS, OVEN_TEST_TOTALS
 from release_support import digest
+from release_paths import place_in
 
 pub const GATES_DIRECTORY: str = "gates"
 # The release names the binding to its verifier, and the verifier's gate processes inherit it.
@@ -118,13 +119,13 @@ pub def gate_outputs(run: Path, gate: str) -> list[Path]:
 
 pub def record_gate(binding: GateBinding, gate: str, outputs: list[Path]) -> Result[None, str]:
     """Publish one passed gate by atomic rename, with the digest of each output it leaves."""
-    prefix = binding.output.0 + "/"
     mut members: list[str] = []
     mut digests: list[str] = []
     for output in outputs:
-        if not output.0.startswith(prefix):
+        member = place_in(output.0, binding.output.0).unwrap_or("")
+        if member == "":
             return Err(f"gate {gate} output is outside the release output: {output.0}")
-        members.append(output.0[len(prefix):])
+        members.append(member)
         digests.append(digest(output)?)
     record = GateRecord(gate=gate, identity=binding.identity, bundle=binding.bundle, outputs=members, digests=digests)
     path = gate_record_path(binding.output, gate)

@@ -1,5 +1,6 @@
 """Bind the verified release installation to its results and dispose of reproducible work trees."""
 
+from host_programs import program_name
 from std.fs import Path
 from release_receipt_record import VERIFIED_INSTALLATION, ReceiptInstallation
 from reference_cache import CensusInputs
@@ -8,6 +9,7 @@ from release_helpers import manifest_string, read_json
 from release_run import ReleasePaths
 from release_support import ReleaseOptions, digest, verification_toolchain
 from check_support import io_result
+from release_paths import place_in
 
 
 pub const FIXED_POINT_SOURCE_TARGETS: FrozenList[str] = [
@@ -35,11 +37,13 @@ pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]
     """
     mut retired = [paths.lane, paths.source]
     if let Some(selected) = verifier_bakery:
-        if selected == paths.home.joinpath("bakery").0:
-            entries = io_result(paths.home.iterdir())?
-            return Ok(retired + [path for path in entries if path.0 != selected])
-        if selected == paths.home.0 or selected.startswith(paths.home.0 + "/"):
-            return Ok(retired)
+        match place_in(selected, paths.home.0):
+            Some(place) =>
+                if place == "bakery":
+                    entries = io_result(paths.home.iterdir())?
+                    return Ok(retired + [path for path in entries if path.name() != "bakery"])
+                return Ok(retired)
+            None => pass
     retired.append(paths.home)
     return Ok(retired)
 
@@ -81,14 +85,17 @@ pub def verified_installation(
     toolchain = verification_toolchain(home)?
     manifest = toolchain.joinpath("toolchain.json")
     installed_digests = (
-        digest(manifest)?, digest(home.joinpath("bin/incan"))?, digest(home.joinpath("bin/incan-lsp"))?,
+        digest(manifest)?,
+        digest(home.joinpath(program_name("bin/incan")))?,
+        digest(home.joinpath(program_name("bin/incan-lsp")))?,
     )
     if installed_digests != (inputs.manifest, inputs.oven, inputs.lsp):
         return Err("verified installation changed during qualification")
 
     # 2. The resolved sysroot may live outside this home and must survive promotion.
-    prefix = home.parent().0 + "/"
-    if not log.0.startswith(prefix):
+    contracts_member = place_in(log.0, home.parent().0).unwrap_or("")
+    manifest_member = place_in(manifest.0, home.parent().0).unwrap_or("")
+    if contracts_member == "" or manifest_member == "":
         return Err("installed census is outside the release output")
     sysroot_path = manifest_string(read_json(manifest)?, "sysroot")?
     sysroot = io_result(toolchain.joinpath(sysroot_path).resolve())?
@@ -97,11 +104,11 @@ pub def verified_installation(
         home=home.name(),
         source_sha=expected_source,
         source_tree=revisions[1],
-        manifest=manifest.0[len(prefix):],
+        manifest=manifest_member,
         manifest_sha256=inputs.manifest,
         launcher_sha256=inputs.oven,
         lsp_sha256=inputs.lsp,
-        contracts_log=log.0[len(prefix):],
+        contracts_log=contracts_member,
         contracts_log_sha256=digest(log)?,
         sysroot=sysroot.0,
     ))

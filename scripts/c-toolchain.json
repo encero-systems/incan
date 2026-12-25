@@ -7,6 +7,11 @@
       "repository": "toolchain/clang",
       "tag": "22.1.8-x86_64-unknown-linux-gnu",
       "digest": "sha256:10c1931e3c9db6191ffbe8f7df4056b810d74eb7b06edd39c908e5933a72c25d"
+    },
+    "x86_64-pc-windows-msvc": {
+      "repository": "toolchain/clang",
+      "tag": "22.1.8-x86_64-pc-windows-msvc",
+      "digest": "sha256:7c34c18e0e0a119bcd9770352e011ba709b5b524889da9f4c6b2eef18150e3c2"
     }
   }
 }

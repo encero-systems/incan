@@ -1,5 +1,6 @@
 """Verify the reusable census: its key, its finished-only atomic store and the origin a reuse names."""
 
+from host_programs import program_name
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_reference_cache_storage.storage import LEGACY_ORIGIN, ORIGIN, prune_censuses
@@ -86,7 +87,10 @@ def test_the_key_ignores_contract_files_that_decide_no_outcome() -> Result[None,
     ]:
         write(source, relative, "one\n")?
     commit(source)?
-    oven, lsp, manifest = toolchain.joinpath("incan"), toolchain.joinpath("incan-lsp"), toolchain.joinpath("toolchain.json")
+    oven, lsp, manifest = (
+        toolchain.joinpath(program_name("incan")), toolchain.joinpath(program_name("incan-lsp")),
+        toolchain.joinpath("toolchain.json"),
+    )
     first = census_inputs(oven, lsp, manifest, source, 600)?.identity()
     write(source, "workspaces/contracts/oven-tests.txt", "two\n")?
     write(source, "workspaces/contracts/pass-baseline.txt", "two\n")?

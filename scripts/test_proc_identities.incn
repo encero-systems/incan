@@ -1,14 +1,16 @@
 """Verify the Linux `/proc` reading of each process's group and start time."""
 
-from rust::std::env::consts import OS
-from rust::std::os::unix::process import parent_id
 from rust::std::process import Command, id
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.testing import platform, skipif
+from pub::incan_platform.probes import process_table
+from fixture_programs import fixture_program
 from proc_identities import identity_row, linux_command_rows, linux_identity_rows, live_parent
 from release_processes import parse_process_identities, process_identities
-from check_support import read
+from check_support import io_result, read
 
 
 def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
@@ -39,29 +41,31 @@ def test_a_stat_record_gives_the_parent_of_a_live_process() -> Result[None, str]
     return Ok(None)
 
 
+@skipif(platform() != "linux", reason="Linux /proc command rows are specific to the Linux kernel")
 def test_linux_command_rows_name_this_process_with_its_parent_and_arguments() -> Result[None, str]:
     """On Linux the resident census reads `/proc` and gives the row `ps -o pid=,ppid=,command=` would give."""
-    if OS != "linux":
-        return Ok(None)
     pid = str(int(id()))
-    parent = str(int(parent_id()))
+    parents = [str(row.parent) for row in process_table()? if row.pid == int(id())]
+    assert len(parents) == 1, "the Platform census omitted this process"
+    parent = parents[0]
     rows = [row for row in linux_command_rows()?.split("\n") if row.startswith(f"{pid} ")]
     assert len(rows) == 1, f"the census gave {rows} for this process"
     assert rows[0].startswith(f"{pid} {parent} ") and len(rows[0]) > len(f"{pid} {parent} "), rows[0]
     return Ok(None)
 
 
+@skipif(platform() != "linux", reason="Linux /proc zombie state and clock-tick identities are kernel specific")
 def test_linux_identities_come_from_proc_and_name_this_process() -> Result[None, str]:
     """On Linux the release names this live process and omits its real, unreaped child."""
-    if OS != "linux":
-        return Ok(None)
     pid = int(id())
     first = parse_process_identities(linux_identity_rows()?)
     second = process_identities()?
     assert pid in first and pid in second
     assert first[pid].started == second[pid].started and first[pid].started != ""
     assert first[pid].group == second[pid].group
-    mut child = Command.new("/bin/true").spawn().map_err((error) => str(error))?
+    temporary = io_result(TemporaryDirectory.try_new())?
+    probe = fixture_program(temporary.path(), "success")?
+    mut child = Command.new(probe.0).spawn().map_err((error) => str(error))?
     child_pid = int(child.id())
     observed = observe_zombie(child_pid)
     # Reap before propagating a failed observation or asserting what the census returned.

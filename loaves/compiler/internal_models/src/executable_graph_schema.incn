@@ -86,7 +86,7 @@ pub def executable_item_kinds() -> list[tuple[bytes, ModelField]]:
     roster. The decorated binding rows are a paged list of the directory, beside the lookups that find one.
     """
     return [
-        (b"idecor\x00", item_field(b"\xec\x8c\xb9\x0e\x59\x96", "decorator_application", "record@9d026c8d7e2f")),
+        (b"idecor\x00", item_field(b"\xdb\x84\xb9\xcb\x4e\xda", "decorator_application", "record@9d026c8d7e2f")),
         (b"iconst\x00", item_field(b"\xad\xdd\x29\x57\xee\x60", "constant_declaration", "record@680475508ce5")),
         (b"ialias\x00", item_field(b"\xf7\xf8\x7b\x00\x4a\x47", "type_alias_declaration", "record@e48b557a6f93")),
         (b"ienum_\x00", item_field(b"\x76\x11\xa3\x4d\xd0\x65", "enum_declaration", "record@1b8670c281ff")),
