@@ -198,6 +198,9 @@ mod tests {
         assert_eq!(entry.owner, own);
         let followed_not = incan_std_primitives::file_status::FileStatus::of_path(&socket, false)?;
         assert!(entry.status.same_file(&followed_not));
+        // Windows refuses to open a socket file and to follow it; its status is then the file's own.
+        let followed = incan_std_primitives::file_status::FileStatus::of_path(&socket, true)?;
+        assert!(followed.same_file(&followed_not) && !followed.link);
         // A folder of another user: root's on Unix, the system's on Windows.
         let foreign = if cfg!(windows) {
             std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned())
