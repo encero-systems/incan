@@ -1,0 +1,271 @@
+//! Lease files that the operating system holds for a process, and that its children can keep holding.
+//!
+//! On Unix a lease is a shared `flock`, which belongs to the open file and follows it into children. A Windows lock
+//! belongs to one process, so there the hold is the open file itself: it denies every other open the right to write,
+//! and the system ends that with the last handle, also when a process is killed.
+
+use std::fs::File;
+use std::io;
+
+/// Create the lease file at `path`, or open it, already held. The hold lasts until the last copy of the file closes.
+///
+/// With `inherit`, each process this one starts, and what those start, holds the lease too.
+pub fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
+    host::hold_lease(path, inherit)
+}
+
+/// Open the lease file at `path` if no process holds it; none when one does. A missing file is an error.
+///
+/// The caller removes the file while this one is open. Two callers can both find a lease free on Windows.
+pub fn open_free_lease(path: &str) -> io::Result<Option<File>> {
+    host::open_free_lease(path)
+}
+
+/// The Unix side: a shared lock of the open file.
+#[cfg(unix)]
+mod host {
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    /// Lock before clearing close-on-exec, so no child can inherit a file that is not held.
+    pub(super) fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.lock_shared()?;
+        // SAFETY: `file` keeps its descriptor open for the call, which takes a plain integer.
+        if inherit && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+
+    /// An exclusive lock is granted only when no process holds a shared one.
+    pub(super) fn open_free_lease(path: &str) -> io::Result<Option<File>> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+/// The Windows side: an open file that denies writing.
+#[cfg(windows)]
+mod host {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    /// Let others read, rename and remove the file, but not write to it.
+    const SHARE_READ_AND_DELETE: u32 = 0x1 | 0x4;
+    /// The right to write contents, which a held lease denies.
+    const FILE_WRITE_DATA: u32 = 0x2;
+    /// The right to read contents. The holder asks for no more, so another program's open cannot refuse it.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    /// `HANDLE_FLAG_INHERIT`.
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    /// Another open denies what this one asks for.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(object: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+
+    /// The open is the hold, so there is no moment in which the file exists and is free.
+    pub(super) fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .access_mode(GENERIC_READ)
+            .share_mode(SHARE_READ_AND_DELETE)
+            .open(path)?;
+        // SAFETY: `file` keeps its handle open for the call, which takes plain integers.
+        if inherit
+            && unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+
+    /// Asking to write fails while a holder denies it.
+    pub(super) fn open_free_lease(path: &str) -> io::Result<Option<File>> {
+        match OpenOptions::new().access_mode(FILE_WRITE_DATA).open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hold_lease, open_free_lease};
+    use std::io::{self, Read, Write};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    /// The variable that makes the helper test wait, and says whether it starts a second waiter and ends.
+    const ROLE: &str = "INCAN_LEASE_TEST_ROLE";
+
+    /// A lease path of one test, removed with its value.
+    struct Lease(PathBuf);
+
+    impl Lease {
+        /// Name a file that does not exist.
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("incan-lease-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+
+        /// The path as text.
+        fn text(&self) -> io::Result<&str> {
+            self.0.to_str().ok_or_else(|| io::Error::other("not Unicode"))
+        }
+
+        /// Whether no process holds the lease.
+        fn free(&self) -> io::Result<bool> {
+            Ok(open_free_lease(self.text()?)?.is_some())
+        }
+    }
+
+    impl Drop for Lease {
+        /// Remove the file.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Start this test program as a child that says it runs and waits for its input to close.
+    fn child(role: &str) -> io::Result<Child> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "process_leases::tests::waiting_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(ROLE, role)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = child.stdout.as_mut().ok_or_else(|| io::Error::other("no output"))?;
+        let mut seen = Vec::new();
+        let mut byte = [0];
+        while !seen.ends_with(b"READY") {
+            output.read_exact(&mut byte)?;
+            seen.push(byte[0]);
+        }
+        Ok(child)
+    }
+
+    /// The child of the tests below. As `parent` it starts a waiter that shares its input, and ends at once.
+    #[test]
+    #[ignore = "started by the lease tests"]
+    fn waiting_child() -> io::Result<()> {
+        let role = std::env::var(ROLE).unwrap_or_default();
+        if role == "parent" {
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "process_leases::tests::waiting_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(ROLE, "waiter")
+                .spawn()?;
+            return Ok(());
+        }
+        if role == "waiter" {
+            print!("READY");
+            io::stdout().flush()?;
+            io::stdin().read_to_end(&mut Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Wait until the lease is free, since a system can release it a moment after its process ended.
+    fn becomes_free(lease: &Lease) -> io::Result<bool> {
+        for _ in 0..200 {
+            if lease.free()? {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(false)
+    }
+
+    /// A held lease is seen as held, keeps its hold when it is renamed, and is free once its file closes.
+    #[test]
+    fn a_lease_is_held_until_its_file_closes() -> io::Result<()> {
+        let (staged, lease) = (Lease::new("staged"), Lease::new("published"));
+        let file = hold_lease(staged.text()?, false)?;
+        assert!(!staged.free()?);
+        std::fs::rename(&staged.0, &lease.0)?;
+        assert!(!lease.free()?);
+        let copy = file.try_clone()?;
+        drop(file);
+        assert!(!lease.free()?);
+        drop(copy);
+        assert!(becomes_free(&lease)?);
+        Ok(())
+    }
+
+    /// A free lease can be removed while it is open, and a missing one is an error of its own.
+    #[test]
+    fn a_free_lease_is_removed_while_open() -> io::Result<()> {
+        let lease = Lease::new("removed");
+        drop(hold_lease(lease.text()?, false)?);
+        let free = open_free_lease(lease.text()?)?;
+        assert!(free.is_some());
+        std::fs::remove_file(&lease.0)?;
+        assert_eq!(
+            open_free_lease(lease.text()?).map_err(|error| error.kind()).err(),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
+    }
+
+    /// An owner's lease ends with the owner although its child lives; an inheritable one ends with the child.
+    #[test]
+    fn only_an_inheritable_lease_follows_a_child() -> io::Result<()> {
+        let (owned, shared) = (Lease::new("owned"), Lease::new("shared"));
+        let owned_file = hold_lease(owned.text()?, false)?;
+        let shared_file = hold_lease(shared.text()?, true)?;
+        let mut waiter = child("waiter")?;
+        drop(owned_file);
+        drop(shared_file);
+        let seen = (becomes_free(&owned)?, shared.free()?);
+        waiter.kill()?;
+        waiter.wait()?;
+        assert_eq!(seen, (true, false));
+        assert!(becomes_free(&shared)?);
+        Ok(())
+    }
+
+    /// A grandchild keeps the lease after the process between has ended.
+    #[test]
+    fn an_inheritable_lease_follows_a_grandchild() -> io::Result<()> {
+        let lease = Lease::new("grandchild");
+        let file = hold_lease(lease.text()?, true)?;
+        let mut parent = child("parent")?;
+        drop(file);
+        // The parent has ended; its waiter holds the lease until the shared input closes.
+        let input = parent.stdin.take();
+        parent.wait()?;
+        assert!(!lease.free()?);
+        drop(input);
+        assert!(becomes_free(&lease)?);
+        Ok(())
+    }
+}

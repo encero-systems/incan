@@ -4,12 +4,13 @@
 //! RFC 005 refuses unsafe Rust calls from Incan. This facet contains only the OS calls needed to expose host-aligned
 //! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
-//! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
-//! the wait for one of a set of sockets to become readable, the cancellation of a child's pending pipe transfers, the
-//! read and raise of the process's open-file limit, and the filesystem attribute and scratch calls that supply a
-//! physical volume identity and stored entry names to Oven; observation, process-tree policy, grant enforcement,
-//! publication, release policy and encoding stay in Incan. Neither supported clock advances during suspend or follows
-//! wall-clock adjustments. Values compare across processes on the same host boot.
+//! group, the Job Object that ends a child and its descendants on Windows, beside the threads that reap the children a
+//! long-lived process starts and does not wait on, as they exit, the wait for one of a set of sockets to become
+//! readable, the cancellation of a child's pending pipe transfers, the read and raise of the process's open-file limit,
+//! and the filesystem attribute and scratch calls that supply a physical volume identity and stored entry names to
+//! Oven; observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan.
+//! Neither supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes
+//! on the same host boot.
 
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
@@ -19,30 +20,76 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
+pub use access_checks::access_checks_bypassed;
+#[cfg(windows)]
+pub use detached_process::end_children_with_this_process;
+pub use detached_process::spawn_detached;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
+pub use mirror_path::mirror_relative;
+pub use ownership::{
+    EntropySource, create_private, only_owner_opens, only_owner_reaches, path_owner, peer_owner, refuse_writes,
+    restrict_to_owner,
+};
 #[cfg(unix)]
 pub use process_boundary::{
-    CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
-    wait_socket, write_socket,
+    CancellablePipe, LocalListener, LocalStream, PipeCancellation, ProcessProbe, dial_nonblocking, listener_descriptor,
+    peer_pid, read_socket, spawn_unmasked, stream_descriptor, wait_socket, write_socket,
 };
+pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
+pub use process_leases::{hold_lease, open_free_lease};
+pub use process_list::process_arguments;
+pub use program_replacement::replace_running_program;
 pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
+pub use windows_host::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_unmasked, wait_readable};
+#[cfg(windows)]
+pub use windows_job_pool::{JobPool, TakenJobs};
+#[cfg(windows)]
+pub use windows_measurements::{
+    barrier_sync, current_process_footprint, raw_uptime_ns, windows_boot_session, windows_physical_memory,
+};
+#[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
+#[cfg(windows)]
+pub use windows_sockets::{
+    LocalListener, LocalStream, ProcessProbe, dial_nonblocking, listener_descriptor, peer_pid, read_socket,
+    stream_descriptor, wait_socket, write_socket,
+};
 
 pub use compiler_containment::{
     CompilerPipe, ProgramContainment, contained_compiler, contained_compiler_with_jobs, contained_program,
     open_job_pool, refuse_writable_executable_grants,
 };
 
+mod access_checks;
 mod compiler_containment;
+mod detached_process;
 mod filesystem_volume;
+#[cfg(test)]
+mod local_sockets_tests;
+mod mirror_path;
+mod ownership;
 #[cfg(unix)]
 mod process_boundary;
+mod process_group;
+mod process_leases;
+mod process_list;
+mod program_replacement;
 mod stamp_clock;
 #[cfg(windows)]
+mod windows_host;
+#[cfg(windows)]
+mod windows_job_pool;
+#[cfg(windows)]
+mod windows_measurements;
+#[cfg(windows)]
+mod windows_ownership;
+#[cfg(windows)]
 mod windows_pipes;
+#[cfg(windows)]
+mod windows_sockets;
 
 #[cfg(target_os = "macos")]
 type MemoryReader = Option<
@@ -91,7 +138,12 @@ pub fn release_free_heap() {
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn release_free_heap() {}
 
+/// The value [`read_nofile`] reports for an unlimited count.
+#[cfg(unix)]
+pub const NOFILE_UNLIMITED: u64 = libc::RLIM_INFINITY;
+
 /// Read both descriptor limits in one call. Incan interprets the returned limits and the kernel's infinity sentinel.
+#[cfg(unix)]
 pub fn read_nofile() -> io::Result<(u64, u64)> {
     let mut limits = libc::rlimit {
         rlim_cur: 0,
@@ -105,6 +157,7 @@ pub fn read_nofile() -> io::Result<(u64, u64)> {
 }
 
 /// Ask the kernel to set the descriptor soft limit while carrying the observed hard limit through unchanged.
+#[cfg(unix)]
 pub fn set_nofile(soft: u64, hard: u64) -> io::Result<()> {
     let limits = libc::rlimit {
         rlim_cur: soft,
@@ -230,7 +283,7 @@ pub fn current_process_footprint() -> io::Result<u64> {
 }
 
 /// Refuse a footprint reading on a target without an implemented resource probe.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn current_process_footprint() -> io::Result<u64> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -496,6 +549,9 @@ pub fn darwin_sysctl_number(name: &str) -> io::Result<u64> {
 ///
 /// A group with no process left is not an error: its owner kills it to end it, and it has ended. Group 0 and 1 are
 /// refused, since they name the caller's own group and every process.
+///
+/// Kept until `OwnedChild` uses [`ProcessGroup`]; then removed.
+#[cfg(unix)]
 pub fn kill_process_group(group: i64) -> io::Result<()> {
     let group = libc::pid_t::try_from(group).map_err(io::Error::other)?;
     if group <= 1 {
@@ -534,7 +590,7 @@ pub fn raw_uptime_ns() -> io::Result<u64> {
 }
 
 /// Unsupported targets refuse observation instead of substituting another clock contract.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn raw_uptime_ns() -> io::Result<u64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "raw host clock unavailable"))
 }
@@ -556,9 +612,38 @@ pub fn barrier_sync(path: &str) -> io::Result<()> {
 }
 
 /// Elsewhere `fsync` (`sync_all`) already reaches stable storage in the order it is called.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn barrier_sync(path: &str) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
+}
+
+/// Submit a file's data or a directory's entries with ordinary filesystem synchronization: `fsync`, which on Apple
+/// hosts does not flush the drive's cache. Windows has no weaker flush by name, so there this is [`barrier_sync`].
+pub fn ordered_sync(path: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        // SAFETY: `file` keeps its descriptor open for the call.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    barrier_sync(path)
+}
+
+/// Refuse the Windows boot identity on another host.
+#[cfg(not(windows))]
+pub fn windows_boot_session() -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+}
+
+/// Refuse the Windows memory size on another host.
+#[cfg(not(windows))]
+pub fn windows_physical_memory() -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
 }
 
 /// Identify a writable local APFS mount through the filesystem record returned for the selected directory.
@@ -583,6 +668,7 @@ pub fn writable_local_apfs(_path: &str) -> io::Result<bool> {
 /// Wait until one of `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms` passes; a
 /// negative timeout waits without bound. Whether one did: a wait a signal interrupts reports none, so the caller reads
 /// its deadlines again. A negative descriptor is ignored, as a closed connection's is. Nothing is read or consumed.
+#[cfg(unix)]
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     let mut polled = Vec::with_capacity(descriptors.len());
     for &descriptor in descriptors {
@@ -627,8 +713,7 @@ pub fn retain_child(mut child: std::process::Child) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_process_group, linux_process_row, retain_child, wait_readable};
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use super::{linux_process_row, retain_child, wait_readable};
 
     /// A Linux status record of this user's live process becomes one row in bytes; another user's process and an
     /// exited one that no parent has reaped become none.
@@ -674,8 +759,12 @@ mod tests {
     }
 
     /// A started child that leads its own process group ends at its owner's group kill, with that signal as its status.
+    #[cfg(unix)]
     #[test]
     fn a_group_kill_ends_the_child_that_leads_it() -> Result<(), Box<dyn std::error::Error>> {
+        use super::kill_process_group;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .process_group(0)
@@ -719,28 +808,48 @@ mod tests {
     #[test]
     fn a_wait_reports_a_readable_socket_and_otherwise_times_out() -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let (mut writer, reader) = std::os::unix::net::UnixStream::pair()?;
-        let descriptors = [-1, i64::from(reader.as_raw_fd())];
+        let (mut writer, reader) = connected_sockets()?;
+        let descriptors = [-1, descriptor(&reader)?];
         let started = std::time::Instant::now();
         assert!(!wait_readable(&descriptors, 50)?, "an empty socket read as readable");
+        assert!(!wait_readable(&[-1], 50)?, "a closed descriptor read as readable");
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(40),
-            "the wait ended before its timeout"
+            started.elapsed() >= std::time::Duration::from_millis(80),
+            "a wait ended before its timeout"
         );
         writer.write_all(b"x")?;
         assert!(wait_readable(&descriptors, -1)?, "a waiting byte was not reported");
-        let (closing, open) = std::os::unix::net::UnixStream::pair()?;
+        let (closing, open) = connected_sockets()?;
         drop(closing);
         assert!(
-            wait_readable(&[i64::from(open.as_raw_fd())], 1000)?,
+            wait_readable(&[descriptor(&open)?], 1000)?,
             "a hung-up peer was not reported"
         );
         Ok(())
     }
 
-    /// A Darwin name lookup returns the stored spelling and type of the leaf, also for a lookup in another case on a
-    /// case-insensitive volume, and does not follow a final link; a missing entry, and every other host, give none.
+    /// Two ends of one local TCP connection, a socket kind every host has.
+    fn connected_sockets() -> std::io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let near = std::net::TcpStream::connect(listener.local_addr()?)?;
+        Ok((near, listener.accept()?.0))
+    }
+
+    /// The number a wait names a socket by: its descriptor, or on Windows its handle.
+    fn descriptor(socket: &std::net::TcpStream) -> Result<i64, std::num::TryFromIntError> {
+        #[cfg(unix)]
+        {
+            Ok(i64::from(std::os::fd::AsRawFd::as_raw_fd(socket)))
+        }
+        #[cfg(windows)]
+        {
+            i64::try_from(std::os::windows::io::AsRawSocket::as_raw_socket(socket))
+        }
+    }
+
+    /// A Darwin or Windows name lookup returns the stored spelling and type of the leaf, also for a lookup in another
+    /// case on a case-insensitive volume, and Darwin's does not follow a final link; a missing entry, and every other
+    /// host, give none.
     #[test]
     fn a_named_entry_reports_the_stored_spelling() -> Result<(), Box<dyn std::error::Error>> {
         let directory = std::env::temp_dir().join(format!("named-entry-{}", std::process::id()));
@@ -753,6 +862,7 @@ mod tests {
     fn named_entry_cases(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         let at = |name: &str| directory.join(name).to_string_lossy().into_owned();
         std::fs::write(directory.join("loaf.toml"), "")?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink("loaf.toml", directory.join("link"))?;
         let exact = super::named_entry(&at("loaf.toml"))?;
         let link = super::named_entry(&at("link"))?;
@@ -768,6 +878,9 @@ mod tests {
             } else {
                 assert_eq!(other_case, None);
             }
+        } else if cfg!(windows) {
+            let stored = Some(("loaf.toml".to_owned(), true, false));
+            assert_eq!((exact, link, other_case), (stored.clone(), None, stored));
         } else {
             assert_eq!((exact, link, other_case), (None, None, None));
         }
@@ -776,6 +889,7 @@ mod tests {
 
     /// A child this process retains instead of waiting on is reaped as it exits, with no call that polls for it, so no
     /// zombie outlives it.
+    #[cfg(unix)]
     #[test]
     fn a_retained_child_is_reaped_once_it_exits() -> Result<(), Box<dyn std::error::Error>> {
         let child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
@@ -793,5 +907,83 @@ mod tests {
             "an exited retained child was not reaped"
         );
         Ok(())
+    }
+
+    /// Windows keeps a process only while a handle to it is open: a retained child is gone once it has exited, because
+    /// the waiting thread closes the last one.
+    #[cfg(windows)]
+    #[test]
+    fn a_retained_child_is_released_once_it_exits() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+        }
+        /// `PROCESS_QUERY_LIMITED_INFORMATION`.
+        const QUERY: u32 = 0x1000;
+        let exists = |process| {
+            // SAFETY: the call takes plain integers.
+            let handle = unsafe { OpenProcess(QUERY, 0, process) };
+            // SAFETY: a returned handle is new and nothing else owns it; dropping it closes it.
+            !handle.is_null() && {
+                drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+                true
+            }
+        };
+        let child = std::process::Command::new("cmd").args(["/d", "/c", "exit 0"]).spawn()?;
+        let process = child.id();
+        assert!(exists(process), "a child whose handle is held was not found");
+        retain_child(child)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while exists(process) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!exists(process), "an exited retained child was not released");
+        Ok(())
+    }
+
+    /// A file and a folder are flushed by name, and a missing one is not found.
+    #[test]
+    fn files_and_folders_are_flushed_by_name() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("file");
+        std::fs::write(&file, "x")?;
+        for path in [&file, &folder] {
+            let path = path.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+            super::ordered_sync(path)?;
+            super::barrier_sync(path)?;
+        }
+        std::fs::remove_dir_all(&folder)?;
+        let missing = file.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+        for result in [super::ordered_sync(missing), super::barrier_sync(missing)] {
+            assert_eq!(result.map_err(|error| error.kind()), Err(std::io::ErrorKind::NotFound));
+        }
+        Ok(())
+    }
+
+    /// A read-only file and folder are flushed, stay read-only and keep their contents.
+    #[test]
+    fn read_only_entries_are_flushed_and_stay_read_only() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-sealed-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("file");
+        std::fs::write(&file, "x")?;
+        let set = |path: &std::path::Path, readonly: bool| {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            permissions.set_readonly(readonly);
+            std::fs::set_permissions(path, permissions)
+        };
+        for path in [&file, &folder] {
+            set(path, true)?;
+            let text = path.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+            super::ordered_sync(text)?;
+            super::barrier_sync(text)?;
+            assert!(std::fs::metadata(path)?.permissions().readonly());
+        }
+        assert_eq!(std::fs::read(&file)?, b"x");
+        set(&folder, false)?;
+        set(&file, false)?;
+        std::fs::remove_dir_all(&folder)
     }
 }
