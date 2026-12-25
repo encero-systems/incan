@@ -38,6 +38,7 @@ pub model LauncherCopy:
 pub def launcher_copies() -> list[LauncherCopy]:
     """Every source the launcher, the release scripts or the contract runner keep as a copy, with its original."""
     return [
+        LauncherCopy(copy="scripts/relink_start/host_programs.incn", original="scripts/host_programs.incn"),
         LauncherCopy(
             copy="scripts/relink_start/relink_seed_selection.incn",
             original="scripts/relink_seed_selection.incn",

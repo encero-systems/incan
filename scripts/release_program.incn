@@ -1,5 +1,6 @@
 """Build, verify, pack, and optionally prove one source toolchain generation without publishing it."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from rust::std::process import exit
 from rust::std::time import Instant
@@ -261,7 +262,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         prepared = match prepare_installation(run, candidate, reuse, carried, binding, reused):
             Ok(installation) => installation
             Err(message) =>
-                oven = run.paths.output.joinpath("verification-home/bin/incan")
+                oven = run.paths.output.joinpath(program_name("verification-home/bin/incan"))
                 if oven.is_file():
                     return finish_installed_verifier[Path](oven.0, Err(message))
                 return Err(message)
@@ -353,7 +354,7 @@ def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
     output = io_result(options.output.resolve())?
     raise_open_file_limit().map_err((error) => f"cannot raise the release open-file limit: {error}")?
     run = prepare_release(options, Some(release_paths(output)))?
-    context = native_context(run, run.paths.bundle.joinpath("incan"), run.paths.home)
+    context = native_context(run, run.paths.bundle.joinpath(program_name("incan")), run.paths.home)
     outcome = fixed_point_phase(run, context, selected.driver, Some(selected.build_invocation))
     terminal = match outcome:
         Ok(_) => "passed"
@@ -464,8 +465,8 @@ def adopt_candidate(run: ReleaseRun) -> Result[Candidate, str]:
     else:
         _ = adopt_signed_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
     run.admit_bundle()?
-    oven = run.paths.bundle.joinpath("incan")
-    lsp = run.paths.bundle.joinpath("incan-lsp")
+    oven = run.paths.bundle.joinpath(program_name("incan"))
+    lsp = run.paths.bundle.joinpath(program_name("incan-lsp"))
     return Ok(Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=lsp))
 
 
@@ -540,7 +541,7 @@ def run_reference_worker(arguments: list[str]) -> Result[None, str]:
         ),
         paths=paths,
         seed_home=seed_home,
-        seed_oven=seed_home.joinpath("bin/incan"),
+        seed_oven=seed_home.joinpath(program_name("bin/incan")),
         seed_lsp=Path(arguments[REFERENCE_SEED_LSP_ARGUMENT]),
         target="",
         started=Instant.now(),
@@ -583,8 +584,8 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     if seed_text == "":
         return Err("INCAN_HOME must select the installed seed toolchain")
     seed_home = io_result(Path(seed_text).resolve())?
-    seed_oven = seed_home.joinpath("bin/incan")
-    seed_lsp = Path(get_or("INCAN_LSP", seed_home.joinpath("bin/incan-lsp").0))
+    seed_oven = seed_home.joinpath(program_name("bin/incan"))
+    seed_lsp = Path(get_or("INCAN_LSP", seed_home.joinpath(program_name("bin/incan-lsp")).0))
     if retained is None:
         if not seed_oven.is_file():
             return Err(f"missing seed Oven: {seed_oven.0}")
@@ -704,7 +705,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     driver_result = release_relink(relink)
     first = run.trace.finish_result(driver_span, driver_result)?
     append_timing(run.paths.output.joinpath("timings.tsv"), "driver-build", driver_started.elapsed().as_secs_f64())?
-    helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
+    helper = run.paths.lane.joinpath(program_name("out/native-builds/toolchain-native"))
     conductor = select_candidate_tools(candidate.oven, helper, first)?
     context = native_context(run, conductor, run.paths.home)
     built, retained = retain_candidate_compiler(context, helper, relink, first)?
@@ -829,7 +830,7 @@ def build_bundle(
 ) -> Result[Candidate, str]:
     """Build the shipped tools, complete their declared registry supply, and pack the candidate toolchain."""
     _ = stamp_release_signer(run.paths.source, run.paths.toolchain, run.options.stamp_signer)?
-    helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
+    helper = run.paths.lane.joinpath(program_name("out/native-builds/toolchain-native"))
     tools = build_shipped_tools(candidate.context, helper, "candidate-")?
     context = native_context(run, tools.oven, run.paths.home)
     complete_registry_supply(context, helper, run.target, supply, index)?
@@ -845,9 +846,9 @@ def build_bundle(
 
 def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Path], str]:
     """Copy the shipped tools, record the shipped Oven's source identity, and pack the candidate beside them."""
-    bundle_oven = run.paths.bundle.joinpath("incan")
+    bundle_oven = run.paths.bundle.joinpath(program_name("incan"))
     _ = io_result(oven.copy(bundle_oven, true, true))?
-    bundle_lsp = run.paths.bundle.joinpath("incan-lsp")
+    bundle_lsp = run.paths.bundle.joinpath(program_name("incan-lsp"))
     _ = io_result(lsp.copy(bundle_lsp, true, true))?
     context = native_context(run, bundle_oven, run.paths.home)
     record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
@@ -902,7 +903,7 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
             environment,
         ),
     )?
-    runner = project.joinpath("target/incan/release/bin/contracts")
+    runner = project.joinpath(program_name("target/incan/release/bin/contracts"))
     environment["INCAN_LSP"] = run.seed_lsp.0
     code = timed_release_step_at(
         run,
@@ -984,8 +985,8 @@ def prepare_installation(
         environment[name] = handed[name]
     environment[str(REUSED_GATES)] = ",".join(reused)
     inputs = census_inputs(
-        home.joinpath("bin/incan"),
-        home.joinpath("bin/incan-lsp"),
+        home.joinpath(program_name("bin/incan")),
+        home.joinpath(program_name("bin/incan-lsp")),
         toolchain.joinpath("toolchain.json"),
         verification,
         run.options.timeout_seconds,
@@ -1069,14 +1070,14 @@ def install_release_archive(
     append_timing(run.paths.output.joinpath("timings.tsv"), "relocated-rust", rust_started.elapsed().as_secs_f64())?
     if not kept:
         make_directory(home.joinpath("bin"))?
-        install_program(candidate.oven, home.joinpath("bin/incan"))?
-        install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
-    mut environment = build_environment(run, home, home.joinpath("bin/incan"))
+        install_program(candidate.oven, home.joinpath(program_name("bin/incan")))?
+        install_program(candidate.lsp, home.joinpath(program_name("bin/incan-lsp")))?
+    mut environment = build_environment(run, home, home.joinpath(program_name("bin/incan")))
     stdlib = source.joinpath("loaves/stdlib").0
     environment["INCAN_STDLIB"] = stdlib
     environment["SELFBUILD_STDLIB"] = stdlib
     environment["RUSTUP_HOME"] = runtime.home.0
-    environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
+    environment["INCAN_LSP"] = home.joinpath(program_name("bin/incan-lsp")).0
     environment["INCAN_BAKERY"] = home.joinpath("bakery").0
     if kept:
         return Ok(InstalledArchive(home=home, environment=environment))
@@ -1091,7 +1092,7 @@ def install_release_archive(
     mut install = release_step(
         run,
         "installed-toolchain",
-        home.joinpath("bin/incan").0,
+        home.joinpath(program_name("bin/incan")).0,
         ["toolchain", "install", run.paths.bundle.joinpath("toolchain.tar.zst").0],
         source,
         environment,
@@ -1118,7 +1119,7 @@ pub def installed_verification(run: ReleaseRun, installation: PreparedInstallati
         release_step(
             run,
             "installed-ci",
-            home.joinpath("bin/incan").0,
+            home.joinpath(program_name("bin/incan")).0,
             [
                 "run",
                 verification_program(verification)?.0,

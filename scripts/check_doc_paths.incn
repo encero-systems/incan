@@ -7,6 +7,7 @@ from std.fs import Path
 from check_support import (
     compile_pattern, filesystem_error, read, repository_from_working_directory, source_lines, write_stderr,
 )
+from release_paths import is_within, relative_text
 
 const USAGE: str = "usage: incan run scripts/check_doc_paths.incn -- [-h] [--root ROOT] [--allow ALLOW] [--list]"
 const HELP: str = """
@@ -158,7 +159,7 @@ pub def documents(root: Path) -> Result[list[str], str]:
         if tree == "loaves":
             pattern = "README.md"
         for path in directory.rglob(pattern).map_err(filesystem_error)?:
-            relative = path.0[len(root.0) + 1:]
+            relative = relative_text(path.0, root.0)
             if path.is_file() and not relative.startswith(".agents/state/") and relative not in names:
                 names.append(relative)
     return sorted_paths(names)
@@ -191,7 +192,7 @@ pub def resolves(root: Path, token: str) -> Result[bool, str]:
     for candidate in glob_candidates(root, token.split("/"), 0)?:
         if candidate.exists():
             canonical = candidate.resolve().map_err(filesystem_error)?
-            if canonical.0 == root.0 or canonical.0.startswith(root.0 + "/"):
+            if is_within(canonical.0, root.0):
                 return Ok(True)
     return Ok(False)
 

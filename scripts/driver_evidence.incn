@@ -1,5 +1,6 @@
 """Retain qualified driver-unit identities and dependency scans without admitting them for reuse."""
 
+from host_programs import program_name
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
@@ -11,6 +12,7 @@ from driver_units_record import (
 from release_helpers import manifest_string, read_json
 from release_support import append_bytes, digest, tree_bytes, tree_digest
 from check_support import io_result, json_result, make_directory, read, required_text
+from release_paths import placed_path
 
 
 pub model DriverEvidence:
@@ -41,16 +43,15 @@ pub def retain_driver_build_evidence(
 ) -> Result[DriverEvidence, str]:
     """Retain the selected build's diagnostics under its compiler and sysroot identities before cleanup."""
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
-    mut sysroot_text = manifest_string(manifest, "sysroot")?
-    if not sysroot_text.startswith("/"):
-        sysroot_text = toolchain.joinpath(sysroot_text).0
-    sysroot = Path(sysroot_text)
+    sysroot = placed_path(toolchain, manifest_string(manifest, "sysroot")?)
     sdk = get_or("SDKROOT", "")
     mut sdk_settings = Path("")
     if sdk != "":
         sdk_settings = Path(sdk).joinpath("SDKSettings.json")
     target = source.joinpath("loaves/toolchain/incan-rustc-driver/target/incan/rust/release")
-    retained = retain_driver_evidence(target, executable, companion, output, sysroot.joinpath("bin/rustc"), sysroot, sdk_settings)?
+    retained = retain_driver_evidence(
+        target, executable, companion, output, sysroot.joinpath(program_name("bin/rustc")), sysroot, sdk_settings,
+    )?
     append_bytes(output.joinpath("timings.tsv"), "driver-unit-evidence", retained.bytes)?
     return Ok(retained)
 

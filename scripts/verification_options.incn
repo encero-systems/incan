@@ -5,6 +5,7 @@ from std.fs import Path
 from std.toml import TomlValue
 from check_support import read
 from release_support import positive
+from release_paths import folded_path, place_in
 
 
 pub const RETIRE_BUILDER_BAKERY: str = "INCAN_RELEASE_RETIRE_BUILDER_BAKERY"
@@ -26,7 +27,7 @@ pub def loaf_test_environment(shared: Dict[str, str], root: Path, loaf: Path) ->
     step's selection. A manifest that cannot be read or parsed names no dependency here; the test command reports it.
     """
     stdlib = root.joinpath("loaves/stdlib").0
-    if inside(loaf.0, stdlib) or reaches(loaf, stdlib):
+    if is_below(loaf.0, stdlib) or reaches(loaf, stdlib):
         return standard_library_environment(shared, root)
     return shared.clone()
 
@@ -36,11 +37,6 @@ pub def standard_library_environment(shared: Dict[str, str], root: Path) -> Dict
     mut environment = shared.clone()
     environment["INCAN_STDLIB"] = root.joinpath("loaves/stdlib").0
     return environment
-
-
-def inside(path: str, directory: str) -> bool:
-    """Whether a path lies inside a directory, at any depth."""
-    return path.startswith(directory + "/")
 
 
 def reaches(loaf: Path, directory: str) -> bool:
@@ -57,26 +53,18 @@ def reaches(loaf: Path, directory: str) -> bool:
                 for entry in entries.values():
                     match entry.get_optional[str]("path"):
                         Ok(Some(path)) =>
-                            if inside(normalized(loaf.0, path), directory):
+                            if is_below(folded_path(loaf.0, path), directory):
                                 return true
                         _ => pass
             Err(_) => pass
     return false
 
 
-def normalized(base: str, path: str) -> str:
-    """A path relative to `base`, or absolute, as an absolute path with its `.` and `..` segments folded away."""
-    mut parts: list[str] = []
-    mut segments = path.split("/")
-    if not path.startswith("/"):
-        segments = base.split("/") + segments
-    for part in segments:
-        if part == "..":
-            if len(parts) > 0:
-                _ = parts.pop()
-        elif part != "." and part != "":
-            parts.append(part)
-    return "/" + "/".join(parts)
+def is_below(path: str, directory: str) -> bool:
+    """Whether a path lies inside a directory, at any depth, compared component by component."""
+    match place_in(path, directory):
+        Some(place) => return place != ""
+        None => return false
 
 
 pub def disposable_verification_views() -> bool:

@@ -50,7 +50,8 @@ from release_support import (
 )
 from release_trace import ReleaseTrace
 from release_processes import (
-    ProcessIdentity, ReleaseMember, ReleaseTermination, parse_process_identities, process_identities,
+    ProcessIdentity, ReleaseMember, ReleaseTermination, exception_status, exit_description,
+    parse_process_identities, process_identities,
     release_process_census, release_process_tree, signal_release_termination,
 )
 from reference_cache import census_inputs
@@ -1273,4 +1274,18 @@ def require_repacked_registry_refusals(
     match checksummed_closure(issued, checksums_only):
         Ok(_) => return Err("an issued registry unit without a source-archive pin was accepted")
         Err(reason) => assert "source archive" in reason, reason
+    return Ok(None)
+
+
+def test_a_windows_exception_status_is_named_and_an_exit_code_is_not() -> Result[None, str]:
+    """A negative code from 0xC0000000 up is the NTSTATUS a crashed Windows program ends with; other codes are exits."""
+    assert exception_status(-1073741819) == Some("0xC0000005")
+    assert exit_description(-1073741819) == "Windows exception 0xC0000005"
+    assert exit_description(7) == "exit status 7"
+    assert exception_status(-1073741824) == Some("0xC0000000")
+    assert exception_status(-1) == Some("0xFFFFFFFF")
+    assert exception_status(0) == None
+    assert exception_status(1) == None
+    assert exception_status(255) == None
+    assert exception_status(-1073741825) == None
     return Ok(None)

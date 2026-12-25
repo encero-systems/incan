@@ -1,6 +1,7 @@
 """Exercise a release registry handoff across a moved source archive pin."""
 
 from std.fs import Path
+from fixture_programs import fixture_program
 from std.json import JsonValue
 from std.toml import TomlValue
 from archive_registry_generation import (
@@ -138,8 +139,9 @@ def assert_registry_driver_home(root: Path, stage: Path, candidate: Path) -> Res
     log = root.joinpath("registry-child-environment.log")
     environment = common_environment(context)
     assert environment["INCAN_HOME"] == candidate.0
+    probe = fixture_program(root, "environment")?
     child = step(
-        context, "registry-child-environment", "/usr/bin/printenv", ["SELFBUILD_SEED_DRIVER_HOME"],
+        context, "registry-child-environment", probe.0, ["SELFBUILD_SEED_DRIVER_HOME"],
         environment, root, log,
     )
     require_native_step(context, child)?

@@ -1,5 +1,6 @@
 """Check the source, project and build home of the reader a relink hands to its candidate."""
 
+from host_programs import program_name
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
@@ -56,7 +57,7 @@ def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[N
         memory=PROJECT_RESERVATION_BYTES, timeout_seconds=30,
     )
     helper = prepare_candidate_support(context)?
-    assert helper == lane.joinpath("candidate-tools/out/native-builds/toolchain-native")
+    assert helper == lane.joinpath(program_name("candidate-tools/out/native-builds/toolchain-native"))
     assert read(helper)? == source + home.0
     return Ok(None)
 
@@ -145,11 +146,11 @@ def build_both(root: Path, naming: str) -> Result[list[str], str]:
     make_directory(oven.joinpath("src"))?
     scripts = "[project.scripts]\nmain = \"src/main.incn\"\ntoolchain-native = \"src/toolchain_native.incn\"\n"
     write(oven.joinpath("loaf.toml"), "[project]\nname = \"oven\"\n" + scripts)?
-    builder = root.joinpath("bin/incan")
+    builder = root.joinpath(program_name("bin/incan"))
     make_directory(builder.parent())?
     write(builder, PROJECT_BUILDER.replace("naming=NAMING", f"naming={naming}"))?
     _ = command_text("chmod", ["755", builder.0])?
-    io_result(root.joinpath("bin/oven").symlink_to(Path("incan")))?
+    io_result(root.joinpath(program_name("bin/oven")).symlink_to(Path(program_name("incan"))))?
     lane = root.joinpath("lane")
     context = NativeContext(
         repo=repo, home=root.joinpath("bootstrap-home"), builder=builder.0, stdlib=repo.joinpath("loaves/stdlib").0,
@@ -157,10 +158,11 @@ def build_both(root: Path, naming: str) -> Result[list[str], str]:
         memory=2 * PROJECT_RESERVATION_BYTES, timeout_seconds=30,
     )
     tools = build_relink_tools(context, true)?
-    assert tools.conductor == Some(lane.joinpath("oven-bin/incan"))
-    assert tools.support == Some(lane.joinpath("candidate-tools/out/native-builds/toolchain-native"))
-    assert read(lane.joinpath("oven-bin/incan"))? == "oven"
-    assert read(lane.joinpath("candidate-tools/out/native-builds/toolchain-native"))? == "toolchain-native"
+    assert tools.conductor == Some(lane.joinpath(program_name("oven-bin/incan")))
+    assert tools.support == Some(lane.joinpath(program_name("candidate-tools/out/native-builds/toolchain-native")))
+    assert read(lane.joinpath(program_name("oven-bin/incan")))? == "oven"
+    helper = lane.joinpath(program_name("candidate-tools/out/native-builds/toolchain-native"))
+    assert read(helper)? == "toolchain-native"
     return Ok(read(root.joinpath("requests"))?.strip().split("\n"))
 
 
