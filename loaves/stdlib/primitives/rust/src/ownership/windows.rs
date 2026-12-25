@@ -1,7 +1,7 @@
 //! Owners and access lists on Windows, through the unsafe OS interface forbidden by RFC 005.
 //!
 //! Security identifiers and access lists are handled as the texts Windows defines for them, so no list is built or
-//! walked in memory here.
+//! walked in memory here; only [`changers`] reads a list entry by entry.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -17,6 +17,12 @@ const TOKEN_USER: u32 = 1;
 const TOKEN_OWNER: u32 = 4;
 /// `SE_FILE_OBJECT`: names are files and folders.
 const FILE_OBJECT: u32 = 1;
+
+mod changers;
+
+pub(super) use changers::others_who_may_change;
+pub use changers::private_command;
+
 /// `OWNER_SECURITY_INFORMATION`.
 const OWNER: u32 = 0x1;
 /// `DACL_SECURITY_INFORMATION`.
