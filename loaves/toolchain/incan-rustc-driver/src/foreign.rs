@@ -258,7 +258,7 @@ fn foreign_module(declaration: &ForeignFunction, generator: &ast::attr::AttrIdGe
     module
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::static_archives;
     use std::{fs, io};

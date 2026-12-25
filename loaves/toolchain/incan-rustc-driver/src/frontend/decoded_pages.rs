@@ -267,12 +267,12 @@ mod tests {
         for ((identity, _), digest) in inputs.iter().zip(digests.iter()) {
             assert!(cache.lookup(*digest, identity).is_some());
         }
-        let live_before_release = crate::worker::live_heap();
+        let live_before_release = crate::memory_readings::live_heap();
         drop(cache);
         let released = if live_before_release < 0 {
             None
         } else {
-            Some(live_before_release - crate::worker::live_heap())
+            Some(live_before_release - crate::memory_readings::live_heap())
         };
         println!(
             "retained decoded body pages: {pages}, wire bytes: {wire_bytes}, live heap bytes released: {released:?}"

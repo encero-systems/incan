@@ -256,7 +256,7 @@ impl GraphBodyOutput {
             false
         };
         let project_root = if path.is_some() {
-            project_root.canonicalize().map_err(|error| {
+            incan_loaf_names::physical(&project_root).map_err(|error| {
                 format!(
                     "cannot resolve graph body project root {}: {error}",
                     project_root.display()
@@ -339,13 +339,12 @@ impl GraphBodyOutput {
         };
         // The native interface also consumes the entry namespace when its checker was restored. Anchor its rank in
         // today's collected imports before filling in the predecessor closures needed to certify that entry.
-        if let Ok(relative) = entry.strip_prefix(&self.project_root) {
-            let module = relative.to_string_lossy();
-            if !closures.contains_key(module.as_ref()) {
+        if let Some(module) = crate::frontend::source_keys::source_key(&self.project_root, entry) {
+            if !closures.contains_key(&module) {
                 let index = indexes
                     .get(entry)
                     .ok_or_else(|| format!("missing collected entry {}", entry.display()))?;
-                closures.insert(module.into_owned(), dependencies(*index));
+                closures.insert(module, dependencies(*index));
             }
         }
         let missing = closures
@@ -354,9 +353,19 @@ impl GraphBodyOutput {
             .filter(|path| !closures.contains_key(*path))
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // One pass names every collected source by its key, whichever spelling of the root it was collected under.
+        let keyed: BTreeMap<String, usize> = indexes
+            .iter()
+            .filter_map(|(path, index)| {
+                crate::frontend::source_keys::source_key(&self.project_root, path).map(|key| (key, *index))
+            })
+            .collect();
         for module in missing {
-            let index = indexes
-                .get(&self.project_root.join(&module))
+            let index = keyed
+                .get(&module)
                 .ok_or_else(|| format!("ranked import {module} has no collected source"))?;
             closures.insert(module, dependencies(*index));
         }
@@ -377,10 +386,9 @@ impl GraphBodyOutput {
         package_identity: &str,
         publication: Option<Arc<incan_frontend::library_publication::ModulePublication>>,
     ) -> Result<(), String> {
-        let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
+        let Some(module_path) = crate::frontend::source_keys::source_key(&self.project_root, &module.file_path) else {
             return Ok(());
         };
-        let module_path = module_path.to_string_lossy().into_owned();
         if let Some(closures) = &mut self.import_closures {
             let related = if self.library_owner_census {
                 Vec::new()
@@ -1282,6 +1290,6 @@ pub(super) fn is_compiled_row_name(name: &[u8]) -> bool {
         && name.ends_with(b".crumb")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "graph_body_output_tests.rs"]
 pub(super) mod tests;

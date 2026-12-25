@@ -5,34 +5,39 @@
 //! state restored, so the host answers a typed compiler fault and decides what happens next.
 //!
 //! Bootstrap boundary (DD-0013, "Language and platform boundary", adaptation 3): besides the entry itself, the Rust
-//! kept here is what dev.8 Incan cannot express. Redirecting the process console for one activation (`console`) needs
-//! FFI that Incan refuses as unsafe. Footprint readings live in the platform resource probe, and returning freed heap
-//! in the platform's `release_free_heap`. The caller watch is a thread that observes the caller's socket while the
-//! compiler runs: dev.8 Incan cannot hand a socket to a thread, because a closure for `std::thread::spawn` cannot own a
-//! value without a native `Clone`, and shared carriers (`Arc`, channels, the platform's `Connection`) lack retained
-//! `Send` evidence. What a departed caller means is the host's decision (`incan_worker_host_native::abandon`).
+//! kept here is what dev.8 Incan cannot express. Redirecting the process console for one activation
+//! ([`crate::console`]) needs FFI that Incan refuses as unsafe. Footprint readings live in the platform resource probe,
+//! and returning freed heap in the platform's `release_free_heap`. The caller watch is a thread that observes the
+//! caller's socket while the compiler runs: dev.8 Incan cannot hand a socket to a thread, because a closure for
+//! `std::thread::spawn` cannot own a value without a native `Clone`, and shared carriers (`Arc`, channels, the
+//! platform's `Connection`) lack retained `Send` evidence. What a departed caller means is the host's decision
+//! (`incan_worker_host_native::abandon`).
 
-use std::io::PipeWriter;
-use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
 use incan_driver::invocation_inputs::{InvocationInputs, InvocationScope};
 use incan_driver::sources::discard_import_capture;
-use incan_worker_host_native::{
-    ActivationOutcome, CallerWatch, CompileRequest, WorkerActivation, WorkerCommand, WorkerHost,
-};
+use incan_worker_host_native::{ActivationOutcome, CompileRequest, WorkerActivation, WorkerCommand, WorkerHost};
 
+use crate::console;
 use crate::frontend::UnitCompiled;
+use crate::memory_readings::{footprint, live_heap};
 
-pub(crate) mod console;
+mod abandonment;
+
+use abandonment::Abandonment;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let arguments = crate::owner_scope::without_label(arguments);
     let startup = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::start_worker",
         launch_identity = arguments.get(1).map_or("", String::as_str),
     )
     .entered();
+    // The worker outlives the command that started it, so nothing else ends a linker that it leaves behind.
+    #[cfg(windows)]
+    incan_platform_clock::end_children_with_this_process()?;
     let mut host = incan_worker_host_native::start(arguments, footprint())?;
     let home = incan_worker_host_native::selected_home(&host);
     drop(startup);
@@ -103,6 +108,9 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
 /// the short-lived command exits with: its own status, or the status of a returned error, which [`crate::report`]
 /// prints as `main` does. A panic is contained and reported as such once the adapter's state is usable again.
 fn activate(request: &CompileRequest, host: &WorkerHost) -> ActivationOutcome {
+    // A file that cannot be emptied keeps older text before the new; the request does not depend on it.
+    #[cfg(windows)]
+    let _ = console::empty_error_file();
     let console = match console::Capture::open(
         Path::new(&request.stdout),
         Path::new(&request.stderr),
@@ -190,190 +198,30 @@ fn resident_stores() -> Vec<(&'static str, usize, u64)> {
     stores
 }
 
-/// The process's physical footprint in bytes, or -1 when it cannot be read.
-pub(crate) fn footprint() -> i64 {
-    incan_platform_clock::current_process_footprint()
-        .ok()
-        .and_then(|bytes| i64::try_from(bytes).ok())
-        .unwrap_or(-1)
-}
-
-/// libmalloc's statistics of the process's zones (`malloc_statistics_t`).
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Default)]
-struct MallocStatistics {
-    blocks_in_use: libc::c_uint,
-    size_in_use: libc::size_t,
-    max_size_in_use: libc::size_t,
-    size_allocated: libc::size_t,
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    /// libmalloc: sum the statistics of `zone`, or of every zone when null, into `stats`.
-    fn malloc_zone_statistics(zone: *mut libc::c_void, stats: *mut MallocStatistics);
-}
-
-/// The bytes in live allocations, which the worker host judges retention by: the allocator keeps blocks a compile
-/// freed resident, so the physical footprint overstates what the worker holds. -1 when it cannot be read.
-#[cfg(target_os = "macos")]
-pub(crate) fn live_heap() -> i64 {
-    let mut stats = MallocStatistics::default();
-    // SAFETY: a null zone asks libmalloc to sum every zone into `stats`, a valid exclusive out-parameter.
-    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
-    i64::try_from(stats.size_in_use).unwrap_or(-1)
-}
-
-/// Other systems judge retention by the physical footprint.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn live_heap() -> i64 {
-    -1
-}
-
-/// Observes an activation's caller while the compiler runs and hands a caller that left to the host's `abandon`,
-/// which withdraws the worker's socket and ends the process. Ending the watch closes its wake pipe, which ends the
-/// observing thread at once, so an activation's reply never waits on the observer.
-struct Abandonment {
-    wake: Option<PipeWriter>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    /// A one-activation process ends its observer with itself after disarming it.
-    retiring: bool,
-}
-
-impl Abandonment {
-    /// Start observing the caller the host lent for this activation.
-    fn watch(watch: CallerWatch, retiring: bool) -> Self {
-        let Ok(descriptor) = RawFd::try_from(watch.descriptor) else {
-            return Self::unobserved();
-        };
-        let mut observer = Self::observe(descriptor, move || incan_worker_host_native::abandon(&watch));
-        observer.retiring = retiring;
-        observer
-    }
-
-    /// Run `left` on an observing thread once the caller's side of `caller` closes, until the watch ends. Without a
-    /// wake pipe the activation runs unobserved, as one whose descriptor cannot be watched does.
-    fn observe(caller: RawFd, left: impl FnOnce() + Send + 'static) -> Self {
-        let Ok((woken, wake)) = std::io::pipe() else {
-            return Self::unobserved();
-        };
-        let thread = std::thread::spawn(move || {
-            if caller_left(caller, woken.as_raw_fd()) {
-                left();
-            }
-        });
-        Self {
-            wake: Some(wake),
-            thread: Some(thread),
-            retiring: false,
-        }
-    }
-
-    /// A watch that observes nothing.
-    fn unobserved() -> Self {
-        Self {
-            wake: None,
-            thread: None,
-            retiring: false,
-        }
-    }
-}
-
-impl Drop for Abandonment {
-    /// Stop observing once the activation has ended, before its reply is sent: closing the wake pipe ends the
-    /// observing thread's wait at once. Resident workers join before descriptor reuse; retiring workers end the
-    /// disarmed observer with their process.
-    fn drop(&mut self) {
-        drop(self.wake.take());
-        if let Some(thread) = self.thread.take()
-            && !self.retiring
-        {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// Wait until the caller's side of the connection closes (true) or the watch ends and closes the wake pipe (false).
-/// A caller sends nothing more while it waits; bytes it sends anyway stay for the host, and the observer then waits on
-/// the wake pipe alone for 100 ms at a time, so readable bytes do not keep this thread busy.
-fn caller_left(caller: RawFd, wake: RawFd) -> bool {
-    loop {
-        let mut descriptors = [readable(caller), readable(wake)];
-        // SAFETY: both descriptors are initialized and open for this call: the host keeps the caller's connection open
-        // until the watch ends, and the observing thread owns the wake pipe's reading end.
-        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if descriptors[1].revents != 0 {
-            return false;
-        }
-        if descriptors[0].revents & libc::POLLHUP != 0 {
-            return true;
-        }
-        let mut byte = [0_u8; 1];
-        // SAFETY: the buffer is one writable byte and the descriptor is the caller's open connection.
-        if unsafe { libc::recv(caller, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK) } == 0 {
-            return true;
-        }
-        let mut wake_only = [readable(wake)];
-        // SAFETY: the observing thread owns the wake pipe's reading end for the duration of this call.
-        if unsafe { libc::poll(wake_only.as_mut_ptr(), 1, 100) } > 0 {
-            return false;
-        }
-    }
-}
-
-/// A poll entry that waits for `descriptor` to become readable or hang up.
-fn readable(descriptor: RawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd: descriptor,
-        events: libc::POLLIN,
-        revents: 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use super::serve;
 
-    use super::Abandonment;
-
-    /// Ending an active watch wakes its observer before replying to the connected caller.
-    #[test]
-    fn ending_a_watch_does_not_wait_for_the_connected_caller() -> Result<(), Box<dyn std::error::Error>> {
-        let (caller, _peer) = UnixStream::pair()?;
-        let (left, reported) = mpsc::channel();
-        let watch = Abandonment::observe(caller.as_raw_fd(), move || {
-            let _ = left.send(());
-        });
-        // The observer is now waiting on the caller, which stays connected, as during a short activation.
-        std::thread::sleep(Duration::from_millis(20));
-        let ending = Instant::now();
-        drop(watch);
-        let waited = ending.elapsed();
-        assert!(waited < Duration::from_millis(50), "ending the watch waited {waited:?}");
-        assert!(reported.try_recv().is_err(), "a connected caller was reported as gone");
-        Ok(())
+    /// Why the worker does not start with these arguments. Their paths are relative, which is refused after the count.
+    fn refusal(arguments: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let arguments = arguments
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect::<Vec<_>>();
+        Ok(serve(&arguments).err().ok_or("the worker started")?.to_string())
     }
 
-    /// A departed caller is reported while the activation is still running.
+    /// The label of the owner's scope is accepted as the last argument and not counted; another one more is refused.
     #[test]
-    fn a_caller_that_leaves_during_the_activation_is_reported() -> Result<(), Box<dyn std::error::Error>> {
-        let (caller, peer) = UnixStream::pair()?;
-        let (left, reported) = mpsc::channel();
-        let watch = Abandonment::observe(caller.as_raw_fd(), move || {
-            let _ = left.send(());
-        });
-        drop(peer);
-        reported.recv_timeout(Duration::from_secs(5))?;
-        drop(watch);
+    fn the_owner_scope_is_not_one_of_the_worker_s_arguments() -> Result<(), Box<dyn std::error::Error>> {
+        const SCOPE: &str = "--owner-scope=my folder:7/a.lock";
+        let paths = "must be absolute";
+        assert!(refusal(&["socket", "7", "ready", "home"])?.contains(paths));
+        assert!(refusal(&["socket", "7", "ready", "home", SCOPE])?.contains(paths));
+        assert!(refusal(&["socket", "7", "ready", "home", "authority", SCOPE])?.contains(paths));
+        assert!(refusal(&["socket", "7", "ready", SCOPE])?.starts_with("usage: "));
+        assert!(refusal(&["socket", "7", "ready", "home", "authority", "--other=x"])?.starts_with("usage: "));
+        assert!(refusal(&["socket", "7", "ready", "home", "authority", SCOPE, SCOPE])?.starts_with("usage: "));
         Ok(())
     }
 }

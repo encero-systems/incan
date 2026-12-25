@@ -116,13 +116,18 @@ fn loaf_imports_complete_and_hover_from_the_engine_index() -> Result<(), Box<dyn
 /// the document version it was prepared in.
 #[test]
 fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::error::Error>> {
-    use super::{graph_navigation::GraphRequest, live_documents::LiveDocuments};
+    use super::{
+        graph_navigation::GraphRequest,
+        live_documents::{LiveDocuments, resolved},
+    };
     use tower_lsp::lsp_types::Url;
 
     let path = std::env::temp_dir().join("incan-lsp-navigation-fixture.incn");
     let uri = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
     let sibling_path = path.with_file_name("incan-lsp-navigation-sibling.incn");
     let sibling = Url::from_file_path(&sibling_path).map_err(|()| "the sibling path is not absolute")?;
+    // A buffer is held under its resolved path, also when its file is not on disk.
+    let sibling_path = resolved(&sibling_path);
     let mut live = LiveDocuments::default();
     let buffer = live
         .update(&uri, "é = helper()\n".into(), 3, true)

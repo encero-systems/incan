@@ -185,15 +185,16 @@ fn checked_native_handoff_refuses_a_legacy_fixture_packet() -> Result<(), Box<dy
 
 /// A handed-off compile watches the pipe its caller holds: a byte the caller writes changes nothing, and once the
 /// caller's end closes, as it does when the caller's process ends, the watch returns, so the orphan exits.
-#[cfg(unix)]
 #[test]
 fn a_handed_off_compile_sees_its_caller_leave() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
-    use std::os::fd::AsRawFd;
     let (reader, mut writer) = std::io::pipe()?;
-    let caller = reader.as_raw_fd();
     let (left, observed) = std::sync::mpsc::channel();
     let watch = std::thread::spawn(move || {
+        #[cfg(unix)]
+        let caller = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        #[cfg(windows)]
+        let caller = &reader;
         let _ = left.send(crate::rustc_process::caller_pipe_closed(caller));
         drop(reader);
     });
@@ -208,5 +209,39 @@ fn a_handed_off_compile_sees_its_caller_leave() -> Result<(), Box<dyn std::error
         "the watch missed its caller leaving"
     );
     watch.join().map_err(|_| "the watch panicked")?;
+    Ok(())
+}
+
+/// The label of the owner's scope is accepted as the hand-off worker's last argument, and is neither one of its two
+/// folders nor a link option.
+#[test]
+fn the_owner_scope_is_not_an_argument_of_the_handoff_worker() -> Result<(), Box<dyn std::error::Error>> {
+    const SCOPE: &str = "--owner-scope=my folder:7/a.lock";
+    let folder = tempfile::tempdir()?;
+    let exchange = folder.path().display().to_string();
+    let missing = folder.path().join("missing").display().to_string();
+    let refusal = |arguments: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let arguments = arguments
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect::<Vec<_>>();
+        let refused = crate::rustc_process::serve_worker(&arguments);
+        Ok(refused.err().ok_or("the worker started")?.to_string())
+    };
+    assert!(refusal(&[&exchange])?.starts_with("usage: "));
+    assert!(refusal(&[&exchange, SCOPE])?.starts_with("usage: "));
+    assert!(!refusal(&[&missing, "sysroot"])?.starts_with("usage: "));
+    assert!(!refusal(&[&missing, "sysroot", SCOPE])?.starts_with("usage: "));
+
+    let given = ["-Clink-arg=x".to_owned(), SCOPE.to_owned()];
+    assert_eq!(crate::owner_scope::without_label(&given), &given[..1]);
+    assert_eq!(crate::owner_scope::without_label(&given[..1]), &given[..1]);
+    for untouched in [
+        [SCOPE, "-Clink-arg=x"],
+        ["-Clink-arg=x", "-Clink-arg=--owner-scope=my folder:"],
+    ] {
+        let untouched = untouched.map(str::to_owned);
+        assert_eq!(crate::owner_scope::without_label(&untouched), &untouched);
+    }
     Ok(())
 }

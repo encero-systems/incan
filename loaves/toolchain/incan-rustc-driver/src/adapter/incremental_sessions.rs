@@ -13,12 +13,15 @@ const INDEX: &str = ".sessions-v1";
 const FILES: &str = ".session-files-v1";
 
 impl PrivateOutput {
-    /// Select rustc's existing session path of `scope` for these linked crate generations, then retire older indexed
-    /// paths.
+    /// Select rustc's existing session path of `scope` for the compiler generation `producer` and these linked crate
+    /// generations, then retire older indexed paths. Rustc decides which objects of a session to keep by the inputs it
+    /// tracks, and a frame's tracked input is its checked meaning, not the lowering that produced it: a session is
+    /// therefore never shared between two compiler generations.
     pub(super) fn incremental_session(
         &self,
         parent: &Path,
         scope: &str,
+        producer: &str,
         linked: &[(String, PathBuf)],
     ) -> Result<PathBuf, DriverError> {
         let mut crates = linked
@@ -30,6 +33,7 @@ impl PrivateOutput {
             })
             .collect::<Vec<_>>();
         crates.sort();
+        crates.push(format!("producer\t{producer}"));
         let digest = incan_semantics_core::semantic_digest::semantic_digest(&crates)
             .map_err(|error| DriverError::Invocation(format!("cannot fingerprint linked crates: {error}")))?;
         let prefix = format!(".{scope}.");
