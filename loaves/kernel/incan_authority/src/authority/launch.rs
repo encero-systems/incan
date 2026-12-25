@@ -597,6 +597,47 @@ mod tests {
         assert_eq!(variable_names(), "TEMP and TMP");
     }
 
+    /// A contained launch projects what the host can enforce and refuses the rest by name: a program to start is one
+    /// file, never a folder or every program, and every file means the root on Unix, while Windows has no one root.
+    #[test]
+    fn a_grant_the_host_cannot_enforce_refuses_the_launch() -> Result<(), Box<dyn std::error::Error>> {
+        let root = ceiling_root("projected")?;
+        std::fs::write(root.join("tool.exe"), "")?;
+        let base = root.to_string_lossy().into_owned();
+        let catalog = serde_json::to_string(&[
+            typed_declaration("fs", "read", &["path"], ScopeValueKind::PhysicalPath),
+            typed_declaration("process", "spawn", &["executable"], ScopeValueKind::PhysicalPath),
+        ])?;
+        let launch = |grant: &str| {
+            let sources = vec![(base.clone(), vec![grant.to_owned()])];
+            prepare_launch_authority(&catalog, "governed", "first", sources, None)
+        };
+        let [file, folder, any, all] = [
+            "host.process.spawn:executable=tool.exe",
+            "host.process.spawn:executable=.",
+            "host.process.spawn",
+            "host.fs.read",
+        ]
+        .map(launch);
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(file?.execute, [root.join("tool.exe").to_string_lossy()]);
+        let refusals = [
+            (
+                folder,
+                format!("`host.process.spawn` with scope `executable={}`", root.display()),
+            ),
+            (any, "`host.process.spawn` with scope `all scopes`".into()),
+        ];
+        for (launch, named) in refusals {
+            assert!(launch.is_err_and(|reason| reason.contains(&named)), "{named}");
+        }
+        match all {
+            Ok(launch) => assert!(cfg!(unix) && launch.read == ["/"]),
+            Err(reason) => assert!(cfg!(windows) && reason.contains("`host.fs.read` with scope `all scopes`")),
+        }
+        Ok(())
+    }
+
     /// A physical folder for one test's ceiling, made fresh under the host's temporary folder.
     fn ceiling_root(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("incan-launch-{name}-{}", std::process::id()));
