@@ -1,0 +1,109 @@
+"""
+Host path text as release scripts, repository checks and Oven read it: whether a path is absolute, a path a document
+names placed against the folder of that document, a path with its `.` and `..` components folded away, the place of a
+path in a root, a place joined below a root and split into its names, and a relative spelling between two folders.
+
+Absolute paths and folding follow the host's own path rules through Rust's standard path type: on Windows a drive or a
+network path is absolute and `\\` separates components as well as `/`; every other host reads `/` alone. A place in a
+root is read as `path_components.place_below` reads it, so on Windows either path may carry the verbatim prefix and
+either separator, and case folds. Places are compared as both paths are spelled: resolve both, or neither, first.
+"""
+
+from rust::std::path import MAIN_SEPARATOR_STR, Path as RustPath, PathBuf
+from std.fs import Path
+from loaf.path_components import path_within, place_below
+
+
+pub def is_absolute_path(text: str) -> bool:
+    """Whether `text` is an absolute path on this host: from `/` on Unix, from a drive or a share on Windows."""
+    return RustPath.new(text).is_absolute()
+
+
+pub def placed_path(base: Path, value: str) -> Path:
+    """`value` as it is when absolute, or placed below `base`, the folder of the document that names it."""
+    if is_absolute_path(value):
+        return Path(value)
+    return base.joinpath(value)
+
+
+pub def folded_path(base: str, path: str) -> str:
+    """
+    `path`, absolute or relative to `base`, with its `.` components dropped and each `..` folded into the component
+    before it. A `..` at the root stays at the root, and a Windows drive or share keeps its prefix.
+    """
+    mut folded = PathBuf.new()
+    for part in RustPath.new(base).join(path).iter():
+        text = str(part.to_string_lossy())
+        if text == "..":
+            _ = folded.pop()
+        elif text != ".":
+            folded.push(part)
+    return str(folded.to_string_lossy())
+
+
+pub def place_in(path: str, root: str) -> Option[str]:
+    """
+    The place of `path` in `root`, its components joined with `/`, empty for `root` itself, or `None` when `path` is
+    neither `root` nor below it. A place with a `.` or `..` component is not in the root.
+    """
+    if let Some(place) = place_below(path, root):
+        return Some(place)
+    if path_within(path, root) and path_within(root, path):
+        return Some("")
+    return None
+
+
+pub def relative_text(path: str, root: str) -> str:
+    """The place of `path` below `root` with `/` between its components, or `path` as given when it is not below."""
+    return place_below(path, root).unwrap_or(path)
+
+
+pub def place_parts(text: str) -> list[str]:
+    """
+    The components of a relative host path or of a place, split at `/` and at the host's own separator, so a place
+    written on Windows with `\\` reads as the same components as one written with `/`. Empty components are kept, and
+    case is kept as written.
+    """
+    return text.replace(MAIN_SEPARATOR_STR, "/").split("/")
+
+
+pub def joined_place(root: str, place: str) -> str:
+    """
+    The host path of `place`, written with `/` or the host's separator, below `root`: each component of `place`
+    joined with the host's separator, so a recorded path holds one separator. Empty components are skipped; case is
+    kept as written.
+    """
+    mut path = Path(root)
+    for component in place_parts(place):
+        if component != "":
+            path = path.joinpath(component)
+    return path.0
+
+
+pub def relative_place(root: str, target: str) -> Result[str, str]:
+    """
+    How a file in the folder `root`, an absolute host path, spells the path to `target`, absolute or relative to
+    `root`: `..` for each component of `root` that `target` does not share, then the rest of `target`, with `/`
+    between them; `.` for `root` itself. Both are folded first (`folded_path`), then their components are compared as
+    spelled, without folding case: both sides come resolved, so each component has its stored case. Paths on two
+    drives or network shares have no relative spelling and are refused by name.
+    """
+    base = folded_components(root, "")
+    wanted = folded_components(root, target)
+    mut common = 0
+    while common < len(base) and common < len(wanted) and base[common] == wanted[common]:
+        common += 1
+    if common == 0:
+        return Err(f"{target} is on another drive or share than {root}, so no relative path reaches it")
+    parts = [".." for _ in range(len(base) - common)] + wanted[common:]
+    if len(parts) == 0:
+        return Ok(".")
+    return Ok("/".join(parts))
+
+
+def folded_components(base: str, path: str) -> list[str]:
+    """The components of `path` placed against `base` and folded, as the host reads them: drive, share or root first."""
+    mut found: list[str] = []
+    for part in RustPath.new(folded_path(base, path)).iter():
+        found.append(str(part.to_string_lossy()))
+    return found

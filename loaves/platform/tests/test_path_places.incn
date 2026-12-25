@@ -1,0 +1,104 @@
+"""Absolute paths, placed and folded paths, and places in a root, as the host reads them."""
+
+from rust::std::env import temp_dir
+from rust::std::env::consts import OS
+from std.fs import Path
+from std.testing import platform, skipif
+from loaf.path_places import (
+    folded_path, is_absolute_path, joined_place, place_in, place_parts, placed_path, relative_place, relative_text,
+)
+
+
+pub def test_a_rooted_path_is_absolute_and_a_relative_one_is_placed_below_its_folder() -> Result[None, str]:
+    """A path from this host's root is absolute and kept; a relative one is placed below the naming folder."""
+    root = Path(str(temp_dir().display()))
+    assert is_absolute_path(root.0)
+    assert not is_absolute_path("toolchains/0.6")
+    assert not is_absolute_path("")
+    assert placed_path(root, root.joinpath("rust").0).0 == root.joinpath("rust").0
+    assert placed_path(root, "registry/closure.toml").0 == root.joinpath("registry/closure.toml").0
+    return Ok(None)
+
+
+pub def test_a_place_in_a_root_is_read_by_component() -> Result[None, str]:
+    """
+    A place is joined with `/` and is empty for the root itself; a sibling with a longer name is not in the root, a
+    place that steps out with `..` is not either, and doubled or trailing separators name no component.
+    """
+    root = Path(str(temp_dir().display())).joinpath("out").0
+    assert place_in(f"{root}/run/gate.log", root) == Some("run/gate.log")
+    assert place_in(root, root) == Some("")
+    assert place_in(f"{root}put/gate.log", root) == None
+    assert place_in(f"{root}/../etc/passwd", root) == None
+    assert place_in(f"{root}//run/gate.log", f"{root}/") == Some("run/gate.log")
+    assert relative_text(f"{root}/docs/page.md", root) == "docs/page.md"
+    assert relative_text("/elsewhere/page.md", root) == "/elsewhere/page.md"
+    assert relative_text(root, root) == root
+    return Ok(None)
+
+
+pub def test_a_folded_path_drops_its_dot_components() -> Result[None, str]:
+    """`.` drops and `..` folds against the base, an absolute path replaces the base, and the root is kept."""
+    root = Path(str(temp_dir().display()))
+    assert folded_path(root.joinpath("loaves/data").0, "../../stdlib/./core") == root.joinpath("stdlib/core").0
+    assert folded_path(root.0, root.joinpath("opt/../stdlib").0) == root.joinpath("stdlib").0
+    assert folded_path(root.0, "loaves") == root.joinpath("loaves").0
+    return Ok(None)
+
+
+@skipif(platform() != "windows", reason="drive, share and verbatim spellings are Windows paths")
+pub def test_windows_drive_share_and_verbatim_paths_are_read_as_windows_reads_them() -> Result[None, str]:
+    """
+    1. A drive with a separator, a share and a verbatim path are absolute; a drive without a separator is not.
+    2. A place in a root matches either separator and the verbatim prefix, folds case, and is not on another drive.
+    3. Folding keeps the drive.
+    """
+    # 1. Windows reads `C:incan` against the drive's current folder.
+    for path in ["C:\\Users\\incan", "C:/Users/incan", "\\\\?\\C:\\Users\\incan", "\\\\server\\share\\incan"]:
+        assert is_absolute_path(path), path
+    assert not is_absolute_path("C:incan")
+    assert placed_path(Path("C:\\home"), "D:\\rust").0 == "D:\\rust"
+    # 2. The place keeps the components `path` spells.
+    assert place_in("C:\\out\\run\\gate.log", "C:\\out") == Some("run/gate.log")
+    assert place_in("C:/out/run/gate.log", "\\\\?\\c:\\OUT") == Some("run/gate.log")
+    assert place_in("C:\\OUT", "c:\\out") == Some("")
+    assert place_in("D:\\out\\gate.log", "C:\\out") == None
+    # 3. `..` never leaves the drive.
+    assert folded_path("C:\\repo\\loaves", "..\\stdlib") == "C:\\repo\\stdlib"
+    assert folded_path("C:\\repo", "..\\..\\stdlib") == "C:\\stdlib"
+    return Ok(None)
+
+
+pub def test_a_relative_place_walks_components_and_refuses_paths_without_a_shared_root() -> Result[None, str]:
+    """
+    1. A place beside or below the root is reached by `..` and names joined with `/`; the root itself is `.`.
+    2. `.` and `..` in the target are folded first, and a relative target is read from the root.
+    3. Two paths that share no root component, as two Windows drives or two network shares do, have no relative path.
+    """
+    # 1. Components, not text: `/a/bc` is not below `/a/b`.
+    assert relative_place("/a/b", "/a/b/c/d")? == "c/d"
+    assert relative_place("/a/b", "/a/bc")? == "../bc"
+    assert relative_place("/a/b", "/a/b")? == "."
+    assert relative_place("/a/b/c", "/x")? == "../../../x"
+    # 2. Folded before the walk.
+    assert relative_place("/a/b", "../c/./d")? == "../c/d"
+    assert relative_place("/", "x/../y")? == "y"
+    # 3. Only Windows reads a drive or a share as a root of its own.
+    if OS == "windows":
+        for root, target in [("C:\\a", "D:\\a"), ("\\\\s\\x\\a", "\\\\t\\y\\a")]:
+            match relative_place(root, target):
+                Ok(found) => return Err(f"two roots gave a relative path: {found}")
+                Err(reason) =>
+                    assert "another drive or share" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_place_is_joined_and_split_with_the_host_separator() -> Result[None, str]:
+    """A place written with `/` is joined below a root with the host's separator, and split back into its names."""
+    assert joined_place("/r", "a/b") == Path("/r").joinpath("a").joinpath("b").0
+    assert joined_place("/r", "") == "/r"
+    assert place_parts("a/b") == ["a", "b"]
+    if OS == "windows":
+        assert joined_place("C:\\r", "a/b") == "C:\\r\\a\\b"
+        assert place_parts("a\\b/c") == ["a", "b", "c"]
+    return Ok(None)

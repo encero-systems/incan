@@ -15,18 +15,27 @@ pub mod channel;
 pub mod collections;
 pub mod crumb;
 pub mod directory;
+mod environment_names;
 pub mod errors;
 pub mod file;
+pub mod file_mode;
 pub mod file_status;
+pub mod filesystem;
 pub mod frozen;
 mod image_load;
 pub mod iter;
 #[doc(hidden)]
 pub mod json;
+pub mod links;
 pub mod locking;
 pub mod mapping;
 pub mod num;
+mod os_text;
+pub mod ownership;
+pub mod path_spelling;
+mod pipes;
 mod positions;
+pub mod program_files;
 pub mod race;
 pub mod reflection;
 pub mod runtime;
@@ -34,9 +43,12 @@ pub mod strings;
 pub mod sync;
 pub mod task;
 pub mod time;
+pub mod tree_removal;
 pub use incan_crumb_codec::unicode_names;
 pub mod validation;
 
+pub use environment_names::{environment_name_key, same_environment_name};
+pub use os_text::{os_string_bytes, os_string_from_bytes};
 pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTypeClassName};
 
 /// Internal re-exports used by compiler-generated code and primitive async sources.
@@ -45,6 +57,10 @@ pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTyp
 pub mod __private {
     #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
     pub use crate::image_load::main_executable_load_bias;
+    #[cfg(windows)]
+    pub use crate::image_load::main_executable_path;
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    pub use crate::image_load::{main_executable_base, main_executable_headers};
     #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     pub use crate::image_load::{main_executable_load_commands, main_executable_mapped_segment, main_executable_slide};
     pub use tokio;

@@ -1,6 +1,7 @@
 from rust::std::string import String as RustString
 from rust::encoding_rs import Encoding
 from rust::std::io import Error as NativeIoError, ErrorKind
+from rust::incan_std_primitives::filesystem import error_kind
 from std.primitives.fs.file import FileHandle as PrimitiveFile
 from std.primitives.fs.path import PrimitivePath
 pub from std.fs.path import Path
@@ -639,8 +640,14 @@ def _plus_mode(base: str, readable: bool) -> str:
 
 
 def _file_error(path: Path, operation: str, error: NativeIoError) -> IoError:
-    """Attach the filesystem operation and path to the host's structured failure kind."""
-    return _fs_error(path, operation, _file_error_kind(error.kind()), str(error))
+    """
+    Attach the filesystem operation and path to the host's structured failure kind. A Windows number that Rust does not
+    sort, such as a file another program holds, is read by its number.
+    """
+    mut kind = _file_error_kind(error.kind())
+    if kind == "other":
+        kind = error_kind(str(error))
+    return _fs_error(path, operation, kind, str(error))
 
 
 def _file_error_kind(kind: ErrorKind) -> str:
@@ -655,6 +662,8 @@ def _file_error_kind(kind: ErrorKind) -> str:
         return "cross_device"
     if kind == ErrorKind.Unsupported:
         return "unsupported"
+    if kind == ErrorKind.ResourceBusy or kind == ErrorKind.ExecutableFileBusy:
+        return "busy"
     if kind == ErrorKind.InvalidInput:
         return "invalid_input"
     if kind == ErrorKind.UnexpectedEof:

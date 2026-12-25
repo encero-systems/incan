@@ -7,18 +7,28 @@
 use std::fs::{File as RustFile, OpenOptions};
 use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 
+pub use crate::pipes::pipe_files;
+
 /// An owned host file that preserves I/O error kinds across the Incan boundary.
 ///
 /// Rust drops the file when its Incan owner leaves scope.
 #[derive(Debug)]
 pub struct File {
     inner: RustFile,
+    /// The handle was opened to write or append, so it can have something to synchronize.
+    writes: bool,
 }
 
 impl File {
+    /// Take over a file that Rust code opened, such as one end of [`pipe_files`]. `writes` says whether the handle was
+    /// opened to write or append; a file does not tell, and it decides what a synchronizing call does on Windows.
+    pub fn from_std(file: RustFile, writes: bool) -> Self {
+        Self { inner: file, writes }
+    }
+
     /// Open an owned read-only handle.
     pub fn open_read_native(path: &str) -> io::Result<Self> {
-        RustFile::open(path).map(|inner| Self { inner })
+        RustFile::open(path).map(|inner| Self { inner, writes: false })
     }
 
     /// Open an owned handle from explicit host flags without applying higher-level mode policy.
@@ -39,7 +49,10 @@ impl File {
             .truncate(truncating)
             .create(creating)
             .create_new(creating_new);
-        options.open(path).map(|inner| Self { inner })
+        options.open(path).map(|inner| Self {
+            inner,
+            writes: writable || appendable,
+        })
     }
 
     /// Read at most `max_bytes`, allowing a short read and returning an empty vector at EOF.
@@ -97,13 +110,28 @@ impl File {
     }
 
     /// Ask the host to synchronize file data and metadata to durable storage.
+    ///
+    /// A handle opened only to read has written nothing, so this succeeds. On Unix the host still synchronizes what
+    /// others wrote to the file; Windows does not let such a handle do that, and nothing is synchronized there.
     pub fn sync_native(&mut self) -> io::Result<()> {
+        if self.nothing_to_sync() {
+            return Ok(());
+        }
         self.inner.sync_all()
     }
 
-    /// Ask the host to synchronize file data without requiring all metadata.
+    /// Ask the host to synchronize file data without requiring all metadata, under the rules of
+    /// [`File::sync_native`] for a handle opened only to read.
     pub fn sync_data_native(&mut self) -> io::Result<()> {
+        if self.nothing_to_sync() {
+            return Ok(());
+        }
         self.inner.sync_data()
+    }
+
+    /// Whether this is a Windows handle opened only to read, which Windows refuses to flush.
+    fn nothing_to_sync(&self) -> bool {
+        cfg!(windows) && !self.writes
     }
 
     // The stage seed's standard modules call these with a text error; a seed compiles its own modules against the
@@ -192,6 +220,19 @@ mod tests {
     use std::fs;
     use std::io::ErrorKind;
 
+    /// A file made from the read end of a pipe reads what the write end received, then the end.
+    #[test]
+    fn a_pipe_end_reads_as_a_file() -> Result<(), Box<dyn std::error::Error>> {
+        let (reader, writer) = super::pipe_files()?;
+        let (mut reader, mut writer) = (File::from_std(reader, false), File::from_std(writer, true));
+        writer.write_all(b"abcdef")?;
+        drop(writer);
+        assert_eq!(reader.read_chunk(4)?, b"abcd");
+        assert_eq!(reader.read_chunk(4)?, b"ef");
+        assert_eq!(reader.read_chunk(4)?, b"");
+        Ok(())
+    }
+
     /// Bounded reads permit short final chunks, report EOF and keep independent cursors.
     #[test]
     fn bounded_reads_and_independent_cursors() -> Result<(), Box<dyn std::error::Error>> {
@@ -205,6 +246,25 @@ mod tests {
         assert_eq!(first.read_chunk(8)?, b"defg");
         assert_eq!(first.read_chunk(1)?, b"");
         assert_eq!(second.read_chunk(1)?, b"a");
+        Ok(())
+    }
+
+    /// Both synchronizing calls succeed on a handle opened only to read, to write or to append.
+    #[test]
+    fn every_kind_of_handle_can_be_synchronized() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join("synchronized.bin");
+        fs::write(&path, b"x")?;
+        let text = path.to_str().ok_or("test path is not UTF-8")?;
+        for mut file in [
+            File::open_read_native(text)?,
+            File::open_options_native(text, true, false, false, false, false, false)?,
+            File::open_options_native(text, false, true, false, false, false, false)?,
+            File::open_options_native(text, false, false, true, false, false, false)?,
+        ] {
+            file.sync_native()?;
+            file.sync_data_native()?;
+        }
         Ok(())
     }
 

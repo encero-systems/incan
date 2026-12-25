@@ -576,6 +576,69 @@ mod tests {
         Ok(())
     }
 
+    /// On Windows every field equals what the system's older handle query and the standard library's metadata report:
+    /// the 64-bit file index, the short volume number, size, links, attributes and write time.
+    #[cfg(windows)]
+    #[test]
+    fn windows_fields_are_the_handle_fields() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+
+        /// `BY_HANDLE_FILE_INFORMATION`: attributes, three times, volume number, size, links and index, each 64-bit
+        /// value in two halves.
+        #[repr(C)]
+        #[derive(Default)]
+        struct HandleInformation {
+            attributes: u32,
+            times: [u32; 6],
+            volume: u32,
+            size: [u32; 2],
+            links: u32,
+            index: [u32; 2],
+        }
+        // The record above is declared apart from the one under test, so that a wrong field there is seen here.
+        #[allow(clashing_extern_declarations)]
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Write what the system records about an open file.
+            fn GetFileInformationByHandle(file: *mut std::ffi::c_void, information: *mut HandleInformation) -> i32;
+        }
+        /// Seconds from the start of 1601, where Windows counts from, to the start of 1970.
+        const EPOCH_SECONDS: i64 = 11_644_473_600;
+
+        let directory = tempdir()?;
+        let path = directory.path().join("entry");
+        fs::write(&path, b"payload")?;
+        fs::hard_link(&path, directory.path().join("second"))?;
+        let file = File::open(&path)?;
+        let mut information = HandleInformation::default();
+        // SAFETY: the handle is open and the structure has the documented layout.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut information) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let join = |halves: [u32; 2]| (u64::from(halves[0]) << 32) | u64::from(halves[1]);
+        let metadata = file.metadata()?;
+        for status in [
+            FileStatus::of_file(&file)?,
+            FileStatus::of_path(&path, true)?,
+            FileStatus::of_path(&path, false)?,
+        ] {
+            assert_eq!(status.file_id.cast_unsigned(), join(information.index));
+            assert_eq!(
+                status.volume.cast_unsigned() & 0xFFFF_FFFF,
+                u64::from(information.volume)
+            );
+            assert_eq!(status.size.cast_unsigned(), join(information.size));
+            assert_eq!(status.mode, i64::from(information.attributes));
+            assert_eq!(status.size.cast_unsigned(), metadata.file_size());
+            assert_eq!(i64::from(information.links), i64::from(status.links));
+            let ticks = i64::try_from(metadata.last_write_time())?;
+            assert_eq!(status.modified_seconds, ticks / 10_000_000 - EPOCH_SECONDS);
+            assert_eq!(status.modified_nanos, ticks % 10_000_000 * 100);
+            assert!(status.regular && !status.link && !status.directory && !status.readonly);
+        }
+        Ok(())
+    }
+
     /// A junction observed without following is a link and not a directory; followed, it is its target.
     #[cfg(windows)]
     #[test]
@@ -584,7 +647,7 @@ mod tests {
         let target = directory.path().join("target");
         fs::create_dir(&target)?;
         let junction = directory.path().join("junction");
-        make_junction(&junction, &target)?;
+        crate::links::create_junction(&target, &junction)?;
         let unfollowed = FileStatus::of_path(&junction, false)?;
         assert!(unfollowed.link && !unfollowed.directory && !unfollowed.regular);
         let followed = FileStatus::of_path(&junction, true)?;
@@ -601,7 +664,7 @@ mod tests {
         let target = directory.path().join("target");
         fs::create_dir(&target)?;
         let junction = directory.path().join("junction");
-        make_junction(&junction, &target)?;
+        crate::links::create_junction(&target, &junction)?;
         fs::remove_dir(&target)?;
         assert!(FileStatus::of_path(&junction, false)?.link);
         assert!(FileStatus::of_path(&junction, true).is_err());
@@ -637,23 +700,6 @@ mod tests {
         permissions.set_readonly(false);
         fs::set_permissions(&path, permissions)?;
         assert!(status.readonly && status.regular && !status.link);
-        Ok(())
-    }
-
-    /// Make a junction with the command shell, which needs no privilege.
-    #[cfg(windows)]
-    fn make_junction(junction: &std::path::Path, target: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        let status = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(junction)
-            .arg(target)
-            .stdout(std::process::Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(format!("mklink /J exited with {status}").into());
-        }
         Ok(())
     }
 }
