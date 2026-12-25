@@ -11,6 +11,7 @@ pub mod backend;
 mod call_site_type_args;
 pub mod diagnostics;
 pub mod semantic_tokens;
+pub mod session;
 #[cfg(test)]
 mod test_rows;
 

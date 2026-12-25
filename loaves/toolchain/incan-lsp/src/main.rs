@@ -7,11 +7,10 @@
 //!
 //! The LSP communicates via stdin/stdout using the Language Server Protocol.
 
-use incan_lsp::IncanLanguageServer;
+use incan_lsp::session;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
-use tower_lsp::{LspService, Server};
 
 /// Run standalone flags or the stdio server on threads with the compiler's stack budget.
 fn main() -> ExitCode {
@@ -43,12 +42,10 @@ fn main() -> ExitCode {
         }
     };
 
-    runtime.block_on(async {
-        let stdin = tokio::io::stdin();
-        let stdout = tokio::io::stdout();
-        let (service, socket) = LspService::new(move |client| IncanLanguageServer::new(client, Arc::clone(&profile)));
-        Server::new(stdin, stdout, socket).serve(service).await;
-        ExitCode::SUCCESS
+    session::run_to_end(runtime, async {
+        session::serve(tokio::io::stdin(), tokio::io::stdout(), profile)
+            .await
+            .into()
     })
 }
 
