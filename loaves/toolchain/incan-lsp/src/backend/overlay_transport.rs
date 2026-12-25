@@ -387,4 +387,41 @@ mod tests {
         assert!(read_reply(&mut b"{}".as_slice(), 5).is_err());
         Ok(())
     }
+
+    /// Ending the overlay child also ends what it started, both when it is stopped while it runs and when it has
+    /// already ended by itself. A process that lives on keeps the answer pipe open, so the pipe ends only with the
+    /// last.
+    #[cfg(windows)]
+    #[test]
+    fn what_the_overlay_child_started_ends_with_it() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{BufRead, Read};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const PING: &str = "ping -n 60 127.0.0.1";
+
+        for (line, stopped) in [(format!("{PING} & rem"), true), (format!("start /b {PING}"), false)] {
+            let mut process = super::Process::default();
+            let mut command = Command::new("cmd");
+            command.args(["/d", "/c", &line]).stdin(Stdio::null());
+            command.stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = process.spawn(&mut command)?;
+            let mut output = std::io::BufReader::new(child.stdout.take().ok_or("the child has no output")?);
+            process.child = Some(child);
+            // The second process runs once its first text arrives.
+            let mut text = String::new();
+            while text.trim().is_empty() {
+                assert_ne!(output.read_line(&mut text)?, 0, "`{line}` started nothing");
+            }
+            let started = Instant::now();
+            if stopped {
+                process.stop()?;
+            } else {
+                process.finish()?;
+            }
+            output.read_to_end(&mut Vec::new())?;
+            assert!(started.elapsed() < Duration::from_secs(20), "`{line}` left a process");
+        }
+        Ok(())
+    }
 }
