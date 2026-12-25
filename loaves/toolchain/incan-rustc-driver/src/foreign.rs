@@ -43,6 +43,7 @@ pub(crate) fn items(
 pub(crate) fn linked_archives(
     foreign: &[crate::native_requirements::ForeignUse],
     rustc_args: &[String],
+    target: &str,
 ) -> Vec<PathBuf> {
     let mut names = Vec::new();
     for used in foreign {
@@ -51,11 +52,25 @@ pub(crate) fn linked_archives(
             names.push(declaration.library.clone());
         }
     }
-    static_archives(&names, rustc_args)
+    static_archives(&names, rustc_args, target)
+}
+
+/// The file names a static library `name` is looked for under on `target`, in order: the target's own (`name.lib` on
+/// Windows, `libname.a` elsewhere), then `libname.a`, which the Windows linker also reads.
+fn static_file_names(name: &str, target: &str) -> Vec<String> {
+    let archive = format!("lib{name}.a");
+    let Some(target) = crate::adapter::development_link::described(target) else {
+        return vec![archive];
+    };
+    let own = format!(
+        "{}{name}{}",
+        target.options.staticlib_prefix, target.options.staticlib_suffix
+    );
+    if own == archive { vec![own] } else { vec![own, archive] }
 }
 
 /// Resolve `names` and each `-l static=` library in the native search directories of `rustc_args`, first match wins.
-fn static_archives(names: &[String], rustc_args: &[String]) -> Vec<PathBuf> {
+fn static_archives(names: &[String], rustc_args: &[String], target: &str) -> Vec<PathBuf> {
     let mut directories: Vec<PathBuf> = Vec::new();
     let mut libraries: Vec<String> = names.to_vec();
     let mut arguments = rustc_args.iter();
@@ -82,10 +97,10 @@ fn static_archives(names: &[String], rustc_args: &[String]) -> Vec<PathBuf> {
     libraries
         .iter()
         .filter_map(|name| {
-            let file = format!("lib{name}.a");
+            let files = static_file_names(name, target);
             directories
                 .iter()
-                .map(|directory| directory.join(&file))
+                .flat_map(|directory| files.iter().map(move |file| directory.join(file)))
                 .find(|path| path.is_file())
         })
         .filter_map(|path| path.canonicalize().ok())
@@ -99,6 +114,7 @@ fn static_archives(names: &[String], rustc_args: &[String]) -> Vec<PathBuf> {
 pub(crate) fn clove_link_arguments(
     uses: &[ForeignUse],
     cloves: &[incan_driver::unit::UnitClove],
+    target: &str,
 ) -> Result<Vec<String>, PlanError> {
     let mut selected: BTreeMap<&str, &str> = BTreeMap::new();
     let mut arguments: Vec<String> = Vec::new();
@@ -140,18 +156,33 @@ pub(crate) fn clove_link_arguments(
         if !arguments.contains(&search) {
             arguments.push(search);
         }
-        if clove.cplusplus {
-            let runtime = if cfg!(target_os = "macos") {
-                "-ldylib=c++"
-            } else {
-                "-ldylib=stdc++"
-            };
-            if !arguments.iter().any(|argument| argument == runtime) {
-                arguments.push(runtime.to_owned());
-            }
+        if clove.cplusplus
+            && let Some(runtime) = cplusplus_runtime(target)
+            && !arguments.iter().any(|argument| argument == runtime)
+        {
+            arguments.push(runtime.to_owned());
         }
     }
     Ok(arguments)
+}
+
+/// The C++ runtime a C++ Clove links for `target`: `c++` on Apple targets, `stdc++` on others, and none with the
+/// MSVC linker, which takes its C++ runtime from the C runtime the program links.
+fn cplusplus_runtime(target: &str) -> Option<&'static str> {
+    let Some(target) = crate::adapter::development_link::described(target) else {
+        return Some(if cfg!(target_os = "macos") {
+            "-ldylib=c++"
+        } else {
+            "-ldylib=stdc++"
+        });
+    };
+    if target.is_like_msvc {
+        None
+    } else if target.is_like_darwin {
+        Some("-ldylib=c++")
+    } else {
+        Some("-ldylib=stdc++")
+    }
 }
 
 /// Resolve only an injected foreign item with the exact plan declaration key, without Rust crate-path guessing.
@@ -260,7 +291,7 @@ fn foreign_module(declaration: &ForeignFunction, generator: &ast::attr::AttrIdGe
 
 #[cfg(test)]
 mod tests {
-    use super::static_archives;
+    use super::{cplusplus_runtime, static_archives};
     use std::{fs, io};
 
     /// The link line names exactly its archives; an archive beside them that it does not name is left out.
@@ -284,13 +315,30 @@ mod tests {
             "-L".to_owned(),
             format!("native={}", clove.display()),
         ];
-        let archives = static_archives(&["shim".to_owned()], &arguments);
+        let archives = static_archives(&["shim".to_owned()], &arguments, "x86_64-unknown-linux-gnu");
         let expected = vec![
             clove.join("libshim.a").canonicalize()?,
             interop.join("libbridge.a").canonicalize()?,
         ];
         assert_eq!(archives, expected);
         assert!(!archives.contains(&interop.join("libunnamed.a").canonicalize()?));
+
+        // A Windows link finds the target's own name first and still reads an archive named the GNU way.
+        fs::write(clove.join("shim.lib"), b"!<arch>\n")?;
+        let archives = static_archives(&["shim".to_owned()], &arguments, "x86_64-pc-windows-msvc");
+        let expected = vec![
+            clove.join("shim.lib").canonicalize()?,
+            interop.join("libbridge.a").canonicalize()?,
+        ];
+        assert_eq!(archives, expected);
         Ok(())
+    }
+
+    /// A C++ Clove links the C++ runtime its target names, and none through the MSVC linker.
+    #[test]
+    fn a_cplusplus_clove_links_its_targets_runtime() {
+        assert_eq!(cplusplus_runtime("aarch64-apple-darwin"), Some("-ldylib=c++"));
+        assert_eq!(cplusplus_runtime("x86_64-unknown-linux-gnu"), Some("-ldylib=stdc++"));
+        assert_eq!(cplusplus_runtime("x86_64-pc-windows-msvc"), None);
     }
 }

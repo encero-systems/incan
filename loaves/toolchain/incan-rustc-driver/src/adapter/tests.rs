@@ -690,7 +690,7 @@ fn a_contained_program_keeps_its_native_state_only_in_its_granted_directory() ->
 fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error::Error>> {
     let units = tempfile::tempdir()?;
     let compile = |finish: Option<&str>| -> Result<bool, Box<dyn std::error::Error>> {
-        let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+        let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
         let session = held.incremental_session(units.path(), "oven.abc", "producer", &[])?;
         let finished = session.join("oven-crate/s-one-svh");
         let kept = finished.join("unit.o").is_file();
@@ -747,7 +747,7 @@ fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error
 #[test]
 fn a_private_output_publishes_its_executable_and_keeps_no_stored_objects() -> Result<(), Box<dyn std::error::Error>> {
     let (units, staging) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let mut arguments = vec!["-o".to_owned(), String::new()];
     held.redirect(&mut arguments);
     let executable = Path::new(&arguments[1]).to_path_buf();
@@ -775,7 +775,7 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     let legacy = units.path().join(".oven.abc.0000000000000000.rustc-incremental");
     let working = legacy.join("crate/session-working");
     std::fs::create_dir_all(&working)?;
-    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let first = held.incremental_session(units.path(), "oven.abc", "producer", &linked)?;
     assert!(first.is_dir());
     assert!(legacy.is_dir(), "the legacy session was still working");
@@ -804,7 +804,7 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
 #[test]
 fn another_compiler_generation_never_opens_the_session_one_left() -> Result<(), Box<dyn std::error::Error>> {
     let units = tempfile::tempdir()?;
-    let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+    let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let first = held.incremental_session(units.path(), "oven.abc", "first", &[])?;
     let finished = first.join("oven-crate/s-one-svh");
     std::fs::create_dir_all(&finished)?;
@@ -869,4 +869,22 @@ fn split_debug_information_follows_the_target() {
 fn optimization_follows_unit_profile() {
     assert_eq!(optimization_level(true), "0");
     assert_eq!(optimization_level(false), "3");
+}
+
+/// A private output's compiler record is written whole under another name and renamed into place: a first claim
+/// records it and leaves no staged file, the same compiler is admitted again, and another is refused.
+#[test]
+fn a_private_output_records_its_compiler_whole() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    super::claim_compiler(directory.path(), "abc").map_err(|error| format!("{error:?}"))?;
+    assert_eq!(std::fs::read_to_string(directory.path().join("compiler"))?, "abc");
+    assert_eq!(
+        std::fs::read_dir(directory.path())?.count(),
+        1,
+        "a staged record was left behind"
+    );
+    super::claim_compiler(directory.path(), "abc").map_err(|error| format!("{error:?}"))?;
+    let other = super::claim_compiler(directory.path(), "abd");
+    assert!(format!("{:?}", other.err().ok_or("another compiler was admitted")?).contains("belongs to another"));
+    Ok(())
 }

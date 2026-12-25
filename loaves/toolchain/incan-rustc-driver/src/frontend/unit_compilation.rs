@@ -156,7 +156,7 @@ fn publish_mixed_graph(path: Option<PathBuf>, graph: Option<Vec<u8>>) -> Result<
         let parent = path.parent().ok_or("mixed Incan graph has no output directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         std::io::Write::write_all(&mut staged, &graph)?;
-        staged.persist(path)?;
+        crate::adapter::publish_staged(staged, &path)?;
     }
     Ok(())
 }

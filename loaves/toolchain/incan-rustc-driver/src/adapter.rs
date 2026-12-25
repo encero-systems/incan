@@ -28,7 +28,9 @@ mod callbacks;
 mod compilation_session;
 mod completed_codegen;
 mod development_allocator;
+pub(crate) mod development_link;
 mod external_verification;
+mod file_replacement;
 mod incremental_sessions;
 mod late_adoptions;
 mod late_clone_groups;
@@ -43,6 +45,7 @@ mod native_caller_locations;
 mod native_frames;
 mod native_object_products;
 mod native_support;
+pub(crate) use file_replacement::{publish_staged, rename_staged};
 mod query_inputs;
 mod query_report;
 mod rustc_queries;
@@ -281,6 +284,8 @@ fn append_native_linkage(
     shared_store: Option<&Path>,
     links_sysroot: bool,
 ) -> Result<(), DriverError> {
+    // A Windows executable links its natives statically: it has no run-time search path to find carriers by.
+    let shared_store = shared_store.filter(|_| development_link::shares_carriers(&identity.target));
     if let Some(store) = shared_store {
         // Rustc's relative `-Crpath` entries would name the store from the staged output, not from the viewed copy.
         args.push("-Cprefer-dynamic".into());
@@ -292,9 +297,8 @@ fn append_native_linkage(
             let linker = development_linker().map_err(|error| {
                 DriverError::Invocation(format!("cannot locate stable development linker: {error}"))
             })?;
-            args.push(format!("-Clinker={}", linker.display()));
-            args.push("-Clinker-flavor=ld".into());
-            args.push(format!("-Clink-arg={}{}", stable_link::STORE_ARGUMENT, store.display()));
+            let route = development_link::LinkRoute::Darwin.arguments(&linker, None, store);
+            args.extend(route.map_err(DriverError::Invocation)?);
         }
         // The executable is linked in the bakery and run from a copy elsewhere, so its carriers are found through
         // absolute search paths into the carrier store of the installation that provided them.
@@ -331,7 +335,13 @@ fn native_incremental(
     let named = scope.name()?;
     timing.mark("native_arguments_prepared");
     let mut private = state
-        .map(|state| PrivateOutput::acquire(state, &named, scope.crate_name))
+        .map(|state| {
+            let file = match scope.kind {
+                UnitKind::Library => scope.crate_name.to_owned(),
+                _ => file_replacement::program_file_name(scope.crate_name, target),
+            };
+            PrivateOutput::acquire(state, &named, &file, &scope.compiler()?)
+        })
         .transpose()?;
     timing.mark("native_output_wait");
     let metadata = incan_semantics_core::semantic_digest::semantic_digest(&vec![
@@ -372,9 +382,12 @@ pub(crate) struct OutputScope<'a> {
 }
 
 impl OutputScope<'_> {
-    /// The scope's name in its private output directory and in its sessions' names.
+    /// The scope's name in its private output directory and in its sessions' names. On Windows it carries only the
+    /// first [`COMPILER_NAME_DIGITS`] digits of the compiler's digest, which keeps a session's file paths within the
+    /// length Windows allows below a usual cache folder; the private output keeps the whole digest
+    /// ([`PrivateOutput::acquire`]). Other hosts carry the whole digest, as before.
     fn name(&self) -> Result<String, DriverError> {
-        let compiler = native_objects_generation(self.toolchain)?;
+        let compiler = self.compiler()?;
         let executable = self
             .output
             .file_name()
@@ -384,8 +397,51 @@ impl OutputScope<'_> {
             "{}.{}.{executable}.{}",
             self.crate_name,
             self.kind.as_str(),
-            compiler.trim_start_matches("sha256:")
+            if cfg!(windows) {
+                &compiler[..COMPILER_NAME_DIGITS]
+            } else {
+                &compiler[..]
+            }
         ))
+    }
+
+    /// The whole digest of the compiler that writes this scope's native objects, in hexadecimal.
+    fn compiler(&self) -> Result<String, DriverError> {
+        let compiler = native_objects_generation(self.toolchain)?;
+        Ok(compiler.trim_start_matches("sha256:").to_owned())
+    }
+}
+
+/// The digits of the compiler's digest a scope's name carries on Windows: 64 bits, enough to tell apart the compilers
+/// of one machine, and checked against the whole digest kept in the private output.
+const COMPILER_NAME_DIGITS: usize = 16;
+
+/// The file in a private output directory that names the whole digest of the compiler its scope belongs to.
+const COMPILER_FILE: &str = "compiler";
+
+/// Record `compiler` as the compiler of the private output `directory`, or check the one recorded there. The record
+/// is written whole under a temporary name and renamed into place, so a process stopped while writing it leaves no
+/// short record that would refuse every later build.
+fn claim_compiler(directory: &Path, compiler: &str) -> Result<(), DriverError> {
+    let failed = |error: std::io::Error| {
+        DriverError::Invocation(format!(
+            "cannot record the compiler of {}: {error}",
+            directory.display()
+        ))
+    };
+    let named = directory.join(COMPILER_FILE);
+    match std::fs::read_to_string(&named) {
+        Ok(recorded) if recorded == compiler => Ok(()),
+        Ok(_) => Err(DriverError::Invocation(format!(
+            "private native output {} belongs to another compiler",
+            directory.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
+            std::io::Write::write_all(&mut staged, compiler.as_bytes()).map_err(failed)?;
+            publish_staged(staged, &named).map_err(failed)
+        }
+        Err(error) => Err(failed(error)),
     }
 }
 
@@ -415,8 +471,10 @@ struct PrivateOutput {
 impl PrivateOutput {
     /// Hold the private output of `scope` beside its incremental sessions, waiting while another compile holds it.
     /// What bounds the wait is the holder: a live one until its compile ends, a dead one until the system releases
-    /// the lock of its ended process. A wait says so on stderr, once, with the lock it waits on.
-    fn acquire(parent: &Path, scope: &str, crate_name: &str) -> Result<Self, DriverError> {
+    /// the lock of its ended process. A wait says so on stderr, once, with the lock it waits on. `file` is the name
+    /// rustc writes the output under, with the target's program suffix. `compiler` is the whole digest the scope's name
+    /// shortens; a directory that names another is refused, since its objects were written by another compiler.
+    fn acquire(parent: &Path, scope: &str, file: &str, compiler: &str) -> Result<Self, DriverError> {
         let failed =
             |error: std::io::Error| DriverError::Invocation(format!("cannot hold private native output: {error}"));
         let directory = private_output_directory(parent, scope);
@@ -436,8 +494,12 @@ impl PrivateOutput {
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
         }
+        if cfg!(windows) {
+            // Only a Windows scope name shortens the digest; elsewhere the name itself tells the compilers apart.
+            claim_compiler(&directory, compiler)?;
+        }
         Ok(Self {
-            path: directory.join(crate_name),
+            path: directory.join(file),
             _lock: lock,
             session: None,
         })
@@ -462,9 +524,10 @@ impl PrivateOutput {
     }
 
     /// Atomically publish the executable, staging a copy beside the output when the incremental session is on another
-    /// volume. When the development link has stored every unit object by its content, the objects are removed: each
-    /// is a hard link to a work product the incremental session keeps, which the next build's codegen would
-    /// otherwise write over in place.
+    /// volume. A program that may be running is replaced as [`file_replacement::replace`] says, and the debug file
+    /// rustc writes beside a Windows program (`<name>.pdb`) is published beside it the same way. When the development
+    /// link has stored every unit object by its content, the objects are removed: each is a hard link to a work
+    /// product the incremental session keeps, which the next build's codegen would otherwise write over in place.
     fn publish(&self, output: &Path, objects_stored: bool) -> Result<(), DriverError> {
         let failed = |error: std::io::Error| {
             DriverError::Invocation(format!(
@@ -473,7 +536,7 @@ impl PrivateOutput {
                 output.display()
             ))
         };
-        match std::fs::rename(&self.path, output) {
+        match file_replacement::replace(&self.path, output) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 let parent = output.parent().ok_or_else(|| {
@@ -484,10 +547,14 @@ impl PrivateOutput {
                 })?;
                 let staged = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
                 std::fs::copy(&self.path, staged.path()).map_err(failed)?;
-                staged.persist(output).map_err(|error| failed(error.error))?;
+                publish_staged(staged, output).map_err(failed)?;
                 std::fs::remove_file(&self.path).map_err(failed)?;
             }
             Err(error) => return Err(failed(error)),
+        }
+        let debug_file = self.path.with_extension("pdb");
+        if cfg!(windows) && debug_file.is_file() {
+            file_replacement::replace(&debug_file, &output.with_extension("pdb")).map_err(failed)?;
         }
         let Some(directory) = self.path.parent().filter(|_| objects_stored) else {
             return Ok(());
@@ -519,6 +586,12 @@ fn force_plan_failure_once() -> Result<(), DriverError> {
             Path::new(&path).display()
         ))),
     }
+}
+
+/// Move the finished file `new` over `output`, which a running program may hold on Windows
+/// (`file_replacement::replace`).
+pub(crate) fn replace_program(new: &Path, output: &Path) -> std::io::Result<()> {
+    file_replacement::replace(new, output)
 }
 
 /// The program a development link runs as its linker: the dedicated `incan-link` installed beside this driver under
@@ -644,6 +717,11 @@ fn sysroot_linkage(identity: &DriverIdentity) -> Vec<String> {
         "-Cprefer-dynamic".to_owned(),
         format!("-Lnative={}", libraries.display()),
     ];
+    // Windows writes no run-time search path into a program: its linker ignores the option. The program finds the
+    // toolchain's DLLs in the toolchain's `bin`, which its runner puts on `PATH`.
+    if !development_link::shares_carriers(&identity.target) {
+        return args;
+    }
     for directory in [&libraries, &target] {
         args.push(format!("-Clink-arg=-Wl,-rpath,{}", directory.display()));
     }
