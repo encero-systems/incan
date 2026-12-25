@@ -2,7 +2,18 @@
 
 use crate::task::{JoinHandle, TaskJoinError};
 use std::fmt;
+use std::future::Future;
+#[cfg(windows)]
+use std::task::Poll;
 use std::time::Duration;
+
+#[cfg(windows)]
+mod exact;
+
+/// The longest wait that is made exact on Windows. The async runtime ends a wait there up to two clock ticks late,
+/// about 30 milliseconds, which matters less the longer the wait is, while each exact wait costs a system timer.
+#[cfg(windows)]
+const EXACT: Duration = Duration::from_millis(100);
 
 /// Timeout error used by the public async timing helpers.
 #[must_use]
@@ -61,6 +72,51 @@ pub fn clamp_millis(milliseconds: i64) -> Duration {
     Duration::from_millis(u64::try_from(milliseconds).unwrap_or(0))
 }
 
+/// Wait for `duration`, counted from this call. A wait of zero lets the other tasks run once.
+///
+/// On Windows a wait of at most 100 milliseconds ends on time, within about a millisecond, and not at the next clock
+/// tick. Where the system has no exact timer left, the async runtime's own wait takes its place.
+pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send {
+    #[cfg(not(windows))]
+    return tokio::time::sleep(duration);
+    #[cfg(windows)]
+    {
+        let called = std::time::Instant::now();
+        async move {
+            if duration.is_zero() {
+                return tokio::task::yield_now().await;
+            }
+            let left = duration.saturating_sub(called.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            if left <= EXACT
+                && let Ok(wait) = exact::ExactWait::start(left)
+            {
+                return wait.await;
+            }
+            tokio::time::sleep(left).await;
+        }
+    }
+}
+
+/// Wait for `task` for at most `duration`, and drop it when the time passes first. The task is asked first, so one that
+/// is ready wins over a time that has passed. The time is as exact as that of [`sleep`]; on Windows a task that never
+/// waits costs no timer.
+pub async fn timeout<Task: Future>(duration: Duration, task: Task) -> Result<Task::Output, TimeoutError> {
+    #[cfg(windows)]
+    if duration <= EXACT {
+        let mut task = std::pin::pin!(task);
+        let mut limit = std::pin::pin!(sleep(duration));
+        return std::future::poll_fn(|context| match task.as_mut().poll(context) {
+            Poll::Ready(value) => Poll::Ready(Ok(value)),
+            Poll::Pending => limit.as_mut().poll(context).map(|()| Err(TimeoutError)),
+        })
+        .await;
+    }
+    tokio::time::timeout(duration, task).await.map_err(|_| TimeoutError)
+}
+
 /// Wait for a spawned task up to a floating-point second deadline without cancelling the task on timeout.
 pub async fn timeout_join<T>(seconds: f64, handle: JoinHandle<T>) -> TimeoutJoinOutcome<T>
 where
@@ -87,15 +143,16 @@ where
             Ok(value) => TimeoutJoinOutcome::Completed(value),
             Err(error) => TimeoutJoinOutcome::JoinFailed(error),
         },
-        _ = tokio::time::sleep(duration) => TimeoutJoinOutcome::TimedOut(handle),
+        () = sleep(duration) => TimeoutJoinOutcome::TimedOut(handle),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TimeoutJoinOutcome, clamp_millis, clamp_seconds, timeout_join, timeout_join_ms};
+    use super::{TimeoutJoinOutcome, clamp_millis, clamp_seconds, sleep, timeout, timeout_join, timeout_join_ms};
     use crate::task::spawn;
-    use std::time::Duration;
+    use std::future::Future;
+    use std::time::{Duration, Instant};
     use tokio::sync::oneshot;
 
     fn test_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -114,6 +171,67 @@ mod tests {
     async fn clamp_millis_normalizes_negative() {
         assert_eq!(clamp_millis(-1), Duration::from_millis(0));
         assert_eq!(clamp_millis(500), Duration::from_millis(500));
+    }
+
+    /// The middle one of 21 times that `wait` takes, which a busy machine disturbs least.
+    async fn usual<Wait: Future>(mut wait: impl FnMut() -> Wait) -> Duration {
+        let mut taken = Vec::new();
+        for _ in 0..21 {
+            let started = Instant::now();
+            wait().await;
+            taken.push(started.elapsed());
+        }
+        taken.sort();
+        taken[10]
+    }
+
+    /// A wait shorter than a clock tick is neither shorter nor much longer than asked, alone or as a limit.
+    #[tokio::test]
+    async fn a_short_wait_takes_the_time_asked() {
+        let asked = Duration::from_millis(3);
+        for taken in [
+            usual(|| sleep(asked)).await,
+            usual(|| timeout(asked, std::future::pending::<()>())).await,
+        ] {
+            assert!((asked..Duration::from_millis(10)).contains(&taken), "{taken:?}");
+        }
+    }
+
+    /// A wait counts from the call that makes it, not from the first time it is asked.
+    #[tokio::test]
+    async fn a_wait_counts_from_its_call() {
+        let wait = sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        wait.await;
+        assert!(started.elapsed() < Duration::from_millis(35), "{:?}", started.elapsed());
+        // The longest time there is can be waited for, and given up.
+        assert!(timeout(Duration::from_millis(1), sleep(Duration::MAX)).await.is_err());
+    }
+
+    /// A wait of zero does not stop the thread, but another task gets to run.
+    #[tokio::test]
+    async fn a_wait_of_zero_lets_another_task_run() -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, mut receiver) = oneshot::channel::<i32>();
+        let other = spawn(async move { sender.send(5).is_ok() });
+        while receiver.try_recv().is_err() {
+            sleep(Duration::ZERO).await;
+        }
+        assert!(other.await.map_err(|error| test_error(error.message()))?);
+        Ok(())
+    }
+
+    /// A task that is ready wins over a time that has passed, and one that is not is dropped then.
+    #[tokio::test]
+    async fn a_ready_task_wins_over_its_limit() {
+        assert!(matches!(timeout(Duration::ZERO, async { 7 }).await, Ok(7)));
+        let (held, mut dropped) = oneshot::channel::<()>();
+        let never = async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        };
+        assert!(timeout(Duration::from_millis(1), never).await.is_err());
+        assert!(matches!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
     }
 
     #[tokio::test]
