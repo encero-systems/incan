@@ -44,6 +44,7 @@ fn governed_program_keeps_read_write_and_environment_separate() -> io::Result<()
             read: vec![readable.to_string_lossy().into_owned()],
             write: vec![writable.to_string_lossy().into_owned()],
             execute: Vec::new(),
+            startup: Vec::new(),
             environment: vec![("INCAN_TEST_PROGRAM_FIXTURE".into(), fixture.0.as_os_str().to_owned())],
         },
         Stdio::null(),
@@ -102,6 +103,7 @@ fn a_spawn_grant_need_not_name_the_launched_executable() -> io::Result<()> {
             read: Vec::new(),
             write: Vec::new(),
             execute,
+            startup: Vec::new(),
             environment: Vec::new(),
         },
         Stdio::null(),
@@ -177,6 +179,7 @@ fn the_launch_admits_exactly_its_own_executable() -> io::Result<()> {
             read: Vec::new(),
             write: Vec::new(),
             execute,
+            startup: Vec::new(),
             environment: vec![("INCAN_TEST_SIBLING".into(), sibling.0.as_os_str().to_owned())],
         },
         Stdio::null(),
@@ -225,11 +228,20 @@ fn tool_folder(name: &str) -> io::Result<Fixture> {
 
 /// Launch this executable's empty probe with the given spawn and write grants. A Linux spawn grant also names the
 /// host loader, as the other spawn tests do.
-fn launch_with(mut execute: Vec<PathBuf>, write: Vec<PathBuf>) -> io::Result<std::process::Output> {
+fn launch_with(execute: Vec<PathBuf>, write: Vec<PathBuf>) -> io::Result<std::process::Output> {
+    launch_loading(execute, write, Vec::new())
+}
+
+/// Launch as [`launch_with`] does, with `startup` as the files the program loads to start.
+fn launch_loading(
+    mut execute: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+    startup: Vec<PathBuf>,
+) -> io::Result<std::process::Output> {
     let program = std::env::current_exe()?.canonicalize()?.to_string_lossy().into_owned();
     let (_, test_module) = module_path!().split_once("::").ok_or(io::ErrorKind::InvalidData)?;
     let child_test = format!("{test_module}::writable_launch_probe");
-    if cfg!(target_os = "linux") {
+    if cfg!(target_os = "linux") && !execute.is_empty() {
         execute.push(PathBuf::from(host_loader()?));
     }
     let text = |paths: Vec<PathBuf>| {
@@ -247,6 +259,7 @@ fn launch_with(mut execute: Vec<PathBuf>, write: Vec<PathBuf>) -> io::Result<std
             read: Vec::new(),
             write: text(write),
             execute: text(execute),
+            startup: text(startup),
             environment: Vec::new(),
         },
         Stdio::null(),
@@ -347,6 +360,162 @@ fn a_write_grant_spelled_in_other_letter_case_is_refused() -> io::Result<()> {
         "{message}"
     );
     Ok(())
+}
+
+/// A file the program loads to start, inside a write grant of the launch, is refused with or without a spawn grant:
+/// the next program to load it would run what this one wrote. The refusal names the file and the write grant.
+#[test]
+fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
+    let folder = tool_folder("writable-startup")?;
+    let library = folder.0.join("notes");
+    for execute in [vec![PathBuf::from(GRANTED)], Vec::new()] {
+        let refused = startup_refusal(execute, vec![folder.0.clone()], vec![library.clone()])?;
+        assert!(
+            refused.contains(&format!("loads {} to start", library.display()))
+                && refused.contains(&format!("host.fs.write for {}", folder.0.display())),
+            "{refused}"
+        );
+    }
+    Ok(())
+}
+
+/// A startup file reached through a link inside a write grant is refused, though the file it names lies outside: the
+/// program could repoint the link. The refusal names the first writable place on the recorded path, the granted folder
+/// that holds the link.
+#[test]
+fn a_startup_file_through_a_link_inside_a_write_grant_is_refused() -> io::Result<()> {
+    let folder = tool_folder("linked-startup")?;
+    let written = folder.0.join("written");
+    fs::create_dir(&written)?;
+    let link = written.join("libraries");
+    std::os::unix::fs::symlink(&folder.0, &link)?;
+    let refused = startup_refusal(Vec::new(), vec![written.clone()], vec![link.join("notes")])?;
+    assert!(
+        refused.contains(&format!("loads {} to start", link.join("notes").display()))
+            && refused.contains(&format!("through {},", written.display()))
+            && refused.contains(&format!("host.fs.write for {}", written.display())),
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// A startup file reached through two links, where only the second lies inside a write grant, is refused: the second
+/// link is reached through the first one's target alone, and the program could repoint it.
+#[test]
+fn a_startup_file_through_a_second_link_inside_a_write_grant_is_refused() -> io::Result<()> {
+    let folder = tool_folder("second-link-startup")?;
+    let written = folder.0.join("written");
+    fs::create_dir(&written)?;
+    let second = written.join("libraries");
+    std::os::unix::fs::symlink(&folder.0, &second)?;
+    let first = folder.0.join("first");
+    std::os::unix::fs::symlink(&second, &first)?;
+    let refused = startup_refusal(Vec::new(), vec![written.clone()], vec![first.join("notes")])?;
+    assert!(
+        refused.contains(&format!("loads {} to start", first.join("notes").display()))
+            && refused.contains(&format!("host.fs.write for {}", written.display())),
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// A startup path that is relative, or that passes through an entry that does not exist, is refused, and the refusal
+/// names the recorded file.
+#[test]
+fn a_startup_path_that_cannot_be_walked_is_refused() -> io::Result<()> {
+    let folder = tool_folder("unwalked-startup")?;
+    let missing = folder.0.join("missing").join("notes");
+    for recorded in [PathBuf::from("libraries/notes"), missing] {
+        let refused = startup_refusal(Vec::new(), Vec::new(), vec![recorded.clone()])?;
+        assert!(
+            refused.contains(&format!("the launch loads {} to start, and ", recorded.display())),
+            "{refused}"
+        );
+    }
+    Ok(())
+}
+
+/// A startup file beside a write grant is admitted, with a spawn grant and without.
+#[test]
+fn a_startup_file_beside_a_write_grant_is_admitted() -> io::Result<()> {
+    let folder = tool_folder("beside-startup")?;
+    let written = folder.0.join("written");
+    fs::create_dir(&written)?;
+    for execute in [vec![PathBuf::from(GRANTED)], Vec::new()] {
+        let output = launch_loading(execute, vec![written.clone()], vec![folder.0.join("notes")])?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(())
+}
+
+/// The refusal of a launch loading `startup`, or a failure if the launch started.
+fn startup_refusal(execute: Vec<PathBuf>, write: Vec<PathBuf>, startup: Vec<PathBuf>) -> io::Result<String> {
+    match launch_loading(execute, write, startup) {
+        Ok(output) => Err(io::Error::other(format!("the launch started: {}", output.status))),
+        Err(error) => Ok(error.to_string()),
+    }
+}
+
+/// A contained program cannot make a hard link, in a folder it may write, to a file it may only read: the link would
+/// be a second name, inside its write grant, for a file outside it. The test makes its own scratch file to read.
+#[test]
+fn a_hard_link_from_a_read_only_file_into_a_write_grant_is_refused() -> io::Result<()> {
+    let folder = tool_folder("hard-link")?;
+    let written = folder.0.join("written");
+    fs::create_dir(&written)?;
+    let readable = folder.0.join("notes");
+    let program = std::env::current_exe()?.canonicalize()?.to_string_lossy().into_owned();
+    let (_, test_module) = module_path!().split_once("::").ok_or(io::ErrorKind::InvalidData)?;
+    let child_test = format!("{test_module}::hard_link_probe");
+    let mut command = Command::new(&program);
+    command.args(["--exact", &child_test, "--ignored", "--nocapture"]);
+    let child = contained_program(
+        &mut command,
+        program,
+        ProgramContainment {
+            read: vec![readable.to_string_lossy().into_owned()],
+            write: vec![written.to_string_lossy().into_owned()],
+            execute: Vec::new(),
+            startup: Vec::new(),
+            environment: vec![
+                ("INCAN_TEST_LINK_SOURCE".into(), readable.into_os_string()),
+                ("INCAN_TEST_LINK_FOLDER".into(), written.clone().into_os_string()),
+            ],
+        },
+        Stdio::null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    )?;
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        !written.join("linked").exists(),
+        "the contained program made the hard link"
+    );
+    Ok(())
+}
+
+/// Try to hard-link the readable file into the writable folder, and succeed only when the host refuses it, while a
+/// plain file can still be written there.
+#[test]
+#[ignore = "started by the hard link test"]
+fn hard_link_probe() -> io::Result<()> {
+    let source = PathBuf::from(std::env::var_os("INCAN_TEST_LINK_SOURCE").ok_or(io::ErrorKind::NotFound)?);
+    let folder = PathBuf::from(std::env::var_os("INCAN_TEST_LINK_FOLDER").ok_or(io::ErrorKind::NotFound)?);
+    assert_eq!(fs::read_to_string(&source)?, "notes");
+    fs::write(folder.join("written"), "written")?;
+    match fs::hard_link(&source, folder.join("linked")) {
+        Ok(()) => Err(io::Error::other(
+            "a hard link to a read-only file was made in a write grant",
+        )),
+        Err(_) => Ok(()),
+    }
 }
 
 /// The empty child of the write grant tests: it only has to start.
