@@ -11,6 +11,7 @@ use incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::adapter::stable_link::whole_file::while_held;
 use crate::adapter::{CheckedNativeReceipt, CompilationSession, NativePlacement};
 use crate::library_exports::LibraryFacade;
 use crate::native_plan_report::PlanDigest;
@@ -311,8 +312,9 @@ pub(crate) fn compile_positioned_handoff(
         (worker.is_none() && receipt.matches_detached_stage(path, &receipt.arguments)).then(|| receipt.staging.clone());
     let result = receipt.compile(path, worker);
     if let Some(staging) = staging {
-        let packet = std::fs::remove_file(path);
-        let stage = std::fs::remove_dir_all(staging);
+        // A scanner that reads a file here for a moment must not turn a finished compilation into a failure.
+        let packet = while_held(|| std::fs::remove_file(path));
+        let stage = while_held(|| std::fs::remove_dir_all(&staging));
         result?;
         packet?;
         stage?;
