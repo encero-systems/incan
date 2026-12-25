@@ -2,122 +2,284 @@
 //!
 //! A process whose user does not own its home would either change another user's files (a privileged process, which
 //! leaves files that user can no longer change) or fail midway at the first folder it may not change. Both are refused
-//! before anything is read or started, with the cause and the remedy. A folder that does not exist yet passes: this
-//! process creates it through [`make_own_folder`], so its user owns it, even on Windows where everything an elevated
-//! process creates belongs to the Administrators group.
+//! before anything is read or started, with the cause and the remedy. A folder that does not exist yet passes: the
+//! first command that writes into it creates it through [`make_own_folder`], so its user owns it, even on Windows where
+//! everything an elevated process creates belongs to the Administrators group.
+//!
+//! Whoever may replace a folder on the way to it could swap the whole home after the check, so the folders that hold
+//! it are judged too, as ssh judges the folders that hold a user's keys: each belongs to this user or to the system,
+//! and none lets others replace what it holds. A folder that only its group may change is accepted there, since
+//! refusing it would refuse every folder made under a umask of 002; the caller remembers the identity a check returns
+//! and compares it at its next resolution, so a folder swapped meanwhile is refused at its next use.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{own_owner, path_owner};
+use incan_std_primitives::file_status::FileStatus;
+use incan_std_primitives::ownership::others_who_may_change;
+
+use crate::{entry_status, own_owner};
 
 /// The Windows group that owns what an elevated process creates (`DOMAIN_ALIAS_RID_ADMINS`).
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// The user id of root on Unix.
 const ROOT: &str = "0";
+/// The accounts of the system itself on Windows, which own the folders above a user's profile: the system, the
+/// Administrators group and the installer service (`NT SERVICE\TrustedInstaller`), which owns a drive's root.
+#[cfg(windows)]
+const SYSTEM_ACCOUNTS: [&str; 3] = [
+    "S-1-5-18",
+    ADMINISTRATORS,
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+/// The sticky bit of a Unix mode: only an entry's owner may rename or remove it.
+#[cfg(unix)]
+const STICKY: i64 = 0o1000;
+/// The name [`others_who_may_change`] gives the group of a Unix folder.
+#[cfg(unix)]
+const GROUP: &str = "group";
 
-/// Refuse `folder` unless this process's user owns it or it does not exist yet. `role` names it to the developer:
-/// `home`, `bakery`, `store`, or any other folder in them.
-pub fn require_own_folder(folder: &str, role: &str) -> Result<(), String> {
+/// Refuse `folder` unless this process's user owns it, or it does not exist yet, and unless the folders that hold it
+/// are this user's or the system's and let nobody else replace it. The result is the folder's identity, from the same
+/// observation as its owner, or empty when it does not exist; `role` names it to the developer: `home`, `bakery`,
+/// `store`, or any other folder in them.
+pub fn require_own_folder(folder: &str, role: &str) -> Result<String, String> {
     let running = own_owner().map_err(|error| format!("cannot read the user of this process: {error}"))?;
     own_folder(folder, role, &running)
 }
 
-/// Refuse `folder` unless `running` owns it or it does not exist yet. The test seam of [`require_own_folder`]: a test
-/// names a user that owns none of its folders without running as another user.
+/// [`require_own_folder`] for the user `running`: the test seam, where a test names a user that owns none of its
+/// folders without running as another user.
 ///
 /// A folder whose last component is a link is judged at its target, as a home linked onto another volume is an
 /// ordinary setup, and a refusal names the target. A link whose target is missing is refused: nothing creates a
-/// folder through it. On Unix a home, bakery or store that its group or others can write is refused too, as ssh
-/// refuses such a folder of its own: others could change what it holds.
-pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<(), String> {
-    let target = link_target(folder);
-    let judged = target
-        .as_ref()
-        .map_or_else(|| folder.to_owned(), |target| target.display().to_string());
-    match path_owner(folder) {
-        Ok(owner) if owner == running => only_owner_writes(folder, &judged, role),
-        Ok(owner) => Err(foreign_folder(&judged, role, &owner, running)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && target.is_some() => {
-            Err(format!("{folder} is a link to {judged}, which does not exist"))
+/// folder through it. A home, bakery or store that anyone but its owner may change is refused, as ssh refuses such a
+/// folder of its own; on Windows one the Administrators group owns is taken over where the rules of
+/// `take_over_from_administrators` allow, and a drive's root is refused. A missing folder is judged by the folders
+/// that would hold it.
+pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<String, String> {
+    let named = judged_name(folder);
+    let resolved = match std::fs::canonicalize(folder) {
+        Ok(resolved) => plain(resolved),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(folder).is_ok() {
+                return Err(format!("{folder} is a link to {named}, which does not exist"));
+            }
+            let (present, _) = deepest_existing(folder)?;
+            trusted_holders(&present, folder, role, running)?;
+            return Ok(String::new());
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("cannot read the owner of {folder}: {error}")),
+        Err(error) => return Err(format!("cannot resolve {folder}: {error}")),
+    };
+    let identity = judged_folder(&resolved, &named, role, running)?;
+    if let Some(holder) = resolved.parent() {
+        trusted_holders(holder, &named, role, running)?;
+    }
+    Ok(identity)
+}
+
+/// The identity of the folder at `folder`, following a link, as [`require_own_folder`] returns it; empty when nothing
+/// is there. A caller compares it with the identity a check returned to see whether the folder was replaced since.
+pub fn folder_identity(folder: &str) -> Result<String, String> {
+    match FileStatus::of_path(Path::new(folder), true) {
+        Ok(status) => Ok(identity(&status)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("cannot read {folder}: {error}")),
     }
 }
 
-/// Refuse a home, bakery or store at `folder` (named `judged`) that its group or others can write, on Unix; any other
-/// folder, and every folder on Windows, passes here.
-fn only_owner_writes(folder: &str, judged: &str, role: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    if matches!(role, "home" | "bakery" | "store") {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(folder)
-            .map_err(|error| format!("cannot read the mode of {judged}: {error}"))?
-            .permissions()
-            .mode();
-        if mode & 0o022 != 0 {
-            return Err(writable_folder(judged, role, mode & 0o7777));
-        }
+/// The volume and file number of an observation, as one text.
+fn identity(status: &FileStatus) -> String {
+    format!("{}:{}:{}", status.volume, status.file_id, status.file_id_high)
+}
+
+/// The name a refusal gives `folder`: its target, in the spelling the link records, when its last component is a link,
+/// relative targets read from the link's own folder; else `folder` as given.
+fn judged_name(folder: &str) -> String {
+    let path = Path::new(folder);
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_symlink());
+    let target = if is_link { std::fs::read_link(path).ok() } else { None };
+    target.map_or_else(
+        || folder.to_owned(),
+        |target| {
+            path.parent()
+                .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                .display()
+                .to_string()
+        },
+    )
+}
+
+/// Judge the existing folder at the resolved path `resolved`, named `named`, from one observation of the entry itself:
+/// a folder, not a link, of `running`, and for a home, bakery or store one nobody else may change. Its identity.
+fn judged_folder(resolved: &Path, named: &str, role: &str, running: &str) -> Result<String, String> {
+    let path = resolved.display().to_string();
+    let found = entry_status(&path).map_err(|error| format!("cannot read {named}: {error}"))?;
+    if found.status.link {
+        return Err(format!(
+            "{named} changed while this command read it; run the same command again"
+        ));
     }
-    #[cfg(not(unix))]
-    let _ = (folder, judged, role);
+    if !found.status.directory {
+        return Err(format!("this {} {named} is not a folder", role_name(role)));
+    }
+    let guarded = matches!(role, "home" | "bakery" | "store");
+    #[cfg(windows)]
+    if guarded && resolved.parent().is_none() {
+        return Err(drive_root(named, role));
+    }
+    owned_by(&found.owner, &path, named, role, running)?;
+    if guarded {
+        only_owner_changes(&path, named, role)?;
+    }
+    Ok(identity(&found.status))
+}
+
+/// Refuse a folder whose owner `owner` is not `running`. On Windows a home, bakery or store the Administrators group
+/// owns is taken over first, where `take_over_from_administrators` allows it; when it does not, the refusal stays.
+fn owned_by(owner: &str, path: &str, named: &str, role: &str, running: &str) -> Result<(), String> {
+    if owner == running {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if owner == ADMINISTRATORS
+        && matches!(role, "home" | "bakery" | "store")
+        && incan_std_primitives::ownership::take_over_from_administrators(path).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Err(foreign_folder(named, role, owner, running))
+}
+
+/// Refuse the folder at `path`, named `named`, when anyone but its owner may change it.
+fn only_owner_changes(path: &str, named: &str, role: &str) -> Result<(), String> {
+    let others = others_who_may_change(path).map_err(|error| format!("cannot read who may change {named}: {error}"))?;
+    if others.is_empty() {
+        Ok(())
+    } else {
+        Err(writable_folder(named, role, &others))
+    }
+}
+
+/// Judge `lowest` and every folder above it, from the root down, as the folders that hold the folder `named`: each
+/// belongs to this user or to the system, and nobody else may replace what it holds. On Unix a folder others may
+/// change passes when it is sticky, since there only an entry's owner may replace it, and one only its group may
+/// change passes (see the module's text). On Windows a drive's root passes on its owner alone: everyone may add a
+/// folder there, but nobody else may replace one.
+fn trusted_holders(lowest: &Path, named: &str, role: &str, running: &str) -> Result<(), String> {
+    let chain: Vec<&Path> = lowest.ancestors().collect();
+    for holder in chain.into_iter().rev() {
+        trusted_holder(holder, named, role, running)?;
+    }
     Ok(())
 }
 
-/// Why a folder that others can write is not its owner's alone, and what to do.
-pub fn writable_folder(folder: &str, role: &str, mode: u32) -> String {
-    format!(
-        "this {} {folder} can be changed by its group or by others (mode {mode:04o}), so it is not only yours; run \
-         `chmod go-w {folder}`, or set {} to a {} only you can write",
-        role_name(role),
-        role_variable(role),
-        role_selected(role)
-    )
+/// Judge one folder that holds the folder `named`; see [`trusted_holders`].
+fn trusted_holder(holder: &Path, named: &str, role: &str, running: &str) -> Result<(), String> {
+    let path = holder.display().to_string();
+    let found = entry_status(&path).map_err(|error| format!("cannot read {path}, which holds {named}: {error}"))?;
+    if found.status.link {
+        return Err(format!(
+            "{path}, which holds {named}, changed while this command read it; run the same command again"
+        ));
+    }
+    if !found.status.directory {
+        return Err(format!(
+            "{path} is not a folder, so this {} {named} cannot be in it",
+            role_name(role)
+        ));
+    }
+    if found.owner != running && !system_account(&found.owner) {
+        return Err(foreign_holder(&path, named, role, &found.owner, running));
+    }
+    #[cfg(windows)]
+    if holder.parent().is_none() {
+        return Ok(());
+    }
+    let others = others_who_may_change(&path).map_err(|error| format!("cannot read who may change {path}: {error}"))?;
+    #[cfg(unix)]
+    let others: Vec<String> = if found.status.mode & STICKY != 0 {
+        Vec::new()
+    } else {
+        others.into_iter().filter(|who| who != GROUP).collect()
+    };
+    if others.is_empty() {
+        Ok(())
+    } else {
+        Err(open_holder(&path, named, role, &others))
+    }
 }
 
-/// Where `folder` leads when its last component is a link, relative targets read from the link's own folder; none
-/// when it is no link.
-fn link_target(folder: &str) -> Option<PathBuf> {
-    let path = Path::new(folder);
-    if !std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
-        return None;
+/// Whether `owner` is the system's own account: root on Unix; on Windows the system, the Administrators group or the
+/// installer service.
+fn system_account(owner: &str) -> bool {
+    #[cfg(windows)]
+    return SYSTEM_ACCOUNTS.contains(&owner);
+    #[cfg(not(windows))]
+    {
+        owner == ROOT
     }
-    let target = std::fs::read_link(path).ok()?;
-    Some(
-        path.parent()
-            .map_or_else(|| target.clone(), |parent| parent.join(&target)),
-    )
 }
 
 /// Create `folder` and its missing parents as the own folders of this process's user; see [`make_folder_as`].
-pub fn make_own_folder(folder: &str, role: &str) -> Result<(), String> {
+pub fn make_own_folder(folder: &str, role: &str) -> Result<String, String> {
     let running = own_owner().map_err(|error| format!("cannot read the user of this process: {error}"))?;
     make_folder_as(folder, role, &running)
 }
 
 /// Create `folder` and its missing parents as the own folders of `running`, one level at a time, so that no caller
-/// writes into a folder that was not checked after it came to exist. The test seam of [`make_own_folder`].
+/// writes into a folder that was not checked after it came to exist, and return its identity. The test seam of
+/// [`make_own_folder`].
 ///
 /// 1. The deepest part of `folder` that exists is found and resolved first: a link there leads where it leads, as
 ///    `/tmp` does on macOS and a home linked onto another volume does, and a link whose target is missing fails.
 ///    Nothing that exists is taken over or changed.
-/// 2. The missing levels are created below that resolved place, one at a time, each private from its creation: mode
+/// 2. That part and every folder above it must hold the new folder safely, as for [`own_folder`], before anything is
+///    created: a process running as root creates nothing below a folder another user owns.
+/// 3. The missing levels are created below that resolved place, one at a time, each private from its creation: mode
 ///    0700 in the creating call on Unix, and on Windows owned by the account with an access list for it alone, also
-///    when the process runs elevated. Each is read at once without following: it must be a folder, not a link, and
-///    belong to `running`. A level that someone else put in its place meanwhile is refused, and nothing is created
-///    below it; one that the same user created meanwhile, as a second command does, is used.
-/// 3. When nothing was missing, `folder` itself must pass [`own_folder`], judged at its resolved place.
-pub fn make_folder_as(folder: &str, role: &str, running: &str) -> Result<(), String> {
+///    when the process runs elevated. Each is read at once without following, kind and owner in one observation: it
+///    must be a folder, not a link, belong to `running`, and nobody else may change it. A level that someone else put
+///    in its place meanwhile is refused, and nothing is created below it; one that the same user created meanwhile, as
+///    a second command does, is used when it passes the same checks.
+/// 4. When nothing was missing, `folder` itself must pass [`own_folder`], judged at its resolved place.
+pub fn make_folder_as(folder: &str, role: &str, running: &str) -> Result<String, String> {
+    let (present, missing) = deepest_existing(folder)?;
+    if missing.is_empty() {
+        return own_folder(folder, role, running);
+    }
+    trusted_holders(&present, folder, role, running)?;
+    let mut level = present;
+    let mut made = String::new();
+    for name in missing.iter().rev() {
+        level.push(name);
+        let named = level.display().to_string();
+        match create_level(&level) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                return Err(without_access_lists(&named, role, &error));
+            }
+            Err(error) => return Err(format!("cannot create {named}: {error}")),
+        }
+        made = created_level(&named, role, running)?;
+    }
+    Ok(made)
+}
+
+/// The deepest part of `folder` that exists, resolved, and the names of the missing levels below it, deepest first. A
+/// link whose target is missing fails.
+fn deepest_existing(folder: &str) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut present = Path::new(folder);
     while !present.exists() {
         if std::fs::symlink_metadata(present).is_ok() {
-            let target = link_target(&present.display().to_string());
-            let named = target.map_or_else(|| present.display().to_string(), |target| target.display().to_string());
+            let shown = present.display().to_string();
             return Err(format!(
-                "{} is a link to {named}, which does not exist",
-                present.display()
+                "{shown} is a link to {}, which does not exist",
+                judged_name(&shown)
             ));
         }
         let (Some(parent), Some(name)) = (present.parent(), present.file_name()) else {
@@ -130,22 +292,9 @@ pub fn make_folder_as(folder: &str, role: &str, running: &str) -> Result<(), Str
             parent
         };
     }
-    if missing.is_empty() {
-        return own_folder(folder, role, running);
-    }
-    let mut level = plain(
-        std::fs::canonicalize(present).map_err(|error| format!("cannot resolve {}: {error}", present.display()))?,
-    );
-    for name in missing.iter().rev() {
-        level.push(name);
-        let named = level.display().to_string();
-        match create_level(&level) {
-            Ok(()) => created_level(&named, role, running)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => created_level(&named, role, running)?,
-            Err(error) => return Err(format!("cannot create {named}: {error}")),
-        }
-    }
-    Ok(())
+    let resolved =
+        std::fs::canonicalize(present).map_err(|error| format!("cannot resolve {}: {error}", present.display()))?;
+    Ok((plain(resolved), missing))
 }
 
 /// A resolved path in the spelling the developer gave: Windows resolves to the `\\?\` form, which other programs
@@ -162,7 +311,8 @@ fn plain(resolved: PathBuf) -> PathBuf {
 }
 
 /// Create one folder whose parent exists, private from its creation: with mode 0700 in the call itself on Unix, owned
-/// by the account with an access list for it alone on Windows, also when the process runs elevated.
+/// by the account with an access list for it alone on Windows, also when the process runs elevated. A Windows volume
+/// that keeps no access lists is [`io::ErrorKind::Unsupported`].
 fn create_level(level: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -180,21 +330,110 @@ fn create_level(level: &Path) -> io::Result<()> {
     }
 }
 
-/// Check a level this call created, or that appeared in its place, read without following: a folder, not a link, of
-/// `running`.
-fn created_level(name: &str, role: &str, running: &str) -> Result<(), String> {
-    let found = std::fs::symlink_metadata(name).map_err(|error| format!("cannot read {name}: {error}"))?;
-    if found.file_type().is_symlink() || !found.is_dir() {
+/// Check a level this call created, or that appeared in its place, from one observation that does not follow a link:
+/// a folder, not a link, of `running`, that nobody else may change. Its identity.
+fn created_level(name: &str, role: &str, running: &str) -> Result<String, String> {
+    let found = entry_status(name).map_err(|error| format!("cannot read {name}: {error}"))?;
+    if found.status.link || !found.status.directory {
         return Err(format!(
             "{name} was replaced by a link or a file while this command created it; remove it, then run the same \
              command again"
         ));
     }
-    let owner = path_owner(name).map_err(|error| format!("cannot read the owner of {name}: {error}"))?;
-    if owner != running {
-        return Err(foreign_folder(name, role, &owner, running));
+    owned_by(&found.owner, name, name, role, running)?;
+    only_owner_changes(name, name, role)?;
+    Ok(identity(&found.status))
+}
+
+/// Why a folder that others may change is not its owner's alone, and what to do. `others` are the ones
+/// [`others_who_may_change`] names.
+pub fn writable_folder(folder: &str, role: &str, others: &[String]) -> String {
+    format!(
+        "this {} {folder} can be changed by {}, so it is not only yours; {}set {} to a {} only you can change",
+        role_name(role),
+        who(others),
+        repair(folder, others),
+        role_variable(role),
+        role_selected(role)
+    )
+}
+
+/// The command that leaves only the owner able to change `folder`, as the first remedy, followed by `, or `.
+fn repair(folder: &str, others: &[String]) -> String {
+    #[cfg(windows)]
+    return incan_std_primitives::ownership::private_command(folder, others)
+        .map(|command| format!("run `{command}`, or "))
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    {
+        let _ = others;
+        format!("run `chmod go-w {folder}`, or ")
     }
-    Ok(())
+}
+
+/// The others a folder lets change it, in words: `its group` and `others` on Unix, the accounts by their identifiers
+/// on Windows.
+fn who(others: &[String]) -> String {
+    #[cfg(windows)]
+    return format!("the accounts {}", others.join(", "));
+    #[cfg(not(windows))]
+    {
+        others
+            .iter()
+            .map(|other| if other == "group" { "its group" } else { other.as_str() })
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+}
+
+/// Why a folder that holds the folder `folder` and that `owner` owns is not safe for `running`, and what to do: its
+/// owner could replace what it holds. A process running as root is told to run without its privilege.
+pub fn foreign_holder(holder: &str, folder: &str, role: &str, owner: &str, running: &str) -> String {
+    let name = role_name(role);
+    if running == ROOT {
+        return format!(
+            "the folder {holder}, which holds this {name} {folder}, belongs to the user {owner} and this command runs \
+             as root; run it again without sudo"
+        );
+    }
+    format!(
+        "the folder {holder}, which holds this {name} {folder}, belongs to the user {owner}, who could replace the \
+         {name}; set {} to a {} in a folder of your own",
+        role_variable(role),
+        role_selected(role)
+    )
+}
+
+/// Why a folder that holds the folder `folder` and that `others` may change is not safe, and what to do.
+pub fn open_holder(holder: &str, folder: &str, role: &str, others: &[String]) -> String {
+    let name = role_name(role);
+    format!(
+        "the folder {holder}, which holds this {name} {folder}, can be changed by {}, who could replace the {name}; \
+         set {} to a {} in a folder that only you and the system can change",
+        who(others),
+        role_variable(role),
+        role_selected(role)
+    )
+}
+
+/// Why a drive's root is no home or bakery on Windows: its access list lets every account add to it.
+#[cfg(windows)]
+fn drive_root(folder: &str, role: &str) -> String {
+    format!(
+        "this {} {folder} is the root of a drive; set {} to a folder on the drive",
+        role_name(role),
+        role_variable(role)
+    )
+}
+
+/// Why a folder on a volume that keeps no access lists cannot be private, and what to do.
+fn without_access_lists(folder: &str, role: &str, error: &io::Error) -> String {
+    format!(
+        "cannot create {folder}: {error}; this volume keeps no access lists, so nothing on it is only yours: set {} to \
+         a {} on another volume",
+        role_variable(role),
+        role_selected(role)
+    )
 }
 
 /// Why `running` may not use `folder`, which `owner` owns, and what to do, in the developer's terms. A privileged
@@ -257,8 +496,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        created_level, foreign_folder, make_folder_as, make_own_folder, own_folder, require_own_folder, writable_folder,
+        created_level, folder_identity, foreign_folder, foreign_holder, make_folder_as, make_own_folder, own_folder,
+        require_own_folder,
     };
+    #[cfg(unix)]
+    use super::{open_holder, writable_folder};
     use crate::own_owner;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -281,8 +523,15 @@ mod tests {
             .to_str()
             .ok_or_else(|| "not Unicode".into())
             .and_then(|path| body(&folder, path));
+        #[cfg(unix)]
+        set_mode(&folder, 0o700)?;
         std::fs::remove_dir_all(&folder)?;
         result
+    }
+
+    /// The text of a path.
+    fn text(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
+        Ok(path.to_str().ok_or("not Unicode")?)
     }
 
     /// The mode bits of `path`, following a link.
@@ -300,14 +549,14 @@ mod tests {
         Ok(())
     }
 
-    /// A folder of this process's user passes, a missing one passes, and a user that owns neither is refused with
-    /// the folder's role and the variable that selects another.
+    /// A folder of this process's user passes, a missing one in this user's folders passes, and a user that owns
+    /// neither is refused with the folder's role and the variable that selects another.
     #[test]
     fn a_folder_of_another_user_is_refused_and_a_missing_one_passes() -> TestResult {
         in_fresh("folder-owner", |_, path| {
             require_own_folder(path, "home")?;
             own_folder(path, "home", &own_owner()?)?;
-            own_folder(&format!("{path}/missing"), "home", "someone-else")?;
+            assert_eq!(own_folder(&format!("{path}/missing"), "home", &own_owner()?)?, "");
             let refused = own_folder(path, "home", "someone-else")
                 .err()
                 .ok_or("a folder of another user passed")?;
@@ -324,48 +573,176 @@ mod tests {
         })
     }
 
-    /// Every level a call creates belongs to this process's user and is private from its creation (0700 on Unix);
-    /// making it again changes nothing, and a final folder that existed keeps its mode.
+    /// A missing home in a folder another ordinary user owns is refused before anything is made, naming that folder
+    /// and its owner: that user could replace the home once it exists. The seam names a user that owns none of this
+    /// test's folders, so the first folder of the real user on the way down is the one named.
+    #[test]
+    fn a_home_in_a_folder_of_another_user_is_refused() -> TestResult {
+        in_fresh("foreign-holder", |root, _| {
+            let folder = root.join("home");
+            let owner = own_owner()?;
+            for refused in [
+                own_folder(text(&folder)?, "home", "someone-else"),
+                make_folder_as(text(&folder)?, "home", "someone-else"),
+            ] {
+                let refused = refused.err().ok_or("a home in another user's folder passed")?;
+                assert!(refused.starts_with("the folder "), "{refused}");
+                assert!(
+                    refused.ends_with(&format!(
+                        ", which holds this home {}, belongs to the user {owner}, who could replace the home; set \
+                         INCAN_HOME to a home in a folder of your own",
+                        folder.display()
+                    )),
+                    "{refused}"
+                );
+            }
+            assert!(!folder.exists(), "a home was created in another user's folder");
+            Ok(())
+        })
+    }
+
+    /// A process running as root creates nothing below a folder another user owns, and says to run without sudo.
+    #[test]
+    fn root_creates_nothing_below_a_folder_of_another_user() -> TestResult {
+        in_fresh("root-below-user", |root, _| {
+            let owner = own_owner()?;
+            if owner == "0" {
+                return Ok(());
+            }
+            let folder = root.join("home").join("bakery");
+            let refused = make_folder_as(text(&folder)?, "bakery", "0")
+                .err()
+                .ok_or("root created below another user's folder")?;
+            assert!(
+                refused.ends_with(&format!(
+                    ", which holds this bakery {}, belongs to the user {owner} and this command runs as root; run it \
+                     again without sudo",
+                    folder.display()
+                )),
+                "{refused}"
+            );
+            assert!(
+                !root.join("home").exists(),
+                "root created a level below another user's folder"
+            );
+            Ok(())
+        })
+    }
+
+    /// A folder that others may change and that is not sticky is refused as a holder, before anything is made in it; a
+    /// sticky one passes, as `/tmp` does, and so does one only its group may change.
+    #[cfg(unix)]
+    #[test]
+    fn a_holder_others_can_change_is_refused_unless_sticky() -> TestResult {
+        in_fresh("open-holder", |root, _| {
+            let holder = root.join("open");
+            std::fs::create_dir(&holder)?;
+            let folder = holder.join("home");
+            let named = text(&folder)?;
+            set_mode(&holder, 0o777)?;
+            let refused = make_own_folder(named, "home")
+                .err()
+                .ok_or("a home in an open folder passed")?;
+            let resolved = std::fs::canonicalize(&holder)?;
+            let others = ["others".to_owned()];
+            assert_eq!(refused, open_holder(text(&resolved)?, named, "home", &others));
+            assert!(!folder.exists(), "a home was created in a folder others can change");
+            assert!(
+                require_own_folder(named, "home").is_err(),
+                "a missing home in an open folder passed"
+            );
+            for bits in [0o1777, 0o775] {
+                set_mode(&holder, bits)?;
+                make_own_folder(named, "home")?;
+                require_own_folder(named, "home")?;
+                std::fs::remove_dir(&folder)?;
+            }
+            set_mode(&holder, 0o755)?;
+            Ok(())
+        })
+    }
+
+    /// Every level a call creates belongs to this process's user and is private from its creation; making it again
+    /// changes nothing, and a final folder that existed keeps its mode. The identity a call returns is the folder's.
     #[test]
     fn a_made_folder_is_this_users_own() -> TestResult {
         in_fresh("made-folder", |root, _| {
             let folder = root.join("home").join("bakery");
-            let path = folder.to_str().ok_or("not Unicode")?;
-            make_own_folder(path, "bakery")?;
-            make_own_folder(path, "bakery")?;
+            let path = text(&folder)?;
+            let made = make_own_folder(path, "bakery")?;
+            assert_eq!(make_own_folder(path, "bakery")?, made);
+            assert_eq!(folder_identity(path)?, made);
             for level in [root.join("home"), folder.clone()] {
-                assert_eq!(crate::path_owner(level.to_str().ok_or("not Unicode")?)?, own_owner()?);
+                assert_eq!(crate::path_owner(text(&level)?)?, own_owner()?);
                 #[cfg(unix)]
                 assert_eq!(mode(&level)?, 0o700, "{}", level.display());
+                #[cfg(windows)]
+                assert!(crate::only_owner_reaches(text(&level)?)?, "{}", level.display());
             }
-            require_own_folder(path, "bakery")?;
+            assert_eq!(require_own_folder(path, "bakery")?, made);
             #[cfg(unix)]
             {
                 let existing = root.join("existing");
                 std::fs::create_dir(&existing)?;
                 set_mode(&existing, 0o755)?;
-                make_own_folder(existing.to_str().ok_or("not Unicode")?, "home")?;
+                make_own_folder(text(&existing)?, "home")?;
                 assert_eq!(mode(&existing)?, 0o755, "an existing folder's mode was changed");
             }
             Ok(())
         })
     }
 
-    /// A level that turns out to have another owner once created is refused with the routine's text, and nothing is
-    /// created below it; the seam names the user the folders should belong to.
+    /// A folder put in the place of a checked one has another identity, and a removed one has none.
     #[test]
-    fn a_level_of_another_owner_is_refused_and_nothing_is_made_below_it() -> TestResult {
+    fn a_replaced_folder_has_another_identity() -> TestResult {
+        in_fresh("replaced-folder", |root, _| {
+            let folder = root.join("home");
+            let path = text(&folder)?;
+            let made = make_own_folder(path, "home")?;
+            std::fs::rename(&folder, root.join("aside"))?;
+            assert_eq!(folder_identity(path)?, "");
+            std::fs::create_dir(&folder)?;
+            assert_ne!(folder_identity(path)?, made);
+            assert_eq!(folder_identity(text(&root.join("aside"))?)?, made);
+            Ok(())
+        })
+    }
+
+    /// A level that has another owner once created is refused with the routine's text.
+    #[test]
+    fn a_level_of_another_owner_is_refused() -> TestResult {
         in_fresh("foreign-level", |root, _| {
-            let folder = root.join("shared").join("home");
-            let refused = make_folder_as(folder.to_str().ok_or("not Unicode")?, "home", "someone-else")
+            let level = root.join("shared");
+            std::fs::create_dir(&level)?;
+            let refused = created_level(text(&level)?, "home", "someone-else")
                 .err()
                 .ok_or("a level of another owner was used")?;
-            let level = root.join("shared");
             assert!(
                 refused.starts_with(&format!("this home {} belongs to the user ", level.display())),
                 "{refused}"
             );
-            assert!(!folder.exists(), "a folder was created below a level of another owner");
+            Ok(())
+        })
+    }
+
+    /// A level that appeared in place of one this call creates is held to the same checks as a created one: one that
+    /// others may change is refused, though this user owns it.
+    #[cfg(unix)]
+    #[test]
+    fn a_level_others_can_change_is_refused_when_it_was_already_there() -> TestResult {
+        in_fresh("open-level", |root, _| {
+            let level = root.join("raced");
+            std::fs::create_dir(&level)?;
+            set_mode(&level, 0o777)?;
+            let refused = created_level(text(&level)?, "home", &own_owner()?)
+                .err()
+                .ok_or("a level others can change was used")?;
+            assert_eq!(
+                refused,
+                writable_folder(text(&level)?, "home", &["group".to_owned(), "others".to_owned()])
+            );
+            set_mode(&level, 0o700)?;
+            created_level(text(&level)?, "home", &own_owner()?)?;
             Ok(())
         })
     }
@@ -378,7 +755,7 @@ mod tests {
             std::fs::create_dir(&target)?;
             let link = root.join("planted");
             link_folder(&target, &link)?;
-            let refused = created_level(link.to_str().ok_or("not Unicode")?, "home", &own_owner()?)
+            let refused = created_level(text(&link)?, "home", &own_owner()?)
                 .err()
                 .ok_or("a planted link was taken for a created level")?;
             assert!(refused.contains("was replaced by a link or a file"), "{refused}");
@@ -387,19 +764,24 @@ mod tests {
         })
     }
 
-    /// On Unix a home, bakery or store that its group or others can write is refused with its mode and the remedy;
+    /// On Unix a home, bakery or store that its group or others can write is refused, naming who and the remedy;
     /// 0755 and 0700 pass, and a folder of no such role is not judged by its mode here.
     #[cfg(unix)]
     #[test]
     fn a_folder_others_can_write_is_refused() -> TestResult {
         in_fresh("writable-folder", |root, path| {
             let running = own_owner()?;
-            for bits in [0o775, 0o757, 0o777] {
+            for (bits, who) in [
+                (0o775, &["group"][..]),
+                (0o757, &["others"]),
+                (0o777, &["group", "others"]),
+            ] {
                 set_mode(root, bits)?;
                 let refused = own_folder(path, "home", &running)
                     .err()
                     .ok_or("a folder others can write passed")?;
-                assert_eq!(refused, writable_folder(path, "home", bits));
+                let others: Vec<String> = who.iter().map(|&other| other.to_owned()).collect();
+                assert_eq!(refused, writable_folder(path, "home", &others));
                 assert!(refused.contains(&format!("`chmod go-w {path}`")), "{refused}");
                 own_folder(path, "folder", &running)?;
             }
@@ -409,6 +791,43 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    /// On Windows a folder whose access list lets another account change it is refused, also when this user owns it
+    /// and made it by hand.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_others_can_change_is_refused() -> TestResult {
+        in_fresh("changed-folder", |root, _| {
+            let folder = root.join("home");
+            std::fs::create_dir(&folder)?;
+            let granted = std::process::Command::new("icacls")
+                .arg(&folder)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()?;
+            assert!(granted.status.success());
+            let refused = own_folder(text(&folder)?, "home", &own_owner()?)
+                .err()
+                .ok_or("a folder everyone may change passed")?;
+            assert!(refused.contains("can be changed by the accounts S-1-1-0"), "{refused}");
+            assert!(refused.contains("run `icacls "), "{refused}");
+            Ok(())
+        })
+    }
+
+    /// On Windows a drive's root is no home or bakery, and the refusal names no command that would change the drive.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_is_no_home() -> TestResult {
+        let root = format!(r"{}\", std::env::var("SystemDrive")?);
+        let refused = own_folder(&root, "home", &own_owner()?)
+            .err()
+            .ok_or("a drive's root passed")?;
+        assert_eq!(
+            refused,
+            format!("this home {root} is the root of a drive; set INCAN_HOME to a folder on the drive")
+        );
+        Ok(())
     }
 
     /// A home whose last component is a link is judged at its target: refused, naming the target, when another user
@@ -422,7 +841,7 @@ mod tests {
             std::fs::create_dir(&target)?;
             link_folder(&target, &link)?;
             link_folder(&root.join("missing"), &dangling)?;
-            let path = link.to_str().ok_or("not Unicode")?;
+            let path = text(&link)?;
             own_folder(path, "home", &own_owner()?)?;
             make_own_folder(path, "home")?;
             assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
@@ -432,7 +851,7 @@ mod tests {
             // The target is named, in the spelling the link records, never the link.
             assert!(refused.starts_with("this home ") && !refused.starts_with(&format!("this home {path} ")));
             assert!(refused.contains("volume-home belongs to the user "), "{refused}");
-            let nowhere = dangling.to_str().ok_or("not Unicode")?;
+            let nowhere = text(&dangling)?;
             assert!(own_folder(nowhere, "home", &own_owner()?).is_err());
             assert!(make_own_folder(nowhere, "home").is_err());
             assert!(!root.join("missing").exists(), "a folder was created through a link");
@@ -495,9 +914,27 @@ mod tests {
         assert!(!elevated.contains("without elevation"), "{elevated}");
         assert!(foreign_folder("/x", "", "1", "2").starts_with("this folder /x belongs"));
         assert_eq!(
-            writable_folder("/tmp/home", "home", 0o777),
-            "this home /tmp/home can be changed by its group or by others (mode 0777), so it is not only yours; run \
-             `chmod go-w /tmp/home`, or set INCAN_HOME to a home only you can write"
+            foreign_holder("/Users/dev", "/Users/dev/.incan", "home", "501", "0"),
+            "the folder /Users/dev, which holds this home /Users/dev/.incan, belongs to the user 501 and this command \
+             runs as root; run it again without sudo"
         );
+        assert_eq!(
+            foreign_holder("/tmp/x", "/tmp/x/bakery", "bakery", "502", "501"),
+            "the folder /tmp/x, which holds this bakery /tmp/x/bakery, belongs to the user 502, who could replace the \
+             bakery; set INCAN_BAKERY to a bakery in a folder of your own"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                writable_folder("/tmp/home", "home", &["group".to_owned(), "others".to_owned()]),
+                "this home /tmp/home can be changed by its group and others, so it is not only yours; run \
+                 `chmod go-w /tmp/home`, or set INCAN_HOME to a home only you can change"
+            );
+            assert_eq!(
+                open_holder("/shared", "/shared/home", "home", &["others".to_owned()]),
+                "the folder /shared, which holds this home /shared/home, can be changed by others, who could replace \
+                 the home; set INCAN_HOME to a home in a folder that only you and the system can change"
+            );
+        }
     }
 }

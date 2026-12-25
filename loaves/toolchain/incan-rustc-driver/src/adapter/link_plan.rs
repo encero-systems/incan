@@ -19,6 +19,8 @@ pub(crate) const PLAN_ARGUMENT: &str = "--incan-link-plan";
 pub(crate) const PLAN_DIRECTORY_SUFFIX: &str = ".inputs";
 /// The listing among the inputs, one entry per argument in rustc's order. No input rustc names starts with a dot.
 pub(crate) const LISTING: &str = ".arguments";
+/// The path variables of the Darwin linker, as they follow the `@` of an install name or a run path.
+const DARWIN_PATH_VARIABLES: [&str; 3] = ["rpath", "loader_path", "executable_path"];
 /// The plain name of the long path declaration every Windows program links.
 pub(crate) const LONG_PATH_RESOURCE: &str = "long-paths.res";
 /// The application manifest that opts a Windows program into paths longer than 260 characters.
@@ -173,12 +175,23 @@ fn plain_name(path: &Path) -> Result<String, String> {
 fn expanded(arguments: &[String]) -> io::Result<Vec<String>> {
     let mut result = Vec::new();
     for argument in arguments {
-        match argument.strip_prefix('@') {
+        match response_file(argument) {
             Some(file) => result.extend(response_arguments(&fs::read(file)?)),
             None => result.push(argument.clone()),
         }
     }
     Ok(result)
+}
+
+/// The response file `argument` names, if it names one. A Darwin link gives an install name or a run path that starts
+/// with one of the linker's path variables, such as `@rpath/libname.dylib`: that is a value, not a file to read.
+fn response_file(argument: &str) -> Option<&str> {
+    let file = argument.strip_prefix('@')?;
+    let first = file.split('/').next().unwrap_or(file);
+    match DARWIN_PATH_VARIABLES.contains(&first) {
+        true => None,
+        false => Some(file),
+    }
 }
 
 /// The arguments one response file holds.
@@ -224,6 +237,23 @@ mod tests {
             response_arguments(&bytes),
             ["/NOLOGO", "C:\\a b\\symbols.o", "kernel32.lib"]
         );
+    }
+
+    /// A Darwin install name or run path that starts with a linker path variable is an argument, not a response file.
+    #[test]
+    fn a_darwin_path_variable_is_not_a_response_file() -> Result<(), String> {
+        let arguments = [
+            "-install_name".to_owned(),
+            "@rpath/libname.dylib".to_owned(),
+            "-rpath".to_owned(),
+            "@loader_path".to_owned(),
+            "-rpath".to_owned(),
+            "@executable_path/../lib".to_owned(),
+        ];
+        assert!(!requested(&arguments).map_err(|error| error.to_string())?);
+        let missing = ["@no-such-response-file".to_owned()];
+        assert!(requested(&missing).is_err());
+        Ok(())
     }
 
     /// A recorded link keeps each input under its plain name, in rustc's order, and the output by its name.

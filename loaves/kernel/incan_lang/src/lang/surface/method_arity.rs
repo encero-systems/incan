@@ -131,7 +131,7 @@ mod tests {
         ];
         for (collection, methods) in families {
             for method in methods {
-                if collection == CollectionTypeId::Dict && method == "get" {
+                if collection == CollectionTypeId::Dict && matches!(method, "get" | "pop") {
                     continue; // Variable arity (one key, or a key and a default); checked in `check_expr::access`.
                 }
                 assert!(
@@ -141,6 +141,7 @@ mod tests {
             }
         }
         assert_eq!(builtin_collection_method_arity(CollectionTypeId::Dict, "get"), None);
+        assert_eq!(builtin_collection_method_arity(CollectionTypeId::Dict, "pop"), None);
         assert_eq!(
             builtin_collection_method_arity(CollectionTypeId::List, "remove"),
             Some(1)

@@ -5,6 +5,7 @@
 //! moving the folder breaks it, and a network folder cannot be its target.
 
 use crate::file_status::FileStatus;
+use crate::path_spelling::check_new_name;
 use std::io;
 use std::path::Path;
 
@@ -14,6 +15,7 @@ use std::path::Path;
 /// is refused and left as it is. A junction that cannot be made, or that does not open `target`, is removed again
 /// before the error is returned. Only Windows has junctions; other hosts refuse with [`io::ErrorKind::Unsupported`].
 pub fn create_junction<T: AsRef<Path>, L: AsRef<Path>>(target: T, link: L) -> io::Result<()> {
+    check_new_name(link.as_ref())?;
     host::create_junction(target.as_ref(), link.as_ref())
 }
 
@@ -31,6 +33,7 @@ pub fn create_hard_link<O: AsRef<Path>, L: AsRef<Path>>(original: O, link: L) ->
     if !FileStatus::of_path(original, false)?.regular {
         return Err(invalid(format!("{} is not a regular file", original.display())));
     }
+    check_new_name(link.as_ref())?;
     std::fs::hard_link(original, link)
 }
 

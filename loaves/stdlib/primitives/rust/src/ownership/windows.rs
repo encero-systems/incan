@@ -1,7 +1,7 @@
 //! Owners and access lists on Windows, through the unsafe OS interface forbidden by RFC 005.
 //!
 //! Security identifiers and access lists are handled as the texts Windows defines for them, so no list is built or
-//! walked in memory here.
+//! walked in memory here; only [`changers`] reads a list entry by entry.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -17,6 +17,14 @@ const TOKEN_USER: u32 = 1;
 const TOKEN_OWNER: u32 = 4;
 /// `SE_FILE_OBJECT`: names are files and folders.
 const FILE_OBJECT: u32 = 1;
+
+mod changers;
+mod takeover;
+
+pub(super) use changers::others_who_may_change;
+pub use changers::private_command;
+pub use takeover::take_over_from_administrators;
+
 /// `OWNER_SECURITY_INFORMATION`.
 const OWNER: u32 = 0x1;
 /// `DACL_SECURITY_INFORMATION`.
@@ -462,6 +470,7 @@ pub(super) fn create_private(path: &str) -> io::Result<File> {
 /// A name that holds anything already, a link among it, is refused and left as it is. On a file system that keeps no
 /// such rights the folder is removed again and the call fails.
 pub fn create_private_folder(path: &str) -> io::Result<()> {
+    crate::path_spelling::check_new_name(path.as_ref())?;
     // SAFETY: the call returns a constant that stands for this process.
     let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
     let descriptor = private_security(&user, true)?;
