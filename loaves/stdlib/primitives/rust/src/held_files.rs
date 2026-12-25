@@ -14,7 +14,11 @@ use std::path::Path;
 /// On Windows a refusal because either file is held is tried again for two seconds, and then returned; nothing has
 /// changed then. A read-only `destination`, a folder in its place, a file that this user may not remove and a folder
 /// that this user may not add to are refused at once, as is every other error. A program that runs counts as held.
+///
+/// A name that Windows would silently turn into another one is refused there
+/// ([`crate::path_spelling::check_new_name`]).
 pub fn replace_file_when_free(staged: &Path, destination: &Path) -> io::Result<()> {
+    crate::path_spelling::check_new_name(destination)?;
     host::replace(staged, destination)
 }
 
@@ -318,6 +322,20 @@ mod tests {
         assert!(replace_file_when_free(&staged, &taken).is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(staged.exists() && taken.is_dir());
+        Ok(())
+    }
+
+    /// A name with a final dot, which Windows drops, never takes the place of its neighbor.
+    #[test]
+    fn a_name_never_replaces_its_neighbor() -> TestResult {
+        let folder = tempdir()?;
+        let (staged, neighbor) = (folder.path().join("staged"), folder.path().join("end"));
+        fs::write(&staged, "new")?;
+        fs::write(&neighbor, "old")?;
+        let replaced = replace_file_when_free(&staged, &folder.path().join("end."));
+        assert_eq!(replaced.is_ok(), cfg!(unix), "{replaced:?}");
+        assert_eq!(staged.exists(), cfg!(windows));
+        assert_eq!(fs::read_to_string(&neighbor)?, "old");
         Ok(())
     }
 
