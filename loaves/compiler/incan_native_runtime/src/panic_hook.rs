@@ -1,6 +1,7 @@
 //! Canonical language panic reporting through the standard native hook.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::Write;
 use std::sync::Once;
@@ -35,24 +36,19 @@ pub(crate) fn initialize_test_panic_hook() {
 /// harness's capture, where the sink is memory, and in a program in one stderr lock.
 fn report_panic(info: &PanicHookInfo<'_>) {
     let message = info.payload_as_str().unwrap_or("generated program panicked");
-    let location = info.location().and_then(|location| {
-        // rustc wraps the synthetic filename in a joined crate so it stays out of Rust dependency discovery.
-        let name = location.file();
-        let source = name
-            .strip_prefix('<')
-            .and_then(|path| path.strip_suffix('>'))
-            .unwrap_or(name);
-        source.ends_with(".incn").then_some((location, source))
-    });
+    let location = info
+        .location()
+        .and_then(|location| Some((location, incan_source(location.file())?)));
     // Resolve the authored position before taking stderr, so reading the table never holds other threads' output.
     let position = location.map(|(location, source)| {
         let native = (i64::from(location.line()), i64::from(location.column()));
         let caller = std::ptr::from_ref(location).addr();
         (
-            source,
-            executable_positions::authored(caller, source, native).unwrap_or(native),
+            source.clone(),
+            executable_positions::authored(caller, &source, native).unwrap_or(native),
         )
     });
+    let position = position.as_ref().map(|(source, point)| (source.as_ref(), *point));
     // `RUST_BACKTRACE` asks for the frames, as it asks Rust's own hook, which this one replaces.
     let trace = Backtrace::capture();
     let frames = (trace.status() == BacktraceStatus::Captured).then_some(&trace as &dyn Display);
@@ -63,6 +59,27 @@ fn report_panic(info: &PanicHookInfo<'_>) {
     } else {
         write_report(&mut std::io::stderr().lock(), message, position, frames);
     }
+}
+
+/// The Incan source a caller location names, as the position table and the report spell it, or `None` for a Rust
+/// source.
+///
+/// rustc wraps the synthetic filename in a joined crate so it stays out of Rust dependency discovery. On Windows it
+/// puts a `\` between the logical prefix a build gives a source folder and the rest of the path, where the table has
+/// `/`, so a logical name is spelled with `/`. An absolute path, which no build gave a logical name, stays as the host
+/// writes it.
+fn incan_source(file: &str) -> Option<Cow<'_, str>> {
+    let name = file
+        .strip_prefix('<')
+        .and_then(|path| path.strip_suffix('>'))
+        .unwrap_or(file);
+    if !name.ends_with(".incn") {
+        return None;
+    }
+    if cfg!(windows) && name.contains('\\') && !std::path::Path::new(name).is_absolute() {
+        return Some(Cow::Owned(name.replace('\\', "/")));
+    }
+    Some(Cow::Borrowed(name))
 }
 
 /// Write one panic report: the message, then the authored position when one is known, then any requested frames.
@@ -88,7 +105,7 @@ fn write_report(
 mod tests {
     use std::io::{self, Write};
 
-    use super::write_report;
+    use super::{incan_source, write_report};
 
     /// A sink that refuses every write, as stderr does once its reader has closed the pipe.
     struct Refusing;
@@ -100,6 +117,28 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// A joined crate's name loses its marks, a logical name is spelled as the position table spells it, an absolute
+    /// path stays, and a Rust source has no Incan name.
+    #[test]
+    fn a_source_is_named_as_the_position_table_names_it() {
+        assert_eq!(
+            incan_source("<source/src/main.incn>").as_deref(),
+            Some("source/src/main.incn")
+        );
+        assert_eq!(incan_source("source/src/main.rs"), None);
+        #[cfg(windows)]
+        for (file, name) in [
+            (
+                r"source/loaves/models\src\keys.incn",
+                "source/loaves/models/src/keys.incn",
+            ),
+            (r"<source\src\main.incn>", "source/src/main.incn"),
+            (r"C:\work\main.incn", r"C:\work\main.incn"),
+        ] {
+            assert_eq!(incan_source(file).as_deref(), Some(name));
         }
     }
 
