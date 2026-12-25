@@ -283,6 +283,11 @@ pub(super) fn path_owner(path: &str) -> io::Result<String> {
 /// The list goes first, because an owner may always replace it, whatever the list says. Naming an owner takes a right
 /// that a folder's inherited list need not give, so it is asked for only where the owner changes, and by then the new
 /// list gives it.
+///
+/// A path that already has exactly this owner and this list is left as it is, because Windows passes a list it is given
+/// on to everything below a folder, even when nothing changes. That trusts what is below: it took its entry over from
+/// this folder, and only the owner could have given it another or moved it here with the entries of its earlier folder.
+/// Such entries stay, and Windows lets an account they name open the file by its full path.
 pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
     // SAFETY: the call returns a constant that stands for this process.
     let this = unsafe { GetCurrentProcess() };
@@ -296,6 +301,9 @@ pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
     }
     let folder = std::fs::symlink_metadata(path)?.is_dir();
     let descriptor = private_security(&user, folder)?;
+    if current == user && has_list(path, &descriptor)? {
+        return Ok(());
+    }
     let (mut present, mut access, mut defaulted) = (0, std::ptr::null_mut(), 0);
     // SAFETY: the descriptor is valid and every output is writable.
     check(unsafe { GetSecurityDescriptorDacl(descriptor.0, &raw mut present, &raw mut access, &raw mut defaulted) })?;
@@ -330,6 +338,18 @@ pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
             std::ptr::null(),
             std::ptr::null(),
         )
+    })
+}
+
+/// Whether the path has the list of `descriptor`, set on the path itself. A list taken over from the parent folder does
+/// not count: it would change with that folder.
+fn has_list(path: &str, descriptor: &Allocated) -> io::Result<bool> {
+    let current = list_text(&security(path, ACCESS)?)?;
+    let wanted = list_text(descriptor)?;
+    // Before the entries stand the list's flags, `P` for one that takes nothing from the parent folder.
+    Ok(match (current.split_once('('), wanted.split_once('(')) {
+        (Some((flags, entries)), Some((_, wanted))) => flags.contains('P') && entries == wanted,
+        _ => false,
     })
 }
 
@@ -520,6 +540,55 @@ mod tests {
         }
         let both = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;BA)"))?;
         assert!(!owner_alone(&both)?);
+        Ok(())
+    }
+
+    /// A folder that is private already is not written again, so what is below it keeps its entries. One that has its
+    /// list from its parent, or passes nothing on, does get its own list.
+    #[test]
+    fn a_private_folder_is_left_as_it_is() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let named = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(root.path().join(name).to_str().ok_or("not Unicode")?.to_owned())
+        };
+        let (private, open) = (named("private")?, named("open")?);
+        std::fs::create_dir(&private)?;
+        std::fs::create_dir(&open)?;
+        restrict_to_owner(&private)?;
+        let grant = |path: &str, arguments: &[&str]| -> io::Result<bool> {
+            let granted = std::process::Command::new("icacls")
+                .arg(path)
+                .args(arguments)
+                .output()?;
+            Ok(granted.status.success())
+        };
+        assert!(grant(&open, &["/grant", "*S-1-1-0:(OI)(CI)(R)"])?);
+
+        // A file that is moved keeps what it took over from its earlier folder, until the new folder is written.
+        std::fs::write(named("open\\moved")?, "")?;
+        let moved = named("private\\moved")?;
+        std::fs::rename(named("open\\moved")?, &moved)?;
+        let entries = super::access_list(&moved)?;
+        assert!(entries.contains(";;;WD)"), "{entries}");
+        restrict_to_owner(&private)?;
+        assert_eq!(super::access_list(&moved)?, entries);
+
+        // Once the folder itself is open to others, it is written, and so is what is below it.
+        assert!(grant(&private, &["/grant", "*S-1-1-0:(OI)(CI)(R)"])?);
+        restrict_to_owner(&private)?;
+        assert!(super::only_owner_reaches(&private)? && super::only_owner_reaches(&moved)?);
+
+        let own = super::access_list(&private)?;
+        let inner = named("private\\inner")?;
+        std::fs::create_dir(&inner)?;
+        assert!(super::only_owner_reaches(&inner)?);
+        assert_ne!(super::access_list(&inner)?, own);
+        restrict_to_owner(&inner)?;
+        assert_eq!(super::access_list(&inner)?, own);
+        assert!(grant(&inner, &["/grant:r", &format!("*{}:F", user()?)])?);
+        assert_ne!(super::access_list(&inner)?, own);
+        restrict_to_owner(&inner)?;
+        assert_eq!(super::access_list(&inner)?, own);
         Ok(())
     }
 
