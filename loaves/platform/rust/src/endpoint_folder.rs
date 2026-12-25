@@ -84,16 +84,19 @@ mod host {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// A constant that stands for this process and needs no closing.
         fn GetCurrentProcess() -> RawHandle;
     }
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
+        /// Open the token of a process, which names its account; 0 on failure.
         fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
     }
 
     #[link(name = "userenv", kind = "raw-dylib")]
     unsafe extern "system" {
+        /// Write the profile folder of the token's account into `folder`; 0 on failure.
         fn GetUserProfileDirectoryW(token: RawHandle, folder: *mut u16, length: *mut u32) -> i32;
     }
 

@@ -89,7 +89,9 @@ struct Address {
 
 #[link(name = "ws2_32")]
 unsafe extern "system" {
+    /// Make a socket of the given family and kind; the largest number when it fails.
     fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *const c_void, group: u32, flags: u32) -> usize;
+    /// Ask a socket the question that `code` names, here for the process at the other end; 0 on success.
     fn WSAIoctl(
         socket: usize,
         code: u32,
@@ -101,22 +103,35 @@ unsafe extern "system" {
         overlapped: *mut c_void,
         completion: *const c_void,
     ) -> i32;
+    /// Give a socket its path and make the socket file there; 0 on success.
     fn bind(socket: usize, address: *const Address, length: i32) -> i32;
+    /// Let callers connect to a bound socket and queue up to `backlog` of them; 0 on success.
     fn listen(socket: usize, backlog: i32) -> i32;
+    /// Take the next caller's connection as a new socket; the largest number when it fails.
     fn accept(socket: usize, address: *mut c_void, length: *mut i32) -> usize;
+    /// Connect a socket to the listener at a path; 0 on success.
     fn connect(socket: usize, address: *const Address, length: i32) -> i32;
+    /// End one or both directions of a connection, which wakes waits on it; 0 on success.
     fn shutdown(socket: usize, how: i32) -> i32;
+    /// Switch a socket between blocking and nonblocking calls; 0 on success.
     fn ioctlsocket(socket: usize, command: i32, argument: *mut u32) -> i32;
+    /// Set the longest time a blocking read of a socket waits; 0 on success.
     fn setsockopt(socket: usize, level: i32, name: i32, value: *const c_void, length: i32) -> i32;
+    /// Take waiting bytes, or only look at them, into `buffer`; the count, 0 at the end, -1 on failure.
     fn recv(socket: usize, buffer: *mut u8, length: i32, flags: i32) -> i32;
+    /// Send bytes of `buffer`; the count the connection took, or -1 on failure.
     fn send(socket: usize, buffer: *const u8, length: i32, flags: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Change the `mask` flags of a handle to `flags`, here so that no child inherits a socket; 0 on failure.
     fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    /// Open the process with this id to read its times and whether it ended; null when it cannot be opened.
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    /// The id of an open process; 0 on failure.
     fn GetProcessId(process: RawHandle) -> u32;
+    /// Write when an open process was created, and its other times, which nothing here reads; 0 on failure.
     fn GetProcessTimes(
         process: RawHandle,
         created: *mut u64,
@@ -124,7 +139,9 @@ unsafe extern "system" {
         kernel: *mut u64,
         user: *mut u64,
     ) -> i32;
+    /// Wait at most this long for a process to end, here not at all; whether it has.
     fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    /// Write the attributes and the reparse tag of an open entry into `information`; 0 on failure.
     fn GetFileInformationByHandleEx(file: RawHandle, class: i32, information: *mut AttributeTag, size: u32) -> i32;
 }
 

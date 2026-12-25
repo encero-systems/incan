@@ -49,6 +49,8 @@ struct CreationSecurity {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Create the file `name` with the given owner and access list and open it; the value of an invalid handle on
+    /// failure.
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -58,7 +60,9 @@ unsafe extern "system" {
         flags: u32,
         template: RawHandle,
     ) -> RawHandle;
+    /// A constant that stands for this process and needs no closing.
     fn GetCurrentProcess() -> RawHandle;
+    /// Free memory that one of the calls here returned.
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
 
@@ -66,9 +70,14 @@ unsafe extern "system" {
 unsafe extern "system" {
     /// Set the parts of `descriptor` that `parts` names on one file or folder, exactly as given, and nothing below it.
     fn SetFileSecurityW(name: *const u16, parts: u32, descriptor: *const c_void) -> i32;
+    /// Open the token of a process, which names its account; 0 on failure.
     fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
+    /// Write the user or the owner of new files that a token names into `buffer`; 0 on failure, with the size `needed`.
     fn GetTokenInformation(token: RawHandle, class: u32, buffer: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    /// Write an account's identifier as new text, such as `S-1-5-18`; 0 on failure.
     fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
+    /// Read the owner or the access list of the file or folder `name` into a new descriptor; an error code, 0 on
+    /// success.
     fn GetNamedSecurityInfoW(
         name: *const u16,
         kind: u32,
@@ -79,6 +88,7 @@ unsafe extern "system" {
         audit: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    /// Read the owner and the access list of an open file into a new descriptor; an error code, 0 on success.
     fn GetSecurityInfo(
         object: RawHandle,
         kind: u32,
@@ -89,6 +99,7 @@ unsafe extern "system" {
         audit: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    /// Set the owner or the access list of `name` and pass a list on to what is below it; an error code, 0 on success.
     fn SetNamedSecurityInfoW(
         name: *const u16,
         kind: u32,
@@ -98,6 +109,7 @@ unsafe extern "system" {
         access: *const c_void,
         audit: *const c_void,
     ) -> u32;
+    /// Write the parts of a descriptor that `parts` names as new text; 0 on failure.
     fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
         descriptor: *const c_void,
         revision: u32,
@@ -105,13 +117,16 @@ unsafe extern "system" {
         text: *mut *mut u16,
         length: *mut u32,
     ) -> i32;
+    /// Make a new descriptor from its text; 0 on failure.
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         text: *const u16,
         revision: u32,
         descriptor: *mut *mut c_void,
         size: *mut u32,
     ) -> i32;
+    /// Point `owner` at the owner inside a descriptor; 0 on failure.
     fn GetSecurityDescriptorOwner(descriptor: *const c_void, owner: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    /// Point `access` at the access list inside a descriptor and say whether it has one; 0 on failure.
     fn GetSecurityDescriptorDacl(
         descriptor: *const c_void,
         present: *mut i32,

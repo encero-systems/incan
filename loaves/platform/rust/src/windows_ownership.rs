@@ -12,11 +12,13 @@ const QUERY_PROCESS: u32 = 0x1000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Open the process with this id to read whose it is; null when it cannot be opened.
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
 }
 
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Fill `data` from the system's random source; 0 on failure, which no supported Windows reports.
     fn ProcessPrng(data: *mut u8, length: usize) -> i32;
 }
 
