@@ -14,12 +14,15 @@ from pub::incan_platform.toolchain_location import (
     TOOLCHAINS, active_generation, executable_generation, generation_name, selected_generation,
 )
 from pub::incan_platform.store import FORMAT_GENERATION
+from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
 from generation_folders import generation_folder, provision_generation
 from storage_policy import StoragePolicy, policy_file, read_policy
 from target_selection import cross_target, target_support
 
-pub const TOOLCHAIN: str = "0.6.0-dev.17"
+# This Oven's toolchain version, read from the checkout at compile time. A static, because a Rust string constant
+# cannot initialize a `const` yet; nothing assigns it.
+pub static TOOLCHAIN: str = str(TOOLCHAIN_VERSION)
 # The environment override of `[storage] root`, and the source a location it selects reports.
 pub const BAKERY_OVERRIDE: str = "INCAN_BAKERY"
 
