@@ -1,13 +1,16 @@
+use std::ffi::OsString;
+use std::process::Command;
+
 use incan_authority::authority::{
-    AuthorityRequest, CapabilityGrantDeclaration, ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant,
-    StaticAuthority,
+    AuthorityRequest, AuthorityRestrictions, CapabilityGrantDeclaration, INVOCATION_AUTHORITY_CHANNEL,
+    InvocationAuthority, ScopeConstraint, ScopeMatch, ScopeValueKind, ScopedGrant, StaticAuthority,
 };
 use incan_authority::{
-    AuthorityDenialReason, AuthorityMode, CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind,
+    AuthorityDenialReason, AuthorityMode, CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin,
 };
 use tokio::sync::oneshot;
 
-use super::{Restriction, authorize, checked_restriction};
+use super::{Invocation, Restriction, authorize, checked_restriction, prepare_child};
 use crate::errors::caller::{self, CallerErrorKind, CallerSite};
 use crate::task::{spawn, spawn_blocking, yield_now};
 
@@ -184,5 +187,141 @@ fn an_unresolved_scope_raises_a_value_error() -> Result<(), Box<dyn std::error::
         "{}",
         refusal.message
     );
+    Ok(())
+}
+
+/// The identity of a bundled host capability, in the package domain the standard library declares it in.
+fn host(group: &str, operation: &str) -> CanonicalSymbolId {
+    let module = vec!["runtime".to_owned(), "host".to_owned(), group.to_owned()];
+    let mut identity = CanonicalSymbolId::module_declaration(
+        module.clone(),
+        operation,
+        SemanticSourceTargetKind::Capability,
+        HirSourceSpan::new(0, 0),
+    );
+    identity.origin = SymbolOrigin::Package {
+        library: "std/primitives".into(),
+        module_path: module,
+    };
+    identity
+}
+
+/// A program with `policy`, as the runtime binds it at start: with the launcher's encoded value when `launched`.
+fn program(policy: InvocationAuthority, launched: bool) -> Result<Invocation, serde_json::Error> {
+    let encoded = serde_json::to_string(&policy)?;
+    Ok(Invocation {
+        source: policy.clone().into_source(None),
+        contained: policy.contained(),
+        encoded: launched.then_some(encoded),
+        policy,
+    })
+}
+
+/// The variables a prepared command sets, the launcher's channel included.
+fn child_environment(command: &Command) -> Vec<(OsString, OsString)> {
+    command
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_os_string(), value?.to_os_string())))
+        .collect()
+}
+
+/// A contained program's child receives a variable whose name is not Unicode only under a grant without a key, and
+/// never a name the launcher reserves.
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_not_unicode_reaches_a_child_only_under_a_grant_without_a_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::ffi::OsStringExt;
+    let raw = OsString::from_vec(b"INCAN_\xffNAME".to_vec());
+    let variables = || {
+        vec![
+            (raw.clone(), OsString::from("raw")),
+            (OsString::from("PLAIN"), OsString::from("plain")),
+            (OsString::from("INCAN_TEST_CASES"), OsString::from("reserved")),
+        ]
+    };
+    let unscoped = ScopedGrant {
+        capability: host("env", "read"),
+        scope: Vec::new(),
+    };
+    let keyed = ScopedGrant {
+        capability: host("env", "read"),
+        scope: vec![ScopeConstraint {
+            dimension: "key".into(),
+            matcher: ScopeMatch::Exact("PLAIN".into()),
+        }],
+    };
+    for (grant, expected) in [
+        (unscoped, vec![raw.clone(), "PLAIN".into()]),
+        (keyed, vec!["PLAIN".into()]),
+    ] {
+        let selected = program(
+            InvocationAuthority {
+                executable_digest: "first".into(),
+                mode: AuthorityMode::Governed,
+                grants: vec![grant],
+                ceiling: None,
+            },
+            true,
+        )?;
+        let mut command = Command::new("/usr/bin/env");
+        assert!(prepare_child(
+            &selected,
+            &AuthorityRestrictions::default(),
+            &mut command,
+            variables()
+        ));
+        let names: Vec<OsString> = child_environment(&command)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name != INVOCATION_AUTHORITY_CHANNEL)
+            .collect();
+        assert_eq!(names, expected);
+    }
+    Ok(())
+}
+
+/// A program outside containment that starts a child under a restriction hands it the narrowed policy and none of
+/// its variables: the restriction admits only starting a program, so the child may read no variable and the clock is
+/// outside its ceiling.
+#[test]
+fn an_uncontained_program_under_a_restriction_gives_its_child_the_narrowed_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let spawn = ScopedGrant {
+        capability: host("process", "spawn"),
+        scope: Vec::new(),
+    };
+    let restrictions = AuthorityRestrictions::default().restrict(std::iter::once(spawn.clone()).collect());
+    for launched in [false, true] {
+        let selected = program(InvocationAuthority::standalone(), launched)?;
+        assert!(!selected.contained);
+        let mut command = Command::new("/usr/bin/env");
+        let variables = vec![(OsString::from("INCAN_HELD"), OsString::from("held"))];
+        assert!(prepare_child(&selected, &restrictions, &mut command, variables));
+        let environment = child_environment(&command);
+        assert_eq!(environment.len(), 1, "{environment:?}");
+        assert_eq!(environment[0].0, INVOCATION_AUTHORITY_CHANNEL);
+        let policy: InvocationAuthority = serde_json::from_str(environment[0].1.to_str().ok_or("not Unicode")?)?;
+        assert_eq!(policy.grants, vec![spawn.clone()]);
+        assert_eq!(policy.ceiling, Some(vec![spawn.clone()]));
+        assert!(policy.contained(), "the child's policy has no ceiling");
+    }
+    Ok(())
+}
+
+/// A program outside containment with no restriction in force leaves its child's command alone: the child inherits
+/// as any process does.
+#[test]
+fn an_uncontained_program_without_a_restriction_leaves_its_child_alone() -> Result<(), Box<dyn std::error::Error>> {
+    let selected = program(InvocationAuthority::standalone(), true)?;
+    let mut command = Command::new("/usr/bin/env");
+    let variables = vec![(OsString::from("INCAN_HELD"), OsString::from("held"))];
+    assert!(!prepare_child(
+        &selected,
+        &AuthorityRestrictions::default(),
+        &mut command,
+        variables
+    ));
+    assert_eq!(command.get_envs().count(), 0);
     Ok(())
 }

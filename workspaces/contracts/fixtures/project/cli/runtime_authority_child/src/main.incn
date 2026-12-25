@@ -1,0 +1,164 @@
+# behavior: A governed program's child runs under the parent's policy, narrowed by the restrictions in force at the call: an Incan child and grandchild are refused what the parent is refused, read only what the parent may read, and reach no file the parent may not; an ungranted start is refused before any process runs (#4701).
+# cli-commands:
+#   run src/main.incn --mode governed
+# environment:
+#   INCAN_CHILD_GRANTED=granted-value
+# expect-stdout-contains:
+#   parent INCAN_CHILD_GRANTED present
+#   env child policy same, once
+#   child policy same
+#   child INCAN_CHILD_GRANTED present
+#   child INCAN_CHILD_GRANTED read ok
+#   child clock refused
+#   child allowed read ok
+#   child outside read denied
+#   child outside native refused
+#   grandchild policy same
+#   grandchild INCAN_CHILD_GRANTED present
+#   grandchild clock refused
+#   grandchild outside native refused
+#   restricted policy different
+#   restricted INCAN_CHILD_GRANTED absent
+#   restricted INCAN_CHILD_GRANTED read denied
+#   ungranted start refused, probe absent
+# expect-exit: 0
+
+from rust::std::env import current_exe, var
+from rust::std::fs import read_to_string
+from std.async import spawn
+from std.environ import EnvironError, args, get
+from std.fs import Path, read_file
+from std.io import IoError
+from std.process import run
+from std.runtime import CapabilityDenied, Restriction, host
+from std.uuid import UUID
+
+const GRANTED: str = "INCAN_CHILD_GRANTED"
+const POLICY: str = "INCAN_PROGRAM_AUTHORITY"
+# The one executable the grant names. A child that is this program runs as `env <this program> ROLE`: the grant names
+# `env`, and the containment admits the launched program's own file.
+const ENV: str = "/usr/bin/env"
+
+
+def presence(name: str) -> str:
+    """Whether the variable is in this process's environment, read natively, past every capability check."""
+    return match var(name).is_ok():
+        true => "present"
+        false => "absent"
+
+
+def checked_read(name: str) -> str:
+    """What a checked read of the variable returns."""
+    return match get(name):
+        Ok(_) => "ok"
+        Err(CapabilityDenied(_)) => "denied"
+        Err(EnvironError(_)) => "missing"
+
+
+def report() -> list[str]:
+    """What a child sees: its policy, the granted variable, the clock, and the files inside and outside the grant."""
+    clock = match UUID.v7():
+        Err(CapabilityDenied(_)) => "refused"
+        _ => "allowed"
+    allowed = match read_file(Path("allowed/value.txt")):
+        Ok(_) => "ok"
+        Err(CapabilityDenied(_)) => "denied"
+        Err(IoError(_)) => "failed"
+    outside = match read_file(Path("outside.txt")):
+        Ok(_) => "ok"
+        Err(CapabilityDenied(_)) => "denied"
+        Err(IoError(_)) => "failed"
+    native = match read_to_string("outside.txt").is_ok():
+        true => "read"
+        false => "refused"
+    return [
+        f"policy={var(POLICY).unwrap_or("none")}",
+        f"{GRANTED} {presence(GRANTED)}",
+        f"{GRANTED} read {checked_read(GRANTED)}",
+        f"clock {clock}",
+        f"allowed read {allowed}",
+        f"outside read {outside}",
+        f"outside native {native}",
+    ]
+
+
+def started(arguments: list[str]) -> Result[list[str], str]:
+    """Run `env` with `arguments` and return the lines it printed."""
+    output = match run(Path(ENV), arguments):
+        Ok(output) => output
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    printed = output.stdout.decode().map_err((_) => "the child printed no text")?
+    if not output.success:
+        return Err(f"the child failed: {output.stderr.decode().unwrap_or("")}")
+    return Ok([line for line in printed.split("\n") if line != ""])
+
+
+def own_executable() -> Result[str, str]:
+    """This program's own file."""
+    found = current_exe().map_err((error) => str(error))?
+    return Ok(str(found.to_string_lossy().into_owned()))
+
+
+def child(role: str) -> Result[list[str], str]:
+    """Run this program again as a child in `role`."""
+    return started([own_executable()?, role])
+
+
+async def restricted_child() -> Result[list[str], str]:
+    """Start the child while the task is restricted to starting `env` alone."""
+    return child("child")
+
+
+def show(label: str, lines: list[str], own: str) -> None:
+    """Print a child's report under `label`, its policy as the same as the parent's or different."""
+    for line in lines:
+        if line.startswith("policy="):
+            same = match line == f"policy={own}":
+                true => "same"
+                false => "different"
+            println(f"{label} policy {same}")
+        else:
+            println(f"{label} {line}")
+
+
+async def main() -> Result[None, str]:
+    """
+    1. A child that is `env` prints exactly one policy line, the parent's.
+    2. A child and a grandchild that are this program report the parent's policy, the granted variable, the clock
+       refused as the parent's policy refuses it, and the files inside and outside the grant as the parent sees them.
+    3. Under a restriction to starting `env` alone, the child's policy is narrowed: the granted variable neither
+       reaches it nor is readable there.
+    4. A start the grant does not name is refused before any process runs.
+    """
+    arguments = args().map_err((error) => error.message())?
+    if len(arguments) > 1 and arguments[1] == "child":
+        for line in report():
+            println(line)
+        return Ok(None)
+    if len(arguments) > 1 and arguments[1] == "middle":
+        for line in child("child")?:
+            println(line)
+        return Ok(None)
+    own = var(POLICY).map_err((_) => "the parent has no launcher policy")?
+    println(f"parent {GRANTED} {presence(GRANTED)}")
+    # 1. The policy reaches a child exactly once, with the parent's value.
+    policies = [line for line in started([])? if line.startswith(f"{POLICY}=")]
+    if policies == [f"{POLICY}={own}"]:
+        println("env child policy same, once")
+    # 2. The child and the grandchild decide by exactly this policy.
+    show("child", child("child")?, own)
+    show("grandchild", child("middle")?, own)
+    # 3. The restriction follows the task into the child's policy.
+    restricted = spawn(restricted_child(), caps=Restriction(host.process.spawn, executable=ENV))
+    match await restricted:
+        Ok(result) => show("restricted", result?, own)
+        Err(_) => return Err("the restricted task did not complete")
+    # 4. No process starts without a grant: the probe it would write stays absent.
+    probe = Path("probes/ungranted")
+    match run(Path("/usr/bin/touch"), [probe.0]):
+        Err(CapabilityDenied(_)) =>
+            if not probe.exists():
+                println("ungranted start refused, probe absent")
+        _ => pass
+    return Ok(None)

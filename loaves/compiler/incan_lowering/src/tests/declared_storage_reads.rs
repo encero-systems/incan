@@ -222,6 +222,21 @@ fn a_collected_test_declares_the_capturing_panic_hook() -> Result<(), String> {
     Ok(())
 }
 
+/// A collected test's entry binds its launcher's policy before its body, as a program entry does, so a value the test
+/// writes into its environment is never read as its policy; the same body uncollected binds nothing.
+#[test]
+fn a_collected_test_binds_its_launch_policy_on_entry() -> Result<(), String> {
+    let module = declarations();
+    let body = function("test_lookup");
+    let invocation = "incan_native_runtime::initialize_invocation";
+    let ordinary = lowered(&module, &body)?;
+    assert_eq!(calls_of(&ordinary.0, invocation), 0);
+    let collected = lowered_in(&module, &body, &[], &["test_lookup".to_owned()])?;
+    assert!(declared(&collected).contains(&invocation));
+    assert_eq!(calls_of(&collected.0, invocation), 1);
+    Ok(())
+}
+
 /// A loop that changes its items borrows each one in the caller's list, whatever carrier the list stores.
 #[test]
 fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {

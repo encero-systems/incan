@@ -1,0 +1,10 @@
+[project]
+name = "rusttestprovision"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[rust]
+type = "lib"
+edition = "2024"

@@ -15,11 +15,12 @@ retryable.
 from graph_interop import record_program_origin
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
+from rust::std::env import temp_dir
 from rust::std::env::consts import OS
 from rust::std::os::unix::process import CommandExt
 from trace_adapter import flush as flush_trace
 from rust::std::process import Child, Command, Stdio
-from rust::incan_authority::authority import LaunchAuthority
+from rust::incan_authority::authority import LaunchAuthority, TEST_CASES_CHANNEL
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from loaf.runtime_source_positions import (
@@ -110,7 +111,7 @@ from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
 from target_selection import cross_target, output_profile
 from program_authority import ProgramPolicy, catalog_path, start_governed, transport_policy
-from pub::incan_platform.children import spawn_unmasked
+from pub::incan_platform.children import check_program_grants, spawn_unmasked
 
 
 pub model CheckedUnit:
@@ -998,6 +999,25 @@ pub class ProgramLaunch:
         self.authority = Some(Rc.new(resolved))
         return Ok(None)
 
+    pub def contained(self) -> bool:
+        """Whether the selected policy contains this launch: governed mode or a host ceiling."""
+        return match self.authority:
+            Some(selected) => selected.contained
+            None => false
+
+    pub def check_test_provision(self) -> Result[None, str]:
+        """
+        Refuse a test run before its first launch, its Rust harness's listing included, when the selected policy could
+        not give a contained launch its private temporary directory in the host's temporary folder, or when a spawn
+        grant names an executable inside one of its write grants, which every launch would refuse.
+        """
+        if let Some(selected) = self.authority:
+            if selected.contained:
+                temporary = io_result(Path(str(temp_dir().display())).resolve())?
+                selected.check_private_provision(temporary.0)?
+                check_program_grants(selected.write.clone(), selected.execute.clone()).map_err((error) => str(error))?
+        return Ok(None)
+
     def selected_launch_fact(self) -> Result[Option[Fact], str]:
         """Resolve launch companions within the retained fact for the chosen executable payload."""
         if let Some((store, identity, code)) = self.baked:
@@ -1023,11 +1043,12 @@ pub class ProgramLaunch:
 
     pub def start(
         self, mut command: BorrowedMut[Command], stdin: Stdio, stdout: Stdio, stderr: Stdio,
-        cases: Option[str] = None, temporary: Option[str] = None,
+        cases: Option[str] = None, temporary: Option[tuple[str, str]] = None,
     ) -> Result[Child, str]:
         """
         Start the selected program under the same request for CLI runs and both kinds of test harness. A contained
-        test's private `temporary` directory is the one place it may write besides its policy's grants.
+        test's private `temporary` directory, with the run's scratch it lies directly inside, is the one place it may
+        write besides its policy's grants.
         """
         match self.authority:
             Some(selected) =>
@@ -1039,7 +1060,7 @@ pub class ProgramLaunch:
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
         if let Some(group) = cases:
-            command.env("INCAN_TEST_CASES", group)
+            command.env(str(TEST_CASES_CHANNEL), group)
         command.stdin(stdin).stdout(stdout).stderr(stderr)
         return spawn_unmasked(command).map_err((error) => f"cannot start {self.logical}: {error}")
 

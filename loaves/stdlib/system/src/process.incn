@@ -1,6 +1,7 @@
 """Start an executable directly and capture its terminal result and output."""
 
 from rust::std::process import Command, Stdio
+from rust::incan_std_primitives::authority import prepare_contained_child
 from std.fs import Path
 from std.io import IoError
 from std.runtime import CapabilityDenied, host
@@ -19,8 +20,14 @@ pub def run(executable: Path, arguments: list[str] = []) -> Result[ProcessOutput
     """
     Resolve an executable path and run it with the supplied argument vector and closed standard input.
 
-    Relative paths are resolved against the working directory. Failure to resolve the path or start the process
-    returns `IoError`. Refusal returns `CapabilityDenied` before the process is started.
+    Relative paths are resolved against the working directory. In a contained launch, or while a restriction is in
+    force, the child starts from an empty environment and receives only the variables this program may read at the
+    call, without the launcher's reserved names, and this program's policy narrowed by the restrictions in force, so a
+    child this operation starts that is an Incan program runs within exactly what this program may do there. That holds
+    for children started here: a process started by code the capability checks cannot see, through Rust interop or C,
+    is bound only by the operating system's containment of the launch. Otherwise the child inherits the environment.
+    Failure to resolve the path or start the process returns `IoError`. Refusal returns `CapabilityDenied` before the
+    process is started.
     """
     selected = executable.resolve().map_err(_process_io_error)?
     return _run_at(selected.0, arguments)
@@ -30,7 +37,10 @@ pub def run(executable: Path, arguments: list[str] = []) -> Result[ProcessOutput
 def _run_at(executable: str, arguments: list[str]) -> Result[ProcessOutput, Union[IoError, CapabilityDenied]]:
     """Check the physical executable that the native launcher will use."""
     mut command = Command.new(executable)
-    command.stdin(Stdio.null())
+    # A pipe whose writer `output` closes before it waits: no file is opened, so a contained program may spawn too.
+    command.stdin(Stdio.piped())
+    # In a contained launch, or under a restriction, the runtime gives the child its environment and policy.
+    _ = prepare_contained_child(command)
     for argument in arguments:
         command.arg(argument)
     match command.output():

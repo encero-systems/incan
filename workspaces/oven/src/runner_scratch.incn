@@ -1,0 +1,109 @@
+"""The test runner's scratch folder and the private temporary directory of each contained test launch."""
+
+from rust::std::env import temp_dir
+from rust::std::fs import DirBuilder, File, metadata, remove_file, symlink_metadata
+from rust::std::os::unix::fs import DirBuilderExt, MetadataExt, PermissionsExt
+from rust::std::process import id as process_id
+from std.encoding.hex import hexlify
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+
+# Only the user may enter the scratch: on a shared temporary folder no other user can reach into it.
+const PRIVATE_SCRATCH: u32 = 448
+# The permission bits that let a group or other users add, remove and rename entries of a folder.
+const SHARED_WRITE: u32 = 18
+# The sticky bit: only an entry's owner may remove or rename it.
+const STICKY: u32 = 512
+
+
+pub def runner_scratch_directory() -> Result[Path, str]:
+    """
+    Make the run's scratch for its tests' output files and private directories, and return its physical path.
+
+    1. Resolve the host's temporary folder once, and refuse it when another user may rename its entries: no path in
+       it would be stable.
+    2. Name the scratch with random text from the host's random source, so no one can make it before the run does.
+    3. Make it exclusively, open only to the user in the creating call, so a folder already at the name is refused.
+    4. Read its status once without following a link: a directory owned by this user, open only to the user.
+    """
+    # 1. Every name inside the scratch joins this physical path; nothing is resolved after the scratch exists.
+    temporary = stable_temporary_folder(Path(str(temp_dir().display())))?
+    # 2. The name is new to this run.
+    directory = temporary.joinpath(f"incan-test-{process_id()}-{random_text()?}")
+    # 3. An existing folder at the name is refused, and the new one is never open to others.
+    mut builder = DirBuilder.new()
+    builder.mode(PRIVATE_SCRATCH)
+    match builder.create(directory.0):
+        Ok(_) => pass
+        Err(error) => return Err(f"test output directory: cannot create {directory.0}: {error}")
+    # 4. What the name holds now is the folder this run made.
+    check_private_folder(directory)?
+    return Ok(directory)
+
+
+pub def stable_temporary_folder(folder: Path) -> Result[Path, str]:
+    """
+    The temporary folder `folder` as a physical path, refused when a group or other users may write it without the
+    sticky bit: there another user may rename the run's folder or put a link at its name.
+    """
+    temporary = io_result(folder.resolve())?
+    found = metadata(temporary.0).map_err((error) => f"TMPDIR {temporary.0}: {error}")?
+    mode = found.permissions().mode()
+    if mode & SHARED_WRITE != 0 and mode & STICKY == 0:
+        return Err(
+            f"TMPDIR {temporary.0} lets other users rename its entries (writable by a group or others without the "
+            + "sticky bit), so no test folder in it is stable; set TMPDIR to a folder only you may write",
+        )
+    return Ok(temporary)
+
+
+pub def check_private_folder(directory: Path) -> Result[None, str]:
+    """
+    Require that `directory`, read without following a link, is a directory open only to the user and owned by this
+    user: the owner of a file this process makes in it.
+    """
+    found = symlink_metadata(directory.0).map_err((error) => f"{directory.0}: {error}")?
+    if found.file_type().is_symlink() or not found.is_dir():
+        return Err(f"{directory.0}: the test output directory is not the directory this run made")
+    if found.permissions().mode() & 4095 != PRIVATE_SCRATCH:
+        return Err(f"{directory.0}: the test output directory is open to other users")
+    probe = directory.joinpath(".owner")
+    _ = File.create_new(probe.0).map_err((error) => f"{probe.0}: {error}")?
+    owner = symlink_metadata(probe.0).map((made) => made.uid()).map_err((error) => f"{probe.0}: {error}")
+    _ = remove_file(probe.0)
+    if owner? != found.uid():
+        return Err(f"{directory.0}: the test output directory belongs to another user")
+    return Ok(None)
+
+
+pub def private_directory(scratch: Path, name: str) -> Result[Path, str]:
+    """
+    Make the private temporary directory `name` of one contained test launch directly inside the run's physical
+    `scratch`, and return its physical path: the scratch's joined with `name`, never resolved.
+
+    1. Refuse a name that is not one plain entry: the directory lies directly inside the scratch.
+    2. Make it exclusively: an existing directory, or a link at the name, is one this launch did not make, and is
+       refused rather than reused or followed.
+    3. Read its status once without following a link, and refuse anything but a directory. Only a process of this
+       user can change the name between the two steps, since the scratch is open only to the user; the launch itself
+       refuses a link there again when it builds its rules.
+    """
+    # 1. One plain entry.
+    if name == "" or "/" in name or name in [".", ".."]:
+        return Err(f"{name}: a private temporary directory is one plain name inside the scratch")
+    directory = scratch.joinpath(name)
+    # 2. Only a directory this call makes is used.
+    match directory.mkdir(false, false):
+        Ok(_) => pass
+        Err(error) => return Err(f"{directory.0}: a private temporary directory is made fresh: {error.message()}")
+    # 3. What the name holds now is a directory, not a link to one.
+    found = symlink_metadata(directory.0).map_err((error) => f"{directory.0}: {error}")?
+    if found.file_type().is_symlink() or not found.is_dir():
+        return Err(f"{directory.0}: a private temporary directory is a directory, not a link")
+    return Ok(directory)
+
+
+def random_text() -> Result[str, str]:
+    """Sixteen bytes from the host's random source, as lowercase hexadecimal text."""
+    source = io_result(Path("/dev/urandom").open("rb"))?
+    return Ok(hexlify(io_result(source.read_exact(16))?))

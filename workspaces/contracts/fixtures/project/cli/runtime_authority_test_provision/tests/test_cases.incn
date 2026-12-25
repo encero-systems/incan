@@ -1,0 +1,9 @@
+"""Two tests that never start: the run is refused before its first launch."""
+
+
+def test_first() -> None:
+    println("first test started")
+
+
+def test_second() -> None:
+    println("second test started")

@@ -82,8 +82,11 @@ pub(crate) struct FrameDeclaration {
 
 /// The entry setup calls one frame declaration selected, in the order its entry block makes them.
 struct FramePrologue {
-    /// The program entry loads its invocation's authority first.
+    /// The program entry, or a collected test's entry, loads its invocation's authority first, before authored code
+    /// can change the environment the launcher's channel arrives in.
     invocation: Option<ExternalFunction>,
+    /// Whether the frame is the checked program entry.
+    program_entry: bool,
     /// The program entry, or a collected test's entry, then installs its panic hook.
     panic_hook: Option<ExternalFunction>,
     /// Every `f32` parameter is validated finite on entry through this one call.
@@ -344,7 +347,6 @@ impl FrameDeclaration {
 
     /// Select the calls that the frame's entry block makes before its checked body.
     fn prologue(&self, module: &BodyIrModule, file: &str) -> FramePrologue {
-        let entry = |call: FrameRuntimeCall| self.program_entry.then(|| call.declare(&self.span));
         let effects = if self.program_entry && !self.is_async && !self.has_generator_constructor() {
             module
                 .entrypoint_effects
@@ -362,7 +364,9 @@ impl FrameDeclaration {
             Vec::new()
         };
         FramePrologue {
-            invocation: entry(FrameRuntimeCall::InitializeInvocation),
+            invocation: (self.program_entry || self.test_entry)
+                .then(|| FrameRuntimeCall::InitializeInvocation.declare(&self.span)),
+            program_entry: self.program_entry,
             panic_hook: match (self.program_entry, self.test_entry) {
                 (true, _) => Some(FrameRuntimeCall::InitializePanicHook.declare(&self.span)),
                 (false, true) => Some(FrameRuntimeCall::InitializeTestPanicHook.declare(&self.span)),
@@ -938,7 +942,7 @@ fn initialize_body_frame(
             builder.owned.push(plan_index(index) + 1);
         }
     }
-    let program_entry = prologue.invocation.is_some();
+    let program_entry = prologue.program_entry;
     if let Some(invocation) = prologue.invocation {
         let initialized = temporary(builder, PlanType::Unit, span);
         let invocation = builder.claim_declared(invocation, span)?;
