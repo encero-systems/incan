@@ -182,7 +182,7 @@ impl Candidate {
         if hex::encode(bytes.finish().1) != self.archive_digest {
             return Err("retained native library bytes differ from the Bakery fact".into());
         }
-        selected.persist_noclobber(output).map_err(|error| error.to_string())?;
+        crate::adapter::publish_new(selected, output).map_err(|error| error.to_string())?;
         tracing::debug!(target: "incan::invocation", path = %output.display(), "reused native library archive");
         Ok(true)
     }
