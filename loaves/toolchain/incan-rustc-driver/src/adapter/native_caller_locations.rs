@@ -14,7 +14,6 @@ use rustc_span::{BytePos, DUMMY_SP, Pos, RemapPathScopeComponents, SourceFile, S
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::Mutex;
 use thin_vec::{ThinVec, thin_vec};
 
@@ -44,8 +43,10 @@ struct Locations {
     foreign: Option<DefId>,
     slots: BTreeMap<Site, usize>,
     sites: Vec<Site>,
-    /// Each Incan source a caller location named, found once among the session's files.
-    sources: HashMap<Symbol, Option<Arc<SourceFile>>>,
+    /// Where each Incan source a caller location named starts in the session's source map, found once among its files.
+    /// The file itself cannot wait here: rustc's source files may not move between threads, as the state's lock
+    /// requires.
+    sources: HashMap<Symbol, Option<BytePos>>,
 }
 
 /// Own the codegen query's invocation state through publication or refusal.
@@ -257,7 +258,7 @@ fn character_column(
     file: Symbol,
     line: u32,
     column: u32,
-    sources: Option<&mut HashMap<Symbol, Option<Arc<SourceFile>>>>,
+    sources: Option<&mut HashMap<Symbol, Option<BytePos>>>,
 ) -> u32 {
     if !file.as_str().ends_with(".incn") || line == 0 || column == 0 {
         return column;
@@ -268,15 +269,16 @@ fn character_column(
             .files()
             .iter()
             .find(|source| source.name.display(RemapPathScopeComponents::MACRO).to_string_lossy() == file.as_str())
-            .cloned()
+            .map(|source| source.start_pos)
     };
     let found = match sources {
-        Some(sources) => sources.entry(file).or_insert_with(find).clone(),
+        Some(sources) => *sources.entry(file).or_insert_with(find),
         None => find(),
     };
-    let Some(source) = found else {
+    let Some(start) = found else {
         return column;
     };
+    let source = tcx.sess.source_map().lookup_source_file(start);
     if source.src.is_none() {
         return column;
     }
