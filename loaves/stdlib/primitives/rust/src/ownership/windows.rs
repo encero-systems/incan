@@ -34,6 +34,8 @@ const SHORT_PATH: usize = 248;
 /// `FILE_ADD_FILE` (which is `FILE_WRITE_DATA`), `FILE_ADD_SUBDIRECTORY`, `FILE_DELETE_CHILD` and
 /// `FILE_WRITE_ATTRIBUTES`: the rights that [`refuse_writes`] takes away.
 const REFUSED_WRITES: u32 = 0x2 | 0x4 | 0x40 | 0x100;
+/// The group of administrators (`DOMAIN_ALIAS_RID_ADMINS`).
+const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// The one version of the security text format.
 const TEXT_REVISION: u32 = 1;
 
@@ -413,16 +415,25 @@ pub(super) fn only_owner_opens(file: &File) -> io::Result<bool> {
     owner_alone(&open_security(file)?)
 }
 
-/// Whether a descriptor's list holds nothing but full access for the descriptor's owner.
+/// Whether a descriptor's list holds nothing but full access for the descriptor's owner. An owner that is the group of
+/// administrators, as of what an elevated process creates, is not one user, so nothing it owns is private.
 fn owner_alone(descriptor: &Allocated) -> io::Result<bool> {
     let owner = identifier(owner_in(descriptor)?)?;
+    if owner == ADMINISTRATORS {
+        return Ok(false);
+    }
+    // Windows writes some accounts as two letters, the built-in administrator among them, so the owner is compared in
+    // the form Windows gives it in a list.
+    let sole = list_text(&self::descriptor(&format!("D:(A;;FA;;;{owner})"))?)?;
+    let sole = sole.trim_start_matches("D:(").trim_end_matches(')');
+    let account = sole.rsplit(';').next();
     let list = list_text(descriptor)?;
     let Some((_, entries)) = list.split_once('(') else {
         return Ok(false);
     };
     Ok(entries.trim_end_matches(')').split(")(").all(|entry| {
         let mut fields = entry.split(';');
-        fields.next() == Some("A") && fields.nth(1) == Some("FA") && fields.nth(2) == Some(owner.as_str())
+        fields.next() == Some("A") && fields.nth(1) == Some("FA") && fields.nth(2) == account
     }))
 }
 
@@ -480,13 +491,36 @@ fn descriptor(text: &str) -> io::Result<Allocated> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TOKEN_USER, account, restrict_to_owner};
+    use super::{TOKEN_USER, account, descriptor, owner_alone, restrict_to_owner};
     use std::io;
 
     /// This process's user.
     fn user() -> io::Result<String> {
         // SAFETY: the call returns a constant that stands for this process.
         account(unsafe { super::GetCurrentProcess() }, TOKEN_USER)
+    }
+
+    /// A folder is private when its one user is its owner, also where Windows writes that user as two letters, and
+    /// never when its owner is the group of administrators.
+    #[test]
+    fn only_one_user_can_be_an_owner_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let user = user()?;
+        let machine = user.rsplit_once('-').ok_or("the user has no account number")?.0;
+        let built_in = format!("{machine}-500");
+        for (owner, granted, private) in [
+            (user.as_str(), user.as_str(), true),
+            (&built_in, &built_in, true),
+            ("SY", "SY", true),
+            ("BA", "BA", false),
+            (&user, "BA", false),
+            (&user, "WD", false),
+        ] {
+            let security = descriptor(&format!("O:{owner}D:P(A;OICI;FA;;;{granted})"))?;
+            assert_eq!(owner_alone(&security)?, private, "{granted} reaches what {owner} owns");
+        }
+        let both = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;BA)"))?;
+        assert!(!owner_alone(&both)?);
+        Ok(())
     }
 
     /// The owner of a folder makes it private also where the folder's list gives its user no right to name an owner, as
