@@ -82,9 +82,13 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
     # The record the compiler reads states the shared library too.
     assert linked.record().project_library == Some("demo_app" + LIBRARY_SUFFIX)
     assert with_project_library(project_unit(root, "reader.incn"))?.project_library == None
-    # A source root of tests and entry files alone has nothing to share.
+    # A program's entry module is a module like any other, so a source root of tests and an entry still shares it.
     for name in ["reader.incn", "nested/shape.incn"]:
         io_result(root.joinpath("src").joinpath(name).unlink())?
+    entry_only = with_project_library(project_unit(root, "test_reader.incn"))?
+    assert entry_only.project_library == Some("demo_app" + LIBRARY_SUFFIX)
+    # A source root of tests alone has nothing to share.
+    io_result(root.joinpath("src/main.incn").unlink())?
     assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == None
     return Ok(None)
 

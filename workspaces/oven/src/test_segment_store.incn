@@ -1180,7 +1180,7 @@ def observed_start() -> Option[Clock]:
     return begin_span(true)
 
 
-def observed_finish(operation: Operation, key: str, clock: Option[Clock], bytes: int) -> None:
+def observed_finish(operation: Operation, key: str, clock: Option[Clock], bytes: int, _records: int) -> None:
     """Record only names and scalar counters; the observer never changes publication."""
     assert key != ""
     assert bytes >= 0

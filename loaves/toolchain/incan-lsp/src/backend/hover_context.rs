@@ -142,7 +142,7 @@ pub(super) fn definition_location_for_identity(
 ) -> Option<Location> {
     let path = declaration_sources.get(&identity.origin)?;
     let uri = Url::from_file_path(path).ok()?;
-    let source = match documents.get(&uri) {
+    let source = match super::live_documents::open_document(documents, &uri) {
         Some(document) => document.source.clone(),
         None => std::sync::Arc::from(fs::read_to_string(path).ok()?),
     };

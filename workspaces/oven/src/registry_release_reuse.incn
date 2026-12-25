@@ -6,6 +6,7 @@ from closure_sources import locked_source
 from lock_format import OvenLock
 from registry_units import RegistryUnit, RegistryUnits, ReusedRegistryUnit
 from json_fields import required_text
+from target_selection import build_host
 
 
 model SourceDemand:
@@ -61,8 +62,13 @@ class SeedProducers:
         return Ok(matches)
 
     def covers(self, unit: RegistryUnit, binding: Binding) -> Result[bool, str]:
-        """Require target domain, requested features, admitted source provenance and native dependency evidence."""
+        """
+        Require the domain, the target a target-domain unit was compiled for, the requested features, admitted source
+        provenance and native dependency evidence.
+        """
         if unit.domain != binding.domain or not unit.recorded or unit.refusal != "":
+            return Ok(false)
+        if not unit.compiled_for(binding.target, build_host()):
             return Ok(false)
         if len([feature for feature in binding.features if feature not in unit.features]) > 0:
             return Ok(false)

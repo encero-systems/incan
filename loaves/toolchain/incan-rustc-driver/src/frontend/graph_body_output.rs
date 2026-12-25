@@ -13,7 +13,7 @@ use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphBodyRecords, GraphNamespaceHeader, GraphNamespaceInterface,
 };
 use incan_frontend::loaf_index::RustLookupWitness;
-use incan_frontend::package_paths::{PackagePathBook, PackageRows, stored_identity};
+use incan_frontend::package_paths::{PackagePathBook, PackageRows};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
 use incan_frontend::typechecker::executable_frames::{
@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 mod attach;
 mod generic_members;
+mod package_roots;
 mod publication;
 
 const PROJECT_SOURCE_MODULES_MARKER: &str = ".project-source-modules-v1";
@@ -255,7 +256,7 @@ impl GraphBodyOutput {
             false
         };
         let project_root = if path.is_some() {
-            project_root.canonicalize().map_err(|error| {
+            incan_loaf_names::physical(&project_root).map_err(|error| {
                 format!(
                     "cannot resolve graph body project root {}: {error}",
                     project_root.display()
@@ -338,13 +339,12 @@ impl GraphBodyOutput {
         };
         // The native interface also consumes the entry namespace when its checker was restored. Anchor its rank in
         // today's collected imports before filling in the predecessor closures needed to certify that entry.
-        if let Ok(relative) = entry.strip_prefix(&self.project_root) {
-            let module = relative.to_string_lossy();
-            if !closures.contains_key(module.as_ref()) {
+        if let Some(module) = crate::frontend::source_keys::source_key(&self.project_root, entry) {
+            if !closures.contains_key(&module) {
                 let index = indexes
                     .get(entry)
                     .ok_or_else(|| format!("missing collected entry {}", entry.display()))?;
-                closures.insert(module.into_owned(), dependencies(*index));
+                closures.insert(module, dependencies(*index));
             }
         }
         let missing = closures
@@ -353,9 +353,19 @@ impl GraphBodyOutput {
             .filter(|path| !closures.contains_key(*path))
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // One pass names every collected source by its key, whichever spelling of the root it was collected under.
+        let keyed: BTreeMap<String, usize> = indexes
+            .iter()
+            .filter_map(|(path, index)| {
+                crate::frontend::source_keys::source_key(&self.project_root, path).map(|key| (key, *index))
+            })
+            .collect();
         for module in missing {
-            let index = indexes
-                .get(&self.project_root.join(&module))
+            let index = keyed
+                .get(&module)
                 .ok_or_else(|| format!("ranked import {module} has no collected source"))?;
             closures.insert(module, dependencies(*index));
         }
@@ -376,10 +386,9 @@ impl GraphBodyOutput {
         package_identity: &str,
         publication: Option<Arc<incan_frontend::library_publication::ModulePublication>>,
     ) -> Result<(), String> {
-        let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
+        let Some(module_path) = crate::frontend::source_keys::source_key(&self.project_root, &module.file_path) else {
             return Ok(());
         };
-        let module_path = module_path.to_string_lossy().into_owned();
         if let Some(closures) = &mut self.import_closures {
             let related = if self.library_owner_census {
                 Vec::new()
@@ -897,44 +906,6 @@ impl GraphBodyOutput {
 }
 
 impl PendingNamespaceValue {
-    /// The namespace's roots as its record stores them, with its package path table: inside the namespace's writing
-    /// scope each root names its row, and every row is named by its path from `book`. A namespace without a proof, a
-    /// compilation without a book, or a row without a path keeps `positioned`, the roots with their spans, and no
-    /// table; a refused path is traced by its reason, and a move in its library has the module checked again.
-    fn stored_roots(
-        &mut self,
-        book: Option<&PackagePathBook>,
-        positioned: &[String],
-    ) -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
-        let Some(book) = book.filter(|_| !self.identity_proof.is_empty() && !self.package_roots.is_empty()) else {
-            return Ok((positioned.to_vec(), Vec::new()));
-        };
-        let roots = &self.package_roots;
-        let mut stored = self
-            .rows
-            .write(|| {
-                roots
-                    .iter()
-                    .map(|root| incan_semantics_core::encode_checked_declaration_identity(&stored_identity(root)))
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        match self.rows.paths(|identity| book.path(identity)) {
-            Ok(paths) => {
-                stored.sort_unstable();
-                let paths = paths
-                    .iter()
-                    .map(incan_semantics_core::emitted_symbol::encode_package_path_bytes)
-                    .collect();
-                Ok((stored, paths))
-            }
-            Err(refusal) => {
-                super::namespace_crumb::refused_package_path(&self.module, refusal.reason());
-                Ok((positioned.to_vec(), Vec::new()))
-            }
-        }
-    }
-
     /// Prepare the one durable namespace value and return the metadata that will bind to its published row.
     fn encode(
         mut self,
@@ -1298,7 +1269,7 @@ fn publish_rows(
         }
     }
     write_rows(temporary)?;
-    std::fs::rename(temporary, path)
+    crate::adapter::rename_staged(temporary, path)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 

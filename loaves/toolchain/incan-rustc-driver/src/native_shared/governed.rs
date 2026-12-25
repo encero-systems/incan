@@ -92,7 +92,7 @@ impl Request<'_> {
             |root, artifact, shared| {
                 let recipe = recipe(root, artifact, identity, store, &self.installed, shared)?;
                 let index = store.join(format!("{}.json", recipe.key));
-                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref()) {
+                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref(), &identity.target) {
                     return Ok(Some(library));
                 }
                 missing = Some(self.producer(root, artifact, shared, recipe, identity, store)?);
@@ -217,12 +217,16 @@ fn receipt_within_selection(
     if !required.iter().all(|input| observed.contains(input)) {
         return Ok(false);
     }
+    use crate::frontend::source_keys::plain;
+    // rustc reports plain paths; the sysroot and the resolved selection are canonical, which on Windows carries the
+    // verbatim prefix. Both sides are compared in their physical spelling.
+    let sysroot = plain(sysroot);
     let mut resolved_paths = observed
         .iter()
         .map(|(path, _)| path)
         .filter(|path| {
             !required.iter().any(|(expected, _)| expected == *path)
-                && !path.starts_with(sysroot)
+                && !plain(path).starts_with(&sysroot)
                 && !selected.contains(path)
         })
         .peekable();
@@ -231,9 +235,9 @@ fn receipt_within_selection(
     }
     let allowed = selected
         .iter()
-        .map(fs::canonicalize)
+        .map(|path| incan_loaf_names::physical(path))
         .collect::<io::Result<std::collections::BTreeSet<_>>>()?;
-    Ok(resolved_paths.all(|path| allowed.contains(path)))
+    Ok(resolved_paths.all(|path| allowed.contains(plain(path).as_ref())))
 }
 
 #[cfg(test)]

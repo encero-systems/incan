@@ -156,7 +156,7 @@ fn publish_mixed_graph(path: Option<PathBuf>, graph: Option<Vec<u8>>) -> Result<
         let parent = path.parent().ok_or("mixed Incan graph has no output directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         std::io::Write::write_all(&mut staged, &graph)?;
-        staged.persist(path)?;
+        crate::adapter::publish_staged(staged, &path)?;
     }
     Ok(())
 }
@@ -584,11 +584,9 @@ fn library_publication(
         .iter()
         .enumerate()
         .map(|(index, (path, positions))| {
-            let file = Path::new(path)
-                .strip_prefix(root)
-                .map_err(|_| format!("source position record is outside the declaring Loaf: {path}"))?;
-            let file = file.to_str().ok_or("source position record file is not UTF-8")?;
-            incan_frontend::library_manifest::compiler_records::source_position_record(index, file, positions)
+            let file = crate::frontend::source_keys::source_key(root, Path::new(path))
+                .ok_or_else(|| format!("source position record is outside the declaring Loaf: {path}"))?;
+            incan_frontend::library_manifest::compiler_records::source_position_record(index, &file, positions)
                 .map_err(|error| error.to_string())
         })
         .collect::<Result<_, String>>()?;

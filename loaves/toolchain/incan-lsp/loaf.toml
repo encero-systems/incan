@@ -7,6 +7,8 @@ description = "The Incan language server: diagnostics, hover, definitions and se
 
 [dependencies]
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
+incan_loaf_names = { loaf = "incan_loaf_names", path = "../../kernel/incan_loaf_names" }
+incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_syntax = { loaf = "incan_syntax", path = "../../kernel/incan_syntax" }
 incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab" }

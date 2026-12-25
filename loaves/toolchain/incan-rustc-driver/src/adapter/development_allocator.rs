@@ -10,6 +10,7 @@ use rustc_symbol_mangling::mangle_internal_symbol;
 /// Use rustc's checked crate-closure selection and pinned symbol mangling. A default allocator leaves the link
 /// arguments untouched. Darwin's undefined roots retain the four definitions in the executable's exports, which
 /// the bundled dylib resolves. Linux additionally names the exports that ELF relocations must be able to resolve.
+/// Windows executables load no shared carriers (`development_link::shares_carriers`), so they need none.
 pub(super) fn link_arguments(tcx: TyCtxt<'_>) -> Vec<NativeLib> {
     let darwin = tcx.sess.target.is_like_darwin;
     if (!darwin && tcx.sess.target.os.desc_symbol().as_str() != "linux")

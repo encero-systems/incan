@@ -1,9 +1,7 @@
 //! File-generation proofs for the complete compiler identity and its loaded library's byte equivalence.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -129,7 +127,9 @@ fn named(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-/// Bound regular-file record reads, treating symlinks, special files, I/O errors, and nonexact records as misses.
+/// Bound regular-file record reads, treating symlinks, special files, I/O errors, and nonexact records as misses. A
+/// record that anyone but its owner can open is a miss too, with a warning: another user who can write to its folder
+/// could have supplied it, and a record lets a later run skip hashing.
 fn matches_proof(path: &Path, expected: &[u8]) -> bool {
     if expected.is_empty() {
         return false;
@@ -138,25 +138,64 @@ fn matches_proof(path: &Path, expected: &[u8]) -> bool {
         if !fs::symlink_metadata(path)?.is_file() {
             return Ok(false);
         }
+        let file = File::open(path)?;
+        if !incan_platform_clock::only_owner_opens(&file)? {
+            tracing::warn!(target: "incan::invocation", record = %path.display(), "a compiler proof others can open is not used");
+            return Ok(false);
+        }
         let mut bytes = Vec::new();
-        File::open(path)?.take(16 * 1024).read_to_end(&mut bytes)?;
+        file.take(16 * 1024).read_to_end(&mut bytes)?;
         Ok(bytes == expected)
     })();
     result.unwrap_or(false)
 }
 
-/// Publish a private, complete record atomically; concurrent verifiers may safely replace the same proof.
+/// Publish a private, complete record atomically; concurrent verifiers may safely replace the same proof. The record
+/// is created private (`incan_platform_clock::create_private`), so only its owner can open it on every host.
 /// A stale temporary file or any write failure merely prevents this process from publishing its proof.
 fn write_proof(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension(format!("proof-{}.tmp", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut staged = tempfile::Builder::new().prefix(".proof-").make_in(folder, |path| {
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        incan_platform_clock::create_private(path)
+    })?;
+    staged.write_all(bytes)?;
+    crate::adapter::publish_staged(staged, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
     #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary)?;
-    let result = file.write_all(bytes).and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{matches_proof, write_proof};
+
+    /// A record the driver wrote is used; the same record once its group or others can read it is not.
+    #[test]
+    fn only_a_record_its_owner_alone_opens_is_used() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let record = folder.path().join("library.proof");
+        write_proof(&record, b"state")?;
+        assert!(matches_proof(&record, b"state"));
+        assert!(!matches_proof(&record, b"other state"));
+        #[cfg(unix)]
+        for mode in [0o640, 0o604] {
+            fs::set_permissions(&record, fs::Permissions::from_mode(mode))?;
+            assert!(
+                !matches_proof(&record, b"state"),
+                "a record with mode {mode:o} was used"
+            );
+        }
+        assert_eq!(
+            fs::read_dir(folder.path())?.count(),
+            1,
+            "a staged record was left behind"
+        );
+        Ok(())
     }
-    result
 }

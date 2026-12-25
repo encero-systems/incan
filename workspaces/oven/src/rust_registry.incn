@@ -44,6 +44,7 @@ from registry_units import sole_library as registry_artifact
 from frozen_inputs import REGISTRY_COMPLETION
 from error_text import json_result
 from target_link import foreign_host_units
+from target_selection import build_host, selected_target
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, RegistryOffer, read_offer
 from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
 
@@ -205,12 +206,17 @@ def selected_project_lock(path: Path, reader: ManifestReader) -> Result[Option[O
 
 
 pub def project_registry(
-    registry: RegistryUnits,
+    available: RegistryUnits,
     project: str,
     reader: ManifestReader,
     use_project_lock: bool = true,
 ) -> Result[RegistryUnits, str]:
-    """Apply the root project's validated oven.lock as the exact producer constraint for registry selection."""
+    """
+    Apply the root project's validated oven.lock as the exact producer constraint for registry selection. Every read
+    of a closure passes here, so this is where a target-domain unit compiled for another target than the selected one
+    leaves the registry (`RegistryUnits.for_target`): no selection, lock or release reuse can bind it.
+    """
+    registry = available.for_target(selected_target(), build_host())
     if not use_project_lock or project == "" or not Path(project).joinpath("loaf.toml").is_file():
         return Ok(registry)
     path = lock_path(Path(project))
@@ -302,6 +308,7 @@ def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Res
             source_digest=registry_text(item, "checksum")?,
             source_revision=registry_text(item, "revision")?,
             resolved_modes=registry_modes(item)?,
+            target=registry_text(item, "target")?,
         ),
     )
 

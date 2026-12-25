@@ -14,6 +14,7 @@ const QUERY_PROCESS: u32 = 0x1000;
 unsafe extern "system" {
     /// Open the process with this id to read whose it is; null when it cannot be opened.
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    /// A constant that stands for this process and needs no closing.
     fn GetCurrentProcess() -> RawHandle;
 }
 

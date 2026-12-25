@@ -65,7 +65,8 @@ pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_lo
     assert described.succeeded, described.errors
     # 2. The diagnostic remains visible both to the terminal and to the descriptor's reader.
     assert len([line for line in described.errors.split("\n") if line.startswith("error[INCAN-T0134]")]) == 1
-    descriptor = read_unit_document_text(described.output.strip())?
+    # The record's text ends in its own newline; the reader takes exactly the canonical print.
+    descriptor = read_unit_document_text(described.output)?
     assert descriptor.trust_stop.startswith("error[INCAN-T0134]")
     assert descriptor.not_prepared_loaves == ["words"]
     held = [item for item in descriptor.loaves if item.name == "words"]

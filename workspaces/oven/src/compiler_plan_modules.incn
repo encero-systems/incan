@@ -32,7 +32,7 @@ from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_
 from compiler_plan_reads import PlanReads
 from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
-from jec import begin as begin_work, record as record_work
+from jec import begin as begin_work, record_staged
 from error_text import encoding_result
 from files import read_bytes
 from pub::incan_platform.error_text import io_result
@@ -462,6 +462,7 @@ pub def stage_plan_modules(
     3. Make each restored module's record readable, so the native interface witnesses the functions it carries.
     """
     reconciling = begin_work()
+    reconciling_from = len(prepared.writes)
     mut modules = folded_modules(staged)
     mut folded: list[str] = []
     mut carried: list[RecordKey] = []
@@ -550,5 +551,5 @@ pub def stage_plan_modules(
             carried_namespace = max([carried_namespace, namespace])
     # 2. Every other rechecked module's earlier record describes bodies that no longer have those products.
     retire_unfolded(prepared, selected, origin, rechecked, folded, plan_reads)?
-    record_work(Operation.EngineGraphStaging, "plan-module-reconciliation", reconciling)
+    record_staged(Operation.EngineGraphStaging, "plan-module-reconciliation", reconciling, prepared, reconciling_from)
     return Ok((carried, carried_namespace, carried_digests))

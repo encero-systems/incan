@@ -112,6 +112,8 @@ from loaf.store.replay_control import retire_replay
 from loaf.store.releases import check_selection
 from loaf.store.release_readers import exact_reader_path
 from loaf.store.publication_receipt import pinned_publication
+from loaf.store.own_publications import note_own_publication
+pub from loaf.store.own_publications import begin_own_publications, end_own_publications, moved_only_by_own
 pub from loaf.store.publication_receipt import Publication
 pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
@@ -857,6 +859,9 @@ pub class PublicationOrder:
     admission: SnapshotAdmission
     acquired: Option[Clock]
     shared: Option[Snapshot] = None
+    # What this publication's commit wrote: the changed records and their payload bytes, for its observation.
+    written_records: int = 0
+    written_bytes: int = 0
 
     @staticmethod
     pub def acquire(admission: SnapshotAdmission) -> Result[PublicationOrder, StoreError]:
@@ -906,7 +911,9 @@ pub class PublicationOrder:
     pub def release(mut self) -> None:
         """Release the writer lock if reconciliation finishes without committing."""
         drop(take(self.held))
-        record_work(Operation.StorePublication, self.root.value, take(self.acquired))
+        record_work(
+            Operation.StorePublication, self.root.value, take(self.acquired), self.written_bytes, self.written_records,
+        )
 
     def open(mut self, view: str) -> Result[Snapshot, StoreError]:
         """Open a view of the current selection while this publication owns the writer lock."""
@@ -959,6 +966,7 @@ pub class PublicationOrder:
             if len(transaction.observations) > 0:
                 observations[transaction.view].add(transaction.observations)
         mut changed: Dict[str, tuple[Snapshot, PendingWrites]] = {}
+        mut replaced: Dict[str, str] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
                 true => latest
@@ -972,6 +980,10 @@ pub class PublicationOrder:
             if len(remaining.writes) > 0:
                 if base_moved:
                     return Err(revision_conflict(view))
+                self.written_records += len(remaining.writes)
+                for write in remaining.writes:
+                    self.written_bytes += write.as_ref().payload_length()
+                replaced[view] = current.index.clone()
                 changed[view] = (current, remaining)
         if len(changed) == 0:
             mut retained = pinned_publication(latest, execution_view)?
@@ -983,6 +995,9 @@ pub class PublicationOrder:
         )
         remove_tree(staged)
         mut published = staged_result?
+        for entry in published.snapshot.views.as_ref():
+            if entry.view in replaced:
+                note_own_publication(entry.view, replaced[entry.view], entry.root)
         return Ok(published.maintain_selection())
 
 

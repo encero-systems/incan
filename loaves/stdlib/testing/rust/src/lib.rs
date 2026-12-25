@@ -5,8 +5,8 @@
 
 #![deny(clippy::unwrap_used)]
 
-use std::path::PathBuf;
-use std::sync::{Mutex, Once, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 pub use incan_lang::lang::testing::{
     RUNNER_ONLY_MARKER_NAMES, TESTING_MARKER_FIXTURE, TESTING_MARKER_MARK, TESTING_MARKER_PARAMETRIZE,
@@ -157,6 +157,8 @@ pub fn param_case<T>(value: T, _marks: Vec<String>, _id: String) -> T {
 /// The directories the built-in `tmp_path` and `tmp_workdir` fixtures made in this process, removed when it exits.
 static FIXTURE_DIRECTORIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static FIXTURE_REMOVAL: Once = Once::new();
+/// The process's working directory before any built-in fixture made a directory, where the exit hook returns to.
+static FIRST_WORKING_DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 unsafe extern "C" {
     /// The C library's exit hook. `std::process::exit` and a return from `main` run it, so it runs when libtest's
@@ -168,6 +170,7 @@ unsafe extern "C" {
 /// failed or panicking test is caught by the harness, which still exits through the hook, so its directories go too.
 pub fn remove_at_exit(path: PathBuf) {
     FIXTURE_REMOVAL.call_once(|| {
+        let _ = FIRST_WORKING_DIRECTORY.set(std::env::current_dir().ok());
         // SAFETY: the callback is a plain function that captures nothing and does not unwind.
         let _ = unsafe { atexit(remove_fixture_directories) };
     });
@@ -177,12 +180,30 @@ pub fn remove_at_exit(path: PathBuf) {
     }
 }
 
-/// Remove every directory registered with [`remove_at_exit`]. A directory that is already gone is no failure.
+/// Remove every directory registered with [`remove_at_exit`]. A directory that is already gone is no failure. A
+/// `tmp_workdir` test leaves the process inside its directory, which Windows does not remove while it is any process's
+/// working directory, so the process first returns to the directory it started in.
 extern "C" fn remove_fixture_directories() {
     let directories = std::mem::take(&mut *FIXTURE_DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner));
+    let current = std::env::current_dir().ok();
+    let first = FIRST_WORKING_DIRECTORY.get().and_then(Option::as_deref);
+    if let Some(first) = return_directory(&directories, current.as_deref(), first) {
+        let _ = std::env::set_current_dir(first);
+    }
     for directory in directories {
         let _ = std::fs::remove_dir_all(directory);
     }
+}
+
+/// Where the exit hook moves the process before removing `directories`: to `first` when the `current` working
+/// directory is inside one of them, and nowhere otherwise.
+fn return_directory<'a>(directories: &[PathBuf], current: Option<&Path>, first: Option<&'a Path>) -> Option<&'a Path> {
+    let current = current?;
+    directories
+        .iter()
+        .any(|directory| current.starts_with(directory))
+        .then_some(first)
+        .flatten()
 }
 
 /// Environment mutation fixture helper.
@@ -254,9 +275,10 @@ mod tests {
         RUNNER_ONLY_MARKER_NAMES, TESTING_MARKER_FIXTURE, TESTING_MARKER_MARK, TESTING_MARKER_PARAMETRIZE,
         TESTING_MARKER_RESOURCE, TESTING_MARKER_SERIAL, TESTING_MARKER_SKIP, TESTING_MARKER_SKIPIF,
         TESTING_MARKER_SLOW, TESTING_MARKER_TEST, TESTING_MARKER_TIMEOUT, TESTING_MARKER_XFAIL, TESTING_MARKER_XFAILIF,
-        fail_t, fixture, mark, parametrize, remove_at_exit, remove_fixture_directories, resource, serial, skip, skipif,
-        slow, test, testing_marker_runtime_misuse_message, timeout, xfail, xfailif,
+        fail_t, fixture, mark, parametrize, remove_at_exit, remove_fixture_directories, resource, return_directory,
+        serial, skip, skipif, slow, test, testing_marker_runtime_misuse_message, timeout, xfail, xfailif,
     };
+    use std::path::{Path, PathBuf};
 
     fn panic_message(payload: &(dyn Any + Send)) -> Option<&str> {
         if let Some(message) = payload.downcast_ref::<String>() {
@@ -326,6 +348,18 @@ mod tests {
         remove_fixture_directories();
         assert!(!directory.exists(), "{} survived the exit hook", directory.display());
         Ok(())
+    }
+
+    /// A process inside a fixture directory goes back to where it started before the directory is removed; one
+    /// elsewhere stays where it is.
+    #[test]
+    fn the_exit_hook_leaves_a_working_directory_it_removes() {
+        let fixtures = [PathBuf::from("/tmp/incan-test-7")];
+        let first = Path::new("/home/dev/proj");
+        let inside = Path::new("/tmp/incan-test-7/workdir");
+        assert_eq!(return_directory(&fixtures, Some(inside), Some(first)), Some(first));
+        assert_eq!(return_directory(&fixtures, Some(first), Some(first)), None);
+        assert_eq!(return_directory(&fixtures, None, Some(first)), None);
     }
 
     #[test]

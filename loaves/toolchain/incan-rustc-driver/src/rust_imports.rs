@@ -520,27 +520,28 @@ fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule, project: &
     let document = serde_json::json!({
         "modules": modules,
         "absent": absent,
-        "imports": module_crate_requests(module, surface_coordinate(project, &module.file_path)),
+        "imports": module_crate_requests(module, &surface_coordinate(project, &module.file_path)),
         "rust_items": imported_rust_paths(std::slice::from_ref(module)),
     });
     format!("{:x}", Sha256::digest(document.to_string().as_bytes()))
 }
 
-/// Preserve each path's project-relative coordinate or its external identity.
-fn surface_coordinate<'a>(project: &Path, path: &'a Path) -> &'a Path {
-    path.strip_prefix(project).unwrap_or(path)
+/// Preserve each path's project-relative coordinate or its external identity, spelled with `/` on every host, so the
+/// digest is the same for either Windows spelling of the project and on every host.
+fn surface_coordinate(project: &Path, path: &Path) -> String {
+    crate::frontend::source_keys::source_key(project, path).unwrap_or_else(|| incan_loaf_names::portable(path))
 }
 
 /// Each Rust crate request the collected modules import, with its version, features and the module it came from.
 fn rust_crate_requests(modules: &[ParsedModule]) -> Vec<serde_json::Value> {
     modules
         .iter()
-        .flat_map(|module| module_crate_requests(module, &module.file_path))
+        .flat_map(|module| module_crate_requests(module, &incan_loaf_names::portable(&module.file_path)))
         .collect()
 }
 
 /// Each Rust crate request one module imports, in declaration order.
-fn module_crate_requests(module: &ParsedModule, source: &Path) -> Vec<serde_json::Value> {
+fn module_crate_requests(module: &ParsedModule, source: &str) -> Vec<serde_json::Value> {
     let mut imports = Vec::new();
     for declaration in &module.ast.declarations {
         let Declaration::Import(import) = &declaration.node else {

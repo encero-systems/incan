@@ -1,0 +1,76 @@
+"""
+The view moves one scope of this process published itself. A publisher that compares its transaction with the view
+it read can then tell a move it made itself, such as a Bakery seal during the same request, from another writer's.
+"""
+
+
+pub model OwnMove:
+    """One publication of this scope: the view, its index root before the switch and after it."""
+
+    pub view: str
+    pub before: str
+    pub after: str
+
+
+model OwnPublications:
+    """The open scope's moves in commit order; a second open scope makes the record unusable until both end."""
+
+    open: int = 0
+    shared: bool = false
+    moves: list[OwnMove] = []
+
+    def begin(mut self) -> None:
+        """Open a scope; a nested or overlapping one means the moves no longer belong to one owner."""
+        if self.open > 0:
+            self.shared = true
+        self.open += 1
+
+    def end(mut self) -> None:
+        """Close a scope and release its moves when the last one ends."""
+        if self.open > 0:
+            self.open -= 1
+        if self.open == 0:
+            self.moves = []
+            self.shared = false
+
+    def note(mut self, view: str, before: str, after: str) -> None:
+        """Remember one switch this process made inside the scope."""
+        if self.open > 0 and not self.shared and before != after:
+            self.moves.append(OwnMove(view=view, before=before, after=after))
+
+    def carries(self, view: str, base: str, current: str) -> bool:
+        """Whether this scope's own moves alone, in order, carry `view` from `base` to `current`."""
+        if self.open == 0 or self.shared or base == current:
+            return false
+        mut index = base.clone()
+        for move in self.moves:
+            if move.view == view and move.before == index:
+                index = move.after
+        return index == current
+
+
+static OWN: OwnPublications = OwnPublications()
+
+
+pub def begin_own_publications() -> None:
+    """Start recording the view moves this process publishes for one owner, such as one engine request."""
+    OWN.begin()
+
+
+pub def end_own_publications() -> None:
+    """Stop recording; the moves of an ended scope never count for a later one."""
+    OWN.end()
+
+
+pub def note_own_publication(view: str, before: str, after: str) -> None:
+    """Record one committed switch of `view`, from the index root it replaced to the one it selected."""
+    OWN.note(view, before, after)
+
+
+pub def moved_only_by_own(view: str, base: str, current: str) -> bool:
+    """
+    Whether every move of `view` between the root a transaction read (`base`) and the current root is a publication
+    of the open scope itself. Each move must start where the previous one ended, so another writer's switch between
+    them breaks the chain and the move counts as foreign.
+    """
+    return OWN.carries(view, base, current)

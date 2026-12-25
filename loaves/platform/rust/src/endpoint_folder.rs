@@ -233,19 +233,19 @@ mod tests {
         })
     }
 
-    /// The host's own folder lies in an existing absolute folder and leaves the 41 bytes that the longest socket name
-    /// takes after it. This does not make the folder.
+    /// The host's own folder lies in an existing absolute folder and leaves the 22 bytes that a resident's socket
+    /// name takes with the separator before it. This does not make the folder.
     #[test]
     fn the_hosts_folder_leaves_room_for_a_socket() -> TestResult {
         let (root, name) = host::location()?;
         assert!(Path::new(&root).is_absolute() && Path::new(&root).is_dir());
-        // Windows allows 20 characters in a user's name; a domain can make the profile's name longer.
+        // Windows allows 20 characters in a user's name; a domain can make the profile's name longer, up to this one.
         let longest = if cfg!(windows) {
-            r"C:\Users\".len() + 20
+            r"C:\Users\".len() + 58
         } else {
             root.len()
         };
-        assert!(longest + 1 + name.len() + 41 <= 100);
+        assert!(longest + 1 + name.len() + 22 <= 100);
         assert!(!host::user()?.is_empty());
         Ok(())
     }

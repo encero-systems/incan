@@ -137,12 +137,14 @@ impl Transaction<'_> {
             return Err("the editor overlay session is closed".into());
         }
         let oven = oven()?;
-        let child = Command::new(&oven)
+        let mut command = Command::new(&oven);
+        command
             .args(["check", "--overlay-serve", "--profile", profile])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let child = process
+            .spawn(&mut command)
             .map_err(|error| format!("cannot start the overlay server `{}`: {error}", oven.display()))?;
         let child = process.child.insert(child);
         let worker = PipeWorker::start(child);
@@ -188,10 +190,39 @@ impl Drop for Transaction<'_> {
 #[derive(Default)]
 struct Process {
     child: Option<Child>,
+    /// On Windows, the job that holds the child and every process it starts, so that stopping the child stops them
+    /// too. Unix stops the child alone, which ends its compiles through their closed pipes.
+    #[cfg(windows)]
+    group: Option<incan_platform_clock::ProcessGroup>,
     closed: bool,
 }
 
 impl Process {
+    /// Start `command`: on Windows inside a job of its own and without a console window, elsewhere as a plain child.
+    fn spawn(&mut self, command: &mut Command) -> std::io::Result<Child> {
+        #[cfg(windows)]
+        {
+            let (child, group) = incan_platform_clock::ProcessGroup::spawn_without_window(command)?;
+            self.group = Some(group);
+            Ok(child)
+        }
+        #[cfg(not(windows))]
+        {
+            command.spawn()
+        }
+    }
+
+    /// End what the child left running on Windows: every process still in its job. Elsewhere there is nothing to end.
+    fn end_group(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(group) = self.group.take() {
+            group
+                .kill()
+                .map_err(|error| format!("cannot stop the overlay child's processes: {error}"))?;
+        }
+        Ok(())
+    }
+
     /// Let an idle Oven observe EOF and release its editor view before forcing termination.
     fn finish(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + EXIT_GRACE;
@@ -202,7 +233,7 @@ impl Process {
                 .is_some()
             {
                 self.child = None;
-                return Ok(());
+                return self.end_group();
             }
             if Instant::now() >= deadline {
                 return self.stop();
@@ -212,7 +243,8 @@ impl Process {
         Ok(())
     }
 
-    /// Kill a running child and reap it. Keep the handle if the operating system refuses the operation.
+    /// Kill a running child and reap it, and on Windows every process it started. Keep the handle if the operating
+    /// system refuses the operation.
     fn stop(&mut self) -> Result<(), String> {
         if let Some(child) = self.child.as_mut() {
             if child
@@ -220,8 +252,12 @@ impl Process {
                 .map_err(|error| format!("cannot inspect the overlay child: {error}"))?
                 .is_none()
             {
-                child
-                    .kill()
+                #[cfg(windows)]
+                let killed = self.group.as_ref().map(incan_platform_clock::ProcessGroup::kill);
+                #[cfg(not(windows))]
+                let killed = None;
+                killed
+                    .unwrap_or_else(|| child.kill())
                     .map_err(|error| format!("cannot stop the overlay child: {error}"))?;
             }
             child
@@ -229,7 +265,7 @@ impl Process {
                 .map_err(|error| format!("cannot reap the overlay child: {error}"))?;
             self.child = None;
         }
-        Ok(())
+        self.end_group()
     }
 }
 

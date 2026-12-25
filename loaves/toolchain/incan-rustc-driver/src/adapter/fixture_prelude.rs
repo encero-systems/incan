@@ -5,11 +5,27 @@ use std::sync::{Arc, OnceLock};
 use incan_driver::unit::UnitDescription;
 use incan_frontend::loaf_index::LoafIndex;
 
-/// Bind Oven's standard providers and the installed Rust headers supplied to ordinary checking.
+/// Bind Oven's standard providers and the installed Rust headers supplied to ordinary checking, in the profile the
+/// home the tests run against holds them in: an installed home holds release-profile standard Loaves, the private home
+/// of a support check only debug-profile ones. The release profile is used wherever the home holds it.
 pub(crate) fn selected() -> Result<Arc<LoafIndex>, String> {
     static PRELUDE: OnceLock<Result<Arc<LoafIndex>, String>> = OnceLock::new();
-    PRELUDE.get_or_init(|| load("release")).clone()
+    PRELUDE
+        .get_or_init(|| {
+            let mut refusals = Vec::new();
+            for profile in HELD_PROFILES {
+                match load(profile) {
+                    Ok(index) => return Ok(index),
+                    Err(refusal) => refusals.push(format!("{profile}: {refusal}")),
+                }
+            }
+            Err(refusals.join("; "))
+        })
+        .clone()
 }
+
+/// The profiles a home may hold its standard Loaves in, in the order [`selected`] asks Oven for them.
+const HELD_PROFILES: [&str; 2] = ["release", "debug"];
 
 /// Bind the matching debug standard supplies for focused source-level compiler tests.
 pub(crate) fn selected_debug() -> Result<Arc<LoafIndex>, String> {

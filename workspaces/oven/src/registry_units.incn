@@ -38,12 +38,29 @@ pub model RegistryUnit:
     pub source_revision: str = ""
     # Omitted by seed closures. A qualified release binds its exact compiled graph to the modes it realizes.
     pub resolved_modes: Option[list[str]] = None
+    # The triple the unit was compiled for, as its closure records it. Empty in a closure written before units named
+    # it; such a unit was built natively, for the host its toolchain runs on.
+    pub target: str = ""
 
     pub def identity(self) -> str:
         """Use the published entry, preserving small source-free fixtures that identify units by directory."""
         if self.entry != "":
             return self.entry
         return self.directory
+
+    pub def compiled_for(self, target: str, host: str) -> bool:
+        """
+        Whether this unit can stand for a unit of a build for `target` on `host`, the host the toolchain runs on. A
+        host-domain unit (a procedural macro or build tool) runs on the host whatever the target is. A target-domain
+        unit is linked into the target's binary, so it must have been compiled for exactly that target; a unit
+        without a recorded target was compiled for `host`.
+        """
+        if self.domain == "host":
+            return true
+        compiled = match self.target:
+            "" => host
+            _ => self.target
+        return compiled == target
 
     pub def slot(self, domain: str) -> str:
         """Versions may coexist; two producers of the same version in one native domain may not."""
@@ -80,6 +97,21 @@ pub model RegistryUnits:
     pub installation_bindings: list[Tuple[str, str]] = []
     # A project lock's mode orders compatible versions before the existing producer and profile tie-breaks.
     pub resolution_mode: str = ""
+
+    pub def for_target(self, target: str, host: str) -> RegistryUnits:
+        """
+        These units without any target-domain unit compiled for another target than `target` (`compiled_for`), so no
+        route binds one: a producer that needs a dropped entry is refused, and its unit is compiled for `target`
+        instead. Installation and anchor choices that name a dropped entry are dropped with it.
+        """
+        units = [unit for unit in self.units if unit.compiled_for(target, host)]
+        kept = set([unit.identity() for unit in units])
+        mut selected = self.clone()
+        selected.units = units
+        selected.anchors = [anchor for anchor in self.anchors if anchor[1] in kept]
+        selected.installation_bindings = [binding for binding in self.installation_bindings if binding[1] in kept]
+        selected.recorded_bindings = [binding for binding in self.recorded_bindings if binding[1] in kept]
+        return selected
 
     pub def with_host_units(self, hosted: RegistryUnits) -> RegistryUnits:
         """These units with their host-domain units replaced by `hosted`'s, for another host's installation."""

@@ -105,7 +105,7 @@ model ObservationChannels:
             self.canonical != "" or self.legacy_work != "" or self.counting_prefix != "" or len(self.frozen_prefixes) > 0,
         )
 
-    def work(mut self, category: Operation, key: str, clock: Option[Clock], bytes: int) -> None:
+    def work(mut self, category: Operation, key: str, clock: Option[Clock], bytes: int, records: int) -> None:
         """Publish a completed operation and its requested compatibility projection."""
         match clock:
             None => return
@@ -118,18 +118,18 @@ model ObservationChannels:
                     name = category.value()
                     self.frozen_counts[name] = self.frozen_counts.get(name, 0) + 1
                 if self.legacy_work != "":
-                    self.export_work(started, category, key, bytes)
+                    self.export_work(started, category, key, bytes, records)
                 else:
-                    self.publish(started, category, key, bytes)
+                    self.publish(started, category, key, bytes, records)
 
-    def export_work(mut self, clock: Clock, operation: Operation, key: str, bytes: int) -> None:
+    def export_work(mut self, clock: Clock, operation: Operation, key: str, bytes: int, records: int) -> None:
         """Project one completion into both requested formats with identical timing and counters."""
         span = complete(
             clock,
             "oven",
             operation.value(),
             key,
-            Counters(bytes=bytes, calls=1),
+            Counters(bytes=bytes, records=records, calls=1),
             run=self.run,
             request=self.request,
             work=f"{self.process}:{clock.span}",
@@ -202,7 +202,7 @@ model ObservationChannels:
         line = f"oven: {message}"
         if self.canonical != "":
             match begin(true):
-                Some(clock) => self.publish(clock, Operation.Reason, line, 0)
+                Some(clock) => self.publish(clock, Operation.Reason, line, 0, 0)
                 None => pass
         self.relay([line])
 
@@ -214,10 +214,10 @@ model ObservationChannels:
         for line in lines:
             self.remember(compatibility_line(self.legacy_reason, line + "\n"))
 
-    def publish(mut self, clock: Clock, operation: Operation, key: str, bytes: int) -> None:
+    def publish(mut self, clock: Clock, operation: Operation, key: str, bytes: int, records: int) -> None:
         """Use the retained typed emitter; unavailable observation never writes a program stream."""
         match self.emitter:
-            Some(emitter) => self.remember(emitter.emit(clock, operation, key, bytes))
+            Some(emitter) => self.remember(emitter.emit(clock, operation, key, bytes, records))
             None => pass
 
     def remember(mut self, result: Result[None, TraceError]) -> None:
@@ -334,9 +334,9 @@ pub def work_clock() -> Option[Clock]:
     return CHANNELS.work_clock()
 
 
-pub def work(category: Operation, key: str, clock: Option[Clock], bytes: int) -> None:
-    """Publish one completed platform span and its requested legacy JEC projection."""
-    CHANNELS.work(category, key, clock, bytes)
+pub def work(category: Operation, key: str, clock: Option[Clock], bytes: int, records: int = 0) -> None:
+    """Publish one completed platform span, with what it wrote, and its requested legacy JEC projection."""
+    CHANNELS.work(category, key, clock, bytes, records)
 
 
 pub def reason(message: str) -> None:
