@@ -17,6 +17,8 @@ The diagnostic selects the exact control, names it and shows its visible lowerca
 
 Diagnostics, formatter output, hover and signature text, checked API documentation and inspection output render a control held by a decoded value as its visible scalar escape. They do not reproduce the raw control.
 
+Diagnostics show every other control character of the source the same way: the C0 and C1 characters and DEL, such as the escape character as `\u{1b}`. A tab and a line break stay as they are. A source file therefore cannot send commands to the terminal that shows a diagnostic about it.
+
 Oven applies the same refusal before compiling authored Rust and C-family source files in every selected local facet and dependency. Generated output directories and precompiled registry units are not authored native inputs.
 
 ## Line breaks

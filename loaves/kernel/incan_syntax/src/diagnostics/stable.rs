@@ -310,7 +310,7 @@ pub fn stable_diagnostic(
 
 /// Keep every machine-readable diagnostic string safe for terminals and editor renderers.
 fn visible_diagnostic_text(text: &str) -> String {
-    crate::source_security::escape_bidirectional_controls(text).into_owned()
+    crate::source_security::escape_controls(text).into_owned()
 }
 
 /// Select the stable producer identity for one compiler pipeline phase.

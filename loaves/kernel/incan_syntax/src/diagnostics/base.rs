@@ -513,7 +513,7 @@ fn format_error_at_sources<'a>(
     };
     let mut out = format!(
         "{bold}{kind_color}{heading}{reset}{bold}: {message}{reset}\n",
-        message = crate::source_security::escape_bidirectional_controls(&error.message),
+        message = crate::source_security::escape_controls(&error.message),
     );
     let primary_label = error.primary_label().or_else(|| {
         error
@@ -565,7 +565,11 @@ fn format_error_at_sources<'a>(
                 column,
                 label,
             } => {
-                out.push_str(&format!("  {cyan}-->{reset} {file}:{line}:{column}: {label}\n"));
+                let place = format!("{file}:{line}:{column}: {label}");
+                out.push_str(&format!(
+                    "  {cyan}-->{reset} {}\n",
+                    crate::source_security::escape_controls(&place)
+                ));
             }
         }
     }
@@ -591,7 +595,7 @@ fn format_error_at_sources<'a>(
     for note in error.notes() {
         out.push_str(&format!(
             "  {cyan}= note:{reset} {}\n",
-            crate::source_security::escape_bidirectional_controls(note)
+            crate::source_security::escape_controls(note)
         ));
     }
     for related in unresolved {
@@ -600,12 +604,16 @@ fn format_error_at_sources<'a>(
             Some(span) => format!("{origin}, bytes {}..{}", span.start, span.end),
             None => origin,
         };
-        out.push_str(&format!("  {cyan}= note:{reset} {} ({location})\n", related.label));
+        let note = format!("{} ({location})", related.label);
+        out.push_str(&format!(
+            "  {cyan}= note:{reset} {}\n",
+            crate::source_security::escape_controls(&note)
+        ));
     }
     for hint in error.hints() {
         out.push_str(&format!(
             "  {cyan}= hint:{reset} {}\n",
-            crate::source_security::escape_bidirectional_controls(hint)
+            crate::source_security::escape_controls(hint)
         ));
     }
     out
@@ -652,6 +660,7 @@ fn render_source_annotations(
     let (line, start, text) = get_line_info(source, location.start);
     // A reader counts characters, as the JSON report does.
     let column = text[..start].chars().count() + 1;
+    let file_name = crate::source_security::escape_controls(file_name);
     out.push_str(&format!("  {cyan}-->{reset} {file_name}:{line}:{column}\n"));
     annotations.sort_by_key(|annotation| {
         (
@@ -670,8 +679,8 @@ fn render_source_annotations(
     let mut shown_line = None;
     for annotation in annotations {
         let (line, start, text) = get_line_info(source, annotation.span.start);
-        let before = crate::source_security::escape_bidirectional_controls(&text[..start]);
-        let visible_text = crate::source_security::escape_bidirectional_controls(text);
+        let before = crate::source_security::escape_controls(&text[..start]);
+        let visible_text = crate::source_security::escape_controls(text);
         if shown_line != Some(line) {
             out.push_str(&format!("  {cyan}{line:>width$} |{reset} {visible_text}\n"));
             shown_line = Some(line);
@@ -684,7 +693,7 @@ fn render_source_annotations(
             .to_string()
             .repeat(visible_underline_len(annotation.span, start, text));
         let label = annotation.label.map_or(String::new(), |label| {
-            format!(" {}", crate::source_security::escape_bidirectional_controls(label))
+            format!(" {}", crate::source_security::escape_controls(label))
         });
         out.push_str(&format!(
             "  {cyan}{:>width$} |{reset} {}{color}{underline}{reset}{label}\n",
@@ -716,12 +725,12 @@ fn display_origin(origin: &SymbolOrigin) -> String {
 }
 
 /// Measure the underline of a range that starts at byte `start` of its first line, in the cells that the range fills
-/// once every bidirectional control is shown as its source escape. A range over several lines ends with that line.
+/// once every control character is shown as its source escape. A range over several lines ends with that line.
 fn visible_underline_len(span: Span, start: usize, line_text: &str) -> usize {
     let length = span.end.saturating_sub(span.start);
     let end = line_text.floor_char_boundary(start.saturating_add(length));
     line_text.get(start..end).map_or(1, |text| {
-        shown_width(&crate::source_security::escape_bidirectional_controls(text)).max(1)
+        shown_width(&crate::source_security::escape_controls(text)).max(1)
     })
 }
 
@@ -797,7 +806,7 @@ mod tests {
         ] {
             let start = line.find("other").ok_or("missing text")?;
             let error = CompileError::type_error("wrong".to_string(), Span::new(start, start + 5));
-            let message = format_error("main.incn", &format!("{line}\n"), &error);
+            let message = without_color(&format_error("main.incn", &format!("{line}\n"), &error));
             assert!(message.contains(&format!("main.incn:1:{column}\n")), "{message}");
             assert!(
                 message.contains(&format!(" | {blank}{}\n", "^".repeat(cells))),
@@ -807,7 +816,7 @@ mod tests {
         // The range itself is wide, and one that ends inside a character underlines whole ones.
         for (end, cells) in [(6, 4), (5, 2)] {
             let error = CompileError::type_error("wrong".to_string(), Span::new(0, end));
-            let message = format_error("main.incn", "日本 = 1\n", &error);
+            let message = without_color(&format_error("main.incn", "日本 = 1\n", &error));
             assert!(message.contains(&format!(" | {}\n", "^".repeat(cells))), "{message}");
         }
         Ok(())
@@ -902,5 +911,38 @@ mod tests {
         assert!(rendered.contains("left\\u{202e}right"));
         assert!(rendered.contains("raw \\u{202e} control"));
         assert!(!rendered.contains('\u{202e}'));
+    }
+
+    /// Take the renderer's own color codes out, which it writes when the tests run in a terminal.
+    fn without_color(rendered: &str) -> String {
+        ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[1m", "\x1b[0m"]
+            .iter()
+            .fold(rendered.to_owned(), |text, code| text.replace(code, ""))
+    }
+
+    /// A source file cannot drive the terminal that shows a diagnostic about it, by its text, its name or a message
+    /// that quotes it, and the underline still stands below the refused character.
+    #[test]
+    fn rendered_diagnostics_show_control_characters() -> Result<(), String> {
+        for control in ['\0', '\u{7}', '\u{8}', '\u{1b}', '\u{7f}', '\u{9b}'] {
+            let source = format!("x = 1 {control}[31m\n");
+            let Err(refused) = crate::lexer::lex(&source) else {
+                return Err(format!("{control:?} was accepted in code"));
+            };
+            let error = refused
+                .first()
+                .ok_or("a refusal without an error")?
+                .clone()
+                .with_primary_label(format!("label {control}"))
+                .with_note(format!("note {control}"))
+                .with_hint(format!("hint {control}"));
+            let rendered = without_color(&format_error(&format!("sample{control}.incn"), &source, &error));
+            let shown = crate::source_security::unicode_scalar_escape(control);
+            assert!(!rendered.contains(control), "{rendered:?}");
+            assert!(rendered.contains(&format!("1 | x = 1 {shown}[31m\n")), "{rendered}");
+            let underline = format!("  |       {} label {shown}\n", "^".repeat(shown.len()));
+            assert!(rendered.contains(&underline), "{rendered}");
+        }
+        Ok(())
     }
 }
