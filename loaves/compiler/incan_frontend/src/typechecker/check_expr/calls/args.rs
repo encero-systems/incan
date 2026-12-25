@@ -909,7 +909,7 @@ impl TypeChecker {
         // A `mut` Callable is called through exclusive access, which a `Borrowed[Callable[...]]` never gives.
         if compatible
             && owned
-            && matches!(expected, ResolvedType::Ref(inner) if matches!(inner.as_ref(), ResolvedType::Function(..)))
+            && matches!(expected, ResolvedType::Ref(inner) if inner.stored_callable_signature().is_some())
             && actual.stored_callable_requires_mut()
         {
             let argument = expression.and_then(Self::written_place_root).unwrap_or("the argument");

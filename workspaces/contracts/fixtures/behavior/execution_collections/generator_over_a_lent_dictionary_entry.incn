@@ -1,0 +1,15 @@
+# behavior: A generator expression walks the keys of a dictionary lent from another dictionary's entry.
+# expect-stdout:
+#   30
+
+def total(groups: dict[str, dict[int, str]]) -> int:
+    table = groups["a"]
+    keys = (key for key in table)
+    mut sum = 0
+    for key in keys:
+        sum += key
+    return sum
+
+
+def main() -> None:
+    println(total({"a": {10: "ten", 20: "twenty"}}))

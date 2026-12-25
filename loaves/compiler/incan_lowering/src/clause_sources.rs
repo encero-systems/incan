@@ -8,9 +8,8 @@
 //! the locals it assigned, moves into the later clause's chain and environment rather than being copied again, because
 //! the step returns that chain at once.
 
-use incan_mir_plan_native::{Operand, PlanType, SourceSpan, place as plan_place};
-use incan_semantics_core::IncanInputAccess;
-use incan_semantics_core::body_ir::{Block, Operand as SourceOperand, OwnershipFact, StorageAccess};
+use incan_mir_plan_native::{Operand, OperandKind, Place, PlanType, SourceSpan, place as plan_place};
+use incan_semantics_core::body_ir::{Block, Operand as SourceOperand, StorageAccess};
 
 use crate::frame::{Builder, forget_owned, read_place, temporary};
 use crate::generator_expressions::{source_generator, step_capture_type};
@@ -18,9 +17,9 @@ use crate::generators::generator_shape;
 use crate::lists::{is_owned_list, list_shape};
 use crate::plan_indices::table_position;
 
-/// The input types of a step's captures: a list capture that the step's block reads only as later clauses' sources is
-/// lent to each call, and every other capture keeps its carrier.
-pub(crate) fn step_inputs(block: &Block, captures: &[PlanType], bindings: &[i64]) -> Vec<PlanType> {
+/// Which of a step's captures it lends to each call: a list capture that the step's block reads only as later clauses'
+/// sources. Every other capture keeps its carrier.
+pub(crate) fn step_loans(block: &Block, captures: &[PlanType], bindings: &[i64]) -> Vec<bool> {
     let clauses = crate::generator_clauses::later_clauses(block);
     captures
         .iter()
@@ -30,40 +29,43 @@ pub(crate) fn step_inputs(block: &Block, captures: &[PlanType], bindings: &[i64]
                 .iter()
                 .filter(|(_, source, _)| names_whole(source, binding))
                 .count();
-            if sources > 0 && is_owned_list(carrier) && reads(block, binding) == sources {
-                PlanType::ScalarRef(vec![carrier.clone()])
-            } else {
-                carrier.clone()
-            }
+            sources > 0 && is_owned_list(carrier) && reads(block, binding) == sources
         })
         .collect()
 }
 
-/// Whether a step input is a loan of its own environment's list, which the step's call borrows and does not keep.
-pub(crate) fn environment_loan(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::ScalarRef(referent) if matches!(referent.as_slice(), [list] if is_owned_list(list)))
+/// The input types of a step's captures: a shared list reference for a capture the step lends (`step_loans`), the
+/// carrier for every other.
+pub(crate) fn step_inputs(captures: &[PlanType], loans: &[bool]) -> Vec<PlanType> {
+    captures
+        .iter()
+        .zip(loans)
+        .map(|(carrier, &lent)| match carrier {
+            PlanType::List(leaf, depth) if lent => PlanType::ListRef(leaf.clone(), *depth),
+            _ => carrier.clone(),
+        })
+        .collect()
 }
 
-/// Read a later clause's source: a lent environment list through a borrowed cursor, and a list, set, zip or generator
-/// the call owns by moving it into the clause's cursor.
+/// Whether a step's capture binding holds a shared list reference, as a loan of its own environment's list does: the
+/// environment outlives the clause's chain, and so does a static's loan, so the clause can read the list in place.
+fn lent_capture(builder: &Builder, slot: i64, ty: &PlanType) -> bool {
+    matches!(ty, PlanType::ListRef(..)) && builder.step_bindings.contains(&(slot - 1 - builder.local_offset))
+}
+
+/// Read a later clause's source: a lent environment list through a borrowed cursor, a dictionary, a frozen collection
+/// or a lent set through an owned snapshot, and a list, set, zip or generator the call owns by moving it into the
+/// clause's cursor.
 pub(crate) fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<Operand, String> {
+    if let Some(cursor) = crate::range_values::clause_source(builder, slot, span)? {
+        return Ok(cursor);
+    }
     let place = plan_place(slot, span);
     let ty = builder.locals[table_position(slot)].ty.clone();
-    if environment_loan(&ty) {
-        let PlanType::ScalarRef(referent) = &ty else {
-            return Err("invalid Body IR lent generator clause source".into());
-        };
-        let (leaf, depth) = list_shape(&referent[0]).ok_or("invalid Body IR lent generator clause list")?;
-        let view = PlanType::ListRef(leaf.clone(), depth);
-        let reference = crate::explicit_arguments::explicit_place_argument(
-            builder,
-            place,
-            OwnershipFact::Borrow,
-            &view,
-            IncanInputAccess::Shared,
-            span,
-        )?;
+    if lent_capture(builder, slot, &ty) {
+        let (leaf, depth) = list_shape(&ty).ok_or("invalid Body IR lent generator clause list")?;
         let output = temporary(builder, PlanType::Generator(leaf.clone(), depth - 1), span);
+        let reference = read_place(place, false, span);
         crate::list_methods::borrowed_list_generator_call(builder, reference, &leaf, depth, &output, span)?;
         builder.owned.push(output.local);
         return Ok(read_place(output, true, span));
@@ -73,17 +75,46 @@ pub(crate) fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan)
     {
         return Err("unsupported Body IR generator expression later for clause over a borrowed generator".into());
     }
+    if let Some(snapshot) = owned_snapshot(builder, &place, &ty, span)? {
+        forget_owned(builder, snapshot.local);
+        return source_generator(builder, read_place(snapshot, true, span), span);
+    }
     if !matches!(
         ty,
         PlanType::Set(_) | PlanType::ZipIterator(..) | PlanType::Generator(..)
     ) && !is_owned_list(&ty)
     {
-        return Err(
-            "unsupported Body IR generator expression later for clause source outside lists and generators".into(),
-        );
+        return Err(format!(
+            "unsupported Body IR generator expression later for clause source outside lists and generators: {ty:?}"
+        ));
     }
     forget_owned(builder, slot);
     source_generator(builder, read_place(place, true, span), span)
+}
+
+/// The owned list or set a later clause iterates for a source the call cannot move into its cursor: a dictionary's
+/// keys, a frozen collection's items, and a copy of a set it reads through a reference.
+fn owned_snapshot(
+    builder: &mut Builder,
+    place: &Place,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    if matches!(crate::collections::collection_owned(ty), PlanType::Dict(..)) {
+        return crate::collections::dictionary_keys(builder, place, span).map(Some);
+    }
+    if let PlanType::FrozenCollection(..) = ty {
+        let frozen = read_place(place.clone(), false, span);
+        return crate::list_iteration::frozen_list_snapshot(builder, frozen, span).map(Some);
+    }
+    if let PlanType::SetRef(_) = ty {
+        let copied = crate::hashed_collections::cloned_collection(builder, place.clone(), span)?;
+        let OperandKind::Move(copy) = copied.kind else {
+            return Err("invalid Body IR copied set clause source".into());
+        };
+        return Ok(Some(copy));
+    }
+    Ok(None)
 }
 
 /// Move a value the call owns into a later clause's environment; a scalar or a loan is copied.

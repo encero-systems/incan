@@ -1,0 +1,15 @@
+# behavior: set() collects the items a `for` loop walks: a frozen set's elements and a dictionary's or a frozen dictionary's keys.
+# expect-stdout:
+#   4 5
+#   a b
+#   x y
+
+const SEEN: FrozenSet[int] = {5, 4}
+const CODES: FrozenDict[str, int] = {"y": 1, "x": 2}
+
+
+def main() -> None:
+    table = {"b": 2, "a": 1}
+    println(" ".join([str(value) for value in sorted(set(SEEN))]))
+    println(" ".join(sorted(set(table))))
+    println(" ".join(sorted(set(CODES))))

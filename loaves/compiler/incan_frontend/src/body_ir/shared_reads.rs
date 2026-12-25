@@ -26,6 +26,7 @@ mod consumed_reads;
 mod cursor_reads;
 mod derived_reads;
 mod ended_loans;
+mod entry_walks;
 mod lookup_reads;
 mod loop_reads;
 pub(super) mod match_reads;

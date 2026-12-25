@@ -633,7 +633,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .type_info
                 .resolved_identity(callee_span)
                 .is_some_and(super::is_loaf_identity);
-        let bound = if let Some(explicit) =
+        let bound = if let Some(walked) = self.walked_ordering_source(declaration.builtin, args, span, scope, out) {
+            Ok(walked)
+        } else if let Some(explicit) =
             self.bind_explicit_input_args(declaration.canonical.as_ref(), args, span, scope, out)
         {
             explicit
@@ -689,6 +691,50 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             },
             out,
         )
+    }
+
+    /// The argument of `sorted`, `min` or `max` over a source that is not a list: the list of the items a `for` loop
+    /// over it walks, collected through the loop `list(source)` lowers to, bound to the builtin's one parameter.
+    ///
+    /// The checker types these builtins from the items a `for` loop over the source yields, so a set, a dictionary (its
+    /// keys), a frozen set or dictionary, a generator or a range reaches the builtin as that list. A list or a frozen
+    /// list is read in place, and any other call returns `None` for the ordinary binding.
+    fn walked_ordering_source(
+        &mut self,
+        builtin: Option<BuiltinFnId>,
+        args: &[ast::CallArg],
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<(Vec<bir::ArgumentElement>, bir::ArgumentBinding)> {
+        let builtin = builtin?;
+        if !matches!(builtin, BuiltinFnId::Sorted | BuiltinFnId::Min | BuiltinFnId::Max) {
+            return None;
+        }
+        let [ast::CallArg::Positional(source)] = args else {
+            return None;
+        };
+        let mut walked = self.resolve_ty(source.span);
+        while let IncanType::Ref(inner) | IncanType::RefMut(inner) = walked {
+            walked = *inner;
+        }
+        if matches!(
+            walked.collection(),
+            Some((CollectionTypeId::List | CollectionTypeId::FrozenList, _))
+        ) {
+            return None;
+        }
+        let result = self.resolve_ty(span);
+        let item = match builtin {
+            BuiltinFnId::Sorted => result.collection_arguments(CollectionTypeId::List)?.first()?.clone(),
+            _ => result,
+        };
+        let list = IncanType::builtin_collection(CollectionTypeId::List, vec![item]);
+        let collected = self.lower_collecting_into(CollectionTypeId::List, list, source, span, scope, out);
+        Some((
+            fixed_elements(vec![collected]),
+            bir::ArgumentBinding::resolved_positional(1),
+        ))
     }
 
     /// Refine a bound call's checked result without overriding a provenance refusal, then retain its exact named

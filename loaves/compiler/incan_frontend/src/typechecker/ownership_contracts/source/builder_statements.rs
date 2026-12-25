@@ -346,6 +346,28 @@ impl Builder<'_> {
         }
     }
 
+    /// Bind a fresh unannotated local to a value already evaluated once, which retains no loan, as an ordinary
+    /// assignment does after its evaluation: the value's static call effects, then the name's write.
+    ///
+    /// The value is never evaluated a second time. A second evaluation would record each of its operations again,
+    /// and an operation that holds a borrowed operand would be refused as having more than one dependency binding.
+    fn bind_evaluated_local(
+        &mut self,
+        assignment: &AssignmentStmt,
+        root: &CanonicalSymbolId,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, bool), Unavailable> {
+        let value = &assignment.value;
+        let incoming = if self.retains_lazy_value(value) {
+            incoming
+        } else {
+            self.static_call_effects(value.span, incoming)
+        };
+        let incoming =
+            self.write_value_name(root.clone(), assignment.binding, assignment.name_span, value, incoming)?;
+        Ok((incoming, true))
+    }
+
     /// Bind a closure capture, direct returned view or carried view to a fresh unannotated local. The boolean
     /// distinguishes a completed binding from an ordinary assignment while returning the source-flow frontier
     /// without cloning it.
@@ -395,14 +417,14 @@ impl Builder<'_> {
             && let Some(result) = self.retained_result(&assignment.value, incoming.clone(), false)?
         {
             if result.loans.is_empty() {
-                return Ok((result.incoming, false));
+                return self.bind_evaluated_local(assignment, root, result.incoming);
             }
             self.retain_dependent_local(assignment, root, result.loans, "retained result")?;
             return Ok((result.incoming, true));
         }
         if let Some(result) = self.retained_carrier(&assignment.value, incoming.clone(), false)? {
             if result.loans.is_empty() {
-                return Ok((result.incoming, false));
+                return self.bind_evaluated_local(assignment, root, result.incoming);
             }
             self.retain_dependent_local(assignment, root, result.loans, "lazy carrier")?;
             self.graph.dependent_values.insert(assignment.value.span);

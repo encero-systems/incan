@@ -3,9 +3,10 @@
 use super::args::fixed_elements;
 use super::control_flow::intersect_local_states;
 use super::free_vars::free_vars_in_generator_deferred_body;
+use super::input_locals::LocalInputAlias;
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanType, ast, bir, hir_span,
-    semantic_type_from_resolved,
+    AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, CollectionTypeId, HirSourceSpan, IncanType, ast, bir,
+    hir_span, semantic_type_from_resolved,
 };
 use crate::typechecker::ProtocolIterationInfo;
 
@@ -203,7 +204,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // Only the first source is evaluated at construction. The rest is deferred until polling, so range-layout
         // facts it creates belong to the generator frame rather than the enclosing straight-line body.
         let saved_materialized_range_locals = self.materialized_range_locals.clone();
-        let (captured_operands, capture_locals) =
+        let (captured_operands, capture_locals, captured_aliases) =
             self.lower_generator_captures(generator, generator_scope, hir_span_value);
         let generator_stmts = self.lower_generator_body(
             generator,
@@ -217,6 +218,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         );
         self.bindings = enclosing_bindings;
         self.identity_bindings = enclosing_identity_bindings;
+        self.input_aliases.extend(captured_aliases);
         self.materialized_range_locals = saved_materialized_range_locals;
 
         // `Generator::new` owns a boxed iterator in the legacy runtime, even when every captured source value is
@@ -247,15 +249,35 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         generator: &ast::GeneratorExpr,
         generator_scope: bir::ScopeId,
         span: HirSourceSpan,
-    ) -> (Vec<bir::Operand>, Vec<bir::LocalId>) {
+    ) -> (
+        Vec<bir::Operand>,
+        Vec<bir::LocalId>,
+        Vec<(CanonicalSymbolId, LocalInputAlias)>,
+    ) {
         let free_names = free_vars_in_generator_deferred_body(generator, self.type_info);
         let mut captured_operands = Vec::with_capacity(free_names.len());
         let mut capture_locals = Vec::with_capacity(free_names.len());
+        let mut captured_aliases = Vec::new();
         for name in &free_names {
             let Some(&outer_local) = self.bindings.get(name) else {
-                // Names without an enclosing frame local are not captures. The deferred body resolves them again
-                // from compiler-recorded identity: module storage becomes a canonical global place, while a proven
-                // identity Body IR cannot represent becomes an explicit unsupported operand.
+                // A checked loan of existing storage has no frame local of its own: the generator captures the
+                // storage it selects, and its deferred body reads that capture rather than the enclosing place.
+                for (identity, ty, fact) in self.generator_alias_captures(name) {
+                    let Some(alias) = self.input_aliases.remove(&identity) else {
+                        continue;
+                    };
+                    let place = self.alias_referent_place(&alias);
+                    captured_operands.push(bir::Operand::place(place, fact, false));
+                    let capture_local = self.declare_new_local(name.clone(), ty, generator_scope, span);
+                    self.locals[capture_local.index()].origin = bir::LocalOrigin::Captured;
+                    self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
+                    self.identity_bindings.insert(identity.clone(), capture_local);
+                    captured_aliases.push((identity, alias));
+                    capture_locals.push(capture_local);
+                }
+                // Other names without an enclosing frame local are not captures. The deferred body resolves them
+                // again from compiler-recorded identity: module storage becomes a canonical global place, while a
+                // proven identity Body IR cannot represent becomes an explicit unsupported operand.
                 continue;
             };
             let outer_ty = self.locals[outer_local.index()].ty.clone();
@@ -271,7 +293,31 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             capture_locals.push(capture_local);
         }
-        (captured_operands, capture_locals)
+        (captured_operands, capture_locals, captured_aliases)
+    }
+
+    /// The checked loans of existing storage a generator's free name may read, with the type and ownership fact its
+    /// capture holds: a copy of a trivially copied value, otherwise a shared borrow of the storage it selects.
+    fn generator_alias_captures(&self, name: &str) -> Vec<(CanonicalSymbolId, IncanType, bir::OwnershipFact)> {
+        let Some(proof) = self.input_body.as_ref().ok().and_then(|proof| proof.as_ref()) else {
+            return Vec::new();
+        };
+        let mut captures = self
+            .input_aliases
+            .iter()
+            .filter(|(identity, _)| identity.declaration_name == name)
+            .filter_map(|(identity, _)| {
+                let referent = self.checked_type(proof.local_value_type(identity)?);
+                let fact = if referent.abi_v0_facts().ownership.is_trivially_copy() {
+                    bir::OwnershipFact::Copy
+                } else {
+                    bir::OwnershipFact::Borrow
+                };
+                Some((identity.clone(), referent, fact))
+            })
+            .collect::<Vec<_>>();
+        captures.sort_by_key(|(identity, ..)| identity.declaration_span.start);
+        captures
     }
 
     /// Build only deferred polling statements, binding the first item before lowering the remaining clauses.
@@ -484,19 +530,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 let loop_scope = self.new_scope(Some(scope), span);
                 let item_local = self.declare_for_item_local(pattern, &item_ty, loop_scope, hir_span(pattern.span));
                 let bind_ty = item_ty.clone();
-                self.lower_general_iteration(
-                    iter,
-                    item_local,
-                    scope,
-                    loop_scope,
-                    span,
-                    out,
-                    move |builder, loop_scope, body_stmts| {
-                        builder.bind_for_pattern(pattern, &bind_ty, item_local, loop_scope, body_stmts);
-                        builder.lower_comprehension_clauses(tail, terminal, loop_scope, span, body_stmts);
-                        builder.insert_scope_drops(body_stmts, loop_scope);
-                    },
-                );
+                let body = move |builder: &mut Self, loop_scope, body_stmts: &mut Vec<bir::Statement>| {
+                    builder.bind_for_pattern(pattern, &bind_ty, item_local, loop_scope, body_stmts);
+                    builder.lower_comprehension_clauses(tail, terminal, loop_scope, span, body_stmts);
+                    builder.insert_scope_drops(body_stmts, loop_scope);
+                };
+                // A generator's later clause polls its source once per item it yields, so a range there is a range
+                // value the clause iterates, never a counting loop that would yield every item in one step.
+                if matches!(terminal, ComprehensionTerminal::GeneratorYield { .. }) {
+                    self.lower_nonrange_iteration(iter, item_local, scope, loop_scope, span, out, body);
+                } else {
+                    self.lower_general_iteration(iter, item_local, scope, loop_scope, span, out, body);
+                }
             }
         }
     }

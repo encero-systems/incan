@@ -1,0 +1,15 @@
+# behavior: A generator expression over a dictionary yields the dictionary's keys, each once.
+# expect-stdout:
+#   3
+#   6
+
+def main() -> None:
+    table = {1: "one", 2: "two", 3: "three"}
+    keys = (key for key in table)
+    mut count = 0
+    mut total = 0
+    for key in keys:
+        count += 1
+        total += key
+    println(count)
+    println(total)

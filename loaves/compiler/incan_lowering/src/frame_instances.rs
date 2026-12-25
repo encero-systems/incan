@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
-    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, SourceSpan, SpanFile,
-    StaticCell, UnitNominals, carrier_position,
+    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, ListLeaf, PlanType, SourceSpan,
+    SpanFile, StaticCell, UnitNominals, carrier_position, is_carrier_index, list_leaf_type, tuple_element_type,
 };
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DecoratedInitialization};
@@ -13,7 +14,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule, DecoratedInitialization}
 use crate::async_::evaluator_name;
 use crate::checked_values::location;
 use crate::classes::body_module_identity;
-use crate::decls::{library_enum_item, library_item};
+use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::decorator_caches::{BindingFrame, CachedBinding, DecoratorFrame, validate_binding_policy};
 use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
@@ -904,8 +905,7 @@ fn conflicting_external_signatures(retained: &ExternalFunction, external: &Exter
 
 /// Report whether a native main's result is a `Result` with a unit success, which Rust's entry point reports itself.
 ///
-/// The error side must be text or a type an SDK crate owns: legacy's entry point reports an error through its Debug,
-/// which both have.
+/// The error side must be reportable: Rust's entry point reports an error through its Debug.
 pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
     let PlanType::Enum(owner, _) = ty else {
         return false;
@@ -921,21 +921,64 @@ pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDecl
     if failure.len() != 1 || (!success.is_empty() && success.as_slice() != [PlanType::Unit]) {
         return false;
     }
-    entry_error(module, &failure[0])
+    entry_error(module, &failure[0], intrinsics)
 }
 
-/// Report whether an entry result's error is text or an SDK crate's model or enum.
-fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
+/// Whether an entry result's error has the Debug form its report prints. Text, scalars, an SDK crate's model or enum, a
+/// source model or enum that derives Debug, and the collections, tuples, Options, Results and unions of such errors do;
+/// a union's Debug prints the member it holds. A callable, a generator or a borrowed value has none.
+fn entry_error(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
+    let leaf = |leaf: &ListLeaf| entry_error(module, &list_leaf_type(leaf), intrinsics);
     match ty {
-        PlanType::String => true,
-        PlanType::Model(index, _) => module
-            .nominal_declarations
-            .get(table_position(*index))
-            .is_some_and(|declaration| !library_item(declaration).is_empty()),
+        PlanType::Int
+        | PlanType::Float
+        | PlanType::I8
+        | PlanType::I16
+        | PlanType::I32
+        | PlanType::I128
+        | PlanType::ISize
+        | PlanType::USize
+        | PlanType::U8
+        | PlanType::U16
+        | PlanType::U32
+        | PlanType::U64
+        | PlanType::U128
+        | PlanType::F32
+        | PlanType::F64
+        | PlanType::Bool
+        | PlanType::Unit
+        | PlanType::Decimal
+        | PlanType::String
+        | PlanType::ValidationError => true,
+        PlanType::Tuple(elements) => elements
+            .iter()
+            .all(|element| entry_error(module, &tuple_element_type(element), intrinsics)),
+        PlanType::List(element, _) | PlanType::Set(element) => leaf(element),
+        PlanType::Dict(key, value) => leaf(key) && leaf(value),
+        PlanType::Model(index, _) => {
+            module
+                .nominal_declarations
+                .get(table_position(*index))
+                .is_some_and(|declaration| {
+                    !library_item(declaration).is_empty() || has_derive(&declaration.derives, DeriveId::Debug)
+                })
+        }
+        PlanType::Enum(index, _) if is_carrier_index(*index) => intrinsics
+            .get(table_position(carrier_position(*index)))
+            .is_some_and(|declaration| {
+                declaration.variants.iter().all(|variant| {
+                    variant
+                        .fields
+                        .iter()
+                        .all(|field| entry_error(module, field, intrinsics))
+                })
+            }),
         PlanType::Enum(index, _) => module
             .enum_declarations
             .get(table_position(*index))
-            .is_some_and(|declaration| !library_enum_item(declaration).is_empty()),
+            .is_some_and(|declaration| {
+                !library_enum_item(declaration).is_empty() || has_derive(&declaration.derives, DeriveId::Debug)
+            }),
         _ => false,
     }
 }

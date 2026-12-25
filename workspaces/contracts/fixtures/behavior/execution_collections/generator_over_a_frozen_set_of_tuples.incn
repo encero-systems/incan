@@ -1,0 +1,17 @@
+# behavior: A generator expression over a frozen set of tuples yields each tuple, with its text fields read as str.
+# expect-stdout:
+#   3
+#   3
+
+const PAIRS: FrozenSet[tuple[str, int]] = {("a", 1), ("bb", 2)}
+
+
+def main() -> None:
+    pairs = (pair for pair in PAIRS)
+    mut numbers = 0
+    mut width = 0
+    for name, number in pairs:
+        numbers += number
+        width += len(name)
+    println(numbers)
+    println(width)
