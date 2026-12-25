@@ -1,0 +1,33 @@
+"""rustc's dependency evidence and source bindings read the same on every host."""
+
+from loaf.native_source_evidence import dependency_inputs, relative_source_binding
+
+
+pub def test_a_windows_dependency_rule_keeps_its_backslashes_and_ends_its_lines_in_crlf() -> Result[None, str]:
+    """
+    1. rustc escapes only a space, so `C:\\src\\x.rs` keeps every backslash and `my\\ crate` is one path with a space.
+    2. A rule written with CRLF line ends reads as the same rule, with its environment names.
+    """
+    text = "C:\\out\\x.d: C:\\src\\lib.rs C:\\my\\ crate\\x.rs\r\n\r\n# env-dep:HOME=C:\\Users\\a\r\n"
+    paths, variables = dependency_inputs(text)?
+    assert paths == ["C:\\src\\lib.rs", "C:\\my crate\\x.rs"], f"{paths}"
+    assert variables == ["HOME"], f"{variables}"
+    return Ok(None)
+
+
+pub def test_a_unix_dependency_rule_reads_as_before() -> Result[None, str]:
+    """An escaped space joins a path, a continued line joins the rule, and any other backslash is part of a name."""
+    text = "/out/x.d: /src/lib.rs /src/my\\ crate/x.rs \\\n /src/b\n# env-dep:A=1\n"
+    paths, variables = dependency_inputs(text)?
+    assert paths == ["/src/lib.rs", "/src/my crate/x.rs", "/src/b"], f"{paths}"
+    assert variables == ["A"], f"{variables}"
+    tail, _ = dependency_inputs("/out/x.d: /src/a\\b /src/c\\")?
+    assert tail == ["/src/a\\b", "/src/c\\"], f"{tail}"
+    return Ok(None)
+
+
+pub def test_a_source_binds_by_its_components_whatever_the_separator() -> Result[None, str]:
+    """`src/a/b.incn` and the Windows `src\\a\\b.incn` name the same source."""
+    assert relative_source_binding("src/a/b.incn") == "src::a::b.incn"
+    assert relative_source_binding("src\\a\\b.incn") == "src::a::b.incn"
+    return Ok(None)

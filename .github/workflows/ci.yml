@@ -21,6 +21,12 @@ concurrency:
 env:
   INCAN_NO_BANNER: 1
 
+# Every step is bash text. `bash -e {0}` is what macOS and Linux runners use when a step names no shell; on Windows it
+# selects Git Bash instead of PowerShell.
+defaults:
+  run:
+    shell: bash -e {0}
+
 jobs:
   hygiene:
     name: Checkout hygiene
@@ -70,3 +76,68 @@ jobs:
         run: incan run scripts/relink_start/check.incn -- scripts/check_seed_facets.incn
       - name: Lint the Rust facets with clippy
         run: make lint
+
+  # Windows runs once build-toolchain.comic pins a Windows seed: adding its `x86_64_pc_windows_msvc` line switches the
+  # job below on. Until then this gate skips it.
+  windows-pin:
+    name: Windows seed pin
+    runs-on: ubuntu-24.04
+    outputs:
+      pinned: ${{ steps.pin.outputs.pinned }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: build-toolchain.comic
+          sparse-checkout-cone-mode: false
+      - name: Look for the Windows line in the pin
+        id: pin
+        run: |
+          if grep -q -E '^    x86_64_pc_windows_msvc="' build-toolchain.comic; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pinned=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    name: Windows
+    needs: windows-pin
+    if: needs.windows-pin.outputs.pinned == 'true'
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      # A checkout with Git's default Windows settings: no link rights, `core.autocrlf`, no long paths.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check that the checkout matches the tree
+        run: |
+          # A path over the limit or a line ending Git rewrote shows here as a change.
+          git status --porcelain=v1 --untracked-files=no > "$RUNNER_TEMP/status.txt"
+          if [ -s "$RUNNER_TEMP/status.txt" ]; then
+            echo "::error::the Windows checkout differs from the tree"
+            cat "$RUNNER_TEMP/status.txt"
+            exit 1
+          fi
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+      - name: Test the npm and pip packages
+        run: node --test workspaces/release/tests/
+      - name: Test the editor extension
+        working-directory: workspaces/ide/vscode
+        run: |
+          npm ci
+          npm test
+      - name: Install the build toolchain
+        uses: ./.github/actions/install-build-toolchain
+        with:
+          target: x86_64-pc-windows-msvc
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check that no tracked file is a symbolic link
+        run: incan run scripts/relink_start/check.incn -- scripts/check_tracked_links.incn
+      - name: Check the launcher copies
+        run: incan run scripts/relink_start/check.incn -- scripts/check_launcher_copies.incn

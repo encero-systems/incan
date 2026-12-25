@@ -49,6 +49,7 @@ struct Stored {
 }
 
 impl Stored {
+    /// Pack `module`'s scopes and encode its namespace, keeping the scopes, the directory, the items and their count.
     fn of(module: &mut BodyIrModule) -> Result<Self, String> {
         let scopes = ExecutableScopeRecords::pack(SOURCE, module)?;
         let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)?;
@@ -60,11 +61,13 @@ impl Stored {
         })
     }
 
+    /// Open the stored scope with `digest`; refuses a digest that was not stored.
     fn scope(&self, digest: &str) -> Result<incan_semantics_core::body_ir::SharedIdentities, String> {
         let bytes = self.scopes.values.get(digest).ok_or("missing test scope")?;
         Ok(open_graph_executable_scope(bytes, SOURCE, digest)?)
     }
 
+    /// Restore the whole module of `namespace` from the stored directory, items and scopes.
     fn restore(&self, namespace: internal_models::NamespaceAtom) -> Result<BodyIrModule, String> {
         restore_graph_executable_namespace(
             namespace,

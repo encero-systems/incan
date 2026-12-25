@@ -1,0 +1,53 @@
+"""A retained directory is trusted by the check of its members on every reuse, not by its read-only bits."""
+
+from rust::std::env import temp_dir
+from rust::std::process import id
+from std.primitives.fs import Path
+from loaf.directory_retention import portable_tree_digest, remove_retained_tree, retain_directory
+
+
+model TreeLayout:
+    """The tree a generation copies and the identity its members must have."""
+
+    source: str
+    digest: str
+
+
+def copy_tree(stage: str, layout: Borrowed[TreeLayout]) -> Result[None, str]:
+    """Copy the one file of the source tree into the stage's member folder."""
+    member = Path(value=stage).join("member")
+    member.create_directory(false, false)?
+    return Path(value=layout.source).join("a.txt").copy_to(member.join("a.txt"))
+
+
+def verify_tree(generation: str, layout: Borrowed[TreeLayout]) -> Result[None, str]:
+    """Check the name and bytes of every member against the identity."""
+    if portable_tree_digest(Path(value=generation).join("member").value)? != layout.digest:
+        return Err(f"{generation}: retained tree differs from its content identity")
+    return Ok(None)
+
+
+pub def test_an_entry_added_to_a_sealed_generation_is_refused_on_reuse() -> Result[None, str]:
+    """
+    1. Retain a one-file tree; a second retain of the same identity reuses it.
+    2. Add a read-only file to its read-only folder, as Windows allows without lifting the folder's seal, and seal the
+       folder again: the next reuse refuses the generation.
+    """
+    scratch = Path(value=str(temp_dir().join(f"incan-retention-{id()}").display()))
+    source = scratch.join("source")
+    source.create_directory(true, false)?
+    source.join("a.txt").write_all(b"alpha")?
+    layout = TreeLayout(source=source.value, digest=portable_tree_digest(source.value)?)
+    cache = scratch.join("cache").value
+    generation = retain_directory[TreeLayout](cache, layout.digest, layout, copy_tree, verify_tree)?
+    again = retain_directory[TreeLayout](cache, layout.digest, layout, copy_tree, verify_tree)?
+    assert again == generation
+    member = Path(value=generation).join("member")
+    member.set_readonly(false)?
+    member.join("b.txt").write_all(b"added")?
+    member.join("b.txt").set_readonly(true)?
+    member.set_readonly(true)?
+    match retain_directory[TreeLayout](cache, layout.digest, layout, copy_tree, verify_tree):
+        Ok(_) => return Err("a generation with an added entry was reused")
+        Err(reason) => assert "differs from its content identity" in reason, reason
+    return remove_retained_tree(scratch.value)

@@ -64,6 +64,23 @@
         "icon": "$(tools)"
       }
     ],
+    "taskDefinitions": [
+      {
+        "type": "incan",
+        "required": ["command", "file"],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": ["run", "check"],
+            "description": "The incan subcommand: run or check."
+          },
+          "file": {
+            "type": "string",
+            "description": "The Incan file passed to the subcommand as one argument."
+          }
+        }
+      }
+    ],
     "menus": {
       "editor/context": [
         {
@@ -109,7 +126,7 @@
         "incan.compiler.path": {
           "type": "string",
           "default": "",
-          "description": "Literal path to the incan compiler binary. Leave empty to use workspace binary discovery, then PATH."
+          "description": "Literal path to the incan compiler binary. Leave empty to use the installed home (INCAN_HOME, or ~/.incan), then PATH."
         }
       }
     }

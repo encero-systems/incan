@@ -64,7 +64,10 @@ jobs:
           exit "$status"
       - name: Check whitespace
         run: git diff --check "$BASE...$HEAD" -- ':!:workspaces/contracts/fixtures/**'
-      - name: Check tracked path casing
+      - name: Check tracked path names
+        # Every tracked name must check out on Windows: no two paths that differ only by case, no device name such as
+        # `nul` or `com1` (with any extension), none of `<>:"/\|?*` or a control character, no final dot or space, and
+        # at most 200 characters, which leaves a 58-character checkout root under Windows' 259 without long paths.
         shell: bash
         env:
           LC_ALL: C.UTF-8
@@ -90,6 +93,7 @@ jobs:
             (
               declare -A seen=()
               status=0
+              device='^(con|prn|aux|nul|com[0-9]|lpt[0-9])([.].*)?$'
               while IFS= read -r -d '' path; do
                 folded=${path,,}
                 if [ -n "${seen[$folded]+present}" ]; then
@@ -98,6 +102,36 @@ jobs:
                 else
                   seen["$folded"]=$path
                 fi
+                name=${path##*/}
+                lowered=${name,,}
+                if [[ "$lowered" =~ $device ]]; then
+                  printf '::error::%q is a Windows device name\n' "$path"
+                  status=1
+                fi
+                if [[ "$name" == *[\<\>:\"\\\|?*]* || "$name" == *[[:cntrl:]]* ]]; then
+                  printf '::error::%q holds a character Windows refuses in a name\n' "$path"
+                  status=1
+                fi
+                if [[ "$name" == *. || "$name" == *" " ]]; then
+                  printf '::error::%q ends in a dot or a space, which Windows drops\n' "$path"
+                  status=1
+                fi
+                if [ "${#path}" -gt 200 ]; then
+                  printf '::error::%q has %d characters; keep a tracked path at 200 or fewer\n' "$path" "${#path}"
+                  status=1
+                fi
               done
               exit "$status"
             )
+      - name: Keep a program with a shebang executable
+        # Git on Windows does not see the executable bit, so a program added there is committed without it.
+        run: |
+          status=0
+          while IFS= read -r -d '' path; do
+            mode=$(git ls-tree "$HEAD" -- "$path" | cut -d ' ' -f 1)
+            if [ "$mode" = 100644 ] && [ "$(git cat-file blob "$HEAD:$path" | head -c 3)" = '#!/' ]; then
+              echo "::error file=$path::starts with #! but is not executable; git update-index --chmod=+x $path"
+              status=1
+            fi
+          done < <(git diff -z --name-only --no-renames --diff-filter=AMT "$BASE...$HEAD")
+          exit "$status"

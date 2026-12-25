@@ -18,7 +18,7 @@ from json_fields import required_items, required_text, string_value
 from git_store import GitStore
 from intake import ManifestReader, admission_lines, admitted_digest, library_source
 from local_admission import loaf_entries
-from loaf_sources import rust_source_tree, unit_source_files
+from loaf_sources import loaf_archive_entries, rust_source_tree, unit_source_files
 from clove_units import expanded
 from lock_format import LockLoaf, lock_path, read_lock
 from observation import load_ledger
@@ -291,6 +291,21 @@ pub def test_links_and_case_collisions_are_refused_by_name() -> Result[None, str
     match checked_paths([upper, lower]):
         Ok(_) => return Err("two names one file system folds together were accepted")
         Err(reason) => assert "src/a.incn" in reason and "case folds" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_selected_file_that_steps_out_of_the_loaf_is_refused_before_it_is_read() -> Result[None, str]:
+    """
+    A selected name whose text starts with the Loaf's directory but steps out of it with `..` names a file outside
+    the Loaf: it is refused as outside, before the archive opens it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("leaf")
+    leaf(root, "7")?
+    write(scratch.path().joinpath("outside.incn"), "secret\n")?
+    match loaf_archive_entries(root, [root.0 + "/../outside.incn"], b""):
+        Ok(_) => return Err("a file outside the Loaf was archived")
+        Err(reason) => assert "lies outside the Loaf" in reason, reason
     return Ok(None)
 
 
