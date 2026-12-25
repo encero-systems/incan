@@ -18,6 +18,8 @@ use std::sync::Mutex;
 use thin_vec::{ThinVec, thin_vec};
 
 const CELL_SECTION: &str = "incan_loc";
+/// The same section in a COFF object, whose section names hold at most 8 characters.
+const COFF_CELL_SECTION: &str = "incnloc";
 const WITNESS: &str = "INCLOC01";
 const HEADER_BYTES: u64 = 16;
 const CELL_BYTES: u64 = 24;
@@ -66,8 +68,50 @@ impl Drop for Scope {
 pub(super) fn supported(session: &Session) -> bool {
     session.opts.incremental.is_none()
         && session.target.pointer_width == 64
-        && matches!(session.target.os.desc_symbol().as_str(), "macos" | "linux")
+        && CellFormat::of(&session.target).is_some()
         && session.target.data_layout.starts_with('e')
+}
+
+/// The object format whose section the caller cells are written into, by the target the compiler describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellFormat {
+    MachO,
+    Elf,
+    Coff,
+}
+
+impl CellFormat {
+    /// macOS, Linux and Windows with the MSVC linker; other targets do not publish the section.
+    fn of(target: &rustc_target::spec::Target) -> Option<Self> {
+        if target.is_like_msvc {
+            return Some(Self::Coff);
+        }
+        match target.os.desc_symbol().as_str() {
+            "macos" => Some(Self::MachO),
+            "linux" => Some(Self::Elf),
+            _ => None,
+        }
+    }
+
+    /// The directive that opens the cell section, the prefix the format gives a C symbol, and the section the
+    /// bitcode goes into. A COFF section name holds at most 8 characters, so Windows names it `.incnloc`; it takes no
+    /// symbol prefix on 64-bit targets, and the compiler that writes a Windows object places its bitcode itself, so
+    /// it has no bitcode section here.
+    fn section(self) -> (String, &'static str, &'static str) {
+        match self {
+            Self::MachO => (
+                format!(".section __DATA,__{CELL_SECTION},regular"),
+                "_",
+                "\n.section __LLVM,__bitcode,regular,debug\n",
+            ),
+            Self::Elf => (
+                format!(".section .{CELL_SECTION},\"aw\",@progbits"),
+                "",
+                "\n.section .llvmbc,\"e\",@progbits\n",
+            ),
+            Self::Coff => (format!(".section .{COFF_CELL_SECTION},\"dw\""), "", ""),
+        }
+    }
 }
 
 /// Add an opaque foreign allocation before name resolution. LLVM sees its address, never its initial contents.
@@ -283,9 +327,9 @@ impl Locations {
     /// Put the live cells first and a bounded file selection for every cell after them. Each file is stored once.
     fn assembly(&self, session: &Session) -> Result<(String, &'static str), String> {
         let mut size = witness_base_bytes(self.sites.len())?;
-        let darwin = session.target.is_like_darwin;
+        let format = CellFormat::of(&session.target).ok_or("caller locations are not published for this target")?;
         let mut output = String::new();
-        let (prefix, bitcode) = if darwin {
+        if format == CellFormat::MachO {
             let min = session.apple_deployment_target();
             writeln!(
                 output,
@@ -293,12 +337,9 @@ impl Locations {
                 min.major, min.minor, min.patch
             )
             .map_err(fmt_error)?;
-            writeln!(output, ".section __DATA,__{CELL_SECTION},regular").map_err(fmt_error)?;
-            ("_", "\n.section __LLVM,__bitcode,regular,debug\n")
-        } else {
-            writeln!(output, ".section .{CELL_SECTION},\"aw\",@progbits").map_err(fmt_error)?;
-            ("", "\n.section .llvmbc,\"e\",@progbits\n")
-        };
+        }
+        let (section, prefix, bitcode) = format.section();
+        writeln!(output, "{section}").map_err(fmt_error)?;
         let base = format!("{prefix}{}", self.symbol);
         let labels = format!("L{}", self.symbol);
         writeln!(output, ".p2align 3\n.globl {base}\n{base}:\n.ascii \"{WITNESS}\"").map_err(fmt_error)?;
@@ -365,7 +406,32 @@ fn fmt_error(error: std::fmt::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BYTES, add_witness_filename, witness_base_bytes};
+    use super::{CellFormat, MAX_BYTES, add_witness_filename, witness_base_bytes};
+    use rustc_target::spec::{Target, TargetTuple};
+
+    /// Each published target gets its own section line; Windows gets an 8-character COFF name, no symbol prefix and
+    /// no bitcode section, and the existing Mach-O and ELF lines stay as they were.
+    #[test]
+    fn caller_cells_take_the_section_of_their_object_format() {
+        let format = |triple| CellFormat::of(&Target::expect_builtin(&TargetTuple::from_tuple(triple)));
+        assert_eq!(format("x86_64-pc-windows-msvc"), Some(CellFormat::Coff));
+        assert_eq!(format("aarch64-pc-windows-msvc"), Some(CellFormat::Coff));
+        assert_eq!(format("aarch64-apple-darwin"), Some(CellFormat::MachO));
+        assert_eq!(format("x86_64-unknown-linux-gnu"), Some(CellFormat::Elf));
+        assert_eq!(format("x86_64-unknown-freebsd"), None);
+        let (section, prefix, bitcode) = CellFormat::Coff.section();
+        assert_eq!(
+            (section.as_str(), prefix, bitcode),
+            (".section .incnloc,\"dw\"", "", "")
+        );
+        assert!(".incnloc".len() <= 8);
+        let (section, prefix, bitcode) = CellFormat::Elf.section();
+        assert_eq!(section, ".section .incan_loc,\"aw\",@progbits");
+        assert_eq!((prefix, bitcode), ("", "\n.section .llvmbc,\"e\",@progbits\n"));
+        let (section, prefix, bitcode) = CellFormat::MachO.section();
+        assert_eq!(section, ".section __DATA,__incan_loc,regular");
+        assert_eq!((prefix, bitcode), ("_", "\n.section __LLVM,__bitcode,regular,debug\n"));
+    }
 
     /// The table and one shared name may fill the extent, and neither component may overflow it.
     #[test]

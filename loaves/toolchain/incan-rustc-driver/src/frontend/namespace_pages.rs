@@ -565,8 +565,7 @@ impl NamespacePages {
         let Some(layouts) = &self.layouts else {
             return Ok(());
         };
-        let project = project
-            .canonicalize()
+        let project = incan_loaf_names::physical(project)
             .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
         let mut checked = self
             .checked
@@ -581,11 +580,10 @@ impl NamespacePages {
             .iter_mut()
             .zip(&program.files[program.own..])
         {
-            let Ok(source) = Path::new(path).strip_prefix(&project) else {
+            let Some(source) = crate::frontend::source_keys::source_key(&project, Path::new(path)) else {
                 continue;
             };
-            let source = source.to_string_lossy();
-            if let Some(current) = checked.get_mut(source.as_ref())
+            if let Some(current) = checked.get_mut(source.as_str())
                 && let Some(preparation) = current.preparation.take()
             {
                 let frames = match recorded.authored_frame_meanings(ir.module_id.path()) {
@@ -638,8 +636,7 @@ impl NamespacePages {
             }
             return Ok(Arc::default());
         };
-        let project = project
-            .canonicalize()
+        let project = incan_loaf_names::physical(project)
             .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
         let mut checked = self
             .checked
@@ -649,11 +646,10 @@ impl NamespacePages {
         let admitted = program.cacheable_bodies.iter().map(|(owner, _)| owner).collect();
         let origins = program.files[program.own..].iter().zip(&program.sources[program.own..]);
         for (ir, (path, text)) in program.modules[program.own..].iter_mut().zip(origins) {
-            let Ok(source) = Path::new(path).strip_prefix(&project) else {
+            let Some(source) = crate::frontend::source_keys::source_key(&project, Path::new(path)) else {
                 continue;
             };
-            let source = source.to_string_lossy();
-            if let Some(current) = checked.get_mut(source.as_ref())
+            if let Some(current) = checked.get_mut(source.as_str())
                 && let Some(preparation) = current.preparation.take()
             {
                 let frames = incan_lowering::namespace_plan_frames(ir, text, &admitted);
@@ -672,7 +668,7 @@ impl NamespacePages {
             if let Some(namespace) = reference_for(&self.references, &source)
                 && (deferred.is_some()
                     || checked
-                        .get(source.as_ref())
+                        .get(source.as_str())
                         .is_some_and(|current| current.digest.matches(namespace)))
                 && let Some(planning) = layouts.select(&source, namespace)?
             {

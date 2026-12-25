@@ -107,7 +107,7 @@ impl MacroHandoff<'_> {
         let parent = path.parent().ok_or("native handoff receipt has no parent directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&mut staged, &receipt)?;
-        staged.persist(path)?;
+        crate::adapter::publish_staged(staged, &path)?;
         Ok(())
     }
 }
@@ -258,10 +258,16 @@ pub(crate) fn apply_worker_link_options(args: &mut Vec<String>, options: &[Strin
     args.extend_from_slice(options);
 }
 
-/// Admit the owner-staged carriers and remap native linking to this governed exchange.
+/// Admit the owner-staged carriers and remap native linking to this governed exchange. The published store is placed
+/// below the exchange's `cache/objects` at its mirror place (`incan_platform_clock::mirror_relative`), the place Oven's
+/// `link_object_mirror` gives it, so a drive path has a place there as a Unix path does; a store that has none is the
+/// link's error. Where `target` links through the stable linker, the link is sent through it with the admitted objects
+/// and the first selected link tool as its native linker (the C driver on Linux, `link.exe` or `rust-lld` on Windows);
+/// Darwin's linker arguments come from the ordinary native linkage, so only the admitted objects are added here.
 pub(crate) fn place_governed_link(
     inputs: &Path,
     outputs: &Path,
+    target: &str,
     shared_store: &mut Option<PathBuf>,
     installed: &mut crate::native_shared::InstalledNative,
     rustc_args: &mut Vec<String>,
@@ -271,36 +277,42 @@ pub(crate) fn place_governed_link(
     };
     let admitted = serde_json::from_reader(File::open(inputs.join("native-carriers.json"))?)?;
     installed.store = None;
-    let prefix = outputs.join("cache/objects");
-    let destination = published.strip_prefix("/")?;
-    *shared_store = Some(prefix.join(destination));
-    rustc_args.push(format!(
+    let placed = outputs
+        .join("cache/objects")
+        .join(incan_platform_clock::mirror_relative(&published)?);
+    *shared_store = Some(placed.clone());
+    rustc_args.extend(governed_link_arguments(
+        target,
+        &inputs.join("objects"),
+        &placed,
+        installed.tools.first().map(PathBuf::as_path),
+    )?);
+    Ok(Some(admitted))
+}
+
+/// The rustc arguments of a governed link for `target`: the admitted objects wherever the stable linker runs, and on
+/// Linux and Windows the stable linker itself with `native` after it and `store` as its store. A target without a
+/// development link gets none.
+fn governed_link_arguments(
+    target: &str,
+    objects: &Path,
+    store: &Path,
+    native: Option<&Path>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use crate::adapter::development_link::LinkRoute;
+    let Some(route) = LinkRoute::of(target) else {
+        return Ok(Vec::new());
+    };
+    let mut arguments = vec![format!(
         "-Clink-arg={}{}",
         crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
-        inputs.join("objects").display(),
-    ));
-    if cfg!(target_os = "linux") {
+        objects.display(),
+    )];
+    if route != LinkRoute::Darwin {
         let linker = crate::adapter::development_linker()?;
-        let cc = installed
-            .tools
-            .first()
-            .ok_or("governed development link has no selected C driver")?;
-        rustc_args.extend([
-            format!("-Clinker={}", linker.display()),
-            "-Clinker-flavor=gcc".into(),
-            format!(
-                "-Clink-arg={}{}",
-                crate::adapter::stable_link::NATIVE_LINKER_ARGUMENT,
-                cc.display()
-            ),
-            format!(
-                "-Clink-arg={}{}",
-                crate::adapter::stable_link::STORE_ARGUMENT,
-                prefix.join(destination).display(),
-            ),
-        ]);
+        arguments.extend(route.arguments(&linker, native, store)?);
     }
-    Ok(Some(admitted))
+    Ok(arguments)
 }
 
 #[cfg(test)]

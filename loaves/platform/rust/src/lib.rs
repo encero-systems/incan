@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
+pub use mirror_path::mirror_relative;
 #[cfg(unix)]
 pub use process_boundary::{
     CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
@@ -38,6 +39,7 @@ pub use compiler_containment::{
 
 mod compiler_containment;
 mod filesystem_volume;
+mod mirror_path;
 #[cfg(unix)]
 mod process_boundary;
 mod stamp_clock;

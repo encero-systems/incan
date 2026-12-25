@@ -689,7 +689,7 @@ fn a_contained_program_keeps_its_native_state_only_in_its_granted_directory() ->
 fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error::Error>> {
     let units = tempfile::tempdir()?;
     let compile = |finish: Option<&str>| -> Result<bool, Box<dyn std::error::Error>> {
-        let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+        let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
         let session = held.incremental_session(units.path(), "oven.abc", &[])?;
         let finished = session.join("oven-crate/s-one-svh");
         let kept = finished.join("unit.o").is_file();
@@ -746,7 +746,7 @@ fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error
 #[test]
 fn a_private_output_publishes_its_executable_and_keeps_no_stored_objects() -> Result<(), Box<dyn std::error::Error>> {
     let (units, staging) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let mut arguments = vec!["-o".to_owned(), String::new()];
     held.redirect(&mut arguments);
     let executable = Path::new(&arguments[1]).to_path_buf();
@@ -774,7 +774,7 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     let legacy = units.path().join(".oven.abc.0000000000000000.rustc-incremental");
     let working = legacy.join("crate/session-working");
     std::fs::create_dir_all(&working)?;
-    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven")?;
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let first = held.incremental_session(units.path(), "oven.abc", &linked)?;
     assert!(first.is_dir());
     assert!(legacy.is_dir(), "the legacy session was still working");

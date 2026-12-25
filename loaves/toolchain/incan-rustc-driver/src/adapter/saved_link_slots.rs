@@ -93,7 +93,7 @@ impl SavedSlots {
         let bytes = encode_rows(&description(), vec![row], MAX_BYTES)?;
         let mut pending = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
         pending.write_all(&bytes).map_err(|error| error.to_string())?;
-        pending.persist(root.join(LOCATOR)).map_err(|error| error.to_string())?;
+        crate::adapter::publish_staged(pending, &root.join(LOCATOR)).map_err(|error| error.to_string())?;
         Ok(())
     }
 }

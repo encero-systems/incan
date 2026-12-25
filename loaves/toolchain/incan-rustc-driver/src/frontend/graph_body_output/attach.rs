@@ -55,10 +55,10 @@ impl GraphBodyOutput {
             }
         }
         for (module, lowered) in modules.iter().zip(body_ir) {
-            let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
+            let Some(module_path) = crate::frontend::source_keys::source_key(&self.project_root, &module.file_path)
+            else {
                 continue;
             };
-            let module_path = module_path.to_string_lossy().into_owned();
             if let Some(sources) = &mut self.project_source_modules {
                 let identity = super::dependency_module(&module.path_segments, true);
                 if sources.insert(identity.clone(), module_path.clone()).is_some() {

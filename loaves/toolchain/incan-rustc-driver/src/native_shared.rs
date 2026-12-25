@@ -78,6 +78,9 @@ pub(crate) fn libraries(
     installed: &InstalledNative,
 ) -> Result<Vec<(String, PathBuf)>, DriverError> {
     // ---- Carrier store, selected SDK and dependency-compatible root order ----
+    if !crate::adapter::development_link::shares_carriers(&identity.target) {
+        return Ok(Vec::new());
+    }
     let carriers = installed.store.as_deref().unwrap_or(store);
     if !store.is_absolute() || !carriers.is_absolute() {
         return Err(refusal("the shared native store must be absolute"));
@@ -273,7 +276,7 @@ fn prepared(
     lock.lock().map_err(io_error)?;
 
     // ---- Completed native evidence ----
-    if let Some(library) = cached(&index, &recipe, home) {
+    if let Some(library) = cached(&index, &recipe, home, &identity.target) {
         return Ok(library);
     }
 
@@ -345,13 +348,10 @@ fn recipe(
         tools.push(content_identity(store, &input)?);
         inputs.push(input);
     }
-    let environment = [
-        "MACOSX_DEPLOYMENT_TARGET",
-        "DEVELOPER_DIR",
-        "LIBRARY_PATH",
-        "TOOLCHAINS",
-    ]
-    .map(|name| (name, std::env::var_os(name)));
+    let environment = link_environment(&identity.target)
+        .iter()
+        .map(|&name| (name, std::env::var_os(name)))
+        .collect::<Vec<_>>();
     let description = format!(
         "incan.native-shared/5\n{root}\n{}\n{}\n{}\n{}\n{environment:?}\n{content:?}\n{tools:?}\n{system:?}\n{system_content:?}",
         identity.sysroot.display(),
@@ -370,6 +370,31 @@ fn recipe(
     })
 }
 
+/// The environment a carrier's link reads where nothing else in its recipe names it: on Apple and Linux targets the
+/// deployment target, the developer folder, the library search path and the selected toolchain; on Windows the
+/// library and reference search paths and the selected Visual C++ tools and Windows SDK, which `link.exe` and rustc's
+/// own search for them read.
+fn link_environment(target: &str) -> &'static [&'static str] {
+    if target.ends_with("-windows-msvc") {
+        &[
+            "LIB",
+            "LIBPATH",
+            "VCINSTALLDIR",
+            "VCToolsInstallDir",
+            "VCToolsVersion",
+            "WindowsSdkDir",
+            "WindowsSDKVersion",
+        ]
+    } else {
+        &[
+            "MACOSX_DEPLOYMENT_TARGET",
+            "DEVELOPER_DIR",
+            "LIBRARY_PATH",
+            "TOOLCHAINS",
+        ]
+    }
+}
+
 /// The programs a carrier's link runs, as that link selects them, so the caller's raw search path is not itself an
 /// input. On Darwin they are the development linker beside this driver, which rustc runs by path, and the `ld` the
 /// stable linker selects for the SDK. Elsewhere rustc runs the search path's `cc`, which Oven names as an invocation
@@ -386,15 +411,16 @@ fn link_tools(sdk: &str, target: &str, installed: &InstalledNative) -> Result<Ve
 }
 
 /// Reuse only a completed carrier and transitive native inputs whose complete filesystem generations still match.
-fn cached(index: &Path, recipe: &Recipe, home: Option<&Path>) -> Option<Library> {
+fn cached(index: &Path, recipe: &Recipe, home: Option<&Path>, target: &str) -> Option<Library> {
     let (path, stamp, inputs): Record = serde_json::from_slice(&fs::read(index).ok()?).ok()?;
     let path = located(&path, home);
     let inputs = inputs
         .iter()
         .map(|(input, generation)| (located(input, home), generation.clone()))
         .collect::<Inputs>();
-    let expected = format!("libincan_debug_shared_{}", &recipe.key[..16]);
-    if path.file_stem()?.to_str()? != expected || path.parent()?.parent()? != index.parent()? {
+    if path.file_name()?.to_str()? != carrier_file_name(&recipe.key, target)
+        || path.parent()?.parent()? != index.parent()?
+    {
         return None;
     }
     if !recipe.inputs.iter().all(|input| inputs.contains(input)) {
@@ -576,16 +602,42 @@ fn compile_carrier(
     Ok(callbacks.inputs)
 }
 
-/// Derive rustc's crate and file names from the exact selected recipe.
+/// Derive rustc's crate and file names from the exact selected recipe, for the target of `identity`.
 fn carrier_name(recipe: &Recipe, identity: &DriverIdentity) -> (String, String) {
-    let name = format!("incan_debug_shared_{}", &recipe.key[..16]);
-    let extension = if identity.target.ends_with("-apple-darwin") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let filename = format!("lib{name}.{extension}");
-    (name, filename)
+    (
+        carrier_crate_name(&recipe.key),
+        carrier_file_name(&recipe.key, &identity.target),
+    )
+}
+
+/// The crate name of the carrier of recipe `key`.
+fn carrier_crate_name(key: &str) -> String {
+    format!("incan_debug_shared_{}", &key[..16])
+}
+
+/// The file name of the carrier of recipe `key` for `target`, with the prefix and suffix the target gives a shared
+/// library: `libX.dylib` on Apple targets, `libX.so` on Linux, `X.dll` on Windows.
+fn carrier_file_name(key: &str, target: &str) -> String {
+    let target = rustc_target::spec::Target::expect_builtin(&rustc_target::spec::TargetTuple::from_tuple(target));
+    format!(
+        "{}{}{}",
+        target.options.dll_prefix,
+        carrier_crate_name(key),
+        target.options.dll_suffix
+    )
+}
+
+/// The files the linker writes beside a carrier for a target whose consumers link through them: on Windows the
+/// import library (`X.dll.lib`) and the debug file (`X.pdb`). They are published with the carrier.
+fn carrier_companions(carrier: &Path) -> Vec<PathBuf> {
+    let mut companions = Vec::new();
+    if let Some(name) = carrier.file_name().and_then(|name| name.to_str())
+        && name.ends_with(".dll")
+    {
+        companions.push(carrier.with_file_name(format!("{name}.lib")));
+        companions.push(carrier.with_extension("pdb"));
+    }
+    companions
 }
 
 /// Publish by the completed library's content digest, then atomically install its generation-guarded index.
@@ -601,11 +653,20 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
     let path = directory.join(name);
     if path.exists() {
         if crate::adapter::stable_link::file_digest(&path).map_err(io_error)? != digest {
-            // A content-addressed cache entry is regenerable: atomically repair exactly these verified bytes.
-            fs::rename(&library.path, &path).map_err(io_error)?;
+            // A content-addressed cache entry is regenerable: atomically repair exactly these verified bytes. A
+            // Windows carrier may be loaded by a running program, so it is replaced aside.
+            crate::adapter::replace_program(&library.path, &path).map_err(io_error)?;
         }
     } else {
         fs::rename(&library.path, &path).map_err(io_error)?;
+    }
+    // The files consumers link through and debug with go beside the carrier, wherever it was placed from.
+    for companion in carrier_companions(&library.path) {
+        if companion.is_file()
+            && let Some(name) = companion.file_name()
+        {
+            crate::adapter::replace_program(&companion, &directory.join(name)).map_err(io_error)?;
+        }
     }
 
     // ---- Completed recipe witness ----
@@ -700,7 +761,48 @@ mod carrier_tests;
 
 #[cfg(test)]
 mod relocation_tests {
-    use super::{Library, Recipe, cached, fs, observed, publish};
+    use super::{
+        Library, Recipe, cached, carrier_companions, carrier_file_name, fs, link_environment, observed, publish,
+    };
+
+    /// A carrier is named as its target names a shared library, Windows carriers publish their import library and
+    /// debug file with them, and a Windows carrier's key names the Windows tool selection, not the Apple variables.
+    #[test]
+    fn a_carrier_takes_its_targets_names_and_environment() {
+        let key = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            carrier_file_name(&key, "aarch64-apple-darwin"),
+            "libincan_debug_shared_0123456789abcdef.dylib"
+        );
+        assert_eq!(
+            carrier_file_name(&key, "x86_64-unknown-linux-gnu"),
+            "libincan_debug_shared_0123456789abcdef.so"
+        );
+        assert_eq!(
+            carrier_file_name(&key, "x86_64-pc-windows-msvc"),
+            "incan_debug_shared_0123456789abcdef.dll"
+        );
+        let carrier = std::path::Path::new("staged").join("incan_debug_shared_0123456789abcdef.dll");
+        assert_eq!(
+            carrier_companions(&carrier),
+            [
+                std::path::Path::new("staged").join("incan_debug_shared_0123456789abcdef.dll.lib"),
+                std::path::Path::new("staged").join("incan_debug_shared_0123456789abcdef.pdb"),
+            ]
+        );
+        assert!(carrier_companions(std::path::Path::new("libx.so")).is_empty());
+        assert!(link_environment("x86_64-pc-windows-msvc").contains(&"LIB"));
+        assert!(!link_environment("x86_64-pc-windows-msvc").contains(&"LIBRARY_PATH"));
+        assert_eq!(
+            link_environment("aarch64-apple-darwin"),
+            [
+                "MACOSX_DEPLOYMENT_TARGET",
+                "DEVELOPER_DIR",
+                "LIBRARY_PATH",
+                "TOOLCHAINS"
+            ]
+        );
+    }
 
     /// A carrier published in one home is read, not derived again, after that home moves to another path.
     #[test]
@@ -734,8 +836,13 @@ mod relocation_tests {
             linker: None,
         };
         let store = moved.join("cache/native-shared");
-        let read = cached(&store.join(format!("{}.json", recipe.key)), &recipe, Some(&moved))
-            .ok_or("carrier derived again")?;
+        let read = cached(
+            &store.join(format!("{}.json", recipe.key)),
+            &recipe,
+            Some(&moved),
+            "aarch64-apple-darwin",
+        )
+        .ok_or("carrier derived again")?;
         assert!(read.path.starts_with(&store) && read.path.ends_with(&name));
         Ok(())
     }

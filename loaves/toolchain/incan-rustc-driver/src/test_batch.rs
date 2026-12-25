@@ -39,19 +39,16 @@ impl SessionFixture {
     /// The key the runner groups test modules by: the conftest's path below the project root, as a stored unit's
     /// report is reused wherever the project lies, and the fixture's name.
     pub(crate) fn key(&self, project_root: &Path) -> String {
-        format!(
-            "{}::{}",
-            project_path(&self.conftest, project_root).display(),
-            self.name
-        )
+        let root = incan_loaf_names::physical(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let path = crate::frontend::source_keys::source_key(&root, &self.conftest)
+            .unwrap_or_else(|| incan_loaf_names::portable(&self.conftest));
+        format!("{path}::{}", self.name)
     }
 }
 
 /// A path below the project root, or the path itself outside it.
 pub(crate) fn project_path<'a>(path: &'a Path, project_root: &Path) -> &'a Path {
-    let root = project_root
-        .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf());
+    let root = incan_loaf_names::physical(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     match path.strip_prefix(&root) {
         Ok(below) => below,
         Err(_) => path,

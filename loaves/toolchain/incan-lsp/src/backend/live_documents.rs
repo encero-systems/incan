@@ -18,12 +18,13 @@ pub(super) struct LiveBuffer {
 }
 
 impl LiveBuffer {
-    /// Resolve the file identity once per open lifetime on the blocking overlay thread.
+    /// Resolve the file identity once per open lifetime on the blocking overlay thread, in its physical spelling: on
+    /// Windows without the verbatim prefix, so Oven is sent the form its own answers use.
     pub(super) fn path(&self) -> Option<&Path> {
         let path = self.path.as_ref()?;
         Some(
             path.canonical
-                .get_or_init(|| path.nominal.canonicalize().unwrap_or_else(|_| path.nominal.clone())),
+                .get_or_init(|| incan_loaf_names::physical(&path.nominal).unwrap_or_else(|_| path.nominal.clone())),
         )
     }
 }
