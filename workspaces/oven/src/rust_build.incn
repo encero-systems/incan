@@ -42,7 +42,7 @@ from toolchain_types import InstalledRuntime
 from unit_freshness import Key, cache_identities, compiler_fingerprint, fingerprint, sdk_content_identity
 from unit_publication import import_payload
 from rust_freshness import extern_paths
-from rust_manifest import RustFacet
+from rust_manifest import RustFacet, rust_facet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
 from rust_registry import registry_selection
 from pub::incan_platform.error_text import io_result
@@ -223,6 +223,29 @@ pub def native_artifacts(externs: list[NativeCrate]) -> Dict[str, list[str]]:
             artifacts[native.name] = []
         artifacts[native.name].append(native.path)
     return artifacts
+
+
+pub def support_producers(
+    facets: list[LocalFacet],
+    toolchain: Toolchain,
+    reader: ManifestReader = ManifestReader(),
+) -> Result[Dict[str, Path], str]:
+    """
+    The directory of the installed support artifact of each facet with registry edges that the support generation
+    built, by facet key.
+    """
+    artifacts = native_artifacts(toolchain.externs)
+    mut producers: Dict[str, Path] = {}
+    for facet in facets:
+        if len(facet.registry) == 0:
+            continue
+        declared = rust_facet(facet.project, false, reader)?
+        if declared.kind in ["", "incan"] or declared.crate_name not in artifacts:
+            continue
+        if len(artifacts[declared.crate_name]) != 1:
+            return Err(f"native support generation has no unique {declared.crate_name} artifact")
+        producers[facet.key()] = Path(artifacts[declared.crate_name][0]).parent()
+    return Ok(producers)
 
 
 pub def native_compiler_fingerprint(rustc: str) -> Result[str, str]:

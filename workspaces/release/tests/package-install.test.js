@@ -8,8 +8,12 @@ const path = require("node:path");
 const test = require("node:test");
 
 const releaseRoot = path.resolve(__dirname, "..");
-const version = "0.6.0-dev.17";
-const target = process.platform === "darwin" ? "aarch64-apple-darwin" : "x86_64-unknown-linux-gnu";
+// The checked-in package version, which the release stamps from the line's version.
+const version = require(path.join(releaseRoot, "npm", "package.json")).version;
+// The hosts the bash installer serves; Windows installs with install.ps1, which these tests do not run.
+const shellTargets = { darwin: "aarch64-apple-darwin", linux: "x86_64-unknown-linux-gnu" };
+const target = shellTargets[process.platform];
+const shellTest = target ? test : test.skip;
 const signer = `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/v${version}`;
 const template = fs.readFileSync(process.env.TEST_INSTALLER || path.join(releaseRoot, "install-incan.sh"), "utf8");
 
@@ -24,7 +28,7 @@ function fixture(t) {
   const installs = path.join(root, "native-installs");
   const env = {
     ...process.env,
-    PATH: `${bin}:${process.env.PATH}`,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     TMPDIR: root,
     INCAN_TOOLCHAIN_MANIFEST: manifestPath,
     INCAN_INSTALL_TOOLCHAIN_DIR: "",
@@ -85,7 +89,7 @@ function succeeded(result) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-test("the shell verifies a local override and hands the archive and sidecar to the native installer", (t) => {
+shellTest("the shell verifies a local override and hands the archive and sidecar to the native installer", (t) => {
   const site = fixture(t);
   const override = path.join(site.root, "offline archive");
   fs.copyFileSync(path.join(site.root, site.manifest.archive.file), override);
@@ -106,9 +110,9 @@ test("the shell verifies a local override and hands the archive and sidecar to t
   assert.equal(fs.readFileSync(site.installs, "utf8"), "install\ninstall\n");
 });
 
-test("manifest and asset failures refuse before bootstrap", (t) => {
+shellTest("manifest and asset failures refuse before bootstrap", (t) => {
   const site = fixture(t);
-  site.file("manifest.json", JSON.stringify({ ...site.manifest, release: "v0.6.0-dev.17" }));
+  site.file("manifest.json", JSON.stringify({ ...site.manifest, release: `v${version}` }));
   assert.match(site.shell([]).stderr, /checksum mismatch for .*manifest\.json/);
   site.file("manifest.json", JSON.stringify(site.manifest));
   site.file(site.manifest.archive.file, "unexpected archive");
@@ -121,7 +125,7 @@ test("manifest and asset failures refuse before bootstrap", (t) => {
   assert.equal(fs.existsSync(site.installs), false);
 });
 
-test("dry run checks the pinned manifest without fetching payloads or creating a home", (t) => {
+shellTest("dry run checks the pinned manifest without fetching payloads or creating a home", (t) => {
   const site = fixture(t);
   fs.unlinkSync(path.join(site.root, site.manifest.archive.file));
   const url = `https://github.com/encero-systems/incan/releases/download/v${version}/package-${target}.json`;
@@ -140,7 +144,7 @@ cp "$TEST_MANIFEST" "$3"
   assert.equal(fs.existsSync(site.home), false);
 });
 
-test("command collisions refuse before provisioning and failed link publication rolls back", (t) => {
+shellTest("command collisions refuse before provisioning and failed link publication rolls back", (t) => {
   const site = fixture(t);
   fs.mkdirSync(site.links);
   const oldIncan = path.join(site.links, "incan");
@@ -167,7 +171,7 @@ exec /bin/ln "$@"
   assert.equal(fs.readlinkSync(oldLsp), path.join(site.home, "bin", "incan-lsp"));
 });
 
-test("npm and pip use the same first-run refusal, then reuse the native command", (t) => {
+shellTest("npm and pip use the same first-run refusal, then reuse the native command", (t) => {
   for (const ecosystem of ["npm", "pip"]) {
     const site = fixture(t);
     site.file("toolchain-version.txt", version + "\n");
@@ -204,4 +208,31 @@ test("npm and pip use the same first-run refusal, then reuse the native command"
     assert.equal(cached.stdout, `incan[${site.home}] --version\n`);
     assert.equal(fs.readFileSync(site.installs, "utf8"), "install\ninstall\n");
   }
+});
+
+test("on Windows the npm and pip commands refuse by name before they start bash", (t) => {
+  const root = fs.mkdtempSync(path.join(__dirname, "fixture-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const marker = path.join(root, "bash-started");
+  const tools = path.join(root, "fixture-tools");
+  fs.mkdirSync(tools);
+  fs.writeFileSync(path.join(tools, "bash"), `#!/bin/sh\ntouch "${marker}"\n`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${tools}${path.delimiter}${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" };
+  const asWindows = "Object.defineProperty(process, 'platform', { value: 'win32' });";
+  const command = "powershell -NoProfile -ExecutionPolicy Bypass -File install\\.ps1";
+  const refusal = new RegExp(`^install-incan: .*on Windows, run the release's installer with ${command},`);
+  for (const name of ["incan", "incan-lsp", "install-incan"]) {
+    const program = path.join(releaseRoot, "npm", "bin", `${name}.js`);
+    const code = `${asWindows} require(${JSON.stringify(program)});`;
+    const npm = spawnSync(process.execPath, ["-e", code, "--", "check"], { env, encoding: "utf8" });
+    assert.equal(npm.status, 1, npm.stderr);
+    assert.match(npm.stderr, refusal);
+  }
+  const pip = spawnSync("python3", ["-c", "import os; os.name = 'nt'; from incan_toolchain import cli; cli.incan()"], {
+    env: { ...env, PYTHONPATH: path.join(releaseRoot, "pip", "src") },
+    encoding: "utf8",
+  });
+  assert.equal(pip.status, 1, pip.stderr);
+  assert.match(pip.stderr, refusal);
+  assert.equal(fs.existsSync(marker), false);
 });

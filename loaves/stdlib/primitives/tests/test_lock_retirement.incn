@@ -1,7 +1,7 @@
 """A file lock holds the entry that its path names, also when an earlier holder removed the entry it waited on."""
 
 from rust::std::env import temp_dir
-from rust::std::fs import create_dir, remove_dir_all, remove_file
+from rust::std::fs import create_dir, read, remove_dir_all, remove_file, write
 from rust::std::mem import drop
 from rust::std::process import id
 from rust::std::thread import sleep, spawn
@@ -27,4 +27,21 @@ def test_a_reader_that_waited_on_a_retired_entry_excludes_writers() -> Result[No
     assert try_shared(PrimitivePath(value=claim))?.is_some()
     drop(guard)
     assert try_exclusive(PrimitivePath(value=claim))?.is_some()
+    return remove_dir_all(scratch).map_err((error) => str(error))
+
+
+def test_a_held_lock_leaves_the_protected_file_readable_and_writable() -> Result[None, str]:
+    """
+    The lock is on the sibling entry, so while an exclusive lock is held the protected file opens for reading and
+    writing through other handles; Windows would refuse both if the protected file itself were locked.
+    """
+    scratch = str(temp_dir().join(f"incan-lock-protected-{id()}").display())
+    create_dir(scratch).map_err((error) => str(error))?
+    claim = f"{scratch}/claim"
+    write(claim, b"before").map_err((error) => str(error))?
+    held = exclusive(PrimitivePath(value=claim))?
+    assert read(claim).map_err((error) => str(error))? == b"before"
+    write(claim, b"after").map_err((error) => str(error))?
+    assert read(claim).map_err((error) => str(error))? == b"after"
+    drop(held)
     return remove_dir_all(scratch).map_err((error) => str(error))

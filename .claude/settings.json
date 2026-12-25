@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/claude_hooks/dispatch.py",
+            "command": "if [ \"$OS\" = Windows_NT ]; then py -3 scripts/claude_hooks/dispatch.py; else python3 scripts/claude_hooks/dispatch.py; fi",
             "timeout": 15,
             "statusMessage": "Checking Ralph-loop state (shared policy with Codex)"
           }
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/claude_hooks/dispatch.py",
+            "command": "if [ \"$OS\" = Windows_NT ]; then py -3 scripts/claude_hooks/dispatch.py; else python3 scripts/claude_hooks/dispatch.py; fi",
             "timeout": 15,
             "statusMessage": "Loading Ralph-loop context (shared policy with Codex)"
           }
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/claude_hooks/dispatch.py",
+            "command": "if [ \"$OS\" = Windows_NT ]; then py -3 scripts/claude_hooks/dispatch.py; else python3 scripts/claude_hooks/dispatch.py; fi",
             "timeout": 15,
             "statusMessage": "Checking Ralph-loop hygiene (shared policy with Codex)"
           }
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/claude_hooks/dispatch.py",
+            "command": "if [ \"$OS\" = Windows_NT ]; then py -3 scripts/claude_hooks/dispatch.py; else python3 scripts/claude_hooks/dispatch.py; fi",
             "timeout": 15,
             "statusMessage": "Checking Ralph-loop closeout (shared policy with Codex)"
           }

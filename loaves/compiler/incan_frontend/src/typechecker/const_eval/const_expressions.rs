@@ -21,9 +21,13 @@ impl TypeChecker {
     /// `dict`, `set`) does not: its frozen wrapper is a different type at every use site, so accepting the annotation
     /// would only move the contradiction to the first call that passes the const along (#1488). That annotation is
     /// rejected here, at its own span, naming the frozen spelling to write instead; the const still resolves as its
-    /// frozen type afterwards so the declaration site stays the only place the mismatch is reported.
+    /// frozen type afterwards so the declaration site stays the only place the mismatch is reported. A const whose
+    /// annotation spells `FrozenStr` or `FrozenBytes` is recorded, so a runtime literal that reads it keeps its type.
     pub(super) fn resolve_const_annotation(&mut self, konst: &ConstDecl, ann: &Spanned<Type>) -> ResolvedType {
         let resolved = self.resolve_type_checked(ann);
+        if matches!(resolved, ResolvedType::FrozenStr | ResolvedType::FrozenBytes) {
+            self.frozen_spelled_consts.insert(konst.name.clone());
+        }
         let rejected = is_mutable_collection_const_annotation(&resolved);
         let frozen = freeze_const_type(resolved);
         if rejected {

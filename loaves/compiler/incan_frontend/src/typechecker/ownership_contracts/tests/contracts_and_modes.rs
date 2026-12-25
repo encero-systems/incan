@@ -583,3 +583,22 @@ fn returned_field_views_retain_only_their_declared_source() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+/// `+=` on a bytes local or field has the contract `+=` on text has: it reads its target and writes it again, so a
+/// body that binds a place stays analyzable, and a field write under a live alias is the same reported conflict.
+#[test]
+fn bytes_compound_join_has_the_text_contract() -> Result<(), Box<dyn std::error::Error>> {
+    let quiet = checked(
+        "def grow(size: int) -> bytes:\n    let limit = size\n    mut data = b\"ink\"\n    data += b\"well\"\n    data += b\"!\"\n    return data\n",
+    )?;
+    assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
+    let conflict = checked(
+        "model Blob:\n    data: bytes\ndef append() -> bytes:\n    mut blob = Blob(data=b\"ink\")\n    saved = blob.data\n    blob.data += b\"well\"\n    return saved\n",
+    )?;
+    let [error] = conflict.errors.as_slice() else {
+        return Err(format!("expected one conflict, found {:?}", conflict.errors).into());
+    };
+    assert_eq!(error.stable_code(), Some("INCAN-T0126"));
+    assert_eq!(error.related_spans().len(), 2, "{error:?}");
+    Ok(())
+}

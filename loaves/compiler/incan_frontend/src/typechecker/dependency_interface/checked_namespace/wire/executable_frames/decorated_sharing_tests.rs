@@ -52,3 +52,18 @@ fn a_bindings_stored_size_does_not_grow_with_its_application() -> Result<(), Box
     );
     Ok(())
 }
+
+/// Every binding one decorator applies the same way shares one stored application: its original's identity is
+/// recognized by the identity's own field list. A second list that drifted from the projection's would store one
+/// application per binding.
+#[test]
+fn bindings_under_one_decorator_store_one_application() -> Result<(), Box<dyn std::error::Error>> {
+    let module = checked_module(&decorated(8, 2))?;
+    assert_eq!(module.decorated_bindings.len(), 8);
+    let layout = super::super::executable::decorated::DecoratedLayout::of(&module)?;
+    let super::super::Cell::List(applications) = layout.applications() else {
+        return Err("stored applications are not a list".into());
+    };
+    assert_eq!(applications.len(), 1);
+    Ok(())
+}

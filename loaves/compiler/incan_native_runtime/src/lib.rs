@@ -75,9 +75,9 @@ pub use builtins::{
 pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
 pub use collections::{
-    clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set, extend_dict,
-    extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set,
-    unequal_dict, unequal_set, values_dict,
+    DictEntryWalk, clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set,
+    extend_dict, extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set,
+    next_dict_entry, nth_dict, nth_set, unequal_dict, unequal_set, values_dict, walk_dict_entries,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,
@@ -96,7 +96,7 @@ pub use frozen_collections::{
     frozen_set_indexed_contains, frozen_set_indexed_contains_by, frozen_set_item, frozen_set_items, frozen_set_length,
     frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
 };
-pub use frozen_text::{copy_frozen_bytes, format_frozen, length_frozen_bytes};
+pub use frozen_text::{copy_frozen_bytes, format_frozen, frozen_bytes_view, length_frozen_bytes};
 pub use generator_callback_values::{
     all_value_generator, any_value_generator, filter_lent_generator, filter_value_generator, find_lent_generator,
     find_static_generator, find_value_generator, flat_map_frozen_list_value_generator,
@@ -129,9 +129,9 @@ pub use integer_helpers::{
 pub use linked_entries::{LinkedEntry, finish_linked_entry};
 pub use list_views::{ListSlice, borrow_list_slice, length_list_slice};
 pub use lists::{
-    append_list, borrow_list_mut, clear_list, clone_list, concat_list, empty_list, equal_list, extend_list, get_list,
-    length_list, move_into_list, pop_list, reborrow_list_mut, remove_list, repeat_list, set_list, slice_list,
-    slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
+    append_list, borrow_list_mut, clear_list, clone_list, concat_bytes, concat_list, empty_list, equal_list,
+    extend_list, get_list, length_list, move_into_list, pop_list, reborrow_list_mut, remove_list, repeat_list,
+    set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
 };
 pub use model_values::{
     debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,

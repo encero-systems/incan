@@ -1,8 +1,8 @@
 """Select invocation policy at the foreground launch boundary."""
 
 from rust::incan_authority::authority import (
-    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL,
-    LaunchAuthority, prepare_launch_authority,
+    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, PRIVATE_DIRECTORY_VARIABLE,
+    TEST_CASES_CHANNEL, LaunchAuthority, launcher_reserved, prepare_launch_authority,
 )
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
@@ -63,10 +63,27 @@ pub def program_policy(options: Options, source: Path, command: str) -> Result[P
         cwd = io_result(Path.cwd())?
         policy.sources.append((cwd.0, options.allow))
     if let Some(file) = get_optional(str(AUTHORITY_CEILING_FILE)):
-        path = io_result(Path(file).resolve())?
-        grants = [line.strip() for line in read(path)?.split("\n") if line.strip() != ""]
-        policy.ceiling = Some((path.parent().0, grants))
+        policy.ceiling = Some(host_ceiling(file)?)
     return Ok(policy)
+
+
+# The host ceiling files this run has read, by the name the host gave, each with its folder and grants.
+static ceiling_folders: dict[str, str] = {}
+static ceiling_grants: dict[str, list[str]] = {}
+
+
+pub def host_ceiling(file: str) -> Result[tuple[str, list[str]], str]:
+    """
+    The host ceiling in `file`, read once per run: every later launch of the run, in every batch, gets that first
+    reading, so a file changed while the run goes on changes nothing in it.
+    """
+    if file in ceiling_folders:
+        return Ok((ceiling_folders[file], ceiling_grants[file]))
+    path = io_result(Path(file).resolve())?
+    grants = [line.strip() for line in read(path)?.split("\n") if line.strip() != ""]
+    ceiling_folders[file] = path.parent().0
+    ceiling_grants[file] = grants
+    return Ok((path.parent().0, grants))
 
 
 def apply_layer(mut policy: BorrowedMut[ProgramPolicy], layer: AuthorityLayer, root: str) -> None:
@@ -99,34 +116,39 @@ pub def transport_policy(mut command: BorrowedMut[Command], selected: Option[str
 pub def start_governed(
     program: str, mut command: BorrowedMut[Command], authority: Borrowed[LaunchAuthority],
     loader_files: list[str], stdin: Stdio, stdout: Stdio, stderr: Stdio, cases: Option[str] = None,
-    temporary: Option[str] = None,
+    temporary: Option[tuple[str, str]] = None,
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
-    private `temporary` directory is its `TMPDIR`, which it may read and write beyond the policy, for its fixtures.
-    The command's own environment changes, such as a test runner's removed executable store, apply before the grant.
+    private `temporary` directory, made directly inside the run's scratch, is its `TMPDIR`, for its fixtures: the
+    directory and the variable are one provision, granted in the policy the program decides by, and the containment is
+    projected from that policy alone. The command's own environment changes, such as a test runner's removed executable
+    store, apply before the grant.
     """
     for path in loader_files:
         if not Path(path).is_file():
             return Err(f"governed launch loader dependency is not a regular file: {path}")
+    selected = match temporary:
+        Some(provision) => authority.with_private_directory(provision.0, provision.1)?
+        None => authority.clone()
+    variable = str(PRIVATE_DIRECTORY_VARIABLE)
     mut environment: list[tuple[OsString, OsString]] = []
     for key, value in commanded_environment(command):
+        # The launcher replaces the inherited variable with the private directory's path.
         if temporary is not None:
             if let Some(text) = key.to_str():
-                if str(text) == "TMPDIR":
+                if str(text) == variable:
                     continue
-        if admitted_key(key, authority.environment):
+        if admitted_key(key, selected.environment):
             environment.append((key, value))
-    environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(authority.policy)))
+    environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(selected.policy)))
     if let Some(group) = cases:
-        environment.append((OsString.from("INCAN_TEST_CASES"), OsString.from(group)))
-    mut private: list[str] = []
-    if let Some(directory) = temporary:
-        environment.append((OsString.from("TMPDIR"), OsString.from(directory)))
-        private = [directory]
+        environment.append((OsString.from(str(TEST_CASES_CHANNEL)), OsString.from(group)))
+    if let Some(provision) = temporary:
+        environment.append((OsString.from(variable), OsString.from(provision.0)))
+    read = selected.read + loader_files
     return start_contained_program(
-        command, program, authority.read + loader_files + private, authority.write + private, authority.execute,
-        environment, stdin, stdout, stderr,
+        command, program, read, selected.write, selected.execute, environment, stdin, stdout, stderr,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
     )
@@ -150,7 +172,7 @@ def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
     """Match granted Unicode names exactly and preserve native bytes under an unscoped environment grant."""
     if let Some(text) = key.to_str():
         name = str(text)
-        if name in [str(INVOCATION_AUTHORITY_CHANNEL), str(AUTHORITY_CEILING_FILE), "INCAN_TEST_CASES"]:
+        if launcher_reserved(name):
             return false
         if let Some(selected) = keys:
             return name in selected

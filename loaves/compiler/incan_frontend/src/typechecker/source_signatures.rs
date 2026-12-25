@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{IdentityBindings, ImplementedTrait, NominalLookup};
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
-use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarationContext, StableDeclarationId};
 
 use crate::ast::{Declaration, EnumDecl, FieldDecl, MethodDecl, Program, Receiver, Span, Spanned, TypeParam};
 use crate::ownership_metadata::{CheckedOwnershipContract, source_input_access};
@@ -211,13 +211,7 @@ impl TypeChecker {
         rust_items: &BTreeMap<String, CanonicalSymbolId>,
     ) -> Option<(&'a CanonicalSymbolId, StableDeclarationId)> {
         let canonical = method.identity.as_ref()?;
-        let mut parameters = method.params.clone();
-        if let Some(receiver) = method.receiver {
-            let mut receiver_parameter =
-                CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
-            receiver_parameter.is_mut = receiver == Receiver::Mutable;
-            parameters.insert(0, receiver_parameter);
-        }
+        let parameters = receiver_parameters(method);
         binders.extend(method.type_params.iter().cloned());
         let declarations = &self.type_info.declarations;
         let identity = source_callable_identity(
@@ -260,6 +254,53 @@ impl TypeChecker {
         let (_, identity) = self.method_identity(method, &owner, binders.to_vec(), &nominals, &rust_items)?;
         Some(identity.render_compact())
     }
+
+    /// The signature that tells one of a package type's overloaded methods from the others on a stable path: `method`
+    /// as the Loaf's records lay out `owner`, whose type parameters are `binders`, with the nominal names the Loaf
+    /// publishes. It reads nothing of a checker's own scope, so every checker that reads the same Loaf gives the
+    /// same signature; a method whose signature names a type outside `nominals` has none.
+    pub(crate) fn package_method_signature(
+        method: &MethodInfo,
+        owner: &CanonicalSymbolId,
+        binders: &[String],
+        nominals: &dyn NominalLookup,
+    ) -> Option<DeclarationSignature> {
+        let canonical = method.identity.as_ref()?;
+        let parameters = receiver_parameters(method);
+        let mut binders = binders.to_vec();
+        binders.extend(method.type_params.iter().cloned());
+        let identity = source_callable_identity(
+            canonical,
+            SourceInputs {
+                parameters: &parameters,
+                ownership: None,
+                receiver_offset: usize::from(method.receiver.is_some()),
+                implements: &[],
+                rust_items: &BTreeMap::new(),
+            },
+            &method.return_type,
+            method.is_async,
+            &binders,
+            nominals,
+            Some(StableDeclarationContext {
+                owner: StableDeclarationId::from_canonical(owner, None, None)?,
+                binding_ordinal: 0,
+            }),
+        )?;
+        identity.signature
+    }
+}
+
+/// A method's checked parameters with its receiver, if it has one, first.
+fn receiver_parameters(method: &MethodInfo) -> Vec<CallableParam> {
+    let mut parameters = method.params.clone();
+    if let Some(receiver) = method.receiver {
+        let mut receiver_parameter =
+            CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
+        receiver_parameter.is_mut = receiver == Receiver::Mutable;
+        parameters.insert(0, receiver_parameter);
+    }
+    parameters
 }
 
 /// Project each model or class field through its checked member identity and enclosing stable declaration.

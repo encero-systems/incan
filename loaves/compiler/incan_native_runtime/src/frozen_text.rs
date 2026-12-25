@@ -18,3 +18,8 @@ pub fn length_frozen_bytes(value: FrozenBytes) -> i64 {
 pub fn copy_frozen_bytes(value: FrozenBytes) -> Vec<u8> {
     value.as_slice().to_vec()
 }
+
+/// Lend static frozen bytes as the byte slice they hold, without copying them.
+pub fn frozen_bytes_view(value: &FrozenBytes) -> &[u8] {
+    value.as_slice()
+}

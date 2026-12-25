@@ -1,0 +1,26 @@
+# behavior: sorted() takes every source a `for` loop walks (a set, a dictionary's keys, a frozen set, a frozen dictionary's keys, a generator, a range) and returns the walked items as a list in ascending order.
+# expect-stdout:
+#   1 2 3
+#   a b c
+#   4 5
+#   x y
+#   2 6
+#   0 1 2
+
+const SEEN: FrozenSet[int] = {5, 4}
+const CODES: FrozenDict[str, int] = {"y": 1, "x": 2}
+
+
+def joined(values: list[int]) -> str:
+    return " ".join([str(value) for value in values])
+
+
+def main() -> None:
+    members = {3, 1, 2}
+    table = {"c": 3, "a": 1, "b": 2}
+    println(joined(sorted(members)))
+    println(" ".join(sorted(table)))
+    println(joined(sorted(SEEN)))
+    println(" ".join(sorted(CODES)))
+    println(joined(sorted((value * 2 for value in [3, 1]))))
+    println(joined(sorted(range(3))))

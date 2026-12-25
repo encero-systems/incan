@@ -1,0 +1,127 @@
+"""
+Stage an installation from a packed tree, the directory `incan toolchain pack OUT.toolchain` writes in place of an
+archive. It is the toolchain's own route for a home relink, which packs its candidate once and installs it in its trial
+home and then in the home itself; a release ships, and installs, archives.
+
+A packed tree holds what the archive of the same pack holds once `tar` unpacks it (see `write_packed_tree`). Staging
+it replaces only the archive route's inventory and unpack: every member is admitted by the rules of
+`toolchain_members` (its path as an archive member's, its mode as one a pack writes, and a file linked several times
+only through members of the tree), then cloned into the stage, copy-on-write where the filesystem has clones, with its
+mode and time. Everything after the unpack is the archive route's own. The tree is read, never moved or changed, so an
+installer that stops leaves it whole for the next one.
+"""
+
+from rust::std::fs import File as NativeFile, Metadata, Permissions, copy as copy_file, create_dir, hard_link
+from rust::std::fs import set_permissions, symlink_metadata
+from rust::std::os::unix::fs import MetadataExt, PermissionsExt
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from release_trust import Carried
+from toolchain_members import admit_archive_member, admit_packed_links, admit_packed_mode
+
+
+model LinkedFile:
+    """A packed file the tree links several times: its first staged placement and how many links the tree holds."""
+
+    first: Path
+    member: str
+    placed: int
+    links: int
+
+
+model StagedTree:
+    """The packed members a staging has placed, so a file with several links is cloned once and linked after."""
+
+    # Each multiply linked file, by its device and inode.
+    linked: Dict[str, LinkedFile] = {}
+    # Each staged directory and the packed one it copies, in creation order, for their metadata once filled.
+    directories: list[tuple[Path, Path]] = []
+
+
+pub def admit_packed_tree(tree: Path, signer: Option[Carried]) -> Result[None, str]:
+    """
+    A packed tree carries no signature, so only a program that verifies none installs one: a release build, which
+    carries a signer, installs only the signed archives of a release.
+    """
+    if signer is not None:
+        return Err(f"{tree.0} is a packed tree, which carries no signature: this incan installs only signed archives")
+    return Ok(None)
+
+
+pub def stage_packed_tree(tree: Path, stage: Path) -> Result[None, str]:
+    """
+    Admit every member of `tree` and clone it into the empty `stage`.
+
+    1. The tree is a directory of directories and regular files only; a symbolic link or any other kind is refused.
+    2. Each member is admitted by the archive's path rule, the pack's modes and the archive's link rule.
+    3. Files are cloned, and a file the tree links several times is cloned once and linked again, as `tar` unpacks the
+       archive's hard links; directories take the tree's mode and time after their members are placed.
+    """
+    root = symlink_metadata(tree.0).map_err((error) => f"cannot read packed toolchain {tree.0}: {error}")?
+    if not root.is_dir():
+        return Err(f"packed toolchain {tree.0} is not a directory")
+    admit_archive_member("./")?
+    admit_packed_mode("./", int(root.permissions().mode() & 511u32), true)?
+    mut staged = StagedTree()
+    staged.directories.append((tree, stage))
+    stage_members(tree, stage, "./", staged)?
+    for linked in staged.linked.values():
+        admit_packed_links(linked.member, linked.placed, linked.links)?
+    for index in range(len(staged.directories)):
+        source, destination = staged.directories[len(staged.directories) - 1 - index]
+        metadata = symlink_metadata(source.0).map_err((error) => f"{source.0}: {error}")?
+        place_metadata(destination, metadata)?
+    return Ok(None)
+
+
+def stage_members(
+    directory: Path, destination: Path, prefix: str, mut staged: BorrowedMut[StagedTree],
+) -> Result[None, str]:
+    """Place the members below `directory` into `destination`, in lexical order."""
+    for name in sorted([entry.name() for entry in io_result(directory.iterdir())?]):
+        entry = directory.joinpath(name)
+        target = destination.joinpath(name)
+        path = prefix + name
+        metadata = symlink_metadata(entry.0).map_err((error) => f"{entry.0}: {error}")?
+        mode = int(metadata.permissions().mode() & 511u32)
+        if metadata.is_dir():
+            admit_archive_member(path + "/")?
+            admit_packed_mode(path + "/", mode, true)?
+            create_dir(target.0).map_err((error) => f"cannot stage {path}: {error}")?
+            staged.directories.append((entry, target))
+            stage_members(entry, target, path + "/", staged)?
+        elif metadata.is_file():
+            admit_archive_member(path)?
+            admit_packed_mode(path, mode, false)?
+            stage_file(entry, target, path, metadata, staged)?
+        else:
+            return Err(f"unsafe packed toolchain member: {path} is neither a directory nor a regular file")
+    return Ok(None)
+
+
+def stage_file(
+    source: Path, destination: Path, path: str, metadata: Metadata, mut staged: BorrowedMut[StagedTree],
+) -> Result[None, str]:
+    """Clone one packed file, or link it to its first staged placement when the tree links it several times."""
+    if metadata.nlink() > 1u64:
+        key = f"{metadata.dev()}:{metadata.ino()}"
+        if let Some(found) = staged.linked.get(key):
+            mut linked = found.clone()
+            linked.placed += 1
+            staged.linked[key] = linked
+            return hard_link(found.first.0, destination.0).map_err((error) => f"cannot stage {path}: {error}")
+        links = int(metadata.nlink())
+        staged.linked[key] = LinkedFile(first=destination, member=path, placed=1, links=links)
+    copied = copy_file(source.0, destination.0).map_err((error) => f"cannot stage {path}: {error}")?
+    if copied != metadata.len():
+        return Err(f"packed toolchain member {path} changed while it was staged")
+    return place_metadata(destination, metadata)
+
+
+def place_metadata(member: Path, metadata: Metadata) -> Result[None, str]:
+    """Give a staged member the packed member's modification time, then its mode; only the owner sets either."""
+    modified = metadata.modified().map_err((error) => f"{member.0}: {error}")?
+    opened = NativeFile.open(member.0).map_err((error) => f"{member.0}: {error}")?
+    opened.set_modified(modified).map_err((error) => f"{member.0}: {error}")?
+    mode = metadata.permissions().mode() & 511u32
+    return set_permissions(member.0, Permissions.from_mode(mode)).map_err((error) => f"{member.0}: {error}")

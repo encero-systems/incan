@@ -105,6 +105,7 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
+        self.note_hashed_loop_expr(expr);
         self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
@@ -312,6 +313,7 @@ impl TypeChecker {
             }
             _ => return self.check_expr_destination(expr, expected, errors_before),
         };
+        self.note_hashed_loop_expr(expr);
 
         self.retain_expected_expression(expr, ty, expected, errors_before)
     }
@@ -405,8 +407,10 @@ impl TypeChecker {
         ty
     }
 
-    /// Select the one numeric or frozen string member a literal can take from an Option or union destination.
-    /// Other expressions keep the original expected type; this hint does not broaden inference to non-literals.
+    /// Select the one member of an `Option` or union destination a literal takes: the numeric type of an integer or
+    /// unsuffixed float literal, the decimal type of a decimal literal, and the frozen storage of a string or bytes
+    /// literal. Other expressions keep the original expected type; this hint does not broaden inference to
+    /// non-literals.
     pub(super) fn contextual_literal_destination(
         &self,
         expr: &Spanned<Expr>,
@@ -421,9 +425,17 @@ impl TypeChecker {
             {
                 self.integer_literal_numeric_destination(expected_ty)
             }
+            (Expr::Literal(Literal::Float(value)), Some(expected_ty)) if value.suffix.is_none() => {
+                self.float_literal_numeric_destination(expected_ty)
+            }
+            (Expr::Unary(UnaryOp::Neg, inner), Some(expected_ty)) if matches!(&inner.node, Expr::Literal(Literal::Float(value)) if value.suffix.is_none()) => {
+                self.float_literal_numeric_destination(expected_ty)
+            }
+            (Expr::Literal(Literal::Decimal(_)), Some(expected_ty)) => self.decimal_literal_destination(expected_ty),
             (Expr::Literal(Literal::String(_)), Some(expected_ty)) => {
                 self.string_literal_frozen_destination(expected_ty)
             }
+            (Expr::Literal(Literal::Bytes(_)), Some(expected_ty)) => self.bytes_literal_frozen_destination(expected_ty),
             _ => None,
         }
     }

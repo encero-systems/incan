@@ -25,9 +25,10 @@ pub def absolute_root(root: StorePath) -> Result[StorePath, DbError]:
 
 
 pub def open_disk(root: StorePath) -> Result[str, DbError]:
-    """Provision a new directory or validate an already marked database."""
-    if OS == "windows":
-        _ = boot_session().map_err((error) => store_error("open", error))?
+    """
+    Provision a new directory or validate an already marked database. An unqualified disk profile is `db.format` before
+    anything else is asked of the host, as the reference states for every host.
+    """
     marker = root.joinpath(FORMAT_NAME)
     if root.is_symlink() or marker.is_symlink():
         return Err(failure(DbFailure.Format, "open", root.value))
@@ -42,6 +43,9 @@ pub def open_disk(root: StorePath) -> Result[str, DbError]:
         Err(_) => return Err(failure(DbFailure.Io, "open", root.value))
     if not supported:
         return Err(failure(DbFailure.Format, "open", root.value))
+    # Retention by age needs the boot identity, which a qualified Windows profile must give before anything is written.
+    if OS == "windows":
+        _ = boot_session().map_err((error) => store_error("open", error))?
     if not exists:
         if root.store_mkdir(false, false).is_err():
             return Err(failure(DbFailure.Io, "create", root.value))

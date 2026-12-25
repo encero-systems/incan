@@ -1,0 +1,18 @@
+[project]
+name = "authoritylink"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[tool.incan.authority]
+allow = [
+    "host.fs.write:path=writable",
+    "host.process.spawn:executable=tools/tool",
+]
+
+[tool.incan.authority.targets.aarch64-unknown-linux-gnu]
+allow = ["host.process.spawn:executable=/lib/ld-linux-aarch64.so.1"]
+
+[tool.incan.authority.targets.x86_64-unknown-linux-gnu]
+allow = ["host.process.spawn:executable=/lib64/ld-linux-x86-64.so.2"]

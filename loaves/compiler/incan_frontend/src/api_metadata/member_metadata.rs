@@ -3,15 +3,16 @@
 use super::{
     ApiCallableMetadata, ApiMethod, ApiProperty, CanonicalIdentityExport, CanonicalSymbolId, CheckedField,
     CheckedMethod, CheckedProperty, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet, MethodAliasDecl,
-    MethodDecl, ParameterDefaults, ReceiverExport, Span, Spanned, SymbolOrigin, TypeChecker, TypeParamExport, VecDeque,
-    Visibility, anchor, checked_api_ownership, decorators_metadata, function_docstring, param_default_from_checked,
-    parse_docstring, type_ref_from_resolved,
+    MethodDecl, MethodPartialDecl, ParameterDefaults, ReceiverExport, Span, Spanned, SymbolOrigin, TypeChecker,
+    TypeParamExport, VecDeque, Visibility, anchor, checked_api_ownership, decorators_metadata, function_docstring,
+    param_default_from_checked, parse_docstring, type_ref_from_resolved,
 };
 
 /// Project authored, aliased and compiler-generated checked methods into API metadata without losing callable facts.
 pub(super) fn methods(
     ast_methods: &[Spanned<MethodDecl>],
     ast_aliases: &[Spanned<MethodAliasDecl>],
+    ast_partials: &[Spanned<MethodPartialDecl>],
     checked_methods: &[CheckedMethod],
     checker: &TypeChecker,
     module_path: &[String],
@@ -93,6 +94,28 @@ pub(super) fn methods(
             ));
         }
     }
+    // A reader of the editable namespace installs each member partial as its owner's check bound it: the target method
+    // with its presets defaulted, each preset run from the owner's partial frame. A Loaf publishes them to its own
+    // package in its package-internal section instead.
+    if matches!(defaults, ParameterDefaults::SourceNamespace) {
+        for partial in ast_partials {
+            let Some(candidates) = checked_by_name.get_mut(partial.node.name.as_str()) else {
+                continue;
+            };
+            while let Some(checked) = candidates.pop_front() {
+                if checked.alias_of.as_deref() == Some(partial.node.target.as_str()) {
+                    out.push(method_without_source_body(
+                        checked,
+                        checker,
+                        module_path,
+                        owner,
+                        partial.span,
+                        defaults,
+                    ));
+                }
+            }
+        }
+    }
     // Generated methods have no AST declaration to visit. Carry only checker-proven generated identities,
     // retaining their owner span rather than inventing a method token or another constructor contract.
     for checked in checked_methods {
@@ -112,7 +135,49 @@ pub(super) fn methods(
             defaults,
         ));
     }
+    if matches!(defaults, ParameterDefaults::SourceNamespace) {
+        out.extend(inherited_methods(
+            checked_methods,
+            &checked_by_name,
+            checker,
+            module_path,
+            owner,
+        ));
+    }
     out
+}
+
+/// The checked methods an owner inherits, which no declaration of its own visits: a reader of the editable namespace
+/// installs the owner's whole method table, as the owner's module checked it. Each row keeps the declaring method's
+/// identity and is anchored at that declaration, so the installed method keeps its identity too.
+fn inherited_methods<'a>(
+    checked_methods: &'a [CheckedMethod],
+    unvisited: &HashMap<&str, VecDeque<&'a CheckedMethod>>,
+    checker: &'a TypeChecker,
+    module_path: &'a [String],
+    owner: &'a str,
+) -> impl Iterator<Item = ApiMethod> + 'a {
+    let unvisited = unvisited
+        .values()
+        .flatten()
+        .map(|method| std::ptr::from_ref::<CheckedMethod>(method))
+        .collect::<HashSet<_>>();
+    checked_methods.iter().filter_map(move |checked| {
+        let identity = checked.canonical.as_ref()?;
+        let inherited = unvisited.contains(&std::ptr::from_ref(checked))
+            && checked.alias_of.is_none()
+            && !checker.type_info().is_compiler_generated_member_identity(identity);
+        inherited.then(|| {
+            method_without_source_body(
+                checked,
+                checker,
+                module_path,
+                owner,
+                identity.declaration_span,
+                ParameterDefaults::SourceNamespace,
+            )
+        })
+    })
 }
 
 /// Project a checked alias or generated member without inventing an authored body, docstring or decorator.

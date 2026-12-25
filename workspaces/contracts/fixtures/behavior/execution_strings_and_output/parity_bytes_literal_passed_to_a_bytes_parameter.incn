@@ -1,4 +1,4 @@
-# behavior: bytes parameters, fields and frozen values support signed indexing with u8 elements, including typed list comprehensions and read-only frozen-constant arguments (#2497; #2256; parity corpus case 15)
+# behavior: bytes parameters, fields and frozen values support signed indexing with u8 elements, including typed list comprehensions and read-only frozen-constant arguments, and owned and frozen bytes join with + and += (#2497; #2256; parity corpus case 15)
 # expect-stdout:
 #   1
 #   105
@@ -16,6 +16,11 @@
 #   2
 #   2
 #   2
+#   7 0 255 104 33
+#   hi!
+#   idok
+#   4
+#   3 33
 
 """A bytes literal is passed to a bytes parameter (parity corpus case 15)."""
 
@@ -25,6 +30,7 @@ const RAW: FrozenBytes = b"\x00\xff"
 const EMPTY: bytes = b""
 const ID: bytes = b"id"
 const NAME: str = "ok"
+const FRAME: FrozenBytes = RAW + b"!"
 
 
 model Packet:
@@ -87,3 +93,11 @@ def main() -> None:
     payloads: list[bytes] = [ID]
     println(len(payloads[0]))
     println(len(NamedPacket(name=NAME).name))
+    mut framed = RAW + greeting
+    framed += RAW
+    framed += b"!"
+    println(f"{len(framed)} {framed[0]} {framed[1]} {framed[2]} {framed[-1]}")
+    println((greeting + b"!").decode().unwrap())
+    println((ID + NAME.encode()).decode().unwrap())
+    println(len(RAW + RAW))
+    println(f"{FRAME.len()} {FRAME[2]}")

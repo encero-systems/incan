@@ -7,6 +7,7 @@ use super::{
     is_frozen_bytes, is_frozen_str,
 };
 use crate::ast::BinaryOp;
+use crate::typechecker::ResolvedMethodDispatch;
 use crate::typechecker::check_decl::TraitMethodEntry;
 use crate::typechecker::check_expr::ops::binary_operator_dunder;
 use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
@@ -105,10 +106,12 @@ impl TypeChecker {
                 let dispatch = self.resolved_trait_dispatch(&entry);
                 // A supertrait's method reached through two adoptions, such as `Eq` adopted and implied by
                 // `Ord`, is one method, not two overloads.
-                if candidates
-                    .iter()
-                    .any(|candidate: &MethodCandidate| candidate.dispatch.as_ref() == Some(&dispatch))
-                {
+                if candidates.iter().any(|candidate: &MethodCandidate| {
+                    candidate
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|other| dispatches_name_one_trait(other, &dispatch))
+                }) {
                     continue;
                 }
                 candidates.push(MethodCandidate {
@@ -119,6 +122,69 @@ impl TypeChecker {
             }
         }
         candidates
+    }
+
+    /// Add to each diagnostic at the span of a method call typed through an adopted trait whose spelling binds another
+    /// trait of this module that declares a method of that name too (see
+    /// [`Self::adoption_spelling_binds_another_trait`]) the note that names both traits with their modules. The call's
+    /// trait is the dispatch it recorded at that span; a diagnostic at any other span is left as it is.
+    pub(in crate::typechecker) fn note_shadowed_adoption_refusals(&mut self) {
+        let errors = std::mem::take(&mut self.errors);
+        self.errors = errors
+            .into_iter()
+            .map(|error| match self.shadowed_adoption_note(error.span) {
+                Some(note) => error.with_note(note),
+                None => error,
+            })
+            .collect();
+    }
+
+    /// The note for a method call at `span` whose recorded trait dispatch names a trait of another module that a
+    /// same-named trait of this module, declaring the same method, shadows here; `None` for any other span.
+    ///
+    /// The dispatch names the trait with its module, or, for a supertrait reached through an adopted trait, by the
+    /// module-qualified name this module reads it by (see [`Self::bound_name_here`]).
+    fn shadowed_adoption_note(&self, span: Span) -> Option<String> {
+        let call = self.type_info.calls.resolved_method_calls.get(&span)?;
+        let crate::typechecker::ResolvedMethodDispatch::Trait {
+            trait_name,
+            module_path,
+            ..
+        } = &call.dispatch
+        else {
+            return None;
+        };
+        let (qualifier, trait_name) = trait_name
+            .rsplit_once('.')
+            .map_or((None, trait_name.as_str()), |(module, name)| (Some(module), name));
+        let module_path = module_path
+            .clone()
+            .or_else(|| qualifier.map(|module| module.split('.').map(str::to_owned).collect()))?;
+        let adopted = TypeBoundInfo {
+            name: trait_name.to_owned(),
+            source_name: Some(trait_name.to_owned()),
+            type_args: Vec::new(),
+            module_path: Some(module_path.clone()),
+            implementation_type_params: Vec::new(),
+            inferred: false,
+        };
+        if !self.adoption_spelling_binds_another_trait(&adopted)
+            || !self
+                .lookup_trait_info(trait_name)
+                .is_some_and(|info| info.methods.contains_key(&call.method))
+        {
+            return None;
+        }
+        let here = self.resolve_bound_trait_path(trait_name).map_or_else(
+            || "this module".to_owned(),
+            |(module, _)| format!("module `{}`", module.join(".")),
+        );
+        Some(format!(
+            "`{}` is the method of trait `{trait_name}` of module `{}`, which the receiver's type adopts; the trait \
+             `{trait_name}` of {here} is a different trait",
+            call.method,
+            module_path.join("."),
+        ))
     }
 
     /// The type's own methods named `method`, in declaration order, each with the trait method it implements. By RFC
@@ -988,5 +1054,34 @@ impl TypeChecker {
             return;
         };
         self.record_rust_return_coercion_from_display(sig.return_type.as_str(), incan_ret, span);
+    }
+}
+
+/// Whether two trait dispatches name one trait declaration with one instantiation: equal, or naming the same module
+/// and declaration name where one names the trait by its module-qualified name in this module (`parts.Labeled`, see
+/// [`TypeChecker::bound_name_here`]) and the other by its spelling in its declaring module (`Labeled`).
+fn dispatches_name_one_trait(left: &ResolvedMethodDispatch, right: &ResolvedMethodDispatch) -> bool {
+    if left == right {
+        return true;
+    }
+    let declaration = |name: &str| name.rsplit('.').next().unwrap_or(name).to_owned();
+    match (left, right) {
+        (
+            ResolvedMethodDispatch::Trait {
+                trait_name: left_name,
+                module_path: Some(left_module),
+                type_args: left_args,
+                ..
+            },
+            ResolvedMethodDispatch::Trait {
+                trait_name: right_name,
+                module_path: Some(right_module),
+                type_args: right_args,
+                ..
+            },
+        ) => {
+            left_module == right_module && left_args == right_args && declaration(left_name) == declaration(right_name)
+        }
+        _ => false,
     }
 }

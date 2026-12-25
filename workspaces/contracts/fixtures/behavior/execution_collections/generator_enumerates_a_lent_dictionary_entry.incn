@@ -1,0 +1,26 @@
+# behavior: A generator expression enumerates a set lent from a dictionary entry, binding the generator once.
+# expect-stdout:
+#   1
+#   3
+
+def positions(groups: dict[str, set[int]]) -> int:
+    members = groups["a"]
+    indexed = (index for index, member in enumerate(members))
+    mut total = 0
+    for index in indexed:
+        total += index
+    return total
+
+
+def total(groups: dict[str, set[int]]) -> int:
+    members = groups["a"]
+    values = (member for index, member in enumerate(members))
+    mut sum = 0
+    for value in values:
+        sum += value
+    return sum
+
+
+def main() -> None:
+    println(positions({"a": {5, 7}}))
+    println(total({"a": {1, 2}}))

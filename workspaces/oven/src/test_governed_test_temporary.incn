@@ -1,20 +1,30 @@
 """A contained test writes its directory fixtures in its own temporary directory and nowhere beside it."""
 
-from rust::incan_authority::authority import LaunchAuthority
+from rust::incan_authority::authority import LaunchAuthority, prepare_launch_authority
+from rust::std::fs import Permissions, metadata, set_permissions
+from rust::std::os::unix::fs import PermissionsExt, symlink
 from rust::std::process import Command, Stdio
 from std.fs import Path
 from compiler_runtime import compiler_executables
-from files import make_directory
-from program_authority import start_governed
+from files import make_directory, read
+from program_authority import rust_harness_catalog, start_governed
+from runner_scratch import check_private_folder, private_directory, runner_scratch_directory, stable_temporary_folder
 from scratch import scratch_directory
 
 
 pub def test_a_contained_test_writes_only_in_its_private_temporary_directory() -> Result[None, str]:
-    """The launch's `TMPDIR` is its private directory, which it may write and read; a sibling stays refused."""
+    """
+    The launch's `TMPDIR` is its private directory, which it may write and read. A write beside it is refused by the
+    host's containment: the shell makes no `std.fs` check of its own.
+
+    Coverage of the containment's refusal beside the directory: this launch's policy grants the directory, so it
+    passes whether or not the containment is built from the effective grant alone. That rule is proven by the
+    authority test of a launch whose executable declares no filesystem capability.
+    """
     directory = scratch_directory()?
-    private = directory.path().joinpath("1.tmp")
-    outside = directory.path().joinpath("outside")
-    make_directory(private)?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    private = private_directory(scratch, "1.tmp")?
+    outside = scratch.joinpath("outside")
     make_directory(outside)?
     assert governed_shell('touch "$TMPDIR/fixture"', private)?, "the private temporary directory was not writable"
     assert private.joinpath("fixture").is_file()
@@ -26,6 +36,113 @@ pub def test_a_contained_test_writes_only_in_its_private_temporary_directory() -
     return Ok(None)
 
 
+pub def test_a_contained_test_decides_its_private_directory_by_its_policy() -> Result[None, str]:
+    """
+    The policy the launch hands the program grants the private directory, so the program's own `std.fs` checks admit
+    it: the directory reaches the program through its policy, not only through the containment.
+    """
+    directory = scratch_directory()?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    private = private_directory(scratch, "2.tmp")?
+    assert governed_shell('printf %s "$INCAN_PROGRAM_AUTHORITY" > "$TMPDIR/policy"', private)?
+    policy = read(private.joinpath("policy"))?
+    assert private.0 in policy, "the program's policy does not grant its private temporary directory"
+    assert '"TMPDIR"' in policy, "the program's policy does not grant reading the variable that names the directory"
+    return Ok(None)
+
+
+pub def test_each_test_run_makes_a_new_private_scratch() -> Result[None, str]:
+    """Two runs of one runner get different scratches, each new and entered by the user alone."""
+    first = runner_scratch_directory()?
+    second = runner_scratch_directory()?
+    modes = [scratch_mode(first), scratch_mode(second)]
+    _ = first.remove_tree()
+    _ = second.remove_tree()
+    assert first.0 != second.0, "two test runs share one scratch"
+    for mode in modes:
+        assert mode? == 448, "a test run's scratch is not private to the user"
+    return Ok(None)
+
+
+pub def test_a_private_directory_is_never_one_the_launch_did_not_make() -> Result[None, str]:
+    """
+    A private directory is made fresh at its name: an existing directory there is refused rather than reused, and a
+    name that is not one plain entry is refused though the folder it names could be made. Two launches' directories
+    are different directories.
+
+    Coverage, not proof: a link at the name is refused by the exclusive creation itself, and the status read after it
+    guards a change of the name between the two steps, which a test cannot stage.
+    """
+    directory = scratch_directory()?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    first = private_directory(scratch, "1.tmp")?
+    second = private_directory(scratch, "2.tmp")?
+    assert first.0 != second.0
+    assert first.0 == scratch.0 + "/1.tmp", "the private directory's path is not the scratch's joined with its name"
+    assert private_directory(scratch, "1.tmp").is_err(), "an existing private directory was reused"
+    make_directory(scratch.joinpath("run"))?
+    assert private_directory(scratch, "run/4.tmp").is_err(), "a private directory below another folder was admitted"
+    assert not scratch.joinpath("run/4.tmp").exists(), "a refused name was made"
+    target = scratch.joinpath("elsewhere")
+    make_directory(target)?
+    symlink(target.0, scratch.joinpath("3.tmp").0).map_err((error) => str(error))?
+    assert private_directory(scratch, "3.tmp").is_err(), "a link at a private directory's name was followed"
+    for name in ["", ".", ".."]:
+        assert private_directory(scratch, name).is_err(), f"the private directory name `{name}` was admitted"
+    return Ok(None)
+
+
+pub def test_a_temporary_folder_others_may_rename_in_is_refused() -> Result[None, str]:
+    """
+    A temporary folder that a group or other users may write without the sticky bit is refused, naming TMPDIR; one
+    with the sticky bit, or open only to the user, is admitted as its physical path.
+    """
+    directory = scratch_directory()?
+    root = directory.path().resolve().map_err((error) => error.message())?
+    cases = [("shared", 511, false), ("group", 504, false), ("sticky", 1023, true), ("own", 448, true)]
+    for name, mode, admitted in cases:
+        folder = root.joinpath(name)
+        make_directory(folder)?
+        set_permissions(folder.0, Permissions.from_mode(mode)).map_err((error) => str(error))?
+        match stable_temporary_folder(folder):
+            Ok(found) =>
+                assert admitted, f"a {name} temporary folder was admitted"
+                assert found.0 == folder.0
+            Err(reason) =>
+                assert not admitted, f"a {name} temporary folder was refused: {reason}"
+                assert "TMPDIR" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_scratch_open_to_others_or_reached_through_a_link_is_refused() -> Result[None, str]:
+    """
+    The scratch's status, read after it is made, must show a directory open only to the user: a folder open to others
+    and a link to a private folder are refused, and a private folder of this user is admitted. A folder of another
+    user needs a second account to stage and is not tested here.
+    """
+    directory = scratch_directory()?
+    root = directory.path().resolve().map_err((error) => error.message())?
+    private = root.joinpath("private")
+    make_directory(private)?
+    set_permissions(private.0, Permissions.from_mode(448)).map_err((error) => str(error))?
+    assert check_private_folder(private).is_ok(), "a private folder of this user was refused"
+    assert not private.joinpath(".owner").exists(), "the ownership probe was left behind"
+    exposed = root.joinpath("open")
+    make_directory(exposed)?
+    set_permissions(exposed.0, Permissions.from_mode(493)).map_err((error) => str(error))?
+    assert check_private_folder(exposed).is_err(), "a scratch open to others was admitted"
+    linked = root.joinpath("linked")
+    symlink(private.0, linked.0).map_err((error) => str(error))?
+    assert check_private_folder(linked).is_err(), "a scratch reached through a link was admitted"
+    return Ok(None)
+
+
+def scratch_mode(scratch: Path) -> Result[u32, str]:
+    """The permission bits of a test run's scratch."""
+    found = metadata(scratch.0).map_err((error) => str(error))?
+    return Ok(found.permissions().mode() & 511)
+
+
 def governed_shell(script: str, private: Path) -> Result[bool, str]:
     """Run one shell command as a contained test launch with `private` as its temporary directory."""
     programs = ["/bin/bash", "/usr/bin/touch"]
@@ -34,13 +151,21 @@ def governed_shell(script: str, private: Path) -> Result[bool, str]:
     reads = [path for path in candidates if Path(path).exists()] + programs
     # A dynamically linked `bash` may start `touch` only when its ELF loader may be executed, so the scope names it.
     execute = compiler_executables(reads, programs)?
-    authority = LaunchAuthority(
-        policy="", decision="", contained=true, read=reads, write=[], execute=execute, environment=Some(["PATH"]),
-    )
+    # The launch is decided from the toolchain's checked host declarations, as a test executable's is, so the private
+    # directory enters the policy the program reads as well as its containment.
+    grants = [f"host.fs.read:path={path}" for path in reads] + [
+        f"host.process.spawn:executable={path}" for path in execute
+    ] + ["host.env.read:key=PATH"]
+    cwd = Path.cwd().map_err((error) => error.message())?
+    authority: LaunchAuthority = prepare_launch_authority(
+        rust_harness_catalog("debug")?, "governed", "probe", [(cwd.0, grants)], None,
+    )?
+    assert len(authority.provision) > 0, "the checked host declarations name no filesystem capability"
     mut command = Command.new("/bin/bash")
     command.arg("-c").arg(script)
+    temporary = (private.0, private.parent().0)
     mut child = start_governed(
-        "/bin/bash", command, authority, [], Stdio.null(), Stdio.null(), Stdio.null(), None, Some(private.0),
+        "/bin/bash", command, authority, [], Stdio.null(), Stdio.null(), Stdio.null(), None, Some(temporary),
     )?
     status = child.wait().map_err((error) => str(error))?
     return Ok(status.success())

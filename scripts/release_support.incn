@@ -26,6 +26,9 @@ from release_processes import (
 )
 from release_residents import ReleaseResidents
 
+# The version of the toolchain this checkout builds, stamped from the line's home by `line_version.incn`. A relink's
+# bootstrap compiles these scripts against the installed toolchain's kernel Loaves, which lack `incan_loaf_names`'s
+# `TOOLCHAIN_VERSION` until a base toolchain ships it, so the value is a stamped literal until then.
 pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.17"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 # How long one release step may run unless `--timeout` says otherwise. The longest step a release runs, the seed's

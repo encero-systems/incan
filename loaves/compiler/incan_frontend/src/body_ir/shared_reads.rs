@@ -26,6 +26,7 @@ mod consumed_reads;
 mod cursor_reads;
 mod derived_reads;
 mod ended_loans;
+mod entry_walks;
 mod lookup_reads;
 mod loop_reads;
 pub(super) mod match_reads;
@@ -1072,6 +1073,7 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
             | bir::HelperOp::SetNotContains
             | bir::HelperOp::DictContainsKey
             | bir::HelperOp::DictNotContainsKey
+            | bir::HelperOp::BytesConcat
     )
 }
 

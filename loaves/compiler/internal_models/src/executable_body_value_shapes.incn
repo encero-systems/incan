@@ -48,6 +48,7 @@ pub def describe_helper_op() -> Description:
         variant_schema(b"\x24\x92\x03\x94\x9f\x1f", "TextCodecErrorsValid", []),
         variant_schema(b"\xce\x3f\x1b\x1f\x2d\x41", "InstallPanicHook", []),
         variant_schema(b"\xf9\x67\x0d\xff\xc3\xc6", "RangeListFill", []),
+        variant_schema(b"\xd5\xaf\x6e\xc7\x09\x48", "BytesConcat", []),
     ])
 
 pub def describe_implemented_trait() -> Description:

@@ -3,7 +3,8 @@
 use super::{InputFlow, TypeChecker, checked, flow, flow_summary};
 
 /// An immutable ordinary slot may receive one selected call's fresh closed result. A returned view remains stored
-/// caller-owned state and must not borrow this route merely because its presented value type matches the slot.
+/// caller-owned state and does not take this route merely because its presented value type matches the slot: it is
+/// passed as its source place, here a whole borrowed parameter, which is refused as that parameter is.
 #[test]
 fn ordinary_argument_accepts_only_fresh_closed_selected_call_results() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = checked(
@@ -19,36 +20,28 @@ fn ordinary_argument_accepts_only_fresh_closed_selected_call_results() -> Result
             .any(|(owner, flow)| { owner.declaration_name == "inspect" && matches!(flow, InputFlow::Checked { .. }) })
     );
 
-    let refused_source = "def view(value: Borrowed[bytes], marker: Owned[int] = 0) -> Borrowed[bytes] from value:\n    return value\ndef observe(value: bytes) -> int:\n    return len(value)\ndef inspect(value: Borrowed[bytes], proof: Owned[int] = 0) -> int:\n    return observe(view(value))\n";
-    let refused = checked(refused_source)?;
-    let state = refused
-        .type_info
-        .protocols
-        .explicit_input_flow
-        .iter()
-        .find(|(owner, _)| owner.declaration_name == "inspect")
-        .map(|(_, state)| state)
-        .ok_or("missing returned-view argument flow")?;
-    let InputFlow::Unavailable(unavailable) = state else {
-        return Err(format!("returned view entered ordinary closed-result route: {state:?}").into());
-    };
-    assert_eq!(
-        unavailable.reason,
-        "ordinary argument requires inferred access or mutable binding facts"
-    );
-    assert_eq!(
-        refused_source.get(unavailable.span.start..unavailable.span.end),
-        Some("view(value)")
-    );
-    assert!(
-        !refused.errors.is_empty()
-            && refused
-                .errors
-                .iter()
-                .all(|error| error.stable_code() == Some("INCAN-T0123")),
-        "unrelated returned-view diagnostics: {:?}",
-        refused.errors
-    );
+    // A view of a whole borrowed parameter gets what that parameter gets as a plain argument: both wait for the
+    // parameter's inferred access proof, which checking does not have.
+    for source in [
+        "def view(value: Borrowed[bytes], marker: Owned[int] = 0) -> Borrowed[bytes] from value:\n    return value\ndef observe(value: bytes) -> int:\n    return len(value)\ndef inspect(value: Borrowed[bytes], proof: Owned[int] = 0) -> int:\n    return observe(view(value))\n",
+        "def observe(value: bytes) -> int:\n    return len(value)\ndef inspect(value: Borrowed[bytes], proof: Owned[int] = 0) -> int:\n    return observe(value)\n",
+    ] {
+        let refused = checked(source)?;
+        assert!(
+            !refused.errors.is_empty()
+                && refused
+                    .errors
+                    .iter()
+                    .all(|error| error.stable_code() == Some("INCAN-T0123")),
+            "{source}\n{:?}",
+            refused.errors
+        );
+        let closed_result = refused.type_info.protocols.explicit_input_flow.values().any(|state| {
+            matches!(state, InputFlow::Checked { graph, .. }
+                if graph.value_uses.values().any(|value_use| value_use.kind == flow::ValueUseKind::CallResult))
+        });
+        assert!(!closed_result, "a returned view took the closed-result route");
+    }
     Ok(())
 }
 

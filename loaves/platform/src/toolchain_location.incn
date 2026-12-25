@@ -1,8 +1,9 @@
 """The installed generation selected by an Incan home's executable entry point."""
 
-from rust::std::fs import read_link
+from rust::std::fs import read_link, symlink_metadata
 from rust::std::io import ErrorKind
 from std.primitives.fs import Path
+from loaf.path_components import place_below
 
 pub const TOOLCHAINS: str = "toolchains"
 pub const OVEN_MEMBER: str = "bin/incan"
@@ -18,18 +19,27 @@ pub def selector_target(generation: str) -> str:
 
 pub def executable_generation(home: str, executable: str) -> Option[str]:
     """Recognize an Oven executed at its generation's physical path, including during staged qualification."""
-    if not executable.startswith(home + "/"):
-        return None
-    return generation_member(executable[len(home) + 1:])
+    match place_below(executable, home):
+        Some(relative) => return generation_member(relative)
+        None => return None
 
 
 pub def active_generation(home: str) -> Result[Option[str], str]:
-    """Read the exact managed link, with a missing, regular or externally linked entry identifying an earlier home."""
+    """
+    Read the exact managed link, with a missing, regular or externally linked entry identifying an earlier home. The
+    entry's kind is read before its link: Windows reports a regular file to `read_link` with an unnamed error kind.
+    """
     selector = Path(value=home).join(OVEN_MEMBER).value
+    match symlink_metadata(selector):
+        Err(error) =>
+            if error.kind() == ErrorKind.NotFound:
+                return Ok(None)
+            return Err(f"cannot read toolchain selector {selector}: {error}")
+        Ok(entry) =>
+            if not entry.file_type().is_symlink():
+                return Ok(None)
     match read_link(selector):
         Err(error) =>
-            if error.kind() == ErrorKind.NotFound or error.kind() == ErrorKind.InvalidInput:
-                return Ok(None)
             return Err(f"cannot read toolchain selector {selector}: {error}")
         Ok(link) =>
             target = str(link.to_string_lossy())

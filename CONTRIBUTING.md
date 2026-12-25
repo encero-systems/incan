@@ -22,6 +22,8 @@ git config core.hooksPath "$PWD/.githooks"
 incan run examples/simple/hello.incn
 ```
 
+On Windows, clone into a short folder such as `C:\src\incan`, or clone with `git clone -c core.longpaths=true`: a tracked path has at most 200 characters, and Windows opens a path of more than 259 only with the long-path setting, so a root of up to 58 characters works without it. Git on Windows does not see the executable bit, so mark a new program that starts with `#!` with `git update-index --chmod=+x PATH`; a check refuses one committed without it. The `make` recipes need a POSIX shell with `awk` and `xargs`: on Windows, run them from Git Bash with `make` installed. `.claude/skills` is the repository's one tracked link, to `.agents/skills`; a Windows checkout without link rights writes it as a small text file holding that target, so there the skills are read from `.agents/skills`.
+
 The hook setup selects `.githooks/`. Commit messages are authored by their committer and carry no tool attribution, session trailer or generation footer.
 
 ## Find the owning boundary

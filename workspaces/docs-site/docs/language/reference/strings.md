@@ -7,6 +7,8 @@
 
 Both have frozen forms for constants, `FrozenStr` and `FrozenBytes`. `FrozenStr` has every `str` method and also `is_empty() -> bool`; `FrozenBytes` has `decode` and also `len() -> int` and `is_empty() -> bool`.
 
+A bytes literal (`b"..."`) is a `bytes`. Where `FrozenBytes` is expected it is a `FrozenBytes`, and so it is at a union or `Option` destination whose only bytes type is `FrozenBytes` (`FrozenBytes | int`, `Option[FrozenBytes]`).
+
 ## `str` and `FrozenStr` destinations
 
 | Value | Accepted where this is expected | Value at the destination |
@@ -142,9 +144,32 @@ def main() -> None:
 
 `decode` evaluates and validates the encoding label first, then the error policy, then the receiver, regardless of the written order of named arguments. Each expression runs once. A rejected encoding skips the policy and receiver; a rejected policy skips the receiver. These rules also apply to `FrozenBytes`.
 
+## `bytes` operators
+
+| Expression | Operands | Result |
+| --- | --- | --- |
+| `a + b` | Two `bytes` or `FrozenBytes` values | A new `bytes`: `a` followed by `b`; in a `const`, a `FrozenBytes` |
+| `b += c` | A `bytes` target and a `bytes` or `FrozenBytes` value | Writes `b + c` to the target (see [Compound assignment](numeric_semantics.md#compound-assignment)) |
+
+Bytes and text never convert into each other implicitly. Refused (`INCAN-T0001`): `+` or `+=` with one bytes operand and one text operand, in either order, with a hint to encode the text with `encode()` or decode the bytes with `decode()`; and `+` with one bytes operand and one of another type.
+
+```incan
+const MAGIC: FrozenBytes = b"\x89PNG"
+
+def main() -> None:
+    header = MAGIC + b"\r\n"                # accepted: a new bytes
+    mut packet = header + b"body"           # accepted
+    packet += MAGIC                         # accepted
+    labeled = packet + "end"                # refused: encode the text with "end".encode()
+```
+
 ## F-strings
 
 An f-string interpolates any expression between `{` and `}`; the value is formatted through `Display`. The only supported format spec is `?`, which selects `Debug`. Any other format spec is refused with `INCAN-T0001`.
+
+The braces hold exactly one expression, optionally followed by `:` and a format spec. Spaces around the expression are allowed, and a string literal or a nested f-string in it may hold `{` and `}`. A line break inside an interpolation is allowed only within an open bracket of its expression, as in a call wrapped over several lines.
+
+Refused (`INCAN-P0001`), at the first token that does not belong: empty braces; text that is not an expression, such as `{a +}` or `{g(a}`; anything after the expression, such as a second expression (`{a b}`, `{a, b}`), a keyword (`{1 if c else 0}`), `=` or a comment; and text after the `?` spec. Incan has no conditional expression of the form `a if condition else b`: choose the value with a [`match` expression](match_patterns.md#match-values) before the f-string and interpolate its name.
 
 | Spec | Formatting |
 | --- | --- |

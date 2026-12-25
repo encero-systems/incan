@@ -397,6 +397,7 @@ class SourceProjector:
                     if nominal_kind(boundary.owner.split(":")[0]):
                         marks.mark_member_spans(owners[first_owner].key, text, boundary.start, byte_start)
                 byte_start += len(text.encode("utf-8"))
+        declarations.extend(reexport_surface(header))
         header_semantic, module_docs = split_lines(header)
         if module_docs != "":
             docs.append(("", module_docs))
@@ -715,8 +716,25 @@ def stable_member_declaration(identity: str) -> str:
     return ""
 
 
+def reexport_surface(header: list[LogicalLine]) -> list[str]:
+    """
+    The `pub from` lines of a module's header, each a name the module publishes. Every module whose imports reach this
+    one reads its declaration index, so a re-export that changes what it names, or where from, checks those readers
+    again; any other import edit does not.
+    """
+    mut surface: list[str] = []
+    for line in header:
+        statement = line.text.strip()
+        if statement.startswith("pub from "):
+            surface.extend(["reexport", "\n", statement, "\n"])
+    return surface
+
+
 pub def declaration_index_key(origin: str, path: str) -> RecordKey:
-    """Name the body-independent declaration surface used to invalidate project declaration readers before checking."""
+    """
+    Name the body-independent declaration surface, its declarations and its re-exports, used to invalidate project
+    declaration readers before checking.
+    """
     return source_key(SourceFamily.DeclarationIndex, origin, path, "module")
 
 

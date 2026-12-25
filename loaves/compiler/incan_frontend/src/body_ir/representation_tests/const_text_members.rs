@@ -36,3 +36,25 @@ fn const_members_compare_with_runtime_members() -> Result<(), Box<dyn std::error
     }
     Ok(())
 }
+
+/// A const declared `FrozenStr` or `FrozenBytes` keeps its type in a runtime tuple list, so each member reaches a
+/// parameter of that type.
+#[test]
+fn consts_declared_frozen_keep_their_type_in_a_runtime_literal() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "const ID: FrozenBytes = b\"\\x01\"\nconst SELECTOR: FrozenStr = \"record\"\n\n\
+        def want(identity: Option[FrozenBytes], selector: Option[FrozenStr]) -> int:\n    return 1\n\n\
+        def run() -> None:\n    for identity, selector in [(ID, SELECTOR)]:\n        \
+        assert want(Some(identity), Some(selector)) == 1\n";
+    super::borrowed_plans::lowered(source)?;
+    Ok(())
+}
+
+/// A frozen value that is not a const keeps its type in a runtime tuple list.
+#[test]
+fn a_runtime_frozen_value_keeps_its_type_in_a_runtime_literal() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def want(value: FrozenStr) -> int:\n    return len(value)\n\n\
+        def run(value: FrozenStr) -> None:\n    pairs = [(value, 1)]\n    for text, count in pairs:\n        \
+        assert want(text) + count == 4\n";
+    super::borrowed_plans::lowered(source)?;
+    Ok(())
+}

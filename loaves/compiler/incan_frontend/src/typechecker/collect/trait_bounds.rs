@@ -360,7 +360,24 @@ impl TypeChecker {
         if let Some(SymbolKind::Trait(info)) = self.source_dependency_member_symbol_kind(module_path, trait_name) {
             return Some(info);
         }
+        if let Some((owner, declared)) = self.derive_entry_declaration(module_path, trait_name) {
+            return self.lookup_imported_module_trait(&owner, &declared);
+        }
         self.lookup_trait_info(trait_name).cloned()
+    }
+
+    /// The trait a project module's `__derives__` entry names when the module imports it rather than declares it, as
+    /// the entry's checked identity gives it: `Encoder` after `from std.serde.json import Serialize as Encoder`.
+    pub(in crate::typechecker) fn derive_entry_declaration(
+        &self,
+        module_path: &[String],
+        name: &str,
+    ) -> Option<(Vec<String>, String)> {
+        let identity = self
+            .dependency_derivable_trait_identities
+            .get(&format!("{}.{name}", module_path.join(".")))?;
+        let (owner, declared) = self.canonical_trait_source_target(identity)?;
+        (owner != module_path || declared != name).then_some((owner, declared))
     }
 
     /// Return whether a module-qualified trait may be adopted through `@derive(...)`: the module lists it among its

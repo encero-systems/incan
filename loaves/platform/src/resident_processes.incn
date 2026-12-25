@@ -9,6 +9,7 @@ from rust::std::time import Duration, Instant
 from std.fs import Path
 from directory_retention import remove_retained_tree
 from error_text import io_result
+from path_components import path_within, same_place
 
 pub const ENGINE_ROLE: str = " --internal-engine "
 pub const SETTLEMENT_ROLE: str = " --internal-engine-settlement "
@@ -120,7 +121,7 @@ def scratch_residents(directory: Path) -> Result[list[ResidentProcess], str]:
 def stop_at_recorded_path(oven: Path, home: Path, bakery: str, owned: Path) -> Result[None, str]:
     """Keep the stop inside scratch if an owned path has been replaced with a symbolic link."""
     physical = io_result(owned.resolve())?
-    if physical.0 != owned.0:
+    if not same_place(physical.0, owned.0):
         return Err(f"resident path changed from {owned.0} to {physical.0}")
     return stop(oven, home, bakery)
 
@@ -131,7 +132,7 @@ pub def resident_within(command: str, root: str) -> bool:
         Some(store) => Some(store)
         None => worker_home(command)
     match selected:
-        Some(path) => return path == root or path.startswith(root + "/")
+        Some(path) => return path_within(path, root)
         None => return false
 
 
@@ -178,21 +179,24 @@ pub def engine_store(command: str) -> Option[str]:
 pub def snapshot_worker_bakery(command: str) -> Option[str]:
     """Read the Bakery from the compiler worker's console directory and cross-check its snapshot authority."""
     if let Some(arguments) = worker_arguments(command):
-        console = "/" + SNAPSHOT_WORKER_DIRECTORY
-        fields = arguments.split(console + " ")
-        if len(fields) == 2 and fields[1].startswith(fields[0] + console + "/snapshot-authorities/"):
-            return Some(fields[0])
+        for separator in separators():
+            console = separator + SNAPSHOT_WORKER_DIRECTORY.replace("/", separator)
+            authorities = console + separator + "snapshot-authorities" + separator
+            fields = arguments.split(console + " ")
+            if len(fields) == 2 and fields[1].startswith(fields[0] + authorities):
+                return Some(fields[0])
     return None
 
 
 pub def worker_home(command: str) -> Option[str]:
     """Read the compiler home's owners directory after the readiness socket and before the optional authority."""
     if let Some(arguments) = worker_arguments(command):
-        owners = arguments.split("/owners /")
-        if len(owners) > 1:
-            return Some(owners[0])
-        if arguments.endswith("/owners"):
-            return Some(arguments[:-len("/owners")])
+        for separator in separators():
+            owners = arguments.split(f"{separator}owners ")
+            if len(owners) > 1 and absolute_text(owners[1]):
+                return Some(owners[0])
+            if arguments.endswith(f"{separator}owners"):
+                return Some(arguments[:-len(f"{separator}owners")])
     return None
 
 
@@ -202,9 +206,30 @@ def worker_arguments(command: str) -> Option[str]:
     if len(role) != 2:
         return None
     ready = role[1].split(".ready ")
-    if len(ready) > 1 and ready[1].startswith("/"):
+    if len(ready) > 1 and absolute_text(ready[1]):
         return Some(".ready ".join(ready[1:]))
     return None
+
+
+def separators() -> list[str]:
+    """The separators a resident's paths can be spelled with in its command: on Windows `\\` as well as `/`."""
+    if OS == "windows":
+        return ["/", "\\"]
+    return ["/"]
+
+
+def absolute_text(text: str) -> bool:
+    """
+    Whether a command's text continues with an absolute path: `/`, or on Windows a drive (`C:\\` or `C:/`) or a
+    network or verbatim path (`\\\\`).
+    """
+    if text.startswith("/"):
+        return true
+    if OS != "windows":
+        return false
+    if text.startswith("\\\\"):
+        return true
+    return len(text) >= 3 and text[1] == ":" and text[2] in "\\/"
 
 
 pub def process_rows() -> Result[list[ResidentProcess], str]:

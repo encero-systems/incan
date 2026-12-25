@@ -10,7 +10,7 @@ Release qualification starts from the immutable host bundle in `build-toolchain.
 incan run scripts/verify_installation.incn -- target/release-verification --jobs 2 --timeout 120
 ```
 
-The selected installation comes from `INCAN_HOME`; `INCAN_LSP` may select its matching server. Each invocation creates and retains one `run.*` evidence directory below the supplied output. It contains the compiler, Oven, Rust-facet, LSP, and contract logs; input digests; the Oven test totals `oven-tests.comic`; the census counts `counts.comic`; and the summary. The supported release hosts are macOS arm64 and Linux x86_64.
+The selected installation comes from `INCAN_HOME`; `INCAN_LSP` may select its matching server. Each invocation creates and retains one `run.*` evidence directory below the supplied output. It contains the compiler, Oven, Rust-facet, LSP, and contract logs; input digests; the Oven test totals `oven-tests.comic`; the census counts `counts.comic`; and the summary. The supported release hosts are macOS arm64 and Linux x86_64. The release workflow takes its hosts from one table, each with its runner, target and program suffix, and runs a host only when `build-toolchain.comic` pins a seed for it: Windows x86_64 (`x86_64-pc-windows-msvc`, whose programs are `incan.exe` and `incan-lsp.exe`) joins when its line is added there, and the release bootstrap then carries `install.ps1` for it beside `install.sh`, run as `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1`. CI's Windows job is switched on by the same line.
 
 The composite install action performs only work that must happen before an Incan command exists: read the checked-in target pin, install Rust 1.98.0 with `rustc-dev`, pull the immutable OCI bundle with oras, install its archive, and export the installed commands. Any requested verification then runs the Incan program above.
 
@@ -33,7 +33,7 @@ The seed census is read back instead of run when a finished census of the same t
 
 The candidate census must have the same case keys as the seed census over the same committed fixture tree, preserve every seed PASS, and preserve the committed baseline. A fresh installation at another source, home, and Rust-sysroot path must reproduce every direct candidate outcome. Linux additionally pulls the pinned Clang artifact with oras and unpacks it through Incan libraries; macOS evidence does not establish that branch.
 
-The toolchain version directory remains `0.6.0-dev.17` because it is the installed release identity, not an orchestration name.
+The toolchain version directory is named by the line's version because that is the installed release identity, not an orchestration name.
 
 ## Publication
 

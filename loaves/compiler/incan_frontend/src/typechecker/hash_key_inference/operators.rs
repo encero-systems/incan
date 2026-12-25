@@ -104,17 +104,21 @@ impl TypeChecker {
         let mut pending = parameter
             .bounds
             .iter()
-            .map(|bound| bound.name.as_str())
+            .map(|bound| bound.name.clone())
             .collect::<Vec<_>>();
         let mut seen = HashSet::new();
         while let Some(bound) = pending.pop() {
-            if seen.insert(bound)
-                && let Some(info) = self.lookup_semantic_trait_info(bound)
+            if let Some(info) = self.lookup_semantic_trait_info(&bound)
+                && seen.insert(bound)
             {
                 if info.methods.contains_key(method) {
                     return true;
                 }
-                pending.extend(info.supertraits.iter().map(|(name, _)| name.as_str()));
+                pending.extend(
+                    info.supertraits
+                        .iter()
+                        .map(|supertrait| self.bound_name_here(supertrait)),
+                );
             }
         }
         false

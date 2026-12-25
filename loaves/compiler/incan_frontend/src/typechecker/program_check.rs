@@ -272,6 +272,7 @@ impl TypeChecker {
         self.source_type_declaration_names = Self::collect_source_type_declaration_names(&program.declarations);
         self.source_type_alias_names = Self::collect_source_type_alias_names(&program.declarations);
         self.const_decls.clear();
+        self.frozen_spelled_consts.clear();
         self.local_static_declarations.clear();
         self.local_function_decls.clear();
         self.receiver_plan_inputs = Default::default();
@@ -542,6 +543,7 @@ impl TypeChecker {
         }
         self.refuse_untyped_values();
         self.finish_async_call_uses(0);
+        self.note_shadowed_adoption_refusals();
         // Split fatal errors from non-fatal diagnostics.
         let all = std::mem::take(&mut self.errors);
         let (fatal, non_fatal): (Vec<_>, Vec<_>) = all

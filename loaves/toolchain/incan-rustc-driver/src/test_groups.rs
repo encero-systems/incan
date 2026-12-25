@@ -16,12 +16,14 @@ use std::collections::HashSet;
 use crate::test_entries::{EntryWriter, PREFIX, Stage, constructor_spellings};
 use incan_driver::testing::types::{FixtureInfo, FixtureScope};
 use incan_lang::lang::conventions::NONE_TYPE_NAME;
+use incan_semantics_core::authority::TEST_CASES_CHANNEL;
 
 /// The group's native entry.
 pub(crate) const GROUP: &str = "incan_case_group";
 
-/// The environment variable the runner names a group's selected case entries in, separated by commas.
-const SELECTED_CASES: &str = "INCAN_TEST_CASES";
+/// The environment variable the runner names a group's selected case entries in, separated by commas: the test
+/// runner's member of the launcher's reserved names.
+const SELECTED_CASES: &str = TEST_CASES_CHANNEL;
 
 /// One case a group runs: the function that runs it, the marker the group prints and selects it by, the test's return
 /// type, whether that function is async, and the shared `yield` fixtures it needs, each after those it depends on.

@@ -1,0 +1,11 @@
+# behavior: sorted() of any walked source refuses items whose type does not implement Ord, naming the item type.
+# expect-diagnostic: INCAN-T0001
+
+@derive(Eq, Hash, Clone)
+model Key:
+    pub name: str
+
+
+def main() -> None:
+    members = {Key(name="a")}
+    println(len(sorted(members)))

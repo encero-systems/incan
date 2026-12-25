@@ -25,6 +25,7 @@ from native_build import (
     build_standard_packages,
     build_support_tool,
     driver_selection_environment,
+    private_bakery,
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
@@ -36,7 +37,7 @@ from oven_test_program import default_jobs, host_memory, shared_memory
 from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
 from release_git import command_text
 from release_helpers import host_target
-from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
+from release_registry_supply import clear_relink_registry_scratch, publish_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
@@ -48,7 +49,7 @@ from relink_install_mode import DriverInstall, driver_install, installs
 from relink_seed import native_sources_changed, select_seed_source
 from relink_seed_search import clean_commit, record_installed_source
 from relink_seed_standard import (
-    SEED_STANDARD_SOURCE, match_seed_standard_names, matches_seed_standard_sources, working_sources_match_seed,
+    clone_relink_source, seed_standard_context, working_sources_match_seed,
 )
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
@@ -60,8 +61,9 @@ const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
 const RUST_SYSROOT: str = "sysroot"
 # Where a home relink builds its next generation, inside the home and beside its installation.
 pub const CANDIDATE_HOME: str = "relink-candidate"
-# The candidate's packed toolchain, which its own home installs first and the commit installs into the home.
-const CANDIDATE_ARCHIVE: str = "toolchain.tar.zst"
+# The candidate's packed toolchain, which its own home installs first and the commit installs into the home. It never
+# leaves the home, so it is a packed tree, which each installation clones, not an archive each would unpack.
+const CANDIDATE_ARCHIVE: str = "packed.toolchain"
 
 
 pub model Relink:
@@ -95,6 +97,8 @@ pub model Relink:
     # Build this tree's Oven and support reader beside the driver, before it is installed: a release whose seed's tools
     # speak other driver protocols than the candidate driver needs tools of the candidate's generation.
     pub candidate_tools: bool = false
+    # The relink's candidate home, which it removes once committed: its steps build in its own Bakery.
+    pub private_home: bool = false
 
     pub def compiler_home(self) -> Path:
         """Select the candidate's provider home for releases and the derived home for standalone relinks."""
@@ -119,13 +123,19 @@ pub model Relink:
             helper_home=self.helper_home,
             seed_source=self.seed_source,
             install=self.install,
+            private_home=self.private_home,
         )
 
     pub def in_candidate(self, candidate: Path) -> Relink:
         """This relink building in the candidate home `candidate`, with every later step run by its own Oven."""
         mut building = self.built_by(candidate.joinpath("bin/incan"))
         building.toolchain_home = candidate
+        building.private_home = true
         return building
+
+    pub def readmit_home(self, timings: Path = Path(""), step: str = "") -> Result[None, str]:
+        """Re-admit this relink's home with its builder; a home the relink removes is re-admitted in its own Bakery."""
+        return readmit(self.builder, self.toolchain_home, [], timings=timings, step=step, private=self.private_home)
 
 
 pub model DriverBuild:
@@ -195,10 +205,10 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
        Oven or the home's own, and install the driver there.
     4. Rebuild the support crates and standard Loaves with the relinked compiler. The seed helper prepares these
        inputs only when the installed and candidate Platform sources match.
-    5. Pack the candidate's toolchain with the release's own pack, install the archive into the candidate with its
-       own install, and build and run one program through the candidate's Oven and compiler.
-    6. Commit as a release install does: the candidate's Oven installs the archive into the home and selects their
-       complete generation in one step. The candidate is removed, and the program runs again through the home.
+    5. Pack the candidate's toolchain with the release's own pack, as a packed tree, install it into the candidate
+       with its own install, and build and run one program through the candidate's Oven and compiler.
+    6. Commit as a release install does: the candidate's Oven installs the same packed tree into the home and selects
+       their complete generation in one step. The candidate is removed, and the program runs again through the home.
     """
     started = Instant.now()
     toolchain = installed_toolchain(relink.toolchain_home)?
@@ -276,7 +286,6 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
             schema=compiled.schema,
             conductor=compiled.tools.conductor,
             helper=helper,
-            build_candidate_helper=build_support_here and not early_support,
             compiler_home=compiler_home,
             source_identity=decision.identity,
         )
@@ -320,6 +329,7 @@ def prepare_relink_build(
             mut bootstrap = context.clone()
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
+            bootstrap.private_home = true
             match publish_relink_providers(bootstrap, toolchain, seed_version, seed, support):
                 Ok(stdlib) =>
                     bootstrap.stdlib = stdlib
@@ -346,31 +356,6 @@ def publish_relink_providers(
     return Ok(standards.stdlib)
 
 
-pub def seed_standard_context(context: NativeContext, seed: str, installed_stdlib: Path) -> Result[NativeContext, str]:
-    """Use the seed's standard modules with the candidate's Rust support and complete package catalog."""
-    if seed == "" or matches_seed_standard_sources(context, seed, installed_stdlib)?:
-        return Ok(context)
-    revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
-    root = context.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(revision).joinpath(seed)
-    seed_directories = command_text(
-        "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
-    )?
-    directories = seed_directories.split("\n")
-    sources = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
-    if len(sources) == 0:
-        return Err(f"the seed has no standard module sources at {seed}")
-    if not root.exists():
-        make_directory(root.parent())?
-        clone_relink_source(context.repo, root, revision)?
-        arguments = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"] + sources
-        _ = command_text("git", arguments)?
-    _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
-    mut standards = context.with_repo(root)
-    standards.stdlib = root.joinpath("loaves/stdlib").0
-    match_seed_standard_names(installed_stdlib, Path(standards.stdlib), directories)?
-    return Ok(standards)
-
-
 model CompiledRelink:
     """The driver a relink built, its unit schema, the tools built beside it, and when compiling began and ended."""
 
@@ -395,7 +380,7 @@ def compile_relink(
     prepared = started.elapsed().as_secs_f64()
     mut selected = relink.built_by(Path(tools.builder))
     selected.stdlib = tools.stdlib
-    built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log)?
+    built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log, tools.private_home)?
     mut compiled = CompiledRelink(built=built, prepared=prepared, compiled=started.elapsed().as_secs_f64())
     println(f"{relink.profile} driver built: {compiled.built.executable.0}")
     if driver_install()? == DriverInstall.Oven:
@@ -420,7 +405,7 @@ def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> 
     """Readmit the homes for the driver installed into the relinked home and rebuild the standard providers with it."""
     if relink.readmit:
         # The refreshed homes select the new generation. A retained reader can still use the prior pair.
-        readmit(relink.builder, relink.toolchain_home, [])?
+        relink.readmit_home()?
         if not relink.use_candidate_home:
             refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, relink.toolchain_home.0)?
     if let Some(built_helper) = helper:
@@ -429,7 +414,7 @@ def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> 
         # The support helper admitted the providers using its own installation-page format. The consumer may
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if relink.readmit:
-            readmit(relink.builder, relink.toolchain_home, [])?
+            relink.readmit_home()?
         # Standard publication rewrites provider paths. Carry those paths and their admitted driver to the
         # compiler home, so its next build sees the final externs and search roots.
         if not relink.use_candidate_home:
@@ -447,8 +432,6 @@ pub model InstalledRelink:
     # This tree's Oven, built when the installed Oven could not be kept.
     pub conductor: Option[Path]
     pub helper: Option[Path]
-    # The candidate can build its own helper when the native provider APIs already match.
-    pub build_candidate_helper: bool
     pub compiler_home: Path
     # The source rule and digest that identify the Oven selected for the candidate.
     pub source_identity: Option[JsonValue]
@@ -512,20 +495,17 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     # With a helper, `rebuild_standard` re-admits the candidate with the installed driver right after it withdraws the
     # seed's standard providers, before anything reads the admission. An admission here would verify those providers.
     if building.readmit and relinked.helper is None:
-        readmit(building.builder, building.toolchain_home, [], timings=timings, step="relink-driver-readmission")?
+        building.readmit_home(timings, "relink-driver-readmission")?
     if let Some(helper) = relinked.helper:
         # 4. The support crates and the standard Loaves, with the relinked compiler.
         rebuild_standard(standard_context(building)?, helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if building.readmit:
-            readmit(building.builder, building.toolchain_home, [], timings=timings, step="relink-standard-readmission")?
-        context = standard_context(building)?
-        if relinked.build_candidate_helper:
-            candidate_helper = prepare_candidate_support(context)?
-            complete_registry_supply(context, candidate_helper, target, supply)?
-        else:
-            complete_registry_supply(context, helper, target, supply)?
+            building.readmit_home(timings, "relink-standard-readmission")?
+        # The candidate's Oven is of this tree's generation, so its readmission writes the page the candidate reads.
+        if publish_registry_supply(standard_context(building)?, target, supply)?:
+            building.readmit_home(timings, "registry-supply-readmit")?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
     context = standard_context(building)?
     identity = match relinked.source_identity:
@@ -619,6 +599,7 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
             jobs=default_jobs(get_or("INCAN_JOBS", ""), 4),
             memory=shared_memory(host_memory()),
             timeout_seconds=DEFAULT_STEP_TIMEOUT_SECONDS,
+            private_home=relink.private_home,
         ),
     )
 
@@ -635,13 +616,6 @@ def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
         io_result(root.remove_tree())?
     clone_relink_source(relink.repo, root, seed)?
     return Ok(root)
-
-
-def clone_relink_source(repository: Path, destination: Path, revision: str) -> Result[None, str]:
-    """Materialize tool sources from one verified revision in a new private checkout."""
-    _ = command_text("git", ["clone", "--quiet", "--shared", "--no-checkout", repository.0, destination.0])?
-    _ = command_text("git", ["-C", destination.0, "checkout", "--quiet", "--detach", revision])?
-    return Ok(None)
 
 
 def rebuild_standard(context: NativeContext, helper: Path) -> Result[None, str]:
@@ -967,15 +941,20 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
 
 
 def build_driver(
-    relink: Relink, builder: str, sysroot: str, compiler_home: Path, log: Path,
+    relink: Relink, builder: str, sysroot: str, compiler_home: Path, log: Path, private: bool = false,
 ) -> Result[DriverBuild, str]:
-    """Build the driver with the Oven that reads the selected compiler's products, keeping its output in `log`."""
+    """
+    Build the driver with the Oven that reads the selected compiler's products, keeping its output in `log`. In a
+    `private` compiler home, one the relink removes, it builds in that home's own Bakery, as the home's providers did.
+    """
     make_directory(log.parent())?
     mut command = Command.new(builder)
     command.current_dir(relink.repo.0).arg("build").arg(str(DRIVER_LOAF)).arg("--profile").arg(relink.profile)
     command.env("OVEN_TRACE", "-").env("RUSTC", f"{sysroot}/bin/rustc")
     command.env("INCAN_STDLIB", relink.stdlib).env("INCAN_HOME", compiler_home.0)
     command.env("OVEN_ENGINE_BINARY", builder)
+    if private:
+        command.env("INCAN_BAKERY", private_bakery(compiler_home).0)
     if relink.trace_directory != "":
         command.env("INCAN_ENGINE_TRACE", relink.trace_directory).env("INCAN_NATIVE_TIMING", "1")
         command.env("INCAN_ENGINE_REQUEST", "release-driver-build")
@@ -1245,13 +1224,14 @@ def replace_text(target: Path, text: str) -> Result[None, str]:
 
 pub def readmit(
     builder: str, home: Path, removed: list[str], seed_driver_home: str = "", timings: Path = Path(""), step: str = "",
+    private: bool = false,
 ) -> Result[None, str]:
     """
     Ask `builder` to re-admit the installation in `home` after this relink rewrote its manifest, and to retire the
     admission records of the compiler files the relink removed, `removed`. An installed generation is otherwise frozen,
     so without this the home keeps selecting the driver it admitted first. For an inherited driver, `seed_driver_home`
     identifies the admitted installation that can authenticate it. The re-admission appends its row, `step`, to
-    `timings`.
+    `timings`. A `private` home, one the relink removes, is re-admitted in its own Bakery.
     """
     started = Instant.now()
     mut command = Command.new(builder)
@@ -1259,6 +1239,8 @@ pub def readmit(
     selection = driver_selection_environment(home, seed_driver_home)
     for name in selection.keys():
         command.env(name, selection[name])
+    if private:
+        command.env("INCAN_BAKERY", private_bakery(home).0)
     for path in removed:
         command.arg(path)
     output = command.output().map_err((error) => f"cannot run {builder}: {error.to_string()}")?
