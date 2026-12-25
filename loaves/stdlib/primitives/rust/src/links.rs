@@ -18,7 +18,8 @@ pub fn create_junction(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::
 }
 
 /// Remove the junction `link` and leave its folder and everything in it. Anything that is not a junction is refused
-/// with [`io::ErrorKind::InvalidInput`], so a real folder is never removed. A junction whose folder is gone is removed.
+/// with [`io::ErrorKind::InvalidInput`], so a real folder is never removed, and neither is the folder at which a volume
+/// is mounted, which Windows marks as it marks a junction. A junction whose folder is gone is removed.
 pub fn remove_junction(link: impl AsRef<Path>) -> io::Result<()> {
     host::remove_junction(link.as_ref())
 }
@@ -90,7 +91,7 @@ mod host {
 }
 
 #[cfg(windows)]
-mod host {
+pub(crate) mod host {
     //! Write and recognize the mount-point reparse data that makes a folder a junction.
 
     use super::invalid;
@@ -108,6 +109,8 @@ mod host {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    /// How the target of a mounted volume starts.
+    const VOLUME: &[u8] = br"\\?\Volume{";
     /// `FileAttributeTagInfo` of `FILE_INFO_BY_HANDLE_CLASS`.
     const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
 
@@ -159,9 +162,28 @@ mod host {
         Ok(())
     }
 
+    /// Whether the link at `path` is the place where a volume is mounted. It has the mark of a junction and differs
+    /// only in its target, the volume's name. Removing it takes the volume away from there.
+    pub(crate) fn holds_volume(path: &Path) -> io::Result<bool> {
+        let target = fs::read_link(path)?;
+        Ok(target
+            .as_os_str()
+            .as_encoded_bytes()
+            .get(..VOLUME.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(VOLUME)))
+    }
+
+    /// Make `link` look like the place where a volume is mounted that no computer has.
+    #[cfg(test)]
+    pub(crate) fn mount_no_volume(link: &Path) -> io::Result<()> {
+        let volume = Path::new(r"Volume{00000000-0000-0000-0000-000000000000}\");
+        fs::create_dir(link)?;
+        set_reparse_data(link, &reparse_data(volume)?)
+    }
+
     /// Remove a junction itself, never the folder it leads to; anything that is not a junction is refused.
     pub(super) fn remove_junction(link: &Path) -> io::Result<()> {
-        if reparse_tag(&open(link, 0)?)? != IO_REPARSE_TAG_MOUNT_POINT {
+        if reparse_tag(&open(link, 0)?)? != IO_REPARSE_TAG_MOUNT_POINT || holds_volume(link)? {
             return Err(invalid(format!("{} is not a junction", link.display())));
         }
         // Windows removes the junction itself here. Were it replaced by a real folder since the check, only an empty
@@ -407,6 +429,11 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
             assert!(kept.exists());
         }
+        let mount = directory.path().join("mount");
+        super::host::mount_no_volume(&mount)?;
+        let error = remove_junction(&mount).err().ok_or("removed a mounted volume")?;
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&mount).is_ok());
         Ok(())
     }
 }
