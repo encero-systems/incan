@@ -164,6 +164,7 @@ impl RustAbiCache {
             .map_err(|error| RustAbiCacheError::Record(error.to_string()))
     }
 
+    /// A set that reads its records through `reader`.
     fn from_reader(reader: NativeLibraryReader) -> Self {
         Self {
             reader: Box::new(reader),

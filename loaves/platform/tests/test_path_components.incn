@@ -5,6 +5,8 @@ from loaf.path_components import (
     has_unnamed_component,
     path_below,
     path_within,
+    place_below,
+    place_below_spelled,
     portable_path_problem,
     portable_pattern_problem,
     starts_with_entry,
@@ -63,6 +65,8 @@ pub def test_a_path_is_within_a_folder_by_whole_components() -> Result[None, str
     assert not path_below("/a/project/", "/a/project")
     windows_inside = path_within("C:\\Work\\Project\\.incan\\config.toml", "c:/work/project")
     assert windows_inside == (OS == "windows")
+    verbatim_inside = path_within("C:\\Work\\Project\\x", "\\\\?\\C:\\Work\\Project")
+    assert verbatim_inside == (OS == "windows")
     return Ok(None)
 
 
@@ -85,4 +89,59 @@ pub def test_a_file_name_pattern_admits_only_its_wildcards_beyond_the_path_rules
         assert portable_pattern_problem(pattern).is_some(), pattern
     for pattern in ["csrc/*.", "NUL/*.c", "", "/x/*.c"]:
         assert portable_pattern_problem(pattern).is_some(), pattern
+    return Ok(None)
+
+
+pub def test_a_place_below_a_root_is_its_components_after_the_root_joined_with_a_slash() -> Result[None, str]:
+    """
+    1. On a `/` host the place is the text after the root's components; the root itself, a sibling that shares the
+       root's spelling and a place that steps out are not below it.
+    2. A backslash is a character of a name there, so Windows text is compared as text.
+    3. This host's own spelling gives the same answers.
+    """
+    assert place_below_spelled("/a/project/src/x.incn", "/a/project", "/") == Some("src/x.incn")
+    assert place_below_spelled("/a/project/x", "/a/project/", "/") == Some("x")
+    assert place_below_spelled("/a//project/x/", "/a/project", "/") == Some("x")
+    assert place_below_spelled("/x", "/", "/") == Some("x")
+    assert place_below_spelled("src/a", "src", "/") == Some("a")
+    assert place_below_spelled("/a/project", "/a/project", "/").is_none()
+    assert place_below_spelled("/a/project2/x", "/a/project", "/").is_none()
+    assert place_below_spelled("/a/Project/x", "/a/project", "/").is_none()
+    assert place_below_spelled("/a/project/../x", "/a/project", "/").is_none()
+    assert place_below_spelled("/a/project/./x", "/a/project", "/").is_none()
+    assert place_below_spelled("a/project/x", "/a/project", "/").is_none()
+    assert place_below_spelled("/a/project\\x", "/a/project", "/").is_none()
+    assert place_below_spelled("/a/b\\c", "/a", "/") == Some("b\\c")
+    assert place_below_spelled("C:\\a\\b", "C:\\a", "/").is_none()
+    assert place_below("/a/project/src/x.incn", "/a/project") == Some("src/x.incn")
+    assert place_below("/a/project", "/a/project").is_none()
+    return Ok(None)
+
+
+pub def test_a_windows_place_below_a_root_matches_either_spelling_and_returns_slashes() -> Result[None, str]:
+    """
+    1. A verbatim root with a plain place, the reverse, and mixed separators: the place uses `/` and keeps the case the
+       place spells, while the comparison folds case as a Windows volume does.
+    2. A network path matches its verbatim `UNC` form and is not the rooted path of the same names.
+    3. A device or volume path keeps its prefix and matches only itself; another drive, a sibling, the root itself
+       and a step out are not below.
+    """
+    windows = "\\"
+    assert place_below_spelled("C:\\Work\\Src\\a.incn", "\\\\?\\C:\\Work", windows) == Some("Src/a.incn")
+    assert place_below_spelled("\\\\?\\C:\\Work\\Src\\a.incn", "C:\\Work", windows) == Some("Src/a.incn")
+    assert place_below_spelled("c:/work/src\\a.incn", "C:\\Work\\", windows) == Some("src/a.incn")
+    assert place_below_spelled("\\\\?\\c:\\WORK\\x", "\\\\?\\C:\\work", windows) == Some("x")
+    assert place_below_spelled("C:\\x", "C:\\", windows) == Some("x")
+    assert place_below_spelled("C:\\x", "\\\\?\\C:\\", windows) == Some("x")
+    assert place_below_spelled("\\\\server\\share\\x\\y", "\\\\?\\UNC\\server\\share", windows) == Some("x/y")
+    assert place_below_spelled("\\\\?\\UNC\\Server\\share\\x", "\\\\server\\share", windows) == Some("x")
+    assert place_below_spelled("\\server\\share\\x", "\\\\server\\share", windows).is_none()
+    volume = "\\\\?\\Volume{1}\\a"
+    assert place_below_spelled(volume + "\\x", volume, windows) == Some("x")
+    assert place_below_spelled("\\\\?\\GLOBALROOT\\a\\x", "\\a", windows).is_none()
+    assert place_below_spelled("D:\\Work\\x", "C:\\Work", windows).is_none()
+    assert place_below_spelled("C:\\Work2\\x", "C:\\Work", windows).is_none()
+    assert place_below_spelled("C:\\Work", "\\\\?\\C:\\Work\\", windows).is_none()
+    assert place_below_spelled("C:\\Work\\..\\x", "C:\\Work", windows).is_none()
+    assert place_below_spelled("C:\\Work\\x", "C:\\Work", "/").is_none()
     return Ok(None)

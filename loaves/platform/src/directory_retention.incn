@@ -2,8 +2,11 @@
 
 from rust::serde_json import Error as JsonError, from_str, to_string
 from rust::std::fs import symlink_metadata
+from rust::std::env::consts import OS
 from rust::std::mem import drop
 from rust::std::path import Path as RustPath
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from rust::incan_std_primitives::file_status import FileStatus
 from std.primitives.fs import Path, open_read, read_chunk
 from std.primitives.hash import sha256
@@ -20,6 +23,8 @@ from loaf.error_text import store_io_result, store_result
 const RUNTIME_RECEIPT: str = "retained-runtime.json"
 const RUNTIME_SCHEMA: str = "incan.retained-rust-runtime/1"
 const RUNTIME_RECEIPT_LIMIT: int = 65536
+# How often a Windows rename of a complete stage is tried, 100 ms apart, while another program holds a file in it.
+const RENAME_ATTEMPTS: int = 10
 
 
 pub model RetainedRuntimeReceipt:
@@ -237,6 +242,10 @@ pub def retain_directory[Layout](
     The named preparation and verification operations receive the same caller-owned layout. A per-identity
     claim serializes publication, including retries after a partial stage. A completed generation is read-only
     and retained by its name. The caller keeps the cache available for the lifetime of its installed or native views.
+
+    `verify` is what makes a generation trusted: it runs under the claim on every reuse and must check the name and
+    bytes of every member, so an added, removed or changed entry is refused. The read-only bits only guard against
+    accidental writes: on Windows a read-only folder still admits new entries and can be renamed.
     """
     check_identity(identity)?
     Path(value=cache).create_directory(true, true)?
@@ -285,7 +294,11 @@ def retain_claimed[Layout](
 def verify_existing[Layout](
     destination: Path, layout: Borrowed[Layout], verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]],
 ) -> Result[None, str]:
-    """Read a complete retained generation without changing metadata an existing reader may have observed."""
+    """
+    Read a complete retained generation without changing metadata an existing reader may have observed. The caller's
+    `verify` decides whether its members are intact; the read-only check after it only refuses a generation that was
+    opened for writing.
+    """
     if destination.is_symlink() or not destination.is_directory():
         return Err(f"retained generation is not a plain directory: {destination.value}")
     mut paths: list[tuple[Path, bool]] = []
@@ -315,9 +328,26 @@ def publish_stage[Layout](
         if not readonly:
             path.set_readonly(true)?
         sync_ordered(path.value)?
-    stage.replace(destination)?
+    publish_name(stage, destination)?
     store_result(sync_durable(disk_root(cache.value)))?
     return Ok(None)
+
+
+def publish_name(stage: Path, destination: Path) -> Result[None, str]:
+    """
+    Rename the complete stage to its content name. Windows refuses to rename a folder while another program, such as
+    a virus scanner, holds a file in it open without sharing its deletion; such a hold is brief, so the rename is tried
+    again for up to a second. Other hosts rename once.
+    """
+    mut attempts = 1
+    while true:
+        match stage.replace(destination):
+            Ok(_) => return Ok(None)
+            Err(error) =>
+                if OS != "windows" or attempts >= RENAME_ATTEMPTS:
+                    return Err(error)
+        attempts += 1
+        sleep(Duration.from_millis(100))
 
 
 def collect_plain_tree(root: Path, mut paths: list[tuple[Path, bool]]) -> Result[None, str]:

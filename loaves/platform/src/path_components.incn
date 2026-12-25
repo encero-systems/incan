@@ -7,6 +7,11 @@ from rust::std::env::consts import OS
 
 # Characters Windows refuses in a file name, besides the separators and the control characters.
 const UNNAMEABLE: str = "<>\"|?*"
+# The verbatim prefix of a Windows path, and the one that stands for the two leading separators of a network path.
+const VERBATIM: str = "\\\\?\\"
+const VERBATIM_UNC: str = "\\\\?\\UNC\\"
+# The letters that name a Windows drive, in their folded case.
+const DRIVE_LETTERS: str = "abcdefghijklmnopqrstuvwxyz"
 # The characters a file name pattern reads as wildcards.
 const WILDCARDS: str = "*?"
 # Names Windows gives a device in every folder, whatever the case and whatever extension follows the stem.
@@ -150,32 +155,107 @@ pub def path_within(path: str, folder: str) -> bool:
     """
     Whether the host path `path` is `folder` or lies below it, compared component by component.
 
-    Both are spelled the same way, absolute and physical as a resolve returns them, so a case-folding volume gives
-    each component its stored case and the components compare exactly. Windows splits at `\\` as well as `/` and folds
-    case, as its volumes do. A trailing or doubled separator names no component.
+    Both are absolute and physical as a resolve returns them, so a case-folding volume gives each component its stored
+    case. Windows splits at `\\` as well as `/`, folds case as its volumes do, and reads a drive or network path the
+    same with or without the verbatim prefix `\\\\?\\`. A trailing or doubled separator names no component.
     """
-    inner = host_components(path)
-    outer = host_components(folder)
-    if len(inner) < len(outer):
-        return false
-    for index in range(len(outer)):
-        if inner[index] != outer[index]:
-            return false
-    return true
+    separator = host_separator()
+    return spelled_within(host_components(path, separator), host_components(folder, separator), separator)
+
+
+pub def same_place(path: str, other: str) -> bool:
+    """Whether two host paths name the same place by their components; see `path_within`."""
+    return path_within(path, other) and path_within(other, path)
 
 
 pub def path_below(path: str, folder: str) -> bool:
     """Whether the host path `path` lies strictly below `folder`; see `path_within`."""
-    return len(host_components(path)) > len(host_components(folder)) and path_within(path, folder)
+    return place_below(path, folder).is_some()
 
 
-def host_components(path: str) -> list[str]:
-    """The components of a host path, its leading empty component kept so an absolute path stays absolute."""
-    parts = match OS == "windows":
-        true => path.replace("\\", "/").lower().split("/")
-        false => path.split("/")
+pub def place_below(path: str, root: str) -> Option[str]:
+    """
+    The place of the host path `path` below `root`, its components joined with `/`, or `None` when it is not below.
+
+    `path` and `root` are compared as `path_within` compares them, so on Windows either may carry the verbatim prefix
+    and either separator. The place keeps the spelling `path` gives its components. `root` itself is not below `root`,
+    and a place with a `.` or `..` component is not a place below it: such text names no entry or leaves the root.
+    """
+    return place_below_spelled(path, root, host_separator())
+
+
+pub def place_below_spelled(path: str, root: str, separator: str) -> Option[str]:
+    """
+    `place_below` for a host whose separator is `separator`: `\\` reads paths as Windows does, any other separator as
+    `/` hosts do, where a backslash is an ordinary character of a name. The answer depends on the text alone.
+    """
+    inner = host_components(path, separator)
+    outer = host_components(root, separator)
+    if len(inner) <= len(outer) or not spelled_within(inner, outer, separator):
+        return None
+    place = inner[len(outer):]
+    for component in place:
+        if names_no_entry(component):
+            return None
+    return Some("/".join(place))
+
+
+def host_separator() -> str:
+    """The separator of this host's paths: `\\` on Windows, `/` elsewhere."""
+    return match OS == "windows":
+        true => "\\"
+        false => "/"
+
+
+def spelled_within(inner: list[str], outer: list[str], separator: str) -> bool:
+    """Whether the components `inner` start with `outer`, case-folded where `separator` is `\\` as Windows folds."""
+    if len(inner) < len(outer):
+        return false
+    folds = separator == "\\"
+    for index in range(len(outer)):
+        if folds and inner[index].lower() != outer[index].lower():
+            return false
+        if not folds and inner[index] != outer[index]:
+            return false
+    return true
+
+
+def host_components(path: str, separator: str) -> list[str]:
+    """
+    The components of a host path, its leading empty component kept so an absolute path stays absolute.
+
+    Where `separator` is `\\`, a drive or network path loses its verbatim prefix, both separators split, and a network
+    path's two leading separators are one component `//`, so `\\\\server\\x` is not the rooted `\\server\\x`.
+    Components keep their case; `spelled_within` folds it.
+    """
+    if separator != "\\":
+        return without_empty_components(path.split("/"))
+    spelled = plain_spelling(path).replace("\\", "/")
+    if spelled.startswith("//"):
+        return without_empty_components(["//"] + spelled[2:].split("/"))
+    return without_empty_components(spelled.split("/"))
+
+
+def without_empty_components(parts: list[str]) -> list[str]:
+    """`parts` without empty components after the first, which a trailing or doubled separator leaves."""
     mut components = [parts[0]]
     for part in parts[1:]:
         if part != "":
             components.append(part)
     return components
+
+
+def plain_spelling(path: str) -> str:
+    """
+    A Windows drive or network path without its verbatim prefix: `\\\\?\\C:\\x` is `C:\\x` and
+    `\\\\?\\UNC\\server\\share` is `\\\\server\\share`. Device and volume paths, and a drive with no separator
+    after its colon, keep the prefix, as `incan_loaf_names::physical_spelling` keeps them.
+    """
+    if path.startswith(VERBATIM_UNC):
+        return "\\\\" + path[len(VERBATIM_UNC):]
+    if not path.startswith(VERBATIM):
+        return path
+    rest = path[len(VERBATIM):]
+    if len(rest) >= 3 and rest[0].lower() in DRIVE_LETTERS and rest[1] == ":" and rest[2] == "\\":
+        return rest
+    return path

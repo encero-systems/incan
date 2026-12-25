@@ -22,19 +22,65 @@ concurrency:
   group: release-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Every step is bash text. `bash -e {0}` is what macOS and Linux runners use when a step names no shell; on Windows it
+# selects Git Bash instead of PowerShell.
+defaults:
+  run:
+    shell: bash -e {0}
+
 # The Linux bundle links against this image's glibc (2.39 on ubuntu-24.04), so its glibc floor follows the image.
 jobs:
+  # The one host table: each release host's runner, target and program suffix. A host is built, signed, verified and
+  # published once build-toolchain.comic pins a seed for it, so Windows joins the release when its line is added there.
+  hosts:
+    name: Release hosts
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.table.outputs.matrix }}
+      targets: ${{ steps.table.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: build-toolchain.comic
+          sparse-checkout-cone-mode: false
+      - name: Select the hosts the pin names
+        id: table
+        run: |
+          # runner, target, program suffix (- for none)
+          rows=(
+            "macos-26 aarch64-apple-darwin -"
+            "ubuntu-24.04 x86_64-unknown-linux-gnu -"
+            "windows-2025 x86_64-pc-windows-msvc .exe"
+          )
+          include=()
+          targets=()
+          for row in "${rows[@]}"; do
+            read -r runner target suffix <<< "$row"
+            if [ "$suffix" = - ]; then suffix=""; fi
+            if grep -q -E "^    ${target//-/_}=\"" build-toolchain.comic; then
+              include+=("{\"runner\":\"$runner\",\"target\":\"$target\",\"exe\":\"$suffix\"}")
+              targets+=("$target")
+            fi
+          done
+          if [ "${#targets[@]}" = 0 ]; then
+            echo "::error::build-toolchain.comic pins no release host"
+            exit 1
+          fi
+          (IFS=,; printf 'matrix={"include":[%s]}\n' "${include[*]}") >> "$GITHUB_OUTPUT"
+          printf 'targets=%s\n' "${targets[*]}" >> "$GITHUB_OUTPUT"
+
   qualification:
     name: Release (${{ matrix.target }})
+    needs: hosts
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            target: aarch64-apple-darwin
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.hosts.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    # Each job hands the host table on to the job after it, so every job names only the job it follows.
+    outputs:
+      matrix: ${{ needs.hosts.outputs.matrix }}
+      targets: ${{ needs.hosts.outputs.targets }}
     steps:
       - name: Report the runner's disk, processors and memory
         shell: bash
@@ -46,13 +92,22 @@ jobs:
               echo "processors: $(sysctl -n hw.ncpu)"
               echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
               echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
-            else
+            elif [ "$RUNNER_OS" = "Linux" ]; then
               paths=(/ "$RUNNER_TEMP" /tmp)
               if [ -d /mnt ]; then paths+=(/mnt); fi
               df -h "${paths[@]}"
               echo "processors: $(nproc)"
               echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
               free -h
+            elif [ "$RUNNER_OS" = "Windows" ]; then
+              # Windows has no per-process open-file limit to report.
+              df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+              echo "processors: $NUMBER_OF_PROCESSORS"
+              memory='[int64]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)'
+              echo "memory: $(powershell -NoProfile -Command "$memory") MiB"
+            else
+              echo "::error::no runner report for $RUNNER_OS"
+              exit 1
             fi
           } > "$report"
           cat "$report"
@@ -131,9 +186,15 @@ jobs:
               echo "::error::the release needs at least 32768 open files; the soft limit is $limit"
               exit 1
             fi
-          else
+          elif [ "$RUNNER_OS" = "Linux" ]; then
             jobs="$(nproc)"
             ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            # Windows has no per-process open-file limit to raise.
+            jobs="$NUMBER_OF_PROCESSORS"
+          else
+            echo "::error::no release arm for $RUNNER_OS"
+            exit 1
           fi
           if [ "$RUNNER_OS" = "Linux" ]; then
             # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
@@ -231,9 +292,11 @@ jobs:
     needs: qualification
     strategy:
       fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-unknown-linux-gnu]
+      matrix: ${{ fromJSON(needs.qualification.outputs.matrix) }}
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ needs.qualification.outputs.matrix }}
+      targets: ${{ needs.qualification.outputs.targets }}
     permissions:
       contents: read
       id-token: write
@@ -249,16 +312,19 @@ jobs:
           cosign-release: v2.6.5
       - name: Sign each asset with this workflow's identity
         working-directory: bundle
+        env:
+          EXE: ${{ matrix.exe }}
         run: |
-          for asset in toolchain.tar.zst incan incan-lsp; do
+          for asset in toolchain.tar.zst "incan$EXE" "incan-lsp$EXE"; do
             cosign sign-blob --yes --new-bundle-format --bundle "$asset.sigstore.json" "$asset"
           done
       - name: Verify each signature against the identity releases carry
         working-directory: bundle
         env:
           SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+          EXE: ${{ matrix.exe }}
         run: |
-          for asset in toolchain.tar.zst incan incan-lsp; do
+          for asset in toolchain.tar.zst "incan$EXE" "incan-lsp$EXE"; do
             cosign verify-blob --new-bundle-format --bundle "$asset.sigstore.json" \
               --certificate-identity "$SIGNER" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com "$asset"
@@ -273,17 +339,18 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
           mkdir package
           manifest="package/package-$TARGET.json"
           digest() { sha256sum < "$1" | cut -d ' ' -f 1; }
           archive="toolchain-$TARGET.tar.zst"
-          incan="incan-$TARGET"
-          lsp="incan-lsp-$TARGET"
+          incan="incan-$TARGET$EXE"
+          lsp="incan-lsp-$TARGET$EXE"
           archive_sha="$(digest bundle/toolchain.tar.zst)"
-          incan_sha="$(digest bundle/incan)"
-          lsp_sha="$(digest bundle/incan-lsp)"
+          incan_sha="$(digest "bundle/incan$EXE")"
+          lsp_sha="$(digest "bundle/incan-lsp$EXE")"
           {
             printf '{"schema_version":1,"release":"%s","target":"%s",\n' "$GITHUB_REF_NAME" "$TARGET"
             printf '"archive":{"file":"%s","sha256":"%s"},\n' "$archive" "$archive_sha"
@@ -309,13 +376,10 @@ jobs:
     needs: sign
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            target: aarch64-apple-darwin
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.sign.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    outputs:
+      targets: ${{ needs.sign.outputs.targets }}
     steps:
       - name: Report the runner's disk, processors and memory
         shell: bash
@@ -327,13 +391,22 @@ jobs:
               echo "processors: $(sysctl -n hw.ncpu)"
               echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
               echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
-            else
+            elif [ "$RUNNER_OS" = "Linux" ]; then
               paths=(/ "$RUNNER_TEMP" /tmp)
               if [ -d /mnt ]; then paths+=(/mnt); fi
               df -h "${paths[@]}"
               echo "processors: $(nproc)"
               echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
               free -h
+            elif [ "$RUNNER_OS" = "Windows" ]; then
+              # Windows has no per-process open-file limit to report.
+              df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+              echo "processors: $NUMBER_OF_PROCESSORS"
+              memory='[int64]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)'
+              echo "memory: $(powershell -NoProfile -Command "$memory") MiB"
+            else
+              echo "::error::no runner report for $RUNNER_OS"
+              exit 1
             fi
           } > "$report"
           cat "$report"
@@ -396,9 +469,10 @@ jobs:
       - name: Require the bootstrap to verify its host manifest
         env:
           TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
         run: |
-          chmod +x "$RUNNER_TEMP/signed/incan"
-          INCAN_HOME="$RUNNER_TEMP/bootstrap-trust" "$RUNNER_TEMP/signed/incan" \
+          chmod +x "$RUNNER_TEMP/signed/incan$EXE"
+          INCAN_HOME="$RUNNER_TEMP/bootstrap-trust" "$RUNNER_TEMP/signed/incan$EXE" \
             toolchain verify "$RUNNER_TEMP/package/package-$TARGET.json"
       - name: Install the signed bundle with its stamped incan and verify the installation
         timeout-minutes: 330
@@ -420,9 +494,15 @@ jobs:
               echo "::error::the release needs at least 32768 open files; the soft limit is $limit"
               exit 1
             fi
-          else
+          elif [ "$RUNNER_OS" = "Linux" ]; then
             jobs="$(nproc)"
             ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            # Windows has no per-process open-file limit to raise.
+            jobs="$NUMBER_OF_PROCESSORS"
+          else
+            echo "::error::no release arm for $RUNNER_OS"
+            exit 1
           fi
           if [ "$RUNNER_OS" = "Linux" ]; then
             # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
@@ -494,7 +574,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          sparse-checkout: workspaces/release/install-incan.sh
+          sparse-checkout: |
+            workspaces/release/install-incan.sh
+            workspaces/release/install-incan.ps1
           sparse-checkout-cone-mode: false
       - name: Fetch signed host bundles
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -508,7 +590,7 @@ jobs:
           path: manifests
       - name: Assemble package assets and generate the pinned installer
         env:
-          APPROVED_HOSTS: aarch64-apple-darwin x86_64-unknown-linux-gnu
+          APPROVED_HOSTS: ${{ needs.verify.outputs.targets }}
         run: |
           mkdir assets bootstrap
           read -r -a targets <<< "$APPROVED_HOSTS"
@@ -520,7 +602,9 @@ jobs:
             read -r pin_target _ archive _ incan _ lsp _ <<< "$pins"
             [[ "$pin_target" == "$target" ]]
             printf '%s\n' "$pins" >> bootstrap/host-pins
-            sources=(toolchain.tar.zst incan incan-lsp)
+            # A program's asset is `incan-TARGET` plus the host's program suffix; its bundle file is `incan` plus it.
+            exe="${incan#incan-"$target"}"
+            sources=(toolchain.tar.zst "incan$exe" "incan-lsp$exe")
             destinations=("$archive" "$incan" "$lsp")
             for index in "${!sources[@]}"; do
               source="$bundle/${sources[index]}"
@@ -531,11 +615,13 @@ jobs:
             mv "$manifest" "$manifest.sigstore.json" assets/
           done
           signer="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
-          sed -e "s|@release_tag@|$GITHUB_REF_NAME|" \
-              -e "s|@release_repository@|$GITHUB_REPOSITORY|" \
-              -e "s|@release_signer@|$signer|" \
-              -e '/^@release_hosts@$/r bootstrap/host-pins' \
-              -e '/^@release_hosts@$/d' workspaces/release/install-incan.sh > bootstrap/install.sh
+          for installer in sh ps1; do
+            sed -e "s|@release_tag@|$GITHUB_REF_NAME|" \
+                -e "s|@release_repository@|$GITHUB_REPOSITORY|" \
+                -e "s|@release_signer@|$signer|" \
+                -e '/^@release_hosts@$/r bootstrap/host-pins' \
+                -e '/^@release_hosts@$/d' "workspaces/release/install-incan.$installer" > "bootstrap/install.$installer"
+          done
           rm bootstrap/host-pins
           printf '%s\n' "${GITHUB_REF_NAME#v}" > bootstrap/toolchain-version.txt
       - name: Retain the installer for project-domain deployment and package staging

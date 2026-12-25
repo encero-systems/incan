@@ -90,7 +90,9 @@ fn loaded_library() -> Result<PathBuf, IdentityError> {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// Find the handle of the module that holds `address`; returns zero on failure.
         fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut std::ffi::c_void) -> i32;
+        /// Write the path of `module` into `name`, at most `size` units; returns the units written, zero on failure.
         fn GetModuleFileNameW(module: *mut std::ffi::c_void, name: *mut u16, size: u32) -> u32;
     }
 

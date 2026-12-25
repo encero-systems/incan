@@ -1,4 +1,10 @@
-"""Scoped snapshot reader leases share a stable name while registration is serialized by the lifecycle gate."""
+"""
+Scoped snapshot reader leases share a stable name while registration is serialized by the lifecycle gate.
+
+The locks are Rust's file locks: advisory on Unix, mandatory on Windows, where a second handle that reads a locked
+lease or gate file fails (error 33). Nothing reads these files; they are opened only to lock them, and a lease is
+removed by name while it is open, which Windows allows for these handles.
+"""
 
 from rust::std::fs import File, OpenOptions, TryLockError, remove_file
 from rust::std::io import ErrorKind
