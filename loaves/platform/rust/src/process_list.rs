@@ -112,7 +112,7 @@ mod host {
     pub(super) fn process_arguments() -> io::Result<Vec<(u32, Vec<String>)>> {
         let splitter = splitter()?;
         let mut buffer = Vec::new();
-        Ok(process_ids()?
+        Ok(process_ids(1024)?
             .into_iter()
             .filter_map(|id| {
                 // SAFETY: the call takes plain integers.
@@ -161,8 +161,9 @@ mod host {
     }
 
     /// The ids of all processes. The call does not say that a list was cut, so a full one is asked for again, larger.
-    fn process_ids() -> io::Result<Vec<u32>> {
-        let mut ids = vec![0_u32; 1024];
+    /// The first try has room for `room` ids, at least one.
+    pub(super) fn process_ids(room: usize) -> io::Result<Vec<u32>> {
+        let mut ids = vec![0_u32; room.max(1)];
         loop {
             let size = u32::try_from(size_of_val(ids.as_slice())).map_err(io::Error::other)?;
             let mut used = 0;
@@ -239,6 +240,32 @@ mod tests {
         if std::env::var_os(WAIT).is_some() {
             std::io::stdin().read_line(&mut String::new())?;
         }
+        Ok(())
+    }
+
+    /// A list that does not fit is asked for again until it does: from room for one id, this process and one started
+    /// after many others are both in it, and no id is there twice.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_that_was_cut_is_asked_for_again() -> Result<(), Box<dyn std::error::Error>> {
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "process_list::tests::a_listed_child_waits"])
+            .env(WAIT, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let listed = super::host::process_ids(1);
+        let known = [std::process::id(), child.id(), 4];
+        drop(child.stdin.take());
+        child.wait()?;
+        let mut listed = listed?;
+        for id in known {
+            assert!(listed.contains(&id), "{id} is missing among {}", listed.len());
+        }
+        let count = listed.len();
+        listed.sort_unstable();
+        listed.dedup();
+        assert_eq!(listed.len(), count);
         Ok(())
     }
 
