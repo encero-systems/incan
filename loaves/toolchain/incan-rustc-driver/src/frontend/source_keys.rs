@@ -6,6 +6,10 @@
 //! (`incan_loaf_names::path_spelling::physical_spelling`), which drops that prefix, and the rest is given its
 //! published spelling (`incan_loaf_names::path_spelling::portable_spelling`). Neither step reads the file system. Where
 //! the separator is `/` both steps return the text as it is, so a Unix key is the relative path's text, as before.
+//!
+//! Windows resolves every way to write a path to one text, but a module's path keeps the case it was reached by, such
+//! as the lower-case drive an editor sends, and is compared with a root that was resolved. So there names are compared
+//! without the case of ASCII letters, and the key keeps the file's own spelling.
 
 use std::path::{MAIN_SEPARATOR, Path};
 
@@ -62,12 +66,16 @@ pub(crate) fn relative_key_text(root: &str, file: &str, separator: char) -> Opti
     let file = incan_loaf_names::path_spelling::physical_spelling(file, separator).ok()?;
     let mut root_components = components(&root, separator).peekable();
     let mut file_components = components(&file, separator).peekable();
-    if root_components.peek() != file_components.peek() {
-        return None;
-    }
-    while root_components.peek().is_some() && root_components.peek() == file_components.peek() {
+    let mut shared = 0;
+    while let (Some(first), Some(second)) = (root_components.peek(), file_components.peek())
+        && same_name(first, second, separator)
+    {
         root_components.next();
         file_components.next();
+        shared += 1;
+    }
+    if shared == 0 {
+        return None;
     }
     let parts: Vec<&str> = root_components.map(|_| "..").chain(file_components).collect();
     Some(incan_loaf_names::path_spelling::portable_spelling(&parts.join("/"), separator).into_owned())
@@ -105,13 +113,18 @@ pub(crate) fn same_place_text(first: &str, second: &str, separator: char) -> boo
         incan_loaf_names::path_spelling::physical_spelling(first, separator),
         incan_loaf_names::path_spelling::physical_spelling(second, separator),
     ) {
-        (Ok(first), Ok(second)) => first == second,
+        (Ok(first), Ok(second)) => {
+            let mut second = components(&second, separator);
+            components(&first, separator)
+                .all(|name| second.next().is_some_and(|other| same_name(name, other, separator)))
+                && second.next().is_none()
+        }
         _ => false,
     }
 }
 
 /// [`source_key`] over text, for a host whose separator is `separator`: the components of `file` after those of
-/// `root`, joined by `/`. A component is compared as it is spelled, after the physical spelling of both.
+/// `root`, joined by `/`. The components are compared by [`same_name`], after the physical spelling of both.
 pub(crate) fn key_below(root: &str, file: &str, separator: char) -> Option<String> {
     let root = incan_loaf_names::path_spelling::physical_spelling(root, separator).ok()?;
     let file = incan_loaf_names::path_spelling::physical_spelling(file, separator).ok()?;
@@ -120,13 +133,23 @@ pub(crate) fn key_below(root: &str, file: &str, separator: char) -> Option<Strin
     loop {
         match root_components.next() {
             None => break,
-            Some(component) if file_components.next() == Some(component) => {}
+            Some(component)
+                if file_components
+                    .next()
+                    .is_some_and(|name| same_name(component, name, separator)) => {}
             Some(_) => return None,
         }
     }
     let rest: Vec<&str> = file_components.collect();
     let rest = rest.join("/");
     Some(incan_loaf_names::path_spelling::portable_spelling(&rest, separator).into_owned())
+}
+
+/// Whether two names are the same where the separator is `separator`: with `\`, on
+/// Windows, in any case of their ASCII letters, else only when they are equal. Names that differ in the case of other
+/// letters are told apart although Windows joins them; such a file is then outside the root.
+fn same_name(first: &str, second: &str, separator: char) -> bool {
+    first == second || separator == '\\' && first.eq_ignore_ascii_case(second)
 }
 
 /// The components of a path's text: a leading empty component stands for the root, later empty and `.` components
@@ -157,6 +180,11 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            key_below(verbatim, r"c:\users\Dev\proj\Src\A.incn", '\\').as_deref(),
+            Some("Src/A.incn")
+        );
+        assert_eq!(key_below("/home/dev", "/home/Dev/a.incn", '/'), None);
         assert_eq!(key_below(plain, r"C:\Users\dev\proj2\a.incn", '\\'), None);
         assert_eq!(key_below(plain, r"D:\Users\dev\proj\a.incn", '\\'), None);
         assert_eq!(
@@ -190,6 +218,10 @@ mod tests {
             relative_key_text(project, r"C:\work\shared\m.incn", '\\').as_deref(),
             Some("../shared/m.incn")
         );
+        assert_eq!(
+            relative_key_text(project, r"c:\Work\shared\m.incn", '\\').as_deref(),
+            Some("../shared/m.incn")
+        );
         assert_eq!(relative_key_text(project, r"D:\shared\m.incn", '\\'), None);
         assert_eq!(
             relative_key_text("/work/app", "/work/shared/m.incn", '/').as_deref(),
@@ -216,7 +248,51 @@ mod tests {
     fn one_place_matches_in_either_windows_spelling() {
         assert!(same_place_text(r"\\?\C:\p\main.incn", r"C:\p\main.incn", '\\'));
         assert!(same_place_text(r"C:\p\main.incn", r"C:\p\main.incn", '\\'));
+        assert!(same_place_text(r"\\?\C:\P\main.incn", r"c:\p\main.incn", '\\'));
+        assert!(same_place_text(r"C:\p\src\main.incn", r"C:\p/src/main.incn", '\\'));
+        assert!(!same_place_text(r"C:\p", r"C:\p\main.incn", '\\'));
+        assert!(!same_place_text(r"C:\p\main.incn", r"C:\p", '\\'));
+        assert!(!same_place_text("/p/main.incn", "/P/main.incn", '/'));
         assert!(!same_place_text(r"C:\p\main.incn", r"C:\p\other.incn", '\\'));
         assert!(!same_place_text(r"\\?\C:\p\main.incn", r"C:\p\main.incn", '/'));
+    }
+
+    /// On a real folder every way to write the root resolves to one text, so the resolved pair always has the key:
+    /// the root as typed, in another case, in the verbatim form and through a junction. A module path that was not
+    /// resolved has the same key below the resolved root.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_root_gives_one_key_however_it_is_written() -> Result<(), Box<dyn std::error::Error>> {
+        use incan_loaf_names::physical;
+
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().join("Project Root");
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(root.join("src").join("a.incn"), b"")?;
+        let junction = folder.path().join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&junction, &root])
+            .output()?;
+        assert!(made.status.success(), "{made:?}");
+        let typed = root.to_str().ok_or("the folder has no text")?;
+        let resolved = physical(&root)?;
+        for written in [
+            typed.to_owned(),
+            typed.to_ascii_lowercase(),
+            typed.to_ascii_uppercase(),
+            format!(r"\\?\{typed}"),
+            junction.to_string_lossy().into_owned(),
+        ] {
+            let written = Path::new(&written);
+            assert_eq!(physical(written)?, resolved, "{}", written.display());
+            let module = physical(&written.join("src/a.incn"))?;
+            assert_eq!(source_key(&resolved, &module).as_deref(), Some("src/a.incn"));
+        }
+        let unresolved = Path::new(&typed.to_ascii_lowercase()).join("src/a.incn");
+        assert_eq!(source_key(&resolved, &unresolved).as_deref(), Some("src/a.incn"));
+        let outside = physical(folder.path())?.join("outside.incn");
+        assert_eq!(source_key(&resolved, &outside), None);
+        Ok(())
     }
 }
