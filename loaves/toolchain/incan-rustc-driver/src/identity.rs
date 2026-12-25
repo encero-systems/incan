@@ -77,45 +77,58 @@ fn loaded_library() -> Result<PathBuf, IdentityError> {
     )))?)
 }
 
-/// Verify the module actually loaded by this process: Windows names the DLL that holds an address through
-/// `GetModuleHandleExW` and `GetModuleFileNameW`, without taking a reference on it.
+/// Verify the module actually loaded by this process, which Windows finds by the library's file name. The address of a
+/// library's function cannot name it there: in a program that imports the function it is the address of a jump inside
+/// that program. The file name holds the library's own hash, and the loader binds an import to the one module it has
+/// loaded under that name.
 #[cfg(windows)]
 fn loaded_library() -> Result<PathBuf, IdentityError> {
-    use std::os::windows::ffi::OsStringExt;
+    let library = option_env!("INCAN_DRIVER_LIBRARY").ok_or(IdentityError::Missing("INCAN_DRIVER_LIBRARY"))?;
+    let name = Path::new(library)
+        .file_name()
+        .ok_or_else(|| IdentityError::Mismatch("the built rustc_driver library has no file name".into()))?;
+    loaded_module(name)
+}
 
-    /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`.
-    const FROM_ADDRESS_UNCHANGED: u32 = 0x4 | 0x2;
+/// The resolved path of the module this process has loaded under the file name `name`, through `GetModuleHandleW`,
+/// which takes no reference on it, and `GetModuleFileNameW`.
+#[cfg(windows)]
+fn loaded_module(name: &std::ffi::OsStr) -> Result<PathBuf, IdentityError> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
     /// The longest path `GetModuleFileNameW` can return with the long-path prefix.
     const MAX_NAME: usize = 32_768;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        /// Find the handle of the module that holds `address`; returns zero on failure.
-        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut std::ffi::c_void) -> i32;
+        /// Find the loaded module with the zero-terminated file name `name`; returns null when none is loaded.
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
         /// Write the path of `module` into `name`, at most `size` units; returns the units written, zero on failure.
         fn GetModuleFileNameW(module: *mut std::ffi::c_void, name: *mut u16, size: u32) -> u32;
     }
 
-    let address = rustc_driver::run_compiler as *const () as *const u16;
-    let mut module = std::ptr::null_mut();
-    // SAFETY: with FROM_ADDRESS the address is only looked up, and the call writes one module handle.
-    if unsafe { GetModuleHandleExW(FROM_ADDRESS_UNCHANGED, address, &mut module) } == 0 || module.is_null() {
-        return Err(IdentityError::Mismatch(
-            "cannot identify the loaded rustc_driver library".into(),
-        ));
+    let wide: Vec<u16> = name.encode_wide().chain([0]).collect();
+    // SAFETY: the name is zero-terminated and outlives the call, which only looks it up.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if module.is_null() {
+        return Err(IdentityError::Mismatch(format!(
+            "this process has not loaded {}",
+            name.display()
+        )));
     }
-    let mut name = vec![0_u16; MAX_NAME];
-    let size = u32::try_from(name.len()).map_err(std::io::Error::other)?;
-    // SAFETY: the module stays loaded while its code runs, and the call writes at most `size` units.
-    let written = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), size) };
+    let mut path = vec![0_u16; MAX_NAME];
+    let size = u32::try_from(path.len()).map_err(std::io::Error::other)?;
+    // SAFETY: a module this program imports stays loaded, and the call writes at most `size` units.
+    let written = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), size) };
     let written = usize::try_from(written).map_err(std::io::Error::other)?;
-    if written == 0 || written >= name.len() {
-        return Err(IdentityError::Mismatch(
-            "cannot name the loaded rustc_driver library".into(),
-        ));
+    if written == 0 || written >= path.len() {
+        return Err(IdentityError::Mismatch(format!(
+            "cannot name the loaded {}",
+            name.display()
+        )));
     }
-    name.truncate(written);
-    Ok(fs::canonicalize(PathBuf::from(std::ffi::OsString::from_wide(&name)))?)
+    path.truncate(written);
+    Ok(fs::canonicalize(PathBuf::from(std::ffi::OsString::from_wide(&path)))?)
 }
 
 /// Unsupported loader APIs are a refusal, never an unverified assumption about library identity.
@@ -239,6 +252,17 @@ fn proof_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A loaded library is named by the file it was loaded from, and one that is not loaded is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_loaded_module_is_named_by_its_file() -> Result<(), Box<dyn std::error::Error>> {
+        let system = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let expected = std::fs::canonicalize(std::path::Path::new(&system).join("System32").join("kernel32.dll"))?;
+        assert_eq!(super::loaded_module("kernel32.dll".as_ref())?, expected);
+        assert!(super::loaded_module("incan-not-loaded.dll".as_ref()).is_err());
+        Ok(())
+    }
+
     /// The sysroot this test runs from names a compiler program that is there to open.
     #[test]
     fn the_compiler_program_of_a_sysroot_can_be_opened() -> Result<(), Box<dyn std::error::Error>> {
