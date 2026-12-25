@@ -91,7 +91,7 @@ pub(super) fn model_payload(
 mod tests {
     use super::{
         ContractModelCommandFormat, EMIT_CONTRACT_MODEL_COMMAND, json, model_payload,
-        parse_emit_contract_model_command_args,
+        parse_emit_contract_model_command_args, path_from_lsp_uri_or_path,
     };
 
     /// An object argument that is not a model-emit request is refused with the command it was meant for.
@@ -104,6 +104,24 @@ mod tests {
             return Err(format!("the refusal does not name the command: {refusal}"));
         }
         Ok(())
+    }
+
+    /// A client may give the project as a file's address or as a path. A Windows path is not taken for an address whose
+    /// scheme is the drive's letter.
+    #[test]
+    fn a_project_is_an_address_or_a_path() {
+        #[cfg(windows)]
+        let given = [
+            ("file:///c%3A/my%20work", r"c:\my work"),
+            (r"C:\my work", r"C:\my work"),
+            ("C:/my work", "C:/my work"),
+            (r"\\server\share\my work", r"\\server\share\my work"),
+        ];
+        #[cfg(not(windows))]
+        let given = [("file:///my%20work", "/my work"), ("/my work", "/my work")];
+        for (value, path) in given {
+            assert_eq!(path_from_lsp_uri_or_path(value), Ok(path.into()));
+        }
     }
 
     /// An overlay model answer becomes the command's response: model source for `incan`, the parsed bundle for `json`.

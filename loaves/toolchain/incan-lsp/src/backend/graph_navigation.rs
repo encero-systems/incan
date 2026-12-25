@@ -245,7 +245,7 @@ mod tests {
     /// path another way.
     #[test]
     fn a_hit_on_an_open_file_reads_its_buffer() -> Result<(), Box<dyn std::error::Error>> {
-        let folder = std::env::temp_dir().join(format!("incan-lsp-open-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("incan lsp open {}", std::process::id()));
         std::fs::create_dir(&folder)?;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let path = folder.join("a.incn");
@@ -255,6 +255,10 @@ mod tests {
             let hit = serde_json::json!({"path": named, "start": 2, "end": 9});
             let location = ReplySources::new(&open).location(&hit).ok_or("no location")?;
             assert_eq!(location.range.start.line, 2);
+            // The space in the folder's name is escaped in the address, which names the same file again.
+            assert!(location.uri.path().contains("incan%20lsp%20open"), "{}", location.uri);
+            let answered = location.uri.to_file_path().map_err(|()| "the address names no file")?;
+            assert_eq!(super::resolved(&answered), super::resolved(&path));
             Ok(())
         })();
         std::fs::remove_dir_all(folder)?;
