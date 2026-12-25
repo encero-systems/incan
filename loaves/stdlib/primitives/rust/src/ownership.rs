@@ -65,9 +65,9 @@ pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
 ///
 /// It is a weaker question than [`only_owner_reaches`]: reading does not count, and neither do the accounts that can
 /// always take access. On Unix the answer holds `group` and `others` where their write bit is set. On Windows it holds
-/// the accounts, other than the system and the administrators, that the access list gives a right to change the path
-/// or what is created in it; a missing list lets everyone in. An entry for another account counts even where a refusal
-/// takes some of its rights away.
+/// the accounts, other than the system, its installer service and the administrators, that the access list gives a
+/// right to change the path or what is created in it; a missing list lets everyone in. An entry for another account
+/// counts even where a refusal takes some of its rights away.
 pub fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
     host::others_who_may_change(path)
 }

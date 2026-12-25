@@ -15,6 +15,8 @@ use std::io;
 const CHANGES: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
 /// The system itself (`SECURITY_LOCAL_SYSTEM_RID`).
 const SYSTEM: &str = "S-1-5-18";
+/// The installer service of Windows (`NT SERVICE\TrustedInstaller`), which owns the system's own folders.
+const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /// Everyone, whom a missing list lets in.
 const EVERYONE: &str = "S-1-1-0";
 /// `CREATOR OWNER` and `OWNER RIGHTS`: they stand for the account that owns the object, which is judged by itself.
@@ -56,17 +58,17 @@ unsafe extern "system" {
     fn GetAce(list: *const c_void, index: u32, entry: *mut *const Entry) -> i32;
 }
 
-/// The accounts other than this process's user, the system and the administrators that the access list of `path` lets
-/// change it, each once.
+/// The accounts other than this process's user, the system, its installer service and the administrators that the
+/// access list of `path` lets change it, each once.
 pub(in crate::ownership) fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
     // SAFETY: the call returns a constant that stands for this process.
     let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
     changers(&security(path, ACCESS)?, &user)
 }
 
-/// The accounts other than `user`, the system and the administrators that the list in `descriptor` lets change its
-/// object. An entry that is only passed on to what a folder holds counts, and so does one that another entry refuses
-/// in part. A missing list is everyone.
+/// The accounts other than `user`, the system, its installer service and the administrators that the list in
+/// `descriptor` lets change its object. An entry that is only passed on to what a folder holds counts, and so does one
+/// that another entry refuses in part. A missing list is everyone.
 pub(super) fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<String>> {
     let (mut present, mut list, mut defaulted) = (0, std::ptr::null_mut(), 0);
     // SAFETY: the descriptor is valid and every output is writable.
@@ -100,7 +102,7 @@ pub(super) fn changers(descriptor: &Allocated, user: &str) -> io::Result<Vec<Str
         }
         // SAFETY: an entry of these kinds ends with a valid identifier that begins at `account`.
         let account = identifier(unsafe { (&raw const (*entry).account).cast() })?;
-        let own = account == user || account == SYSTEM || account == ADMINISTRATORS;
+        let own = account == user || [SYSTEM, INSTALLER, ADMINISTRATORS].contains(&account.as_str());
         let stands_for_own = OWNERS.contains(&account.as_str()) || APPS.iter().any(|app| account.starts_with(app));
         if !own && !stands_for_own && !found.contains(&account) {
             found.push(account);
@@ -134,7 +136,7 @@ pub fn private_command(path: &str, others: &[String]) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::super::{TOKEN_USER, access_list, account, descriptor, only_owner_reaches};
-    use super::{changers, others_who_may_change, private_command};
+    use super::{INSTALLER, changers, others_who_may_change, private_command};
     use std::io;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -184,6 +186,8 @@ mod tests {
                 assert_eq!(found(&list)?, [OTHER], "{list}");
             }
         }
+        // The system's own folders, such as `C:\Program Files`, name the installer service.
+        assert!(found(&format!("(A;CIIO;GA;;;{INSTALLER})(A;;0x1301bf;;;{INSTALLER})"))?.is_empty());
         for right in ["FR", "FX", "0x1200a9", "GR", "GX", "RC"] {
             assert!(found(&format!("{own}(A;OICI;{right};;;WD)"))?.is_empty(), "{right}");
         }
