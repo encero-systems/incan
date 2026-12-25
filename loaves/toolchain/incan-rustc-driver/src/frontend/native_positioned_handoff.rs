@@ -247,6 +247,7 @@ impl PositionedNativeHandoff {
         let carriers = place_governed_link(
             &inputs,
             &outputs,
+            &worker.identity.target,
             &mut self.shared_native,
             &mut self.installed,
             &mut self.rustc_args,

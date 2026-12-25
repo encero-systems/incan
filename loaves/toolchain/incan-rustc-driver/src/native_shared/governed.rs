@@ -92,7 +92,7 @@ impl Request<'_> {
             |root, artifact, shared| {
                 let recipe = recipe(root, artifact, identity, store, &self.installed, shared)?;
                 let index = store.join(format!("{}.json", recipe.key));
-                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref()) {
+                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref(), &identity.target) {
                     return Ok(Some(library));
                 }
                 missing = Some(self.producer(root, artifact, shared, recipe, identity, store)?);

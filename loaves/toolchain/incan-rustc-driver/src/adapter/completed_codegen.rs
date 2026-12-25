@@ -2,6 +2,7 @@
 
 use super::development_allocator;
 use super::stable_link::{CompletedObject, CompletedObjects, PreviousObject};
+use internal_models_bindings::FileStatus;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, ModuleKind, NativeLib, TargetConfig};
 use rustc_interface::interface::Config;
@@ -17,7 +18,6 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -321,8 +321,8 @@ fn completed_objects(modules: &CompiledModules, products: &WorkProductMap) -> Ve
                     .iter()
                     .find(|source| source.file_name().is_some_and(|name| name == slot.as_str()))
             });
-            let observed = std::fs::symlink_metadata(path).ok()?;
-            if !observed.is_file() {
+            let observed = FileStatus::of_path(path, false).ok()?;
+            if !observed.regular {
                 return None;
             }
             Some(CompletedObject {
@@ -331,15 +331,15 @@ fn completed_objects(modules: &CompiledModules, products: &WorkProductMap) -> Ve
                 source_identity: super::stable_link::file_identity(&observed),
                 cached_source: loaded.cloned(),
                 same_cache_file: loaded.is_some_and(|slot| {
-                    std::fs::symlink_metadata(slot).is_ok_and(|identity| {
-                        identity.is_file() && identity.dev() == observed.dev() && identity.ino() == observed.ino()
-                    })
+                    FileStatus::of_path(slot, false)
+                        .is_ok_and(|identity| identity.regular && identity.same_file(&observed))
                 }),
                 saved_name: saved.cloned()?,
-                device: observed.dev(),
-                inode: observed.ino(),
-                length: observed.len(),
-                modified: (observed.mtime(), observed.mtime_nsec()),
+                device: observed.volume.cast_unsigned(),
+                inode: observed.file_id.cast_unsigned(),
+                inode_high: observed.file_id_high.cast_unsigned(),
+                length: observed.size.cast_unsigned(),
+                modified: (observed.modified_seconds, observed.modified_nanos),
             })
         })
         .collect()

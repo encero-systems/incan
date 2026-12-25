@@ -248,6 +248,7 @@ impl CheckedUnit<'_> {
         dependencies.rustc_args.extend(crate::foreign::clove_link_arguments(
             &requirements.foreign,
             &self.cloves,
+            &self.identity.target,
         )?);
         Ok(PreparedCheckedNative {
             native,
@@ -517,7 +518,8 @@ impl DeferredTrial<'_> {
         let records = products.as_ref().map(|records| records.root.as_path());
         let roots = native.declarations().2.roots().collect();
         let packet = self.output.with_extension("rustc-handoff");
-        let linked_archives = crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args);
+        let linked_archives =
+            crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args, &self.identity.target);
         let macro_receipt = crate::rustc_process::MacroHandoff {
             packet: &packet,
             checked_stage: Some(staging.path()),

@@ -39,7 +39,7 @@ impl Activation {
             .ok_or("caller activation receipt has no request directory")?;
         let mut output = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(&mut output, &result)?;
-        output.persist(self.receipt)?;
+        crate::adapter::publish_staged(output, &self.receipt)?;
         Ok(open)
     }
 }
