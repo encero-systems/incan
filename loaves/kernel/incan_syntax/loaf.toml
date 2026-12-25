@@ -5,6 +5,7 @@ incan_vocab = { loaf = "incan_vocab", path = "../incan_vocab" }
 miette = { loaf = "crates-io/miette", version = "7.0" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 tracing = { loaf = "crates-io/tracing", version = "0.1" }
+unicode-width = { loaf = "crates-io/unicode-width", version = "0.1.14" }
 
 [project]
 description = "Shared syntax frontend (lexer, AST, parser) for the Incan compiler and tooling"

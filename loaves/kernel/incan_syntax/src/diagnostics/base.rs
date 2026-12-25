@@ -3,11 +3,10 @@
 //! This module defines [`CompileError`] — the single error type threaded through the lexer, parser, and typechecker —
 //! along with its severity ([`ErrorKind`]) and plain-text rendering helpers.
 
-use std::io::IsTerminal;
-
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use serde::{Deserialize, Serialize};
 
+use super::terminal::{blank_as_wide, shown_width, standard_error_takes_color};
 use crate::ast::Span;
 
 /// A secondary source location that explains one compiler diagnostic.
@@ -498,7 +497,7 @@ fn format_error_at_sources<'a>(
     mut source_for_origin: impl FnMut(&SymbolOrigin) -> Option<(&'a str, &'a str)>,
     excerpt: Option<SourceExcerpt<'_>>,
 ) -> String {
-    let style = if std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal() {
+    let style = if standard_error_takes_color() {
         ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[1m", "\x1b[0m"]
     } else {
         [""; 5]
@@ -650,7 +649,9 @@ fn render_source_annotations(
     else {
         return;
     };
-    let (line, column, _) = get_line_info(source, location.start);
+    let (line, start, text) = get_line_info(source, location.start);
+    // A reader counts characters, as the JSON report does.
+    let column = text[..start].chars().count() + 1;
     out.push_str(&format!("  {cyan}-->{reset} {file_name}:{line}:{column}\n"));
     annotations.sort_by_key(|annotation| {
         (
@@ -668,9 +669,8 @@ fn render_source_annotations(
     out.push_str(&format!("  {cyan}{:>width$} |{reset}\n", ""));
     let mut shown_line = None;
     for annotation in annotations {
-        let (line, column, text) = get_line_info(source, annotation.span.start);
-        let prefix_end = column.saturating_sub(1).min(text.len());
-        let visible_column = crate::source_security::escape_bidirectional_controls(&text[..prefix_end]).len() + 1;
+        let (line, start, text) = get_line_info(source, annotation.span.start);
+        let before = crate::source_security::escape_bidirectional_controls(&text[..start]);
         let visible_text = crate::source_security::escape_bidirectional_controls(text);
         if shown_line != Some(line) {
             out.push_str(&format!("  {cyan}{line:>width$} |{reset} {visible_text}\n"));
@@ -682,14 +682,14 @@ fn render_source_annotations(
         };
         let underline = marker
             .to_string()
-            .repeat(visible_underline_len(annotation.span, column, text));
+            .repeat(visible_underline_len(annotation.span, start, text));
         let label = annotation.label.map_or(String::new(), |label| {
             format!(" {}", crate::source_security::escape_bidirectional_controls(label))
         });
         out.push_str(&format!(
             "  {cyan}{:>width$} |{reset} {}{color}{underline}{reset}{label}\n",
             "",
-            " ".repeat(visible_column.saturating_sub(1)),
+            blank_as_wide(&before),
         ));
     }
 }
@@ -715,27 +715,14 @@ fn display_origin(origin: &SymbolOrigin) -> String {
     }
 }
 
-/// Measure one underline within its first source line, clamping a multiline span at that line's end.
-fn underline_len(span: Span, column: usize, line_text: &str) -> usize {
-    if span.end <= span.start || column == 0 {
-        return 1;
-    }
-    let line_start = span.start.saturating_sub(column.saturating_sub(1));
-    span.end
-        .saturating_sub(line_start)
-        .min(line_text.len())
-        .saturating_sub(column.saturating_sub(1))
-        .max(1)
-}
-
-/// Measure an underline in the visible source line after every bidirectional control expands to its source escape.
-fn visible_underline_len(span: Span, column: usize, line_text: &str) -> usize {
-    let raw_length = underline_len(span, column, line_text);
-    let start = column.saturating_sub(1).min(line_text.len());
-    let end = start.saturating_add(raw_length).min(line_text.len());
-    crate::source_security::escape_bidirectional_controls(&line_text[start..end])
-        .len()
-        .max(1)
+/// Measure the underline of a range that starts at byte `start` of its first line, in the cells that the range fills
+/// once every bidirectional control is shown as its source escape. A range over several lines ends with that line.
+fn visible_underline_len(span: Span, start: usize, line_text: &str) -> usize {
+    let length = span.end.saturating_sub(span.start);
+    let end = line_text.floor_char_boundary(start.saturating_add(length));
+    line_text.get(start..end).map_or(1, |text| {
+        shown_width(&crate::source_security::escape_bidirectional_controls(text)).max(1)
+    })
 }
 
 /// Print an error with source context (simple implementation)
@@ -743,8 +730,9 @@ pub fn print_error(file_name: &str, source: &str, error: &CompileError) {
     eprint!("{}", format_error(file_name, source, error));
 }
 
-/// Get line number, column number, and line text for a byte offset. The text has neither the line's break, LF or CRLF,
-/// nor a byte-order mark, and the mark takes no column.
+/// Get the line number of a byte offset, the offset within the line's text, and that text. The text has neither the
+/// line's break, LF or CRLF, nor a byte-order mark. The offset within it is where a character starts, at most the
+/// text's length.
 fn get_line_info(source: &str, offset: usize) -> (usize, usize, &str) {
     let offset = offset.min(source.len());
     let mut line_num = 1;
@@ -766,9 +754,9 @@ fn get_line_info(source: &str, offset: usize) -> (usize, usize, &str) {
         .unwrap_or(source.len());
 
     let line_text = source[line_start..line_end].trim_end_matches('\r');
-    let col_num = offset.saturating_sub(line_start) + 1;
+    let start = line_text.floor_char_boundary(offset.saturating_sub(line_start));
 
-    (line_num, col_num, line_text)
+    (line_num, start, line_text)
 }
 
 #[cfg(test)]
@@ -792,6 +780,35 @@ mod tests {
             assert_eq!(message(&crlf)?, expected);
             assert_eq!(message(&format!("\u{FEFF}{lf}"))?, expected);
             assert_eq!(message(&format!("\u{FEFF}{crlf}"))?, expected);
+        }
+        Ok(())
+    }
+
+    /// Columns count characters, and an underline stands below its text as a terminal shows it, after accented, wide
+    /// and combining characters and tabs.
+    #[test]
+    fn an_underline_stands_below_text_that_is_not_ascii() -> Result<(), Box<dyn std::error::Error>> {
+        for (line, column, blank, cells) in [
+            ("ab = other", 6, "     ", 5),
+            ("é = \"ü\" + other", 11, "          ", 5),
+            ("n = \"日本\" + other", 12, "             ", 5),
+            ("e\u{301} = other", 6, "    ", 5),
+            ("\tif é: other", 8, "\t      ", 5),
+        ] {
+            let start = line.find("other").ok_or("missing text")?;
+            let error = CompileError::type_error("wrong".to_string(), Span::new(start, start + 5));
+            let message = format_error("main.incn", &format!("{line}\n"), &error);
+            assert!(message.contains(&format!("main.incn:1:{column}\n")), "{message}");
+            assert!(
+                message.contains(&format!(" | {blank}{}\n", "^".repeat(cells))),
+                "{message}"
+            );
+        }
+        // The range itself is wide, and one that ends inside a character underlines whole ones.
+        for (end, cells) in [(6, 4), (5, 2)] {
+            let error = CompileError::type_error("wrong".to_string(), Span::new(0, end));
+            let message = format_error("main.incn", "日本 = 1\n", &error);
+            assert!(message.contains(&format!(" | {}\n", "^".repeat(cells))), "{message}");
         }
         Ok(())
     }
@@ -848,19 +865,19 @@ mod tests {
     fn test_get_line_info() {
         let source = "line 1\nline 2\nline 3";
 
-        let (line, col, text) = get_line_info(source, 0);
+        let (line, start, text) = get_line_info(source, 0);
         assert_eq!(line, 1);
-        assert_eq!(col, 1);
+        assert_eq!(start, 0);
         assert_eq!(text, "line 1");
 
-        let (line, col, text) = get_line_info(source, 7);
+        let (line, start, text) = get_line_info(source, 7);
         assert_eq!(line, 2);
-        assert_eq!(col, 1);
+        assert_eq!(start, 0);
         assert_eq!(text, "line 2");
 
-        let (line, col, text) = get_line_info(source, 10);
+        let (line, start, text) = get_line_info(source, 10);
         assert_eq!(line, 2);
-        assert_eq!(col, 4);
+        assert_eq!(start, 3);
         assert_eq!(text, "line 2");
 
         let error = CompileError::type_error("conflict".into(), Span::new(14, 16))
