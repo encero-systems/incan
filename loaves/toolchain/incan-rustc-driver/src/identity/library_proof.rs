@@ -191,6 +191,19 @@ mod tests {
                 "a record with mode {mode:o} was used"
             );
         }
+        // On Windows the grants a file takes from its folder are what others open it by: the same bytes, written as
+        // an ordinary file, are not used.
+        #[cfg(windows)]
+        {
+            fs::remove_file(&record)?;
+            fs::write(&record, b"state")?;
+            assert!(
+                !matches_proof(&record, b"state"),
+                "a record with its folder's grants was used"
+            );
+            write_proof(&record, b"state")?;
+            assert!(matches_proof(&record, b"state"));
+        }
         assert_eq!(
             fs::read_dir(folder.path())?.count(),
             1,
