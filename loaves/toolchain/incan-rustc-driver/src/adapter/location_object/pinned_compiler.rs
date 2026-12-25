@@ -3,7 +3,7 @@
 //! On Windows the compiler library exports none of LLVM's C entry points, so nothing outside it can call them. The
 //! compiler can assemble the same text as the only item of an empty crate, and embeds the bitcode for LTO by itself.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustc_driver::Callbacks;
 use rustc_interface::interface::Config;
@@ -13,17 +13,21 @@ use rustc_session::config::{Input, OutFileName, OutputType, OutputTypes};
 const OPEN: &str = "r########\"";
 const CLOSE: &str = "\"########";
 
-/// One crate given as text, and the two files the compiler writes for it.
+/// One crate given as text, the two files the compiler writes for it, and the folder for its intermediate files.
 struct Assembled {
     source: String,
+    folder: PathBuf,
     outputs: OutputTypes,
 }
 
 impl Callbacks for Assembled {
-    /// Compile the text in place of the named file, which does not exist.
+    /// Compile the text in place of the named file, which does not exist. The compiler names its intermediate object
+    /// after the crate alone and writes it to the current folder unless told otherwise, where two compilations at a
+    /// time would take each other's.
     fn config(&mut self, config: &mut Config) {
         config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         config.opts.output_types = std::mem::replace(&mut self.outputs, OutputTypes::new(&[]));
+        config.output_dir = Some(std::mem::take(&mut self.folder));
         config.input = Input::Str {
             name: rustc_span::FileName::Custom("incan_caller_locations".into()),
             input: std::mem::take(&mut self.source),
@@ -58,6 +62,7 @@ pub(in crate::adapter) fn write(
             (OutputType::Exe, Some(library)),
             (OutputType::Object, Some(OutFileName::Real(filename.to_owned()))),
         ]),
+        folder: folder.path().to_owned(),
     };
     let arguments: Vec<String> = [
         "incan-rustc-driver",
@@ -115,5 +120,35 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    /// Objects written at the same time each hold their own cells, never those of another one.
+    #[test]
+    fn objects_written_together_keep_their_own_cells() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4)
+                .map(|writer| {
+                    let folder = folder.path();
+                    scope.spawn(move || -> Result<(), String> {
+                        for round in 0..6 {
+                            let marker = format!("cells of writer {writer}");
+                            let object = folder.join(format!("{writer}-{round}.o"));
+                            let assembly = format!(".section .incnloc,\"dw\"\n.ascii \"{marker}\"\n");
+                            write(&object, "x86_64-pc-windows-msvc", "", "", assembly)?;
+                            let bytes = std::fs::read(&object).map_err(|error| error.to_string())?;
+                            if !bytes.windows(marker.len()).any(|part| part == marker.as_bytes()) {
+                                return Err(format!("object {round} of writer {writer} holds other cells"));
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().map_err(|_| "a writer panicked")??;
+            }
+            Ok(())
+        })
     }
 }
