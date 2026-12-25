@@ -434,7 +434,7 @@ pub fn foreign_holder(holder: &str, folder: &str, role: &str, owner: &str, runni
 pub fn open_holder(holder: &str, folder: &str, role: &str, others: &[String]) -> String {
     let name = role_name(role);
     let place = if cfg!(windows) {
-        ", such as your profile folder, or directly at the root of a drive"
+        ", such as your profile folder"
     } else {
         ""
     };
@@ -880,7 +880,8 @@ mod tests {
 
     /// On Windows a folder made by hand at a drive's root lets every signed-in account change it, and so does a build
     /// machine's work folder. A home in one is refused before anything is created, also when the home itself is
-    /// private, and the refusal names a place that works: the same home passes directly at the root.
+    /// private, and the refusal names a place that works. A home directly at the root of a drive passes where only the
+    /// system can replace what the root holds.
     #[cfg(windows)]
     #[test]
     fn a_home_in_a_folder_every_account_can_change_is_refused() -> TestResult {
