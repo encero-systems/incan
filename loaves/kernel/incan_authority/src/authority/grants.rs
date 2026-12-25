@@ -21,11 +21,6 @@ pub enum ScopeMatch {
 }
 
 impl ScopeMatch {
-    /// Compare an actual attribute against its grant using the dimension's declared matching rule.
-    fn allows(&self, value: &str) -> bool {
-        self.allows_as(value, Values::Exact)
-    }
-
     /// Compare an actual attribute against its grant, an exact value compared as `values` says.
     fn allows_as(&self, value: &str, values: Values) -> bool {
         match self {
@@ -314,7 +309,7 @@ impl AuthorityRestrictions {
 
 #[cfg(test)]
 mod tests {
-    use super::ScopeMatch;
+    use super::{ScopeMatch, Values};
     use std::path::Path;
 
     /// A grant holds its folder and what lies below it by the exact names: neither a sibling whose name starts with the
@@ -326,12 +321,15 @@ mod tests {
         let grant = ScopeMatch::PathWithin(format!("{base}{slash}in").into());
         for held in ["in", "in/secret", "in/IN/secret"] {
             let path = format!("{base}/{held}").replace('/', &slash.to_string());
-            assert!(grant.allows(&path), "{path}");
+            assert!(grant.allows_as(&path, Values::Exact), "{path}");
         }
         for refused in ["IN", "IN/secret", "In/secret", "in2/secret", "other/in"] {
             let path = format!("{base}/{refused}").replace('/', &slash.to_string());
-            assert!(!grant.allows(&path), "{path}");
-            assert_eq!(grant.intersect(&ScopeMatch::PathWithin(path.into())), None);
+            assert!(!grant.allows_as(&path, Values::Exact), "{path}");
+            assert_eq!(
+                grant.intersect(&ScopeMatch::PathWithin(path.into()), Values::Exact),
+                None
+            );
         }
     }
 
@@ -348,8 +346,8 @@ mod tests {
             ),
         ] {
             let grant = ScopeMatch::PathWithin(root.into());
-            assert!(grant.allows(held), "{held}");
-            assert!(!grant.allows(refused), "{refused}");
+            assert!(grant.allows_as(held, Values::Exact), "{held}");
+            assert!(!grant.allows_as(refused, Values::Exact), "{refused}");
         }
     }
 
@@ -377,7 +375,10 @@ mod tests {
                 .ok_or("no folder of the path exists")?;
             let resolved = existing.canonicalize()?.join(asked.strip_prefix(existing)?);
             let resolved = resolved.to_str().ok_or("the path has no text")?;
-            assert!(grant.allows(resolved.trim_end_matches('\\')), "{resolved}");
+            assert!(
+                grant.allows_as(resolved.trim_end_matches('\\'), Values::Exact),
+                "{resolved}"
+            );
         }
         std::fs::remove_dir_all(&root)?;
         Ok(())
@@ -399,14 +400,14 @@ mod tests {
             let resolved = Path::new(&verbatim(&folder.join("file"))?).canonicalize()?;
             let resolved = resolved.to_str().ok_or("the folder has no text")?;
             assert!(resolved.starts_with(r"\\?\"), "{resolved}");
-            assert!(grant.allows(resolved), "{resolved}");
+            assert!(grant.allows_as(resolved, Values::Exact), "{resolved}");
             let resolved_grant = ScopeMatch::PathWithin(verbatim(&folder)?.into());
             let file = plain.join("file");
-            assert!(resolved_grant.allows(file.to_str().ok_or("the file has no text")?));
-            assert_eq!(resolved_grant.intersect(&grant), Some(&resolved_grant));
+            assert!(resolved_grant.allows_as(file.to_str().ok_or("the file has no text")?, Values::Exact));
+            assert_eq!(resolved_grant.intersect(&grant, Values::Exact), Some(&resolved_grant));
             for refused in [r"\..\other", r"\..\granted2\file", r"\nul", r"\file. "] {
                 let path = format!("{}{refused}", verbatim(&folder)?);
-                assert!(!grant.allows(&path), "{path}");
+                assert!(!grant.allows_as(&path, Values::Exact), "{path}");
             }
         }
         std::fs::remove_dir_all(format!(r"\\?\{}", root.display()))?;
