@@ -208,12 +208,17 @@ mod tests {
         let link = folder.join("l");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&foreign, &link)?;
+        // A junction needs no privilege, which a symbolic link does on Windows.
         #[cfg(windows)]
-        if let Err(error) = std::os::windows::fs::symlink_dir(&foreign, &link) {
-            // Creating a link needs a privilege or developer mode on Windows; without it there is nothing to observe.
-            eprintln!("no link to observe: {error}");
-            return Ok(());
-        }
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&foreign)
+                .stdout(std::process::Stdio::null())
+                .status()?
+                .success()
+        );
         let linked = entry_status(&text(&link)?)?;
         assert!(linked.status.link, "a link was followed");
         assert_eq!(linked.owner, own, "the link's owner is the user who made it");
