@@ -168,9 +168,9 @@ fn write_evidence(directory: &Path, rows: &[VocabularyReplyRow]) -> io::Result<(
     publish_private_record(&directory.join(EVIDENCE), evidence.as_bytes(), "vocab-evidence")
 }
 
-/// Remove `path` if it exists.
+/// Remove `path` if it exists. On Windows a program that holds it for a moment is waited for.
 fn remove_present(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
+    match incan_std_primitives::held_files::remove_file_when_free(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }

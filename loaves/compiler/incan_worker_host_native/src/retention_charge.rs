@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use incan_std_primitives::held_files::replace_file_when_free;
 use incan_worker_host_bindings::FileStatus;
 use internal_models_bindings::{Description, IntegerValue, Value, ValueField};
 use internal_models_native::{
@@ -122,7 +123,8 @@ impl Ledger {
         true
     }
 
-    /// Commit the live charge ledger as one atomic replacement. A partial write leaves the previous ledger current.
+    /// Commit the live charge ledger as one atomic replacement. A partial write leaves the previous ledger current. On
+    /// Windows a program that holds the ledger for a moment is waited for.
     pub(super) fn publish(&self, root: &Path) -> io::Result<()> {
         let value = Value::Record(vec![
             required_value(
@@ -137,7 +139,7 @@ impl Ledger {
         }
         let pending = root.join("charges.pending");
         fs::write(&pending, bytes)
-            .and_then(|()| fs::rename(&pending, root.join(LEDGER)))
+            .and_then(|()| replace_file_when_free(&pending, &root.join(LEDGER)))
             .inspect_err(|_| {
                 let _ = fs::remove_file(pending);
             })
