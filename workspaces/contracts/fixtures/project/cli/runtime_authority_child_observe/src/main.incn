@@ -1,0 +1,97 @@
+# behavior: Outside containment, in observe mode with no ceiling, a program's child inherits its environment, and a child started under a restriction gets the narrowed policy and none of its variables, so the clock is refused in it (#4701).
+# cli-commands:
+#   run src/main.incn
+# environment:
+#   INCAN_CHILD_OBSERVED=observed-value
+# expect-stdout-contains:
+#   parent INCAN_CHILD_OBSERVED present
+#   child policy same
+#   child INCAN_CHILD_OBSERVED present
+#   child clock allowed
+#   restricted policy different
+#   restricted INCAN_CHILD_OBSERVED absent
+#   restricted clock refused
+# expect-exit: 0
+
+from rust::std::env import current_exe, var
+from std.async import spawn
+from std.environ import args
+from std.fs import Path
+from std.io import IoError
+from std.process import run
+from std.runtime import CapabilityDenied, Restriction, host
+from std.uuid import UUID
+
+const OBSERVED: str = "INCAN_CHILD_OBSERVED"
+const POLICY: str = "INCAN_PROGRAM_AUTHORITY"
+# A child that is this program runs as `env <this program> child`, so the restriction names `env` alone.
+const ENV: str = "/usr/bin/env"
+
+
+def presence(name: str) -> str:
+    """Whether the variable is in this process's environment, read natively, past every capability check."""
+    return match var(name).is_ok():
+        true => "present"
+        false => "absent"
+
+
+def report() -> list[str]:
+    """The child's policy, the variable, and whether its policy admits the clock."""
+    clock = match UUID.v7():
+        Err(CapabilityDenied(_)) => "refused"
+        _ => "allowed"
+    return [f"policy={var(POLICY).unwrap_or("none")}", f"{OBSERVED} {presence(OBSERVED)}", f"clock {clock}"]
+
+
+def child() -> Result[list[str], str]:
+    """Run this program again as a child, through `env`."""
+    found = current_exe().map_err((error) => str(error))?
+    output = match run(Path(ENV), [str(found.to_string_lossy().into_owned()), "child"]):
+        Ok(output) => output
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    if not output.success:
+        return Err("the child failed")
+    printed = output.stdout.decode().map_err((_) => "the child printed no text")?
+    return Ok([line for line in printed.split("\n") if line != ""])
+
+
+async def restricted_child() -> Result[list[str], str]:
+    """Start the child while the task is restricted to starting `env` alone."""
+    return child()
+
+
+def show(label: str, lines: list[str], own: str) -> None:
+    """Print a child's report under `label`, its policy as the same as the parent's or different."""
+    for line in lines:
+        if line.startswith("policy="):
+            same = match line == f"policy={own}":
+                true => "same"
+                false => "different"
+            println(f"{label} policy {same}")
+        else:
+            println(f"{label} {line}")
+
+
+async def main() -> Result[None, str]:
+    """
+    1. The parent holds the variable: observe mode keeps the whole environment.
+    2. An unrestricted child inherits as any process does: the same policy value and the variable.
+    3. Under a restriction to starting `env` alone, the child gets the narrowed policy and no variable.
+    """
+    arguments = args().map_err((error) => error.message())?
+    if len(arguments) > 1 and arguments[1] == "child":
+        for line in report():
+            println(line)
+        return Ok(None)
+    own = var(POLICY).unwrap_or("none")
+    # 1. The parent's environment.
+    println(f"parent {OBSERVED} {presence(OBSERVED)}")
+    # 2. The child inherits.
+    show("child", child()?, own)
+    # 3. The restriction binds the child outside containment too.
+    restricted = spawn(restricted_child(), caps=Restriction(host.process.spawn, executable=ENV))
+    match await restricted:
+        Ok(result) => show("restricted", result?, own)
+        Err(_) => return Err("the restricted task did not complete")
+    return Ok(None)

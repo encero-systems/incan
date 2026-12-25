@@ -213,6 +213,39 @@ impl AuthorityRestrictions {
         })))
     }
 
+    /// Whether no restriction is active.
+    pub fn is_unrestricted(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Narrow `grants` by every active restriction, as a ceiling narrows them: a capability a frame does not name is
+    /// gone, and one it names keeps only the scope both allow.
+    pub(super) fn narrow(&self, grants: Vec<ScopedGrant>) -> Vec<ScopedGrant> {
+        let mut narrowed = grants;
+        let mut scope = self;
+        while let Some(frame) = scope.0.as_deref() {
+            let limit = match &frame.grants {
+                RestrictionGrants::Owned(grants) => grants,
+                RestrictionGrants::Shared(grants) => grants.as_ref(),
+            };
+            let selected: AuthorityGrantSet = narrowed.into_iter().collect();
+            narrowed = selected.intersect(Some(limit)).collect();
+            scope = &frame.parent;
+        }
+        narrowed
+    }
+
+    /// What every active restriction together admits, as grants: the innermost restriction narrowed by each one above
+    /// it. `None` when no restriction is active.
+    pub(super) fn limit(&self) -> Option<Vec<ScopedGrant>> {
+        let frame = self.0.as_deref()?;
+        let innermost = match &frame.grants {
+            RestrictionGrants::Owned(grants) => grants,
+            RestrictionGrants::Shared(grants) => grants.as_ref(),
+        };
+        Some(frame.parent.narrow(innermost.intersect(None).collect()))
+    }
+
     /// Intersect every active restriction against the same operation attributes.
     pub(super) fn allows(&self, request: &AuthorityRequest) -> bool {
         let mut scope = self;

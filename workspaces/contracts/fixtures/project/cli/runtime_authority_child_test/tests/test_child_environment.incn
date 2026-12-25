@@ -1,0 +1,98 @@
+from rust::incan_std_testing import TestEnv
+from rust::std::env import var
+from std.environ import get
+from std.fs import Path, read_file, write_file
+from std.io import IoError
+from std.process import run
+from std.runtime import CapabilityDenied
+
+const LATE_GRANTED: str = "INCAN_CHILD_LATE_GRANTED"
+const LATE_HIDDEN: str = "INCAN_CHILD_LATE_HIDDEN"
+const POLICY: str = "INCAN_PROGRAM_AUTHORITY"
+const NAMES: FrozenList[str] = [LATE_GRANTED, LATE_HIDDEN, "INCAN_TEST_CASES", "INCAN_AUTHORITY_CEILING_FILE", "TMPDIR"]
+
+
+def printed(executable: str, arguments: list[str]) -> Result[list[str], str]:
+    """Run `executable` with `arguments` and return the lines it printed."""
+    output = match run(Path(executable), arguments):
+        Ok(output) => output
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    assert output.success, "the child failed"
+    text = output.stdout.decode().map_err((_) => "the child printed no text")?
+    return Ok(text.split("\n"))
+
+
+def show(label: str, lines: list[str], own: str, names: list[str]) -> None:
+    """Print which of `names` an `env` dump holds, and whether it holds the test's policy exactly once."""
+    for name in names:
+        held = match len([line for line in lines if line.startswith(name + "=")]) > 0:
+            true => "present"
+            false => "absent"
+        println(f"{label} {name} {held}")
+    policies = [line for line in lines if line.startswith(f"{POLICY}=")]
+    if policies == [f"{POLICY}={own}"]:
+        println(f"{label} policy same, once")
+
+
+def test_a_variable_set_at_run_time_reaches_a_child_only_when_readable(mut env: TestEnv) -> Result[None, str]:
+    """
+    A contained test's child, and the child that child starts, receive the variables the test may read as they are
+    at the call, never one it may not read, and never a reserved name, with exactly the test's own policy and its
+    private directory's variable.
+    """
+    env.set(LATE_GRANTED, "late-granted")
+    env.set(LATE_HIDDEN, "late-hidden")
+    env.set("INCAN_TEST_CASES", "set-by-the-test")
+    env.set("INCAN_AUTHORITY_CEILING_FILE", "set-by-the-test")
+    own = var(POLICY).map_err((_) => "precondition: the test has no launcher policy")?
+    show("test child", printed("/usr/bin/env", [])?, own, list(NAMES))
+    show("test grandchild", printed("/bin/sh", ["-c", "/usr/bin/env"])?, own, [LATE_GRANTED, LATE_HIDDEN])
+    return Ok(None)
+
+
+def test_a_policy_value_the_test_writes_never_reaches_its_child(mut env: TestEnv) -> Result[None, str]:
+    """
+    A policy value the test writes into its own environment never reaches its child: the child, `env`, which is
+    not this test executable and starts nothing, receives exactly the policy the test was launched with, though the
+    written value is `observe`, which would admit what the launch policy refuses.
+    """
+    own = var(POLICY).map_err((_) => "precondition: the test has no launcher policy")?
+    written = own.replace('"governed"', '"observe"')
+    assert written != own, "precondition: the written policy is the launch policy"
+    env.set(POLICY, written)
+    policies = [line for line in printed("/usr/bin/env", [])? if line.startswith(f"{POLICY}=")]
+    if policies == [f"{POLICY}={own}"]:
+        println("written policy: child has the launch policy, once")
+    return Ok(None)
+
+
+def test_an_ungranted_executable_is_refused() -> None:
+    """
+    A spawn the grant does not name is refused before the process starts.
+
+    Coverage of the in-process spawn check, which no change of this fixture's touches.
+    """
+    match run(Path("/bin/ls")):
+        Err(CapabilityDenied(_)) => println("ungranted executable refused")
+        _ => println("ungranted executable started")
+
+
+def test_a_governed_test_writes_its_private_temporary_directory() -> Result[None, str]:
+    """
+    The launch provides its private directory and the variable that names it, though the manifest grants neither: a
+    write inside the directory succeeds, and one beside it is refused.
+    """
+    directory = Path(get("TMPDIR").map_err((_) => "TMPDIR is not readable")?)
+    probe = directory.joinpath("probe.txt")
+    match write_file(probe, b"probe"):
+        Ok(_) => pass
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    match read_file(probe):
+        Ok(data) => assert data == b"probe"
+        Err(_) => return Err("the private temporary directory was not readable")
+    match write_file(directory.parent().joinpath("beside.txt"), b"beside"):
+        Err(CapabilityDenied(_)) => println("private directory written, beside it refused")
+        _ => return Err("a write beside the private temporary directory was admitted")
+    return Ok(None)

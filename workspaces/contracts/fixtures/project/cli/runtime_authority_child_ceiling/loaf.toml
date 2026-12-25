@@ -1,0 +1,13 @@
+[project]
+name = "childceiling"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[tool.incan.authority]
+allow = [
+    "host.env.read:key=INCAN_CEILING_KEPT",
+    "host.env.read:key=INCAN_CEILING_DROPPED",
+    "host.process.spawn:executable=/usr/bin/env",
+]

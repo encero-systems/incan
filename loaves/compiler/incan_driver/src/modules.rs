@@ -26,6 +26,7 @@ use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::{diagnostics, typechecker};
 use incan_loaf_names::{is_unaddressable, physical, physical_or_unresolved, portable};
 
+mod host_declarations;
 mod library_seeds;
 
 pub use library_seeds::library_source_seeds;
@@ -357,6 +358,12 @@ fn collect_modules_detailed_from_seeds(
     let mut modules = Vec::new();
     let mut observed_identities = HashMap::new();
     let mut absent = AbsentSourcePaths::new(&mut reads.absent);
+    // The host declarations are collected after the seeds' own graphs, so their discovery keeps its order.
+    let mut host_probes = Vec::new();
+    let host_seeds = host_declarations::host_declaration_seeds(session, &mut host_probes)
+        .map_err(|error| unaddressable_source(&path, &error))?;
+    host_probes.iter().for_each(|probe| absent.observe(probe));
+    to_process.splice(0..0, host_seeds);
     // Each admitted identity keeps its module's discovery position for ordering.
     let mut id_by_key = HashMap::new();
     let mut dependency_edges: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1259,3 +1266,6 @@ mod retained_namespace_tests {
 
 #[cfg(test)]
 pub(crate) mod source_surface_tests;
+
+#[cfg(test)]
+mod host_declarations_tests;

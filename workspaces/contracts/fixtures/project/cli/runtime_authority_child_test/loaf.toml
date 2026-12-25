@@ -1,0 +1,26 @@
+[project]
+name = "childtest"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[tool.incan.authority]
+allow = [
+    "host.env.read:key=INCAN_CHILD_LATE_GRANTED",
+    "host.process.spawn:executable=/usr/bin/env",
+    "host.process.spawn:executable=/bin/sh",
+]
+
+# On macOS, /bin/sh starts the shell it selects, /bin/bash by default, so the grandchild's shell is granted with it.
+[tool.incan.authority.targets.aarch64-apple-darwin]
+allow = ["host.process.spawn:executable=/bin/bash"]
+
+[tool.incan.authority.targets.x86_64-apple-darwin]
+allow = ["host.process.spawn:executable=/bin/bash"]
+
+[tool.incan.authority.targets.aarch64-unknown-linux-gnu]
+allow = ["host.process.spawn:executable=/lib/ld-linux-aarch64.so.1"]
+
+[tool.incan.authority.targets.x86_64-unknown-linux-gnu]
+allow = ["host.process.spawn:executable=/lib64/ld-linux-x86-64.so.2"]
