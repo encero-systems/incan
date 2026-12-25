@@ -394,17 +394,11 @@ pub fn is_socket(path: &str, _follow: bool) -> io::Result<bool> {
     Ok(found.attributes & REPARSE_POINT != 0 && found.reparse_tag == SOCKET_TAG)
 }
 
-/// The folder for this user's sockets when a home's own path is too long for a socket address: `incan-endpoints` in the
-/// user's local application data, which another account cannot create first. Refused when Windows names no such
-/// folder. Its caller makes it private and refuses it when another account owns it.
+/// The folder for this user's sockets when a home's own path is too long for a socket address: the user's one
+/// [`endpoint_folder`](crate::endpoint_folder), which is private from here on. It depends on this process's account
+/// alone, so the caller's check of the owner has nothing left to find.
 pub fn short_endpoint_folder(_owner: &str) -> io::Result<String> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
-    std::path::Path::new(&base)
-        .join("incan-endpoints")
-        .into_os_string()
-        .into_string()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "LOCALAPPDATA is not Unicode"))
+    crate::endpoint_folder()
 }
 
 /// Hand `stream` to a child as one of its standard streams: refused on Windows, where a socket is not passed to a

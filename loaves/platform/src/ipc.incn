@@ -704,7 +704,7 @@ pub def is_socket(path: str, follow: bool) -> Result[bool, str]:
 pub def short_endpoint_folder(owner: Owner) -> Result[str, str]:
     """
     Where `owner`'s sockets go when a home's own path is too long for a socket address: `/tmp/i-<user id>` on Unix,
-    a folder in the user's local application data on Windows. The caller makes it private and checks its owner.
+    `.incan-run` in the user's profile folder on Windows. The caller makes it private and checks its owner.
     """
     return host_short_endpoint_folder(owner.0).map_err((error) => f"no short folder for sockets: {error}")
 
