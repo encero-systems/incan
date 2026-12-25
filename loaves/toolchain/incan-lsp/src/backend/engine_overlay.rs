@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::live_documents::resolved;
 use super::overlay_transport::{OverlayTransport, Transaction};
 use crate::diagnostics::LineIndex;
 use incan_syntax::ast::Span;
@@ -93,7 +94,7 @@ impl OverlaySession {
     /// The contract model the installed compiler selects at `path` (a project, a source in one, a bundle file or a
     /// `.incnlib`) by logical name or stable id, under the editor's profile: an `incan.overlay-model/1` answer.
     pub(super) fn model(&self, path: &Path, name: &str, format: &str) -> Result<serde_json::Value, String> {
-        let answer = self.serve(path, None, 0, Ask::Model { name, format })?;
+        let answer = self.serve(&resolved(path), None, 0, Ask::Model { name, format })?;
         if let Some(reason) = answer["error"].as_str() {
             return Err(reason.to_string());
         }
@@ -105,7 +106,7 @@ impl OverlaySession {
 
     /// Query the persistent Oven for a workspace library's checked caller surface.
     pub(super) fn caller(&self, path: &Path, library: &str) -> Result<Vec<String>, String> {
-        let answer = self.serve(path, None, 0, Ask::Caller(library))?;
+        let answer = self.serve(&resolved(path), None, 0, Ask::Caller(library))?;
         if let Some(reason) = answer["error"].as_str() {
             return Err(reason.to_owned());
         }
@@ -168,9 +169,10 @@ impl OverlaySession {
         }
     }
 
-    /// Build the editor's saved bytes. Clients that supply only a path request the current disk source.
+    /// Build the editor's saved bytes, under the path the document's checks name, so both use one editor view. Clients
+    /// that supply only a path request the current disk source.
     pub(super) fn saved(&self, path: &Path, text: Option<&str>) -> Result<(), String> {
-        let answered = self.serve(path, text, 0, Ask::Build)?;
+        let answered = self.serve(&resolved(path), text, 0, Ask::Build)?;
         if let Some(reason) = answered["error"].as_str() {
             return Err(reason.to_string());
         }
@@ -475,7 +477,7 @@ fn document_diagnostics(
         };
         let matching = matching_paths
             .entry(named)
-            .or_insert_with(|| named == path || super::live_documents::resolved(named) == path);
+            .or_insert_with(|| named == path || resolved(named) == path);
         if *matching {
             found.push(lsp_diagnostic(entry, path, uri, source, &lines)?);
         }

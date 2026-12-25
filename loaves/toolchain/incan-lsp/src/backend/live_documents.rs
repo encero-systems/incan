@@ -27,10 +27,22 @@ impl LiveBuffer {
 }
 
 /// The one form in which the editor's files, Oven's answers and the open buffers are compared: the path in its physical
-/// spelling, or as it was named when it cannot be resolved. A path resolved in any other way may not equal it: on
-/// Windows `canonicalize` alone adds the verbatim prefix.
+/// spelling. A path resolved in any other way may not equal it: on Windows `canonicalize` alone adds the verbatim
+/// prefix. A file that is not on disk yet takes the spelling of its deepest folder that is, because Oven refuses an
+/// open buffer whose existing folder is named in another way. A path of which nothing resolves stays as it was named.
 pub(super) fn resolved(path: &Path) -> PathBuf {
-    incan_loaf_names::physical(path).unwrap_or_else(|_| path.to_path_buf())
+    path.ancestors()
+        .find_map(|known| {
+            let physical = incan_loaf_names::physical(known).ok()?;
+            let missing = path.strip_prefix(known).ok()?;
+            // Joining an empty rest would end the path of an existing file in a separator.
+            Some(if missing.as_os_str().is_empty() {
+                physical
+            } else {
+                physical.join(missing)
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// The open document that `uri` names. Clients write one file's address in more than one way (`file:///c%3A/a.incn`
@@ -206,6 +218,42 @@ mod tests {
             Ok(())
         })();
         std::fs::remove_file(path)?;
+        result
+    }
+
+    /// A file that is not saved yet is known by its folder's physical spelling, which is the only one Oven accepts,
+    /// also when the folders it will be saved in do not exist.
+    #[test]
+    fn an_unsaved_file_takes_its_folders_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-lsp-unsaved-{}", std::process::id()));
+        let real = folder.join("real");
+        std::fs::create_dir_all(&real)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            // Windows clients write the drive in lower case, and a folder's name in any case is that folder.
+            #[cfg(windows)]
+            let named = {
+                let (drive, rest) = real.to_str().ok_or("not Unicode")?.split_at(1);
+                std::path::PathBuf::from(format!("{}{}", drive.to_lowercase(), rest.replace("real", "REAL")))
+            };
+            #[cfg(unix)]
+            let named = {
+                let link = folder.join("link");
+                std::os::unix::fs::symlink(&real, &link)?;
+                link
+            };
+            let physical = incan_loaf_names::physical(&real)?;
+            assert_eq!(resolved(&named).as_os_str(), physical.as_os_str());
+            for missing in ["new.incn", "later"] {
+                assert_eq!(
+                    resolved(&named.join(missing)).as_os_str(),
+                    physical.join(missing).as_os_str()
+                );
+            }
+            let nested = resolved(&named.join("later").join("new.incn"));
+            assert_eq!(nested.as_os_str(), physical.join("later").join("new.incn").as_os_str());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(folder)?;
         result
     }
 }
