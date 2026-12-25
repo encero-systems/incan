@@ -21,6 +21,7 @@ use std::io;
 use std::sync::OnceLock;
 
 pub use access_checks::access_checks_bypassed;
+pub use endpoint_folder::endpoint_folder;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
@@ -61,6 +62,7 @@ pub use compiler_containment::{
 
 mod access_checks;
 mod compiler_containment;
+mod endpoint_folder;
 mod filesystem_volume;
 #[cfg(test)]
 mod local_sockets_tests;
