@@ -148,7 +148,7 @@ pub fn verify(sysroot: &Path) -> Result<DriverIdentity, IdentityError> {
     let compiler_proof = proof.as_ref().map(|path| path.with_file_name("driver-compiler.proof"));
     let release = linked_release()?;
     if !records_release(built_compiler, release)
-        || !library_proof::verify_compiler(&root.join("bin/rustc"), built_compiler, compiler_proof.as_deref())?
+        || !library_proof::verify_compiler(&compiler_program(&root), built_compiler, compiler_proof.as_deref())?
     {
         return Err(IdentityError::Mismatch(format!(
             "rustc must match the complete build identity of the linked {release} compiler"
@@ -181,6 +181,14 @@ pub fn verify(sysroot: &Path) -> Result<DriverIdentity, IdentityError> {
         target,
         _verified: (),
     })
+}
+
+/// The compiler program of a sysroot, by the file name it has on this host: opening it, unlike starting it, does not
+/// add the `.exe` of a Windows program.
+fn compiler_program(sysroot: &Path) -> PathBuf {
+    sysroot
+        .join("bin")
+        .join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// The release of the rustc whose crates this executable links. The shared Rust release pin selected that compiler when
@@ -231,6 +239,19 @@ fn proof_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// The sysroot this test runs from names a compiler program that is there to open.
+    #[test]
+    fn the_compiler_program_of_a_sysroot_can_be_opened() -> Result<(), Box<dyn std::error::Error>> {
+        let sysroot = super::loaded_test_sysroot()?;
+        assert!(
+            std::fs::File::open(super::compiler_program(&sysroot))?
+                .metadata()?
+                .len()
+                > 0
+        );
+        Ok(())
+    }
+
     /// Build evidence that records any release other than the linked compiler's is refused.
     #[test]
     fn a_recorded_release_other_than_the_linked_compiler_is_refused() -> Result<(), Box<dyn std::error::Error>> {
