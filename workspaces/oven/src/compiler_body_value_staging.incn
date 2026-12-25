@@ -20,6 +20,7 @@ from compiler_selected_body_roots import BodyRootSelection
 from compiler_source_projection import SourceProjection, compiled_owner_source, scope_member, signature_scope_key
 from compiler_source_staging import stage_source_record
 from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_provider_keys
+from stale_retention import StaleRetention
 from unit import UnitDescription
 
 
@@ -41,8 +42,11 @@ pub def stage_compiled_body_values(
     provider_shapes: Borrowed[ProviderCallShapeSelection],
     project_sources: Borrowed[Dict[str, str]], declaration_spans: Borrowed[Dict[str, list[RecordKey]]],
     carried: Borrowed[Dict[str, CompiledRowHeader]],
-) -> Result[int, str]:
-    """Stage each compiler-produced local, final and Body IR value with its exact source and dependency witnesses."""
+) -> Result[Result[int, StaleRetention], str]:
+    """
+    Stage each compiler-produced local, final and Body IR value with its exact source and dependency witnesses, or
+    report the stale retention of a restored method caller whose selected receipt no longer holds.
+    """
     mut published = 0
     mut declarations: Dict[str, RecordKey] = {}
     mut needed: set[str] = set()
@@ -84,9 +88,11 @@ pub def stage_compiled_body_values(
         local_reads.append(prepared_product_request(declaration_key))
         for feature in projection.feature_inputs:
             local_reads.append(prepared_product_request(feature.key))
-        method_reads = method_inputs(
+        method_reads = match method_inputs(
             prepared, source, selected, methods, local_key, value.local, projections, unit, project_sources,
-        )?
+        )?:
+            Ok(reads) => reads
+            Err(stale) => return Ok(Err(stale))
         local_reads.extend(method_reads)
         mut independent = value.module in checked_namespaces and len(position.members) == 1 and len(method_reads) == 0
         mut environment: set[str] = set()
@@ -141,4 +147,4 @@ pub def stage_compiled_body_values(
         )?
         body_roots.published(body_ir_key, value.name)
         published += 1
-    return Ok(published)
+    return Ok(Ok(published))

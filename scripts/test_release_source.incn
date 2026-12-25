@@ -10,7 +10,7 @@ from release_archive_writer import require_archive_writer
 from release_git import command_text
 from release_helpers import host_target
 from release_run import ReleasePaths, ReleaseRun, release_paths
-from release_source import require_seed_manifest_forms, seed_tool_source
+from release_source import SEED_READ_PROJECTS, require_seed_manifest_forms, seed_tool_source
 from release_support import parse_release_options
 from release_trace import ReleaseTrace
 
@@ -79,6 +79,41 @@ def test_a_manifest_form_the_seed_cannot_read_stops_the_release_before_any_build
     # 2. Nothing was built.
     assert not paths.home.exists()
     assert not paths.lane.exists()
+    return Ok(None)
+
+
+def test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_builds() -> Result[None, str]:
+    """
+    A release runs with no `INCAN_STDLIB` of its own, as `release.yml` starts it, and the seed's Oven still reads the
+    release commit's standard Loaves:
+
+    1. The test runs without a selected standard library, as the release does.
+    2. A `std/` Loaf of the release commit's `loaves/stdlib` is read beside every tool project, and nothing is built.
+    """
+    home = get_or("INCAN_HOME", "")
+    assert home != "", "the release-script tests run with the installed home selected by INCAN_HOME"
+    # 1. No standard library is selected for the test, as none is for the release.
+    assert get_or("INCAN_STDLIB", "") == ""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    repository = paths.source
+    for project in SEED_READ_PROJECTS:
+        fixture_loaf(repository.joinpath(project), project.split("/")[-1].replace("-", "_") + "_fixture")?
+    fixture_loaf(repository.joinpath("loaves/stdlib/fixture"), "std/fixture")?
+    sha = commit_sources(repository, "release")?
+    run = fixture_run(paths, repository, sha, sha, Path(home))?
+    # 2. Every manifest reads, the standard Loaf's among them, and nothing was built.
+    require_seed_manifest_forms(run, Path(home).joinpath("bin/oven"))?
+    assert not paths.home.exists()
+    assert not paths.lane.exists()
+    return Ok(None)
+
+
+def fixture_loaf(root: Path, name: str) -> Result[None, str]:
+    """A one-module Loaf named `name` at `root`."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    write(root.joinpath("loaf.toml"), f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n")?
     return Ok(None)
 
 

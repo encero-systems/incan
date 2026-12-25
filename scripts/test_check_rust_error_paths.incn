@@ -1,14 +1,50 @@
 """Guard fallible Rust tests against direct panic helpers."""
 
-from check_support import compile_pattern, read, repository_from_working_directory, source_lines
+from std.fs import Path
+from check_support import compile_pattern, filesystem_error, read, repository_from_working_directory, source_lines
+
+# The Rust ABI cache and the publication that stores the Rust facts it reads: each a module file and its folder.
+const RUST_FACT_MODULES: FrozenList[str] = [
+    "loaves/compiler/incan_frontend/src/rust_abi_cache",
+    "loaves/compiler/incan_frontend/src/library_manifest/native_publication",
+]
+# The crate table codec a Rust fact publication carries.
+const RUST_FACT_FILES: FrozenList[str] = ["loaves/compiler/internal_models_native/src/rust_fact_sets.rs"]
 
 
-def test_rust_abi_string_codec_tests_propagate_errors() -> Result[None, str]:
-    """Rust ABI string codec tests must propagate serialization failures through their result."""
+def test_rust_fact_codec_tests_propagate_errors() -> Result[None, str]:
+    """Rust fact codec tests must propagate their failures through their result, in every file of the codec."""
     root = repository_from_working_directory()?
-    path = root.joinpath("loaves/compiler/incan_frontend/src/rust_abi_cache/strings.rs")
     pattern = compile_pattern("^\\s*[^/\\s].*(\\.unwrap\\(\\)|\\.expect\\(\")")?
-    source = source_lines(read(path)?)?
-    offending = [line.strip() for line in source if pattern.is_match(line)]
-    assert offending == [], f"{len(offending)} direct panic-helper lines in {path.0}: {offending}"
+    mut offending: list[str] = []
+    for path in rust_fact_sources(root)?:
+        for line in source_lines(read(path)?)?:
+            if pattern.is_match(line):
+                offending.append(f"{path.0}: {line.strip()}")
+    assert offending == [], f"{len(offending)} direct panic-helper lines: {offending}"
     return Ok(None)
+
+
+def rust_fact_sources(root: Path) -> Result[list[Path], str]:
+    """
+    Every Rust source of the guarded modules, in a stable order. A module whose file is missing or whose folder holds
+    no Rust source is refused by its path, so a deleted or moved file cannot leave the guard reading nothing.
+    """
+    mut sources: list[Path] = []
+    for module in RUST_FACT_MODULES:
+        file = root.joinpath(f"{module}.rs")
+        if not file.is_file():
+            return Err(f"missing Rust module file {file.0}")
+        sources.append(file)
+        folder = root.joinpath(module)
+        children = sorted([child.0 for child in folder.rglob("*.rs").map_err(filesystem_error)?])
+        if len(children) == 0:
+            return Err(f"no Rust source under {folder.0}")
+        for child in children:
+            sources.append(Path(child))
+    for name in RUST_FACT_FILES:
+        file = root.joinpath(name)
+        if not file.is_file():
+            return Err(f"missing Rust source {file.0}")
+        sources.append(file)
+    return Ok(sources)

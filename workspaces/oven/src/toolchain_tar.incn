@@ -1,22 +1,29 @@
-"""Stream a deterministic toolchain tar with explicit links to previously written members."""
+"""
+Stream a deterministic toolchain tar with explicit links to previously written members, or write the same members as
+a packed tree.
+"""
 
-from rust::std::fs import File as NativeFile
+from rust::std::fs import File as NativeFile, Permissions, copy as copy_file, create_dir, hard_link, set_permissions
 from rust::std::io import Write, copy, pipe
 from rust::std::mem import drop
 from rust::std::os::fd import AsRawFd, OwnedFd
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::thread import sleep, spawn
-from rust::std::time import Duration
+from rust::std::time import Duration, UNIX_EPOCH
 from std.compression.gzip import compress_stream as gzip
 from std.compression.zstd import compress_stream as zstd
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from source_archive_codec import member_header
+from toolchain_members import PACKED_DIRECTORY_MODE, octal_field, packed_file_mode
 from observation import FileMetadata, observe
 
 const BLOCK: int = 512
 # The installed registry needs usable timestamps on files and directories to retain its typed pages.
 const PACKED_MTIME: int = 1
+# The name ending by which `pack OUT` writes a packed tree, a directory of the archive's members, in place of an
+# archive.
+pub const PACKED_TREE_SUFFIX: str = ".toolchain"
 
 
 model TarLinks:
@@ -63,7 +70,12 @@ pub class ArchivePayloads:
 
 
 def write_tar(stage: Path, pending: Path, name: str, links: TarLinks) -> Result[None, str]:
-    """Write the selected compression directly to the pending archive, with no intermediate tar file."""
+    """
+    Write the selected compression directly to the pending archive, with no intermediate tar file, or the members
+    themselves as a packed tree.
+    """
+    if name.endswith(PACKED_TREE_SUFFIX):
+        return write_packed_tree(stage, pending, links)
     if name.endswith(".tar"):
         output = NativeFile.create(pending.0).map_err((error) => f"{pending.0}: {error}")?
         return write_members(stage, output, links)
@@ -113,7 +125,7 @@ def write_tree(
     directory: Path, prefix: str, mut output: BorrowedMut[NativeFile], links: Borrowed[TarLinks],
 ) -> Result[None, str]:
     """Visit staged members in lexical order. The metadata and times in the tar are independent of staging."""
-    output.write_all(member_header(prefix, "0000755", 0, "5", modified_seconds=PACKED_MTIME)?)
+    output.write_all(member_header(prefix, octal_field(PACKED_DIRECTORY_MODE), 0, "5", modified_seconds=PACKED_MTIME)?)
         .map_err((error) => f"cannot write tar directory {prefix}: {error}")?
     for name in sorted([entry.name() for entry in io_result(directory.iterdir())?]):
         entry = directory.joinpath(name)
@@ -145,11 +157,73 @@ def write_file(source: Path, path: str, shared: bool, mut output: BorrowedMut[Na
 
 
 def file_mode(executable: bool, readonly: bool) -> str:
-    """Normalize archived permissions while preserving executability and read-only state."""
-    if executable:
-        if readonly:
-            return "0000555"
-        return "0000755"
-    if readonly:
-        return "0000444"
-    return "0000644"
+    """The archived permissions of `packed_file_mode` as a tar header writes them."""
+    return octal_field(packed_file_mode(executable, readonly))
+
+
+def write_packed_tree(stage: Path, pending: Path, links: TarLinks) -> Result[None, str]:
+    """
+    Write at `pending` the tree `tar` unpacks from the archive of `write_members`: the same members, bytes and modes,
+    each file a clone of its staged payload where the filesystem has clones, each link a hard link to its canonical
+    member, and every member with the archive's modification time. Directories take that time last, after their
+    members are written, as `tar` sets them.
+    """
+    create_dir(pending.0).map_err((error) => f"cannot create packed toolchain {pending.0}: {error}")?
+    mut directories = [pending]
+    tree_members(stage, pending, "./", links, directories)?
+    for path in sorted(list(links.aliases.keys())):
+        member = pending.joinpath(path[2:])
+        hard_link(pending.joinpath(links.aliases[path][2:]).0, member.0).map_err(
+            (error) => f"cannot link packed member {path}: {error}",
+        )?
+    for index in range(len(directories)):
+        pack_metadata(directories[len(directories) - 1 - index], PACKED_DIRECTORY_MODE)?
+    return Ok(None)
+
+
+def tree_members(
+    directory: Path,
+    destination: Path,
+    prefix: str,
+    links: Borrowed[TarLinks],
+    mut directories: BorrowedMut[list[Path]],
+) -> Result[None, str]:
+    """Write the staged members below `directory` into `destination` in the order `write_tree` archives them."""
+    for name in sorted([entry.name() for entry in io_result(directory.iterdir())?]):
+        entry = directory.joinpath(name)
+        path = prefix + name
+        if path in links.aliases:
+            continue
+        target = destination.joinpath(name)
+        if entry.is_dir():
+            create_dir(target.0).map_err((error) => f"cannot create packed directory {path}: {error}")?
+            directories.append(target)
+            tree_members(entry, target, path + "/", links, directories)?
+        else:
+            tree_file(entry, target, path, path in links.shared)?
+    return Ok(None)
+
+
+def tree_file(source: Path, destination: Path, path: str, shared: bool) -> Result[None, str]:
+    """Clone one staged member's bytes and give the copy the mode and time the archive states for it."""
+    input = NativeFile.open(source.0).map_err((error) => f"{source.0}: {error}")?
+    metadata = input.metadata().map_err((error) => f"{source.0}: {error}")?
+    if not metadata.is_file():
+        return Err(f"{source.0}: toolchain archive expected a regular file")
+    copied = copy_file(source.0, destination.0).map_err((error) => f"cannot pack {path}: {error}")?
+    if copied != metadata.len():
+        return Err(f"{source.0}: file length changed while packing")
+    bits = metadata.permissions().mode()
+    return pack_metadata(destination, packed_file_mode(bits & 73u32 != 0u32, shared or bits & 128u32 == 0u32))
+
+
+def pack_metadata(member: Path, mode: int) -> Result[None, str]:
+    """Give a packed member the archive's modification time, then its mode; only the owner sets either."""
+    packed = UNIX_EPOCH.checked_add(Duration.from_secs(PACKED_MTIME.saturating_resize[u64]())).ok_or(
+        "cannot place the packed modification time",
+    )?
+    opened = NativeFile.open(member.0).map_err((error) => f"{member.0}: {error}")?
+    opened.set_modified(packed).map_err((error) => f"{member.0}: {error}")?
+    return set_permissions(member.0, Permissions.from_mode(mode.saturating_resize[u32]())).map_err(
+        (error) => f"{member.0}: {error}",
+    )

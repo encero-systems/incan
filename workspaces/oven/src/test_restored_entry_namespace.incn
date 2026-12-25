@@ -92,7 +92,7 @@ def edit_after_build(files: list[tuple[str, str]], helper: str) -> Result[None, 
     """Build and run the program `files` make with `helper`, edit only the body of `helper`, and build and run again."""
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
-    for (name, text) in files:
+    for name, text in files:
         path = root.joinpath(name)
         make_directory(path.parent())?
         write(path, text)?

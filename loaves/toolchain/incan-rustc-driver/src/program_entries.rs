@@ -27,7 +27,7 @@ pub(crate) fn dispatcher(programs: &[String], span: Span) -> Result<Box<ast::Ite
         );
         // The compiled item returns what its frame returns, an async entry's future included; the runtime finishes
         // it as the planned wrapper of a compiled entry of that kind would.
-        let finished = call(&["incan_native_runtime", "finish_linked_entry"], thin_vec![entry], span);
+        let finished = call(&LINKED_ENTRY_FINISH, thin_vec![entry], span);
         return Ok(process_main(
             call(&["std", "process", "Termination", "report"], thin_vec![finished], span),
             span,
@@ -82,6 +82,23 @@ pub(crate) fn dispatcher(programs: &[String], span: Span) -> Result<Box<ast::Ite
     );
     let value = expression(ast::ExprKind::Match(selector, arms, ast::MatchKind::Prefix), span);
     Ok(process_main(value, span))
+}
+
+/// The runtime item a dispatcher finishes a linked entry's value with.
+const LINKED_ENTRY_FINISH: [&str; 2] = ["incan_native_runtime", "finish_linked_entry"];
+
+/// The crates the dispatcher of `programs` calls into beyond the standard library: for an entry linked from the
+/// project library, the Loaf crate of that compiled item and the runtime crate that finishes its value. They are native
+/// roots of the program as the crates its bodies call are, so a governed compile is granted their libraries. Returns
+/// nothing for planned entries, whose dispatcher names only the standard library.
+pub(crate) fn dispatcher_roots(programs: &[String]) -> Vec<&str> {
+    match programs {
+        [entry] => match linked_entry_path(entry) {
+            Some(path) => vec![path[0], LINKED_ENTRY_FINISH[0]],
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// The segments of a selected entry that is a linked Loaf item rather than a planned function: a planned function is
@@ -158,7 +175,58 @@ fn arm(pattern: Box<ast::Pat>, guard: Option<Box<ast::Expr>>, body: Box<ast::Exp
 
 #[cfg(test)]
 mod tests {
-    use super::linked_entry_path;
+    use super::{dispatcher, dispatcher_roots, linked_entry_path};
+    use rustc_ast as ast;
+    use rustc_ast::visit::{self, Visitor};
+    use std::collections::BTreeSet;
+
+    /// The crate each absolute path of a generated item starts at, other than the standard library.
+    #[derive(Default)]
+    struct NamedCrates(BTreeSet<String>);
+
+    impl<'ast> Visitor<'ast> for NamedCrates {
+        /// Keep the first segment of an absolute path that does not start at the standard library.
+        fn visit_path(&mut self, path: &'ast ast::Path) {
+            if let [root, first, ..] = path.segments.as_slice()
+                && root.ident.name == rustc_span::kw::PathRoot
+                && first.ident.name.as_str() != "std"
+            {
+                self.0.insert(first.ident.name.to_string());
+            }
+            visit::walk_path(self, path);
+        }
+    }
+
+    /// The crates of a dispatcher, as its generated item spells them.
+    fn named_crates(programs: &[String]) -> BTreeSet<String> {
+        let item = dispatcher(programs, rustc_span::DUMMY_SP).expect("dispatcher");
+        let mut named = NamedCrates::default();
+        named.visit_item(&item);
+        named.0
+    }
+
+    /// Every crate a dispatcher calls into is one of its roots, so the native reach of a governed program compile
+    /// covers the library whose compiled entry it links. Planned entries name only the standard library.
+    #[test]
+    fn a_dispatcher_roots_every_crate_it_calls_into() {
+        rustc_span::create_default_session_globals_then(|| {
+            for programs in [
+                vec!["incan_loaf_app::entry_symbol".to_string()],
+                vec!["main".to_string()],
+                vec!["case_one".to_string(), "case_two".to_string()],
+            ] {
+                let roots = dispatcher_roots(&programs)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(roots, named_crates(&programs), "{programs:?}");
+            }
+            assert_eq!(
+                dispatcher_roots(&["incan_loaf_app::entry_symbol".to_string()]),
+                ["incan_loaf_app", "incan_native_runtime"]
+            );
+        });
+    }
 
     /// A planned entry is one name; a linked entry is its Loaf crate's path to the compiled item.
     #[test]
