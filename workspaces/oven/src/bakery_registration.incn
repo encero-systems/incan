@@ -7,7 +7,7 @@ from pub::incan_platform.error_text import io_result
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.registrations import RegistrationIndex, RegistrationSlot
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from pub::incan_platform.process_lease import ProcessLease, held, hold, hold_for_owner
 from files import make_directory, read
 from observation import query_status
@@ -200,7 +200,7 @@ def open_lease(store: Path, identity: str, inherit: bool) -> Result[ProcessLease
         false => "unit-build-leases"
     directory = store.joinpath(kind)
     make_directory(directory)?
-    name = f"{identity}.{hexlify(session_id()?)}"
+    name = f"{identity}.{hexlify(fresh_identity()?)}"
     if inherit:
         return hold(directory.0, name)
     return hold_for_owner(directory.0, name)

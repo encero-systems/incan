@@ -1,15 +1,13 @@
 """Discover one locked engine per physical store and authenticate startup through incan.engine/1."""
 
 from rust::std::env::consts import OS
-from rust::std::fs import metadata
 from rust::std::io import Error, Write, stderr
-from rust::std::os::unix::fs import MetadataExt
 from rust::std::process import id
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
-from pub::incan_platform.ipc import Connection, ProcessWatch, dial, dial_pending, dial_socket
+from pub::incan_platform.ipc import Connection, Owner, ProcessWatch, dial, dial_pending, dial_socket, owner_of_path
 from pub::incan_platform.resident_processes import OWNER_SCOPE
 from core_process import Process, executable as current_executable, service_inputs, spawn_detached, terminate
 from decimal_text import digits_only
@@ -158,9 +156,9 @@ pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refu
     )
 
 
-pub def owner_uid(root: Path) -> Result[u32, Refusal]:
-    """Read the store owner's effective user identity through the OS metadata wrapper."""
-    return metadata(root.0).map((found) => found.uid()).map_err((error) => transport(str(error)))
+pub def store_owner(root: Path) -> Result[Owner, Refusal]:
+    """The user that owns the store directory, the only peer an engine over it admits; unreadable, it refuses."""
+    return owner_of_path(root.0).map_err(transport)
 
 
 pub def connect(root: Path, identity: Identity, idle: int = 600) -> Result[Channel, Refusal]:
@@ -420,7 +418,7 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
     holds that lock. The connected peer's process bounds every transfer, including when there is no lock to observe.
     """
     mut channel = initial.clone()
-    if channel.transport.peer().map_err(transport)?.uid != identity.uid:
+    if channel.transport.peer().map_err(transport)?.owner != identity.owner:
         return Err(Refusal(kind=RefusalKind.Identity, detail="engine service peer user mismatch"))
     mut live_lock = ""
     if lifetime != "" and not service_available(lifetime)?:
@@ -437,7 +435,7 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine Welcome store or profile mismatch"))
             if welcome.service_generation != identity.service_generation:
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine Welcome service generation mismatch"))
-            if welcome.compiler_generation != identity.compiler_generation or welcome.peer_uid != identity.uid:
+            if welcome.compiler_generation != identity.compiler_generation or welcome.peer_owner != identity.owner:
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine Welcome compiler or peer mismatch"))
             if welcome.credits != 8 or welcome.payload_limit != 65536:
                 return Err(Refusal(kind=RefusalKind.Version, detail="engine Welcome transport limits mismatch"))
@@ -591,7 +589,7 @@ pub def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]
             profile=fields[PROFILE_LINE],
             service_generation=fields[SERVICE_GENERATION_LINE],
             compiler_generation=fields[COMPILER_GENERATION_LINE],
-            uid=owner_uid(root)?,
+            owner=store_owner(root)?,
         ),
     )
 

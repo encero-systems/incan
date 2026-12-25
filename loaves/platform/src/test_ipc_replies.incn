@@ -6,16 +6,16 @@ helper of its own resume the process. On macOS, the poll then returns quiet with
 read reaches its liveness check exactly as a client that loses the processor between the two does.
 """
 
-from rust::std::os::fd import OwnedFd
-from rust::std::os::unix::net import UnixStream
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::time import Instant
-from ipc import Connection, padded
+from std.testing import platform, skipif
+from ipc import Connection, LocalStream, child_stdio, padded
 
 
+@skipif(platform() == "windows", "the peer stops and resumes this test by Unix signal")
 pub def test_a_read_takes_the_answer_of_a_peer_that_ended_after_a_quiet_poll() -> Result[None, str]:
     """The answer was written before the peer ended, so the read returns it instead of reporting the peer gone."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     mut peer = stopping_peer(keeper.try_clone().map_err((error) => str(error))?, f"printf {padded(2)}ok")?
     client.watch_process(int(peer.id()), "compiler worker")?
@@ -28,9 +28,10 @@ pub def test_a_read_takes_the_answer_of_a_peer_that_ended_after_a_quiet_poll() -
     return Ok(None)
 
 
+@skipif(platform() == "windows", "the peer stops and resumes this test by Unix signal")
 pub def test_a_read_reports_a_peer_that_ended_without_answering_after_a_quiet_poll() -> Result[None, str]:
     """With nothing waiting and the socket still open elsewhere, the same wait reports the peer gone at once."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     mut peer = stopping_peer(keeper.try_clone().map_err((error) => str(error))?, ":")?
     client.watch_process(int(peer.id()), "compiler worker")?
@@ -45,7 +46,7 @@ pub def test_a_read_reports_a_peer_that_ended_without_answering_after_a_quiet_po
     return Ok(None)
 
 
-def stopping_peer(socket: UnixStream, answer: str) -> Result[Child, str]:
+def stopping_peer(socket: LocalStream, answer: str) -> Result[Child, str]:
     """
     Start a peer on `socket` that stops this process during its first poll, runs `answer` once that poll's time is
     up, and ends. A helper that holds no end of the socket resumes this process after the peer has ended.
@@ -56,5 +57,5 @@ def stopping_peer(socket: UnixStream, answer: str) -> Result[Child, str]:
         + f"(sleep 0.2; kill -CONT {test}) </dev/null >/dev/null 2>&1 & exit 0"
     )
     mut command = Command.new("/bin/sh")
-    command.args(["-c", script]).stdin(Stdio.null()).stdout(Stdio.from(OwnedFd.from(socket)))
+    command.args(["-c", script]).stdin(Stdio.null()).stdout(child_stdio(socket)?)
     return command.spawn().map_err((error) => str(error))

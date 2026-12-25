@@ -3,11 +3,10 @@
 //!
 //! Each case connects its callers and sends their frames before the host reads them, so one thread plays both sides.
 
-use std::os::unix::fs::MetadataExt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use incan_worker_host_bindings::{Connection, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
+use incan_worker_host_bindings::{Connection, Owner, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
 
 use crate::host::{
     HostSettings, WorkerActivation, WorkerHost, complete, complete_record, footprint_ceiling, hands_rustc_off,
@@ -44,19 +43,8 @@ fn discard(path: &str) {
     let _ = std::fs::remove_file(path);
 }
 
-/// The user running the cases, read from a file it creates.
-fn own_uid() -> Result<u32, String> {
-    let path = socket_path("uid");
-    std::fs::File::create(&path).map_err(|error| format!("cannot create {path}: {error}"))?;
-    let uid = std::fs::metadata(&path)
-        .map_err(|error| format!("cannot read {path}: {error}"))?
-        .uid();
-    discard(&path);
-    Ok(uid)
-}
-
 /// A host that announces itself to nobody.
-fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<u32>) -> HostSettings {
+fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<Owner>) -> HostSettings {
     HostSettings {
         socket: socket.to_owned(),
         generation: GENERATION.to_owned(),
@@ -333,7 +321,10 @@ fn malformed_frames_are_refused_and_the_next_request_is_served() -> Outcome {
 #[test]
 fn a_peer_of_another_user_is_closed_unanswered() -> Outcome {
     let socket = socket_path("peer");
-    let other = own_uid()?.wrapping_add(1);
+    // Any owner but the one the OS reports for this process; the bindings name the Platform's owner type by an alias.
+    let other = Owner {
+        0: "another-user".to_string(),
+    };
     let mut host = host_for(&settings(&socket, 300, 16_777_216, Some(other)))?;
     let mut foreign = caller(&socket, &request_text(GENERATION, "--fmt", false))?;
     assert!(ended(&mut host));

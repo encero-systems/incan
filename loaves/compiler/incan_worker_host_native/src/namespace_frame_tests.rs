@@ -82,8 +82,15 @@ fn a_namespace_frame_whose_payload_changed_is_refused() -> Result<(), String> {
     let last = usize::try_from(reference.offset + reference.length - 1)
         .map_err(|error| format!("the frame end does not fit a position: {error}"))?;
     *bytes.get_mut(last).ok_or("the frame runs past its segment")? ^= 0x01;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o644))
+    let mut writable = std::fs::metadata(&segment)
+        .map_err(|error| format!("cannot read {}: {error}", segment.display()))?
+        .permissions();
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "a scratch segment is opened to corrupt it on any host"
+    )]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&segment, writable)
         .map_err(|error| format!("cannot make {} writable: {error}", segment.display()))?;
     std::fs::write(&segment, bytes).map_err(|error| format!("cannot write {}: {error}", segment.display()))?;
     let refused = read_namespace_frame(&mut namespace_frame_reader(&root), &reference).err();

@@ -6,7 +6,17 @@ from std.fs import Path
 pub from std.fs.locking import FileLock
 pub from rust::incan_std_primitives::file_status import FileStatus
 
-pub from pub::incan_platform.ipc import Connection, Listener, SocketFile, dial, listen, reachable, socket_file, withdraw
+pub from pub::incan_platform.ipc import (
+    Connection,
+    Listener,
+    Owner,
+    SocketFile,
+    dial,
+    listen,
+    reachable,
+    socket_file,
+    withdraw,
+)
 from pub::incan_platform.ipc import wait_for_reads
 pub from pub::incan_platform.trace import Clock, Emitter, Operation, begin as trace_begin
 from pub::incan_platform.trace import flush as flush_trace
@@ -51,9 +61,9 @@ pub def segment_mapping(value: Borrowed[SegmentValue]) -> Arc[MappedFile]:
     return value.mapping()
 
 
-pub def peer_uid(connection: Connection) -> Result[u32, str]:
-    """The user the OS reports for a connection's peer."""
-    return Ok(connection.peer()?.uid)
+pub def peer_owner(connection: Connection) -> Result[Owner, str]:
+    """The user the OS reports for a connection's peer; one that cannot be read is an error."""
+    return Ok(connection.peer()?.owner)
 
 
 pub def close_connection(connection: Connection) -> Result[None, str]:
@@ -62,7 +72,10 @@ pub def close_connection(connection: Connection) -> Result[None, str]:
 
 
 pub def connection_descriptor(connection: Connection) -> int:
-    """The OS descriptor of an open connection, or -1 once it is closed."""
+    """
+    The number a wait names an open connection by, or -1 once it is closed: a descriptor on Unix, a socket handle on
+    Windows. It is only lent to a wait, never used to own the socket.
+    """
     return connection.descriptor()
 
 
@@ -101,9 +114,9 @@ pub def wait_for_caller(listener: Listener, milliseconds: int) -> Result[bool, s
     return wait_for_reads([listener.descriptor()], milliseconds)
 
 
-pub def socket_owner(socket: SocketFile) -> u32:
+pub def socket_owner(socket: SocketFile) -> Owner:
     """The user that owns a bound socket file."""
-    return socket.uid
+    return socket.owner
 
 
 pub def open_emitter(destination: str, producer: str, run: str, request: str) -> Option[Emitter]:

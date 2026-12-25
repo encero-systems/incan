@@ -5,7 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use super::{Grant, canonical_paths};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::Grant;
+use super::canonical_paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process_boundary::spawn_unmasked;
 
@@ -58,8 +60,10 @@ pub fn contained_program(
     if !execute.contains(&program) {
         execute.push(program.clone());
     }
+    let read = canonical_paths(rights.read)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let grant = Grant {
-        read: canonical_paths(rights.read)?,
+        read,
         directories: Vec::new(),
         write,
         execute,
@@ -81,7 +85,7 @@ pub fn contained_program(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (grant, may_spawn, stdin, stdout, stderr);
+        let _ = (read, write, may_spawn, stdin, stdout, stderr);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no governed program containment mechanism for this host",

@@ -3,7 +3,11 @@ Language-neutral v1 control-message models and their versioned, tagged binary bo
 never record payloads, and lengths are validated before each decode allocation.
 """
 
+from pub::incan_platform.ipc import Owner
 from engine_wire import Decoder, MAX_PAYLOAD, Refusal, RefusalKind, binary, joined, scalar, text, wide
+
+# The body schema of Hello and Welcome: 2 names the peer's owner as text, where 1 held a 32-bit Unix user id.
+pub const GREETING_SCHEMA: int = 2
 
 
 pub model Hello:
@@ -13,12 +17,12 @@ pub model Hello:
     pub profile: str
     pub service_generation: str
     pub compiler_generation: str
-    pub peer_uid: u32
+    pub peer_owner: Owner
     pub credits: int
     pub payload_limit: int
 
     pub def encode(self) -> Result[bytes, Refusal]:
-        """Encode Hello's ordered v1 fields."""
+        """Encode Hello's ordered fields, schema 2."""
         if self.credits < 0 or self.credits > 4294967295:
             return Err(Refusal(kind=RefusalKind.Schema, detail="Hello.credits exceeds u32"))
         if self.payload_limit < 0 or self.payload_limit > 4294967295:
@@ -26,12 +30,12 @@ pub model Hello:
         return Ok(
             joined(
                 [
-                    scalar(1, 2),
+                    scalar(GREETING_SCHEMA, 2),
                     text(self.store_id)?,
                     text(self.profile)?,
                     text(self.service_generation)?,
                     text(self.compiler_generation)?,
-                    scalar(int(self.peer_uid), 4),
+                    text(self.peer_owner.0)?,
                     scalar(int(self.credits), 4),
                     scalar(int(self.payload_limit), 4),
                 ],
@@ -45,7 +49,7 @@ pub model Hello:
         profile = reader.text()?
         service_generation = reader.text()?
         compiler_generation = reader.text()?
-        peer_uid: u32 = reader.number(4)?.wrapping_resize()
+        peer_owner = Owner(reader.text()?)
         credits = int(reader.number(4)?)
         payload_limit = int(reader.number(4)?)
         return Ok(
@@ -54,7 +58,7 @@ pub model Hello:
                 profile=profile,
                 service_generation=service_generation,
                 compiler_generation=compiler_generation,
-                peer_uid=peer_uid,
+                peer_owner=peer_owner,
                 credits=credits,
                 payload_limit=payload_limit,
             ),
@@ -68,12 +72,12 @@ pub model Welcome:
     pub profile: str
     pub service_generation: str
     pub compiler_generation: str
-    pub peer_uid: u32
+    pub peer_owner: Owner
     pub credits: int
     pub payload_limit: int
 
     pub def encode(self) -> Result[bytes, Refusal]:
-        """Encode Welcome's ordered v1 fields."""
+        """Encode Welcome's ordered fields, schema 2."""
         if self.credits < 0 or self.credits > 4294967295:
             return Err(Refusal(kind=RefusalKind.Schema, detail="Welcome.credits exceeds u32"))
         if self.payload_limit < 0 or self.payload_limit > 4294967295:
@@ -81,12 +85,12 @@ pub model Welcome:
         return Ok(
             joined(
                 [
-                    scalar(1, 2),
+                    scalar(GREETING_SCHEMA, 2),
                     text(self.store_id)?,
                     text(self.profile)?,
                     text(self.service_generation)?,
                     text(self.compiler_generation)?,
-                    scalar(int(self.peer_uid), 4),
+                    text(self.peer_owner.0)?,
                     scalar(int(self.credits), 4),
                     scalar(int(self.payload_limit), 4),
                 ],
@@ -100,7 +104,7 @@ pub model Welcome:
         profile = reader.text()?
         service_generation = reader.text()?
         compiler_generation = reader.text()?
-        peer_uid: u32 = reader.number(4)?.wrapping_resize()
+        peer_owner = Owner(reader.text()?)
         credits = int(reader.number(4)?)
         payload_limit = int(reader.number(4)?)
         return Ok(
@@ -109,7 +113,7 @@ pub model Welcome:
                 profile=profile,
                 service_generation=service_generation,
                 compiler_generation=compiler_generation,
-                peer_uid=peer_uid,
+                peer_owner=peer_owner,
                 credits=credits,
                 payload_limit=payload_limit,
             ),
@@ -718,10 +722,12 @@ pub enum Message:
         if len(raw) > MAX_PAYLOAD:
             return Err(Refusal(kind=RefusalKind.Oversized, detail="engine body exceeds 65536 bytes"))
         mut reader = Decoder(raw=raw)
-        expected: u64 = match tag:
+        expected: int = match tag:
+            1 => GREETING_SCHEMA
+            2 => GREETING_SCHEMA
             3 => 4
             _ => 1
-        if reader.number(2)? != expected:
+        if int(reader.number(2)?) != expected:
             return Err(Refusal(kind=RefusalKind.Version, detail="unsupported body schema version"))
         message = Message.from_reader(tag, reader)?
         reader.finish()?

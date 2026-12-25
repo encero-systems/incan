@@ -1,0 +1,460 @@
+//! Owners and access lists on Windows, through the unsafe OS interface forbidden by RFC 005.
+//!
+//! Security identifiers and access lists are handled as the texts Windows defines for them, so no list is built or
+//! walked in memory here.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
+
+/// `TOKEN_QUERY`.
+const QUERY_TOKEN: u32 = 0x8;
+/// `TokenUser`: the account a token stands for.
+const TOKEN_USER: u32 = 1;
+/// `TokenOwner`: the account that owns what a token's processes create, which is a group for an elevated process.
+const TOKEN_OWNER: u32 = 4;
+/// `SE_FILE_OBJECT`: names are files and folders.
+const FILE_OBJECT: u32 = 1;
+/// `OWNER_SECURITY_INFORMATION`.
+const OWNER: u32 = 0x1;
+/// `DACL_SECURITY_INFORMATION`.
+const ACCESS: u32 = 0x4;
+/// `PROTECTED_DACL_SECURITY_INFORMATION`: the parent folder adds nothing to the list.
+const PROTECTED: u32 = 0x8000_0000;
+/// `GENERIC_READ | GENERIC_WRITE`.
+const READ_WRITE: u32 = 0xC000_0000;
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, as the standard library shares its files.
+const SHARED: u32 = 0x7;
+/// `CREATE_NEW`: a name in use is refused.
+const CREATE_NEW: u32 = 1;
+/// The longest path, its closing zero included, that every call takes without the long form.
+const SHORT_PATH: usize = 248;
+/// `FILE_ADD_FILE` (which is `FILE_WRITE_DATA`), `FILE_ADD_SUBDIRECTORY`, `FILE_DELETE_CHILD` and
+/// `FILE_WRITE_ATTRIBUTES`: the rights that [`refuse_writes`] takes away.
+const REFUSED_WRITES: u32 = 0x2 | 0x4 | 0x40 | 0x100;
+/// The one version of the security text format.
+const TEXT_REVISION: u32 = 1;
+
+/// `SECURITY_ATTRIBUTES`: the security an object is created with.
+#[repr(C)]
+struct CreationSecurity {
+    size: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *const CreationSecurity,
+        creation: u32,
+        flags: u32,
+        template: RawHandle,
+    ) -> RawHandle;
+    fn GetCurrentProcess() -> RawHandle;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    /// Set the parts of `descriptor` that `parts` names on one file or folder, exactly as given, and nothing below it.
+    fn SetFileSecurityW(name: *const u16, parts: u32, descriptor: *const c_void) -> i32;
+    fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
+    fn GetTokenInformation(token: RawHandle, class: u32, buffer: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
+    fn GetNamedSecurityInfoW(
+        name: *const u16,
+        kind: u32,
+        parts: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        access: *mut *mut c_void,
+        audit: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn GetSecurityInfo(
+        object: RawHandle,
+        kind: u32,
+        parts: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        access: *mut *mut c_void,
+        audit: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn SetNamedSecurityInfoW(
+        name: *const u16,
+        kind: u32,
+        parts: u32,
+        owner: *const c_void,
+        group: *const c_void,
+        access: *const c_void,
+        audit: *const c_void,
+    ) -> u32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        descriptor: *const c_void,
+        revision: u32,
+        parts: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn GetSecurityDescriptorOwner(descriptor: *const c_void, owner: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    fn GetSecurityDescriptorDacl(
+        descriptor: *const c_void,
+        present: *mut i32,
+        access: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
+}
+
+/// Memory a security call allocated for its caller, freed with this value.
+struct Allocated(*mut c_void);
+
+impl Drop for Allocated {
+    /// Return the memory to the system.
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from a call whose result the caller frees with `LocalFree`, and only once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// The error of a call that reports success as a nonzero status.
+fn check(status: i32) -> io::Result<()> {
+    if status == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The error of a call that returns its error code, with zero for success.
+fn check_code(code: u32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code.cast_signed()))
+    }
+}
+
+/// A zero-ended UTF-16 text for a call; a text that holds a zero is refused, since the call would see only its start.
+fn wide(text: &str) -> io::Result<Vec<u16>> {
+    if text.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a path holds a zero character",
+        ));
+    }
+    Ok(text.encode_utf16().chain([0]).collect())
+}
+
+/// A path as a call takes it. One that is too long for the short form gets the long one, as the standard library does
+/// for its own calls.
+fn wide_path(path: &str) -> io::Result<Vec<u16>> {
+    let short = wide(path)?;
+    if short.len() <= SHORT_PATH || path.starts_with(r"\\?\") {
+        return Ok(short);
+    }
+    let full = std::path::absolute(path)?;
+    let full = full
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a path is not Unicode"))?;
+    match full.strip_prefix(r"\\") {
+        Some(share) => wide(&format!(r"\\?\UNC\{share}")),
+        None => wide(&format!(r"\\?\{full}")),
+    }
+}
+
+/// Take the zero-ended text a call allocated.
+fn taken(text: *mut u16) -> String {
+    let owned = Allocated(text.cast());
+    let start = owned.0.cast::<u16>().cast_const();
+    let mut length = 0;
+    // SAFETY: the call returned a zero-ended text, so every unit up to and including the zero is readable.
+    while unsafe { *start.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: `length` units from `start` were read above and stay allocated until `owned` is dropped.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(start, length) })
+}
+
+/// The text of a security identifier that a call returned and that is still allocated.
+fn identifier(sid: *const c_void) -> io::Result<String> {
+    let mut text = std::ptr::null_mut();
+    // SAFETY: the caller passes a valid identifier, and the output is one writable pointer.
+    check(unsafe { ConvertSidToStringSidW(sid, &raw mut text) })?;
+    Ok(taken(text))
+}
+
+/// One account of a process's token, as text.
+fn account(process: RawHandle, class: u32) -> io::Result<String> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the caller passes an open process handle, and the output is one writable handle.
+    check(unsafe { OpenProcessToken(process, QUERY_TOKEN, &raw mut token) })?;
+    // SAFETY: the call returned a new handle that nothing else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // The record is a pointer, flags and an identifier of at most 68 bytes; words keep the pointer aligned.
+    let mut record = [0_usize; 32];
+    let size = u32::try_from(size_of_val(&record)).map_err(io::Error::other)?;
+    let mut needed = 0;
+    // SAFETY: the buffer is writable for the size given and aligned for the record.
+    check(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            record.as_mut_ptr().cast(),
+            size,
+            &raw mut needed,
+        )
+    })?;
+    // SAFETY: both classes start with a pointer to an identifier, which lies inside `record`.
+    identifier(unsafe { *record.as_ptr().cast::<*const c_void>() })
+}
+
+/// The security of a file or folder: its descriptor, which owns the memory.
+fn security(path: &str, parts: u32) -> io::Result<Allocated> {
+    let name = wide_path(path)?;
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the name is zero-ended, the unused outputs may be null, and the descriptor is one writable pointer.
+    check_code(unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            FILE_OBJECT,
+            parts,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    })?;
+    Ok(Allocated(descriptor))
+}
+
+/// The owner a descriptor names. The pointer is valid while the descriptor is.
+fn owner_in(descriptor: &Allocated) -> io::Result<*mut c_void> {
+    let (mut owner, mut defaulted) = (std::ptr::null_mut(), 0);
+    // SAFETY: the descriptor is valid and both outputs are writable.
+    check(unsafe { GetSecurityDescriptorOwner(descriptor.0, &raw mut owner, &raw mut defaulted) })?;
+    if owner.is_null() {
+        return Err(io::Error::other("the file has no owner"));
+    }
+    Ok(owner)
+}
+
+/// The access list that reaches an owner alone: protected from the parent folder, and full access for one account.
+/// Folders pass the entry to what is created in them.
+fn private_list(owner: &str, folder: bool) -> String {
+    let inherited = if folder { "OICI" } else { "" };
+    format!("D:P(A;{inherited};FA;;;{owner})")
+}
+
+/// The security of a file or folder that belongs to `user` and that only `user` reaches.
+fn private_security(user: &str, folder: bool) -> io::Result<Allocated> {
+    descriptor(&format!("O:{user}{}", private_list(user, folder)))
+}
+
+/// The account that a process runs as; the handle must allow querying the process.
+pub fn process_owner(process: impl AsHandle) -> io::Result<String> {
+    account(process.as_handle().as_raw_handle(), TOKEN_USER)
+}
+
+/// The account that owns the path.
+pub(super) fn path_owner(path: &str) -> io::Result<String> {
+    let descriptor = security(path, OWNER)?;
+    identifier(owner_in(&descriptor)?)
+}
+
+/// Make this process's user the owner and the only account with access. A path that another account owns is refused;
+/// one that this process created while elevated belongs to its group and is taken over.
+pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
+    // SAFETY: the call returns a constant that stands for this process.
+    let this = unsafe { GetCurrentProcess() };
+    let user = account(this, TOKEN_USER)?;
+    let current = path_owner(path)?;
+    if current != user && current != account(this, TOKEN_OWNER)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{path} belongs to another user"),
+        ));
+    }
+    let folder = std::fs::symlink_metadata(path)?.is_dir();
+    let descriptor = private_security(&user, folder)?;
+    let (mut present, mut access, mut defaulted) = (0, std::ptr::null_mut(), 0);
+    // SAFETY: the descriptor is valid and every output is writable.
+    check(unsafe { GetSecurityDescriptorDacl(descriptor.0, &raw mut present, &raw mut access, &raw mut defaulted) })?;
+    // A missing list would let everyone in.
+    if present == 0 || access.is_null() {
+        return Err(io::Error::other("Windows made no access list"));
+    }
+    let name = wide_path(path)?;
+    // SAFETY: the name is zero-ended, and owner and list lie inside the descriptor, which lives for the call.
+    check_code(unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            FILE_OBJECT,
+            OWNER | ACCESS | PROTECTED,
+            owner_in(&descriptor)?,
+            std::ptr::null(),
+            access,
+            std::ptr::null(),
+        )
+    })
+}
+
+/// Create a file that Windows gives its owner and its one access entry in the same step.
+pub(super) fn create_private(path: &str) -> io::Result<File> {
+    // SAFETY: the call returns a constant that stands for this process.
+    let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
+    let descriptor = private_security(&user, false)?;
+    let security = CreationSecurity {
+        size: u32::try_from(size_of::<CreationSecurity>()).map_err(io::Error::other)?,
+        descriptor: descriptor.0,
+        inherit: 0,
+    };
+    let name = wide_path(path)?;
+    // SAFETY: the name is zero-ended, and the security and its descriptor live for the call.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            READ_WRITE,
+            SHARED,
+            &raw const security,
+            CREATE_NEW,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.addr() == usize::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned a new handle that nothing else owns.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+}
+
+/// The security of an open file.
+fn open_security(file: &File) -> io::Result<Allocated> {
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the handle is open, the unused outputs may be null, and the descriptor is one writable pointer.
+    check_code(unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            FILE_OBJECT,
+            OWNER | ACCESS,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    })?;
+    Ok(Allocated(descriptor))
+}
+
+/// The access list of a path as text: `D:<flags>(<entry>)...`, where an entry reads `A;<flags>;FA;;;<account>`.
+#[cfg(test)]
+pub(super) fn access_list(path: &str) -> io::Result<String> {
+    list_text(&security(path, ACCESS)?)
+}
+
+/// The access list in a descriptor, as text.
+fn list_text(descriptor: &Allocated) -> io::Result<String> {
+    let mut text = std::ptr::null_mut();
+    // SAFETY: the descriptor is valid, the text is one writable pointer, and its length is not asked for.
+    check(unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor.0,
+            TEXT_REVISION,
+            ACCESS,
+            &raw mut text,
+            std::ptr::null_mut(),
+        )
+    })?;
+    Ok(taken(text))
+}
+
+/// Whether the access list of a path holds nothing but full access for the path's owner, set on it or taken from its
+/// folder.
+pub(super) fn only_owner_reaches(path: &str) -> io::Result<bool> {
+    owner_alone(&security(path, OWNER | ACCESS)?)
+}
+
+/// The same question about an open file, whatever its name holds by now.
+pub(super) fn only_owner_opens(file: &File) -> io::Result<bool> {
+    owner_alone(&open_security(file)?)
+}
+
+/// Whether a descriptor's list holds nothing but full access for the descriptor's owner.
+fn owner_alone(descriptor: &Allocated) -> io::Result<bool> {
+    let owner = identifier(owner_in(descriptor)?)?;
+    let list = list_text(descriptor)?;
+    let Some((_, entries)) = list.split_once('(') else {
+        return Ok(false);
+    };
+    Ok(entries.trim_end_matches(')').split(")(").all(|entry| {
+        let mut fields = entry.split(';');
+        fields.next() == Some("A") && fields.nth(1) == Some("FA") && fields.nth(2) == Some(owner.as_str())
+    }))
+}
+
+/// Add or remove the one entry that refuses this user's writes into a folder. The list is edited as text, so every
+/// other entry stays as Windows wrote it, and nothing is recomputed from the parent folder or passed to what the folder
+/// holds.
+pub(super) fn refuse_writes(path: &Path, refused: bool) -> io::Result<()> {
+    // The entry belongs to the folder a link leads to. This form also serves a long path.
+    let physical = std::fs::canonicalize(path)?;
+    let path = physical
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a path is not Unicode"))?;
+    // SAFETY: the call returns a constant that stands for this process.
+    let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
+    // Windows spells the rights its own way, so the entry is searched for in the form Windows gives it.
+    let list = list_text(&descriptor(&format!("D:(D;;{REFUSED_WRITES:#x};;;{user})"))?)?;
+    let entry = list.trim_start_matches("D:");
+    let current = list_text(&security(path, ACCESS)?)?;
+    let (flags, entries) = current.split_at(current.find('(').unwrap_or(current.len()));
+    if flags.contains("NO_ACCESS_CONTROL") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{path} has no access list"),
+        ));
+    }
+    let entries = match (refused, entries.contains(entry)) {
+        // Windows reads the entries in order, so a refusal comes first.
+        (true, false) => format!("{entry}{entries}"),
+        (false, true) => entries.replacen(entry, "", 1),
+        _ => return Ok(()),
+    };
+    // Without this request Windows drops the mark that the list takes entries from its parent folder.
+    let request = if flags.contains("AI") { "AR" } else { "" };
+    let changed = descriptor(&format!("{flags}{request}{entries}"))?;
+    let name = wide(path)?;
+    // SAFETY: the name is zero-ended, and the descriptor is valid and lives for the call.
+    check(unsafe { SetFileSecurityW(name.as_ptr(), ACCESS, changed.0) })
+}
+
+/// The descriptor that a security text stands for.
+fn descriptor(text: &str) -> io::Result<Allocated> {
+    let text = wide(text)?;
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the text is zero-ended, the descriptor is one writable pointer, and its size is not asked for.
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            TEXT_REVISION,
+            &raw mut descriptor,
+            std::ptr::null_mut(),
+        )
+    })?;
+    Ok(Allocated(descriptor))
+}
