@@ -64,7 +64,9 @@ mod host {
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
+        /// Open the token of a process, which names its account; 0 on failure.
         fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        /// Write the user a token names into `information`; 0 on failure, with the length it needs in `returned`.
         fn GetTokenInformation(
             token: *mut c_void,
             class: i32,
@@ -72,19 +74,29 @@ mod host {
             length: u32,
             returned: *mut u32,
         ) -> i32;
+        /// The bytes that an account's identifier takes.
         fn GetLengthSid(sid: *mut c_void) -> u32;
+        /// Make an empty access list in memory of this length; 0 on failure.
         fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
+        /// Add the entry that grants an account the rights in `mask` to a list; 0 on failure.
         fn AddAccessAllowedAce(acl: *mut c_void, revision: u32, mask: u32, sid: *mut c_void) -> i32;
+        /// Make an empty security descriptor in the caller's memory; 0 on failure.
         fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: u32) -> i32;
+        /// Make a descriptor name its owner, which stays in the caller's memory; 0 on failure.
         fn SetSecurityDescriptorOwner(descriptor: *mut c_void, owner: *mut c_void, defaulted: i32) -> i32;
+        /// Make a descriptor name its access list, which stays in the caller's memory; 0 on failure.
         fn SetSecurityDescriptorDacl(descriptor: *mut c_void, present: i32, dacl: *mut c_void, defaulted: i32) -> i32;
+        /// Set the flags in `mask`, here that the list takes nothing from the folder; 0 on failure.
         fn SetSecurityDescriptorControl(descriptor: *mut c_void, mask: u16, set: u16) -> i32;
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// A constant that stands for this process and needs no closing.
         fn GetCurrentProcess() -> *mut c_void;
+        /// Close a handle; 0 on failure.
         fn CloseHandle(handle: *mut c_void) -> i32;
+        /// Create the file `name` with the given security and open it; the value of an invalid handle on failure.
         fn CreateFileW(
             name: *const u16,
             access: u32,
@@ -336,8 +348,11 @@ mod tests {
 
         #[link(name = "advapi32")]
         unsafe extern "system" {
+            /// Open the token of a process, which names its account; 0 on failure.
             fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+            /// Write the user a token names into `information`; 0 on failure, with the length it needs in `returned`.
             fn GetTokenInformation(t: *mut c_void, class: i32, into: *mut c_void, size: u32, needed: *mut u32) -> i32;
+            /// Make a token like `token` in which the `disabled` accounts count only for refusals; 0 on failure.
             fn CreateRestrictedToken(
                 token: *mut c_void,
                 flags: u32,
@@ -349,12 +364,15 @@ mod tests {
                 restricted: *const c_void,
                 made: *mut *mut c_void,
             ) -> i32;
+            /// Let the calling thread act with a token from now on; 0 on failure.
             fn ImpersonateLoggedOnUser(token: *mut c_void) -> i32;
         }
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            /// A constant that stands for this process and needs no closing.
             fn GetCurrentProcess() -> *mut c_void;
+            /// Close a handle; 0 on failure.
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
 
