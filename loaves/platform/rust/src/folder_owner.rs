@@ -341,8 +341,24 @@ fn create_level(level: &Path) -> io::Result<()> {
 }
 
 /// Check a level this call created, or that appeared in its place, from one observation that does not follow a link:
-/// a folder, not a link, of `running`, that nobody else may change. Its identity.
+/// a folder, not a link, of `running`, that nobody else may change. Its identity. On Windows the same observation shows
+/// where the level lies: in a folder that others may change, one of them could have put a junction in the place of a
+/// level above, and the new level would lie in a folder of theirs. Such a level is refused and left where it is.
 fn created_level(name: &str, role: &str, running: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let found = {
+        let (found, elsewhere) = incan_std_primitives::ownership::entry_and_place(name)
+            .map_err(|error| format!("cannot read {name}: {error}"))?;
+        if let Some(place) = elsewhere {
+            return Err(format!(
+                "{name} lies in {}, because a folder on the way was replaced by a link while this command created it; \
+                 remove both, then run the same command again",
+                place.display()
+            ));
+        }
+        found
+    };
+    #[cfg(not(windows))]
     let found = entry_status(name).map_err(|error| format!("cannot read {name}: {error}"))?;
     if found.status.link || !found.status.directory {
         return Err(format!(
@@ -776,6 +792,38 @@ mod tests {
             assert!(refused.contains("was replaced by a link or a file"), "{refused}");
             remove_link(&link)?;
             Ok(())
+        })
+    }
+
+    /// A level that was created through a junction, put in the place of a level above meanwhile, is refused with both
+    /// places, and nothing is created below it. The same level at its own place passes, in any spelling of its letters.
+    #[cfg(windows)]
+    #[test]
+    fn a_level_created_through_a_junction_is_refused() -> TestResult {
+        in_fresh("junction-gap", |root, _| {
+            // The folder as it resolves, which is what a caller builds its levels on.
+            let root = super::plain(std::fs::canonicalize(root)?);
+            let (holder, theirs) = (root.join("holder"), root.join("theirs"));
+            std::fs::create_dir(&holder)?;
+            std::fs::create_dir(&theirs)?;
+            let level = holder.join("home");
+            super::create_level(&level)?;
+            created_level(text(&level)?, "home", &own_owner()?)?;
+            created_level(&text(&level)?.to_uppercase(), "home", &own_owner()?)?;
+            std::fs::remove_dir(&level)?;
+            std::fs::remove_dir(&holder)?;
+            link_folder(&theirs, &holder)?;
+            super::create_level(&level)?;
+            let refused = created_level(text(&level)?, "home", &own_owner()?)
+                .err()
+                .ok_or("a level in another folder was used")?;
+            let place = theirs.join("home");
+            assert!(
+                refused.starts_with(&format!("{} lies in {}, ", level.display(), place.display())),
+                "{refused}"
+            );
+            assert!(place.is_dir());
+            remove_link(&holder)
         })
     }
 

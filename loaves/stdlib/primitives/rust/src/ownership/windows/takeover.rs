@@ -132,11 +132,22 @@ fn path_from(call: impl FnOnce(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
     let path = OsString::from_wide(path)
         .into_string()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path is not Unicode"))?;
-    Ok(match (path.strip_prefix(r"\\?\UNC\"), path.strip_prefix(r"\\?\")) {
+    Ok(without_prefix(&path))
+}
+
+/// A path without the prefix of the verbatim form.
+fn without_prefix(path: &str) -> PathBuf {
+    match (path.strip_prefix(r"\\?\UNC\"), path.strip_prefix(r"\\?\")) {
         (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
         (_, Some(plain)) => PathBuf::from(plain),
         _ => PathBuf::from(path),
-    })
+    }
+}
+
+/// Where the open entry `file` lies when that is another place than `path`, a full path without links, says.
+pub(super) fn another_place(file: &std::fs::File, path: &str) -> io::Result<Option<PathBuf>> {
+    let found = resolved_path(file)?;
+    Ok((!same_text(&without_prefix(path), &found)).then_some(found))
 }
 
 /// Whether two paths are one but for the case of their letters and a separator at the end. Another spelling that names
