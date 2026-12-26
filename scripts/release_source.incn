@@ -1,5 +1,6 @@
 """Prepare the release source closure from the selected seed generation."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from rust::std::time import Instant
 from std.fs import Path
@@ -77,9 +78,11 @@ pub def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistry
     verify_source_defaults(context, supply.pins, supply.evidence, supply.coordinates())?
     preserve_registry_lock(run.paths.toolchain)?
     retain_seed_digests(run, seed)?
-    if run.target == "x86_64-unknown-linux-gnu":
+    c_pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
+    c_hosts = json_result(c_pins.require("clang"))?
+    if c_hosts.get(run.target).is_some():
         clang_started = Instant.now()
-        clang = fetch_c_toolchain(run)?
+        clang = fetch_c_toolchain(run, c_pins)?
         append_timing(run.paths.output.joinpath("timings.tsv"), "c-toolchain", clang_started.elapsed().as_secs_f64())?
         set_manifest_string(run.paths.toolchain.joinpath("toolchain.json"), "c_compiler", clang.0)?
     rust_step = release_step(
@@ -132,7 +135,7 @@ pub def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransitio
     composes its sources with the qualified tree's.
     """
     phase(run, "source-closure")?
-    conductor = run.seed_home.joinpath("bin/oven")
+    conductor = run.seed_home.joinpath(program_name("bin/oven"))
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
     require_archive_writer(run.paths.source, seed_toolchain)?
     require_seed_manifest_forms(run, conductor)?
@@ -369,9 +372,8 @@ def retain_seed_digests(run: ReleaseRun, seed: Path) -> Result[None, str]:
     return write(run.paths.output.joinpath("seed.sha256"), text)
 
 
-def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
-    """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
-    pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
+def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
+    """Pull this target's pinned Clang artifact and unpack its sole gzip-compressed tar layer in Incan."""
     registry = manifest_string(pins, "registry")?
     clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
     repository = manifest_string(clang, "repository")?
@@ -407,11 +409,11 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
         ),
     )?
     roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
-    if len(roots) != 1 or not roots[0].joinpath("bin/clang").is_file():
+    if len(roots) != 1 or not roots[0].joinpath(program_name("bin/clang")).is_file():
         return Err("pinned Clang archive has an unexpected root")
     destination = run.paths.toolchain.joinpath("c-toolchain/clang")
     make_directory(destination.parent())?
     _ = io_result(roots[0].move(destination))?
     io_result(download.remove_tree())?
     io_result(unpacked.remove_tree())?
-    return Ok(destination.joinpath("bin/clang"))
+    return Ok(destination.joinpath(program_name("bin/clang")))

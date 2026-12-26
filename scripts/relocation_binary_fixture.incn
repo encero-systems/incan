@@ -1,5 +1,5 @@
 """
-Small ELF and Mach-O images for the relocation audit's tests, laid out as the dynamic loaders read them.
+Small ELF, Mach-O and PE images for the relocation audit's tests, laid out as the dynamic loaders read them.
 
 Each image holds the entries a loader reads (the interpreter, the libraries and the search paths) and, after them,
 some data bytes, which stand for the panic locations and debug strings a compiled file carries.
@@ -155,3 +155,61 @@ def image_bytes(values: list[int]) -> Result[bytes, str]:
 def aligned(value: int, alignment: int) -> int:
     """`value` rounded up to a multiple of `alignment`."""
     return (value + alignment - 1) // alignment * alignment
+
+
+pub def pe_image(wide: bool, library: str, pdb: str, delayed: bool) -> Result[bytes, str]:
+    """One PE image with one file-backed section, a DLL import and an RSDS CodeView PDB record."""
+    optional_size = match wide:
+        true => 240
+        false => 224
+    directories = match wide:
+        true => 112
+        false => 96
+    magic = match wide:
+        true => 523
+        false => 267
+    # The section's RVA differs from its file offset, so a reader must use the section table.
+    raw = 512
+    rva = 4096
+    descriptor_size = match delayed:
+        true => 32
+        false => 20
+    debug_at = 2 * descriptor_size
+    name_at = debug_at + 28
+    codeview_at = name_at + len(library) + 1
+    codeview = field(1396986706, 4, true) + [0 for _ in range(20)] + text(pdb)
+    payload_size = codeview_at + len(codeview)
+    mut out = [77, 90] + padding(2, 60) + field(128, 4, true) + padding(64, 128)
+    out += field(17744, 4, true)
+    machine = match wide:
+        true => 34404
+        false => 332
+    out += field(machine, 2, true) + field(1, 2, true) + padding(0, 12)
+    out += field(optional_size, 2, true) + field(2, 2, true)
+    mut optional = field(magic, 2, true) + padding(2, 60) + field(raw, 4, true)
+    optional += padding(len(optional), directories - 4) + field(16, 4, true)
+    for index in range(16):
+        mut address = 0
+        mut size = 0
+        if (index == 1 and not delayed) or (index == 13 and delayed):
+            address = rva
+            size = 2 * descriptor_size
+        elif index == 6:
+            address = rva + debug_at
+            size = 28
+        optional += field(address, 4, true) + field(size, 4, true)
+    out += optional
+    out += text(".rdata") + [0] + field(payload_size, 4, true) + field(rva, 4, true)
+    out += field(payload_size, 4, true) + field(raw, 4, true) + padding(0, 16)
+    out += padding(len(out), raw)
+    fields = match delayed:
+        true => [1, rva + name_at, 0, 0, 0, 0, 0, 0]
+        false => [0, 0, 0, rva + name_at, 0]
+    for value in fields:
+        out += field(value, 4, true)
+    out += padding(0, descriptor_size)
+    for value, width in [(0, 4), (0, 4), (0, 2), (0, 2), (2, 4), (len(codeview), 4),
+                         (rva + codeview_at, 4), (raw + codeview_at, 4)]:
+        out += field(value, width, true)
+    out += text(library) + codeview
+    return image_bytes(out)

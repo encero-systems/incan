@@ -1,7 +1,7 @@
 """Check the installed tools, checkout inputs and host capabilities named by the release-script inventory."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
-from rust::std::env::consts import OS
 from rust::std::process import id
 from std.environ import get_or
 from std.fs import Path
@@ -43,7 +43,7 @@ pub model PrerequisiteCheck:
                 installed = self.installed_generation()?
                 manifest = read_json(installed.joinpath("toolchain.json"))?
                 sysroot = installed.joinpath(manifest_string(manifest, "sysroot")?)
-                return executable_on_path(sysroot.joinpath("bin/clippy-driver").0, self.search)
+                return executable_on_path(sysroot.joinpath(program_name("bin/clippy-driver")).0, self.search)
             "installed-darwin-dispatcher" =>
                 installed = self.installed_generation()?
                 require_rust_std_dispatch(installed)?
@@ -58,21 +58,19 @@ pub model PrerequisiteCheck:
 
 
 def require_process_identities() -> Result[str, str]:
-    """Check that the host's custody probes can name this process and its own group."""
+    """Check that both custody probes name this process with a nonempty kernel start identity."""
     pid = int(id())
     identities = process_identities()?
-    if pid in identities and identities[pid].group > 0 and pid in [record.pid for record in process_table()?]:
-        if OS == "macos":
-            return Ok("BSD ps and libproc")
-        return Ok("/proc")
-    return Err("the process census did not identify this process and its group")
+    if pid in identities and identities[pid].started != "" and pid in [record.pid for record in process_table()?]:
+        return Ok("native process identity and resource census")
+    return Err("the process census did not identify this process and its start identity")
 
 
 def require_rustup_sysroot(search: str) -> Result[str, str]:
     """Check the pinned stock Rust compiler and dylib used by the independent Darwin fixture."""
     rustup = executable_on_path("rustup", search)?
     sysroot = Path(command_text(rustup, ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
-    _ = executable_on_path(sysroot.joinpath("bin/rustc").0, search)?
+    _ = executable_on_path(sysroot.joinpath(program_name("bin/rustc")).0, search)?
     _ = darwin_std_member(sysroot.0)?
     return Ok(sysroot.0)
 

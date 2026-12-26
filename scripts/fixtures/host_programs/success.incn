@@ -1,0 +1,6 @@
+"""A native fixture that succeeds for every argument list."""
+
+
+def main() -> None:
+    """Return successfully without writing output."""
+    pass

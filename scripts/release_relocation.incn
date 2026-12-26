@@ -23,6 +23,7 @@ from release_support import installed_toolchain
 from relocation_host_paths import HostOccurrence, HostPath, host_scan, learned_host_paths
 from relocation_load_entries import load_entries
 from relocation_load_rules import entry_refusals
+from release_paths import is_absolute_path, place_in, relative_text
 
 # The most text refusals a relocation refusal quotes; the rest are printed beside it.
 const QUOTED_REFUSALS: int = 8
@@ -133,17 +134,15 @@ def audit_files(
 
 
 def relative_path(installation: Path, document: Path) -> str:
-    """The document's path inside the installation."""
-    if document.0.startswith(installation.0 + "/"):
-        return document.0[len(installation.0) + 1:]
-    return document.0
+    """The document's path inside the installation, with `/` between its components."""
+    return relative_text(document.0, installation.0)
 
 
 def is_release_json(toolchain: Path, document: Path) -> bool:
     """Identify release-owned JSON, leaving vendored registry and Rust sysroot content to the path scan."""
-    if not document.0.startswith(toolchain.0 + "/"):
+    relative = place_in(document.0, toolchain.0).unwrap_or("")
+    if relative == "":
         return false
-    relative = document.0[len(toolchain.0) + 1:]
     return relative in ["toolchain.json", "registry/closure.json", "registry/selected.json"] or (
         relative.endswith(".json") and (relative.startswith("native/") or relative.startswith("loaves/"))
     )
@@ -203,10 +202,9 @@ def audit_json(installation: Path, document: Path, text: str) -> Result[None, st
         true => JsonValue.parse(text[1:])
         false => JsonValue.parse(text)
     value = parsed.map_err((error) => f"{document.0}: {error.message()}")?
-    prefix = installation.0 + "/"
     for observed in strings_and_keys(value)?:
         path = audited_path(observed)
-        if path.startswith("/") and path != installation.0 and not path.startswith(prefix):
+        if is_absolute_path(path) and place_in(path, installation.0).is_none():
             return Err(f"nonportable toolchain JSON {document.0}: {observed}")
     return Ok(None)
 

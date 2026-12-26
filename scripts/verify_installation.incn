@@ -1,5 +1,6 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from rust::std::env import current_exe, temp_dir
 from rust::std::process import Command, exit
@@ -76,6 +77,7 @@ from verification_options import (
     standard_library_environment,
 )
 from rust_std_dispatch import require_rust_std_dispatch
+from release_paths import place_in, placed_path, relative_text
 
 const GIB: int = 1073741824
 # What one Rust facet's release test build reserves: 2 GiB, or what a facet in LARGE_FACET_RESERVATIONS needs. The
@@ -677,7 +679,7 @@ def finished_loaf_targets(installation: Installation) -> Result[list[Path], str]
     mut targets: list[Path] = []
     for project in projects:
         root = io_result(project.resolve())?
-        if not root.0.startswith(loaves.0 + "/"):
+        if place_in(root.0, loaves.0).unwrap_or("") == "":
             return Err(f"verified test project is outside the Loaves tree: {project.0}")
         if root.0 in seen:
             continue
@@ -749,8 +751,8 @@ def phase_installation(run: Path, jobs: int, timeout_seconds: int, needs_lsp: bo
     if home_text == "":
         return Err("INCAN_HOME must select the installed release")
     home = io_result(Path(home_text).resolve())?
-    oven = home.joinpath("bin/incan")
-    lsp = Path(get_or("INCAN_LSP", home.joinpath("bin/incan-lsp").0))
+    oven = home.joinpath(program_name("bin/incan"))
+    lsp = Path(get_or("INCAN_LSP", home.joinpath(program_name("bin/incan-lsp")).0))
     if not oven.is_file():
         return Err("the installed Oven is required")
     if needs_lsp and not lsp.is_file():
@@ -783,8 +785,8 @@ def prepare(
     if home_text == "":
         return Err("INCAN_HOME must select the installed release")
     home = io_result(Path(home_text).resolve())?
-    oven = home.joinpath("bin/incan")
-    lsp = Path(get_or("INCAN_LSP", home.joinpath("bin/incan-lsp").0))
+    oven = home.joinpath(program_name("bin/incan"))
+    lsp = Path(get_or("INCAN_LSP", home.joinpath(program_name("bin/incan-lsp")).0))
     if not oven.is_file() or not lsp.is_file():
         return Err("the installed Oven and language server are required")
     if let Some(run) = kept:
@@ -852,7 +854,7 @@ def build_runner(installation: Installation) -> Result[Path, str]:
             installation.run.joinpath("runner-build.log"),
         ),
     )?
-    runner = project.joinpath("target/incan/debug/bin/contracts")
+    runner = project.joinpath(program_name("target/incan/debug/bin/contracts"))
     if not runner.is_file():
         return Err(f"runner build produced no executable: {runner.0}")
     return Ok(runner)
@@ -900,7 +902,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         if not owns_rust_facet(text):
             continue
         project = manifest.parent()
-        relative = project.0[len(installation.root.0) + 1:]
+        relative = relative_text(project.0, installation.root.0)
         label = relative.replace("/", "-")
         mut arguments = ["test", project.0, "--profile", "release"]
         if relative == "loaves/stdlib/data":
@@ -944,7 +946,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     evidence = installation.run.joinpath("driver-integration")
     make_directory(evidence)?
     executables = Path(installation.test_state)
-    oven = installation.home.joinpath("bin/oven")
+    oven = installation.home.joinpath(program_name("bin/oven"))
     if not oven.is_file():
         return Err("the installed Oven project command is required for direct-driver integration")
     toolchain = installed_toolchain(installation.home)?
@@ -1086,9 +1088,7 @@ def describe_unit(installation: Installation, oven: Path, source: Path, output: 
 
 def installed_path(toolchain: Path, value: str) -> Path:
     """Resolve one installed manifest path against its toolchain root when relative."""
-    if value.startswith("/"):
-        return Path(value)
-    return toolchain.joinpath(value)
+    return placed_path(toolchain, value)
 
 
 def json_text(value: JsonValue, key: str) -> Result[str, str]:

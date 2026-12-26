@@ -1,11 +1,13 @@
 """Release the exact build Bakery after its last verification reader and maintain the retained installation."""
 
+from host_programs import program_name
 from std.fs import Path
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import io_result
 from release_residents import ReleaseResidents
 from release_support import Step, append_bytes, begin_step_trace, require_step, tree_bytes
 from release_trace import ReleaseTrace, finish_traced_result
+from release_paths import place_in
 
 
 pub def collect_retained_verification_bakery(
@@ -17,7 +19,7 @@ pub def collect_retained_verification_bakery(
         return Err(f"installed verification Bakery changed location: {bakery.0}")
     if not bakery.is_dir():
         return Ok(None)
-    residents = ReleaseResidents(oven=home.joinpath("bin/oven"), home=home, bakery=bakery.0)
+    residents = ReleaseResidents(oven=home.joinpath(program_name("bin/oven")), home=home, bakery=bakery.0)
     retirement = begin_step_trace(trace, "resident-retirement-before-collection")?
     finish_traced_result(trace, retirement, residents.retire())?
     return collect_verification_bakery(home, evidence, "retained", timeout_seconds, trace)
@@ -40,7 +42,7 @@ pub def collect_verification_bakery(
     return require_step(
         Step(
             name=f"{label} verification Bakery collection",
-            executable=home.joinpath("bin/oven").0,
+            executable=home.joinpath(program_name("bin/oven")).0,
             arguments=["bakery", "gc"],
             environment={"INCAN_HOME": home.0, "INCAN_BAKERY": bakery.0},
             remove_environment=[],
@@ -55,7 +57,7 @@ pub def collect_verification_bakery(
 pub def owned_verification_builder(home: Path, selected: str, disposable: bool) -> Option[Path]:
     """Name only this release's owned build Bakery beside its installed home."""
     bakery = home.parent().joinpath("build-home/bakery")
-    if disposable and selected == bakery.0:
+    if disposable and place_in(selected, bakery.0) == Some(""):
         return Some(bakery)
     return None
 

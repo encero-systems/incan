@@ -63,12 +63,14 @@ pub def write_difference(path: Path, left: Borrowed[BaselineReport], right: Borr
 
 
 pub def host_target() -> Result[str, str]:
-    """Map the two supported native release hosts to their Rust target triples."""
+    """Map the supported native release hosts to their Rust target triples."""
     if OS == "macos" and ARCH == "aarch64":
         return Ok("aarch64-apple-darwin")
     if OS == "linux" and ARCH == "x86_64":
         return Ok("x86_64-unknown-linux-gnu")
-    return Err(f"supported hosts: macOS arm64 and Linux x86_64; observed {OS}/{ARCH}")
+    if OS == "windows" and ARCH == "x86_64":
+        return Ok("x86_64-pc-windows-msvc")
+    return Err(f"supported hosts: macOS arm64, Linux x86_64 and Windows x86_64; observed {OS}/{ARCH}")
 
 
 pub def read_json(path: Path) -> Result[JsonValue, str]:
@@ -81,9 +83,8 @@ pub def replace_json(path: Path, value: JsonValue) -> Result[None, str]:
     """Publish pretty JSON through one same-directory staged file."""
     staged = Path(f"{path.0}.next")
     write(staged, json_result(value.to_pretty_json())? + "\n")?
-    if path.exists() or path.is_symlink():
-        io_result(path.unlink())?
-    _ = io_result(staged.move(path))?
+    # One rename over the old document: a reader sees the old document or the new one, and a stop leaves one of them.
+    _ = io_result(staged.replace(path))?
     return Ok(None)
 
 

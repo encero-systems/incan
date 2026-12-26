@@ -13,6 +13,7 @@ from registry_supply import declared_offers, offer_coverage, require_compiled_of
 from release_support import write_json
 from check_support import io_result, json_result, make_directory, read, required_items, write
 from release_git import command_text, require_commit
+from release_paths import is_absolute_path
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
 const REGISTRY_ENTRIES: str = "entries"
@@ -66,7 +67,7 @@ pub def prepare_seed_registry(
     seed_closure = optional_text(document, "registry_units")?
     if seed_closure == "":
         return Err("candidate toolchain has no seed registry closure")
-    if not seed_closure.startswith("/"):
+    if not is_absolute_path(seed_closure):
         return Err(f"the candidate manifest names its seed registry closure by a relative path: {seed_closure}")
     source = Path(seed_closure)
     closure = checksummed_closure(read_json(source)?, pins)?

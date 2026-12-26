@@ -50,11 +50,11 @@ Application behavior and tooling whose home is Incan stay authored in Incan. Rus
 Extend an existing contract case in the same area before adding a case. Preserve the original expectations and establish a failing result before repairing behavior. The [contract runner guide](workspaces/contracts/README.md) documents selectors, scratch directories and worker limits. Run the smallest selector during development and the affected whole families at commit points.
 
 ```bash
-make fmt
-make pre-commit
+incan run scripts/develop.incn -- fmt
+incan run scripts/develop.incn -- pre-commit
 ```
 
-`make fmt` runs file-scoped rustfmt. Format Incan like the surrounding source. Every changed Rust function or method needs accurate rustdoc; every new Incan declaration needs a docstring. Use Result propagation rather than `.unwrap()` or `.expect()`, including in tests.
+`incan run scripts/develop.incn -- fmt` runs file-scoped rustfmt; `-- lint` checks the Rust library facets. The direct entry starts native tools with literal arguments and requires no make or shell. The Make targets delegate to the same entry. Format Incan like the surrounding source. Every changed Rust function or method needs accurate rustdoc; every new Incan declaration needs a docstring. Use Result propagation rather than `.unwrap()` or `.expect()`, including in tests.
 
 Run `make docs` when changing the docs site. Review each page's intent separately: a successful build proves links and rendering, while reference pages still need a complete public contract.
 

@@ -1,5 +1,6 @@
 """Verify the installed-verification gate records and how a continued release reuses the gates that passed."""
 
+from host_programs import program_name
 from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -131,8 +132,8 @@ def test_a_continued_release_keeps_its_installation_only_while_the_installation_
     head = command_text("git", ["-C", checkout.0, "rev-parse", "HEAD"])?.strip()
     home = output.joinpath("verification-home")
     make_directory(home.joinpath("bin"))?
-    write(home.joinpath("bin/incan"), "oven")?
-    write(home.joinpath("bin/incan-lsp"), "lsp")?
+    write(home.joinpath(program_name("bin/incan")), "oven")?
+    write(home.joinpath(program_name("bin/incan-lsp")), "lsp")?
     write(home.joinpath("toolchain.json"), "manifest")?
     selected = binding(output)
     record_installation(selected, home, home.joinpath("toolchain.json"))?
@@ -147,9 +148,9 @@ def test_a_continued_release_keeps_its_installation_only_while_the_installation_
     assert INSTALLATION in kept and VERIFICATION_SETUP in kept and "oven" in kept and "census" not in kept, str(kept)
     write_receipt(release, "installed-verification", "running", None)?
     assert read_release_receipt(output.joinpath(RELEASE_RECEIPT))?.reused_gates == kept
-    assert home.joinpath("bin/incan").is_file() and run.is_dir()
+    assert home.joinpath(program_name("bin/incan")).is_file() and run.is_dir()
 
-    write(home.joinpath("bin/incan"), "another oven")?
+    write(home.joinpath(program_name("bin/incan")), "another oven")?
     assert len(continued_gates(release, selected)?) == 0
     assert not home.exists() and not checkout.exists() and not output.joinpath("ci").exists()
     assert not gate_record_path(output, "oven").exists() and not gate_record_path(output, INSTALLATION).exists()
@@ -173,8 +174,8 @@ def fixture_run(paths: ReleasePaths, source_sha: str) -> Result[ReleaseRun, str]
         options=parse_release_options([source_sha, paths.output.0])?,
         paths=paths,
         seed_home=paths.output.joinpath("seed"),
-        seed_oven=paths.output.joinpath("seed/bin/incan"),
-        seed_lsp=paths.output.joinpath("seed/bin/incan-lsp"),
+        seed_oven=paths.output.joinpath(program_name("seed/bin/incan")),
+        seed_lsp=paths.output.joinpath(program_name("seed/bin/incan-lsp")),
         target=host_target()?,
         started=Instant.now(),
         trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,

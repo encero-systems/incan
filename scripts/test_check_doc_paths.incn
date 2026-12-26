@@ -1,6 +1,7 @@
 """Verify contributor path discovery, scoped exceptions, glob expansion and failure propagation."""
 
 from rust::std::env import var
+from rust::std::env::consts import EXE_SUFFIX
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -138,10 +139,17 @@ def test_doc_path_gate_stops_before_following_work() -> Result[None, str]:
     # Give the real pre-commit Rust source discovery an empty inventory.
     _ = git(root, ["init", "-q"])?
     write(root, "AGENTS.md", "`src/missing.incn`\n")?
-    for source in ["check_doc_paths.incn", "check_support.incn"]:
+    for source in ["check_doc_paths.incn", "check_support.incn", "release_paths.incn", "develop.incn"]:
         write(root, f"scripts/{source}", read(repository.joinpath(f"scripts/{source}"))?)?
     write(root, "Makefile", read(repository.joinpath("Makefile"))?)?
     write(root, "scripts/doc_path_fixture.incn", fixture_launcher())?
+    manifest = '[project]\nname = "doc_path_fixture"\nversion = "0.1.0"\n\n'
+    write(root, "loaf.toml", manifest + '[project.scripts]\ndoc_path_fixture = "scripts/doc_path_fixture.incn"\n')?
+    compiler: str = var("INCAN").unwrap_or("incan")
+    built = Command.new(compiler).current_dir(root.0).args([
+        "build", "scripts/doc_path_fixture.incn", "fixture-bin",
+    ]).output().map_err((error) => error.to_string())?
+    assert built.status.success(), str(RustString.from_utf8_lossy(built.stderr))
 
     sentinel = root.joinpath("checks-started")
     failed = run_pre_commit(root)?
@@ -162,7 +170,8 @@ def run_pre_commit(root: Path) -> Result[Outcome, str]:
     executable: str = var("INCAN").unwrap_or("incan")
     mut command = Command.new("make")
     command.current_dir(root.0).env("DOC_PATH_TEST_INCAN", executable)
-    command.arg("-s").arg("pre-commit").arg("INCAN=\"$${DOC_PATH_TEST_INCAN}\" run scripts/doc_path_fixture.incn --")
+    command.env("INCAN_BIN", root.joinpath(f"fixture-bin/doc_path_fixture{EXE_SUFFIX}").0)
+    command.arg("-s").arg("pre-commit").arg(f"INCAN={executable}")
     result = command.output().map_err((error) => error.to_string())?
     stdout = RustString.from_utf8(result.stdout).map_err((error) => error.to_string())?
     stderr = RustString.from_utf8(result.stderr).map_err((error) => error.to_string())?

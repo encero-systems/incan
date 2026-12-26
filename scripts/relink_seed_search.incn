@@ -7,6 +7,7 @@ Oven project, where a shared Loaf the seed's Oven manifest does not name cannot 
 each.
 """
 
+from host_programs import program_name
 from rust::std::collections import HashMap
 from rust::std::fs import File
 from rust::std::io import BufRead, BufReader, Read, Write, stderr
@@ -387,7 +388,7 @@ class OvenSources:
 
     def name(self, commit: str) -> Result[str, str]:
         """Ask the installed Oven for the checked-out tree's Oven source identity, with that tree's standard Loaves."""
-        mut command = Command.new(self.home.joinpath("bin/incan").0)
+        mut command = Command.new(self.home.joinpath(program_name("bin/incan")).0)
         command.current_dir(self.checkout.0).env("INCAN_HOME", self.home.0)
         command.env("INCAN_STDLIB", self.checkout.joinpath("loaves/stdlib").0).env("INCAN_NO_BANNER", "1")
         command.env("OVEN_OWNER", "off").env_remove("INCAN_BAKERY")

@@ -1,7 +1,9 @@
 """Exercise verifier cleanup and the receipt handed to junction adoption."""
 
+from host_programs import program_name
 from rust::std::time import Instant
 from std.fs import Path
+from fixture_programs import fixture_program
 from pub::incan_platform.toolchain_location import GENERATION_PREFIX, OVEN_MEMBER, TOOLCHAINS, selector_target
 from check_support import git, io_result, make_directory
 from reference_cache import CensusInputs
@@ -26,10 +28,11 @@ pub def assert_installed_verification_retention(output: Path, starting_sha: str,
     home = output.joinpath("verification-home")
     evidence = output.joinpath("ci/run.fixture")
     log = evidence.joinpath("contracts.log")
-    oven = home.joinpath("bin/incan")
+    oven = home.joinpath(program_name("bin/incan"))
     make_directory(oven.parent())?
-    _ = io_result(Path("/usr/bin/true").copy(oven, true, true))?
-    runner = evidence.joinpath("runner/target/incan/debug/bin/contracts")
+    probe = fixture_program(output.parent(), "success")?
+    _ = io_result(probe.copy(oven, true, true))?
+    runner = evidence.joinpath(program_name("runner/target/incan/debug/bin/contracts"))
     dependency = home.joinpath("bakery/runner-dependency")
     verifier = verification.joinpath("scripts/verify_installation.incn")
     scratch = evidence.joinpath("scratch")
@@ -46,7 +49,7 @@ pub def assert_installed_verification_retention(output: Path, starting_sha: str,
         paths=release_paths(output),
         seed_home=home,
         seed_oven=oven,
-        seed_lsp=home.joinpath("bin/incan-lsp"),
+        seed_lsp=home.joinpath(program_name("bin/incan-lsp")),
         target="",
         started=Instant.now(),
         trace=ReleaseTrace.open(output.joinpath("trace"))?,
@@ -97,7 +100,7 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
     toolchain = home.joinpath(generation)
     manifest = toolchain.joinpath("toolchain.json")
     sysroot = home.parent().joinpath("relocated-rust")
-    lsp = home.joinpath("bin/incan-lsp")
+    lsp = home.joinpath(program_name("bin/incan-lsp"))
     make_directory(sysroot)?
     member = toolchain.joinpath(OVEN_MEMBER)
     make_directory(member.parent())?
@@ -108,7 +111,8 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
     write(manifest, "{\"sysroot\":\"sysroot\"}\n")?
     write(lsp, "language server fixture\n")?
     inputs = CensusInputs(
-        oven=digest(home.joinpath("bin/incan"))?, lsp=digest(lsp)?, manifest=digest(manifest)?, fixtures="", runner="",
+        oven=digest(home.joinpath(program_name("bin/incan")))?,
+        lsp=digest(lsp)?, manifest=digest(manifest)?, fixtures="", runner="",
         runner_manifest="", stdlib="", timeout_seconds=1, families=[],
     )
     receipt = verified_installation(home, source, sha, log, inputs)?

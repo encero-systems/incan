@@ -64,13 +64,14 @@ def test_the_gate_names_absent_prerequisites_before_launching_tests() -> Result[
     absent = gate.root.joinpath("missing-tool").0
     shared = "tool:" + absent
     host = "file:missing-checkout-fixture"
-    write(gate.root, "scripts/" + INVENTORY, f"{source}\t{shared}\t-\t-\n")?
+    write(gate.root, "scripts/" + INVENTORY, f"{source}\t{shared}\t-\t-\t-\n")?
     shared_message = refusal(gate.run())
     assert source in shared_message and shared in shared_message, shared_message
     columns = match str(OS):
-        "macos" => [host, "wrong-platform"]
-        _ => ["wrong-platform", host]
-    write(gate.root, "scripts/" + INVENTORY, f"{source}\t-\t{columns[0]}\t{columns[1]}\n")?
+        "macos" => [host, "wrong-platform", "wrong-platform"]
+        "linux" => ["wrong-platform", host, "wrong-platform"]
+        _ => ["wrong-platform", "wrong-platform", host]
+    write(gate.root, "scripts/" + INVENTORY, f"{source}\t-\t{columns[0]}\t{columns[1]}\t{columns[2]}\n")?
     host_message = refusal(gate.run())
     assert source in host_message and host in host_message, host_message
     assert not gate.evidence.joinpath(GATE).exists(), "a missing prerequisite launched a test"
@@ -188,7 +189,7 @@ def fixture(root: Path) -> Result[ScriptTests, str]:
 
 def write_inventory(root: Path, names: list[str]) -> Result[None, str]:
     """Declare one complete inventory row for each named fixture."""
-    return write(root, "scripts/" + INVENTORY, "".join([name + "\t-\t-\t-\n" for name in names]))
+    return write(root, "scripts/" + INVENTORY, "".join([name + "\t-\t-\t-\t-\n" for name in names]))
 
 
 def refusal(outcome: Result[None, str]) -> str:

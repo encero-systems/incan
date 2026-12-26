@@ -1,6 +1,6 @@
 """Verify the exact release-script test inventory with the installed compiler."""
 
-from rust::std::env import temp_dir
+from rust::std::env import join_paths, split_paths, temp_dir
 from rust::std::env::consts import OS
 from std.environ import get_or
 from std.fs import Path
@@ -19,6 +19,8 @@ from verification_gate_records import GATE_BUNDLE, GATE_IDENTITY, GATE_OUTPUT, R
 
 pub const INVENTORY: str = "release-script-tests.tsv"
 pub const GATE: str = "release-script-tests"
+# The variables a test reads its temporary folder from: `TMPDIR` on Unix, `TMP` and then `TEMP` on Windows.
+const TEMPORARY_FOLDER_VARIABLES: FrozenList[str] = ["TMPDIR", "TMP", "TEMP"]
 # The Oven gate's test-state root, which the installed verifier selects for itself.
 pub const OVEN_TEST_STATE_ROOT: str = "OVEN_TEST_STATE_ROOT"
 
@@ -58,7 +60,13 @@ pub model ScriptTests:
                 "linux" => "/proc/meminfo MemTotal"
                 _ => OS
             return Err(f"{GATE}: host memory prerequisite {probe} could not report capacity above the release headroom")
-        search = self.oven.parent().0 + ":" + get_or("PATH", "")
+        # The candidate's folder first, then each folder of the caller's PATH, joined with the host's separator.
+        mut folders = [self.oven.parent().0]
+        for folder in split_paths(get_or("PATH", "")):
+            folders.append(str(folder.to_string_lossy()))
+        search = match join_paths(folders):
+            Ok(joined) => str(joined.to_string_lossy())
+            Err(error) => return Err(f"{GATE}: the candidate's folder cannot join the PATH: {error}")
         checked = PrerequisiteCheck(root=self.root, oven=self.oven, search=search)
         prerequisites = check_prerequisites(checked, declared)?
 
@@ -104,7 +112,9 @@ pub model ScriptTests:
             private = scratch.joinpath(str(len(planned)))
             make_directory(private)?
             mut selected = environment.clone()
-            selected["TMPDIR"] = private.0
+            # Unix reads its temporary folder from `TMPDIR`, Windows from `TMP` and then `TEMP`.
+            for name in TEMPORARY_FOLDER_VARIABLES:
+                selected[name] = private.0
             selected["OVEN_TEST_SCRATCH"] = private.0
             planned.append(
                 Invocation(
@@ -159,6 +169,7 @@ def inventory_requirements(manifest: Path) -> Result[Dict[str, list[str]], str]:
     platform = match str(OS):
         "macos" => 2
         "linux" => 3
+        "windows" => 4
         _ => return Err(f"{GATE}: unsupported prerequisite platform {OS}")
     mut requirements: Dict[str, list[str]] = {}
     lines = file_lines(read(manifest)?)
@@ -167,8 +178,8 @@ def inventory_requirements(manifest: Path) -> Result[Dict[str, list[str]], str]:
         if text.startswith("#"):
             continue
         fields = text.split("\t")
-        if len(fields) != 4 or len([field for field in fields if field.strip() == ""]) > 0:
-            return Err(f"{manifest.0}:{index + 1}: expected a test file and three host-prerequisite fields")
+        if len(fields) != 5 or len([field for field in fields if field.strip() == ""]) > 0:
+            return Err(f"{manifest.0}:{index + 1}: expected a test file and four prerequisite fields")
         name = fields[0]
         if name in requirements:
             return Err(f"{manifest.0}:{index + 1}: duplicate inventory entry for {name}")

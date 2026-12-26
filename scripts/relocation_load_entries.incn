@@ -1,5 +1,5 @@
 """
-The entries of ELF and Mach-O files that decide where the dynamic loader looks, read from the files' bytes.
+The entries of ELF, Mach-O and PE files that decide where the dynamic loader looks, read from the files' bytes.
 
 A release host is not required to have `otool`, `readelf` or `objdump`, so the relocation audit reads the formats
 itself, and only the parts it needs:
@@ -10,6 +10,7 @@ itself, and only the parts it needs:
 - ELF, 32- or 64-bit, either byte order: the interpreter (`PT_INTERP`) and, from the dynamic segment, the needed
   libraries (`DT_NEEDED`), the library's own name (`DT_SONAME`) and the search paths (`DT_RPATH`, `DT_RUNPATH`). The
   dynamic string table is found the way the loader finds it: by its address, through the loadable segments.
+- PE32 and PE32+: imported DLL names, including delayed imports, and the CodeView debug record's PDB name.
 
 Object files and static archives name no loader entries; their bytes are left to the path scan.
 """
@@ -42,6 +43,7 @@ pub enum BinaryFormat(str):
 
     MachO = "Mach-O"
     Elf = "ELF"
+    Pe = "PE"
 
 
 pub enum LoadEntryKind(str):
@@ -61,6 +63,9 @@ pub enum LoadEntryKind(str):
     Soname = "DT_SONAME"
     ElfRpath = "DT_RPATH"
     Runpath = "DT_RUNPATH"
+    ImportDll = "IMPORT_DLL"
+    DelayImportDll = "DELAY_IMPORT_DLL"
+    Pdb = "CODEVIEW_PDB"
 
 
 pub model LoadEntry:
@@ -79,7 +84,11 @@ pub model LoadEntries:
 
 
 pub def load_entries(view: MappedView) -> Result[Option[LoadEntries], str]:
-    """The loader entries of an ELF or Mach-O file, `None` for any other file, or why its headers cannot be read."""
+    """The loader entries of a supported image, `None` for other files, or why its headers cannot be read."""
+    if view.len() < 2:
+        return Ok(None)
+    if u16_at(view, 0, true)? == 23117:
+        return pe_entries(view).map((entries) => Some(entries))
     if view.len() < 8:
         return Ok(None)
     little = u32_at(view, 0, true)?
@@ -91,6 +100,123 @@ pub def load_entries(view: MappedView) -> Result[Option[LoadEntries], str]:
     if (big == UNIVERSAL_MAGIC or big == UNIVERSAL_64_MAGIC) and u32_at(view, 4, false)? < UNIVERSAL_ARCHITECTURE_LIMIT:
         return universal_entries(view, big == UNIVERSAL_64_MAGIC).map((entries) => Some(entries))
     return Ok(None)
+
+
+def pe_entries(view: MappedView) -> Result[LoadEntries, str]:
+    """Read PE image directories through their RVA-to-file section mapping; malformed images fail closed."""
+    header = u32_at(view, 60, true)?
+    if u32_at(view, header, true)? != 17744:
+        return Err("DOS image has no PE signature")
+    sections = u16_at(view, header + 6, true)?
+    optional_size = u16_at(view, header + 20, true)?
+    optional = header + 24
+    _ = bounded(view, optional, optional_size, "PE optional header")?
+    magic = u16_at(view, optional, true)?
+    directories = match magic:
+        267 => 96
+        523 => 112
+        _ => return Err(f"unsupported PE optional header {magic}")
+    if optional_size < directories:
+        return Err("PE optional header has no directory count")
+    count = u32_at(view, optional + directories - 4, true)?
+    if count > (optional_size - directories) // 8:
+        return Err("PE data directories extend beyond the optional header")
+    mut mappings: list[tuple[int, int, int]] = []
+    headers = u32_at(view, optional + 60, true)?
+    _ = bounded(view, 0, headers, "PE headers")?
+    mappings.append((0, 0, headers))
+    table = optional + optional_size
+    _ = bounded(view, table, sections * 40, "PE section table")?
+    for index in range(sections):
+        at = table + index * 40
+        address = u32_at(view, at + 12, true)?
+        size = u32_at(view, at + 16, true)?
+        offset = u32_at(view, at + 20, true)?
+        _ = bounded(view, offset, size, "PE section")?
+        mappings.append((address, offset, size))
+    mut entries: list[LoadEntry] = []
+    for index in [1, 6, 13]:
+        if index >= count:
+            continue
+        at = optional + directories + index * 8
+        address = u32_at(view, at, true)?
+        size = u32_at(view, at + 4, true)?
+        if address == 0 and size == 0:
+            continue
+        offset, end = pe_span(view, mappings, address, size)?
+        if index == 6:
+            entries += pe_debug_entries(view, offset, end)?
+        else:
+            entries += pe_import_entries(view, mappings, offset, end, index == 13)?
+    executable = u16_at(view, header + 22, true)? & 8192 == 0
+    return Ok(LoadEntries(format=BinaryFormat.Pe, executable=executable, entries=entries))
+
+
+def pe_span(
+    view: MappedView, mappings: list[tuple[int, int, int]], address: int, size: int,
+) -> Result[tuple[int, int], str]:
+    """Map a complete RVA span into one file-backed section, excluding uninitialized virtual tails."""
+    if size <= 0:
+        return Err("PE directory has no bytes")
+    for start, offset, length in mappings:
+        delta = address - start
+        if delta >= 0 and delta < length and size <= length - delta:
+            _ = bounded(view, offset + delta, size, "PE RVA span")?
+            return Ok((offset + delta, offset + delta + size))
+    return Err(f"PE address {address} lies in no file-backed section")
+
+
+def pe_string(view: MappedView, mappings: list[tuple[int, int, int]], address: int) -> Result[str, str]:
+    """Read a terminated name within the file-backed section that contains its RVA."""
+    for start, offset, size in mappings:
+        if address >= start and address < start + size:
+            return c_string(view, offset + address - start, offset + size)
+    return Err(f"PE string address {address} lies in no file-backed section")
+
+
+def pe_import_entries(
+    view: MappedView, mappings: list[tuple[int, int, int]], offset: int, end: int, delayed: bool,
+) -> Result[list[LoadEntry], str]:
+    """Read ordinary or RVA-based delayed import descriptors through the required all-zero terminator."""
+    width = match delayed:
+        true => 32
+        false => 20
+    mut entries: list[LoadEntry] = []
+    for at in range(offset, end, width):
+        if end - at < width:
+            return Err("truncated PE import descriptor")
+        fields = [u32_at(view, at + field, true)? for field in range(0, width, 4)]
+        if len([value for value in fields if value != 0]) == 0:
+            return Ok(entries)
+        mut name = int(fields[3])
+        mut kind = LoadEntryKind.ImportDll
+        if delayed:
+            if fields[0] != 1:
+                return Err("PE delayed import descriptor does not use RVAs")
+            name = int(fields[1])
+            kind = LoadEntryKind.DelayImportDll
+        entries.append(LoadEntry(kind=kind, value=pe_string(view, mappings, name)?))
+    return Err("PE import directory has no terminator")
+
+
+def pe_debug_entries(view: MappedView, offset: int, end: int) -> Result[list[LoadEntry], str]:
+    """Read CodeView RSDS and NB10 PDB names; other debug types carry no PDB path."""
+    if (end - offset) % 28 != 0:
+        return Err("truncated PE debug directory")
+    mut entries: list[LoadEntry] = []
+    for at in range(offset, end, 28):
+        if u32_at(view, at + 12, true)? != 2:
+            continue
+        size = u32_at(view, at + 16, true)?
+        data = u32_at(view, at + 24, true)?
+        record = bounded(view, data, size, "PE CodeView record")?
+        signature = u32_at(record, 0, true)?
+        start = match signature:
+            1396986706 => 24
+            808534606 => 16
+            _ => return Err("unsupported PE CodeView record")
+        entries.append(LoadEntry(kind=LoadEntryKind.Pdb, value=c_string(record, start, record.len())?))
+    return Ok(entries)
 
 
 def universal_entries(view: MappedView, wide: bool) -> Result[LoadEntries, str]:

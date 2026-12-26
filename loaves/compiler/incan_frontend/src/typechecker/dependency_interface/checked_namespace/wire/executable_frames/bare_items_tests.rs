@@ -20,7 +20,7 @@ const FUNCTION_ITEM_BYTES: usize = 2_048;
 /// each one-line function is one small item.
 #[test]
 fn a_namespace_of_bare_items_stays_within_the_size_of_its_single_row() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 24);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
     let mut module = repeated(1_900, 1_900)?;
     let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
     let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots)?;

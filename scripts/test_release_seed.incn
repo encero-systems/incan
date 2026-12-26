@@ -1,5 +1,6 @@
 """A stage seed requires the pinned archive, its published lineage and the matching installed generation."""
 
+from host_programs import program_name
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -25,8 +26,8 @@ def test_release_admits_the_stage_installation_named_by_its_pin() -> Result[None
     root = tmp.path()
     home = root.joinpath("seed")
     manifest = home.joinpath("toolchains/stage/toolchain.json")
-    oven = home.joinpath("bin/incan")
-    lsp = home.joinpath("bin/incan-lsp")
+    oven = home.joinpath(program_name("bin/incan"))
+    lsp = home.joinpath(program_name("bin/incan-lsp"))
     archive = root.joinpath("bundle/toolchain.tar.zst")
     for path in [manifest, oven, lsp, archive]:
         make_directory(path.parent())?
@@ -96,8 +97,8 @@ def test_a_stage_built_before_the_typed_receipt_is_admitted_by_its_json_receipt(
     root = tmp.path()
     home = root.joinpath("seed")
     manifest = home.joinpath("toolchains/stage/toolchain.json")
-    oven = home.joinpath("bin/incan")
-    lsp = home.joinpath("bin/incan-lsp")
+    oven = home.joinpath(program_name("bin/incan"))
+    lsp = home.joinpath(program_name("bin/incan-lsp"))
     archive = root.joinpath("bundle/toolchain.tar.zst")
     for path in [manifest, oven, lsp, archive]:
         make_directory(path.parent())?

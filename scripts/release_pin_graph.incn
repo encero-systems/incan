@@ -1,6 +1,6 @@
 """Place changed Incan project sources using the graphs of the programs that produce the bundle."""
 
-from rust::std::path import Path as RustPath
+from host_programs import program_name
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -18,6 +18,7 @@ from check_support import (
 from release_programs import ReleaseProgram
 from release_support import seed_toolchain_directory
 from unit_text import read_described_unit
+from release_paths import is_absolute_path, relative_text
 
 const GRAPH_EVIDENCE: str = "program-graphs"
 # The fields of the compiler's --source-graph report. Unknown fields require a new reader.
@@ -32,15 +33,10 @@ pub model ProgramGraph:
 
     pub def with_modules(self, modules: list[str], root: str) -> ProgramGraph:
         """This graph, also reading the absolute `modules`, placed below the checkout `root` as report paths are."""
-        mut prefix = root.clone()
-        if not prefix.endswith("/"):
-            prefix += "/"
         mut read = self.read.clone()
         mut seen: set[str] = set(read)
         for module in modules:
-            path = match module.startswith(prefix):
-                true => module[len(prefix):]
-                false => module.clone()
+            path = relative_text(module, root)
             if path not in seen:
                 seen.add(path)
                 read.append(path)
@@ -140,7 +136,7 @@ pub def collect_program_graph(
     directory = evidence.joinpath(program.name)
     make_directory(directory)?
     arguments = ["describe-unit", entry.0, "--unattended", "--profile", program.profile]
-    unit = toolchain_text(seed_home.joinpath("bin/oven"), arguments, seed_home, root)?
+    unit = toolchain_text(seed_home.joinpath(program_name("bin/oven")), arguments, seed_home, root)?
     # A seed from before unit records prints its JSON description; the seed's own compiler reads either form.
     mut description = directory.joinpath("unit.comic")
     if seed_era_description(unit):
@@ -258,18 +254,12 @@ pub def read_program_graph(text: str, root: str, entry: str) -> Result[ProgramGr
 
 def relative_paths(items: list[JsonValue], root: str) -> Result[list[str], str]:
     """Place absolute report paths below the checkout and preserve absolute paths outside it."""
-    mut prefix = root.clone()
-    if not prefix.endswith("/"):
-        prefix += "/"
     mut paths: list[str] = []
     for item in items:
         path = json_result(item.expect_str())?
-        if not RustPath.new(path).is_absolute():
+        if not is_absolute_path(path):
             return Err(f"the source-graph report names a path that is not absolute: `{path}`")
-        if path.startswith(prefix):
-            paths.append(path[len(prefix):])
-        else:
-            paths.append(path)
+        paths.append(relative_text(path, root))
     return Ok(paths)
 
 

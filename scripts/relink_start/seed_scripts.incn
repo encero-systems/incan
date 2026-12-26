@@ -1,5 +1,6 @@
 """Run release entry points on the same installed source selection as stock relink."""
 
+from host_programs import program_name
 from rust::std::env import args
 from rust::std::process import Command, exit
 from rust::std::time import Instant
@@ -74,6 +75,7 @@ pub const CHECK_ENTRIES: FrozenList[str] = [
     "scripts/check_tracked_links.incn",
     "scripts/line_version.incn",
     "scripts/check_seed_facets.incn",
+    "scripts/generate_executable_projection.incn",
 ]
 
 
@@ -105,7 +107,7 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     platform = installed_platform(home)?
     project = location.lane.joinpath("seed-script-source")
     prepare_seed_scripts(location.repo, project, platform)?
-    mut command = Command.new(home.joinpath("bin/incan").0)
+    mut command = Command.new(home.joinpath(program_name("bin/incan")).0)
     command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
     # Platform comes from the installation, so no seed commit selects the program's sources.
     command.env(SEED_SOURCE_OPTION, "")
@@ -121,7 +123,7 @@ def check_seed_built(location: RelinkLocation, entry: str) -> Result[i32, str]:
     """Check a program the release has the seed build from this checkout, with the seed's shipped standard Loaves."""
     home = location.helper_home.clone()
     stdlib = installed(home)?.joinpath("stdlib")
-    mut command = Command.new(home.joinpath("bin/incan").0)
+    mut command = Command.new(home.joinpath(program_name("bin/incan")).0)
     command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env("INCAN_STDLIB", stdlib.0)
     command.args(["check", location.repo.joinpath(entry).0])
     status = command.status().map_err((error) => f"cannot check {entry} with the seed toolchain: {error}")?

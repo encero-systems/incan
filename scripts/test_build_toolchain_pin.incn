@@ -1,7 +1,10 @@
 """The pin is read and printed only as canonical COMIC, whose host lines are exactly what the install action matches."""
 
-from build_toolchain_pin import PIN_FILE, PIN_TARGETS, BuildToolchainPin, pin_text, read_pin, target_field
+from build_toolchain_pin import (
+    PIN_FILE, PIN_TARGETS, SUPPORTED_PIN_TARGETS, BuildToolchainPin, pin_text, read_pin, target_field,
+)
 from std.tempfile import TemporaryDirectory
+from publish_build_toolchain import host_bundles
 from check_support import compile_pattern, io_result, make_directory, read, repository_from_working_directory, write
 from release_git import command_text
 from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_LINT_COMPONENT, RUST_RELEASE
@@ -70,6 +73,20 @@ def test_the_checked_in_pin_is_canonical_and_names_every_host() -> Result[None, 
         reference = pin.reference(target)?
         assert reference.endswith(f"-{target}@" + reference.split("@")[1]), reference
     assert pin_text(pin)? == text
+    mut references: dict[str, str] = {}
+    for target in PIN_TARGETS:
+        references[target] = pin.reference(target)?
+    windows_reference = pin.reference(PIN_TARGETS[0])?.replace("aarch64-apple-darwin", "x86_64-pc-windows-msvc")
+    references["x86_64-pc-windows-msvc"] = windows_reference
+    windows = BuildToolchainPin(version=pin.version, references=references)
+    decoded = read_pin(pin_text(windows)?)?
+    assert decoded.targets() == [target for target in SUPPORTED_PIN_TARGETS]
+    windows_operands: list[str] = [
+        "aarch64-apple-darwin", "mac.tar.zst", "mac-oven", "mac-lsp",
+        "x86_64-unknown-linux-gnu", "linux.tar.zst", "linux-oven", "linux-lsp",
+        "x86_64-pc-windows-msvc", "windows.tar.zst", "windows-oven", "windows-lsp",
+    ]
+    assert [bundle.target for bundle in host_bundles(windows_operands, decoded.targets())?] == decoded.targets()
     require_ci_rust_pin()?
     return Ok(None)
 
@@ -140,4 +157,26 @@ def test_a_stage_pin_round_trips_with_only_one_qualified_host() -> Result[None, 
     assert pin_text(decoded)? == text
     for target in PIN_TARGETS:
         assert decoded.reference(target)? == published.reference(target)?
+    return Ok(None)
+
+
+def test_publication_takes_one_bundle_per_pinned_host_by_target() -> Result[None, str]:
+    """Bundles come by target in any order and leave in the pin's order; a missing, extra or repeated host stops."""
+    mut operands: list[str] = []
+    for index in range(len(PIN_TARGETS) - 1, -1, -1):
+        target = PIN_TARGETS[index]
+        operands += [target, f"{target}.tar.zst", f"{target}-oven", f"{target}-lsp"]
+    bundles = host_bundles(operands, sample_pin().targets())?
+    assert host_bundles(operands[:-1], sample_pin().targets()).is_err()
+    assert [bundle.target for bundle in bundles] == [target for target in PIN_TARGETS]
+    assert [bundle.archive.0 for bundle in bundles] == [f"{target}.tar.zst" for target in PIN_TARGETS]
+    match host_bundles(operands[:4], sample_pin().targets()):
+        Ok(_) => return Err("a pin host without a bundle was admitted")
+        Err(message) => assert "the pin names every host" in message, message
+    match host_bundles(operands + operands[:4], sample_pin().targets()):
+        Ok(_) => return Err("a host given twice was admitted")
+        Err(message) => assert "is given twice" in message, message
+    match host_bundles(["riscv64gc-unknown-linux-gnu", "a", "b", "c"] + operands, sample_pin().targets()):
+        Ok(_) => return Err("a host the pin does not name was admitted")
+        Err(message) => assert "is not a host the pin names" in message, message
     return Ok(None)

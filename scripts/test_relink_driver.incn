@@ -1,5 +1,6 @@
 """A relink re-admits every home whose installation it rewrites, so relinking into one home works any number of times."""
 
+from host_programs import program_name
 from rust::incan_loaf_names import artifact_stem
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -194,8 +195,8 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     make_directory(toolchain)?
     for member in ["loaves", "native", "registry", "rust-abi", "sysroot"]:
         io_result(toolchain.joinpath(member).symlink_to(seed.joinpath(member)))?
-    oven = root.joinpath("oven")
-    _ = io_result(installed.joinpath("bin/incan").copy(oven, true, true))?
+    oven = root.joinpath(program_name("oven"))
+    _ = io_result(installed.joinpath(program_name("bin/incan")).copy(oven, true, true))?
     make_directory(toolchain.joinpath("bin"))?
     builder = root.joinpath("builder")
     executable(builder, handoff_builder())?
@@ -207,7 +208,7 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     _ = json_result(manifest.remove("compiler_records"))?
     # 2. Each probe checks the manifest and the driver selected by the ordinary build route.
     residents = ReleaseResidents(
-        oven=root.joinpath("oven"), home=relink.compiler_home(), bakery=root.joinpath("bakery").0,
+        oven=root.joinpath(program_name("oven")), home=relink.compiler_home(), bakery=root.joinpath("bakery").0,
     )
     native_driver = Path(manifest_path(seed, "driver")?)
     _ = io_result(temporary.persist())?
@@ -268,7 +269,8 @@ def require_switched_compiler_trees(installed: Path, compiler: Path, builder: Pa
     refresh_compiler_home(builder.0, installed, compiler)?
     make_directory(installed.joinpath("bin"))?
     write_manifest(next, "{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[]}")?
-    io_result(installed.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-proof/bin/incan")))?
+    target = Path(program_name("../toolchains/.generation-proof/bin/incan"))
+    io_result(installed.joinpath(program_name("bin/incan")).symlink_to(target))?
     io_result(legacy.remove_tree())?
 
     assert prepare_compiler_home(installed, compiler)?
@@ -428,10 +430,10 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
             .joinpath("toolchain.json")
             .write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}"),
     )?
-    built = temporary.path().joinpath("incan-rustc-driver")
+    built = temporary.path().joinpath(program_name("incan-rustc-driver"))
     io_result(built.write_bytes(b"driver"))?
     driver_digest = digest(built)?
-    linker = temporary.path().joinpath("separate-view/incan-link")
+    linker = temporary.path().joinpath(program_name("separate-view/incan-link"))
     make_directory(linker.parent())?
     io_result(linker.write_bytes(b"linker"))?
     reported = f"binary: {built.0}\nbinary: {linker.0}\n"
@@ -469,9 +471,9 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
         toolchain.joinpath("toolchain.json"),
         "{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]," + "\"compiler_records\":{\"root\":\"compiler-records\",\"digest\":\"cf96ccd9\"}}",
     )?
-    built = temporary.path().joinpath("incan-rustc-driver")
+    built = temporary.path().joinpath(program_name("incan-rustc-driver"))
     io_result(built.write_bytes(b"driver"))?
-    linker = built.parent().joinpath("incan-link")
+    linker = built.parent().joinpath(program_name("incan-link"))
     io_result(linker.write_bytes(b"linker"))?
     sysroot = fixture_sysroot(toolchain)?
     _ = install_driver(toolchain, built, linker, sysroot.0, FixtureRustRecords())?
@@ -589,7 +591,7 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
     actual = read(root.joinpath("requests"))?
     expected = "".join(list.repeat("helper:seed:seed\ndriver:candidate:candidate:candidate\n", 2))
     assert actual == expected, f"source generations observed by relink children:\n{actual}"
-    helper = lane.joinpath("out/native-builds/toolchain-native")
+    helper = lane.joinpath(program_name("out/native-builds/toolchain-native"))
     assert io_result(helper.read_bytes())? == b"seed", "the helper published other source bytes"
     return Ok(None)
 
@@ -812,7 +814,7 @@ def test_a_home_whose_compiler_reads_another_unit_record_takes_the_helper_from_b
     _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", "unit records"])?
     home = observed_home(root, true)?
     # The home's Oven names each candidate's Oven sources, as an installed Oven does.
-    executable(home.joinpath("bin/incan"), home_oven("unadmitted_rust"))?
+    executable(home.joinpath(program_name("bin/incan")), home_oven("unadmitted_rust"))?
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     manifest = toolchain.joinpath("toolchain.json")
     externs = "\"externs\":[{\"name\":\"incan_lang\",\"path\":\"native/lang/libincan_lang.rlib\"}]"
@@ -836,7 +838,7 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
     home = observed_home(root, false)?
     relink = observed_home_relink(root, home, home_oven("unadmitted_rust"))?
     write(relink.repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "working")?
-    before = digest(home.joinpath("bin/incan"))?
+    before = digest(home.joinpath(program_name("bin/incan")))?
     match run(relink):
         Ok(_) => assert false, "the fixture's home Oven builds no Oven"
         Err(reason) =>
@@ -846,7 +848,7 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
     assert observed == "source\nhelper:seed\ndriver:working\noven:working\n", observed
     driver = manifest_path(home.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
     assert driver.endswith("bin/incan-rustc-driver-a"), driver
-    assert digest(home.joinpath("bin/incan"))? == before, "a stopped relink replaced the Oven"
+    assert digest(home.joinpath(program_name("bin/incan")))? == before, "a stopped relink replaced the Oven"
     assert not home.joinpath(CANDIDATE_HOME).exists(), "a relink without this tree's Oven started a candidate"
     return Ok(None)
 
@@ -975,7 +977,7 @@ def observed_home_relink(root: Path, home: Path, oven: str) -> Result[Relink, st
     repo, seed = seeded_repository(root)?
     builder = root.joinpath("builder")
     executable(builder, oven)?
-    executable(home.joinpath("bin/incan"), oven)?
+    executable(home.joinpath(program_name("bin/incan")), oven)?
     mut relink = observed_relink(repo, root.joinpath("lane"), home, builder, seed)
     relink.install = true
     return Ok(relink)
@@ -1003,7 +1005,7 @@ def test_the_round_trip_runs_the_homes_oven_and_names_both_generations_when_refu
         log=lane.joinpath("evidence/driver.log"),
     )
     context = standard_context(relink)?
-    oven = home.joinpath("bin/incan")
+    oven = home.joinpath(program_name("bin/incan"))
     observed = root.joinpath("observed")
     # 1. An Oven of the compiler's generation runs the program.
     record = "#!/bin/sh\nprintf '%s %s %s\\n' \"${INCAN_STDLIB-unset}\" \"$INCAN_HOME\" \"$1\" > " + observed.0 + "\n"
@@ -1064,16 +1066,16 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
     make_directory(toolchain.joinpath("rust-abi"))?
     make_directory(toolchain.joinpath("bin"))?
-    earlier = toolchain.joinpath("bin/incan-rustc-driver-a")
-    earlier_linker = toolchain.joinpath("bin/incan-link-a")
+    earlier = toolchain.joinpath(program_name("bin/incan-rustc-driver-a"))
+    earlier_linker = toolchain.joinpath(program_name("bin/incan-link-a"))
     io_result(earlier.write_bytes(b"old driver"))?
     io_result(earlier_linker.write_bytes(b"old linker"))?
     manifest = toolchain.joinpath("toolchain.json")
     original = b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}"
     io_result(manifest.write_bytes(original))?
-    built = temporary.path().joinpath("incan-rustc-driver")
+    built = temporary.path().joinpath(program_name("incan-rustc-driver"))
     io_result(built.write_bytes(b"driver"))?
-    source_linker = built.parent().joinpath("incan-link")
+    source_linker = built.parent().joinpath(program_name("incan-link"))
     driver_digest = digest(built)?
     sysroot = fixture_sysroot(toolchain)?
 
@@ -1129,18 +1131,18 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     assert io_result(abi_conflict.read_bytes())? == b"wrong abi"
     io_result(source_linker.write_bytes(b"third linker"))?
     conflict_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
-    conflict = toolchain.joinpath(f"bin/incan-link-{conflict_suffix}")
+    conflict = toolchain.joinpath(program_name(f"bin/incan-link-{conflict_suffix}"))
     io_result(conflict.write_bytes(b"conflicting bytes"))?
     match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
         Ok(_) => assert false, "installed an immutable generation despite a conflicting development linker"
         Err(message) => assert "development linker generation conflicts" in message, message
     assert io_result(manifest.read_bytes())? == before
-    assert not toolchain.joinpath(f"bin/incan-rustc-driver-{conflict_suffix}").exists()
+    assert not toolchain.joinpath(program_name(f"bin/incan-rustc-driver-{conflict_suffix}")).exists()
     assert io_result(conflict.read_bytes())? == b"conflicting bytes"
     assert io_result(first.read_bytes())? == b"driver"
     assert io_result(second.read_bytes())? == b"driver"
-    first_linker = toolchain.joinpath(f"bin/incan-link-{first_suffix}")
-    second_linker = toolchain.joinpath(f"bin/incan-link-{second_suffix}")
+    first_linker = toolchain.joinpath(program_name(f"bin/incan-link-{first_suffix}"))
+    second_linker = toolchain.joinpath(program_name(f"bin/incan-link-{second_suffix}"))
     assert io_result(first_linker.read_bytes())? == b"first linker"
     assert io_result(second_linker.read_bytes())? == b"second linker"
     assert io_result(earlier.read_bytes())? == b"old driver"

@@ -1,5 +1,6 @@
 """Verify the relink bootstrap takes its native providers from the installed generation's sources on every form."""
 
+from host_programs import program_name
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
@@ -212,7 +213,8 @@ def fixture_location(root: Path) -> RelinkLocation:
     """A checkout and a home under one scratch directory, the home building its own bootstrap."""
     home = root.joinpath("home")
     return RelinkLocation(
-        repo=root.joinpath("repo"), home=home, lane=root.joinpath("lane"), builder=home.joinpath("bin/incan"),
+        repo=root.joinpath("repo"), home=home, lane=root.joinpath("lane"),
+        builder=home.joinpath(program_name("bin/incan")),
         helper_home=home,
     )
 
@@ -241,7 +243,7 @@ def installation(home: Path, oven_identity: str) -> Result[None, str]:
     mut recorded = ""
     if oven_identity != "":
         recorded = f', "oven_source_identity": {{"rule": "incan.project.sources/1", "digest": "{oven_identity}"}}'
-        oven = home.joinpath("bin/incan")
+        oven = home.joinpath(program_name("bin/incan"))
         answer = '{"digest":"%s","rule":"incan.project.sources/1"}'
         # Each question is counted in the home, so a test can say how many trees the search named.
         question = "echo named >> \"$INCAN_HOME/questions\"\n"

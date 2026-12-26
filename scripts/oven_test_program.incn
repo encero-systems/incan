@@ -71,13 +71,16 @@ from check_support import (
     compile_pattern, io_result, make_directory, repository_from_working_directory, write, write_stderr,
 )
 from repository_workspace import oven_copy_workspace
-from oven_test_ids import expected_on_this_host
+from oven_test_ids import expected_on_this_host, list_difference
 from oven_test_permissions import permission_test_options, tests_run_as_root
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
 from release_processes import (
     ReleaseMember,
     ReleaseTermination,
+    exit_disposition,
+    exit_description,
+    exit_terminal,
     live_invocation_children,
     merge_release_terminations,
     observe_release_processes,
@@ -85,6 +88,7 @@ from release_processes import (
 )
 
 from oven_test_queue import OvenTestQueue
+from release_paths import place_in
 
 const GIB: int = 1073741824
 # What one invocation reserves. Peaks measured one invocation at a time, as the summed RSS of its processes and the
@@ -436,7 +440,7 @@ pub def invocations(
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"
         planned_source.shared = residents
         planned.append(planned_source)
-    compiler = root.joinpath("loaves/compiler").0 + "/"
+    compiler = root.joinpath("loaves/compiler").0
     for source in loaf_tests(root.joinpath("loaves"))?:
         # Compiler Loaves link native support, which an installed bundle ships for the release profile only.
         loaf = source.parent().parent()
@@ -689,9 +693,10 @@ def invocation(
     )
 
 
+
 def reservation_of(source: Path, compiler: str) -> int:
     """A compiler Loaf's tests reserve lowering scale; any other Loaf's tests reserve project scale."""
-    if source.0.startswith(compiler):
+    if place_in(source.0, compiler).unwrap_or("") != "":
         return LOWERING_RESERVATION_BYTES
     return PROJECT_RESERVATION_BYTES
 
@@ -902,9 +907,12 @@ def poll_active_once(
                 succeeded = status.success()
                 if not succeeded:
                     report_invocation_failure(item, f"{invocation_name(item)} failed: {status}")
-                ended = match status.code():
-                    Some(code) => settle_invocation(oven, item, trace, false, "exited", Some(int(code)))
-                    None => settle_invocation(oven, item, trace, false, "signaled", None)
+                mut disposition = "signaled"
+                mut code: Option[int] = None
+                if let Some(exited) = status.code():
+                    code = Some(int(exited))
+                    disposition = exit_disposition(int(exited))
+                ended = settle_invocation(oven, item, trace, false, disposition, code)
                 errors += ended.errors
                 if succeeded and not ended.leaked and len(ended.errors) == 0:
                     errors += give_back_execution(item.execution)
@@ -1079,7 +1087,7 @@ def settle_invocation(
         Some(message) =>
             name = invocation_name(item)
             outcome = match exit_code:
-                Some(code) => f"exit status {code}"
+                Some(code) => exit_description(code)
                 None => disposition
             cleanup = f"{name} process cleanup failed after {outcome}; log: {item.log.0}"
             if disposition != "cancelled":
@@ -1095,7 +1103,7 @@ def settle_invocation(
             None => JsonValue.null()
         terminal = match exit_code:
             Some(0) => "passed"
-            Some(_) => "refused"
+            Some(value) => exit_terminal(value)
             None => disposition
         outcome = match leaked or len(errors) > 0:
             true => "drain-error"
@@ -1257,7 +1265,7 @@ def report(evidence: Path, summary: Summary, succeeded: bool) -> Result[str, str
     write_lines(passed, summary.passed_ids)?
     write_lines(expected, summary.expected_ids)?
     summary.totals().write(evidence.joinpath(OVEN_TEST_TOTALS))?
-    identical = unified_diff(expected, passed, evidence.joinpath("oven-test-diff.txt"))?
+    identical = unified_diff(expected, passed, evidence.joinpath("oven-test-diff.txt"), summary)?
     outcome = f"Oven tests: {summary.passed} PASS, {summary.failed} FAIL"
     if not succeeded or not identical or summary.failed != 0:
         return Err(f"{outcome}; test ids differ or an invocation failed")
@@ -1272,18 +1280,18 @@ def write_lines(path: Path, lines: list[str]) -> Result[None, str]:
     return write(path, text)
 
 
-def unified_diff(expected: Path, passed: Path, output: Path) -> Result[bool, str]:
-    """Write `diff -u` of the two lists to `output`, and report whether they are identical."""
-    written = File.create(output.0).map_err((error) => f"{output.0}: {error}")?
-    status = Command
-        .new("diff")
-        .arg("-u")
-        .arg(expected.0)
-        .arg(passed.0)
-        .stdout(written)
-        .status()
-        .map_err((error) => f"cannot run diff: {error}")?
-    return Ok(status.success())
+
+def unified_diff(expected: Path, passed: Path, output: Path, summary: Summary) -> Result[bool, str]:
+    """
+    Write the difference of the two sorted lists to `output`, headed by the files that hold them, and report whether
+    they are identical. Both lists are sorted, so one merge pass finds every difference without another program.
+    """
+    difference = list_difference(summary.expected_ids, summary.passed_ids)
+    if len(difference) == 0:
+        write(output, "")?
+        return Ok(true)
+    write_lines(output, [f"--- {expected.0}", f"+++ {passed.0}"] + difference)?
+    return Ok(false)
 
 
 pub def host_memory() -> int:

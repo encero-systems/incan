@@ -1,5 +1,6 @@
 """Select the seed permitted by the exact release commit's published and optional local stage pins."""
 
+from host_programs import program_name
 from std.fs import Path
 from std.json import JsonValue
 from build_toolchain_pin import PIN_FILE, BuildToolchainPin
@@ -113,7 +114,7 @@ def verify_stage_release(
     require_stage_field(verification, "source_sha", source, "stage installation source commit")?
     generation = home.joinpath(seed_toolchain_directory(home)?)
     require_installed_member(verification, "manifest_sha256", generation.joinpath("toolchain.json"))?
-    require_installed_member(verification, "launcher_sha256", home.joinpath("bin/incan"))?
+    require_installed_member(verification, "launcher_sha256", home.joinpath(program_name("bin/incan")))?
     require_installed_member(verification, "lsp_sha256", lsp)?
     return Ok(None)
 
@@ -144,7 +145,7 @@ def verify_typed_stage_release(
     require_equal(installation.source_sha, source, "stage installation source commit")?
     generation = home.joinpath(seed_toolchain_directory(home)?)
     require_digest(installation.manifest_sha256, generation.joinpath("toolchain.json"))?
-    require_digest(installation.launcher_sha256, home.joinpath("bin/incan"))?
+    require_digest(installation.launcher_sha256, home.joinpath(program_name("bin/incan")))?
     return require_digest(installation.lsp_sha256, lsp)
 
 
@@ -191,6 +192,6 @@ pub def stage_installation(home: Path, source: str) -> Result[ReceiptInstallatio
         home=home.name(),
         source_sha=source,
         manifest_sha256=digest(generation.joinpath("toolchain.json"))?,
-        launcher_sha256=digest(home.joinpath("bin/incan"))?,
-        lsp_sha256=digest(home.joinpath("bin/incan-lsp"))?,
+        launcher_sha256=digest(home.joinpath(program_name("bin/incan")))?,
+        lsp_sha256=digest(home.joinpath(program_name("bin/incan-lsp")))?,
     ))

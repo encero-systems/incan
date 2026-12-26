@@ -1,5 +1,6 @@
 """Shared release and installed-verification contracts, evidence models, and process execution."""
 
+from host_programs import program_name
 from rust::std::cell import RefCell
 from rust::std::fs import File, symlink_metadata
 from rust::std::io import ErrorKind
@@ -22,9 +23,10 @@ from check_support import compile_pattern, io_result, json_result, make_director
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, traced_result
 from release_census_fields import parse_baseline_keys, positive_or_zero, reference_census_jobs
 from release_processes import (
-    decimal, observe_release_processes, stop_child_process_tree,
+    decimal, exception_status, observe_release_processes, stop_child_process_tree,
 )
 from release_residents import ReleaseResidents
+from release_paths import is_absolute_path
 
 # The version of the toolchain this checkout builds, stamped from the line's home by `line_version.incn`. A relink's
 # bootstrap compiles these scripts against the installed toolchain's kernel Loaves, which lack `incan_loaf_names`'s
@@ -164,7 +166,7 @@ pub def described_executable(step: Step) -> Option[Path]:
     arguments = step.arguments
     if len(arguments) < 2 or arguments[0] != "build":
         return None
-    oven = Path(step.executable).parent().joinpath("oven")
+    oven = Path(step.executable).parent().joinpath(program_name("oven"))
     mut command = Command.new(step.executable)
     if oven.is_file():
         command = Command.new(oven.0)
@@ -187,7 +189,7 @@ pub def described_executable(step: Step) -> Option[Path]:
             # The path is the answer's last line; a traced builder may write its reasoning before it.
             lines = RustString.from_utf8_lossy(output.stdout).into_owned().strip().split("\n")
             answer = lines[len(lines) - 1].strip()
-            if not answer.startswith("/"):
+            if not is_absolute_path(answer):
                 return None
             return Some(Path(answer))
 
@@ -623,7 +625,7 @@ pub def step_residents(step: Step) -> Option[ReleaseResidents]:
         return None
     mut oven = step_variable(step, "OVEN_ENGINE_BINARY")
     if oven == "":
-        oven = Path(home).joinpath("bin/incan").0
+        oven = Path(home).joinpath(program_name("bin/incan")).0
     if not Path(oven).is_file() or not Path(home).is_dir():
         return None
     return Some(ReleaseResidents(oven=Path(oven), home=Path(home), bakery=step_variable(step, "INCAN_BAKERY")))
@@ -699,12 +701,16 @@ def stop_background(step: BackgroundStep, outcome: str) -> Result[None, str]:
 
 
 def child_outcome(status: ExitStatus) -> str:
-    """Distinguish success, a command refusal, and termination by signal."""
+    """Distinguish success, a command refusal, termination by signal, and a Windows program that crashed."""
     if status.success():
         return "passed"
-    if status.code().is_none():
-        return "signaled"
-    return "refused"
+    match status.code():
+        None => return "signaled"
+        Some(code) =>
+            if exception_status(int(code)).is_some():
+                return "crashed"
+            return "refused"
+
 
 
 pub def run_reserved_steps(

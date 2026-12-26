@@ -1,5 +1,6 @@
 """Verify the fixed-point-only release entry on small retained output trees."""
 
+from host_programs import program_name
 from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -93,10 +94,10 @@ def test_fixed_point_only_names_each_missing_or_differing_candidate_input() -> R
     make_directory(paths.toolchain)?
     assert "missing fixed-point input: " + driver.0 == candidate_refusal(paths, sha)
     write(driver, "driver")?
-    place(paths.lane.joinpath("out/native-builds/toolchain-native"), "helper")?
-    oven = paths.lane.joinpath("oven-bin/incan")
+    place(paths.lane.joinpath(program_name("out/native-builds/toolchain-native")), "helper")?
+    oven = paths.lane.joinpath(program_name("oven-bin/incan"))
     place(oven, "kept Oven")?
-    packed = paths.bundle.joinpath("incan")
+    packed = paths.bundle.joinpath(program_name("incan"))
     place(packed, "another Oven")?
     assert "missing fixed-point input: " + paths.bundle.joinpath("toolchain.tar.zst").0 == candidate_refusal(paths, sha)
     write(paths.bundle.joinpath("toolchain.tar.zst"), "archive")?
@@ -210,8 +211,8 @@ def fixture_run(paths: ReleasePaths, options: ReleaseOptions) -> Result[ReleaseR
         options=options,
         paths=paths,
         seed_home=paths.home,
-        seed_oven=paths.bundle.joinpath("incan"),
-        seed_lsp=paths.bundle.joinpath("incan-lsp"),
+        seed_oven=paths.bundle.joinpath(program_name("incan")),
+        seed_lsp=paths.bundle.joinpath(program_name("incan-lsp")),
         target=host_target()?,
         started=Instant.now(),
         trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,

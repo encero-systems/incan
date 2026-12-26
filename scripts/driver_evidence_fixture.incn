@@ -1,5 +1,6 @@
 """Exercise retained driver and dep-info evidence through the release reader."""
 
+from host_programs import program_name
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
@@ -16,7 +17,7 @@ from check_support import io_result, json_result, make_directory, read, write
 pub def assert_driver_evidence() -> Result[None, str]:
     """A qualified manifest carries the selected producer only when its records match both placed payloads."""
     temporary = io_result(TemporaryDirectory.try_new())?
-    compiler = temporary.path().joinpath("compiler/rustc")
+    compiler = temporary.path().joinpath(program_name("compiler/rustc"))
     sysroot = temporary.path().joinpath("sysroot")
     sdk = temporary.path().joinpath("sdk/SDKSettings.json")
     make_directory(compiler.parent())?
@@ -48,11 +49,11 @@ pub def assert_driver_evidence() -> Result[None, str]:
     write(unit.joinpath("libincan_driver.rlib.oven-unit"), json_result(publication.to_json())?)?
     view = target.joinpath("admitted-generation/bin")
     make_directory(view)?
-    executable = view.joinpath("incan-rustc-driver")
+    executable = view.joinpath(program_name("incan-rustc-driver"))
     scan = view.joinpath("incan-rustc-driver.d")
     io_result(executable.write_bytes(b"driver-a"))?
     io_result(scan.write_bytes(b"driver: src/main.rs\n"))?
-    companion = view.joinpath("incan-link")
+    companion = view.joinpath(program_name("incan-link"))
     companion_scan = view.joinpath("incan-link.d")
     io_result(companion.write_bytes(b"linker-a"))?
     io_result(companion_scan.write_bytes(b"linker: src/link_main.rs\n"))?
@@ -149,8 +150,8 @@ def assert_installed_driver_pair(
     write_json(report, document)?
     pair = read_driver_pair(report)?
     suffix = paired_driver_suffix(digest(driver)?, digest(linker)?)
-    driver_path = f"bin/incan-rustc-driver-{suffix}"
-    linker_path = f"bin/incan-link-{suffix}"
+    driver_path = program_name(f"bin/incan-rustc-driver-{suffix}")
+    linker_path = program_name(f"bin/incan-link-{suffix}")
     make_directory(installed.joinpath("bin"))?
     write_json(installed.joinpath("toolchain.json"), JsonValue.object({"driver": JsonValue.string(driver_path)}))?
     for source, relative in [(driver, driver_path), (linker, linker_path)]:

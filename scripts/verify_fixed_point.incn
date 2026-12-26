@@ -1,5 +1,6 @@
 """Build three DD-0010 release generations and require generations two and three to be byte-identical."""
 
+from host_programs import program_name
 from rust::incan_loaf_names import artifact_stem
 from rust::std::time import Instant
 from std.fs import Path
@@ -105,8 +106,8 @@ def named_artifacts(context: NativeContext, driver: Path) -> Result[list[Artifac
         Artifact(name="driver", path=driver),
         Artifact(name="runtime", path=runtime),
         Artifact(name="standard-floor", path=primitives.joinpath("libincan_stdlib_primitives.rlib")),
-        Artifact(name=BUILDER_COMPONENT, path=context.lane.joinpath("oven-bin/incan")),
-        Artifact(name="runner", path=context.lane.joinpath("contracts-bin/contracts")),
+        Artifact(name=BUILDER_COMPONENT, path=context.lane.joinpath(program_name("oven-bin/incan"))),
+        Artifact(name="runner", path=context.lane.joinpath(program_name("contracts-bin/contracts"))),
     ])
 
 
@@ -131,8 +132,11 @@ pub def snapshot_generation(
         predecessor = match for_successor and artifact.name == BUILDER_COMPONENT:
             true => None
             false => previous.get(artifact.name)
+        member = match artifact.name == BUILDER_COMPONENT:
+            true => program_name(artifact.name)
+            false => artifact.name
         snapshots[artifact.name] = retain_artifact(
-            artifact.path, scratch.path().joinpath(artifact.name), directory.joinpath(artifact.name), predecessor,
+            artifact.path, scratch.path().joinpath(member), directory.joinpath(member), predecessor,
         )?
     return Ok(snapshots)
 
@@ -140,13 +144,12 @@ pub def snapshot_generation(
 def retain_artifact(
     source: Path, staged: Path, retained: Path, previous: Option[RetainedArtifact],
 ) -> Result[RetainedArtifact, str]:
-    """Publish a relative reference to equal evidence or an independent snapshot of newly observed bytes."""
+    """Share immutable equal evidence by hard link, or publish an independent snapshot of newly observed bytes."""
     mut requested_digest = ""
     if let Some(predecessor) = previous:
         requested_digest = digest(source)?
         if requested_digest == predecessor.sha256:
-            target = Path(f"../{predecessor.path.parent().name()}/{predecessor.path.name()}")
-            io_result(staged.symlink_to(target))?
+            io_result(staged.hardlink_to(predecessor.path))?
             _ = io_result(staged.replace(retained))?
             return Ok(RetainedArtifact(path=retained, sha256=requested_digest))
     _ = io_result(source.copy(staged, true, true))?
@@ -185,7 +188,7 @@ def build_generation(context: NativeContext, evidence: Path, builder: Path, gene
     built = finish_traced_result(context.trace, span, result)?
     append_timing(context.timings, f"{generation}-driver", driver_started.elapsed().as_secs_f64())?
     verify_driver_binary(built.executable)?
-    helper = context.lane.joinpath("out/native-builds/toolchain-native")
+    helper = context.lane.joinpath(program_name("out/native-builds/toolchain-native"))
     successor = NativeContext(
         repo=context.repo,
         lane=context.lane,

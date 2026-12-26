@@ -60,7 +60,7 @@ pub(super) const DEFAULTS: u64 = field(b"values");
 // The module fields the directory reads itself; the declaration lists are items.
 const MODULE_ID: u64 = 0xbf1dfac8e8f0;
 pub(super) const DECORATED_BINDINGS: u64 = 0x68a753a71d25;
-pub(super) const APPLICATIONS: u64 = 0xec8cb90e5996;
+pub(super) const APPLICATIONS: u64 = 0xdb84b9cb4eda;
 const STATICS: u64 = 0x9695e49e53d4;
 pub(super) const BODIES: u64 = 0x29a71163aa38;
 

@@ -1,5 +1,6 @@
 """Verify memory-budget process custody, options and report contracts."""
 
+from host_programs import program_name
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from std.environ import get_or
@@ -38,11 +39,11 @@ def sampler_fixture(scratch: Path) -> Result[ReleaseResidents, str]:
     """Give each process test its own writable home and Bakery with the installed compiler."""
     installed = Path(get_or("INCAN_HOME", ""))
     home = scratch.joinpath("home")
-    oven = home.joinpath("bin/incan")
+    oven = home.joinpath(program_name("bin/incan"))
     bakery = home.joinpath("bakery")
     make_directory(oven.parent())?
     io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
-    _ = io_result(installed.joinpath("bin/incan").copy(oven, true, true))?
+    _ = io_result(installed.joinpath(program_name("bin/incan")).copy(oven, true, true))?
     return Ok(ReleaseResidents(oven=oven, home=home, bakery=bakery.0))
 
 

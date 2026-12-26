@@ -1,5 +1,6 @@
 """Record the candidate selected for fixed point and admit its retained inputs after a release refusal."""
 
+from host_programs import program_name
 from std.fs import Path
 from check_support import read, required_text
 from release_git import command_text
@@ -89,7 +90,7 @@ pub def retained_fixed_point_candidate(paths: ReleasePaths, sha: str) -> Result[
 
     require_kept_inputs(paths, selected)?
     oven_sha = digest(paths.bundle.joinpath("incan"))?
-    lane_oven = paths.lane.joinpath("oven-bin/incan")
+    lane_oven = paths.lane.joinpath(program_name("oven-bin/incan"))
     if digest(lane_oven)? != oven_sha:
         return Err(f"{lane_oven.0} SHA-256 differs from bundle/incan")
     require_packed_refusal(paths, selected, oven_sha)?
@@ -113,7 +114,7 @@ def require_kept_inputs(paths: ReleasePaths, selected: FixedPointCandidate) -> R
     for path in [
         selected.driver,
         paths.lane.joinpath("out/native-builds/toolchain-native"),
-        paths.lane.joinpath("oven-bin/incan"),
+        paths.lane.joinpath(program_name("oven-bin/incan")),
         paths.bundle.joinpath("incan"),
         paths.bundle.joinpath("toolchain.tar.zst"),
     ]:

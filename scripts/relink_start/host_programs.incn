@@ -1,0 +1,15 @@
+"""Checked copy of `scripts/host_programs.incn` for the seed launcher.
+
+`scripts/check_launcher_copies.incn` keeps the text after the imports equal to its original.
+"""
+
+from rust::std::env::consts import EXE_SUFFIX
+
+
+pub def program_name(stem: str) -> str:
+    """The host filename of a declared unsuffixed program stem, including any relative parent path.
+
+    This names programs built or installed for the running host. Cross-target bundle members use the Platform's
+    TargetNames instead. The native constant supplies the host convention; scripts carry no host selection.
+    """
+    return stem + EXE_SUFFIX

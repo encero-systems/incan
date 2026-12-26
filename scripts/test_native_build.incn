@@ -1,5 +1,6 @@
 """Verify scheduling and launcher selection for the native tools a release ships."""
 
+from host_programs import program_name
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::os::unix::process import CommandExt
@@ -428,7 +429,7 @@ def test_a_program_build_s_executable_is_where_its_builder_says() -> Result[None
     directory = io_result(TemporaryDirectory.try_new())?
     root = directory.path()
     make_directory(root.joinpath("bin"))?
-    oven = root.joinpath("bin/oven")
+    oven = root.joinpath(program_name("bin/oven"))
     write(
         oven,
         "#!/bin/sh\n[ \"$1\" = describe-unit ] && [ \"$3\" = --executable ] && [ \"$4\" = --profile ] || exit 2\n"
@@ -438,24 +439,26 @@ def test_a_program_build_s_executable_is_where_its_builder_says() -> Result[None
     assert status.success()
     physical = io_result(root.resolve())?
     build = Step(
-        name="driver-helper-build", executable=root.joinpath("bin/incan").0,
+        name="driver-helper-build", executable=root.joinpath(program_name("bin/incan")).0,
         arguments=["build", "src/toolchain_native.incn", "--profile", "release"],
         environment={"HELPER_NAME": "toolchain-native"}, remove_environment=[], directory=Some(physical),
         log=root.joinpath("helper-build.log"), timeout_seconds=30,
     )
     # 1. The builder's answer.
     match described_executable(build):
-        Some(executable) => assert executable.0 == physical.joinpath("target/incan/release/bin/toolchain-native").0
+        Some(executable) =>
+            expected = physical.joinpath(program_name("target/incan/release/bin/toolchain-native"))
+            assert executable.0 == expected.0
         None => return Err("the builder's answer was not read")
     # 2. No answer, and no program build.
     unprofiled = Step(
-        name="driver-helper-build", executable=root.joinpath("bin/incan").0,
+        name="driver-helper-build", executable=root.joinpath(program_name("bin/incan")).0,
         arguments=["build", "src/toolchain_native.incn"], environment={}, remove_environment=[],
         directory=Some(physical), log=root.joinpath("helper-build.log"), timeout_seconds=30,
     )
     assert described_executable(unprofiled).is_none()
     tested = Step(
-        name="driver-helper-test", executable=root.joinpath("bin/incan").0,
+        name="driver-helper-test", executable=root.joinpath(program_name("bin/incan")).0,
         arguments=["test", "src/toolchain_native.incn", "--profile", "release"], environment={},
         remove_environment=[], directory=Some(physical), log=root.joinpath("helper-test.log"), timeout_seconds=30,
     )
@@ -482,7 +485,7 @@ def test_a_timed_out_step_ends_the_engine_work_it_left_in_its_bakery() -> Result
     make_directory(home.joinpath("bin"))?
     make_directory(store)?
     # The home's Oven answers the ordinary owner stop; the engine below stands in for the Bakery's.
-    oven = home.joinpath("bin/incan")
+    oven = home.joinpath(program_name("bin/incan"))
     write(oven, "#!/bin/sh\nexit 0\n")?
     set_permissions(oven.0, Permissions.from_mode(493)).map_err((error) => f"{oven.0}: {error}")?
     engine = root.joinpath("engine")
@@ -515,7 +518,11 @@ def deadline_step(name: str, root: Path, home: Path, store: Path, timeout_second
     """A build step in the fixture home and Bakery that outlives its deadline."""
     return Step(
         name=name, executable="/bin/sleep", arguments=["30"],
-        environment={"INCAN_HOME": home.0, "INCAN_BAKERY": store.0, "OVEN_ENGINE_BINARY": home.joinpath("bin/incan").0},
+        environment={
+            "INCAN_HOME": home.0,
+            "INCAN_BAKERY": store.0,
+            "OVEN_ENGINE_BINARY": home.joinpath(program_name("bin/incan")).0,
+        },
         remove_environment=[], directory=None, log=root.joinpath(f"{name}.log"), timeout_seconds=timeout_seconds,
     )
 

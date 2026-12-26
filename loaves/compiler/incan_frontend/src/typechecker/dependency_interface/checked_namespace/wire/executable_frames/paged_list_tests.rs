@@ -190,7 +190,7 @@ fn counted(items: RosterItems, demands: Arc<AtomicUsize>) -> RosterItems {
 /// namespace that read back whole and by one declaration.
 #[test]
 fn a_module_past_one_stored_write_stores_and_reads_back() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 24);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
     let mut module = repeated(PAST_ONE_WRITE, 1)?;
     // Each function gets its own canonical identity, so the roster's body lookup holds one key per function.
     for body in &mut module.bodies {

@@ -1,5 +1,6 @@
 """Verify the Oven test step's options, invocation order, admission, log joining, id parsing and summary."""
 
+from host_programs import program_name
 from rust::std::env import current_exe
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -17,6 +18,7 @@ from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
 from release_residents import ReleaseResidents
 from release_trace import ReleaseTrace
+from oven_test_ids import list_difference
 from oven_test_program import (
     CUSTODY_INTERVAL_MS,
     HEADROOM_BYTES,
@@ -449,7 +451,11 @@ def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> R
     write(root, "outside/kept", "outside the step")?
     outside = root.joinpath("outside")
     io_result(directory.joinpath("outside").symlink_to(outside))?
-    for path in [runtime.joinpath("sysroot/bin/rustc"), runtime.joinpath("sysroot/bin"), runtime.joinpath("sysroot")]:
+    for path in [
+        runtime.joinpath(program_name("sysroot/bin/rustc")),
+        runtime.joinpath("sysroot/bin"),
+        runtime.joinpath("sysroot"),
+    ]:
         io_result(path.chmod(true))?
     io_result(runtime.chmod(true))?
     io_result(outside.chmod(true))?
@@ -987,8 +993,9 @@ def test_the_home_goes_back_to_its_owner_whenever_no_gate_runs() -> Result[None,
     make_directory(home)?
     record = home.joinpath("record").0
     write(root, "oven", "#!/bin/sh\necho \"$1 $2\" >> \"$INCAN_HOME/record\"\n")?
-    assert Command.new("/bin/chmod").args(["+x", root.joinpath("oven").0]).status().map_err((e) => str(e))?.success()
-    residents = ReleaseResidents(oven=root.joinpath("oven"), home=home, compilers_only=true)
+    mode = Command.new("/bin/chmod").args(["+x", root.joinpath(program_name("oven")).0]).status()
+    assert mode.map_err((error) => str(error))?.success()
+    residents = ReleaseResidents(oven=root.joinpath(program_name("oven")), home=home, compilers_only=true)
     mut gates: list[Invocation] = []
     for position in range(3):
         gates.append(
@@ -1199,6 +1206,19 @@ def fixture(root: Path) -> Result[None, str]:
     write(root, "loaves/compiler/internal_models/tests/canonical_record_controls.incn", "")?
     write(root, "loaves/compiler/internal_models/tests/test_record_scope.incn", "")?
     write(root, "loaves/compiler/lowering/tests/test_three.incn", "")?
+    return Ok(None)
+
+
+def test_the_id_difference_names_each_missing_and_each_unexpected_id() -> Result[None, str]:
+    """Both sorted lists are merged once: a missing id is `-id`, an unexpected one `+id`, in byte order."""
+    assert list_difference(["a::one", "b::two"], ["a::one", "b::two"]) == []
+    assert list_difference(["a::one", "b::two", "c::three"], ["b::two", "d::four"]) == [
+        "-a::one",
+        "-c::three",
+        "+d::four",
+    ]
+    assert list_difference([], ["a::one"]) == ["+a::one"]
+    assert list_difference(["a::one"], []) == ["-a::one"]
     return Ok(None)
 
 
