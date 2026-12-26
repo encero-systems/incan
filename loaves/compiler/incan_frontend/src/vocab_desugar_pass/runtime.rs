@@ -960,6 +960,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
+        // The compiler's process holds a variable of its own, so an empty dump is the worker's empty start.
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "precondition: the probe needs a variable of its own to withhold"
+        );
         let root = tempfile::tempdir()?;
         let executable = root.path().join("worker");
         let dump = root.path().join("environment");
@@ -987,10 +992,6 @@ mod tests {
             .filter(|name| !shell_own.contains(&name.as_str()))
             .collect();
         assert!(reached.is_empty(), "the worker received {reached:?}");
-        assert!(
-            std::env::var_os("PATH").is_some(),
-            "the probe needs a variable of its own to withhold"
-        );
         Ok(())
     }
 }

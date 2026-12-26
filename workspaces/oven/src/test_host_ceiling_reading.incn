@@ -1,0 +1,20 @@
+"""A host ceiling is read once per run, and that reading is what every launch of the run uses."""
+
+from files import write
+from program_authority import host_ceiling
+from scratch import scratch_directory
+
+
+pub def test_a_host_ceiling_changed_during_a_run_changes_nothing_in_it() -> Result[None, str]:
+    """The second reading of a ceiling file returns the first one's folder and grants, though the file has changed."""
+    directory = scratch_directory()?
+    root = directory.path().resolve().map_err((error) => error.message())?
+    file = root.joinpath("ceiling.txt")
+    write(file, "host.env.read:key=FIRST\n")?
+    first = host_ceiling(file.0)?
+    write(file, "host.env.read:key=SECOND\nhost.random\n")?
+    second = host_ceiling(file.0)?
+    assert first.0 == root.0
+    assert first.1 == ["host.env.read:key=FIRST"]
+    assert second.0 == first.0 and second.1 == first.1, "a changed ceiling file changed the run's ceiling"
+    return Ok(None)

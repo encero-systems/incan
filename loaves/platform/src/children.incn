@@ -18,6 +18,7 @@ from rust::incan_platform_clock import (
     contained_program,
     kill_process_group,
     open_job_pool,
+    refuse_writable_executable_grants,
     retain_child as native_retain,
     spawn_unmasked as native_spawn,
 )
@@ -306,6 +307,14 @@ pub def start_contained_program(
     """Start the selected program with its projected physical grant and caller-owned streams."""
     rights = ProgramContainment(read=read, write=write, execute=execute, environment=environment)
     return contained_program(command, program, rights, stdin, stdout, stderr)
+
+
+pub def check_program_grants(write: list[str], execute: list[str]) -> Result[None, Error]:
+    """
+    Refuse a contained program's grants when a spawn grant names an executable inside one of its write grants, by
+    the rule `start_contained_program` applies at each launch, so a launcher can refuse them once before its first.
+    """
+    return refuse_writable_executable_grants(write, execute)
 
 
 pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:

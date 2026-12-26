@@ -1,0 +1,91 @@
+"""A test run decides from its selected policy what a launch gets and what it refuses before the first launch."""
+
+from rust::std::process import Command
+from std.fs import Path
+from files import make_directory, write
+from incan_units import ProgramLaunch
+from program_authority import ProgramPolicy, rust_harness_catalog
+from scratch import scratch_directory
+from testing import TestCase
+
+
+pub def test_a_writable_granted_executable_is_refused_before_the_first_launch() -> Result[None, str]:
+    """
+    A contained test launch whose spawn grant names an executable inside its write grant is refused by the run's
+    check before any launch, naming both grants, as the launch itself would refuse it.
+    """
+    directory = scratch_directory()?
+    root = directory.path().resolve().map_err((error) => error.message())?
+    writable = root.joinpath("writable")
+    make_directory(writable)?
+    tool = writable.joinpath("tool")
+    write(tool, "tool")?
+    grants = [f"host.fs.write:path={writable.0}", f"host.process.spawn:executable={tool.0}"]
+    mut launch = ProgramLaunch.rust_harness("/bin/sh", "/bin/sh", None)
+    policy = ProgramPolicy(mode="governed", sources=[(root.0, grants)])
+    launch.select_authority(policy, Some(rust_harness_catalog("debug")?))?
+    assert launch.contained(), "precondition: the governed selection is not contained"
+    refusal = match launch.check_test_provision():
+        Ok(_) => return Err("a writable granted executable was admitted before the first launch")
+        Err(message) => message
+    assert f"host.process.spawn for {tool.0}" in refusal, refusal
+    assert f"host.fs.write for {writable.0}" in refusal, refusal
+    return Ok(None)
+
+
+pub def test_only_a_contained_test_launch_gets_a_private_directory() -> Result[None, str]:
+    """
+    A test whose selected policy does not contain its launch starts with no private temporary directory beside its
+    output files: it uses the host's temporary folder like any process.
+    """
+    directory = scratch_directory()?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    mut launch = ProgramLaunch.rust_harness("/bin/sh", "/bin/sh", None)
+    cwd = Path.cwd().map_err((error) => error.message())?
+    policy = ProgramPolicy(mode="observe", sources=[(cwd.0, ["host.env.read:key=PATH"])])
+    launch.select_authority(policy, Some(rust_harness_catalog("debug")?))?
+    assert not launch.contained(), "precondition: an observe selection without a ceiling is contained"
+    test_case = TestCase(
+        file="probe", label="probe", name="probe", native="probe", binary="/bin/sh", selected=Some(launch),
+    )
+    mut command = Command.new("/bin/sh")
+    command.arg("-c").arg("exit 0")
+    mut child = test_case.start(command, scratch.joinpath("0.out"), scratch.joinpath("0.err"))?
+    status = child.wait().map_err((error) => str(error))?
+    assert status.success(), "the uncontained test did not run"
+    assert not scratch.joinpath("0.tmp").exists(), "an uncontained test launch was given a private directory"
+    return Ok(None)
+
+
+pub def test_only_a_contained_file_group_keeps_its_stop_marker_in_a_private_directory() -> Result[None, str]:
+    """
+    A file group whose lead test launches contained gets a private temporary directory and finds its stop marker in
+    it; a group whose lead test does not gets no private directory, and its marker lies beside its output files.
+    """
+    directory = scratch_directory()?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    cwd = Path.cwd().map_err((error) => error.message())?
+    catalog = rust_harness_catalog("debug")?
+    grants = [(cwd.0, ["host.env.read:key=PATH"])]
+    mut open = ProgramLaunch.rust_harness("/bin/sh", "/bin/sh", None)
+    open.select_authority(ProgramPolicy(mode="observe", sources=grants.clone()), Some(catalog.clone()))?
+    assert not open.contained(), "precondition: an observe selection without a ceiling is contained"
+    mut governed = ProgramLaunch.rust_harness("/bin/sh", "/bin/sh", None)
+    governed.select_authority(ProgramPolicy(mode="governed", sources=grants), Some(catalog))?
+    assert governed.contained(), "precondition: the governed selection is not contained"
+    uncontained = TestCase(
+        file="probe", label="probe", name="probe", native="probe", binary="/bin/sh", selected=Some(open),
+    )
+    marker, private = uncontained.group_stop(scratch, 0)?
+    assert marker.0 == scratch.joinpath("0.stop").0, f"an uncontained group's stop marker is at {marker.0}"
+    assert private is None, "an uncontained file group was given a private directory"
+    assert not scratch.joinpath("0.tmp").exists(), "an uncontained file group's private directory was made"
+    contained = TestCase(
+        file="probe", label="probe", name="probe", native="probe", binary="/bin/sh", selected=Some(governed),
+    )
+    held, kept = contained.group_stop(scratch, 1)?
+    made = scratch.joinpath("1.tmp")
+    assert held.0 == made.joinpath("stop").0, f"a contained group's stop marker is at {held.0}"
+    assert kept is not None, "a contained file group was given no private directory"
+    assert made.is_dir(), "a contained file group's private directory was not made"
+    return Ok(None)

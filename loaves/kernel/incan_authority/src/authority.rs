@@ -16,9 +16,12 @@ mod policy;
 
 use std::collections::BTreeSet;
 
+use incan_lang::lang::stdlib::HostCapability;
+
 pub use grants::{AuthorityGrantSet, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant};
 pub use invocation::{
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority,
+    LAUNCHER_RESERVED_ENVIRONMENT, PRIVATE_DIRECTORY_VARIABLE, TEST_CASES_CHANNEL, launcher_reserved,
 };
 pub use launch::{LaunchAuthority, prepare_launch_authority};
 pub use policy::{
@@ -181,6 +184,29 @@ impl StaticAuthority {
             run: self,
             restrictions,
         }
+    }
+
+    /// Whether this policy and the task's `restrictions` admit `request`. It decides as [`Self::authorize`] does but
+    /// builds and records nothing, so a standard library boundary can ask on a program's behalf, as when it selects
+    /// what a child process may receive, without the question becoming one of the program's decisions.
+    pub fn permits(&self, request: &AuthorityRequest, restrictions: &AuthorityRestrictions) -> bool {
+        let within_grants = self.granted.allows(request);
+        if self.mode == AuthorityMode::Permissive {
+            return self
+                .limit_refusal(request, restrictions, self.ceiling.is_none() || within_grants)
+                .is_none();
+        }
+        self.limit_refusal(request, restrictions, within_grants).is_none()
+            && (self.mode != AuthorityMode::Governed || within_grants)
+    }
+
+    /// The identity of a bundled host capability as this policy's grants or ceiling name it, if either does.
+    pub fn host_identity(&self, capability: HostCapability) -> Option<&CanonicalSymbolId> {
+        let ceiling = self.ceiling.iter().flat_map(AuthorityGrantSet::identities);
+        self.granted
+            .identities()
+            .chain(ceiling)
+            .find(|identity| host_capability(identity) == Some(capability))
     }
 
     /// Check the current task's limits and run policy without constructing a fact in permissive mode.

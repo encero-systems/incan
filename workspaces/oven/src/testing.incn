@@ -9,7 +9,7 @@ from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::mem import take
 from rust::std::ops import Deref, DerefMut
-from rust::std::process import Child, Command, Stdio, id as process_id
+from rust::std::process import Child, Command, Stdio
 from rust::std::io import BufRead, BufReader, Write, stderr, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
@@ -27,6 +27,8 @@ from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_
 from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
 from exit_status import signal_text
 from program_authority import ProgramPolicy, rust_harness_catalog
+from runner_scratch import private_directory, runner_scratch_directory
+from rust::incan_authority::authority import TEST_CASES_CHANNEL
 from intake import read_project, source_root_of
 from json_fields import array, text_field
 from observation import trace_launch
@@ -224,6 +226,23 @@ pub model TestCase:
             return self.timeout_ms
         return runner.timeout_ms
 
+    pub def contained(self) -> bool:
+        """Whether this test's executable launches contained, so it gets a private temporary directory."""
+        return match self.selected:
+            Some(launch) => launch.contained()
+            None => false
+
+    pub def group_stop(self, scratch: Path, position: int) -> Result[tuple[Path, Option[Path]], str]:
+        """
+        Where the file group this test leads finds its stop marker, and the private temporary directory made for it.
+        A contained group's harness may write only in its private directory, so its marker is there; any other
+        group's marker lies beside its output files in the run's scratch, and it gets no private directory.
+        """
+        if self.contained():
+            made = private_directory(scratch, f"{position}.tmp")?
+            return Ok((made.joinpath("stop"), Some(made)))
+        return Ok((scratch.joinpath(f"{position}.stop"), None))
+
     pub def launch(self, position: int, scratch: Path) -> Result[Running, str]:
         """Start one exact native test with its streams in files of its own, so no pipe can fill and stall it."""
         output = scratch.joinpath(f"{position}.out")
@@ -299,21 +318,31 @@ pub model TestCase:
         return test_command(self.executable(), self.binary, self.rustc)
 
     pub def start(
-        self, mut command: BorrowedMut[Command], output: Path, errors: Path, cases: Option[str] = None,
+        self,
+        mut command: BorrowedMut[Command],
+        output: Path,
+        errors: Path,
+        cases: Option[str] = None,
+        private: Option[Path] = None,
     ) -> Result[Child, str]:
         """
-        Use the selected executable's launch request while retaining the runner's output files. A contained test gets
-        a private temporary directory beside them, which the runner's scratch removes with them.
+        Use the selected executable's launch request while retaining the runner's output files in the run's physical
+        scratch. Only a contained test gets a private temporary directory beside them, `private` when the caller has
+        made it, otherwise made here, which the runner's scratch removes with them.
         """
         printed = Stdio.from(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
         complained = Stdio.from(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
         if let Some(selected) = self.selected:
-            temporary = output.parent().joinpath(output.stem() + ".tmp")
-            temporary.mkdir(true, true).map_err((error) => f"{temporary.0}: cannot {error.message()}")?
-            private = temporary.resolve().map_err((error) => f"{temporary.0}: cannot {error.message()}")?
-            return selected.start(command, Stdio.null(), printed, complained, cases, Some(private.0))
+            mut temporary: Option[tuple[str, str]] = None
+            if selected.contained():
+                scratch = output.parent()
+                directory = match private:
+                    Some(made) => made
+                    None => private_directory(scratch, output.stem() + ".tmp")?
+                temporary = Some((directory.0, scratch.0))
+            return selected.start(command, Stdio.null(), printed, complained, cases, temporary)
         if let Some(group) = cases:
-            command.env("INCAN_TEST_CASES", group)
+            command.env(str(TEST_CASES_CHANNEL), group)
         command.stdin(Stdio.null()).stdout(printed).stderr(complained)
         return spawn_unmasked(command).map_err((error) => f"cannot run {self.binary}: {error}")
 
@@ -412,6 +441,7 @@ pub def selected_cases(
     """Read the report that belongs to the exact executable owned by every returned test case."""
     mut launch = ProgramLaunch.from_compilation(made, binary)?
     launch.select_authority(policy)?
+    launch.check_test_provision()?
     mut report = test_report(made.launch)
     if let Some(fact) = made.fact:
         name = test_report(Path(binary.name())).0
@@ -506,6 +536,7 @@ pub def selected_rust_cases(
     mut selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
     if policy.requested():
         selected.select_authority(policy, Some(rust_harness_catalog(profile)?))?
+        selected.check_test_provision()?
     return listed_rust_cases(Path(built.view), project, selected, rustc)
 
 
@@ -705,7 +736,7 @@ def execute(selected: list[TestCase], runner: RunnerOptions, mut owners: Dict[st
     selection order as soon as every earlier one has settled. `--exitfirst` starts no test after a failure. A
     runner-owned executable is retired once its last test has settled, or here when the run stops before that.
     """
-    scratch = scratch_directory()?
+    scratch = runner_scratch_directory()?
     mut active: list[Running] = []
     outcomes = execute_jobs(selected, runner, scratch, active, owners)
     for item in active:
@@ -927,13 +958,6 @@ def report_session(
     return Ok(None)
 
 
-def scratch_directory() -> Result[Path, str]:
-    """A directory of this process's own for its tests' output files."""
-    directory = Path(str(temp_dir().display())).joinpath(f"incan-test-{process_id()}")
-    directory.mkdir(true, true).map_err((error) => f"test output directory: cannot {error.message()}")?
-    return Ok(directory)
-
-
 def ran_one_test(printed: bytes) -> bool:
     """
     Whether the native harness ran exactly one test. Its report begins with this header before any test prints, so
@@ -985,9 +1009,7 @@ def launch_group(
     lead = selected[members[0]]
     output = scratch.joinpath(f"{members[0]}.out")
     errors = scratch.joinpath(f"{members[0]}.err")
-    temporary = output.parent().joinpath(output.stem() + ".tmp")
-    io_result(temporary.mkdir(true, true))?
-    marker = io_result(temporary.resolve())?.joinpath("stop")
+    marker, private = lead.group_stop(scratch, members[0])?
     mut positions: Dict[str, int] = {}
     mut has_deadline = false
     mut rules = [",".join([selected[member].member for member in members]) + ",", marker.0]
@@ -1007,7 +1029,7 @@ def launch_group(
     if lead.project != "":
         command.current_dir(lead.project)
     trace_launch(lead.binary)
-    mut child = lead.start(command, output, errors, Some("\n".join(rules)))?
+    mut child = lead.start(command, output, errors, Some("\n".join(rules)), private)?
     reader = match File.open(output.0):
         Ok(file) => file
         Err(error) =>

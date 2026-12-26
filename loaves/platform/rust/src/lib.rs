@@ -33,7 +33,7 @@ pub use windows_pipes::{CancellablePipe, PipeCancellation};
 
 pub use compiler_containment::{
     CompilerPipe, ProgramContainment, contained_compiler, contained_compiler_with_jobs, contained_program,
-    open_job_pool,
+    open_job_pool, refuse_writable_executable_grants,
 };
 
 mod compiler_containment;

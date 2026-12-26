@@ -65,6 +65,10 @@ pub def test_a_unit_with_its_own_rust_extraction_reads_every_member_of_its_fact_
     """
     A governed compiler opens the extraction's marker, then its receipt and records beside it, and nothing else in
     that folder: a grant of the folder, or of any folder above it, would let it read a file it was not handed.
+
+    Coverage of the grant's exactness: the grant was already exact when this test was written, so it guards against a
+    later widening rather than proving a fix. The extraction lies in its own folder of the Bakery's flat library
+    folders, beside every Loaf folder and never inside one, so no whole-folder grant of a Loaf holds it.
     """
     scratch = scratch_directory()?
     project = io_result(scratch.path().resolve())?

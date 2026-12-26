@@ -1,0 +1,2 @@
+host.env.read:key=INCAN_CEILING_KEPT
+host.process.spawn:executable=/usr/bin/env

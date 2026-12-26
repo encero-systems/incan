@@ -16,7 +16,7 @@ mod program;
 use job_pipe::create_job_pipe;
 use job_pipe::{ChildJobPipe, JobPipe};
 pub use job_pipe::{contained_compiler_with_jobs, open_job_pool};
-pub use program::{ProgramContainment, contained_program};
+pub use program::{ProgramContainment, contained_program, refuse_writable_executable_grants};
 
 /// Hosts without descriptor-numbered pipes start no contained compiler, so they hand none a job pipe.
 #[cfg(not(unix))]
