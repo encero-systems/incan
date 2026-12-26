@@ -1,11 +1,12 @@
 //! Windows readings of time, memory and the running system, and the flush of a file by name.
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::RawHandle;
+use std::time::Duration;
 
 /// Open a folder like a file.
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -13,6 +14,9 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_WRITE_DATA: u32 = 0x2;
 /// The right to change attributes.
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+/// How often a flush that Windows refuses is tried, a millisecond or two apart, while other callers may flush the same
+/// read-only file.
+const FLUSH_TRIES: u32 = 50;
 /// `HKEY_LOCAL_MACHINE`.
 const LOCAL_MACHINE: isize = 0x8000_0002_u32.cast_signed() as isize;
 /// `RRF_RT_REG_QWORD`: accept only a 64-bit number.
@@ -178,28 +182,47 @@ fn install_time() -> io::Result<u64> {
 ///
 /// Windows flushes only through a handle that may write, which it refuses for a read-only file. Such a file is made
 /// writable for the moment it takes to open it and is read-only again before the flush, which then covers that too.
+///
+/// Callers that flush one read-only file at once change its mark under each other, so a refused open is tried again
+/// for a moment. Each caller that lifts the mark also sets it again, so the last one leaves the file read-only.
 pub fn barrier_sync(path: &str) -> io::Result<()> {
-    let refused = match open_to_flush(path) {
-        Ok(file) => return file.sync_all(),
-        Err(error) => error,
-    };
-    let sealed = std::fs::metadata(path)?.permissions();
-    if refused.kind() != io::ErrorKind::PermissionDenied || !sealed.readonly() {
-        return Err(refused);
+    let mut tries = 1;
+    loop {
+        let refused = match open_to_flush(path) {
+            Ok(file) => return file.sync_all(),
+            Err(error) => error,
+        };
+        if refused.kind() != io::ErrorKind::PermissionDenied {
+            return Err(refused);
+        }
+        let marked = std::fs::metadata(path)?.permissions();
+        if marked.readonly() {
+            match flush_read_only(path, marked) {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied && tries < FLUSH_TRIES => {}
+                result => return result,
+            }
+        } else if tries == FLUSH_TRIES {
+            return Err(refused);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(1));
     }
-    let mut writable = sealed.clone();
+}
+
+/// Lift the read-only mark `marked` from a file, open it to flush, set the mark again and flush.
+fn flush_read_only(path: &str, marked: Permissions) -> io::Result<()> {
+    let mut writable = marked.clone();
     // On Windows this clears one attribute; it gives no one access that the file's own access list does not give.
     #[allow(clippy::permissions_set_readonly_false)]
     writable.set_readonly(false);
     std::fs::set_permissions(path, writable)?;
-    let opened = open_to_flush(path);
-    match opened {
+    match open_to_flush(path) {
         Ok(file) => {
-            file.set_permissions(sealed)?;
+            file.set_permissions(marked)?;
             file.sync_all()
         }
         Err(error) => {
-            std::fs::set_permissions(path, sealed)?;
+            std::fs::set_permissions(path, marked)?;
             Err(error)
         }
     }
@@ -291,6 +314,32 @@ mod tests {
                 .chars()
                 .all(|letter| letter == '-' || letter.is_ascii_hexdigit())
         );
+        Ok(())
+    }
+
+    /// Several callers flush one read-only file at once, as writers of one store object do: each succeeds, and the file
+    /// is read-only at the end.
+    #[test]
+    fn a_read_only_file_is_flushed_by_several_at_once() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("incan-shared-flush-{}", std::process::id()));
+        std::fs::write(&path, "x")?;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone())?;
+        let text = path.to_str().ok_or("not Unicode")?;
+        let flushed = std::thread::scope(|scope| {
+            let callers = [(); 4].map(|()| scope.spawn(|| (0..200).try_for_each(|_| barrier_sync(text))));
+            callers.map(|caller| caller.join().map_err(|_| "a caller panicked"))
+        });
+        let sealed = std::fs::metadata(&path)?.permissions().readonly();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions)?;
+        std::fs::remove_file(&path)?;
+        for result in flushed {
+            result??;
+        }
+        assert!(sealed, "the last flush left the file writable");
         Ok(())
     }
 }
