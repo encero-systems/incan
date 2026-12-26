@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
+use super::windows_link_names::FixedNames;
+
 /// Read the arguments rustc listed for its linker: UTF-16 text, one argument in quotes on each line, and only a quote
 /// inside an argument escaped. A file of any other shape is refused rather than guessed at.
 pub(super) fn read(listed: &Path) -> io::Result<Vec<String>> {
@@ -38,13 +40,28 @@ pub(super) fn read(listed: &Path) -> io::Result<Vec<String>> {
         .collect()
 }
 
+/// What the linker reads while it runs; dropping it removes the files.
+pub(super) struct Passed {
+    /// The file with the arguments.
+    _listed: tempfile::TempPath,
+    /// The fixed names of the paths in them, for LLVM's linker.
+    _names: Option<FixedNames>,
+}
+
 /// Give `link` its arguments through a file of the same kind, which must outlive the linker. `rust-lld` is several
-/// linkers in one program and reads which one from its first two arguments, never from the file.
-pub(super) fn pass(link: &mut Command, arguments: &[String]) -> io::Result<tempfile::TempPath> {
-    if Path::new(link.get_program())
-        .file_stem()
-        .is_some_and(|name| name.eq_ignore_ascii_case("rust-lld"))
-    {
+/// linkers in one program and reads which one from its first two arguments, never from the file. LLVM's linker writes
+/// the paths it is given into the program's debug file, so it gets fixed names in their place; see [`FixedNames`].
+pub(super) fn pass(link: &mut Command, arguments: &[String], store: &Path) -> io::Result<Passed> {
+    let program = Path::new(link.get_program()).to_owned();
+    let is = |name: &str| program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name));
+    let (names, arguments) = if is("rust-lld") || is("lld-link") {
+        let (names, renamed) = FixedNames::new(arguments, store)?;
+        names.run_in(link, &program)?;
+        (Some(names), renamed)
+    } else {
+        (None, arguments.to_vec())
+    };
+    if is("rust-lld") {
         link.args(["-flavor", "link"]);
     }
     let mut listed = tempfile::Builder::new().prefix("incan-link-arguments-").tempfile()?;
@@ -56,7 +73,10 @@ pub(super) fn pass(link: &mut Command, arguments: &[String]) -> io::Result<tempf
     listed.write_all(&units)?;
     let listed = listed.into_temp_path();
     link.arg(format!("@{}", listed.display()));
-    Ok(listed)
+    Ok(Passed {
+        _listed: listed,
+        _names: names,
+    })
 }
 
 /// Quote one argument by the Windows rule: backslashes are literal unless a quote follows them, so those before a quote
@@ -84,6 +104,7 @@ fn quoted(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{pass, quoted, read};
+    use std::path::Path;
     use std::process::Command;
 
     /// The rule linkers read by: a folder may end in a backslash, and an argument may hold a quote or a space.
@@ -100,19 +121,22 @@ mod tests {
     #[test]
     fn a_long_argument_list_travels_in_a_file() -> Result<(), Box<dyn std::error::Error>> {
         let arguments: Vec<String> = (0..2000).map(|index| format!("C:\\objects é\\{index}.o")).collect();
-        let mut link = Command::new("C:\\tools\\rust-lld.exe");
-        let listed = pass(&mut link, &arguments)?;
-        let given: Vec<_> = link
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            given,
-            ["-flavor".to_owned(), "link".into(), format!("@{}", listed.display())]
-        );
-        assert_eq!(read(&listed)?, arguments);
-        std::fs::write(&listed, "/OUT:a.exe")?;
-        assert!(read(&listed).is_err());
+        for (linker, before) in [("link.exe", &[][..]), ("rust-lld.exe", &["-flavor", "link"])] {
+            let mut link = Command::new(Path::new("C:\\tools").join(linker));
+            let passed = pass(&mut link, &arguments, Path::new("C:\\store"))?;
+            let listed = &passed._listed;
+            let given: Vec<_> = link
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            let mut expected: Vec<String> = before.iter().map(|&argument| argument.to_owned()).collect();
+            expected.push(format!("@{}", listed.display()));
+            assert_eq!(given, expected);
+            // No folder of these names exists, so each path stays as it was given.
+            assert_eq!(read(listed)?[..arguments.len()], arguments);
+            std::fs::write(listed, "/OUT:a.exe")?;
+            assert!(read(listed).is_err());
+        }
         Ok(())
     }
 }

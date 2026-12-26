@@ -28,8 +28,8 @@ pub fn without_window(command: &mut Command) -> &mut Command {
 
 /// The child [`ProcessGroup::spawn`] started and every process that child has started since.
 ///
-/// Dropping the group ends nothing. On Unix a process leaves the group by starting its own; on Windows none leaves the
-/// job.
+/// Dropping the group ends nothing, and the group outlives a starter that is ended, unless `end_with_owner`, which only
+/// Windows has, was called. On Unix a process leaves the group by starting its own; on Windows none leaves the job.
 #[derive(Debug)]
 pub struct ProcessGroup {
     /// The process group, named by its leader's process id.
@@ -75,6 +75,17 @@ impl ProcessGroup {
             let (child, job) = crate::windows_host::spawn_in_job(command, window)?;
             Ok((child, Self { job }))
         }
+    }
+
+    /// From now on, end every process of the group when this value is dropped, or when this process ends, however it
+    /// ends. Without it a child outlives an owner that is ended from outside, and one with a hidden console also
+    /// outlives the interrupt that ends its owner.
+    ///
+    /// Such an end leaves the status 0, which [`ended_by_kill`] does not recognize: an owner that still waits for the
+    /// child calls [`ProcessGroup::kill`]. Only Windows can do this; Unix has no group that ends with its starter.
+    #[cfg(windows)]
+    pub fn end_with_owner(&self) -> io::Result<()> {
+        self.job.end_with_its_handle()
     }
 
     /// End every process of the group at once. A group whose processes have all ended is not an error.
@@ -203,6 +214,44 @@ pub fn exit_code(status: ExitStatus) -> i32 {
     }
 }
 
+/// What ended a child whose exit code no program chooses for itself, such as `access violation` for 0xC0000005; none
+/// for a code that the child may have returned itself, and always none on Unix, whose signals [`signal_name`] names.
+///
+/// Windows reports a crash, an interrupt and a kill as exit codes too. One without a name here is `unknown 0x…`.
+///
+/// Two ends cannot be told by their code. A kill by another program, such as the Task Manager, gives 1, as an ordinary
+/// failure does. A job that ends its processes because its last handle closed gives 0, as success does: only the owner
+/// of the job can name that end.
+pub fn exit_code_name(code: i32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let _ = code;
+        None
+    }
+    #[cfg(windows)]
+    {
+        /// The codes from here on are the small negative numbers that a program itself returns, such as -1.
+        const OWN_NEGATIVE: u32 = 0xFFFF_0000;
+
+        let status = code.cast_unsigned();
+        if code >= 0 || status >= OWN_NEGATIVE {
+            return None;
+        }
+        let name = match status {
+            _ if code == crate::windows_host::KILL_EXIT_CODE => "kill",
+            0xC000_013A => "Ctrl+C",
+            0xC000_0005 => "access violation",
+            0xC000_00FD => "stack overflow",
+            0xC000_0409 => "abort",
+            0xC000_001D => "illegal instruction",
+            0xC000_0374 => "heap corruption",
+            0xC000_0135 => "missing library",
+            _ => return Some(format!("unknown {status:#010X}").replace("0X", "0x")),
+        };
+        Some(name.to_owned())
+    }
+}
+
 /// The name this host gives a signal number, such as `SIGSEGV` for 11; none for a number it does not name, and always
 /// none on Windows.
 pub fn signal_name(signal: i32) -> Option<String> {
@@ -253,7 +302,9 @@ pub fn signal_name(signal: i32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name, without_window};
+    use super::{
+        ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, signal_name, without_window,
+    };
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -481,5 +532,46 @@ mod tests {
         let expected = if cfg!(unix) { Some("SIGKILL".to_owned()) } else { None };
         assert_eq!(signal_name(9), expected);
         assert_eq!(signal_name(0), None);
+    }
+
+    /// A code that a program returns itself has no name on any host, and on Windows a crash and an interrupt have one.
+    #[test]
+    fn an_exit_code_that_no_program_chooses_has_a_name() {
+        for own in [0, 1, 3, 101, 256, i32::MAX, -1, -65_536] {
+            assert_eq!(exit_code_name(own), None, "{own}");
+        }
+        for (status, name) in [
+            (0xC000_013A_u32, "Ctrl+C"),
+            (0xC000_0005, "access violation"),
+            (0xC000_00FD, "stack overflow"),
+            (0xC000_0409, "abort"),
+            (0xC000_0ABC, "unknown 0xC0000ABC"),
+            (0x8000_0003, "unknown 0x80000003"),
+        ] {
+            let expected = cfg!(windows).then(|| name.to_owned());
+            assert_eq!(exit_code_name(status.cast_signed()), expected, "{status:#x}");
+        }
+    }
+
+    /// The name of a real end: a child that aborts and one that its owner kills.
+    #[cfg(windows)]
+    #[test]
+    fn a_child_that_did_not_exit_by_itself_has_a_named_end() -> Result<(), Box<dyn std::error::Error>> {
+        const ABORTS: &str = "INCAN_TEST_ABORTS";
+        if std::env::var_os(ABORTS).is_some() {
+            std::process::abort();
+        }
+        let aborted = Command::new(std::env::current_exe()?)
+            .arg("a_child_that_did_not_exit_by_itself_has_a_named_end")
+            .env(ABORTS, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        assert_eq!(exit_code_name(exit_code(aborted)).as_deref(), Some("abort"));
+        let (mut child, group) = ProcessGroup::spawn(parent_of_a_sleeper().stdout(Stdio::null()))?;
+        group.kill()?;
+        assert_eq!(exit_code_name(exit_code(child.wait()?)).as_deref(), Some("kill"));
+        Ok(())
     }
 }

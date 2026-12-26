@@ -2,6 +2,7 @@
 
 use super::{PreparedLoafPublication, withdraw_member, write_member};
 use crate::error::{CliError, CliResult};
+use incan_std_primitives::held_files::replace_file_when_free;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -208,7 +209,8 @@ impl StagedLoafPublication {
     /// Publish after native success by moving the already written bytes. The last member is the manifest, which
     /// names a complete set: the old manifest is withdrawn before any member moves and the new one moves last, so a
     /// publication that stops between two moves leaves no manifest beside a mixed set of old and new members. On
-    /// Windows a read-only old member is made writable before it is replaced or withdrawn.
+    /// Windows a read-only old member is made writable before it is replaced or withdrawn, and a member that another
+    /// program holds for a moment is waited for.
     pub fn publish(self, dir: &Path) -> CliResult<()> {
         let scratch = self
             .scratch
@@ -226,7 +228,7 @@ impl StagedLoafPublication {
             let destination = dir.join(&member.name);
             if member.written {
                 replaceable(&destination)?;
-                fs::rename(scratch.path.join(&member.name), &destination)
+                replace_file_when_free(&scratch.path.join(&member.name), &destination)
                     .map_err(|error| CliError::failure(format!("cannot publish {}: {error}", destination.display())))?;
             } else {
                 withdraw(&destination)?;

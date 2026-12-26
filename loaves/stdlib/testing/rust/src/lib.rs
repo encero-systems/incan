@@ -208,12 +208,48 @@ fn remove_fixture_directories() {
 }
 
 /// Write a message to standard error without its lock, which a thread that has ended may still hold.
+#[cfg(unix)]
 fn report(message: &str) {
-    #[cfg(unix)]
-    let stream = std::os::fd::AsFd::as_fd(&std::io::stderr()).try_clone_to_owned();
-    #[cfg(windows)]
-    let stream = std::os::windows::io::AsHandle::as_handle(&std::io::stderr()).try_clone_to_owned();
-    if let Ok(stream) = stream {
+    if let Ok(stream) = std::os::fd::AsFd::as_fd(&std::io::stderr()).try_clone_to_owned() {
+        let _ = std::fs::File::from(stream).write_all(message.as_bytes());
+    }
+}
+
+/// Write a message to standard error without its lock, which a thread that has ended may still hold. A console gets
+/// characters: it would show the bytes in its code page, which is rarely UTF-8.
+#[cfg(windows)]
+fn report(message: &str) {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsHandle, AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Write UTF-16 text to a console; 0 when `console` is none.
+        fn WriteConsoleW(
+            console: RawHandle,
+            text: *const u16,
+            units: u32,
+            written: *mut u32,
+            reserved: *mut c_void,
+        ) -> i32;
+    }
+
+    let Ok(stream) = std::io::stderr().as_handle().try_clone_to_owned() else {
+        return;
+    };
+    let text = message.encode_utf16().collect::<Vec<_>>();
+    let mut written = 0;
+    // SAFETY: the handle is open for the call, `text` holds `units` units, and `written` is one writable integer.
+    let shown = u32::try_from(text.len()).is_ok_and(|units| unsafe {
+        WriteConsoleW(
+            stream.as_raw_handle(),
+            text.as_ptr(),
+            units,
+            &raw mut written,
+            std::ptr::null_mut(),
+        ) != 0
+    });
+    if !shown {
         let _ = std::fs::File::from(stream).write_all(message.as_bytes());
     }
 }

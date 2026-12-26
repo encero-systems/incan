@@ -16,6 +16,7 @@ internal_models = { loaf = "internal_models", path = "../../compiler/internal_mo
 incan_worker_host_native = { loaf = "incan_worker_host_native", path = "../../compiler/incan_worker_host_native" }
 internal_models_native = { loaf = "internal_models_native", path = "../../compiler/internal_models_native" }
 internal_models_bindings = { path = "../../compiler/internal_models_bindings" }
+incan_std_primitives = { loaf = "std/primitives", path = "../../stdlib/primitives" }
 incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
 incan_format = { loaf = "incan_format", path = "../../compiler/incan_format" }
 

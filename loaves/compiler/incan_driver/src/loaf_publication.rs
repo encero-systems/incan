@@ -123,7 +123,7 @@ fn write_member(path: &Path, bytes: &[u8]) -> CliResult<()> {
 
 /// Remove an optional artifact that this completed publication no longer supplies.
 fn withdraw_member(path: &Path) -> CliResult<()> {
-    match fs::remove_file(path) {
+    match incan_std_primitives::held_files::remove_file_when_free(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(CliError::failure(format!(

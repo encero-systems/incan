@@ -238,6 +238,8 @@ def _encode_base32(data: bytes, alphabet: str, padded: bool) -> str:
             bits -= 5
             # The top available five bits choose the next alphabet symbol.
             out += alphabet[(buffer // _pow2(bits)) % 32:(buffer // _pow2(bits)) % 32 + 1]
+            # Only the bits not yet emitted stay, so the buffer never grows past twelve bits.
+            buffer = buffer % _pow2(bits)
     if bits > 0:
         # Remaining low bits are shifted up into a final five-bit group.
         out += alphabet[(buffer * _pow2(5 - bits)) % 32:(buffer * _pow2(5 - bits)) % 32 + 1]
@@ -292,6 +294,8 @@ def _decode_base32(text: str, alphabet: str, lower_alphabet: str, lenient: bool)
                 bits -= 8
                 # Eight complete bits are available, so emit one decoded byte.
                 _write_byte(out, (buffer // _pow2(bits)) % 256)?
+                # Only the bits not yet emitted stay, so the buffer never grows past twelve bits.
+                buffer = buffer % _pow2(bits)
     return Ok(out.getvalue())
 
 

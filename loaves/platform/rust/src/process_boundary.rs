@@ -395,6 +395,16 @@ pub fn peer_pid(_stream: &UnixStream) -> io::Result<i64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no Unix peer process probe"))
 }
 
+/// Read `pid` as a process number of this host, or refuse a number that does not fit one.
+fn host_pid(pid: i64) -> io::Result<libc::pid_t> {
+    libc::pid_t::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{pid} is not a process number on this host"),
+        )
+    })
+}
+
 /// One process's kernel identity, observed for as long as the probe is held. On Linux the probe keeps the process's
 /// stat file open from the start, so a later observation opens no descriptor and still works at the descriptor limit.
 #[derive(Clone, Debug)]
@@ -406,9 +416,11 @@ pub struct ProcessProbe {
 }
 
 impl ProcessProbe {
-    /// Begin observing `pid`. A process that is already gone gives a probe that reports it gone.
+    /// Begin observing `pid`. A process that is already gone gives a probe that reports it gone; a number that no
+    /// process on this host can have is an error.
     #[cfg(target_os = "linux")]
     pub fn open(pid: i64) -> io::Result<ProcessProbe> {
+        host_pid(pid)?;
         let stat = match File::open(format!("/proc/{pid}/stat")) {
             Ok(file) => Some(Arc::new(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -417,9 +429,11 @@ impl ProcessProbe {
         Ok(ProcessProbe { stat })
     }
 
-    /// Begin observing `pid`. The kernel answers each observation without a descriptor.
+    /// Begin observing `pid`. The kernel answers each observation without a descriptor. A number that no process on
+    /// this host can have is an error.
     #[cfg(not(target_os = "linux"))]
     pub fn open(pid: i64) -> io::Result<ProcessProbe> {
+        host_pid(pid)?;
         Ok(ProcessProbe { pid })
     }
 

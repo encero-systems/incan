@@ -952,7 +952,7 @@ pub(crate) fn publish_settled_module_note(
     }
     let encoded = encode_whole_module_admission(compact)?;
     prepare_note_directory(&private)?;
-    match std::fs::remove_file(placement_path(&private)) {
+    match incan_std_primitives::held_files::remove_file_when_free(&placement_path(&private)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),

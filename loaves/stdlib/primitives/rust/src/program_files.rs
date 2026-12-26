@@ -1,7 +1,7 @@
 //! Publishing a program file under a name that may be running.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Rename `staged` over the program `destination`, also while that program runs. Both paths must be on one volume.
 ///
@@ -21,7 +21,19 @@ use std::path::Path;
 /// 3. When the old file cannot be put back either, the error names both failures, where the old file is, and that
 ///    `destination` is missing.
 pub fn replace_running_program(staged: &Path, destination: &Path) -> io::Result<()> {
+    crate::path_spelling::check_new_name(destination)?;
     host::replace_running_program(staged, destination)
+}
+
+/// The spelling of `program` that `std::process::Command` can start.
+///
+/// Windows starts no program by a plain path of 260 or more characters, and Rust hands it such a path unchanged: the
+/// start fails with "cannot find the path" although the file is there. The verbatim spelling starts, so a path of that
+/// length gets it, and the program then sees itself under it. A shorter path, a bare name that is searched for, and a
+/// batch file, which `cmd` opens and which takes no verbatim path of that length, stay as they are; so does every path
+/// on Unix.
+pub fn startable_program(program: &Path) -> PathBuf {
+    host::startable_program(program)
 }
 
 #[cfg(not(windows))]
@@ -29,7 +41,12 @@ mod host {
     //! A rename replaces a running program: the process keeps the old file.
 
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    /// A Unix path starts as it is, up to the limit of the system.
+    pub(super) fn startable_program(program: &Path) -> PathBuf {
+        program.to_owned()
+    }
 
     /// Rename over the destination.
     pub(super) fn replace_running_program(staged: &Path, destination: &Path) -> io::Result<()> {
@@ -47,7 +64,7 @@ pub(crate) mod host {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf, Prefix};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, PoisonError};
 
@@ -113,6 +130,42 @@ pub(crate) mod host {
             // SAFETY: the handle is open, and the thread that took the turn still holds it: `Turn` never leaves it.
             unsafe { ReleaseMutex(self.0.as_raw_handle()) };
         }
+    }
+
+    /// The first length, in UTF-16 units, at which Windows starts no program by its plain path.
+    const UNSTARTABLE_UNITS: usize = 260;
+
+    /// Put the verbatim prefix before the absolute form of a path that is too long without it.
+    pub(super) fn startable_program(program: &Path) -> PathBuf {
+        let batch = program
+            .extension()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("bat") || kind.eq_ignore_ascii_case("cmd"));
+        if batch || program.components().count() < 2 {
+            return program.to_owned();
+        }
+        let Ok(absolute) = std::path::absolute(program) else {
+            return program.to_owned();
+        };
+        if absolute.as_os_str().encode_wide().count() < UNSTARTABLE_UNITS {
+            return program.to_owned();
+        }
+        let prefix = match absolute.components().next() {
+            Some(Component::Prefix(prefix)) => prefix.kind(),
+            _ => return program.to_owned(),
+        };
+        let mut spelled = OsString::from(r"\\?\");
+        match prefix {
+            Prefix::Disk(_) => spelled.push(&absolute),
+            Prefix::UNC(server, share) => {
+                spelled.push(r"UNC\");
+                spelled.push(server);
+                spelled.push(r"\");
+                spelled.push(share);
+                spelled.push(absolute.components().skip(1).collect::<PathBuf>());
+            }
+            _ => return program.to_owned(),
+        }
+        PathBuf::from(spelled)
     }
 
     /// Try the plain rename, then the two steps.
@@ -231,7 +284,7 @@ pub(crate) mod host {
     }
 
     /// The folder that holds `path`.
-    fn folder(path: &Path) -> &Path {
+    pub(crate) fn folder(path: &Path) -> &Path {
         match path.parent() {
             Some(folder) if folder != Path::new("") => folder,
             _ => Path::new("."),
@@ -344,5 +397,35 @@ mod tests {
         assert_eq!(fs::read(&program)?, b"another");
         assert!(!old.exists());
         Ok(())
+    }
+
+    /// Only a path that Windows cannot start is spelled another way, on a disk and on a network share.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_program_path_is_spelled_verbatim() {
+        use super::startable_program;
+        use std::path::Path;
+
+        let tail = [r"\x".repeat(130), r"\tool.exe".to_owned()].concat();
+        for (given, expected) in [
+            (format!(r"C:\a{tail}"), format!(r"\\?\C:\a{tail}")),
+            (format!(r"C:/a/./b/..{tail}"), format!(r"\\?\C:\a{tail}")),
+            (format!(r"\\server\share{tail}"), format!(r"\\?\UNC\server\share{tail}")),
+        ] {
+            assert_eq!(
+                startable_program(Path::new(&given)).as_os_str(),
+                expected.as_str(),
+                "{given}"
+            );
+        }
+        for kept in [
+            r"C:\a\tool.exe".to_owned(),
+            "tool.exe".to_owned(),
+            format!(r"C:\{}\tool.exe", "x".repeat(247)),
+            format!(r"\\?\C:\a{tail}"),
+            format!(r"C:\a{}\tool.cmd", r"\x".repeat(150)),
+        ] {
+            assert_eq!(startable_program(Path::new(&kept)).as_os_str(), kept.as_str(), "{kept}");
+        }
     }
 }

@@ -214,7 +214,7 @@ fn wide(name: &str) -> io::Result<Vec<u16>> {
 
 #[cfg(test)]
 mod tests {
-    use super::JobPool;
+    use super::{JobPool, TakenJobs};
     use std::io::ErrorKind;
     use std::process::Command;
 
@@ -234,6 +234,20 @@ mod tests {
         drop(rest);
         assert_eq!(pool.take(9)?.keep(), 3);
         assert_eq!(pool.take(9)?.count(), 0);
+        Ok(())
+    }
+
+    /// Returning more jobs than the pool was made with is refused as a whole, says how many are lost, and leaves the
+    /// pool as it was.
+    #[test]
+    fn too_many_returned_jobs_are_refused() -> TestResult {
+        let pool = JobPool::create(2)?;
+        let one = pool.take(1)?;
+        let refused = TakenJobs { pool: &pool, count: 2 }.give_back();
+        let message = refused.err().ok_or("the pool took more than it holds")?.to_string();
+        assert!(message.starts_with("2 jobs could not be returned"), "{message}");
+        one.give_back()?;
+        assert_eq!(pool.take(9)?.count(), 2);
         Ok(())
     }
 

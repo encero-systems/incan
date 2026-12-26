@@ -157,6 +157,8 @@ pub model UnitCompileOptions:
     pub caller_activation: Option[CallerActivation] = None
     pub native_library_reuse: Option[NativeLibraryReuse] = None
     pub test_worker: Option[Rc[TestWorker]] = None
+    # The store the unit is baked into, which keeps a development link's objects; none means this process's bakery.
+    pub shared_store: Option[Path] = None
 
 
 pub def compile_prepared_unit_completion(
@@ -270,6 +272,7 @@ def prepared_native_arguments(
         unit,
         toolchain,
         options.development,
+        options.shared_store.clone(),
     )? + archive_arguments(unit.c_archives)
     native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:

@@ -294,7 +294,7 @@ fn stage_incremental_archive(
             if keep_objects {
                 std::fs::hard_link(&*object, &archive_path)?;
             } else {
-                std::fs::rename(&*object, &archive_path)?;
+                crate::adapter::rename_staged(&*object, &archive_path)?;
             }
             *object = archive_path;
         }

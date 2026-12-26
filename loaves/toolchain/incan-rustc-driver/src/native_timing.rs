@@ -301,7 +301,12 @@ impl Capture {
         write_trace(&records);
         record_codegen(codegen_link, link_seconds, llvm_pass_seconds);
         let mut stderr = std::io::stderr();
-        let _ = stderr.write_all(&console);
+        // A Windows console refuses bytes that are not UTF-8, which a linker's message may hold, and would lose them.
+        let shown = match std::io::IsTerminal::is_terminal(&stderr) {
+            true => String::from_utf8_lossy(&console).into_owned().into_bytes(),
+            false => console,
+        };
+        let _ = stderr.write_all(&shown);
         let _ = stderr.flush();
     }
 }

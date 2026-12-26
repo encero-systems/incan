@@ -1,5 +1,7 @@
 //! A program started under another name, as a multi-call executable reads its role from the name it was started by.
 
+#[cfg(windows)]
+use incan_std_primitives::program_files::startable_program;
 use std::path::Path;
 use std::process::Command;
 
@@ -8,7 +10,8 @@ use std::process::Command;
 /// On Unix the executable at `program` starts with `stem` as its `argv[0]`. Windows passes no separate first argument,
 /// so there the command runs the file beside `program` named `stem` with the host's executable suffix, such as the hard
 /// link `oven.exe` beside `incan.exe` for the stem `oven`. Pass `program` as a full path: a bare `incan.exe` gives a
-/// bare `oven.exe`, which Windows then searches for.
+/// bare `oven.exe`, which Windows then searches for. A Windows path of 260 or more characters starts too
+/// ([`startable_program`]).
 pub fn named_program(program: &Path, stem: &str) -> Command {
     #[cfg(unix)]
     {
@@ -20,7 +23,8 @@ pub fn named_program(program: &Path, stem: &str) -> Command {
     }
     #[cfg(windows)]
     {
-        Command::new(program.with_file_name(format!("{stem}{}", std::env::consts::EXE_SUFFIX)))
+        let named = program.with_file_name(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+        Command::new(startable_program(&named))
     }
 }
 
@@ -112,5 +116,31 @@ mod tests {
     fn a_windows_child_runs_the_file_of_its_name() {
         let command = named_program(Path::new(r"C:\home\bin\incan.exe"), "oven");
         assert_eq!(command.get_program(), r"C:\home\bin\oven.exe");
+    }
+
+    /// A program starts from folders with awkward names and from a path that Windows starts only when it is verbatim.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_starts_from_an_awkward_folder() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let long = ["x"; 3].map(|part| part.repeat(100)).join(r"\");
+        for folder in ["a b  c", "\u{e9} \u{65e5}", "50% & (x)^!;,=", "CON", long.as_str()] {
+            let folder = root.path().join(folder);
+            std::fs::create_dir_all(&folder)?;
+            let copy = folder.join("incan-named-copy.exe");
+            std::fs::copy(std::env::current_exe()?, &copy)?;
+            let listed = named_program(&folder.join("incan.exe"), "incan-named-copy")
+                .args(["--list", "--exact", "no such test"])
+                .output()?;
+            assert!(listed.status.success(), "{}", copy.display());
+            if copy.as_os_str().len() >= 260 {
+                let plain = std::process::Command::new(&copy).arg("--list").output();
+                assert!(
+                    plain.is_err(),
+                    "Rust now starts a long plain path, so the helper is not needed"
+                );
+            }
+        }
+        Ok(())
     }
 }

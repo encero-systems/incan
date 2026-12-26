@@ -22,6 +22,7 @@ pub mod file_mode;
 pub mod file_status;
 pub mod filesystem;
 pub mod frozen;
+pub mod held_files;
 mod image_load;
 pub mod iter;
 #[doc(hidden)]

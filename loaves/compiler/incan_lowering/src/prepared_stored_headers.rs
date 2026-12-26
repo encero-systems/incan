@@ -217,7 +217,7 @@ impl StoredHeaders {
         for entry in fs::read_dir(&self.directory).map_err(failed)? {
             let path = entry.map_err(failed)?.path();
             if is_page(&path) && !written.contains(path.as_path()) {
-                match fs::remove_file(&path) {
+                match incan_std_primitives::held_files::remove_file_when_free(&path) {
                     Err(why) if why.kind() != ErrorKind::NotFound => return Err(failed(why)),
                     _ => {}
                 }

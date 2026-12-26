@@ -3,7 +3,10 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{Answers, Instance, PROCESSOR, library_folders, parse_version, read_versions, vswhere_instance};
+use super::{
+    Answers, Instance, PROCESSOR, answer_without_console, ask_vswhere_in, library_folders, parse_version,
+    read_versions, vswhere_instance,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -258,4 +261,44 @@ fn this_computers_build_tools_are_found() -> TestResult {
     let listed = super::setup_query::instances().unwrap_or_default();
     assert!(listed.iter().all(|instance| parse_version(&instance.version).is_some()));
     Ok(())
+}
+
+/// `vswhere.exe`, asked only where the query interface is missing, names an installation that the interface lists too.
+#[test]
+fn vswhere_names_a_listed_installation() -> TestResult {
+    let Some(listed) = super::setup_query::instances() else {
+        return Ok(());
+    };
+    if let Some(found) = super::ask_vswhere() {
+        assert!(listed.contains(&found), "{found:?} is not in {listed:?}");
+    }
+    Ok(())
+}
+
+/// A program without a console has its output read to the end, also when that is more than a pipe holds at once.
+#[test]
+fn an_answer_without_a_console_is_read_whole() -> TestResult {
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/d", "/c", "for /L %i in (1,1,9000) do @echo line %i of the answer"]);
+    let answer = answer_without_console(&mut command)?;
+    assert!(answer.len() > 64 * 1024, "{}", answer.len());
+    let numbers: Vec<usize> = answer
+        .lines()
+        .filter_map(|line| line.strip_prefix("line ")?.strip_suffix(" of the answer")?.parse().ok())
+        .collect();
+    assert_eq!(numbers, (1..=9000).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// Without `vswhere.exe` there is no answer and no failure, and nor is there from a file that is no program.
+#[test]
+fn a_missing_vswhere_gives_no_installation() -> TestResult {
+    Computer::with("no-vswhere", |computer| {
+        assert_eq!(ask_vswhere_in(&computer.root), None);
+        let folder = computer.root.join(r"Microsoft Visual Studio\Installer");
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("vswhere.exe"), "no program")?;
+        assert_eq!(ask_vswhere_in(&computer.root), None);
+        Ok(())
+    })
 }

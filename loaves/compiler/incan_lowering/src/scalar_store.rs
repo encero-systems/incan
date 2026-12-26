@@ -907,10 +907,11 @@ impl PendingRecord {
         }
     }
 
-    /// Disarm cleanup only after rename succeeds.
+    /// Disarm cleanup only after the rename succeeds, which on Windows waits for a program that holds either file for a
+    /// moment.
     fn publish(mut self, destination: &Path) -> std::io::Result<()> {
         if let Some(temporary) = self.0.as_ref() {
-            std::fs::rename(temporary, destination)?;
+            incan_std_primitives::held_files::replace_file_when_free(temporary, destination)?;
             self.0 = None;
         }
         Ok(())

@@ -462,6 +462,7 @@ pub(super) fn create_private(path: &str) -> io::Result<File> {
 /// A name that holds anything already, a link among it, is refused and left as it is. On a file system that keeps no
 /// such rights the folder is removed again and the call fails.
 pub fn create_private_folder(path: &str) -> io::Result<()> {
+    crate::path_spelling::check_new_name(path.as_ref())?;
     // SAFETY: the call returns a constant that stands for this process.
     let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
     let descriptor = private_security(&user, true)?;
