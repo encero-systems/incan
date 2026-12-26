@@ -215,7 +215,8 @@ impl Findings {
                 "{}:{}:{}: {}; {}",
                 source_map.filename_for_diagnostics(&place.file.name),
                 place.line,
-                place.col_display + 1,
+                // A person reads the column: characters, not rustc's display width.
+                place.col.0 + 1,
                 refusal.message(tcx),
                 refusal.help(tcx)
             ));

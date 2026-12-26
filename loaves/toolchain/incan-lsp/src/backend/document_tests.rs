@@ -172,3 +172,26 @@ fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::e
     assert!(reopened.item_ask("incoming", &items[0]).is_none());
     Ok(())
 }
+
+/// The text before the cursor counts UTF-16 units, so a character of several bytes before the cursor is no reason to
+/// stop, and it holds neither a carriage return nor a byte-order mark.
+#[test]
+fn the_text_before_the_cursor_follows_the_editor_position() {
+    let source = "\u{FEFF}x = \"é😀\" + y\r\n@dec\r\n";
+    for (line, character, text) in [
+        (0, 1, "x"),
+        (0, 6, "x = \"é"),
+        (0, 8, "x = \"é😀"),
+        (0, 99, "x = \"é😀\" + y"),
+        (1, 4, "@dec"),
+        (1, 9, "@dec"),
+        (9, 0, ""),
+    ] {
+        let position = tower_lsp::lsp_types::Position::new(line, character);
+        assert_eq!(
+            super::line_text_before_cursor(source, position),
+            text,
+            "{line}:{character}"
+        );
+    }
+}

@@ -6,6 +6,19 @@ use super::{
     Span, code_for_error, explain, phase_for_typecheck_span, stable_diagnostic,
 };
 
+/// CRLF line breaks and a byte-order mark leave lines and columns, while offsets stay those of the file.
+#[test]
+fn crlf_and_a_byte_order_mark_leave_lines_and_columns() {
+    let source = "\u{FEFF}α = 1\r\nbeta\r\n";
+    let positions = SourcePositionIndex::new(source);
+    for (offset, line, column) in [(0, 1, 1), (3, 1, 1), (5, 1, 2), (11, 2, 1), (13, 2, 3)] {
+        assert_eq!(
+            positions.position_for_offset(source, offset),
+            DiagnosticPosition { line, column, offset }
+        );
+    }
+}
+
 /// One retained line-start table preserves byte-offset behavior at line boundaries and inside UTF-8 scalars.
 #[test]
 fn source_position_index_reuses_line_starts_for_binary_search() {
@@ -992,4 +1005,37 @@ fn nongeneric_call_type_arguments_use_a_distinct_stable_code() -> Result<(), Box
     assert_eq!(entry.severity, "error");
     assert_eq!(entry.phase, "typecheck");
     Ok(())
+}
+
+/// A diagnostic's column counts characters, and the compiler's position counts bytes: after characters of two, three
+/// and four bytes and a combining mark, behind a byte-order mark and with CRLF breaks.
+#[test]
+fn a_diagnostic_counts_characters_and_the_compiler_bytes() {
+    let source = "\u{FEFF}x = 1\r\ny = \"é日😀e\u{301}\" + z\r\n";
+    let positions = SourcePositionIndex::new(source);
+    let line = source.find("y =").unwrap_or_default();
+    // Byte column, then character column, of `y`, `é`, `日`, `😀`, `e`, the mark, `"`, `+` and `z`.
+    for (bytes, characters) in [
+        (1, 1),
+        (6, 6),
+        (8, 7),
+        (11, 8),
+        (15, 9),
+        (16, 10),
+        (18, 11),
+        (20, 13),
+        (22, 15),
+    ] {
+        let offset = line + bytes - 1;
+        let shown = positions.position_for_offset(source, offset);
+        assert_eq!((shown.line, shown.column), (2, characters), "{bytes}");
+        let inside = positions.byte_coordinate_for_offset(source, offset);
+        assert_eq!(
+            (inside.line, inside.column),
+            (2, i64::try_from(bytes).unwrap_or_default()),
+            "{bytes}"
+        );
+    }
+    let x = positions.byte_coordinate_for_offset(source, 3);
+    assert_eq!((x.line, x.column), (1, 1));
 }

@@ -243,9 +243,8 @@ where
             super::completed_codegen::install(config, None, false, false);
         }
         config.override_queries = Some(|session, providers| {
-            if super::native_caller_locations::supported(session) {
-                providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
-            }
+            // Every session counts a caller location's column in characters; only a supported one keeps cells to bind.
+            providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
             providers.queries.hir_crate_items = crate::rust_facts::hir_crate_items;
             providers.queries.typeck_root = crate::rust_facts::typeck_root;

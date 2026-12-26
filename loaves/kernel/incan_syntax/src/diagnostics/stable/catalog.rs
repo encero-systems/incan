@@ -59,6 +59,41 @@ pub(super) const MALFORMED_UNICODE_SCALAR_ESCAPE: DiagnosticCatalogEntry = Diagn
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/strings/"),
 };
 
+pub(super) const STRAY_CARRIAGE_RETURN: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-P0103",
+    title: "Carriage return without a line feed",
+    severity: "error",
+    phase: "parse",
+    summary: "Code or a comment contains a carriage return that no line feed follows.",
+    explanation: "A line of Incan source ends with a line feed, alone or after a carriage return. Many editors also show a carriage return alone as a line break, so text after one looks like a line of its own while it still belongs to the line, or the comment, before it.",
+    examples: &["# note\rtotal = 1"],
+    common_causes: &[
+        "The file was saved with the line breaks of the classic Mac OS.",
+        "A program that converts line breaks removed a line feed.",
+    ],
+    fixes: &["Save the file with LF or CRLF line breaks."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/source_security/"),
+};
+
+pub(super) const CONTROL_CHARACTER_IN_CODE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-P0104",
+    title: "Control character in code",
+    severity: "error",
+    phase: "parse",
+    summary: "Code contains a control character, which most editors do not show.",
+    explanation: "Outside comments and strings, the only control characters that Incan source may hold are a tab and the line breaks LF and CRLF. A comment and a string may hold the others. Diagnostics show such a character as its visible Unicode scalar escape.",
+    examples: &["total = 1 \\u{1b}"],
+    common_causes: &[
+        "Text copied from a terminal carried its color codes.",
+        "The file is not UTF-8 text, or was damaged.",
+    ],
+    fixes: &[
+        "Delete the character from the code.",
+        "In a string value, write the escape named by the diagnostic, such as `\\u{1b}`.",
+    ],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/source_security/"),
+};
+
 pub(super) const TYPECHECK: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0001",
     title: "Type checking error",
@@ -1175,6 +1210,8 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,
+    STRAY_CARRIAGE_RETURN,
+    CONTROL_CHARACTER_IN_CODE,
     TYPECHECK,
     UNREACHABLE_CODE,
     CONFUSABLE_IDENTIFIER,

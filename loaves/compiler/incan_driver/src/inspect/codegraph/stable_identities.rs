@@ -230,7 +230,7 @@ pub(super) fn checked_registry_value_json(value: &CheckedRegistryValue) -> Value
         CheckedRegistryValue::Float(value) => json!({ "kind": "float", "value": value }),
         CheckedRegistryValue::Bool(value) => json!({ "kind": "bool", "value": value }),
         CheckedRegistryValue::String(value) => {
-            let visible = incan_frontend::source_security::escape_bidirectional_controls(value);
+            let visible = incan_frontend::source_security::escape_controls(value);
             json!({ "kind": "string", "value": visible.as_ref() })
         }
         CheckedRegistryValue::Bytes(value) => json!({ "kind": "bytes", "value": value }),
@@ -271,7 +271,7 @@ pub(super) fn checked_registry_value_json(value: &CheckedRegistryValue) -> Value
 
 /// Replace source controls before prose enters an inspection record or terminal-facing serialization.
 pub(super) fn visible_source_text(value: &str) -> String {
-    incan_frontend::source_security::escape_bidirectional_controls(value).into_owned()
+    incan_frontend::source_security::escape_controls(value).into_owned()
 }
 
 #[cfg(test)]
@@ -279,12 +279,13 @@ mod source_security_tests {
     use super::{checked_registry_value_json, visible_source_text};
     use incan_frontend::registry_metadata::CheckedRegistryValue;
 
-    /// Inspection values and prose expose visible escapes rather than raw bidirectional controls.
+    /// Inspection values and prose expose visible escapes rather than raw control characters.
     #[test]
-    fn inspection_text_escapes_bidirectional_controls() {
+    fn inspection_text_escapes_control_characters() {
         let rendered = checked_registry_value_json(&CheckedRegistryValue::String("left\u{202e}right".to_string()));
         assert_eq!(rendered["value"], "left\\u{202e}right");
         assert_eq!(visible_source_text("left\u{2067}right"), "left\\u{2067}right");
+        assert_eq!(visible_source_text("left\u{1b}\tright\n"), "left\\u{1b}\tright\n");
     }
 }
 

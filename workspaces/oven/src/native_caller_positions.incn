@@ -94,7 +94,7 @@ def bind_frame(
         if point.line == 0 or point.column == 0:
             return Err("native caller-location cell has a zero coordinate")
         if source in positions:
-            authored = authored_at(point, positions[source])
+            authored = authored_at(point, positions[source], characters=true)
             if authored.line != point.line or authored.column != point.column:
                 written = BytesIO()
                 _ = io_result(written.write(coordinate_word(authored.line)?, Endian.Little))?

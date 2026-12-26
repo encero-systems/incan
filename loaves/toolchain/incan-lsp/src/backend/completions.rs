@@ -9,7 +9,6 @@ use super::{
     format_partial_decl_signature, format_property_signature, format_type, keywords, loaves, position_to_offset,
     resolve_decorator_path, rust_item_kind_label, scoped_symbol_completion_detail, scoped_symbol_context_at_offset,
 };
-use crate::diagnostics::source_index;
 
 /// Find a decorator at `offset` and resolve it to its registry info.
 ///
@@ -614,14 +613,13 @@ pub(super) fn push_rust_binding_completions(
 
 /// Extract the text of the current line up to (but not including) the cursor position.
 pub(super) fn line_text_before_cursor(source: &str, position: Position) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let line_idx = source_index(position.line);
-    if line_idx >= lines.len() {
-        return String::new();
-    }
-    let line = lines[line_idx];
-    let col = source_index(position.character).min(line.len());
-    line[..col].to_string()
+    let line_start = position_to_offset(source, Position::new(position.line, 0));
+    let cursor = position_to_offset(source, position);
+    line_start
+        .zip(cursor)
+        .and_then(|(start, cursor)| source.get(start..cursor))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// If the cursor is on a decorator line (starts with `@`), return completions for known decorator names. Returns `None`

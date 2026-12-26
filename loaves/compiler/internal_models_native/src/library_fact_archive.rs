@@ -1222,8 +1222,10 @@ pub fn published_documentation_revisions(
         .collect()
 }
 
-/// Render the selected Loaf's position records for the native panic reporter. This reader is invoked only to
-/// prepare a program launch, after native selection, and does not participate in unit identity.
+/// Render the selected Loaf's position records for the native panic reporter and the debug data: one row per elision,
+/// its file, then its authored start and end and its native start and end, each as line, byte column and character
+/// column. This reader is invoked only to prepare a program launch, after native selection, and does not participate
+/// in unit identity.
 pub fn published_runtime_positions(manifest: &str, digest: &str, prefix: &str) -> Result<String, String> {
     use std::fmt::Write as _;
 
@@ -1241,20 +1243,17 @@ pub fn published_runtime_positions(manifest: &str, digest: &str, prefix: &str) -
         if file.contains(['\t', '\n', '\r']) || prefix.contains(['\t', '\n', '\r']) {
             return Err("runtime position file binding is malformed".into());
         }
-        for [start, end, native_start, native_end] in anchors {
-            writeln!(
-                rows,
-                "{prefix}/{file}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                start.line,
-                start.column,
-                end.line,
-                end.column,
-                native_start.line,
-                native_start.column,
-                native_end.line,
-                native_end.column,
-            )
-            .map_err(|error| error.to_string())?;
+        for points in anchors {
+            write!(rows, "{prefix}/{file}").map_err(|error| error.to_string())?;
+            for point in points {
+                write!(
+                    rows,
+                    "\t{}\t{}\t{}",
+                    point.bytes.line, point.bytes.column, point.scalars.column
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            rows.push('\n');
         }
     }
     Ok(rows)

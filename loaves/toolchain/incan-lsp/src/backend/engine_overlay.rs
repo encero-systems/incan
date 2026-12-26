@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::live_documents::resolved;
 use super::overlay_transport::{OverlayTransport, Transaction};
 use crate::diagnostics::LineIndex;
+use incan_semantics_core::native_positions::first_line_start;
 use incan_syntax::ast::Span;
 use incan_syntax::editor_document::{EDITOR_DOCUMENT_SCHEMA, EditorDocument};
 use incan_syntax::editor_loaves::EditorLoaves;
@@ -140,7 +141,10 @@ impl OverlaySession {
         version: i32,
         span: Span,
     ) -> Result<Option<String>, String> {
-        let prefix = source.get(..span.start).ok_or("invalid declaration start")?;
+        // Neither side counts a byte-order mark as a column.
+        let prefix = source
+            .get(first_line_start(source)..span.start)
+            .ok_or("invalid declaration start")?;
         let token = source.get(span.start..span.end).ok_or("invalid declaration range")?;
         // The authored overlay reads Unicode scalar columns. The LSP response retains UTF-16 coordinates.
         let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;

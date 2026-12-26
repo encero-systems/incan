@@ -1,0 +1,16 @@
+# behavior: an index out of range after text of two-, three- and four-byte characters and a combining mark names the column an editor shows
+# expect-exit: 101
+# expect-stderr-contains:
+#   IndexError
+#   index 7 out of range for list of length 3
+#   .incn:15:23
+
+def pick(a: str, b: int) -> int:
+    return b
+
+
+def main() -> None:
+    items = [1, 2, 3]
+    i = 7
+    v = pick("日é😀é", items[i])
+    println(v)

@@ -121,7 +121,11 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let nodes = parse_embedded_fragment_body(submode, raw, body_start)?;
+        let mut nodes = parse_embedded_fragment_body(submode, raw, body_start)?;
+        // The nodes and the text are values of the program, so a CRLF line break in them is one `\n`, as in a string.
+        if raw.contains("\r\n") {
+            nodes.iter_mut().for_each(read_crlf_as_lf);
+        }
         self.pos = dedent_idx;
         self.claimed_embedded_fragment_spans.push(fragment_span);
 
@@ -132,7 +136,7 @@ impl<'a> Parser<'a> {
             },
             submode,
             nodes,
-            source_text: raw.to_string(),
+            source_text: raw.replace("\r\n", "\n"),
             layout_sensitive,
         };
         let embedded_expr = Spanned::new(Expr::Embedded(Box::new(fragment)), fragment_span);
@@ -175,6 +179,39 @@ impl<'a> Parser<'a> {
                 Some(_) => idx += 1,
             }
         }
+    }
+}
+
+/// Spell every CRLF line break in the text `node` holds as LF. Spans stay offsets into the source as it is.
+fn read_crlf_as_lf(node: &mut Spanned<EmbeddedNode>) {
+    let spell = |text: &mut String| {
+        if text.contains("\r\n") {
+            *text = text.replace("\r\n", "\n");
+        }
+    };
+    match &mut node.node {
+        EmbeddedNode::Text(text) | EmbeddedNode::Comment(text) => spell(text),
+        EmbeddedNode::Regex { pattern, .. } => spell(pattern),
+        EmbeddedNode::Value(
+            EmbeddedValue::StringLit(text) | EmbeddedValue::Selector(text) | EmbeddedValue::CustomPropertyRef(text),
+        ) => spell(text),
+        EmbeddedNode::Element(element) => {
+            element
+                .attrs
+                .iter_mut()
+                .filter_map(|attribute| attribute.value.as_mut())
+                .for_each(read_crlf_as_lf);
+            element.children.iter_mut().for_each(read_crlf_as_lf);
+        }
+        EmbeddedNode::StyleRule(rule) => {
+            rule.selectors
+                .iter_mut()
+                .chain(&mut rule.declarations)
+                .for_each(read_crlf_as_lf);
+        }
+        EmbeddedNode::Declaration(declaration) => declaration.value.iter_mut().for_each(read_crlf_as_lf),
+        // These hold no line break: names, numbers and colors, or an expression with its own reading of strings.
+        EmbeddedNode::Hole(_) | EmbeddedNode::EntityRef(_) | EmbeddedNode::TypeShape(_) | EmbeddedNode::Value(_) => {}
     }
 }
 

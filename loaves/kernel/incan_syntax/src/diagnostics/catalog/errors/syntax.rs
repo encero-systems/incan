@@ -54,6 +54,25 @@ pub fn malformed_unicode_scalar_escape(spelling: &str, reason: &str, span: Span)
         .with_stable_code("INCAN-P0102")
 }
 
+/// Refuse a carriage return without a line feed where more text follows it.
+pub fn stray_carriage_return(span: Span) -> CompileError {
+    CompileError::syntax("Carriage return without a line feed in source".to_string(), span)
+        .with_primary_label("an editor may show the text after this on a line of its own")
+        .with_hint("Save the file with line breaks of one kind, LF or CRLF")
+        .with_stable_code("INCAN-P0103")
+}
+
+/// Refuse a control character in code, naming it by the escape that a string may hold instead.
+pub fn control_character_in_code(character: char, span: Span) -> CompileError {
+    let escape = unicode_scalar_escape(character);
+    CompileError::syntax(format!("Control character `{escape}` in code"), span)
+        .with_primary_label("most editors do not show this character")
+        .with_hint(format!(
+            "Delete it; only a comment or a string may hold one, and a string can spell it `{escape}`"
+        ))
+        .with_stable_code("INCAN-P0104")
+}
+
 // -- Token-level -------------------------------------------------------------
 
 pub fn expected_token(expected: &str, found: &str, span: Span) -> CompileError {

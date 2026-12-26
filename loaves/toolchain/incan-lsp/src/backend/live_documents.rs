@@ -46,15 +46,23 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
 }
 
 /// The open document that `uri` names. Clients write one file's address in more than one way (`file:///c%3A/a.incn`
-/// and `file:///C:/a.incn`), so where no document has the same address, the files the addresses name are compared.
+/// and `file:///C:/a.incn`), so where no document has the same address, the files the addresses name are compared
+/// ([`same_file_name`]).
 pub(super) fn open_document<'a, D>(documents: &'a HashMap<Url, D>, uri: &Url) -> Option<&'a D> {
     documents.get(uri).or_else(|| {
         let path = uri.to_file_path().ok()?;
         documents
             .iter()
-            .find(|(open, _)| open.to_file_path().is_ok_and(|open| open == path))
+            .find(|(open, _)| open.to_file_path().is_ok_and(|open| same_file_name(&open, &path)))
             .map(|(_, document)| document)
     })
+}
+
+/// Whether two paths from addresses name one file by their text alone. On Windows a client keeps the case a person
+/// typed for a folder or a server while the compiler answers with the case on disk, so there the case of ASCII letters
+/// is not compared, as for the module paths the compiler matches.
+fn same_file_name(left: &Path, right: &Path) -> bool {
+    left == right || (cfg!(windows) && left.as_os_str().eq_ignore_ascii_case(right.as_os_str()))
 }
 
 /// Path identity shared by every revision of one open buffer.
@@ -197,6 +205,48 @@ mod tests {
         assert_eq!(open_document(&documents, &Url::parse(same)?), Some(&"buffer"));
         assert_eq!(open_document(&documents, &Url::parse(other)?), None);
         assert_eq!(open_document(&documents, &Url::parse("untitled:one")?), None);
+        let typed = Url::parse(&open.replace("work", "Work"))?;
+        assert_eq!(open_document(&documents, &typed).is_some(), cfg!(windows));
+        Ok(())
+    }
+
+    /// Each address a client writes for a drive, a network folder or a WSL folder, with spaces and other marks in its
+    /// names, gives the path Windows opens, and the address written for that path gives the path again.
+    #[cfg(windows)]
+    #[test]
+    fn windows_addresses_and_paths_name_each_other() -> Result<(), Box<dyn std::error::Error>> {
+        for (address, path) in [
+            ("file:///c%3A/my%20work/a%23b.incn", r"c:\my work\a#b.incn"),
+            ("file:///C:/50%25/%C3%A9t%C3%A9.incn", r"C:\50%\été.incn"),
+            (
+                "file://server/team%20share/src/a.incn",
+                r"\\server\team share\src\a.incn",
+            ),
+            ("file://wsl%24/Ubuntu/home/a.incn", r"\\wsl$\Ubuntu\home\a.incn"),
+            ("file://wsl.localhost/Ubuntu/a.incn", r"\\wsl.localhost\Ubuntu\a.incn"),
+        ] {
+            let path = std::path::Path::new(path);
+            let uri = Url::parse(address)?;
+            assert_eq!(uri.to_file_path().as_deref(), Ok(path), "{address}");
+            let written = Url::from_file_path(path).map_err(|()| "the path has no address")?;
+            assert_eq!(
+                Url::parse(written.as_str())?.to_file_path().as_deref(),
+                Ok(path),
+                "{written}"
+            );
+            let documents = HashMap::from([(uri, "buffer")]);
+            assert_eq!(open_document(&documents, &written), Some(&"buffer"), "{written}");
+        }
+        // The compiler's answers may carry the verbatim prefix, which no address has.
+        for (verbatim, address) in [
+            (r"\\?\C:\my work\a.incn", "file:///C:/my%20work/a.incn"),
+            (r"\\?\UNC\server\share\a.incn", "file://server/share/a.incn"),
+        ] {
+            assert_eq!(Url::from_file_path(verbatim).as_ref().map(Url::as_str), Ok(address));
+        }
+        // A file on a share that cannot be reached keeps the name the client gave it.
+        let absent = std::path::Path::new(r"\\127.0.0.1\incan-no-such-share\my work\a.incn");
+        assert_eq!(resolved(absent), absent);
         Ok(())
     }
 

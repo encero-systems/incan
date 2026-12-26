@@ -38,7 +38,7 @@ pub(crate) struct CollectedTest {
     resources: Vec<String>,
     serial: bool,
     // In a batch unit, the test module the case belongs to.
-    file: Option<PathBuf>,
+    file: Option<String>,
     // The plain session fixtures the case's module shares with other modules below their conftest
     // (`crate::test_batch`), which the runner batches modules by.
     sessions: Vec<String>,
@@ -175,9 +175,7 @@ impl<'a> DraftCollector<'a> {
 
     /// Return one retained module or its source diagnostic, without generating a partition.
     pub(crate) fn read(&mut self, file: &Path) -> Result<ModuleDraft, String> {
-        let path = file
-            .canonicalize()
-            .map_err(|error| format!("cannot resolve test module {}: {error}", file.display()))?;
+        let path = crate::test_conftest::resolved_source(file)?;
         let conftests = self.conftests.chain(&path, &self.context, self.session)?;
         ModuleDraft::parse(path, conftests, &self.context, self.session)
     }
@@ -247,7 +245,7 @@ fn stage_module(
 ) -> Result<(Vec<CollectedTest>, Option<String>), String> {
     let file = place
         .is_some()
-        .then(|| crate::test_batch::project_path(&module.file, project_root));
+        .then(|| crate::test_batch::reported_name(&module.file, project_root));
     let planned = crate::test_cases::stage(
         &module.file,
         &module.discovery,
@@ -261,7 +259,7 @@ fn stage_module(
     for (test, case) in tests.iter_mut().zip(planned.cases) {
         test.entry = case.entry;
         test.case = case.case;
-        test.file = file.map(Path::to_path_buf);
+        test.file.clone_from(&file);
     }
     Ok((tests, planned.source))
 }
@@ -343,7 +341,7 @@ pub(crate) fn report(tests: &[CollectedTest], native: &[String]) -> Result<serde
                     "timeout_ms": test.timeout_ms,
                     "resources": test.resources,
                     "serial": test.serial,
-                    "file": test.file.as_ref().map(|file| file.display().to_string()),
+                    "file": test.file,
                     "sessions": test.sessions,
                 })
             })

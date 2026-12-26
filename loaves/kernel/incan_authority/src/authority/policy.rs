@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -230,13 +230,19 @@ fn checked_scope(
     })
 }
 
+/// Whether `path` names a drive but no folder on it from the root, as `C:in` does. Windows reads it from the folder the
+/// process last used on that drive, so it would grant a folder that the policy does not name. No Unix path is one.
+fn drive_relative(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(_))) && !path.has_root()
+}
+
 /// Convert an authored value to the same representation used to match the publisher's operation.
 fn scope_value(kind: ScopeValueKind, value: &str, directory: &Path) -> Option<ScopeMatch> {
     match kind {
         ScopeValueKind::Text => Some(ScopeMatch::Exact(value.to_owned())),
         ScopeValueKind::Integer => Some(ScopeMatch::Exact(value.parse::<i64>().ok()?.to_string())),
         ScopeValueKind::Boolean => Some(ScopeMatch::Exact(value.parse::<bool>().ok()?.to_string())),
-        ScopeValueKind::PhysicalPath if value.is_empty() => None,
+        ScopeValueKind::PhysicalPath if value.is_empty() || drive_relative(Path::new(value)) => None,
         ScopeValueKind::PhysicalPath => {
             let physical = incan_loaf_names::physical(&directory.join(value)).ok()?;
             physical.to_str()?;

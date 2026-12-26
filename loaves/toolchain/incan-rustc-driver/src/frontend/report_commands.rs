@@ -100,6 +100,13 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         }
         tracing::trace!(target: "incan::invocation", phase = "dependency_roots_complete", source = %source.display(), roots);
     }
+    // A runtime operation's site is shown with its column in characters, read from its file's checked text.
+    let sources = program
+        .files
+        .iter()
+        .cloned()
+        .zip(program.sources.iter().map(String::as_str))
+        .collect();
     print!(
         "{}",
         crate::dependency_report::render(
@@ -109,6 +116,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
             &program.dependencies.origins,
             &native_runtime,
             &project_root,
+            &sources,
         )
     );
     Ok(())

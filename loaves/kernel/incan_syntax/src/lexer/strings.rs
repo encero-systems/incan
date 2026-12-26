@@ -153,6 +153,11 @@ impl<'a> Lexer<'a> {
                     Err(_) => ByteEscapeResult::HexError(hex),
                 }
             }
+            // A backslash before a CRLF line break escapes the break, as one before LF does.
+            Some('\r') if self.peek() == Some('\n') => {
+                self.advance();
+                ByteEscapeResult::Unknown('\n')
+            }
             Some(c) => match ascii_byte(c) {
                 Some(byte) if c == quote => ByteEscapeResult::Byte(byte),
                 _ => ByteEscapeResult::Unknown(c),

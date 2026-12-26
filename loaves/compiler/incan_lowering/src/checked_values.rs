@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem,
     TypedNumericConstant,
 };
+use incan_semantics_core::native_positions::first_line_start;
 use incan_semantics_core::{HirSourceSpan, IncanType};
 
 use crate::builtin_calls::{clone_enum_reference, clone_model_reference};
@@ -43,12 +44,13 @@ use crate::unions::union_projection;
 /// Map the checked byte offset to its line and byte column through borrowed UTF-8 line views.
 pub fn location(span: &HirSourceSpan, source: &str, file: &str) -> SourceSpan {
     let offset = plan_index(span.start);
-    let mut start: i64 = 0;
+    let first = first_line_start(source);
+    let mut start = plan_index(first);
     let mut number: i64 = 1;
-    for line in source.split('\n') {
+    for line in source[first..].split('\n') {
         let width = plan_index(line.len());
         if offset <= start + width {
-            return source_span(file, number, offset - start + 1);
+            return source_span(file, number, (offset - start).max(0) + 1);
         }
         start += width + 1;
         number += 1;
@@ -87,11 +89,13 @@ impl<'a> SourcePositions<'a> {
     }
 }
 
-/// Each line's starting byte offset, then the offset just past the last line, as `location` counts them.
+/// Each line's starting byte offset, then the offset just past the last line, as `location` counts them. The first line
+/// starts after a byte-order mark, which takes no column.
 pub fn line_starts(source: &str) -> Vec<i64> {
-    let mut starts = vec![0];
-    let mut start: i64 = 0;
-    for line in source.split('\n') {
+    let first = first_line_start(source);
+    let mut start = plan_index(first);
+    let mut starts = vec![start];
+    for line in source[first..].split('\n') {
         start += plan_index(line.len()) + 1;
         starts.push(start);
     }
@@ -115,7 +119,7 @@ pub fn indexed_location(starts: &[i64], span: &HirSourceSpan, file: &str) -> Sou
     if low == starts.len() - 1 {
         return source_span(file, plan_index(low) + 1, 1);
     }
-    source_span(file, plan_index(low) + 1, offset - starts[low] + 1)
+    source_span(file, plan_index(low) + 1, (offset - starts[low]).max(0) + 1)
 }
 
 /// Translate a checked source offset through the frame's shared index or the synthetic empty source.
@@ -699,6 +703,41 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
                 "unsupported Body IR ownership Clone outside models or formatting at {site}; type {ty:?}; projection {:?}",
                 value.projection
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HirSourceSpan, first_line_start, indexed_location, line_starts, location};
+
+    /// A byte-order mark takes no column, CRLF line breaks change none, and both ways to a location agree.
+    #[test]
+    fn a_byte_order_mark_and_crlf_leave_the_location() {
+        let lf = "x = 1\ny = 22\n\nz = 3";
+        for source in [
+            lf.to_owned(),
+            lf.replace('\n', "\r\n"),
+            format!("\u{FEFF}{lf}"),
+            format!("\u{FEFF}{}", lf.replace('\n', "\r\n")),
+        ] {
+            let starts = line_starts(&source);
+            for (text, line, column) in [("x", 1, 1), ("1", 1, 5), ("22", 2, 5), ("z", 4, 1), ("3", 4, 5)] {
+                let first = first_line_start(&source);
+                let start = source[first..].find(text).map_or(usize::MAX, |at| first + at);
+                let span = HirSourceSpan {
+                    start,
+                    end: start + text.len(),
+                    ..HirSourceSpan::default()
+                };
+                let place = location(&span, &source, "main.incn");
+                assert_eq!((place.line, place.column), (line, column), "{text} in {source:?}");
+                assert_eq!(
+                    indexed_location(&starts, &span, "main.incn"),
+                    place,
+                    "{text} in {source:?}"
+                );
+            }
         }
     }
 }

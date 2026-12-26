@@ -406,7 +406,7 @@ fn rust_paths(
 ) -> Result<BTreeSet<String>, String> {
     let mut paths = incan_driver::session::imported_rust_paths(modules);
     if unit.kind == UnitKind::Test {
-        let entry = unit.source.canonicalize().map_err(|error| error.to_string())?;
+        let entry = crate::test_conftest::resolved_source(&unit.source)?;
         let local;
         let layout = match staged {
             Some(layout) => layout,

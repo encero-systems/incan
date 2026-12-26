@@ -62,22 +62,19 @@ pub struct Lexer<'a> {
     trivia: Option<Vec<Span>>,
     /// Where the first line starts: after a UTF-8 byte-order mark at offset 0, else 0.
     first_line: usize,
+    /// Whether a carriage return that ends no line was reported since the last line feed.
+    stray_carriage_return: bool,
 }
-
-/// The UTF-8 byte-order mark some editors write at the start of a file. It is not part of the program.
-const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
 impl<'a> Lexer<'a> {
     /// Create a new lexer for the given source code. One byte-order mark at the start of `source` is skipped; spans
     /// stay offsets into `source` as given.
     pub fn new(source: &'a str) -> Self {
         let mut chars = source.char_indices().peekable();
-        let first_line = if source.starts_with(BYTE_ORDER_MARK) {
+        let first_line = incan_semantics_core::native_positions::first_line_start(source);
+        if first_line > 0 {
             chars.next();
-            BYTE_ORDER_MARK.len_utf8()
-        } else {
-            0
-        };
+        }
         Self {
             source,
             chars,
@@ -90,6 +87,7 @@ impl<'a> Lexer<'a> {
             errors: Vec::new(),
             trivia: None,
             first_line,
+            stray_carriage_return: false,
         }
     }
 
@@ -167,9 +165,13 @@ impl<'a> Lexer<'a> {
         iter.next().map(|(_, c)| c)
     }
 
+    /// Takes the next character and moves the position past it.
     fn advance(&mut self) -> Option<char> {
         if let Some((pos, c)) = self.chars.next() {
             self.current_pos = pos + c.len_utf8();
+            if c == '\n' {
+                self.stray_carriage_return = false;
+            }
             Some(c)
         } else {
             None
@@ -258,8 +260,8 @@ impl<'a> Lexer<'a> {
                 self.at_line_start = true;
             }
 
-            // Skip carriage return
-            '\r' => {}
+            // A carriage return before a line feed belongs to the line break
+            '\r' => self.refuse_stray_carriage_return(start),
 
             // Strings
             '"' => self.scan_string(start, '"'),
@@ -293,6 +295,11 @@ impl<'a> Lexer<'a> {
                 ));
             }
 
+            _ if c.is_control() => {
+                self.errors
+                    .push(errors::control_character_in_code(c, Span::new(start, self.current_pos)));
+            }
+
             _ => {
                 self.errors
                     .push(errors::unexpected_character(c, Span::new(start, self.current_pos)));
@@ -322,8 +329,25 @@ impl<'a> Lexer<'a> {
                     Span::new(self.current_pos, self.current_pos + character.len_utf8()),
                 ));
             }
+            let at = self.current_pos;
             self.advance();
+            if character == '\r' {
+                self.refuse_stray_carriage_return(at);
+            }
         }
+    }
+
+    /// Refuse the carriage return at `start`, just consumed, when text follows it on what is one line to this lexer.
+    /// Editors show that text on a line of its own, so code after a comment would look compiled and be dropped. One
+    /// before a line feed, or at the end of the file, ends a line for both. Only the first one between two line feeds
+    /// is reported, so a file with no other line breaks gives one error.
+    fn refuse_stray_carriage_return(&mut self, start: usize) {
+        if self.stray_carriage_return || matches!(self.peek(), None | Some('\r' | '\n')) {
+            return;
+        }
+        self.stray_carriage_return = true;
+        self.errors
+            .push(errors::stray_carriage_return(Span::new(start, start + 1)));
     }
 
     /// Scan an operator or punctuation after its first character was consumed; leave other characters untouched.
@@ -634,6 +658,59 @@ mod tests {
         Ok(())
     }
 
+    /// CRLF line breaks give the tokens LF ones give: at the end of code, a comment, a blank line, an indented line and
+    /// the file, inside brackets, and after a backslash in a byte string. Positions stay on the same line and column.
+    #[test]
+    fn crlf_line_breaks_give_the_same_tokens_as_lf() -> Result<(), String> {
+        let lf = "# note\ndef f() -> bytes:\n    # inner\n\n    x = (1,\n\n        2)  # tail\n    return b\"a\\\nb\"\n  \n# end\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let placed = |source: &str| -> Result<Vec<(TokenKind, usize, usize)>, String> {
+            Ok(lex_ok(source)?
+                .into_iter()
+                .map(|token| {
+                    let before = &source[..token.span.start];
+                    let line = before.rfind('\n').map_or(0, |offset| offset + 1);
+                    (
+                        token.kind,
+                        before.matches('\n').count() + 1,
+                        before[line..].trim_end_matches('\r').len() + 1,
+                    )
+                })
+                .collect())
+        };
+        assert_eq!(placed(&crlf)?, placed(lf)?);
+        assert_eq!(placed(crlf.trim_end())?, placed(lf.trim_end())?);
+        Ok(())
+    }
+
+    /// A carriage return that only an editor takes for a line break is refused where text follows it, in code and in a
+    /// comment, once per file. It is no error before a line break or at the end of the file.
+    #[test]
+    fn a_carriage_return_before_more_text_is_refused() -> Result<(), String> {
+        for (source, at) in [
+            ("# note\rx = 1\n", 6),
+            ("x = 1\ry = 2\rz = 3\r", 5),
+            ("def f() -> None:\r    pass\r", 16),
+            ("x = 1\n\r  y = 2\n", 6),
+            ("x = (1,\r2)\n", 7),
+        ] {
+            let errors = lex_err(source)?;
+            assert_eq!(errors.len(), 1, "{source:?}: {errors:?}");
+            assert_eq!(errors[0].stable_code(), Some("INCAN-P0103"), "{source:?}");
+            assert_eq!((errors[0].span.start, errors[0].span.end), (at, at + 1), "{source:?}");
+        }
+        for source in [
+            "x = 1\r\r\ny = 2\n",
+            "x = 1\r",
+            "# end\r",
+            "\r\r\n",
+            "# note\r\r\nx = 1\r\n",
+        ] {
+            lex_ok(source)?;
+        }
+        Ok(())
+    }
+
     /// A triple-quoted string in a file with CRLF line breaks has the value it has in the same file with LF breaks,
     /// a backslash before the break included; a CR not followed by LF is kept.
     #[test]
@@ -875,6 +952,32 @@ mod tests {
         let errors = lex_err("π = 1")?;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("Unexpected character"));
+        Ok(())
+    }
+
+    /// A control character is refused in code by its own code and named by its escape, and a comment and a string hold
+    /// it.
+    #[test]
+    fn a_control_character_belongs_in_comments_and_strings() -> Result<(), String> {
+        for (character, escape) in [
+            ('\0', "\\u{0}"),
+            ('\u{7}', "\\u{7}"),
+            ('\u{c}', "\\u{c}"),
+            ('\u{1b}', "\\u{1b}"),
+            ('\u{7f}', "\\u{7f}"),
+            ('\u{9b}', "\\u{9b}"),
+        ] {
+            let errors = lex_err(&format!("x = 1 {character}\n"))?;
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].stable_code(), Some("INCAN-P0104"));
+            assert_eq!(errors[0].message, format!("Control character `{escape}` in code"));
+            assert_eq!(
+                (errors[0].span.start, errors[0].span.end),
+                (6, 6 + character.len_utf8())
+            );
+            assert!(errors[0].hints().iter().any(|hint| hint.contains(escape)));
+            assert!(super::lex(&format!("# a{character}b\nx = \"a{character}b\"\n")).is_ok());
+        }
         Ok(())
     }
 

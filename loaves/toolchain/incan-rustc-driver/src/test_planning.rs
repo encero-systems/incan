@@ -7,7 +7,7 @@ use incan_driver::session::CompilationSession;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use internal_models_bindings::FileStatus;
 
-use crate::test_conftest::{fixture_directories, fixture_source};
+use crate::test_conftest::{fixture_directories, fixture_source, resolved_source};
 use crate::test_unit::{CollectedTest, DraftCollector, ModuleDraft, TestDraft, TestLayout};
 
 /// The request-local lease sent only with compilations authorized to consume the draft.
@@ -208,9 +208,7 @@ fn observe_module(file: &Path, observed: &mut HashMap<PathBuf, Option<SourceStam
 
 /// Observe the test and the conftest candidates whose presence affects its fixture chain.
 fn test_inputs(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let physical = file
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve {}: {error}", file.display()))?;
+    let physical = resolved_source(file)?;
     let mut inputs = vec![file.to_path_buf()];
     inputs.extend(fixture_directories(&physical).map(fixture_source));
     Ok(inputs)

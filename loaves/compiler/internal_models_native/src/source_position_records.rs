@@ -2,9 +2,8 @@
 
 use std::sync::LazyLock;
 
-use incan_semantics_core::native_positions::{NativePositionMap, SourceCoordinate};
+use incan_semantics_core::native_positions::{AnchorPoint, NativePositionMap, ScalarCoordinate, SourceCoordinate};
 use internal_models_bindings::{Description, IntegerValue, Value, crumb_message, description_hash};
-use serde::Deserialize;
 
 use crate::crumb_rows::{ModelField, model_description, operation_budget, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
@@ -16,12 +15,13 @@ const ELISIONS: &[u8] = b"elided";
 static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
         SELECTOR,
-        "compiler.library.source-position/1",
+        // 2: each anchor holds its line, its byte column and its character column; 1 held characters only.
+        "compiler.library.source-position/2",
         &[
             ModelField::new(
                 ELISIONS,
                 "elisions",
-                "list<tuple<tuple<u64,u64>,tuple<u64,u64>,tuple<u64,u64>,tuple<u64,u64>,tuple<u64,u64>>>",
+                "list<tuple<tuple<u64,u64>,tuple<u64,u64,u64>,tuple<u64,u64,u64>,tuple<u64,u64,u64>,tuple<u64,u64,u64>>>",
             ),
             ModelField::new(FILE, "file", "string"),
         ],
@@ -42,7 +42,8 @@ pub fn source_position_schema() -> Result<(&'static [u8], &'static [u8]), String
         .map_err(Clone::clone)
 }
 
-/// Encode authored elisions as a byte extent followed by its authored and native endpoint pairs.
+/// Encode authored elisions as a byte extent followed by its authored and native endpoints, each as its line, its byte
+/// column and its character column.
 pub fn encode(file: &str, map: &NativePositionMap) -> Result<Vec<u8>, String> {
     let (schema, selector) = source_position_schema()?;
     let elisions = map
@@ -53,11 +54,8 @@ pub fn encode(file: &str, map: &NativePositionMap) -> Result<Vec<u8>, String> {
             let start = u64::try_from(range.start).map_err(|error| error.to_string())?;
             let end = u64::try_from(range.end).map_err(|error| error.to_string())?;
             fields.push(pair(u128::from(start), u128::from(end)));
-            for coordinate in anchors {
-                fields.push(pair(
-                    u128::try_from(coordinate.line).map_err(|error| error.to_string())?,
-                    u128::try_from(coordinate.column).map_err(|error| error.to_string())?,
-                ));
+            for point in anchors {
+                fields.push(endpoint(point)?);
             }
             Ok(Value::Tuple(fields))
         })
@@ -74,13 +72,13 @@ pub fn encode(file: &str, map: &NativePositionMap) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-/// Read the selected position row's file and four anchors per elision.
-/// The archive admits the exact predecessor format for installed Loaves written before typed rows.
-pub fn runtime_anchors(data: &[u8]) -> Result<(String, Vec<[SourceCoordinate; 4]>), String> {
+/// Read the selected position row's file and four anchors per elision. A record of another schema is refused: the
+/// records are read only by the toolchain that wrote them, since a toolchain refuses Loaves another compiler produced.
+pub fn runtime_anchors(data: &[u8]) -> Result<(String, Vec<[AnchorPoint; 4]>), String> {
     let (schema, selector) = source_position_schema()?;
-    let Some(row) = data.strip_prefix(schema) else {
-        return legacy_anchors(data);
-    };
+    let row = data
+        .strip_prefix(schema)
+        .ok_or("source position record is not a compiler.library.source-position/2 record")?;
     let values = decode_graph_row(row, selector, &DESCRIPTION, 2)?
         .into_iter()
         .map(|field| field.value)
@@ -103,10 +101,10 @@ pub fn runtime_anchors(data: &[u8]) -> Result<(String, Vec<[SourceCoordinate; 4]
         }
         previous_end = end;
         let points = [
-            coordinate(authored_start)?,
-            coordinate(authored_end)?,
-            coordinate(native_start)?,
-            coordinate(native_end)?,
+            anchor_point(authored_start)?,
+            anchor_point(authored_end)?,
+            anchor_point(native_start)?,
+            anchor_point(native_end)?,
         ];
         if points[0] >= points[1] || points[2] > points[3] {
             return Err("invalid source elision endpoints".into());
@@ -116,18 +114,7 @@ pub fn runtime_anchors(data: &[u8]) -> Result<(String, Vec<[SourceCoordinate; 4]
     Ok((file, anchors))
 }
 
-/// Read the already authenticated legacy fact-value row under its exact model description.
-fn legacy_anchors(data: &[u8]) -> Result<(String, Vec<[SourceCoordinate; 4]>), String> {
-    #[derive(Deserialize)]
-    struct PositionRecord {
-        file: String,
-        positions: NativePositionMap,
-    }
-    let record: PositionRecord = crate::library_fact_values::decode(data)?;
-    Ok((record.file, record.positions.anchors().collect()))
-}
-
-/// Write either the start and end of an extent or a line and column as an ordered unsigned pair.
+/// Write the start and end of an extent as an ordered unsigned pair.
 fn pair(first: u128, second: u128) -> Value {
     Value::Tuple(vec![
         Value::Integer(IntegerValue::Unsigned(first)),
@@ -152,41 +139,69 @@ fn unsigned_pair(value: Value) -> Result<(u128, u128), String> {
     Ok((first, second))
 }
 
-/// Restore one scalar coordinate inside the domain accepted by native position translation.
-fn coordinate(value: Value) -> Result<SourceCoordinate, String> {
-    let (line, column) = unsigned_pair(value)?;
-    if line == 0 || column == 0 {
+/// Write one anchor as its line, byte column and character column.
+fn endpoint(point: AnchorPoint) -> Result<Value, String> {
+    let number = |value: i64| {
+        u128::try_from(value)
+            .map(|value| Value::Integer(IntegerValue::Unsigned(value)))
+            .map_err(|error| error.to_string())
+    };
+    if point.bytes.line != point.scalars.line {
+        return Err("a source anchor's byte and character positions name different lines".into());
+    }
+    Ok(Value::Tuple(vec![
+        number(point.bytes.line)?,
+        number(point.bytes.column)?,
+        number(point.scalars.column)?,
+    ]))
+}
+
+/// Restore one anchor inside the domain accepted by native position translation: one-based, and no more characters
+/// than bytes before it.
+fn anchor_point(value: Value) -> Result<AnchorPoint, String> {
+    let Value::Tuple(items) = value else {
+        return Err("invalid source anchor".into());
+    };
+    let mut numbers = items.into_iter().map(|item| match item {
+        Value::Integer(IntegerValue::Unsigned(number)) => i64::try_from(number).map_err(|error| error.to_string()),
+        _ => Err("invalid source anchor item".to_string()),
+    });
+    let (Some(line), Some(bytes), Some(scalars), None) =
+        (numbers.next(), numbers.next(), numbers.next(), numbers.next())
+    else {
+        return Err("invalid source anchor width".into());
+    };
+    let (line, bytes, scalars) = (line?, bytes?, scalars?);
+    if line == 0 || bytes == 0 || scalars == 0 {
         return Err("source coordinates are one-based".into());
     }
-    Ok(SourceCoordinate {
-        line: i64::try_from(line).map_err(|error| error.to_string())?,
-        column: i64::try_from(column).map_err(|error| error.to_string())?,
+    if scalars > bytes {
+        return Err("a source anchor counts more characters than bytes".into());
+    }
+    Ok(AnchorPoint {
+        bytes: SourceCoordinate { line, column: bytes },
+        scalars: ScalarCoordinate { line, column: scalars },
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use serde::Serialize;
-
     use super::{NativePositionMap, encode, runtime_anchors};
 
-    /// A current launcher reads both generations with the same retained terminal coordinates.
+    /// A record keeps each anchor's byte and character columns, also after characters of several bytes, and a record
+    /// of another schema is refused.
     #[test]
-    fn published_position_rows_match_their_predecessor() -> Result<(), String> {
-        #[derive(Serialize)]
-        struct Legacy<'a> {
-            file: &'a str,
-            positions: &'a NativePositionMap,
-        }
-        let source = "# authored comment\n\npub def age() -> int:\n    return 17\n";
-        let map = NativePositionMap::from_checked_source(source, [], std::iter::once(0..20))?;
+    fn published_position_rows_keep_both_columns() -> Result<(), String> {
+        let source = "# authored comment\n\npub def age() -> str:\n    return \"日本\" # 語\n";
+        let comment = source.find(" # 語").ok_or("comment")?;
+        let map = NativePositionMap::from_checked_source(source, [], [0..20, comment..comment + " # 語".len()])?;
         let file = "src/lib.incn";
-        let old = crate::library_fact_values::encode(&Legacy { file, positions: &map })?;
         let typed = encode(file, &map)?;
         let anchors = map.anchors().collect::<Vec<_>>();
-        assert_eq!(runtime_anchors(&old)?, (file.to_string(), anchors.clone()));
+        let last = anchors.last().ok_or("no anchor")?;
+        assert_eq!((last[0].bytes.column, last[0].scalars.column), (20, 16));
         assert_eq!(runtime_anchors(&typed)?, (file.to_string(), anchors));
-        println!("source position logical bytes {} -> {}", old.len(), typed.len());
+        assert!(runtime_anchors(&typed[1..]).is_err());
         Ok(())
     }
 }

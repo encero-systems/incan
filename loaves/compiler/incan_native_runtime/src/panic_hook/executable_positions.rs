@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 
 use super::position_index::PositionIndex;
 
-const MAGIC: &[u8; 8] = b"INCNPOS1";
+/// 2: each point of a row holds its line, byte column and character column; 1 held a line and a character column.
+const MAGIC: &[u8; 8] = b"INCNPOS2";
 const FOOTER_LENGTH: usize = 16;
 const TAIL_BYTES: usize = FOOTER_LENGTH + 16;
 const MAX_POSITION_BYTES: usize = 64 * 1024 * 1024;
@@ -143,6 +144,86 @@ fn footer(tail: &[u8], offset: u64) -> Option<(u64, usize)> {
 
 #[cfg(test)]
 mod tests {
+    /// The source of the row in the table that the test below appends.
+    #[cfg(windows)]
+    const SOURCE: &str = "source/loaves/models/src/keys.incn";
+
+    /// Exit with 7 when the running program carries the table the test below appends, and with 8 when it does not.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started as a program of its own by a_program_reads_the_table_appended_to_its_file"]
+    fn reads_its_own_table() {
+        let found = super::authored(0, SOURCE, (40, 3));
+        std::process::exit(if found == Some((3, 5)) { 7 } else { 8 });
+    }
+
+    /// A Windows program finds the table appended to the file it runs from, also when a signature's certificate table,
+    /// at the next multiple of eight bytes, follows it. The same program without a table finds none.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_reads_the_table_appended_to_its_file() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = format!("{SOURCE}\t3\t5\t5\t3\t9\t9\t40\t1\t1\t40\t12\t12\n");
+        let mut table = rows.clone().into_bytes();
+        table.extend((rows.len() as u64).to_le_bytes());
+        table.extend(super::MAGIC);
+        let plain = std::fs::read(std::env::current_exe()?)?;
+        let mut positioned = plain.clone();
+        positioned.extend(&table);
+        let appended = positioned.clone();
+        positioned.resize(positioned.len().next_multiple_of(8), 0);
+        let start = u32::try_from(positioned.len())?;
+        let header = usize::try_from(u32::from_le_bytes(positioned[0x3C..0x40].try_into()?))?;
+        let entry = header + 24 + 112 + 4 * 8;
+        positioned[entry..entry + 4].copy_from_slice(&start.to_le_bytes());
+        positioned[entry + 4..entry + 8].copy_from_slice(&24_u32.to_le_bytes());
+        positioned.extend([0x5A; 24]);
+        let programs = [
+            ("plain", plain, 8),
+            ("positioned", appended, 7),
+            ("signed", positioned, 7),
+        ];
+
+        let folder = std::env::temp_dir().join(format!("incan-positions-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let mut ended = Vec::new();
+        for (name, image, _) in &programs {
+            let program = folder.join(format!("{name}.exe"));
+            std::fs::write(&program, image)?;
+            let status = std::process::Command::new(&program)
+                .args(["--ignored", "--exact"])
+                .arg("panic_hook::executable_positions::tests::reads_its_own_table")
+                .stdout(std::process::Stdio::null())
+                .status();
+            ended.push(status.map(|status| (*name, status.code())));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        for (status, (name, _, code)) in ended.into_iter().zip(&programs) {
+            assert_eq!(status?, (*name, Some(*code)));
+        }
+        Ok(())
+    }
+
+    /// A table of the earlier form, whose points hold one column, is not read: its magic names no table, and its rows
+    /// under the current magic are refused rather than read as other positions.
+    #[test]
+    fn a_table_of_the_earlier_form_is_not_read() {
+        let rows = b"src/a.incn\t3\t5\t3\t9\t40\t1\t40\t12\n";
+        let table = |magic: &[u8; 8]| {
+            let mut image = b"code".to_vec();
+            image.extend_from_slice(rows);
+            image.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+            image.extend_from_slice(magic);
+            image
+        };
+        let earlier = table(b"INCNPOS1");
+        let offset = earlier.len() - super::TAIL_BYTES.min(earlier.len());
+        assert_eq!(super::footer(&earlier[offset..], offset as u64), None);
+        let current = table(super::MAGIC);
+        assert_eq!(super::footer(&current[offset..], offset as u64), Some((4, rows.len())));
+        let text = std::str::from_utf8(rows).unwrap_or_default();
+        assert!(super::PositionIndex::parse(text).is_none());
+    }
+
     /// A footer names the rows before it, and Mach-O alignment zeros after its magic are skipped.
     #[test]
     fn a_footer_names_its_rows_through_trailing_zeros() {

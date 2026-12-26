@@ -162,7 +162,10 @@ def debug_data(bundle: Path, name: str) -> Path:
 
 
 def position_payload(rows: str) -> Result[bytes, str]:
-    """Write UTF-8 bytes followed by a fixed length and versioned magic."""
+    """
+    Write UTF-8 bytes followed by a fixed length and versioned magic. 2: each point of a row holds its line, byte column
+    and character column.
+    """
     data = rows.encode("utf-8")
     if len(data) > 64 * 1024 * 1024:
         return Err("native source positions exceed the executable table limit")
@@ -170,5 +173,5 @@ def position_payload(rows: str) -> Result[bytes, str]:
     _ = io_result(buffer.seek(0, 2))?
     count: u64 = len(data).wrapping_resize()
     _ = io_result(buffer.write(count, Endian.Little))?
-    _ = io_result(buffer.write_bytes(b"INCNPOS1"))?
+    _ = io_result(buffer.write_bytes(b"INCNPOS2"))?
     return Ok(buffer.getvalue())
