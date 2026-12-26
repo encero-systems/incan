@@ -9,6 +9,7 @@ so no authored clone runs for it.
 
 from rust::data_test_counted_key import CountedId, comparisons, reset_comparisons
 from std.collections import Counter, DefaultDict, OrderedDict, OrderedSet
+from loaf.collections._positions import _PositionIndex
 
 static CLONES: int = 0
 
@@ -44,7 +45,6 @@ def reset_counts() -> None:
 def no_value() -> int:
     """Supply the default for a missing key."""
     return 0
-
 
 
 def test_ordered_dict_searches_once_per_call() -> None:
@@ -123,3 +123,29 @@ def test_counter_searches_once_per_call() -> None:
     assert tallies() == (3, 0)
     assert [(item.id.value(), count) for item, count in counts.items()] == [(3, 1)]
     assert counts.index_of(key(3)) == 0
+
+
+def lowered(index: _PositionIndex[int], first: int) -> int:
+    """Count the ranks from handle `first` on that a removal lowered below their starting value, `100 + handle`."""
+    mut count = 0
+    for handle in range(first, len(index.ranks)):
+        if index.ranks[handle] < 100 + handle:
+            count += 1
+    return count
+
+
+def test_a_removal_visits_only_the_positions_behind_it() -> None:
+    """Removing the last of eight keys renumbers no position, and removing the first renumbers only the six after it."""
+    mut index = _PositionIndex[int]()
+    for value in range(8):
+        assert index.claim(value) == Err(value)
+    # Eight ranks that no key holds, each past every position. A removal that visited every rank would lower each of
+    # them, so the ones lowered count the positions a removal visited beyond the keys it moved.
+    for handle in range(8, 16):
+        index.ranks.append(100 + handle)
+    assert index.remove(7) == 7
+    assert lowered(index, 8) == 0
+    assert [index.position(value) for value in range(7)] == [0, 1, 2, 3, 4, 5, 6]
+    assert index.remove(0) == 0
+    assert lowered(index, 8) == 0
+    assert [index.position(value) for value in range(8)] == [-1, 0, 1, 2, 3, 4, 5, -1]

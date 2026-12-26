@@ -1,0 +1,107 @@
+"""The hashed position index behind the insertion-ordered `std.collections` containers."""
+
+from rust::std::collections import HashMap
+from rust::std::primitive import usize
+from rust::incan_std_data::collections import find_or_claim, find_or_claim_with
+
+
+@derive(Clone)
+pub model _PositionIndex[K with (Clone, Eq, Hash)]:
+    """
+    The position of each key in a collection's insertion-ordered entry list, kept beside that list.
+
+    Each key holds a handle for as long as it is present, and the hashed index maps the key to its handle, not to its
+    position. `ranks` holds each handle's position and `order` each position's handle, so a lookup searches for the key
+    once and reads its position in O(1) time. Taking out the entry at position i moves each later entry one place
+    toward the front: the index renumbers exactly those entries through `order`, in O(n - i) time for n entries,
+    hashing and comparing no other key. Removing the last entry renumbers none. A freed handle goes to the next key
+    that arrives, so the handles never outnumber the most keys held at once.
+    """
+
+    # The handle of each present key.
+    pub handles: dict[K, int] = {}
+    # The position of each handle's entry, indexed by handle. A free handle's rank is stale until a key takes it.
+    pub ranks: list[int] = []
+    # The handle at each position, aligned with the collection's entry list.
+    pub order: list[int] = []
+    # Handles that no key holds, the next one to hand out last.
+    pub free: list[int] = []
+
+    pub def position(self, key: K) -> int:
+        """Return the position of `key`, or -1 when `key` is absent."""
+        match self.handles.get(key):
+            Some(handle) => return self.ranks[handle]
+            None => return -1
+
+    pub def reserve(mut self, count: int) -> None:
+        """Make room for `count` more keys, so that adding them allocates no index storage again."""
+        HashMap.reserve(self.handles, count.saturating_resize[usize]())
+        self.ranks.reserve(count)
+        self.order.reserve(count)
+
+    pub def claim(mut self, key: K) -> Result[int, K]:
+        """
+        Return the position of `key` with one search, or give an absent key the next position, `len(order)`.
+
+        A claimed key moves into the index, and `Err` hands back one copy of it for the caller's entry list. The caller
+        appends its entry before anything else reads the index.
+        """
+        handle = self.next_handle()
+        match find_or_claim(self.handles, key, handle):
+            Ok(found) => return Ok(self.ranks[found])
+            Err(claimed) =>
+                self.take_handle(handle)
+                return Err(claimed)
+
+    pub def claim_with[V](mut self, key: K, make: Callable[() -> V]) -> Result[int, Tuple[K, V]]:
+        """
+        Return the position of `key` like `claim()`, or make a value for an absent key and give it the next position.
+
+        `make` runs only for an absent key, before the key takes its handle, so a `make` that raises leaves the index as
+        it was. `Err` hands back one copy of the key and the value made for it.
+        """
+        handle = self.next_handle()
+        match find_or_claim_with(self.handles, key, handle, make):
+            Ok(found) => return Ok(self.ranks[found])
+            Err(claimed) =>
+                self.take_handle(handle)
+                return Err(claimed)
+
+    pub def push(mut self, key: K) -> None:
+        """Give `key`, which the index does not hold, the next position."""
+        handle = self.next_handle()
+        self.handles.insert(key, handle)
+        self.take_handle(handle)
+
+    pub def remove(mut self, key: K) -> int:
+        """
+        Take `key` out with one search and return the position it held, or return -1 when `key` is absent.
+
+        The caller removes its entry at that position; each later key is renumbered one place toward the front.
+        """
+        match HashMap.remove(self.handles, key):
+            Some(handle) =>
+                # A copy, since the renumbering below writes to `ranks`.
+                position = self.ranks[handle].clone()
+                self.order.remove(position)
+                for later in range(position, len(self.order)):
+                    self.ranks[self.order[later]] = later
+                self.free.append(handle)
+                return position
+            None => return -1
+
+    def next_handle(self) -> int:
+        """Return the handle the next claimed key takes: the last freed one, or a new one."""
+        if len(self.free) > 0:
+            return self.free[len(self.free) - 1]
+        return len(self.ranks)
+
+    def take_handle(mut self, handle: int) -> None:
+        """Record that `handle`, from `next_handle()`, now belongs to a key at the next position."""
+        position = len(self.order)
+        if handle < len(self.ranks):
+            _ = self.free.pop()
+            self.ranks[handle] = position
+        else:
+            self.ranks.append(position)
+        self.order.append(handle)

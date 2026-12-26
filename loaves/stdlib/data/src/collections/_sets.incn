@@ -1,8 +1,6 @@
 """Insertion-ordered and sorted sets for `std.collections`."""
 
-from rust::std::collections import HashMap
-from rust::std::primitive import usize
-from rust::incan_std_data::collections import find_or_claim, lower_positions_after
+from loaf.collections._positions import _PositionIndex
 from loaf.collections._values import (
     _SnapshotIterator,
     _holds_at,
@@ -20,14 +18,14 @@ pub model OrderedSet[T with (Clone, Eq, Hash)]:
     Reinserting an existing value does not duplicate or move it. Iteration follows the order in which values were first
     added. Values need equality and hashing, as `set` values do, so each membership check, addition or removal searches
     the index once and hashes the value once, in expected O(1) time, and `from_iter()` does so once per value. Removing
-    a value moves each later value one place and lowers each later position in one pass over the index, in O(n) time
-    for n values, hashing no other value.
+    the value at position i moves each later value one place and renumbers each of them in the index, in O(n - i) time
+    for n values, hashing no other value; removing the last value moves and renumbers none.
     """
 
     # Values in first-insertion order, no two equal.
     items: list[T] = []
     # The position of each value in `items`.
-    positions: dict[T, int] = {}
+    positions: _PositionIndex[T] = _PositionIndex[T]()
 
     @staticmethod
     def __incan_new() -> Self:
@@ -37,7 +35,7 @@ pub model OrderedSet[T with (Clone, Eq, Hash)]:
         Returns:
             An ordered set with no values.
         """
-        return OrderedSet(items=[], positions={})
+        return OrderedSet(items=[], positions=_PositionIndex[T]())
 
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
@@ -52,7 +50,7 @@ pub model OrderedSet[T with (Clone, Eq, Hash)]:
         """
         mut out = OrderedSet[T]()
         out.items.reserve(len(items))
-        HashMap.reserve(out.positions, len(items).saturating_resize[usize]())
+        out.positions.reserve(len(items))
         for item in items:
             out.add(item)
         return out
@@ -94,7 +92,7 @@ pub model OrderedSet[T with (Clone, Eq, Hash)]:
         Args:
             value: Value to add.
         """
-        match find_or_claim(self.positions, value, len(self.items)):
+        match self.positions.claim(value):
             Ok(_) => pass
             Err(claimed) => self.items.append(claimed)
 
@@ -105,12 +103,9 @@ pub model OrderedSet[T with (Clone, Eq, Hash)]:
         Args:
             value: Value to remove.
         """
-        match HashMap.remove(self.positions, value):
-            Some(position) =>
-                self.items.remove(position)
-                # Each later value moves one place toward the front.
-                lower_positions_after(self.positions, position)
-            None => pass
+        position = self.positions.remove(value)
+        if position >= 0:
+            self.items.remove(position)
 
     pub def contains(self, value: T) -> bool:
         """
@@ -135,9 +130,7 @@ pub model OrderedSet[T with (Clone, Eq, Hash)]:
 
     pub def index_of(self, value: T) -> int:
         """Return the insertion position of `value`, or -1 when it is absent."""
-        match self.positions.get(value):
-            Some(index) => return index
-            None => return -1
+        return self.positions.position(value)
 
 
 @derive(Clone)
