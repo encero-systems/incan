@@ -1,5 +1,6 @@
 """Observe Oven's resident processes and stop them through the product's owner command."""
 
+from rust::std::env::consts import OS
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
@@ -207,7 +208,12 @@ def worker_arguments(command: str) -> Option[str]:
 
 
 pub def process_rows() -> Result[list[ResidentProcess], str]:
-    """Read live process commands in one sample, omitting zombies that already released their resources."""
+    """
+    Read live process commands in one sample, omitting zombies that already released their resources: from `/proc` on
+    Linux, elsewhere as `ps` reports them.
+    """
+    if OS == "linux":
+        return linux_process_rows()
     mut command = Command.new("/bin/ps")
     command.args(["-Aww", "-o", "pid=,stat=,command="]).env("LC_ALL", "C").stdin(Stdio.null())
     report = command.output().map_err((error) => f"cannot observe resident processes: {error}")?
@@ -221,3 +227,46 @@ pub def process_rows() -> Result[list[ResidentProcess], str]:
             tail = row[len(header[0]):].strip()
             rows.append(ResidentProcess(pid=header[0], command=tail[len(header[1]):].strip()))
     return Ok(rows)
+
+
+def linux_process_rows() -> Result[list[ResidentProcess], str]:
+    """Each live process with arguments in `/proc`; one that ends while the table is read has no row."""
+    entries = Path("/proc").iterdir().map_err((error) => f"cannot observe resident processes: {error.message()}")?
+    mut rows: list[ResidentProcess] = []
+    for entry in entries:
+        pid = entry.name()
+        if not decimal(pid):
+            continue
+        if let Ok(stat) = entry.joinpath("stat").read_text("utf-8", "replace"):
+            if let Ok(arguments) = entry.joinpath("cmdline").read_text("utf-8", "replace"):
+                if let Some(row) = linux_process_row(pid, stat, arguments):
+                    rows.append(row)
+    return Ok(rows)
+
+
+pub def linux_process_row(pid: str, stat: str, arguments: str) -> Option[ResidentProcess]:
+    """
+    One `/proc` entry as `ps -o command=` reports it: the NUL-separated arguments joined by spaces. A zombie, a dead
+    entry and a process without arguments, such as a kernel thread, have no row.
+    """
+    parts = stat.split(")")
+    if len(parts) < 2:
+        return None
+    state = [field for field in parts[len(parts) - 1].strip().split(" ") if field != ""]
+    if len(state) == 0 or state[0] in ["Z", "X", "x"]:
+        return None
+    separator = str(RustString.from_utf8(b"\x00").unwrap_or(RustString.new()))
+    command = " ".join([argument for argument in arguments.split(separator) if argument != ""])
+    if command == "":
+        return None
+    return Some(ResidentProcess(pid=pid, command=command))
+
+
+def decimal(text: str) -> bool:
+    """Whether a `/proc` entry name is a nonempty run of decimal digits, that is, a process."""
+    if text == "":
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true

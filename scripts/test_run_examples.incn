@@ -81,7 +81,7 @@ def test_an_unknown_selection_fails_closed() -> Result[None, str]:
 
 
 def configured(compiler: str, choices: list[str], output: Path) -> Settings:
-    """Create deterministic test settings around the host's qualified GNU timeout executable."""
+    """Create deterministic test settings around the `timeout` the gate qualified by its contract."""
     return Settings(compiler=compiler, timeout="timeout", seconds="5", selected=choices, output=output)
 
 

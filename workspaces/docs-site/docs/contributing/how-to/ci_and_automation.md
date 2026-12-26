@@ -29,7 +29,7 @@ Choose one case or area during development. Run the affected families at commit 
 make examples
 ```
 
-Use an installed 0.6 toolchain; Oven prepares dependencies automatically. Tune the per-command deadline with `INCAN_EXAMPLES_TIMEOUT` (default 120 seconds). The runner needs GNU `timeout` or `gtimeout` from coreutils and writes `target/examples/examples.tsv`. Entries in `examples/check-only.txt` are checked; other entry points run. Every failure, including a timeout, fails the target.
+Use an installed 0.6 toolchain; Oven prepares dependencies automatically. Tune the per-command deadline with `INCAN_EXAMPLES_TIMEOUT` (default 120 seconds). The runner needs a `timeout` or `gtimeout` that accepts `--kill-after`, returns the command's own status, ends an expired command with status 124 and kills one that ignores the first signal (GNU coreutils and the Rust coreutils both do), and writes `target/examples/examples.tsv`. Entries in `examples/check-only.txt` are checked; other entry points run. Every failure, including a timeout, fails the target.
 
 ## Package a toolchain
 

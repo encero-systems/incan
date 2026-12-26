@@ -1,10 +1,12 @@
 """The residents an invocation leaves to the Oven test step or a shared home's owner."""
 
+from rust::std::env::consts import OS
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.resident_processes import resident_within
+from proc_identities import linux_command_rows
 from release_processes import ReleaseTermination, release_descendant_pids
 
 # Where the pid, the parent and the command start in a `ps -o pid=,ppid=,command=` row.
@@ -52,21 +54,27 @@ pub def spared_members(custody: ReleaseTermination, places: list[str]) -> Result
     """
     if len(places) == 0 or len(custody.members) == 0:
         return Ok([])
+    text = process_lines()?
+    mut relations: list[tuple[int, int]] = []
+    mut residents: list[int] = []
+    for line in text.split("\n"):
+        if let Some(row) = process_row(line):
+            relations.append((row.pid, row.parent))
+            if shared_resident(row.command, places):
+                residents.append(row.pid)
+    return Ok(release_descendant_pids(relations, residents))
+
+
+def process_lines() -> Result[str, str]:
+    """Every live process's `PID PARENT COMMAND` row: from `/proc` on Linux, elsewhere as `ps` reports them."""
+    if OS == "linux":
+        return linux_command_rows().map_err((error) => f"cannot identify protected residents: {error}")
     mut command = Command.new("/bin/ps")
     command.args(["-Aww", "-o", "pid=,ppid=,command="]).env("LC_ALL", "C").stdin(Stdio.null())
-    match command.output():
-        Err(error) => return Err(f"cannot identify protected residents: {error}")
-        Ok(report) =>
-            if not report.status.success():
-                return Err("/bin/ps could not identify protected residents")
-            mut relations: list[tuple[int, int]] = []
-            mut residents: list[int] = []
-            for line in RustString.from_utf8_lossy(report.stdout).into_owned().split("\n"):
-                if let Some(row) = process_row(line):
-                    relations.append((row.pid, row.parent))
-                    if shared_resident(row.command, places):
-                        residents.append(row.pid)
-            return Ok(release_descendant_pids(relations, residents))
+    report = command.output().map_err((error) => f"cannot identify protected residents: {error}")?
+    if not report.status.success():
+        return Err("/bin/ps could not identify protected residents")
+    return Ok(RustString.from_utf8_lossy(report.stdout).into_owned())
 
 
 pub def process_row(line: str) -> Option[ProcessLine]:

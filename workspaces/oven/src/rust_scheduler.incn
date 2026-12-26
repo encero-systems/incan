@@ -2,6 +2,7 @@
 
 from rust::std::collections import BTreeSet
 from rust::std::env import current_exe
+from rust::std::env::consts import OS
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import available_parallelism
@@ -167,17 +168,21 @@ def scheduler_jobs() -> int:
 
 
 def scheduler_memory() -> int:
-    """Read macOS or Linux physical memory; an unavailable probe fails closed to one 2 GiB unit at a time."""
-    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
-        Err(_) => pass
-        Ok(found) =>
-            if found.status.success():
-                match RustString.from_utf8(found.stdout):
-                    Err(_) => pass
-                    Ok(decoded) =>
-                        text = str(decoded).strip()
-                        if digits_only(text):
-                            return int(text)
+    """
+    Read physical memory from Darwin's `sysctl hw.memsize` or Linux's `/proc/meminfo`; an unavailable probe fails closed
+    to one 2 GiB unit at a time.
+    """
+    if OS == "macos":
+        match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
+            Err(_) => pass
+            Ok(found) =>
+                if found.status.success():
+                    match RustString.from_utf8(found.stdout):
+                        Err(_) => pass
+                        Ok(decoded) =>
+                            text = str(decoded).strip()
+                            if digits_only(text):
+                                return int(text)
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
         match meminfo.read_text("utf-8", "strict"):

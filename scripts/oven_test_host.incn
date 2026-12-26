@@ -1,5 +1,6 @@
 """Read the host's available processors and physical memory for the Oven test scheduler."""
 
+from rust::std::env::consts import OS
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import available_parallelism
@@ -19,14 +20,15 @@ pub def host_cores() -> int:
 
 
 pub def host_memory() -> int:
-    """Physical memory in bytes from `sysctl` or `/proc/meminfo`; zero when neither says."""
-    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
-        Ok(found) =>
-            if found.status.success():
-                text = str(RustString.from_utf8(found.stdout).unwrap_or(RustString.new())).strip()
-                if positive_bytes(text):
-                    return int(text)
-        Err(_) => pass
+    """Physical memory in bytes from Darwin's `sysctl hw.memsize` or Linux's `/proc/meminfo`; zero when neither says."""
+    if OS == "macos":
+        match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
+            Ok(found) =>
+                if found.status.success():
+                    text = str(RustString.from_utf8(found.stdout).unwrap_or(RustString.new())).strip()
+                    if positive_bytes(text):
+                        return int(text)
+            Err(_) => pass
     meminfo = Path("/proc/meminfo")
     if not meminfo.is_file():
         return 0

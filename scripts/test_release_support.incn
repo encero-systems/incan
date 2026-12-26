@@ -295,6 +295,30 @@ def test_cancelled_release_step_reaps_its_spawned_descendant() -> Result[None, s
     return Ok(None)
 
 
+def test_a_step_whose_root_exited_is_not_signaled_and_its_group_still_stops() -> Result[None, str]:
+    """A step that exits before cleanup leaves no pid to signal; the process it left in its group is stopped."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    step = Step(
+        name="exited-root",
+        executable="/bin/sh",
+        arguments=["-c", "/bin/sleep 60 & exit 0"],
+        environment={},
+        remove_environment=[],
+        directory=Some(temporary.path()),
+        log=temporary.path().joinpath("exited.log"),
+        timeout_seconds=60,
+    )
+    running = start_background_step(step)?
+    root = int(running.child.borrow().id())
+    sleep(Duration.from_millis(200))
+    left = [pid for pid in group_members(root)? if pid != root]
+    assert len(left) == 1, f"the exited root's group held {left}"
+    cancel_background_step(running)?
+    remaining = [pid for pid in group_members(root)? if pid != root]
+    assert len(remaining) == 0, f"cleanup of an exited root left {remaining} in its group"
+    return Ok(None)
+
+
 def test_completed_installed_verification_releases_its_engines_and_unit_lease() -> Result[None, str]:
     """An installed records invocation can finish before a nested Bakery's engine releases the inherited unit."""
     temporary = io_result(TemporaryDirectory.try_new())?

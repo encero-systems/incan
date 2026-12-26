@@ -1,11 +1,13 @@
 """Linux process identities read from `/proc`, without starting a process to list them."""
 
+from rust::std::string import String as RustString
 from std.fs import Path
 
 # Where the process group and the start time sit among the `/proc/<pid>/stat` fields after the command's closing
 # parenthesis, which begin with the state: state, parent, group, session, terminal, terminal group, flags, four fault
 # counts, four times, priority, nice, threads, interval timer value, start time.
 const STATE_FIELD: int = 0
+const PARENT_FIELD: int = 1
 const GROUP_FIELD: int = 2
 const START_FIELD: int = 19
 
@@ -28,6 +30,39 @@ pub def linux_identity_rows() -> Result[str, str]:
                     rows.append(row)
             Err(_) => pass
     return Ok("\n".join(rows))
+
+
+pub def linux_command_rows() -> Result[str, str]:
+    """
+    One `PID PARENT COMMAND` row per live process, as `ps -o pid=,ppid=,command=` gives them, the command being its
+    arguments joined by spaces. Exited processes and processes without arguments, such as kernel threads, are left out.
+    """
+    nul = RustString.from_utf8(b"\x00").map_err((error) => error.to_string())?
+    entries = Path("/proc").iterdir().map_err((error) => f"cannot read the process table: {error.message()}")?
+    mut rows: list[str] = []
+    for entry in entries:
+        name = entry.name()
+        if not decimal(name):
+            continue
+        # A process that ends while the table is read has no files left; it is not live, so it has no row.
+        if let Ok(stat) = entry.joinpath("stat").read_text("utf-8", "replace"):
+            if let Some(parent) = live_parent(stat):
+                if let Ok(arguments) = entry.joinpath("cmdline").read_text("utf-8", "replace"):
+                    command = " ".join([argument for argument in arguments.split(str(nul)) if argument != ""])
+                    if command != "":
+                        rows.append(f"{name} {parent} {command}")
+    return Ok("\n".join(rows))
+
+
+pub def live_parent(stat: str) -> Option[str]:
+    """The parent of a live process from its `/proc/<pid>/stat` text, whose command may hold spaces and parentheses."""
+    parts = stat.split(")")
+    if len(parts) < 2:
+        return None
+    fields = [field for field in parts[len(parts) - 1].strip().split(" ") if field != ""]
+    if len(fields) <= PARENT_FIELD or fields[STATE_FIELD] in ["Z", "X", "x"] or not decimal(fields[PARENT_FIELD]):
+        return None
+    return Some(fields[PARENT_FIELD])
 
 
 pub def identity_row(pid: str, stat: str) -> Option[str]:
