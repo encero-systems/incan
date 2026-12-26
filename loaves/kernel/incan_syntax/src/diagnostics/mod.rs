@@ -11,6 +11,7 @@ mod base;
 mod catalog;
 mod miette;
 mod stable;
+mod terminal;
 
 pub use base::{
     CompileError, DiagnosticRanges, DiagnosticRecipe, ErrorKind, RelatedDeclaration, RelatedSpan, SourceExcerpt,
@@ -23,3 +24,4 @@ pub use stable::{
     DiagnosticPhase, DiagnosticRelatedDeclaration, DiagnosticRelatedSpan, SourcePositionIndex, StableDiagnostic,
     catalog_entries, code_for_error, explain, phase_for_typecheck_span, position_for_offset, stable_diagnostic,
 };
+pub use terminal::standard_error_takes_color;

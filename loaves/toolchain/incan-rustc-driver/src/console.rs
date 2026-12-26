@@ -85,6 +85,8 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(all(test, windows))]
+mod screen_tests;
 #[cfg(test)]
 mod tests {
     use super::Capture;

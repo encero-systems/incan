@@ -237,3 +237,20 @@ const CLASSIFIED_CASES: &[SourceRow<Vec<ClassifiedRange>, String>] = &[
         },
     },
 ];
+
+/// CRLF line breaks and a byte-order mark leave every encoded token: a comment ends before the carriage return, and a
+/// string over several lines has the same pieces.
+#[test]
+fn crlf_and_a_byte_order_mark_leave_the_tokens() -> TestResult {
+    let lf = "# about\ndef run() -> str:\n    # inner\n\n    return \"\"\"one\n  two\n\nthree\"\"\"\n";
+    let crlf = lf.replace('\n', "\r\n");
+    let expected = super::semantic_tokens(lf, Some(&parse(lf)?));
+    for source in [crlf.clone(), format!("\u{FEFF}{lf}"), format!("\u{FEFF}{crlf}")] {
+        assert_eq!(
+            super::semantic_tokens(&source, Some(&parse(&source)?)),
+            expected,
+            "{source:?}"
+        );
+    }
+    Ok(())
+}

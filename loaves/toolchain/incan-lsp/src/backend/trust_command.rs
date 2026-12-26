@@ -224,6 +224,7 @@ mod tests {
             "  trust with `oven trust add publisher acme`\nnoise\n",
             "  trust with `oven trust add project /work/demo app`\n",
             "  trust with `oven trust add publisher acme`\n",
+            "  trust with `oven trust add project C:\\work\\demo app`\n",
             "  trust with `oven trust add repository https://example.com/acme/words`\n",
             "  trust with `oven trust add commit https://example.com/acme/words 3f2a9c41d0c8`\n",
             "  trust with `oven trust add commit https://example.com/acme/words`",
@@ -233,6 +234,7 @@ mod tests {
             vec![
                 entry("publisher", &["acme"]),
                 entry("project", &["/work/demo app"]),
+                entry("project", &[r"C:\work\demo app"]),
                 entry("repository", &["https://example.com/acme/words"]),
                 entry("commit", &["https://example.com/acme/words", "3f2a9c41d0c8"]),
             ]

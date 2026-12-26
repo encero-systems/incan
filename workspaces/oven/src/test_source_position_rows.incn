@@ -1,0 +1,25 @@
+"""A source-position row carries byte and character columns; debug data maps bytes and caller locations characters."""
+
+from dwarf_line_program import LineCoordinate, authored_at, line_positions
+
+# Text of 9 bytes and 5 characters (` # 日本`) was removed at byte 20, character 14, of authored line 3.
+const ROW: str = "source/main.incn\t3\t20\t14\t3\t29\t19\t3\t20\t14\t3\t20\t14\n"
+
+
+pub def test_a_point_after_an_elision_maps_in_its_own_kind_of_column() -> Result[None, str]:
+    """The same row moves a byte column by the removed bytes and a character column by the removed characters."""
+    positions = line_positions(ROW)?
+    anchors = positions["source/main.incn"]
+    after_bytes = authored_at(LineCoordinate(line=3, column=22), anchors)
+    after_characters = authored_at(LineCoordinate(line=3, column=16), anchors, characters=true)
+    assert after_bytes.column == 31
+    assert after_characters.column == 21
+    before = authored_at(LineCoordinate(line=3, column=12), anchors)
+    assert before.column == 12
+    return Ok(None)
+
+
+pub def test_a_row_without_both_columns_is_refused() -> Result[None, str]:
+    """A row in the earlier form, with one column per point, is refused rather than read as another position."""
+    assert line_positions("source/main.incn\t3\t14\t3\t20\t3\t14\t3\t14\n").is_err()
+    return Ok(None)

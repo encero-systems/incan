@@ -96,3 +96,45 @@ fn a_path_scope_is_the_physical_folder() -> Result<(), Box<dyn std::error::Error
     );
     Ok(())
 }
+
+/// A source restriction and a policy entry read a Windows path alike: relative to the policy's folder, or whole. A path
+/// that names a drive but no root is refused, though the process's own folder on that drive holds a folder of the name.
+#[cfg(windows)]
+#[test]
+fn a_windows_path_scope_never_depends_on_the_process_s_folder() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("incan-authority-drive-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("granted"))?;
+    let physical = incan_loaf_names::physical(&root.join("granted"))?;
+    let mut declaration = declare("read", 3);
+    declaration.scope = [("path".to_owned(), ScopeValueKind::PhysicalPath)].into();
+    let mut catalog = GrantCatalog::default();
+    catalog.insert(declaration.clone())?;
+    let whole = root.join("granted").to_str().ok_or("not Unicode")?.replace('\\', "/");
+    let held = [ScopeMatch::PathWithin(physical)];
+    let matched = |value: &str| {
+        let source = super::resolve_restriction(declaration.clone(), &["path", value], &root)?;
+        let policy = catalog.resolve(&format!("app.read:path={value}"), &root)?;
+        assert_eq!(policy, [source.clone()]);
+        Ok::<_, GrantPolicyError>(source.scope.into_iter().map(|part| part.matcher).collect::<Vec<_>>())
+    };
+    let (relative, absolute) = (matched("GRANTED"), matched(&whole));
+    // `cargo` and the test runner start this program in a folder; `.` exists there on the drive it lies on.
+    let current = std::env::current_dir()?;
+    let drive = current
+        .to_str()
+        .and_then(|path| path.get(..2))
+        .ok_or("no drive")?
+        .to_owned();
+    let here = [drive.clone(), format!("{drive}.")].map(|value| (value.clone(), matched(&value)));
+    std::fs::remove_dir_all(&root)?;
+    assert_eq!(relative?, held);
+    assert_eq!(absolute?, held);
+    for (value, refused) in here {
+        let invalid = GrantPolicyError::InvalidValue {
+            capability: "app.read".into(),
+            dimension: "path".into(),
+        };
+        assert_eq!(refused, Err(invalid), "{value}");
+    }
+    Ok(())
+}

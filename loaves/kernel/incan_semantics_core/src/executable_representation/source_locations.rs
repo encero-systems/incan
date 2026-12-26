@@ -72,9 +72,9 @@ impl PublishedSource {
     }
 }
 
-/// Build one line index from the producer's own checked source.
+/// Build one line index from the producer's own checked source. Its first line starts after a byte-order mark.
 pub(super) fn line_starts(text: &str) -> Vec<usize> {
-    std::iter::once(0)
+    std::iter::once(crate::native_positions::first_line_start(text))
         .chain(
             text.bytes()
                 .enumerate()
