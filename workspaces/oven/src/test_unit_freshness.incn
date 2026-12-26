@@ -74,6 +74,7 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
     verify_descriptor_selection(setup)?
     verify_clove_symbol_identity(setup)?
     verify_vocabulary_symbol_identity(scratch.path().joinpath("vocabulary-symbols"))?
+    verify_generated_vocabulary_relocation(scratch.path().joinpath("generated-vocabulary"))?
     verify_published_identity(scratch.path().joinpath("publication"))?
     return Ok(None)
 
@@ -141,6 +142,28 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     write(registration, registration_metadata.replace(first_worker, next_worker))?
     republished = unit_key(unit, setup.toolchain)?
     assert published.digest != republished.digest and published.codegen == republished.codegen
+    return Ok(None)
+
+
+def verify_generated_vocabulary_relocation(root: Path) -> Result[None, str]:
+    """Generated adapters keep their native identity when consumer-owned output replaces provider-owned output."""
+    setup = fixture(root)?
+    mut unit = setup.unit.clone()
+    unit.vocabulary = true
+    original_source = setup.root.joinpath("target/incan/vocabulary/main.incn")
+    source = "def main() -> None:\n    pass\n"
+    write(original_source, source)?
+    unit.source = original_source.0
+    original = unit_key(unit, setup.toolchain)?
+    output = root.joinpath("consumer/target/incan/loaves/app/.state")
+    unit.build_output = Some(output.0)
+    unit.source = output.joinpath("vocabulary/main.incn").0
+    write(Path(unit.source), source)?
+    # Other generated adapters are outputs, not additional authored modules of this registration.
+    write(output.joinpath("vocabulary/worker.incn"), "def worker() -> int:\n    return 17\n")?
+    moved = unit_key(unit, setup.toolchain)?
+    assert moved.digest == original.digest, "moving generated output changed the native producer identity"
+    assert moved.codegen == original.codegen, "moving generated output changed the symbol identity"
     return Ok(None)
 
 

@@ -144,7 +144,7 @@ pub def read_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Res
 
 def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[RegistrationUnit, str]:
     """Derive the same host registration identity for the producer and every read-only caller."""
-    directory = Path(unit.project_root).joinpath("target/incan/vocabulary")
+    directory = unit.build_directory().joinpath("vocabulary")
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     entry = entry_module(unit)?
     import_module = vocabulary_import_module(unit, entry)
@@ -179,7 +179,7 @@ def host_registration(described: UnitDescription) -> Result[UnitDescription, str
     a host tool the target's installation also needs, and is not yet built for another target.
     """
     mut unit = described.clone()
-    metadata = Path(unit.project_root).joinpath("target/incan/vocabulary/registration.json")
+    metadata = unit.build_directory().joinpath("vocabulary/registration.json")
     if not metadata.is_file():
         return Err(f"{unit.package}: its vocabulary registers on the build host; build it for the host first")
     if not nested(read_json(metadata)?, "worker").is_null():

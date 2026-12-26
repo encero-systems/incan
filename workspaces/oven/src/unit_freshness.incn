@@ -270,7 +270,8 @@ def source_ledger(unit: UnitDescription, raw_only: bool = false) -> Ledger:
     for the unit shares its pass, so a source whose stamp cannot be proved is read once per command.
     """
     mut project = load_ledger(
-        unit_ledger(unit.project_root, ledger_name(unit)), raw_only=raw_only or unit.kind not in ["program", "test"],
+        unit_ledger(unit.build_directory(), ledger_name(unit)),
+        raw_only=raw_only or unit.kind not in ["program", "test"],
     )
     project.readings = unit.source_readings
     project.pass_reads = unit.source_pass
@@ -776,7 +777,7 @@ def source_contents(
         entry_digest = project.code_digest(Path(unit.source))?
     else:
         entry_digest = project.digest(Path(unit.source))?
-    mut contents = ["entry", entry_scope(Path(unit.source), root), entry_digest]
+    mut contents = ["entry", entry_scope(source_scope_entry(unit), root), entry_digest]
     match graph:
         Some(collected) =>
             # The collection's own paths are physical; bind them under the physical root.
@@ -806,6 +807,13 @@ def source_contents(
         for header in clove.public_headers:
             contents.extend(["clove-header", project.digest(Path(clove.root).joinpath(header))?])
     return Ok(contents)
+
+
+def source_scope_entry(unit: UnitDescription) -> Path:
+    """Keep generated vocabulary adapters in their original logical source scope after output relocation."""
+    if unit.vocabulary:
+        return Path(unit.project_root).joinpath("target/incan/vocabulary").joinpath(Path(unit.source).name())
+    return Path(unit.source)
 
 
 pub def vocabulary_facts(path: Path) -> Result[str, str]:
@@ -874,7 +882,10 @@ def assembled(
 def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], str]:
     """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
     declared = unit.contract_models + unit.c_headers
-    return unit_source_files(unit.source, unit_inventory_root(unit), unit.project_root, declared, project)
+    return unit_source_files(
+        unit.source, unit_inventory_root(unit), unit.project_root, declared, project,
+        entry_neighbors=not unit.vocabulary,
+    )
 
 
 def unit_inventory_root(unit: UnitDescription) -> str:

@@ -37,12 +37,17 @@ def test_units_are_written_only_for_a_compiler_of_this_ovens_record() -> Result[
         Err(reason) =>
             for part in ["driver:", "`graph_rust_demand`", f"`{own}`", "relink the toolchain"]:
                 assert part in reason, reason
-    unit = UnitDescription(
+    mut unit = UnitDescription(
         source="main.incn", project_root=".", source_root=".", package="fixture", version="0", profile="release",
         declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
         graph_rust_cache="facts.rustabi",
     )
-    record = decode_unit_document(encode_unit_document(unit.record())?)?
+    original = encode_unit_document(unit.record())?
+    assert unit.build_directory().0 == Path(".").joinpath("target").joinpath("incan").0
+    unit.build_output = Some("consumer/target/incan/loaves/fixture/release")
+    assert unit.build_directory().0 == "consumer/target/incan/loaves/fixture/release"
+    assert encode_unit_document(unit.record())? == original, "build-state placement changed the compiler input"
+    record = decode_unit_document(original)?
     assert record.graph_rust_demand == Some("facts.rustabi")
     assert read_unit(record).graph_rust_cache == "facts.rustabi"
     return Ok(None)

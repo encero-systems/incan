@@ -268,7 +268,7 @@ def admitted_record_set(unit: UnitDescription) -> Result[Option[str], str]:
     selected = FactBindings(
         externs=native_artifacts(unit.externs), search=set(unit.search), search_index=unit.search_index.unwrap_or(""),
     )
-    units = Path(unit.project_root).joinpath("target/incan/units")
+    units = unit.build_directory().joinpath("units")
     if not units.is_dir():
         return Ok(None)
     for entry in sorted([file.0 for file in io_result(units.iterdir())?]):
@@ -299,7 +299,7 @@ def place_admitted_facts(unit: UnitDescription, facts: Path) -> Result[None, str
         search=set(unit.search),
         search_index=unit.search_index.unwrap_or(""),
     )
-    units = Path(unit.project_root).joinpath("target/incan/units")
+    units = unit.build_directory().joinpath("units")
     mut indexes: list[JsonValue] = []
     if units.is_dir():
         for entry in units.iterdir().map_err((error) => f"cannot {error.message()}")?:

@@ -224,7 +224,7 @@ pub def library_loaf(unit: UnitDescription, key: str, output: Path) -> UnitLoaf:
 
 def library_root(unit: UnitDescription, key: str) -> Result[Path, str]:
     """The shared library's generated root, written only when it is absent or differs."""
-    directory = Path(unit.project_root).joinpath("target/incan/project-library").joinpath(key)
+    directory = unit.build_directory().joinpath("project-library").joinpath(key)
     root = directory.joinpath("lib.incn")
     if root.is_file() and read(root)? == ROOT_TEXT:
         return Ok(root)
