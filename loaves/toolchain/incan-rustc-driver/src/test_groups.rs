@@ -21,6 +21,9 @@ use incan_semantics_core::authority::TEST_CASES_CHANNEL;
 /// The group's native entry.
 pub(crate) const GROUP: &str = "incan_case_group";
 
+/// A batched group's public answer to whether it stopped itself, so the batch runs no later module's group.
+pub(crate) const GROUP_HALTED: &str = "incan_case_group_halted";
+
 /// The environment variable the runner names a group's selected case entries in, separated by commas: the test
 /// runner's member of the launcher's reserved names.
 const SELECTED_CASES: &str = TEST_CASES_CHANNEL;
@@ -105,7 +108,7 @@ impl Blocking {
                 vec![
                     format!("match {PREFIX}_block_on(future):"),
                     format!("    {ok}(_) => pass"),
-                    format!("    {err}(error) => {PREFIX}_fail(f\"{{error}}\")"),
+                    format!("    {err}(error) => return {PREFIX}_fail(f\"{{error}}\")"),
                 ]
             } else {
                 vec![
@@ -151,6 +154,8 @@ pub(crate) fn write_group(writer: &EntryWriter<'_>, members: &[Member], requeste
     );
     if writer.batch.is_some() {
         written.push_str(&group.replacen("\ndef ", "\npub def ", 1));
+        let halted = function(GROUP_HALTED, &[], "bool", &[format!("return len({PREFIX}_halted) > 0")]);
+        written.push_str(&halted.replacen("\ndef ", "\npub def ", 1));
     } else {
         written.push_str(&group);
     }
@@ -163,19 +168,25 @@ pub(crate) fn write_group(writer: &EntryWriter<'_>, members: &[Member], requeste
     Ok(written)
 }
 
-/// Extend the existing selection with a private stop marker and each case's deadline and failure policy.
+/// The line a group prints when it stops itself; the runner reports its later cases as not run.
+const GROUP_STOP: &str = "incan-group-stop";
+
+/// Extend the existing selection with the runner's stop marker and each case's deadline and failure policy. The group
+/// only reads the marker, which the runner writes to stop it; a group that stops itself at a case's deadline or its
+/// exit-first verdict keeps that in memory and reports it on its output stream, so a contained group that may write
+/// no file stops as any other.
 fn group_control() -> String {
     let (ok, err, _, _) = constructor_spellings();
     format!(
         r#"
 
-from rust::std::fs import File as {PREFIX}_File
 from rust::std::path import Path as {PREFIX}_Path
 
 static {PREFIX}_began: list[{PREFIX}_clock] = []
 static {PREFIX}_selection: list[str] = []
 static {PREFIX}_limits: dict[str, int] = {{}}
 static {PREFIX}_stops: dict[str, str] = {{}}
+static {PREFIX}_halted: list[bool] = []
 
 def {PREFIX}_read_control() -> None:
     match {PREFIX}_read_selection("{SELECTED_CASES}"):
@@ -193,11 +204,16 @@ def {PREFIX}_selected(entry: str) -> bool:
     return selected == "" or entry in selected.split(",")
 
 def {PREFIX}_stopped() -> bool:
-    return len({PREFIX}_selection) > 1 and {PREFIX}_Path.new({PREFIX}_selection[1]).is_file()
+    if len({PREFIX}_halted) > 0:
+        return true
+    if len({PREFIX}_selection) < 2 or {PREFIX}_selection[1] == "":
+        return false
+    return {PREFIX}_Path.new({PREFIX}_selection[1]).is_file()
 
 def {PREFIX}_stop() -> None:
-    if len({PREFIX}_selection) > 1:
-        assert {PREFIX}_File.create({PREFIX}_selection[1]).is_ok()
+    if len({PREFIX}_halted) == 0:
+        {PREFIX}_halted.append(true)
+        println("{GROUP_STOP}")
 
 def {PREFIX}_begin(entry: str) -> None:
     if len({PREFIX}_began) == 0:
@@ -241,7 +257,7 @@ fn shared_storage(writer: &EntryWriter<'_>, fixture: &FixtureInfo, blocking: &Bl
         ));
         body.push(format!("        {ok}(value) => {PREFIX}_scope_{name}.append(value)"));
         body.push(format!(
-            "        {err}(_) => {PREFIX}_fail(\"fixture `{name}` did not set up\")"
+            "        {err}(_) => return {PREFIX}_fail(\"fixture `{name}` did not set up\")"
         ));
     } else {
         body.extend(setup.iter().map(|line| format!("    {line}")));
@@ -296,7 +312,7 @@ fn yield_entry(writer: &EntryWriter<'_>, fixture: &FixtureInfo, blocking: &Block
                 format!("{PREFIX}_entering.append({start})"),
                 format!("match {PREFIX}_spawn(() => {GROUP}_enter_{name}_blocking()).join():"),
                 format!("    {ok}(_) => pass"),
-                format!("    {err}(_) => {PREFIX}_fail(\"fixture `{name}` did not finish\")"),
+                format!("    {err}(_) => return {PREFIX}_fail(\"fixture `{name}` did not finish\")"),
             ],
         ));
     }
@@ -412,10 +428,10 @@ fn member_helpers(member: &Member, position: usize, blocking: &Blocking) -> Stri
 }
 
 /// A helper that turns a case's `Err` into the failure the group catches.
-fn raise_helper(position: usize, returns: &str) -> String {
+pub(crate) fn raise_helper(position: usize, returns: &str) -> String {
     let (ok, err, _, _) = constructor_spellings();
     format!(
-        "\n\ndef {GROUP}_raise_{position}(outcome: {returns}) -> {NONE_TYPE_NAME}:\n    match outcome:\n        {ok}(_) => pass\n        {err}(error) => {PREFIX}_fail(f\"Error: {{error:?}}\")\n"
+        "\n\ndef {GROUP}_raise_{position}(outcome: {returns}) -> {NONE_TYPE_NAME}:\n    match outcome:\n        {ok}(_) => pass\n        {err}(error) => return {PREFIX}_fail(f\"Error: {{error:?}}\")\n"
     )
 }
 
