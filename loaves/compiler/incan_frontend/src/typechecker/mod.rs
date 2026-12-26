@@ -57,6 +57,7 @@ pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]
 pub(crate) use body_check::CheckedBodyInputError;
 pub use check_work::CheckWork;
+pub use map_entry_lint::map_entry_sites;
 pub(crate) mod canonical_nodes;
 mod check_expr;
 mod check_stmt;
@@ -81,6 +82,7 @@ mod hash_key_inference;
 mod helpers;
 mod json_member_requirements;
 mod lowering_facts;
+mod map_entry_lint;
 mod member_bindings;
 mod member_owners;
 mod module_imports;
@@ -589,6 +591,9 @@ pub struct TypeChecker {
     /// Callable bodies containing an optional dictionary lookup whose matched payload may borrow its stored entry.
     /// The marker only activates canonical graph construction and is consumed when that body is finalized.
     dictionary_lookup_bodies: HashSet<CanonicalSymbolId>,
+    /// Callable bodies that bind a new local to the entry `setdefault` returns. That local is a returned view, as a
+    /// local bound to a declared `Reference[T]` result is, so the marker activates the executable ownership proof.
+    entry_view_bodies: HashSet<CanonicalSymbolId>,
     /// Callable bodies containing a loop whose non-copyable item may be transferred by the body. The marker only
     /// activates canonical graph construction; the graph decides whether the transfer actually occurs.
     loop_item_bodies: HashSet<CanonicalSymbolId>,
@@ -700,6 +705,11 @@ pub struct TypeChecker {
     /// The branch value, a match arm or a `break` value, being checked without a destination of its own. A Result or
     /// Option constructor written as that whole value leaves its open side to the other branches.
     branch_value_without_destination: Option<Span>,
+    /// The match written as a statement that is being checked: its value is discarded, so its arms do not unify.
+    discarded_match: Option<Span>,
+    /// The matches that are a value-returning body's trailing value (#2025): their value is the body's result, so
+    /// they are not discarded as a match written as a statement is.
+    trailing_value_matches: Vec<Span>,
     /// Statement-block identities used to scope pending generic-call bindings.
     statement_blocks: StatementBlockState,
     /// Slot identities currently readable in the active control-flow path.

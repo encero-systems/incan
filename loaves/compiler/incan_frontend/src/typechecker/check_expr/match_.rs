@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expr, Literal, MatchArm, MatchBody, Pattern, PatternArg, Span, Spanned, Statement, Type};
+use crate::ast::{Expr, Literal, MatchArm, MatchBody, Pattern, PatternArg, Span, Spanned, Type};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{
@@ -23,6 +23,11 @@ use super::match_coverage::{coverage_row_head_is_wild, expand_coverage_heads};
 mod enum_payloads;
 mod match_checking;
 mod patterns;
+
+#[cfg(test)]
+#[path = "match_/discarded_match_tests.rs"]
+mod discarded_match_tests;
+
 use crate::typechecker::check_stmt::{TupleShape, classify_tuple_shape};
 
 #[derive(Clone)]
@@ -230,18 +235,6 @@ impl RustEnumPatternResolution {
             names: Vec::new(),
         }
     }
-}
-
-/// Whether a statement block cannot complete, because its last statement leaves it: a `return`, `break` or `continue`.
-///
-/// A `match` arm with such a body produces no value of its own, so it does not take part in unifying the arm types.
-fn block_cannot_complete(stmts: &[Spanned<Statement>]) -> bool {
-    stmts.last().is_some_and(|stmt| {
-        matches!(
-            stmt.node,
-            Statement::Return(_) | Statement::Break(_) | Statement::Continue
-        )
-    })
 }
 
 impl TypeChecker {

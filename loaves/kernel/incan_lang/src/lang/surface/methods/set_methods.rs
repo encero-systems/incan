@@ -19,7 +19,7 @@ pub const SET_METHODS: &[SetMethodInfo] = &[
         SetMethodId::Add,
         "add",
         &[],
-        "Add a value to the set.",
+        "Add a value to the set, and return `true` when it was not there before.",
         RFC::_009,
         Since(0, 1),
     ),

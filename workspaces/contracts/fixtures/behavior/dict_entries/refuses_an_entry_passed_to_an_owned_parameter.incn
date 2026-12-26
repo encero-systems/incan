@@ -1,0 +1,14 @@
+# behavior: the entry setdefault returns is a view of the stored value, so an Owned parameter cannot take it, called directly as for a bound entry
+# expect-diagnostic: INCAN-T0126
+
+def take(values: Owned[list[int]]) -> int:
+    return len(values)
+
+
+def first(mut table: dict[str, list[int]], word: str) -> int:
+    return take(table.setdefault(word, []))
+
+
+def main() -> None:
+    mut table: dict[str, list[int]] = {}
+    println(first(table, "a"))

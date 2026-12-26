@@ -86,6 +86,7 @@ fn lower_typed_builtin_method(
             return lower_text_codec_method(builder, false, true, arguments, destination, span);
         }
         Some(BytesMethodId::AsSlice) => return lower_bytes_as_slice(builder, arguments, destination, span),
+        Some(BytesMethodId::Len) => return lower_list_builtin(builder, arguments, destination, span),
         None => {}
     }
     match target.builtin_frozen_bytes() {

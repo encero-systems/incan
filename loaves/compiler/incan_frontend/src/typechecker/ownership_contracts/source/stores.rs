@@ -22,7 +22,8 @@ pub(super) enum BuiltinInput<'a> {
 }
 
 /// Use the selected builtin identity and checked receiver type to recover the destination of a written slot.
-/// The lookup and membership methods observe their inputs even when the argument type matches a stored slot.
+/// The lookup and membership methods, and the key of `pop`, observe their inputs even when the argument type matches a
+/// stored slot.
 pub(super) fn builtin_input(
     method: BuiltinMethodId,
     receiver: Option<&ResolvedType>,
@@ -37,12 +38,16 @@ pub(super) fn builtin_input(
         (BuiltinMethodId::List(ListMethodId::Append) | BuiltinMethodId::Set(SetMethodId::Add), [element], 0) => {
             Some(BuiltinInput::Store(element))
         }
-        (BuiltinMethodId::Dict(DictMethodId::Insert), [_, _], slot) => arguments.get(slot).map(BuiltinInput::Store),
+        (BuiltinMethodId::Dict(DictMethodId::Insert | DictMethodId::SetDefault), [_, _], slot) => {
+            arguments.get(slot).map(BuiltinInput::Store)
+        }
+        // `pop(key, default)` returns `default` itself when no entry holds the key, so the default moves in.
+        (BuiltinMethodId::Dict(DictMethodId::Pop), [_, value], 1) => Some(BuiltinInput::Store(value)),
         (BuiltinMethodId::List(ListMethodId::Extend), [element], 0) => Some(BuiltinInput::Extend(element)),
         (
             BuiltinMethodId::List(ListMethodId::Append | ListMethodId::Extend)
             | BuiltinMethodId::Set(SetMethodId::Add)
-            | BuiltinMethodId::Dict(DictMethodId::Insert),
+            | BuiltinMethodId::Dict(DictMethodId::Insert | DictMethodId::SetDefault),
             _,
             _,
         ) => None,

@@ -1,7 +1,7 @@
 //! `bytes` method surface vocabulary.
 //!
-//! Runtime `bytes` values expose the text return trip here; byte-level helpers stay on the `FrozenBytes` and
-//! builtin surfaces.
+//! Runtime `bytes` values expose the text return trip and their length here; byte-level helpers stay on the
+//! `FrozenBytes` and builtin surfaces.
 
 use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
@@ -12,6 +12,8 @@ pub enum BytesMethodId {
     Decode,
     /// Borrow the runtime byte buffer as its immutable native slice view.
     AsSlice,
+    /// `data.len()` returns the number of bytes, as `str.len()` returns the number of its scalars.
+    Len,
 }
 
 pub type BytesMethodInfo = LangItemInfo<BytesMethodId>;
@@ -31,6 +33,14 @@ pub const BYTES_METHODS: &[BytesMethodInfo] = &[
         "as_slice",
         &[],
         "Borrow the runtime byte buffer as an immutable native byte slice.",
+        RFC::_009,
+        Since(0, 6),
+    ),
+    info(
+        BytesMethodId::Len,
+        "len",
+        &[],
+        "Return the number of bytes.",
         RFC::_009,
         Since(0, 6),
     ),
@@ -55,6 +65,7 @@ pub const fn info_for(id: BytesMethodId) -> &'static BytesMethodInfo {
     match id {
         BytesMethodId::Decode => const { &BYTES_METHODS[0] },
         BytesMethodId::AsSlice => const { &BYTES_METHODS[1] },
+        BytesMethodId::Len => const { &BYTES_METHODS[2] },
     }
 }
 

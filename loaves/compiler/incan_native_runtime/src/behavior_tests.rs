@@ -10,49 +10,50 @@ use crate::{
     begin_unit_module_initialization, bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or,
     borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_json_result,
     checked_mul_u8, checked_newtype_result, checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload,
-    clone_dict, clone_list, clone_set, clone_zip, concat_bytes, concat_list, concat_text, contains_dict, contains_list,
-    contains_set, contains_text, copy_frozen_bytes, count_generator, count_list, debug_bool, debug_float, debug_int,
-    debug_model, debug_text, debug_unit, debug_value, decimal_from_parts, decode_replacement_policy, default_dict,
-    deserialize_model, display_type_parameter, display_value, empty_dict, empty_generator, empty_list, empty_set,
-    end_unit_module_initialization, ends_text, enumerate_bytes, enumerate_generator, enumerate_slice, enumerate_text,
-    equal_decimal, equal_dict, equal_list, equal_model, equal_set, equal_text, extend_dict, extend_list,
-    extend_list_set, extend_set, filter_bool_generator, filter_float_generator, filter_int_generator,
-    find_int_generator, flat_map_int_generator, flat_map_int_generators, flat_map_int_set_generator,
-    flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8, float_step_generator,
-    float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool, format_carrier, format_decimal,
-    format_f32, format_f64, format_float, format_frozen, format_i8, format_int, format_isize, format_u128,
-    format_usize, format_validation_error, freeze_list, frozen_bytes_view, frozen_dict_contains, frozen_dict_get,
-    frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get,
-    frozen_dict_text_keys, frozen_list_byte_items, frozen_list_items, frozen_list_length, frozen_list_length_ref,
-    frozen_list_text_items, frozen_set_items, frozen_set_length, frozen_set_length_ref, frozen_set_text_items,
-    get_dict, get_list, greater_decimal, greater_equal_decimal, greater_equal_model, greater_equal_text, greater_model,
-    greater_text, index_list, initialize_binding, insert_dict, insert_set, int_callable_step_generator, int_f32,
-    int_f64, int_i16, int_i128, int_isize, int_step_generator, int_u8, int_u64, int_u128, int_usize,
-    invalid_decoder_options, invalid_utf8_error, is_finite_f32, is_finite_f64, is_nan_f32, is_nan_f64,
-    item_callable_step_generator, join_text, keys_dict, length_dict, length_frozen_bytes, length_list, length_set,
-    length_text, less_decimal, less_equal_decimal, less_equal_model, less_equal_text, less_model, less_text,
-    list_generator, lower_text, make_coded_validation_error, make_validation_error, map_bool_generator,
-    map_float_generator, map_int_generator, map_text_callable_generator, maximum_bool, maximum_float, maximum_int,
-    maximum_text, minimum_bool, minimum_float, minimum_int, minimum_text, missing_err, missing_ok, missing_some,
-    missing_some_with, negate_i8, negate_i128, negate_isize, not_contains_text, nth_dict, nth_set, once_generator,
-    optional_dict, own_static_bytes, parse_float, parse_int, parse_newtype_int, poll_generator, poll_zip, pop_list,
-    power_f32, power_f64, power_i8, power_i32, power_i64, power_u8, power_u128, py_floor_div_f32, py_floor_div_i8,
-    py_floor_div_i128, py_floor_div_u8, py_mod_f64, py_mod_i8, py_mod_i32, py_mod_i128, race_pair, raise_value_error,
-    range_generator, read_file_text, read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit,
-    read_static_int_set_in_unit, read_static_text_in_unit, read_static_text_int_dict_in_unit, reborrow_list_mut,
-    reduce_int_generator, register_callable_name, remove_list, repeat_list, replace_text, run_async_entry,
-    run_future_entry, run_result_future_entry, saturating_add_u8, saturating_mul_u8, saturating_pow_u8,
-    saturating_sub_u8, serialize_bool, serialize_float, serialize_int, serialize_model, serialize_string,
-    set_generator, set_list, skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text,
-    slice_text_bounds, sorted_float, sorted_list, split_default_text, split_text, split_whitespace_text, starts_text,
-    str_callable_step_generator, strip_text, sum_dict_keys, sum_generator, sum_int_generator, sum_list, sum_range,
-    sum_set, swap_list, take_generator, take_while_int_generator, text_codec_encoding_valid, text_codec_errors_valid,
-    text_items, text_scalar_at, text_scalar_width, truth_bool, truth_float, truth_int, truth_list, truth_text,
-    unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some, unwrap_err,
-    unwrap_none, upper_text, validate_encoder_label, validate_newtype_constraint, validate_range, values_dict,
-    wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8, write_file_text, write_static_bool_in_unit,
-    write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit, write_static_text_in_unit,
-    write_static_text_int_dict_in_unit, zip_generators, zip_lists, zip_lists_generator,
+    clone_dict, clone_list, clone_set, clone_zip, concat_bytes, concat_list, concat_text, contains_bytes,
+    contains_dict, contains_list, contains_set, contains_text, copy_frozen_bytes, count_generator, count_list,
+    debug_bool, debug_float, debug_int, debug_model, debug_text, debug_unit, debug_value, decimal_from_parts,
+    decode_replacement_policy, default_dict, deserialize_model, display_type_parameter, display_value, empty_dict,
+    empty_generator, empty_list, empty_set, end_unit_module_initialization, ends_text, enumerate_bytes,
+    enumerate_generator, enumerate_slice, enumerate_text, equal_decimal, equal_dict, equal_list, equal_model,
+    equal_set, equal_text, extend_dict, extend_list, extend_list_set, extend_set, filter_bool_generator,
+    filter_float_generator, filter_int_generator, find_int_generator, flat_map_int_generator, flat_map_int_generators,
+    flat_map_int_set_generator, flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8,
+    float_step_generator, float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool,
+    format_carrier, format_decimal, format_f32, format_f64, format_float, format_frozen, format_i8, format_int,
+    format_isize, format_u128, format_usize, format_validation_error, freeze_list, frozen_bytes_view,
+    frozen_dict_contains, frozen_dict_get, frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref,
+    frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys, frozen_list_byte_items, frozen_list_items,
+    frozen_list_length, frozen_list_length_ref, frozen_list_text_items, frozen_set_items, frozen_set_length,
+    frozen_set_length_ref, frozen_set_text_items, get_dict, get_list, greater_decimal, greater_equal_decimal,
+    greater_equal_model, greater_equal_text, greater_model, greater_text, index_list, initialize_binding, insert_dict,
+    insert_set, int_callable_step_generator, int_f32, int_f64, int_i16, int_i128, int_isize, int_step_generator,
+    int_u8, int_u64, int_u128, int_usize, invalid_decoder_options, invalid_utf8_error, is_finite_f32, is_finite_f64,
+    is_nan_f32, is_nan_f64, item_callable_step_generator, items_dict, join_text, keys_dict, length_dict,
+    length_frozen_bytes, length_list, length_set, length_text, less_decimal, less_equal_decimal, less_equal_model,
+    less_equal_text, less_model, less_text, list_generator, lower_text, make_coded_validation_error,
+    make_validation_error, map_bool_generator, map_float_generator, map_int_generator, map_text_callable_generator,
+    maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float, minimum_int, minimum_text,
+    missing_err, missing_ok, missing_some, missing_some_with, negate_i8, negate_i128, negate_isize, not_contains_bytes,
+    not_contains_text, nth_dict, nth_set, once_generator, optional_dict, own_static_bytes, parse_float, parse_int,
+    parse_newtype_int, poll_generator, poll_zip, pop_list, power_f32, power_f64, power_i8, power_i32, power_i64,
+    power_u8, power_u128, py_floor_div_f32, py_floor_div_i8, py_floor_div_i128, py_floor_div_u8, py_mod_f64, py_mod_i8,
+    py_mod_i32, py_mod_i128, race_pair, raise_value_error, range_generator, read_file_text, read_static_bool_in_unit,
+    read_static_float_in_unit, read_static_int_in_unit, read_static_int_set_in_unit, read_static_text_in_unit,
+    read_static_text_int_dict_in_unit, reborrow_list_mut, reduce_int_generator, register_callable_name, remove_list,
+    repeat_list, replace_text, run_async_entry, run_future_entry, run_result_future_entry, saturating_add_u8,
+    saturating_mul_u8, saturating_pow_u8, saturating_sub_u8, serialize_bool, serialize_float, serialize_int,
+    serialize_model, serialize_string, set_generator, set_list, skip_generator, skip_while_int_generator, slice_list,
+    slice_list_view, slice_text, slice_text_bounds, sorted_float, sorted_list, split_default_text, split_text,
+    split_whitespace_text, starts_text, str_callable_step_generator, strip_text, sum_dict_keys, sum_generator,
+    sum_int_generator, sum_list, sum_range, sum_set, swap_list, take_generator, take_while_int_generator,
+    text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width, truth_bool,
+    truth_float, truth_int, truth_list, truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model,
+    unequal_set, unequal_text, unexpected_some, unwrap_err, unwrap_none, upper_text, validate_encoder_label,
+    validate_newtype_constraint, validate_range, values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8,
+    wrapping_sub_u8, write_file_text, write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit,
+    write_static_int_set_in_unit, write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators,
+    zip_lists, zip_lists_generator,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -392,13 +393,14 @@ mod numbers {
 
 mod texts {
     use super::{
-        FrozenBytesCarrier, FrozenCarrier, concat_bytes, concat_text, contains_text, copy_frozen_bytes,
+        FrozenBytesCarrier, FrozenCarrier, concat_bytes, concat_text, contains_bytes, contains_text, copy_frozen_bytes,
         decode_replacement_policy, ends_text, enumerate_bytes, enumerate_slice, enumerate_text, equal_text,
         format_frozen, frozen_bytes_view, greater_equal_text, greater_text, invalid_decoder_options,
         invalid_utf8_error, join_text, length_frozen_bytes, length_text, less_equal_text, less_text, lower_text,
-        not_contains_text, panic_message, replace_text, slice_text, slice_text_bounds, split_default_text, split_text,
-        split_whitespace_text, starts_text, strip_text, text, text_codec_encoding_valid, text_codec_errors_valid,
-        text_items, text_scalar_at, text_scalar_width, unequal_text, upper_text, validate_encoder_label,
+        not_contains_bytes, not_contains_text, panic_message, replace_text, slice_text, slice_text_bounds,
+        split_default_text, split_text, split_whitespace_text, starts_text, strip_text, text,
+        text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width,
+        unequal_text, upper_text, validate_encoder_label,
     };
 
     /// Strip, case changes, length, slicing (bounds, negative starts and steps), replace and concatenation work on
@@ -525,6 +527,25 @@ mod texts {
         assert_eq!(joined.capacity(), 4);
         assert_eq!(concat_bytes(b"", b""), Vec::<u8>::new());
     }
+
+    /// A needle occurs in bytes as a contiguous run, at the start, the end or across a repeated first byte; the empty
+    /// needle occurs everywhere, a longer needle nowhere, and `not in` is the exact negation.
+    #[test]
+    fn bytes_membership_finds_contiguous_runs() {
+        let frozen = FrozenBytesCarrier::new(b"aab\xff");
+        for (haystack, needle, found) in [
+            (&b"aab\xff"[..], &b"ab"[..], true),
+            (frozen_bytes_view(&frozen), &b"\xff"[..], true),
+            (&b"aab"[..], &b"aa"[..], true),
+            (&b"aab"[..], &b""[..], true),
+            (&b""[..], &b""[..], true),
+            (&b"aab"[..], &b"ba"[..], false),
+            (&b"ab"[..], &b"abc"[..], false),
+        ] {
+            assert_eq!(contains_bytes(haystack, needle), found, "{haystack:?} {needle:?}");
+            assert_eq!(not_contains_bytes(haystack, needle), !found, "{haystack:?} {needle:?}");
+        }
+    }
 }
 
 mod lists_and_collections {
@@ -534,10 +555,10 @@ mod lists_and_collections {
         HashMap, HashSet, append_list, borrow_list_mut, borrow_mut_dict, clone_dict, clone_list, clone_set, clone_zip,
         concat_list, contains_dict, contains_list, contains_set, count_list, default_dict, empty_dict, empty_list,
         empty_set, equal_dict, equal_list, equal_set, extend_dict, extend_list, extend_list_set, extend_set, get_dict,
-        get_list, index_list, insert_dict, insert_set, keys_dict, length_dict, length_list, length_set, nth_dict,
-        nth_set, optional_dict, panic_message, poll_zip, pop_list, reborrow_list_mut, remove_list, repeat_list,
-        set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, text, unequal_dict, unequal_list,
-        unequal_set, values_dict, zip_lists, zip_lists_generator,
+        get_list, index_list, insert_dict, insert_set, items_dict, keys_dict, length_dict, length_list, length_set,
+        nth_dict, nth_set, optional_dict, panic_message, poll_zip, pop_list, reborrow_list_mut, remove_list,
+        repeat_list, set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, text, unequal_dict,
+        unequal_list, unequal_set, values_dict, zip_lists, zip_lists_generator,
     };
 
     /// List reads and writes accept negative indices as Python does, and sorting, slicing, search, concatenation and
@@ -619,6 +640,9 @@ mod lists_and_collections {
         let mut items = values_dict(&values);
         items.sort();
         assert_eq!(items, vec![1, 12]);
+        let mut pairs = items_dict(&values);
+        pairs.sort();
+        assert_eq!(pairs, vec![(text("a"), 1), (text("b"), 12)]);
         assert!(equal_dict(&values, &clone_dict(&values)));
         assert!(unequal_dict(&values, &empty_dict()));
         let first = nth_dict(&values, 0);

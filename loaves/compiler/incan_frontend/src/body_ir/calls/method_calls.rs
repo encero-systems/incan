@@ -2,9 +2,10 @@
 
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BuiltinFnId, BuiltinMethodId, CallLoweringSite, CollectionTypeId,
-    CompilerNodeId, DeclaredSlot, HirSourceSpan, IncanCallableParamKind, IncanPrimitiveType, IncanType, ListMethodId,
-    MethodCallBinding, OptionMethodId, ResolvedType, ResultMethodId, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
-    collect, collection_method_changes_receiver, collections, fixed_elements, hir_span, plan_declared_args,
+    CompilerNodeId, DeclaredSlot, DictMethodId, HirSourceSpan, IncanCallableParamKind, IncanPrimitiveType, IncanType,
+    ListMethodId, MethodCallBinding, OptionMethodId, ResolvedType, ResultMethodId, SemanticSourceTargetKind,
+    TypeCheckInfo, ast, bir, collect, collection_method_changes_receiver, collections, fixed_elements, hir_span,
+    plan_declared_args,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -335,6 +336,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         hir_span_value: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if target.builtin_operation() == Some(BuiltinMethodId::Dict(DictMethodId::SetDefault)) {
+            return self.push_stored_value_loan(target, call_args, ty, scope, hir_span_value, out);
+        }
         let receiver_argument = match call_args.first() {
             Some(bir::ArgumentElement::One(operand)) => Some(operand.clone()),
             _ => None,
@@ -408,6 +412,50 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         );
         self.record_aggregate_view_temporary_dependencies(&result, aggregate_source);
         result
+    }
+
+    /// Call `setdefault` into an exclusive loan of the stored value and read the value through it. A receiver place
+    /// takes the loan's referent, so a changing method changes the value in the dict, and a new local bound to the
+    /// call aliases it; any other value use copies a scalar out and copies anything else, as a read of any stored
+    /// element does. The loan is recorded as the dict's entry for the key, which proof checks of an alias read.
+    fn push_stored_value_loan(
+        &mut self,
+        target: bir::MethodTarget,
+        call_args: Vec<bir::ArgumentElement>,
+        value: IncanType,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let loan = self.new_temp(IncanType::RefMut(Box::new(value.clone())), scope, span);
+        // The loan's referent is the dict's entry for the key: a local bound to it is checked as that entry's alias.
+        if let [
+            bir::ArgumentElement::One(bir::Operand::Place(table)),
+            bir::ArgumentElement::One(key),
+            ..,
+        ] = call_args.as_slice()
+        {
+            let mut entry = table.place.clone();
+            entry.projection.push(bir::PlaceElem::Index(Box::new(key.clone())));
+            self.indexed_alias_sources.insert(loan, entry);
+        }
+        out.push(bir::Statement {
+            kind: bir::StatementKind::Call {
+                destination: Some(bir::Place::from_local(loan)),
+                callee: bir::Callee::Method(target),
+                args: call_args,
+                may_panic: false,
+            },
+            span,
+        });
+        let mut stored = bir::Place::from_local(loan);
+        stored.projection.push(bir::PlaceElem::Deref);
+        let fact = if value.abi_v0_facts().ownership.is_trivially_copy() {
+            bir::OwnershipFact::Copy
+        } else {
+            bir::OwnershipFact::Clone
+        };
+        bir::Operand::place(stored, fact, false)
     }
 
     /// Select method identity and declaration slots in checked precedence order before evaluating the receiver.

@@ -1123,7 +1123,30 @@ const ENTRY_ERROR_NOT_REPORTABLE: DiagnosticCatalogEntry = DiagnosticCatalogEntr
     docs_url: None,
 };
 
+const MAP_ENTRY: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0152",
+    title: "Dict test before an insert or an index",
+    severity: "hint",
+    phase: "typecheck",
+    summary: "A presence test on a dict key is followed by an insert or an index of the same key, where one dict method does both.",
+    explanation: "`if key not in table: table[key] = default` and `if key in table: table[key] ...` look the key up twice. `table.setdefault(key, default)` inserts the default only when the key is absent and returns the stored value, and `table.get(key)` answers presence and lends the value in one call.",
+    examples: &[
+        "def bump(mut counts: dict[str, int], key: str) -> None:\n    if key not in counts:\n        counts[key] = 0\n    counts[key] += 1",
+    ],
+    common_causes: &[
+        "Code written before `setdefault` and `pop` were available, or carried over from a language without them.",
+    ],
+    fixes: &[
+        "Write `table.setdefault(key, default)` for test-then-insert, and `match table.get(key)` for test-then-index.",
+    ],
+    docs_url: None,
+};
+
+/// Stable diagnostic identity for the preview lint that names a dict test before an insert or an index.
+pub const MAP_ENTRY_CODE: &str = MAP_ENTRY.code;
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    MAP_ENTRY,
     ENTRY_ERROR_NOT_REPORTABLE,
     RETIRED_RUST_IMPORT_PATH,
     CONSTRAINED_SCALAR_VALUE,

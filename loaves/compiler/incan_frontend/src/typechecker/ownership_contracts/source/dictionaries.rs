@@ -100,6 +100,42 @@ impl Builder<'_> {
         Ok(Some(outgoing))
     }
 
+    /// Evaluate a `setdefault` call that a method is called on, and hand the method its result: an exclusive loan of
+    /// the dictionary entry the call selects. The loan lives until the method's own access, so an argument of that
+    /// method that reads or changes the dictionary is an access while the view lives (`INCAN-T0126`). Any other
+    /// receiver, or a dictionary that is not a place, is not this view and returns `None`.
+    pub(super) fn setdefault_receiver(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        incoming: &[usize],
+    ) -> Result<Option<(Path, Vec<usize>)>, Unavailable> {
+        let Expr::MethodCall(dictionary, _, _, arguments) = &receiver.node else {
+            return Ok(None);
+        };
+        if self.checker.type_info.resolved_builtin_method_call(receiver.span)
+            != Some(BuiltinMethodId::Dict(DictMethodId::SetDefault))
+        {
+            return Ok(None);
+        }
+        let [CallArg::Positional(key), CallArg::Positional(_)] = arguments.as_slice() else {
+            return Ok(None);
+        };
+        let Some(mut source) = self.optional_place(dictionary)? else {
+            return Ok(None);
+        };
+        let outgoing = self.expression(receiver, incoming.to_vec(), false)?;
+        source.place.projection.push(Projection::Element(key.span));
+        let loan = self.call_loan(source.clone(), true, true, receiver.span);
+        let outgoing = self.event(outgoing, Event::Borrow(loan), receiver.span);
+        Ok(Some((
+            Path {
+                place: source.place,
+                through: Some(loan),
+            },
+            outgoing,
+        )))
+    }
+
     /// Retain one lookup's exact source and binding loans once.
     fn record_dictionary_lookup(
         &mut self,
