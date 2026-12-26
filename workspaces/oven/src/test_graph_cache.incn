@@ -2,10 +2,10 @@
 
 from std.fs import Path
 from rust::incan_std_testing import TestEnv
-from rust::std::os::unix::net import UnixListener
 from rust::std::time import Instant
 from std.json import JsonValue, parse
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.ipc import LocalListener
 from files import make_directory, read_bytes, write
 from freshness_fixtures import write as write_fixture
 from graph_cache import (
@@ -66,7 +66,7 @@ pub def test_source_tree_skips_the_bakery_and_other_socket_entries(mut env: Test
     write(asset, "authored asset")?
     write(store.joinpath("generated.incn"), "not an authored input")?
     socket = project.joinpath("listener.sock")
-    assert UnixListener.bind(socket.0).is_ok(), socket.0
+    assert LocalListener.bind(socket.0).is_ok(), socket.0
     assert socket.exists(), socket.0
     observed = tree_inputs(project)?
     assert len(observed) == 4 and observed[0] == source.0 and observed[2] == asset.0, str(observed)

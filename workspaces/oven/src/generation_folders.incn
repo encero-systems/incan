@@ -10,6 +10,7 @@ level that they do not know alone, so two generations share one location and eac
 from std.fs import Path
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
+from pub::incan_platform.ipc import make_own_folder
 from pub::incan_platform.store import UNSUFFIXED_GENERATION
 
 const FOLDER_PREFIX: str = "g"
@@ -70,7 +71,8 @@ pub def provision_generation(location: Path, generation: int) -> Result[Option[s
     if generation <= UNSUFFIXED_GENERATION or folder.is_dir():
         return Ok(None)
     others = [found for found in present_generations(location)? if found != generation]
-    folder.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    # The store is this user's own from its creation, also when every process of the machine is elevated.
+    make_own_folder(folder.0, "store")?
     if len(others) == 0:
         return Ok(None)
     named = ", ".join([f"generation {found} at {generation_folder(location, found).0}" for found in others])

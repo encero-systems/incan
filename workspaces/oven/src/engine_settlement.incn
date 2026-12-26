@@ -1,14 +1,11 @@
 """Run records activations in a persistent process whose request scopes cannot mix with another activation."""
 
-from rust::std::io import stdin
-from rust::std::os::fd import AsFd, OwnedFd
-from rust::std::os::unix::net import UnixStream
 from rust::std::process import Command, Stdio
 from std.encoding.hex import hexlify
 from std.fs import Path
 from pub::incan_platform.children import spawn_unmasked
 from pub::incan_platform.heap import release_free_heap
-from pub::incan_platform.ipc import Connection
+from pub::incan_platform.ipc import Connection, LocalStream, child_stdio, inherited_connection
 from pub::incan_platform.probes import current_footprint
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
@@ -56,12 +53,12 @@ pub model SettlementProgram:
 
     pub def start(self, store: Path, producer: str, records: str) -> Result[tuple[Process, Channel], Refusal]:
         """Start a private child and retain its socket and process handles."""
-        here, peer = UnixStream.pair().map_err((error) => transport(str(error)))?
+        here, peer = LocalStream.pair().map_err((error) => transport(str(error)))?
         mut command = Command.new(self.binary)
         set_environment(command, engine_environment(store).map_err(transport)?)
         command
             .args(["--internal-engine-settlement", store.0, producer, records, self.generation])
-            .stdin(Stdio.from(OwnedFd.from(peer)))
+            .stdin(child_stdio(peer).map_err(transport)?)
             .stdout(Stdio.null())
         mut connected = Connection.from_stream(here).map_err(transport)?
         mut child = spawn_unmasked(command).map_err((error) => transport(f"cannot start engine settlement: {error}"))?
@@ -79,8 +76,7 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     binary = executable().map_err(transport)?
     if service_generation(binary).map_err(transport)? != arguments[GENERATION_ARGUMENT]:
         return Err(transport("the installed Oven changed before settlement started"))
-    socket = stdin().as_fd().try_clone_to_owned().map_err((error) => transport(str(error)))?
-    mut connected = Connection.from_stream(UnixStream.from(socket)).map_err(transport)?
+    mut connected = inherited_connection().map_err(transport)?
     connected.watch_peer("engine coordinator").map_err(transport)?
     channel = Channel(transport=connected)
     return Settlement.run(

@@ -37,6 +37,7 @@ const SETUP_CONFIGURATION_2: Guid = Guid(
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    /// Read one value from the registry, here where a Windows SDK is installed.
     fn RegGetValueW(
         key: isize,
         path: *const u16,
@@ -50,8 +51,11 @@ unsafe extern "system" {
 
 #[link(name = "ole32", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Start this thread's use of COM, to ask the Visual Studio setup for its installed instances.
     fn CoInitializeEx(reserved: *const c_void, model: u32) -> i32;
+    /// End this thread's use of COM.
     fn CoUninitialize();
+    /// Create the Visual Studio setup's configuration object.
     fn CoCreateInstance(
         class: *const Guid,
         outer: *mut c_void,
@@ -63,7 +67,9 @@ unsafe extern "system" {
 
 #[link(name = "oleaut32", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Free a text that a setup object returned.
     fn SysFreeString(text: *mut u16);
+    /// Read the length of a text that a setup object returned.
     fn SysStringLen(text: *mut u16) -> u32;
 }
 

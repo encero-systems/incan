@@ -5,6 +5,7 @@ trace label writes nothing an engine keeps, so it selects no engine of its own.
 """
 
 from engine_client import resident_settings
+from pub::incan_platform.ipc import Owner
 from engine_state import Identity, records_generation
 from engine_endpoint import endpoint
 from scratch import scratch_directory
@@ -12,7 +13,7 @@ from scratch import scratch_directory
 
 pub def test_two_ovens_of_one_compiler_generation_write_records_of_different_generations() -> Result[None, str]:
     """Compiler or service byte changes rekey records; a different executable placement only scopes its endpoint."""
-    first = Identity(store_id="store", profile="incan.engine.unit-records/1", service_generation="oven-a", compiler_generation="compiler-a", uid=501)
+    first = Identity(store_id="store", profile="incan.engine.unit-records/1", service_generation="oven-a", compiler_generation="compiler-a", owner=Owner("501"))
     mut other_oven = first.clone()
     other_oven.service_generation = "oven-b"
     mut other_compiler = first.clone()

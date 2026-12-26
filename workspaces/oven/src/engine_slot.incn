@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from pub::incan_platform.children import ChildTerminal
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from core_process import Process
 from engine_channel import Channel
 from engine_endpoint import transport
@@ -122,13 +122,13 @@ pub class Slot:
     @staticmethod
     pub def start(program: SettlementProgram, store: Path, producer: str, records: str) -> Result[Slot, Refusal]:
         """Keep this process's identity distinct even if its pool position is later reused."""
-        identity = session_id().map_err(transport)?
+        identity = fresh_identity().map_err(transport)?
         process, channel = program.start(store, producer, records)?
         return Ok(Slot(identity=identity, process=process, channel=channel))
 
     pub def submit(mut self, work: Queued) -> Result[None, Refusal]:
         """Allocate an activation identity that cannot collide with an old request's console or pin."""
-        request = session_id().map_err(transport)?
+        request = fresh_identity().map_err(transport)?
         self.active = Some(Activation(work=work, request=request))
         send(self.channel, request, Message.Event(Event(status="GraphOrigin", trace_handle=work.origin)))?
         return send(self.channel, request, Message.Submit(work.submit))

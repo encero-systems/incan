@@ -4,7 +4,7 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from engine_channel import Channel, SendOutcome
 from engine_client import service_generation, service_identity
 from engine_client_fixtures import client_project, run_client_project, traced_pid
@@ -46,7 +46,7 @@ def abandoned_check_console(store: Path, identity: Identity, binary: str, source
     write(source, "def main() -> int:\n    return \"wrong type\"\n")?
     mut channel = connect_with(store, identity, binary).map_err(detail)?
     channel.transport.wait_at_most(30)
-    request = session_id()?
+    request = fresh_identity()?
     submit = Submit(
         command="check", view="view", input_selection="debug", requested_roots=source.0,
         options="text", observation_policy="",
@@ -85,7 +85,7 @@ def attach_and_complete_many(
         mut channel = connect_with(store, identity, binary).map_err(detail)?
         channel.transport.wait_at_most(30)
         clients.append(channel)
-        requests.append(session_id()?)
+        requests.append(fresh_identity()?)
     settlement = traced_pid(trace, "engine settlement started: ", "settlement")?
     signal_settlement(settlement, "-STOP")?
     attached = submit_many(clients, requests, source)
@@ -98,7 +98,7 @@ def attach_and_complete_many(
         clients[index] = channel
     mut further = connect_with(store, identity, binary).map_err(detail)?
     further.transport.wait_at_most(30)
-    request = session_id()?
+    request = fresh_identity()?
     submit_for_lease(further, request, source)?
     await_selected(further, request)?
     release_service_result(further, request)?

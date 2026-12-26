@@ -38,7 +38,8 @@ pub use lifecycle::ActivationOutcome;
 pub use namespace_frames::{NamespaceFrameReader, namespace_frame_reader, read_namespace_frame};
 pub use protocol::{
     Admission, CompileRequest, Fault, MISMATCH, PANIC_STATUS, Reply, SCHEMA, WorkerCommand, WorkerCompletion, admit,
-    compile_frame, read_completion, read_ready, ready_frame, reply_frame,
+    compile_frame, read_completion, read_ready, read_ready_acknowledgment, ready_acknowledgment, ready_frame,
+    reply_frame,
 };
 pub use record_directory::{DirectoryAnswer, DirectoryMember, directory_member_key, read_directory};
 pub use record_protocol::{

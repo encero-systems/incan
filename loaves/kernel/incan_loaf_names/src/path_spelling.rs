@@ -284,8 +284,8 @@ fn is_reserved_device(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        UnaddressableName, authored_spelling, check_addressable, is_unaddressable, physical, physical_or_unresolved,
-        physical_spelling, portable, portable_spelling, refuse_non_unicode,
+        UnaddressableName, authored, authored_spelling, check_addressable, is_unaddressable, physical,
+        physical_or_unresolved, physical_spelling, portable, portable_spelling, refuse_non_unicode,
     };
     use std::path::{MAIN_SEPARATOR, Path};
 
@@ -335,6 +335,15 @@ mod tests {
         );
         assert_eq!(authored_spelling(r"\\?\C:\work/odd", '\\'), r"\\?\C:\work/odd");
         assert_eq!(authored_spelling(r"src/a\b.incn", '/'), r"src/a\b.incn");
+    }
+
+    /// On the host that runs this, an authored path compares equal to the one the host itself joins, and a path that is
+    /// spelled that way already is kept.
+    #[test]
+    fn an_authored_path_is_the_one_the_host_joins() {
+        let joined = Path::new("src").join("pages").join("main.incn");
+        assert_eq!(authored("src/pages/main.incn".into()).as_os_str(), joined.as_os_str());
+        assert_eq!(authored(joined.clone()).as_os_str(), joined.as_os_str());
     }
 
     /// A unit root authored with `/` and a member that Windows joins to it with `\` give a path with one separator:

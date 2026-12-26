@@ -7,26 +7,45 @@ directory path uses a short, user-private prefix keyed by the directory's physic
 that something refuses, or an ordinary file in its place, is left alone.
 """
 
-from rust::std::fs import Permissions, metadata, set_permissions, symlink_metadata
-from rust::std::os::unix::fs import FileTypeExt, MetadataExt, PermissionsExt
+from rust::std::fs import symlink_metadata
+from rust::std::path import Path as RustPath
+from std.encoding.base32 import b32encode
+from std.encoding.hex import unhexlify
 from std.fs import Path
-from pub::incan_platform.ipc import Connection, dial_live
+from pub::incan_platform.ipc import (
+    Connection,
+    FileStatus,
+    Owner,
+    dial_live,
+    is_socket,
+    make_folder_as,
+    only_owner_reaches,
+    process_owner,
+    restrict_to_owner,
+    short_endpoint_folder,
+)
 from files import discard_file
 from publication import publish
 from unit_freshness import fingerprint
 
 # The longest socket path the system accepts, with room to spare.
 const MAX_SOCKET_PATH: int = 100
-# Read, write and search permission for the user alone (octal 700).
-const PRIVATE_DIRECTORY: u32 = 448
-# The suffix of a resident's socket file name.
-const SOCKET_SUFFIX: str = ".sock"
-# Where the user's endpoint directory is made when the home cannot keep every endpoint bounded.
-const ENDPOINT_ROOT: str = "/tmp"
-# The digits of a directory's digest that name its sockets in the endpoint directory.
-const DIRECTORY_DIGITS: int = 12
-# The longest fixed endpoint name after the directory prefix (`e-` plus 20 digest digits and `.sock`).
-const MAX_ENDPOINT_NAME: int = 27
+# A resident socket's name is the digest of the directory it belongs to, one letter for its kind, then the digest of
+# what tells it from the other residents of that directory, both in lowercase base32 (5 bits a character, and the same
+# on file systems that ignore case). The folder that holds the names is private to its user, so no other user can
+# take or guess one: a name only has to keep apart the residents of one user, where two that met would refuse each
+# other or withdraw each other's sockets.
+# The characters of the directory's digest: 50 bits, which keeps a user's directories apart (a million of them meet
+# by chance about once in two thousand).
+const DIRECTORY_CHARACTERS: int = 10
+# The characters of the resident's own digest: 50 bits, among the few residents of one directory.
+const RESIDENT_CHARACTERS: int = 10
+# The kind letters: an engine, a compiler worker, and a compiler worker's readiness socket.
+pub const ENGINE_SOCKET: str = "e"
+pub const WORKER_SOCKET: str = "c"
+pub const READY_SOCKET: str = "r"
+# The length of a resident socket's name after the directory prefix: its kind letter and its own digest.
+const RESIDENT_NAME: int = 1 + RESIDENT_CHARACTERS
 # The name prefix of the record, in the home's private directory, of where one compiler worker listens.
 const WORKER_RECORD: str = "endpoint-c-"
 
@@ -99,9 +118,23 @@ pub def withdraw_worker_sockets(directory: Path) -> Result[int, str]:
 
 
 def home_socket(path: Path, named: str) -> bool:
-    """Whether a path names a resident socket after the home's prefix."""
+    """Whether a path names an engine's or a compiler worker's socket after the home's prefix."""
     name = path.name()
-    return name.startswith(named) and name.endswith(SOCKET_SUFFIX)
+    if not name.startswith(named) or len(name) != len(named) + RESIDENT_NAME:
+        return false
+    kind = name[len(named):len(named) + 1]
+    return kind == ENGINE_SOCKET or kind == WORKER_SOCKET
+
+
+pub def short_digest(inputs: list[str], characters: int) -> Result[str, str]:
+    """The first `characters` of the inputs' digest in lowercase base32: 5 bits a character."""
+    digest = unhexlify(fingerprint(inputs)?).map_err((error) => f"cannot read a digest: {error}")?
+    return Ok(b32encode(digest).lower()[0:characters])
+
+
+pub def resident_socket(prefix: str, kind: str, inputs: list[str]) -> Result[str, str]:
+    """The socket of one resident of the directory whose `socket_prefix` is `prefix`, named by its kind and inputs."""
+    return Ok(f"{prefix}{kind}{short_digest(inputs, RESIDENT_CHARACTERS)?}")
 
 
 pub def worker_record(endpoint: Endpoint) -> Result[Path, str]:
@@ -125,7 +158,7 @@ pub def recorded_socket(record: str) -> Option[str]:
     match Path(record).read_text("utf-8", "strict"):
         Ok(text) =>
             recorded = text.strip()
-            if recorded.startswith("/"):
+            if RustPath.new(recorded).is_absolute():
                 return Some(recorded)
             return None
         Err(_) => return None
@@ -150,54 +183,55 @@ pub def socket_prefix(directory: str) -> Result[str, str]:
     prepare_directory(directory)?
     # 2. Count the bytes the OS must store in a Unix socket address.
     resolved = Path(directory).resolve().map_err((error) => f"cannot {error.message()}")?
-    physical = metadata(f"{directory}").map_err((error) => f"{directory}: {error}")?
-    identity = fingerprint([str(physical.dev()), str(physical.ino())])?[0:DIRECTORY_DIGITS]
-    if len(resolved.0.encode()) + DIRECTORY_DIGITS + 2 + MAX_ENDPOINT_NAME <= MAX_SOCKET_PATH:
-        return Ok(f"{resolved.0}/{identity}-")
-    # 3. Device and inode identify the directory independently of its spelling.
-    uid = owner_of(directory)?
-    endpoints = f"{ENDPOINT_ROOT}/i-{uid}"
-    prepare_endpoints(endpoints, uid)?
-    return Ok(f"{endpoints}/{identity}-")
+    physical = FileStatus.of_path(RustPath.new(directory), true).map_err((error) => f"{directory}: {error}")?
+    identity = short_digest([str(physical.volume), str(physical.file_id)], DIRECTORY_CHARACTERS)?
+    # The separator, the directory's digest and the longest resident name.
+    if len(resolved.0.encode()) + 1 + DIRECTORY_CHARACTERS + RESIDENT_NAME <= MAX_SOCKET_PATH:
+        return Ok(resolved.joinpath(identity).0)
+    # 3. Device and inode identify the directory independently of its spelling. The short folder is the one this
+    #    process's user owns, the same user the Platform's endpoint folder is named after.
+    owner = process_owner()?
+    endpoints = short_endpoint_folder(owner)?
+    prepare_endpoints(endpoints, owner)?
+    return Ok(Path(endpoints).joinpath(identity).0)
 
 
 pub def prepare_directory(directory: str) -> Result[None, str]:
-    """
-    Make a resident's private directory, and refuse one that anyone else can enter.
+    """Make a resident's private directory for the user this process runs as; see `prepare_directory_for`."""
+    return prepare_directory_for(directory, process_owner()?)
 
-    1. Create it, with its parents.
-    2. Restrict it to the user.
-    3. Refuse it when group or others can still enter it.
+
+pub def prepare_directory_for(directory: str, running: Owner) -> Result[None, str]:
     """
-    # 1. The directory exists, with the parents it needs.
-    Path(directory).mkdir(true, true).map_err((error) => f"{directory}: {error.message()}")?
-    # 2. Only the user can enter it, whatever mode it was created with.
-    match set_permissions(f"{directory}", Permissions.from_mode(PRIVATE_DIRECTORY)):
-        Ok(_) => pass
-        Err(error) => return Err(f"cannot restrict {directory}: {error}")
-    # 3. A directory that group or others can still enter is never trusted with a socket.
-    match metadata(f"{directory}"):
-        Err(error) => return Err(f"{directory}: {error}")
-        Ok(found) =>
-            if int(found.permissions().mode()) % 64 != 0:
-                return Err(f"{directory} is accessible to others")
+    Make a resident's private directory for the user `running`, and refuse one that another user owns or that anyone
+    else can enter.
+
+    1. Create it, with its parents, one checked level at a time, as the user's own: a level another user put in its
+       place is refused before anything is created below it, and on Windows what an elevated process creates is taken
+       over by its account, so a machine whose every process is elevated can use it.
+    2. Refuse it when another user owns it, before anything about it changes; creation checks that too.
+    3. Restrict it to the user.
+    4. Refuse it when group or others can still enter it.
+    """
+    # 1 and 2. The directory exists, with the parents it needs, and belongs to the user; one that existed is left as it
+    #    is until it passed. A process never makes another user's directory its own: root would change it, anyone else
+    #    would fail midway.
+    make_folder_as(directory, "folder", running)?
+    # 3. Only the user can enter it, whatever mode or access list it was created with.
+    restrict_to_owner(directory)?
+    # 4. A directory that group or others can still enter is never trusted with a socket.
+    if not only_owner_reaches(directory)?:
+        return Err(f"{directory} is accessible to others")
     return Ok(None)
 
 
-def owner_of(directory: str) -> Result[u32, str]:
-    """The user who owns `directory`."""
-    match metadata(f"{directory}"):
-        Ok(found) => return Ok(found.uid())
-        Err(error) => return Err(f"{directory}: {error}")
-
-
-def prepare_endpoints(directory: str, uid: u32) -> Result[None, str]:
+pub def prepare_endpoints(directory: str, running: Owner) -> Result[None, str]:
     """
-    Make the user's endpoint directory and refuse one that is a link, belongs to another user, or is open to others.
+    Make the endpoint directory of the user `running` and refuse one that is a link, belongs to another user, or is
+    open to others.
 
     1. A link in its place is never followed.
-    2. Make it private, as any resident directory.
-    3. It must belong to the user who owns the home.
+    2. Make it private, as any resident directory, which refuses one that another user owns.
     """
     # 1. A link could be swapped for another user's directory after the checks, so none is accepted.
     match symlink_metadata(f"{directory}"):
@@ -206,19 +240,13 @@ def prepare_endpoints(directory: str, uid: u32) -> Result[None, str]:
                 return Err(f"{directory} is a link")
         # Nothing is there yet: step 2 creates it, and reports any other reason it cannot.
         Err(_) => pass
-    # 2. Creation, the mode and the refusal of a directory others can enter are those of every resident directory.
-    prepare_directory(directory)?
-    # 3. A directory made by another user is refused even when its mode is private.
-    if owner_of(directory)? != uid:
-        return Err(f"{directory} belongs to another user")
-    return Ok(None)
+    # 2. Creation, the owner, the mode and the refusal of a directory others can enter are those of every resident
+    #    directory.
+    return prepare_directory_for(directory, running)
 
 
 def require_socket(path: str) -> Result[None, str]:
     """Refuse a path that holds anything but a socket."""
-    match metadata(f"{path}"):
-        Err(error) => return Err(f"{path}: {error}")
-        Ok(found) =>
-            if not found.file_type().is_socket():
-                return Err(f"{path} is not a socket")
+    if not is_socket(path, true)?:
+        return Err(f"{path} is not a socket")
     return Ok(None)

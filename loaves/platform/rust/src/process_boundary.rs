@@ -166,6 +166,56 @@ pub fn listener_descriptor(listener: &LocalListener) -> i64 {
     i64::from(listener.as_raw_fd())
 }
 
+/// Whether the entry at `path` is a Unix-domain socket file; with `follow`, a link is read through to its target.
+pub fn is_socket(path: &str, follow: bool) -> io::Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let found = if follow {
+        std::fs::metadata(path)?
+    } else {
+        std::fs::symlink_metadata(path)?
+    };
+    Ok(found.file_type().is_socket())
+}
+
+/// The folder for this owner's sockets when a home's own path is too long for a socket address: `/tmp/i-<owner>`. Its
+/// caller makes it private and refuses it when another user owns it.
+pub fn short_endpoint_folder(owner: &str) -> io::Result<String> {
+    Ok(format!("/tmp/i-{owner}"))
+}
+
+/// Hand `stream` to a child as one of its standard streams, so the child holds one end of a connection its parent
+/// made. The stream is moved: the parent keeps no copy of this end.
+pub fn stream_as_stdio(stream: LocalStream) -> io::Result<std::process::Stdio> {
+    Ok(std::process::Stdio::from(OwnedFd::from(stream)))
+}
+
+/// The connection this process was started with as its standard input, by a parent that used [`stream_as_stdio`]. The
+/// standard input stays open; the stream is a second descriptor for it.
+pub fn inherited_stream() -> io::Result<LocalStream> {
+    use std::os::fd::AsFd;
+
+    Ok(LocalStream::from(io::stdin().as_fd().try_clone_to_owned()?))
+}
+
+/// Whether a failed accept ran out of descriptors, of this process (`EMFILE`) or of the system (`ENFILE`), so the
+/// listener waits for one instead of failing.
+pub fn descriptors_exhausted(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+/// Whether a failed nonblocking dial is still connecting (`EINPROGRESS`), so a later wait can find it connected.
+pub fn connect_in_progress(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINPROGRESS)
+}
+
+/// Check that one descriptor is free before an accept takes a waiting caller: macOS can dequeue and close the caller
+/// when accept runs out of descriptors. The probe's descriptor is released before this returns. Refuses with the
+/// open's error, which [`descriptors_exhausted`] reads.
+pub fn accept_capacity() -> io::Result<()> {
+    File::open("/dev/null").map(drop)
+}
+
 /// Attempt one Unix socket dial without blocking when the listener's backlog is full.
 pub fn dial_nonblocking(path: &str) -> io::Result<UnixStream> {
     // SAFETY: sockaddr_un contains only integers and the zero initialization terminates its path.

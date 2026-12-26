@@ -1,7 +1,7 @@
 //! The peer's owner and the random source on Windows, through the unsafe OS interface forbidden by RFC 005.
 
 use std::io;
-use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 
 use incan_std_primitives::ownership::process_owner;
 
@@ -12,11 +12,15 @@ const QUERY_PROCESS: u32 = 0x1000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Open the process with this id to read whose it is; null when it cannot be opened.
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    /// A constant that stands for this process and needs no closing.
+    fn GetCurrentProcess() -> RawHandle;
 }
 
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Fill `data` from the system's random source; 0 on failure, which no supported Windows reports.
     fn ProcessPrng(data: *mut u8, length: usize) -> i32;
 }
 
@@ -34,6 +38,14 @@ pub(crate) fn peer_owner(stream: &LocalStream) -> io::Result<String> {
     }
     // SAFETY: the call returned a new handle that nothing else owns.
     process_owner(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// The account this process runs as, from its own token.
+pub(crate) fn own_owner() -> io::Result<String> {
+    // SAFETY: the call returns a constant that stands for this process and needs no closing.
+    let this = unsafe { GetCurrentProcess() };
+    // SAFETY: the constant stays valid for the life of the process.
+    process_owner(unsafe { BorrowedHandle::borrow_raw(this) })
 }
 
 /// Fill `bytes` from the system's random source, which cannot fail on a supported Windows.

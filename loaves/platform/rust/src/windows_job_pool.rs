@@ -25,14 +25,19 @@ const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Create the named semaphore that holds the pool's free jobs.
     fn CreateSemaphoreW(attributes: *const c_void, initial: i32, maximum: i32, name: *const u16) -> RawHandle;
+    /// Open the named semaphore of a pool that another process created.
     fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> RawHandle;
+    /// Give jobs back to the pool.
     fn ReleaseSemaphore(semaphore: RawHandle, count: i32, previous: *mut i32) -> i32;
+    /// Take a free job from the pool, waiting at most the given time.
     fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
 }
 
 #[link(name = "bcrypt", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Fill a buffer with random bytes from the system's generator, for the pool's unguessable name.
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, size: u32, flags: u32) -> i32;
 }
 

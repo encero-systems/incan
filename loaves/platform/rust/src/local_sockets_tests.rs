@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{
-    LocalListener, LocalStream, ProcessProbe, dial_nonblocking, listener_descriptor, peer_pid, read_socket,
-    stream_descriptor, wait_readable, wait_socket, write_socket,
+    LocalListener, LocalStream, ProcessProbe, dial_nonblocking, is_socket, listener_descriptor, peer_pid, read_socket,
+    short_endpoint_folder, stream_descriptor, wait_readable, wait_socket, write_socket,
 };
 
 /// What a fallible test returns.
@@ -232,5 +232,59 @@ fn a_probe_reports_a_process_until_it_ends() -> TestResult {
     child.wait()?;
     assert_eq!(probe.stamp()?, None);
     assert_eq!(ProcessProbe::open(pid)?.stamp()?, None);
+    Ok(())
+}
+
+/// A bound socket file reads as a socket and a plain file does not, also on Windows, where the standard library sees
+/// a socket file as a plain one. A missing entry is an error, never "not a socket".
+#[test]
+fn a_socket_file_is_told_from_a_plain_file() -> TestResult {
+    let socket = SocketPath::new("kind");
+    let _listener = LocalListener::bind(socket.text()?)?;
+    assert!(is_socket(socket.text()?, false)?);
+    assert!(is_socket(socket.text()?, true)?);
+    let plain = SocketPath::new("plain");
+    std::fs::write(&plain.0, "")?;
+    assert!(!is_socket(plain.text()?, false)?);
+    assert!(is_socket(SocketPath::new("missing").text()?, false).is_err());
+    Ok(())
+}
+
+/// A path names one entry: a pattern that would match a socket names none, and a folder, a file with a long path and
+/// one of a listener that is gone are each told as they are.
+#[test]
+fn a_socket_check_reads_exactly_the_named_entry() -> TestResult {
+    let folder = SocketPath::new("exact");
+    let deep = folder.0.join("d".repeat(130)).join("e".repeat(130));
+    std::fs::create_dir_all(&deep)?;
+    let result = named_entries(&folder.0, &deep);
+    std::fs::remove_dir_all(&folder.0)?;
+    result
+}
+
+/// The assertions of the test above, over folders it removes afterwards.
+fn named_entries(folder: &std::path::Path, deep: &std::path::Path) -> TestResult {
+    let check = |path: PathBuf| is_socket(path.to_str().unwrap_or_default(), false);
+    drop(LocalListener::bind(
+        folder.join("s.sock").to_str().ok_or("not Unicode")?,
+    )?);
+    assert!(check(folder.join("s.sock"))?, "a socket file without a listener");
+    assert!(check(folder.join("s.*")).is_err(), "a pattern named a socket");
+    assert!(!check(folder.to_path_buf())?);
+    std::fs::write(deep.join("plain"), "")?;
+    assert!(!check(deep.join("plain"))?);
+    let missing = check(deep.join("missing")).err().map(|error| error.kind());
+    assert_eq!(missing, Some(ErrorKind::NotFound));
+    Ok(())
+}
+
+/// The short folder for sockets is an absolute path that names nothing of another owner.
+#[test]
+fn the_short_socket_folder_is_absolute() -> TestResult {
+    let folder = short_endpoint_folder("501")?;
+    assert!(std::path::Path::new(&folder).is_absolute());
+    if cfg!(unix) {
+        assert_eq!(folder, "/tmp/i-501");
+    }
     Ok(())
 }

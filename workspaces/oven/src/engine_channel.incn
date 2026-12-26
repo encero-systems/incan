@@ -1,9 +1,9 @@
 """Bounded engine frames, correlated sessions and data-credit back-pressure over the core Unix transport."""
 
 from pub::incan_platform.ipc import Connection, Credits
-from engine_messages import Ack, Message
+from engine_messages import Ack, Message, Refused
 from engine_wire import CONTROL, DATA_CREDITS, HEADER_SIZE, MAX_PAYLOAD, Header, Refusal, RefusalKind
-from engine_wire import decode_header, encode_header, zero_id
+from engine_wire import decode_header, encode_header, refusal_code, zero_id
 
 
 pub enum SendOutcome:
@@ -63,6 +63,25 @@ pub class Channel:
             Err(reason) =>
                 self.retired = true
                 return Err(reason)
+
+    pub def answer_unread(mut self, reason: Refusal, command: str) -> Result[bool, Refusal]:
+        """
+        Tell the peer why its frame was not read before this retired connection closes, so it learns the reason
+        instead of meeting a closed stream. Only a body of another schema is answered: its header was valid, so the
+        peer reads frames, and a Refused body keeps schema 1 whatever the greeting schema. A refusal is a control frame
+        and needs no credit. Anything else malformed closes without an answer. The result says whether one was sent.
+        """
+        if reason.kind != RefusalKind.Version:
+            return Ok(false)
+        self.retired = false
+        answered = self.send(
+            zero_id(),
+            Message.Refused(Refused(code=refusal_code(reason.kind), command=command, detail=reason.detail)),
+        )
+        self.retired = true
+        match answered:
+            Ok(_) => return Ok(true)
+            Err(failure) => return Err(failure)
 
     def read_frame(mut self) -> Result[Envelope, Refusal]:
         """Check header, session and sequence before decoding the bounded binary body."""

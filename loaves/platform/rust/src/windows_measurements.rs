@@ -54,18 +54,23 @@ struct SystemMemory {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Name this process, whose memory is read.
     fn GetCurrentProcess() -> RawHandle;
+    /// Read a process's memory counters: its private committed bytes and their largest value.
     fn K32GetProcessMemoryInfo(process: RawHandle, memory: *mut ProcessMemory, size: u32) -> i32;
+    /// Read the computer's physical memory size and what is free of it.
     fn GlobalMemoryStatusEx(memory: *mut SystemMemory) -> i32;
 }
 
 #[link(name = "api-ms-win-core-realtime-l1-1-1", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Read the time since boot, without the time the computer slept, in 100 ns steps.
     fn QueryUnbiasedInterruptTimePrecise(ticks: *mut u64);
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    /// Read one value from the registry, here when this Windows was installed, for the boot's identity.
     fn RegGetValueW(
         key: isize,
         path: *const u16,

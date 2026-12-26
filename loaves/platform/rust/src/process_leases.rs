@@ -76,6 +76,7 @@ mod host {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// Set whether a child process inherits the lease's handle.
         fn SetHandleInformation(object: RawHandle, mask: u32, flags: u32) -> i32;
     }
 

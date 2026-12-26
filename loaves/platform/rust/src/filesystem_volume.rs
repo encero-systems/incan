@@ -145,7 +145,9 @@ mod windows {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// Read a file's entry in its folder, which keeps the name as the folder stores it.
         fn FindFirstFileW(name: *const u16, found: *mut FindData) -> *mut c_void;
+        /// Close the search that read the entry.
         fn FindClose(search: *mut c_void) -> i32;
     }
 

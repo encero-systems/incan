@@ -13,6 +13,7 @@ from std.fs import Path
 from pub::incan_platform.toolchain_location import (
     TOOLCHAINS, active_generation, executable_generation, generation_name, selected_generation,
 )
+from pub::incan_platform.ipc import make_own_folder, require_own_folder
 from pub::incan_platform.store import FORMAT_GENERATION
 from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
@@ -70,6 +71,34 @@ model InstalledHome:
 static INSTALLED: InstalledHome = InstalledHome()
 
 
+model OwnedFolders:
+    """The home and bakery this process found its user owns, so later resolutions read no owner again."""
+
+    home: str = ""
+    bakery: str = ""
+
+    def own_home(mut self, home: Path) -> Result[None, str]:
+        """
+        Refuse a home of another user, and create a missing one as this user's own: every command that uses a home
+        gets it here first, so no other code is the first to create it. One found its own is not read again.
+        """
+        if self.home != home.0:
+            make_own_folder(home.0, "home")?
+            self.home = home.0
+        return Ok(None)
+
+    def own_bakery(mut self, bakery: Path) -> Result[None, str]:
+        """Refuse a bakery of another user; one this process found its own is not read again."""
+        if self.bakery != bakery.0:
+            require_own_folder(bakery.0, "bakery")?
+            if bakery.exists():
+                self.bakery = bakery.0
+        return Ok(None)
+
+
+static OWNED: OwnedFolders = OwnedFolders()
+
+
 model ProvisionedFolder:
     """
     The generation folder this process has made sure of, so later selections create nothing, and the line its
@@ -117,7 +146,18 @@ pub def home() -> Result[Path, str]:
     Oven's canonical absolute home, so every spelling uses the same local admission evidence: `INCAN_HOME`, else the
     home this Oven is installed in, else the user's default home. A toolchain therefore never uses another home than
     its own unless `INCAN_HOME` names it.
+
+    A home is used by the user who owns it: one another user owns is refused here, before anything in it is read.
+    One that does not exist yet is created here, one checked level at a time, as this user's own; this is the only
+    place a home is first created.
     """
+    selected = selected_home()?
+    OWNED.own_home(selected)?
+    return Ok(selected)
+
+
+def selected_home() -> Result[Path, str]:
+    """The home `home` selects, before its owner is checked."""
     configured = get_or("INCAN_HOME", "")
     if configured != "":
         return resolved_location(Path(configured))
@@ -189,6 +229,8 @@ pub def bakery_location() -> Result[BakeryLocation, str]:
     """
     location = selected_bakery()?
     if PROVISIONED.path != location.path.0:
+        # The bakery is this user's own from its creation, also when every process of the machine is elevated.
+        make_own_folder(location.resolved().0, "bakery")?
         mut said = ""
         if let Some(line) = provision_generation(location.resolved(), location.generation)?:
             said = line
@@ -202,6 +244,34 @@ pub def created_generation_line() -> Option[str]:
     if line == "":
         return None
     return Some(line)
+
+
+pub def require_own_folders() -> Result[None, str]:
+    """
+    Refuse the home or the bakery this process selected when another user owns it, before a command reads or starts
+    anything. A missing home is created as this user's own; a missing bakery passes until `bakery_location` creates
+    it. A home or a bakery that cannot be selected at all is left to the command that needs it, which reports why.
+    """
+    if let Ok(selected) = selected_home():
+        OWNED.own_home(selected)?
+    if let Ok(selection) = bakery_folder(get_or(BAKERY_OVERRIDE, ""), selected_home()):
+        _source, location = selection
+        OWNED.own_bakery(location)?
+    return Ok(None)
+
+
+def bakery_folder(requested: str, directory: Result[Path, str]) -> Result[tuple[str, Path], str]:
+    """
+    The source that selects the bakery and the location it selects, in its one spelling, as `select_bakery` reads
+    them, before the location's owner is checked.
+    """
+    mut source = str(BAKERY_OVERRIDE)
+    mut location = Path(requested)
+    if requested == "":
+        policy = read_policy(policy_file(directory?))?
+        source = policy.root_source
+        location = Path(policy.root)
+    return Ok((source, resolved_location(location)?))
 
 
 pub def selected_bakery() -> Result[BakeryLocation, str]:
@@ -218,15 +288,11 @@ pub def select_bakery(
     A nonempty `requested` path selects its one spelling, with every symbolic link in the part that exists resolved,
     for this invocation and leaves the configuration file unread and unchanged. Otherwise the home's `[storage] root`
     selects the location, or `bakery` in the home by default; an invalid configuration is refused, never replaced by
-    the default. Every location is spelled the same way, and the store is the generation's folder in it.
+    the default. Every location is spelled the same way, and the store is the generation's folder in it. A location
+    another user owns is refused, as a home is; one that does not exist yet passes.
     """
-    mut source = str(BAKERY_OVERRIDE)
-    mut location = Path(requested)
-    if requested == "":
-        policy = read_policy(policy_file(directory?))?
-        source = policy.root_source
-        location = Path(policy.root)
-    resolved = resolved_location(location)?
+    source, resolved = bakery_folder(requested, directory)?
+    OWNED.own_bakery(resolved)?
     return Ok(BakeryLocation(
         path=generation_folder(resolved, generation),
         source=source,

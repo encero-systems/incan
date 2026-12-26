@@ -67,7 +67,9 @@ mod tests {
     fn the_comparison_agrees_with_the_system_lookup() -> Result<(), Box<dyn std::error::Error>> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
+            /// Set one variable of this process, or remove it when `value` is null; 0 on failure.
             fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
+            /// Write a variable's value into `value` and return its length; 0 when there is no such variable.
             fn GetEnvironmentVariableW(name: *const u16, value: *mut u16, size: u32) -> u32;
         }
         let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();

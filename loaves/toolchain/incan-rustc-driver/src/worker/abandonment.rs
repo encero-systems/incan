@@ -136,4 +136,28 @@ mod tests {
         drop(watch);
         Ok(())
     }
+
+    /// A caller that leaves without reading what it was sent, which resets the connection, is reported whether or not
+    /// it had sent bytes of its own.
+    #[test]
+    fn a_caller_that_leaves_bytes_unread_is_reported() -> Result<(), Box<dyn std::error::Error>> {
+        for sends in [false, true] {
+            let (mut caller, mut peer) = LocalStream::pair()?;
+            std::io::Write::write_all(&mut caller, b"progress")?;
+            if sends {
+                std::io::Write::write_all(&mut peer, b"more")?;
+            }
+            let (left, reported) = mpsc::channel();
+            let watch = Abandonment::observe(lent(&caller)?, move || {
+                let _ = left.send(());
+            });
+            assert!(reported.recv_timeout(Duration::from_millis(150)).is_err());
+            drop(peer);
+            reported
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("a caller that sent bytes ({sends}) was not reported: {error}"))?;
+            drop(watch);
+        }
+        Ok(())
+    }
 }

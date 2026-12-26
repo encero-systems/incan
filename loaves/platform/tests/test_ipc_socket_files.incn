@@ -1,0 +1,32 @@
+"""A bound socket file's owner and identity come from one observation of the entry, which a link never passes."""
+
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result
+from loaf.ipc import listen, owner_of_path, socket_file
+
+
+pub def test_a_bound_socket_file_has_the_owner_of_its_folder() -> Result[None, str]:
+    """The socket this process bound belongs to this process's user, as its folder does."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    folder = scratch.path()
+    path = folder.joinpath("s").0
+    _listener = listen(path, false)?
+    bound = socket_file(path, folder.0)?
+    assert bound.owner == owner_of_path(folder.0)?
+    assert not bound.file.link
+    return Ok(None)
+
+
+pub def test_a_link_in_place_of_a_socket_file_is_refused() -> Result[None, str]:
+    """A link where the socket should be is refused as a link; the folder it names belongs to another user."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    folder = scratch.path()
+    link = folder.joinpath("s")
+    match link.symlink_to("/"):
+        Ok(_) => pass
+        # Creating a link needs a privilege or developer mode on Windows; without one there is nothing to refuse.
+        Err(_) => return Ok(None)
+    match socket_file(link.0, folder.0):
+        Ok(_) => return Err("a link in place of a socket file was taken for the socket")
+        Err(reason) => assert "it is a link" in reason, reason
+    return Ok(None)

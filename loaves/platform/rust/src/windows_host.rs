@@ -69,22 +69,35 @@ struct PollSocket {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Create an unnamed Job Object that the started child and its descendants will belong to.
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
+    /// Put a started, still suspended child into its job.
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+    /// Set the job's limits, here that closing its last handle ends every process in it.
     fn SetInformationJobObject(job: RawHandle, class: i32, information: *const c_void, size: u32) -> i32;
+    /// Name this process, for the calls that read or change its own state.
     fn GetCurrentProcess() -> RawHandle;
+    /// End one process with an exit code.
     fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
+    /// End every process in a job with one exit code.
     fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
+    /// Take a snapshot of the threads of every process, to find the started child's first thread.
     fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
+    /// Read the first thread of a snapshot.
     fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+    /// Read the next thread of a snapshot.
     fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+    /// Open the started child's first thread so that it can be resumed.
     fn OpenThread(access: u32, inherit: i32, thread: u32) -> RawHandle;
+    /// Let a thread that was created suspended run.
     fn ResumeThread(thread: RawHandle) -> u32;
 }
 
 #[link(name = "ws2_32")]
 unsafe extern "system" {
+    /// Start this process's use of Windows sockets, once, before the first poll.
     fn WSAStartup(version: u16, data: *mut c_void) -> i32;
+    /// Wait until one of the given sockets can be read or written, or the timeout passes.
     fn WSAPoll(sockets: *mut PollSocket, count: u32, timeout: i32) -> i32;
 }
 

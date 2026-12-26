@@ -17,22 +17,28 @@ use std::io;
 use std::sync::OnceLock;
 
 pub use access_checks::access_checks_bypassed;
+pub use closing::{FINISH_BYTES, finish_stream};
 #[cfg(windows)]
 pub use detached_process::end_children_with_this_process;
 pub use detached_process::spawn_detached;
+pub use endpoint_folder::endpoint_folder;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
+};
+pub use folder_owner::{
+    foreign_folder, make_folder_as, make_own_folder, own_folder, require_own_folder, writable_folder,
 };
 pub use mirror_path::mirror_relative;
 pub use named_program::named_program;
 pub use ownership::{
-    EntropySource, create_private, only_owner_opens, only_owner_reaches, path_owner, peer_owner, refuse_writes,
-    restrict_to_owner,
+    EntropySource, EntryStatus, create_private, entry_status, only_owner_opens, only_owner_reaches, own_owner,
+    path_owner, peer_owner, refuse_writes, restrict_to_owner,
 };
 #[cfg(unix)]
 pub use process_boundary::{
-    CancellablePipe, LocalListener, LocalStream, PipeCancellation, ProcessProbe, dial_nonblocking, listener_descriptor,
-    peer_pid, read_socket, spawn_unmasked, stream_descriptor, wait_socket, write_socket,
+    CancellablePipe, LocalListener, LocalStream, PipeCancellation, ProcessProbe, accept_capacity, connect_in_progress,
+    descriptors_exhausted, dial_nonblocking, inherited_stream, is_socket, listener_descriptor, peer_pid, read_socket,
+    short_endpoint_folder, spawn_unmasked, stream_as_stdio, stream_descriptor, wait_socket, write_socket,
 };
 pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name, without_window};
 pub use process_leases::{hold_lease, open_free_lease};
@@ -55,8 +61,9 @@ pub use windows_measurements::{
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
 #[cfg(windows)]
 pub use windows_sockets::{
-    LocalListener, LocalStream, ProcessProbe, dial_nonblocking, listener_descriptor, peer_pid, read_socket,
-    stream_descriptor, wait_socket, write_socket,
+    LocalListener, LocalStream, ProcessProbe, accept_capacity, connect_in_progress, descriptors_exhausted,
+    dial_nonblocking, inherited_stream, is_socket, listener_descriptor, peer_pid, read_socket, short_endpoint_folder,
+    stream_as_stdio, stream_descriptor, wait_socket, write_socket,
 };
 
 pub use compiler_containment::{
@@ -65,9 +72,12 @@ pub use compiler_containment::{
 };
 
 mod access_checks;
+mod closing;
 mod compiler_containment;
 mod detached_process;
+mod endpoint_folder;
 mod filesystem_volume;
+mod folder_owner;
 #[cfg(test)]
 mod local_sockets_tests;
 mod mirror_path;

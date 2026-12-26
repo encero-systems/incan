@@ -1,23 +1,39 @@
 """Discover one locked engine per physical store and authenticate startup through incan.engine/1."""
 
 from rust::std::env::consts import OS
-from rust::std::fs import metadata
 from rust::std::io import Error, Write, stderr
-from rust::std::os::unix::fs import MetadataExt
 from rust::std::process import id
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
-from pub::incan_platform.ipc import Connection, ProcessWatch, dial, dial_pending, dial_socket
+from pub::incan_platform.ipc import (
+    Connection,
+    Owner,
+    ProcessWatch,
+    dial,
+    dial_pending,
+    dial_socket,
+    own_folder,
+    owner_of_path,
+    process_owner,
+)
 from pub::incan_platform.resident_processes import OWNER_SCOPE
 from core_process import Process, executable as current_executable, service_inputs, spawn_detached, terminate
 from decimal_text import digits_only
 from engine_channel import Channel, SendOutcome
 from engine_messages import Message, Stop
 from engine_state import Identity
-from engine_wire import Refusal, RefusalKind, zero_id
-from resident_endpoints import bindable, prepare_directory, record_socket, recorded_socket, socket_prefix
+from engine_wire import Refusal, RefusalKind, refusal_code, zero_id
+from resident_endpoints import (
+    ENGINE_SOCKET,
+    bindable,
+    prepare_directory,
+    record_socket,
+    recorded_socket,
+    resident_socket,
+    socket_prefix,
+)
 from unit_freshness import fingerprint
 from home_paths import BAKERY_OVERRIDE, home
 from request_environment import environment_value
@@ -145,7 +161,11 @@ pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refu
         transport,
     )?
     short = name[:20]
-    path = f"{socket_prefix(directory.0).map_err(transport)?}e-{short}.sock"
+    path = resident_socket(
+        socket_prefix(directory.0).map_err(transport)?,
+        ENGINE_SOCKET,
+        [identity.store_id, identity.profile, identity.service_generation, identity.compiler_generation],
+    ).map_err(transport)?
     bindable(path).map_err(transport)?
     return Ok(
         ServiceEndpoint(
@@ -158,9 +178,16 @@ pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refu
     )
 
 
-pub def owner_uid(root: Path) -> Result[u32, Refusal]:
-    """Read the store owner's effective user identity through the OS metadata wrapper."""
-    return metadata(root.0).map((found) => found.uid()).map_err((error) => transport(str(error)))
+pub def store_owner(root: Path) -> Result[Owner, Refusal]:
+    """
+    The user that owns the store directory, the only peer an engine over it admits. Unreadable, it refuses. A store
+    that another user owns is refused here, with its cause and its remedy, as a home or a bakery of another user is:
+    no engine over it could admit this process.
+    """
+    owner = owner_of_path(root.0).map_err(transport)?
+    running = process_owner().map_err(transport)?
+    own_folder(root.0, "store", running).map_err((detail) => Refusal(kind=RefusalKind.Identity, detail=detail))?
+    return Ok(owner)
 
 
 pub def connect(root: Path, identity: Identity, idle: int = 600) -> Result[Channel, Refusal]:
@@ -420,7 +447,7 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
     holds that lock. The connected peer's process bounds every transfer, including when there is no lock to observe.
     """
     mut channel = initial.clone()
-    if channel.transport.peer().map_err(transport)?.uid != identity.uid:
+    if channel.transport.peer().map_err(transport)?.owner != identity.owner:
         return Err(Refusal(kind=RefusalKind.Identity, detail="engine service peer user mismatch"))
     mut live_lock = ""
     if lifetime != "" and not service_available(lifetime)?:
@@ -430,18 +457,28 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
     match sent:
         SendOutcome.Blocked => return Err(transport("initial Hello has no data credit"))
         SendOutcome.Sent(_) => pass
-    reply = channel.receive()?
+    received = channel.receive()
+    if let Err(reason) = received.clone():
+        match channel.answer_unread(reason, "Welcome"):
+            Ok(true) => _ = channel.transport.finish()
+            _ => pass
+        return Err(reason)
+    reply = received?
     match reply.message:
         Message.Welcome(welcome) =>
             if welcome.store_id != identity.store_id or welcome.profile != identity.profile:
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine Welcome store or profile mismatch"))
             if welcome.service_generation != identity.service_generation:
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine Welcome service generation mismatch"))
-            if welcome.compiler_generation != identity.compiler_generation or welcome.peer_uid != identity.uid:
+            if welcome.compiler_generation != identity.compiler_generation or welcome.peer_owner != identity.owner:
                 return Err(Refusal(kind=RefusalKind.Identity, detail="engine Welcome compiler or peer mismatch"))
             if welcome.credits != 8 or welcome.payload_limit != 65536:
                 return Err(Refusal(kind=RefusalKind.Version, detail="engine Welcome transport limits mismatch"))
-        Message.Refused(reason) => return Err(Refusal(kind=RefusalKind.Identity, detail=reason.detail))
+        Message.Refused(reason) =>
+            # An engine of another body schema refuses by version and names both schemas.
+            if reason.code == refusal_code(RefusalKind.Version):
+                return Err(Refusal(kind=RefusalKind.Version, detail=reason.detail))
+            return Err(Refusal(kind=RefusalKind.Identity, detail=reason.detail))
         _ => return Err(transport("engine did not answer Hello with Welcome"))
     channel.acknowledge(reply)?
     # The Hello acknowledgment is consumed here so the first application reply is never stale control state.
@@ -591,7 +628,7 @@ pub def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]
             profile=fields[PROFILE_LINE],
             service_generation=fields[SERVICE_GENERATION_LINE],
             compiler_generation=fields[COMPILER_GENERATION_LINE],
-            uid=owner_uid(root)?,
+            owner=store_owner(root)?,
         ),
     )
 

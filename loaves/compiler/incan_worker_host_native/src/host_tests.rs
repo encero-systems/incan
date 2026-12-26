@@ -3,11 +3,13 @@
 //!
 //! Each case connects its callers and sends their frames before the host reads them, so one thread plays both sides.
 
-use std::os::unix::fs::MetadataExt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use incan_worker_host_bindings::{Connection, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
+use incan_worker_host_bindings::{
+    Connection, Owner, bound_reads, close_connection, dial, listen, poll_listener, receive_frame, send_frame,
+    wait_for_caller, write_raw,
+};
 
 use crate::host::{
     HostSettings, WorkerActivation, WorkerHost, complete, complete_record, footprint_ceiling, hands_rustc_off,
@@ -19,7 +21,7 @@ use crate::lifecycle::{
 };
 use crate::protocol::{
     CompileRequest, MISMATCH, PANIC_STATUS, SCHEMA, WorkerCommand, compile_frame, handoff, parse_document,
-    read_completion, retired,
+    read_completion, read_ready, read_ready_acknowledgment, ready_acknowledgment, retired,
 };
 use crate::record_protocol::{
     Evaluate, Prepare, Prepared, Produced, RecordMessage, decode_record_message, encode_record_message, record_frame,
@@ -44,19 +46,8 @@ fn discard(path: &str) {
     let _ = std::fs::remove_file(path);
 }
 
-/// The user running the cases, read from a file it creates.
-fn own_uid() -> Result<u32, String> {
-    let path = socket_path("uid");
-    std::fs::File::create(&path).map_err(|error| format!("cannot create {path}: {error}"))?;
-    let uid = std::fs::metadata(&path)
-        .map_err(|error| format!("cannot read {path}: {error}"))?
-        .uid();
-    discard(&path);
-    Ok(uid)
-}
-
 /// A host that announces itself to nobody.
-fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<u32>) -> HostSettings {
+fn settings(socket: &str, idle_millis: i64, margin: i64, owner: Option<Owner>) -> HostSettings {
     HostSettings {
         socket: socket.to_owned(),
         generation: GENERATION.to_owned(),
@@ -333,7 +324,10 @@ fn malformed_frames_are_refused_and_the_next_request_is_served() -> Outcome {
 #[test]
 fn a_peer_of_another_user_is_closed_unanswered() -> Outcome {
     let socket = socket_path("peer");
-    let other = own_uid()?.wrapping_add(1);
+    // Any owner but the one the OS reports for this process; the bindings name the Platform's owner type by an alias.
+    let other = Owner {
+        0: "another-user".to_string(),
+    };
     let mut host = host_for(&settings(&socket, 300, 16_777_216, Some(other)))?;
     let mut foreign = caller(&socket, &request_text(GENERATION, "--fmt", false))?;
     assert!(ended(&mut host));
@@ -918,6 +912,87 @@ fn current_compiler_and_record_activations_share_typed_socket_frames() -> Outcom
     );
     assert!(decode_record_message(&answer, "cw3-another").is_err());
     assert!(decode_record_message(&answer[..12], generation).is_err());
+    discard(&socket);
+    Ok(())
+}
+
+/// A starter at `ready` that takes one announcement, checks it, and answers it only when `answer` is set.
+fn starter(ready: &str, answer: bool) -> Result<std::thread::JoinHandle<Outcome>, String> {
+    let mut listener = listen(&ready.to_owned(), false)?;
+    Ok(std::thread::spawn(move || {
+        if !wait_for_caller(&listener, 5000)? {
+            return Err("no worker announced itself".to_owned());
+        }
+        let mut announced = poll_listener(&mut listener)?.ok_or("the announcement went away")?;
+        bound_reads(&mut announced, 5);
+        read_ready(&receive_frame(&announced)?, GENERATION, i64::from(std::process::id()))?;
+        if answer {
+            send_frame(&announced, &ready_acknowledgment())?;
+        }
+        let _ = close_connection(&announced);
+        Ok(())
+    }))
+}
+
+/// A worker serves once its starter answered its readiness announcement, and retires at once, withdrawing its socket,
+/// when the starter took the connection but never answered.
+#[test]
+fn a_worker_serves_only_after_its_readiness_was_answered() -> Outcome {
+    let (socket, ready) = (socket_path("answered"), socket_path("answered-ready"));
+    let answering = starter(&ready, true)?;
+    let mut answered = settings(&socket, 60000, 16_777_216, None);
+    answered.ready = ready.clone();
+    let host = host_for(&answered);
+    answering.join().map_err(|_| "the starter panicked".to_owned())??;
+    discard(&ready);
+    let _serving = host?;
+    assert!(!withdrawn(&socket), "an answered worker withdrew its socket");
+    discard(&socket);
+    let (socket, ready) = (socket_path("unanswered"), socket_path("unanswered-ready"));
+    let silent = starter(&ready, false)?;
+    let mut unanswered = settings(&socket, 60000, 16_777_216, None);
+    unanswered.ready = ready.clone();
+    let refused = host_for(&unanswered);
+    silent.join().map_err(|_| "the starter panicked".to_owned())??;
+    discard(&ready);
+    match refused {
+        Ok(_) => return Err("a worker whose readiness was never answered went on serving".to_owned()),
+        Err(reason) => assert!(reason.contains("readiness was not taken"), "{reason}"),
+    }
+    assert!(withdrawn(&socket), "an unanswered worker left its socket for callers");
+    discard(&socket);
+    Ok(())
+}
+
+/// Only the exact acknowledgment confirms a readiness announcement.
+#[test]
+fn only_the_acknowledgment_confirms_readiness() {
+    assert!(read_ready_acknowledgment(&ready_acknowledgment()).is_ok());
+    assert!(read_ready_acknowledgment(b"").is_err());
+    assert!(read_ready_acknowledgment(b"incan-worker-ready").is_err());
+}
+
+/// A caller whose frame is refused while more of its input waits unread still reads the refusal: the worker reads out
+/// that input before it closes, which Windows needs to deliver an answer, and is held no longer than its bound.
+#[test]
+fn a_refusal_reaches_a_caller_whose_input_was_left_unread() -> Outcome {
+    let socket = socket_path("unread");
+    let mut host = host_for(&settings(&socket, 10000, 16_777_216, None))?;
+    let mut sent = b"12ab5678".to_vec();
+    sent.extend_from_slice(&[b'x'; 2048]);
+    let mut refused = raw_caller(&socket, &sent)?;
+    let mut valid = caller(&socket, &request_text(GENERATION, "--fmt", false))?;
+    let started = Instant::now();
+    check_is(&served(&mut host)?, WorkerCommand::Format)?;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "a refused caller held the worker past its bound"
+    );
+    let document = reply(&mut refused)?;
+    assert_eq!(exit_of(&document), 1);
+    assert!(!reason_of(&document).is_empty());
+    complete(&mut host, &ActivationOutcome::Exited(0), -1, -1);
+    assert_eq!(exit_of(&reply(&mut valid)?), 0);
     discard(&socket);
     Ok(())
 }

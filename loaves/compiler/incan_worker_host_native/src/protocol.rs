@@ -424,6 +424,22 @@ pub fn ready_frame(generation: &str, pid: i64) -> Result<Vec<u8>, String> {
     write_packet(READY, generation, vec![required_value(b"pid___", integer(pid))])
 }
 
+/// The bytes a starter answers a valid readiness announcement with, so the worker knows a starter took it.
+const READY_ACKNOWLEDGMENT: &[u8] = b"incan-worker-ready-taken";
+
+/// The frame a starter sends back once it has checked a worker's readiness announcement.
+pub fn ready_acknowledgment() -> Vec<u8> {
+    READY_ACKNOWLEDGMENT.to_vec()
+}
+
+/// Require the starter's answer to this worker's readiness announcement.
+pub fn read_ready_acknowledgment(payload: &[u8]) -> Result<(), String> {
+    if payload != READY_ACKNOWLEDGMENT {
+        return Err("compiler worker readiness was answered with something else than its acknowledgment".to_owned());
+    }
+    Ok(())
+}
+
 /// Require a readiness acknowledgment of this generation and PID.
 pub fn read_ready(payload: &[u8], generation: &str, pid: i64) -> Result<(), String> {
     if !generation.starts_with(PREFIX) {

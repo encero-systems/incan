@@ -4,13 +4,14 @@
 //! meaning, so one caller serves every host.
 
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::windows_host::{poll_socket, start_winsock};
@@ -33,6 +34,8 @@ const PEER_PROCESS: u32 = 0x5800_0100;
 const PEEK: i32 = 0x2;
 /// `WSAENOBUFS`: a listener's queue is full.
 const QUEUE_FULL: i32 = 10_055;
+/// `WSAEPROVIDERFAILEDINIT`: the library that serves a kind of socket did not load.
+const NO_PROVIDER: i32 = 10_106;
 /// `SOL_SOCKET`.
 const SOCKET_LEVEL: i32 = 0xFFFF;
 /// `SO_RCVTIMEO`.
@@ -46,6 +49,37 @@ const WAIT_TIMEOUT: u32 = 258;
 /// The wait result of a failed call.
 const WAIT_FAILED: u32 = u32::MAX;
 
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const REPARSE_POINT: u32 = 0x400;
+/// `IO_REPARSE_TAG_AF_UNIX`: the reparse tag of a Unix-domain socket file.
+const SOCKET_TAG: u32 = 0x8000_0023;
+/// `FILE_READ_ATTRIBUTES`: enough to read what kind of entry a file is, which no other open file denies.
+const READ_ATTRIBUTES: u32 = 0x80;
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`: open the entry itself, a folder included.
+const OPEN_ENTRY: u32 = 0x0020_0000 | 0x0200_0000;
+/// `DELETE`: the right to remove a file.
+const DELETE: u32 = 0x1_0000;
+/// `FILE_FLAG_DELETE_ON_CLOSE`: the file goes with the last handle of this opening.
+const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+const SHARE_ALL: u32 = 7;
+/// What the name of a pair's socket file starts with; 16 hexadecimal digits follow.
+const MEETING: &str = "pair-";
+/// The errors for a file that is gone, is being removed, or that another opening shares with nobody.
+const LOST: [i32; 3] = [2, 5, 32];
+/// How many meeting points in a row may be lost before the error is reported.
+const MOST_LOST: u32 = 16;
+/// `FileAttributeTagInfo`.
+const ATTRIBUTE_TAG: i32 = 9;
+
+/// `FILE_ATTRIBUTE_TAG_INFO`: an entry's attributes, and its reparse tag when it is a reparse point.
+#[repr(C)]
+#[derive(Default)]
+struct AttributeTag {
+    attributes: u32,
+    reparse_tag: u32,
+}
+
 /// `SOCKADDR_UN`: a socket's path in UTF-8, ended by a zero.
 #[repr(C)]
 struct Address {
@@ -55,7 +89,9 @@ struct Address {
 
 #[link(name = "ws2_32")]
 unsafe extern "system" {
+    /// Make a socket of the given family and kind; the largest number when it fails.
     fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *const c_void, group: u32, flags: u32) -> usize;
+    /// Ask a socket the question that `code` names, here for the process at the other end; 0 on success.
     fn WSAIoctl(
         socket: usize,
         code: u32,
@@ -67,22 +103,35 @@ unsafe extern "system" {
         overlapped: *mut c_void,
         completion: *const c_void,
     ) -> i32;
+    /// Give a socket its path and make the socket file there; 0 on success.
     fn bind(socket: usize, address: *const Address, length: i32) -> i32;
+    /// Let callers connect to a bound socket and queue up to `backlog` of them; 0 on success.
     fn listen(socket: usize, backlog: i32) -> i32;
+    /// Take the next caller's connection as a new socket; the largest number when it fails.
     fn accept(socket: usize, address: *mut c_void, length: *mut i32) -> usize;
+    /// Connect a socket to the listener at a path; 0 on success.
     fn connect(socket: usize, address: *const Address, length: i32) -> i32;
+    /// End one or both directions of a connection, which wakes waits on it; 0 on success.
     fn shutdown(socket: usize, how: i32) -> i32;
+    /// Switch a socket between blocking and nonblocking calls; 0 on success.
     fn ioctlsocket(socket: usize, command: i32, argument: *mut u32) -> i32;
+    /// Set the longest time a blocking read of a socket waits; 0 on success.
     fn setsockopt(socket: usize, level: i32, name: i32, value: *const c_void, length: i32) -> i32;
+    /// Take waiting bytes, or only look at them, into `buffer`; the count, 0 at the end, -1 on failure.
     fn recv(socket: usize, buffer: *mut u8, length: i32, flags: i32) -> i32;
+    /// Send bytes of `buffer`; the count the connection took, or -1 on failure.
     fn send(socket: usize, buffer: *const u8, length: i32, flags: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// Change the `mask` flags of a handle to `flags`, here so that no child inherits a socket; 0 on failure.
     fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    /// Open the process with this id to read its times and whether it ended; null when it cannot be opened.
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
+    /// The id of an open process; 0 on failure.
     fn GetProcessId(process: RawHandle) -> u32;
+    /// Write when an open process was created, and its other times, which nothing here reads; 0 on failure.
     fn GetProcessTimes(
         process: RawHandle,
         created: *mut u64,
@@ -90,7 +139,10 @@ unsafe extern "system" {
         kernel: *mut u64,
         user: *mut u64,
     ) -> i32;
+    /// Wait at most this long for a process to end, here not at all; whether it has.
     fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    /// Write the attributes and the reparse tag of an open entry into `information`; 0 on failure.
+    fn GetFileInformationByHandleEx(file: RawHandle, class: i32, information: *mut AttributeTag, size: u32) -> i32;
 }
 
 /// Report the last socket error unless `status` is zero, which every status call here returns on success.
@@ -123,10 +175,20 @@ fn number(socket: &OwnedSocket) -> io::Result<usize> {
 }
 
 /// Open an unconnected Unix-domain stream socket.
+///
+/// Windows finds the library that serves a socket through `SystemRoot`. Its own error for a process without that
+/// variable does not say so, so this one does.
 fn open() -> io::Result<OwnedSocket> {
     start_winsock()?;
     // SAFETY: the call takes plain integers and a null protocol record, which selects the default.
-    owned(unsafe { WSASocketW(i32::from(FAMILY), STREAM, 0, std::ptr::null(), 0, SOCKET_FLAGS) })
+    owned(unsafe { WSASocketW(i32::from(FAMILY), STREAM, 0, std::ptr::null(), 0, SOCKET_FLAGS) }).map_err(|error| {
+        if error.raw_os_error() == Some(NO_PROVIDER) && std::env::var_os("SystemRoot").is_none() {
+            return io::Error::other(format!(
+                "SystemRoot is not set, and Windows makes no socket without it: {error}"
+            ));
+        }
+        error
+    })
 }
 
 /// The address of a socket path, or an error for one that is empty, holds a zero byte or is longer than 107 bytes.
@@ -135,7 +197,12 @@ fn address(path: &str) -> io::Result<(Address, i32)> {
         family: FAMILY,
         path: [0; PATH_BYTES],
     };
-    if path.is_empty() || path.len() >= PATH_BYTES || path.as_bytes().contains(&0) {
+    if path.len() >= PATH_BYTES {
+        let (length, most) = (path.len(), PATH_BYTES - 1);
+        let reason = format!("the socket path {path} takes {length} bytes; Windows has room for {most}");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+    }
+    if path.is_empty() || path.as_bytes().contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix socket path"));
     }
     for (out, byte) in address.path.iter_mut().zip(path.bytes()) {
@@ -156,6 +223,79 @@ fn length(bytes: usize) -> i32 {
     i32::try_from(bytes).unwrap_or(i32::MAX)
 }
 
+/// The socket file at which the two ends of one pair meet. Windows removes the file with this value, also when the
+/// process is ended while it has one.
+struct MeetingPoint {
+    path: String,
+    listener: LocalListener,
+    /// The open file that takes the socket file with it. Nothing reads it.
+    _held: File,
+}
+
+impl MeetingPoint {
+    /// Listen in `folder` under the first name of `names` that nothing there has, and hold the file. Between those two
+    /// steps [`clear_meeting_points`] in another process can take the file for one that was left, so a file that is
+    /// gone or busy by then is given up for another name.
+    fn open(folder: &str, mut names: impl FnMut() -> io::Result<String>) -> io::Result<Self> {
+        let mut lost = 0;
+        loop {
+            let path = format!("{folder}\\{}", names()?);
+            let listener = match LocalListener::bind(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                bound => bound?,
+            };
+            match hold(&path, SHARE_ALL) {
+                Ok(held) => {
+                    return Ok(Self {
+                        path,
+                        listener,
+                        _held: held,
+                    });
+                }
+                Err(error) if lost == MOST_LOST || !error.raw_os_error().is_some_and(|code| LOST.contains(&code)) => {
+                    return Err(error);
+                }
+                Err(_) => lost += 1,
+            }
+        }
+    }
+}
+
+/// Open a socket file so that Windows removes it when it is closed, by the process or by the process's end. `share`
+/// says what others may do with it meanwhile.
+fn hold(path: &str, share: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(share)
+        .custom_flags(OPEN_ENTRY | DELETE_ON_CLOSE)
+        .open(path)
+}
+
+/// Remove the meeting points in `folder` that nothing has open: those of processes that were ended after the socket
+/// file was made and before it was held.
+///
+/// A meeting point in use is held with the right to delete it, and Windows then refuses to open it for a caller that
+/// shares it with nobody. So opening it that way both asks whether it is in use and keeps its maker from holding it
+/// from then on. The listener itself does not count as having the file open. What cannot be read or removed stays for
+/// a later call.
+fn clear_meeting_points(folder: &str) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix(MEETING));
+        if number.is_none_or(|number| number.len() != 16 || !number.bytes().all(|digit| digit.is_ascii_hexdigit())) {
+            continue;
+        }
+        if let Some(path) = entry.path().to_str()
+            && is_socket(path, false).unwrap_or(false)
+        {
+            drop(hold(path, 0));
+        }
+    }
+}
+
 /// Where a connection came from. A Unix-domain caller has no address of its own.
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddress;
@@ -165,24 +305,24 @@ pub struct PeerAddress;
 pub struct LocalStream(OwnedSocket);
 
 impl LocalStream {
-    /// Make two connected ends. They meet at a socket file in the user's temporary folder, which is removed before this
-    /// returns; a caller other than this process is refused.
+    /// Make two connected ends. They meet at a socket file with a random name in the user's private endpoint folder,
+    /// which no environment variable names. The file is gone before this returns, and a caller other than this process
+    /// is refused.
     pub fn pair() -> io::Result<(Self, Self)> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "incan-{}-{}.sock",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        let path = path
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the temporary folder is not Unicode"))?;
-        let listener = LocalListener::bind(path)?;
-        let ends = Self::connect(path).and_then(|near| Ok((near, listener.accept()?.0)));
-        let removed = std::fs::remove_file(path);
-        let (near, far) = ends?;
-        removed?;
+        let folder = crate::endpoint_folder()?;
+        clear_meeting_points(&folder);
+        Self::pair_in(&folder, || {
+            let mut fresh = [0; 8];
+            crate::windows_ownership::random(&mut fresh)?;
+            Ok(format!("{MEETING}{:016x}", u64::from_ne_bytes(fresh)))
+        })
+    }
+
+    /// Make two ends that meet in `folder` under the first name of `names` that is free there.
+    fn pair_in(folder: &str, names: impl FnMut() -> io::Result<String>) -> io::Result<(Self, Self)> {
+        let point = MeetingPoint::open(folder, names)?;
+        let near = Self::connect(&point.path)?;
+        let (far, _) = point.listener.accept()?;
         if peer_pid(&far)? != i64::from(std::process::id()) {
             return Err(io::Error::other(
                 "another process took this process's private connection",
@@ -355,6 +495,64 @@ pub fn listener_descriptor(listener: &LocalListener) -> i64 {
     i64::try_from(listener.0.as_raw_socket()).unwrap_or(-1)
 }
 
+/// Whether the entry at `path` is a Unix-domain socket file: an entry with the `IO_REPARSE_TAG_AF_UNIX` reparse tag. On
+/// Windows such a file reads as a plain file to the standard library. The entry itself is read, whatever `follow` says:
+/// a socket file is never reached through a link here, so a link in its place is not a socket.
+pub fn is_socket(path: &str, _follow: bool) -> io::Result<bool> {
+    let entry = OpenOptions::new()
+        .access_mode(READ_ATTRIBUTES)
+        .custom_flags(OPEN_ENTRY)
+        .open(path)?;
+    let mut found = AttributeTag::default();
+    let size = u32::try_from(size_of::<AttributeTag>()).map_err(io::Error::other)?;
+    // SAFETY: the file is open for the call, and the record is writable for the size given.
+    if unsafe { GetFileInformationByHandleEx(entry.as_raw_handle(), ATTRIBUTE_TAG, &raw mut found, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(found.attributes & REPARSE_POINT != 0 && found.reparse_tag == SOCKET_TAG)
+}
+
+/// The folder for this user's sockets when a home's own path is too long for a socket address: the user's one
+/// [`endpoint_folder`](crate::endpoint_folder), which is private from here on. It depends on this process's account
+/// alone, so the caller's check of the owner has nothing left to find.
+pub fn short_endpoint_folder(_owner: &str) -> io::Result<String> {
+    crate::endpoint_folder()
+}
+
+/// Hand `stream` to a child as one of its standard streams: refused on Windows, where a socket is not passed to a
+/// child as a standard handle yet. The caller reports the refusal; nothing falls back to another channel.
+pub fn stream_as_stdio(stream: LocalStream) -> io::Result<std::process::Stdio> {
+    drop(stream);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a connection cannot be handed to a child on Windows yet",
+    ))
+}
+
+/// The connection this process was started with as its standard input: refused on Windows, as [`stream_as_stdio`]
+/// is.
+pub fn inherited_stream() -> io::Result<LocalStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a connection cannot be inherited on Windows yet",
+    ))
+}
+
+/// Whether a failed accept ran out of descriptors: never on Windows, which has no descriptor limit.
+pub fn descriptors_exhausted(_error: &io::Error) -> bool {
+    false
+}
+
+/// Whether a failed dial is still connecting: never on Windows, where a dial of a local socket answers at once.
+pub fn connect_in_progress(_error: &io::Error) -> bool {
+    false
+}
+
+/// Check that an accept can take a waiting caller: always, on Windows, which has no descriptor limit to probe.
+pub fn accept_capacity() -> io::Result<()> {
+    Ok(())
+}
+
 /// Connect once and return a nonblocking end. Connecting itself blocks: Windows reports why a connection failed only
 /// to a blocking caller, and answers for a socket of this computer at once, also when the listener's queue is full.
 pub fn dial_nonblocking(path: &str) -> io::Result<LocalStream> {
@@ -450,5 +648,283 @@ impl ProcessProbe {
             return Err(io::Error::last_os_error());
         }
         i64::try_from(*created).map(Some).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{ErrorKind, Read, Write};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        LocalListener, LocalStream, MeetingPoint, SHARE_ALL, address, clear_meeting_points, hold, short_endpoint_folder,
+    };
+
+    /// What a fallible test returns.
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Names the folder that a started process must find or use.
+    const FOLDER: &str = "INCAN_TEST_ENDPOINT_FOLDER";
+    /// The variable without which Windows starts no socket.
+    const SYSTEM: &str = "SystemRoot";
+
+    /// A pair carries bytes both ways, and its file is gone once it is made.
+    fn assert_pair((mut near, mut far): (LocalStream, LocalStream)) -> TestResult {
+        let mut byte = [0];
+        near.write_all(b"a")?;
+        far.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"a");
+        far.write_all(b"b")?;
+        near.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"b");
+        Ok(())
+    }
+
+    /// Names in use are passed over, whether a listener has them, an ended one left them or they are plain files, and
+    /// what has them stays as it was.
+    #[test]
+    fn a_pair_takes_the_first_free_name() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-pair-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        let live = LocalListener::bind(&format!("{root}\\live"))?;
+        drop(LocalListener::bind(&format!("{root}\\left"))?);
+        std::fs::write(folder.join("plain"), "kept")?;
+        let mut names = ["live", "left", "plain", "free", "unused"].into_iter();
+        let pair = LocalStream::pair_in(root, || Ok(names.next().ok_or(ErrorKind::NotFound)?.to_owned()));
+        let plain = std::fs::read_to_string(folder.join("plain"))?;
+        let left = std::fs::read_dir(&folder)?.count();
+        let reached = LocalStream::connect(&format!("{root}\\live")).is_ok();
+        drop(live);
+        std::fs::remove_dir_all(&folder)?;
+        assert_pair(pair?)?;
+        assert_eq!(names.next(), Some("unused"));
+        assert_eq!((plain.as_str(), left, reached), ("kept", 3, true));
+        Ok(())
+    }
+
+    /// The names in a folder, in order.
+    fn names(folder: &Path) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(folder)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Not a test of its own: a process that is ended while it has a meeting point.
+    #[test]
+    #[ignore = "a process that another test starts"]
+    fn waits_at_a_meeting_point() -> TestResult {
+        let Ok(folder) = std::env::var(FOLDER) else {
+            return Ok(());
+        };
+        let _point = MeetingPoint::open(&folder, || Ok("pair-0000000000000001".to_owned()))?;
+        std::fs::write(Path::new(&folder).join("ready"), "")?;
+        std::io::stdin().read_line(&mut String::new())?;
+        Ok(())
+    }
+
+    /// A process that is ended at its meeting point leaves no file.
+    #[test]
+    fn an_ended_process_leaves_no_meeting_point() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-ended-pair-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "windows_sockets::tests::waits_at_a_meeting_point",
+            ])
+            .env(FOLDER, &folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let started = Instant::now();
+        while !folder.join("ready").exists() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = names(&folder)?;
+        child.kill()?;
+        child.wait()?;
+        let after = names(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!(before, ["pair-0000000000000001", "ready"]);
+        assert_eq!(after, ["ready"]);
+        Ok(())
+    }
+
+    /// Only a meeting point that nothing has open is cleared: not one in use, a plain file, or a socket of another
+    /// name.
+    #[test]
+    fn only_a_left_meeting_point_is_cleared() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-cleared-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        for name in ["pair-00000000000000aa", "pair-short", "0123-w.sock"] {
+            drop(LocalListener::bind(&format!("{root}\\{name}"))?);
+        }
+        std::fs::write(folder.join("pair-00000000000000bb"), "kept")?;
+        let point = MeetingPoint::open(root, || Ok("pair-00000000000000cc".to_owned()))?;
+        clear_meeting_points(root);
+        let kept = names(&folder)?;
+        let reached = LocalStream::connect(&point.path).is_ok();
+        drop(point);
+        let after = names(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert!(reached);
+        assert_eq!(
+            kept,
+            [
+                "0123-w.sock",
+                "pair-00000000000000bb",
+                "pair-00000000000000cc",
+                "pair-short"
+            ]
+        );
+        assert_eq!(after, ["0123-w.sock", "pair-00000000000000bb", "pair-short"]);
+        Ok(())
+    }
+
+    /// A file that is being cleared cannot be held, and makers that clear while others make their pairs do not disturb
+    /// each other.
+    #[test]
+    fn makers_that_clear_do_not_disturb_each_other() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-lost-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        let path = format!("{root}\\s");
+        let listener = LocalListener::bind(&path)?;
+        let cleared = hold(&path, 0)?;
+        let busy = hold(&path, SHARE_ALL).err().and_then(|error| error.raw_os_error());
+        drop(cleared);
+        let gone = hold(&path, SHARE_ALL).err().and_then(|error| error.raw_os_error());
+        drop(listener);
+
+        // Makers that all clear the folder while the others make their pairs.
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let makers: Vec<_> = (0..6_u64)
+                .map(|maker| {
+                    scope.spawn(move || {
+                        for count in 0..100_u64 {
+                            clear_meeting_points(root);
+                            let mut number = maker << 32 | count << 8;
+                            LocalStream::pair_in(root, || {
+                                number += 1;
+                                Ok(format!("pair-{number:016x}"))
+                            })?;
+                        }
+                        Ok::<_, std::io::Error>(())
+                    })
+                })
+                .collect();
+            makers.into_iter().map(std::thread::ScopedJoinHandle::join).collect()
+        });
+        clear_meeting_points(root);
+        let left = names(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!((busy, gone), (Some(32), Some(2)));
+        for result in results {
+            result.map_err(|_| "a maker panicked")??;
+        }
+        assert!(left.is_empty(), "{left:?}");
+        Ok(())
+    }
+
+    /// A maker whose file is cleared after it is made and before it is held goes on with another name.
+    #[test]
+    fn a_cleared_file_is_given_up_for_another_name() -> TestResult {
+        let folder = std::env::temp_dir().join(format!("incan-given-up-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let root = folder.to_str().ok_or("the temporary folder is not Unicode")?;
+        let wanted = format!("{root}\\wanted");
+        let ended = AtomicBool::new(false);
+        let given_up = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !ended.load(Ordering::Relaxed) {
+                        drop(hold(&wanted, 0));
+                    }
+                });
+            }
+            let started = Instant::now();
+            let mut given_up = Ok(false);
+            while matches!(given_up, Ok(false)) && started.elapsed() < Duration::from_secs(20) {
+                // The name is free here, and only this thread takes it, so a second name means that the file was lost.
+                if Path::new(&wanted).symlink_metadata().is_ok() {
+                    continue;
+                }
+                let mut names = ["wanted", "other"].into_iter();
+                given_up = LocalStream::pair_in(root, || Ok(names.next().ok_or(ErrorKind::NotFound)?.to_owned()))
+                    .map(|_| names.next().is_none());
+            }
+            ended.store(true, Ordering::Relaxed);
+            given_up
+        });
+        std::fs::remove_dir_all(&folder)?;
+        assert!(given_up?, "no file was cleared at that moment");
+        Ok(())
+    }
+
+    /// Not a test of its own: a process that another test starts with the variables it chooses.
+    #[test]
+    #[ignore = "a process that another test starts"]
+    fn pairs_with_few_variables() -> TestResult {
+        let Some(folder) = std::env::var_os(FOLDER) else {
+            return Ok(());
+        };
+        assert!(std::env::vars_os().count() <= 2);
+        if std::env::var_os(SYSTEM).is_some() {
+            assert_eq!(folder.to_str(), Some(short_endpoint_folder("")?.as_str()));
+            return assert_pair(LocalStream::pair()?);
+        }
+        let refused = LocalStream::pair()
+            .err()
+            .ok_or("a socket was made without the variable")?;
+        assert!(refused.to_string().contains(SYSTEM), "{refused}");
+        Ok(())
+    }
+
+    /// A process that got only `SystemRoot` uses the same folder as its starter and makes a pair. Without that variable
+    /// too, the failure names it.
+    #[test]
+    fn a_pair_needs_only_the_system_variable() -> TestResult {
+        let folder = short_endpoint_folder("")?;
+        let system = std::env::var_os(SYSTEM).ok_or("this process has no SystemRoot")?;
+        for with_system in [true, false] {
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "windows_sockets::tests::pairs_with_few_variables",
+                ])
+                .env_clear()
+                .env(FOLDER, &folder);
+            if with_system {
+                child.env(SYSTEM, &system);
+            }
+            let output = child.output()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "with SystemRoot: {with_system}: {text}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+        Ok(())
+    }
+
+    /// The longest path a socket address holds has 107 bytes, counted in UTF-8. A longer one is refused by name.
+    #[test]
+    fn a_path_too_long_for_a_socket_is_named() -> TestResult {
+        let path = format!("C:\\{}", "\u{e9}".repeat(52));
+        assert_eq!(path.len(), 107);
+        address(&path)?;
+        let longer = format!("{path}x");
+        let refused = address(&longer).err().ok_or("a longer path was taken")?;
+        assert!(refused.to_string().contains(&longer) && refused.to_string().contains("107"));
+        Ok(())
     }
 }

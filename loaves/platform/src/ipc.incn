@@ -1,48 +1,79 @@
 """
-Bounded IPC over Unix sockets: length-framed byte payloads, per-direction data credits and OS peer identity.
+Bounded IPC over local sockets: length-framed byte payloads, per-direction data credits and OS peer identity.
 
 It carries bytes and the OS identity of the peer, nothing else: what a payload encodes belongs to its protocol.
 """
 
-from rust::libc import EINPROGRESS, EMFILE, ENFILE
-from rust::std::fs import File, Permissions, remove_file, set_permissions, symlink_metadata
-from rust::std::io import Error, ErrorKind, Read
+from rust::std::fs import remove_file, symlink_metadata
+from rust::std::io import Error, ErrorKind
 from rust::std::net import Shutdown
-from rust::std::os::fd import AsRawFd
-from rust::std::os::unix::fs import MetadataExt, PermissionsExt
-from rust::std::os::unix::net import UnixListener, UnixStream
+from rust::std::ops import Deref
+from rust::std::path import Path as RustPath
+from rust::std::process import Stdio
 from rust::std::sync import Arc, Mutex
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
+pub from rust::incan_std_primitives::file_status import FileStatus
+pub from rust::incan_platform_clock import LocalListener, LocalStream
 from rust::incan_platform_clock import (
     ProcessProbe,
+    accept_capacity,
+    connect_in_progress,
+    descriptors_exhausted,
     dial_nonblocking,
+    entry_status,
+    finish_stream,
+    inherited_stream,
+    is_socket as host_is_socket,
+    listener_descriptor,
+    make_folder_as as host_make_folder_as,
+    make_own_folder as host_make_own_folder,
+    only_owner_reaches as host_only_owner_reaches,
+    own_folder as host_own_folder,
+    own_owner,
+    path_owner,
+    peer_owner,
     peer_pid,
     read_socket,
+    require_own_folder as host_require_own_folder,
+    restrict_to_owner as host_restrict_to_owner,
+    short_endpoint_folder as host_short_endpoint_folder,
+    stream_as_stdio,
+    stream_descriptor,
     wait_readable,
     wait_socket,
     write_socket,
 )
 from std.primitives.fs.locking import try_exclusive
 from std.primitives.fs.path import PrimitivePath
+from loaf.entropy import fresh_identity
 
 pub const MAX_FRAME: int = 16777216
 const HEADER_DIGITS: int = 8
 const CLOSED: str = "the connection is closed"
-const OWNER_ONLY: u32 = 384
 # The byte of the ASCII digit zero.
 const DIGIT_ZERO: int = 48
 # A protocol stream with no selected process needs a bound even if its descriptor stays open.
 const CONTROL_SECONDS: u64 = 5
+# How long a connection closing after its last answer reads out what its peer still sends: a peer that reads the
+# answer and closes ends this at once.
+pub const FINISH_SECONDS: u64 = 1
 # Poll wakes immediately for a ready descriptor. Only silence incurs the process identity check.
 const LIVENESS_MILLIS: int = 200
 
 
-pub model PeerIdentity:
-    """Effective user and group reported by the OS for the connected Unix peer."""
+@derive(Clone, Debug, Eq)
+pub type Owner = newtype str:
+    """
+    The user the OS names as the owner of a connection's peer or of a file: the user id on Unix, the account's security
+    identifier on Windows. It is only compared, with an owner read the same way, and decides who may connect.
+    """
 
-    pub uid: u32
-    pub gid: u32
+
+pub model PeerIdentity:
+    """The user and the process the OS reports for the connected peer."""
+
+    pub owner: Owner
     pub pid: Option[int]
 
 
@@ -103,20 +134,20 @@ pub class Connection:
     # Shared and interior-mutable, because a foreign socket can be neither cloned nor copied. A wait holds the same
     # socket outside the cell, so it needs no descriptor of its own. Closing takes the socket out of the cell and shuts
     # it down, which wakes any wait at once; its descriptor is released when the last wait lets go of it.
-    stream: Arc[Mutex[Option[Arc[UnixStream]]]]
+    stream: Arc[Mutex[Option[Arc[LocalStream]]]]
     read_wait_seconds: u64 = CONTROL_SECONDS
     write_wait_seconds: u64 = CONTROL_SECONDS
     watched: Option[ProcessWatch] = None
     lifetime: str = ""
 
     @staticmethod
-    pub def from_stream(stream: UnixStream) -> Result[Connection, str]:
-        """Own a connected Unix stream without exposing the connection's stored handle."""
+    pub def from_stream(stream: LocalStream) -> Result[Connection, str]:
+        """Own a connected local stream without exposing the connection's stored handle."""
         stream.set_nonblocking(true).map_err((error) => f"cannot poll socket: {error}")?
         return Ok(Connection.from_nonblocking(stream))
 
     @staticmethod
-    pub def from_nonblocking(stream: UnixStream) -> Connection:
+    pub def from_nonblocking(stream: LocalStream) -> Connection:
         """Own a stream whose dial already enabled nonblocking I/O."""
         return Connection(stream=Arc.new(Mutex.new(Some(Arc.new(stream)))))
 
@@ -144,14 +175,20 @@ pub class Connection:
             Some(open) => return peer_pid(open.as_ref()).map_err((error) => str(error))
 
     pub def peer(self) -> Result[PeerIdentity, str]:
-        """Read OS peer credentials; the standard wrapper uses getpeereid or SO_PEERCRED."""
+        """
+        Read the peer's owner and process from the OS. An owner that cannot be read refuses the identity: it is never
+        replaced by a stand-in, which the other side could hold as well. A process that cannot be read is `None`.
+        """
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
             Some(open) =>
-                match open.as_ref().peer_cred():
+                match peer_owner(open.as_ref()):
                     Err(error) => return Err(f"cannot identify socket peer: {error}")
-                    Ok(found) =>
-                        return Ok(PeerIdentity(uid=found.uid, gid=found.gid, pid=found.pid.map((pid) => int(pid))))
+                    Ok(owner) =>
+                        pid = match peer_pid(open.as_ref()):
+                            Ok(found) => Some(int(found))
+                            Err(_) => None
+                        return Ok(PeerIdentity(owner=Owner(owner), pid=pid))
 
     pub def close(self) -> Result[None, str]:
         """
@@ -170,17 +207,36 @@ pub class Connection:
             Some(open) =>
                 return open.as_ref().shutdown(Shutdown.Both).map_err((error) => f"cannot close socket: {error}")
 
+    pub def finish(self) -> Result[None, str]:
+        """
+        Close after the last answer so the peer reads it on every host: end this side's writing, read out and drop what
+        the peer still sends until it ends its stream, for at most `FINISH_SECONDS`, then close. Windows discards an
+        answer already sent, and resets the peer, when a connection closes with input it never read; a plain `close`
+        loses a refusal there. Finishing a closed connection does nothing.
+        """
+        mut finished: Result[None, str] = Ok(None)
+        match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
+            None => return Ok(None)
+            Some(open) =>
+                finished = finish_stream(open.as_ref(), Duration.from_secs(FINISH_SECONDS)).map_err(
+                    (error) => f"cannot finish socket: {error}",
+                )
+        closed = self.close()
+        finished?
+        return closed
+
     pub def descriptor(self) -> int:
         """
-        The OS descriptor number of this socket while the connection is open, and -1 once it is closed. It lends the
-        socket to native code that only observes it; ownership stays with this connection.
+        The number a wait names this socket by while the connection is open, and -1 once it is closed: a descriptor on
+        Unix, a socket handle on Windows. It lends the socket to native code that only observes it; ownership stays
+        with this connection.
         """
         match self.stream.lock():
             Err(_) => return -1
             Ok(held) =>
                 match held.as_ref():
                     None => return -1
-                    Some(open) => return int(open.as_ref().as_raw_fd())
+                    Some(open) => return int(stream_descriptor(open.as_ref()))
 
     pub def read_part(self, count: int, bound: int) -> Result[bytes, str]:
         """Read the start of a frame, keeping partial bytes across readiness and process checks."""
@@ -302,7 +358,7 @@ pub class Connection:
         open = self.retained()?
         return wait_socket(open.as_ref(), writing, LIVENESS_MILLIS).map_err((error) => self.named(str(error)))
 
-    def retained(self) -> Result[Arc[UnixStream], str]:
+    def retained(self) -> Result[Arc[LocalStream], str]:
         """Share the connection's socket with one wait; the socket stays open until that wait lets go of it."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
@@ -443,13 +499,13 @@ pub enum AcceptError:
 
 
 pub class Listener:
-    """A listening Unix socket."""
+    """A listening local socket."""
 
-    pub socket: Arc[Mutex[UnixListener]]
+    pub socket: Arc[Mutex[LocalListener]]
     wait_for_client: bool = false
 
     @staticmethod
-    pub def from_socket(socket: UnixListener, wait_for_client: bool) -> Result[Listener, str]:
+    pub def from_socket(socket: LocalListener, wait_for_client: bool) -> Result[Listener, str]:
         """Own a nonblocking listener, with the caller's choice of whether accept waits for a new client."""
         socket.set_nonblocking(true).map_err((error) => str(error))?
         return Ok(Listener(socket=Arc.new(Mutex.new(socket)), wait_for_client=wait_for_client))
@@ -476,7 +532,8 @@ pub class Listener:
         On descriptor exhaustion the pending caller stays with the operating system.
         """
         socket = self.socket.lock().map_err((_) => AcceptError.Failed("the listener lock is poisoned"))?
-        if not wait_for_reads([int(socket.as_raw_fd())], 0).map_err((error) => AcceptError.Failed(error))?:
+        waiting = [int(listener_descriptor(socket.deref()))]
+        if not wait_for_reads(waiting, 0).map_err((error) => AcceptError.Failed(error))?:
             return Ok(None)
         check_accept_capacity()?
         match socket.accept():
@@ -494,23 +551,23 @@ pub class Listener:
         """The descriptor for readiness observation, whose ownership stays with the listener."""
         match self.socket.lock():
             Err(_) => return -1
-            Ok(held) => return int(held.as_raw_fd())
+            Ok(held) => return int(listener_descriptor(held.deref()))
 
 
 def check_accept_capacity() -> Result[None, AcceptError]:
     """
     Probe for a descriptor before touching a waiting caller. macOS can dequeue and close the caller when accept
-    runs out of descriptors. Release the probe descriptor before the single accept so the socket can use it.
+    runs out of descriptors; the probe releases its descriptor before the single accept, so the socket can use it. A
+    host without a descriptor limit has nothing to probe.
     """
-    match File.open("/dev/null"):
+    match accept_capacity():
         Ok(_) => return Ok(None)
         Err(error) => return Err(accept_error(error))
 
 
 def accept_error(error: Error) -> AcceptError:
     """Keep process and system descriptor exhaustion distinct from other listener errors."""
-    code = error.raw_os_error()
-    if code == Some(EMFILE) or code == Some(ENFILE):
+    if descriptors_exhausted(error):
         return AcceptError.DescriptorsExhausted
     return AcceptError.Failed(f"cannot accept: {error}")
 
@@ -535,16 +592,14 @@ pub def listen(path: str, blocking: bool) -> Result[Listener, str]:
     # 1. A socket listens at `path`, or the error says why it cannot.
     socket = bind(path)?
     # 2. No other user can connect to the listener or read what it is sent.
-    match set_permissions(path, Permissions.from_mode(OWNER_ONLY)):
-        Ok(_) => pass
-        Err(error) => return Err(f"cannot restrict {path}: {error}")
+    restrict_to_owner(path)?
     # 3. An empty listener returns at once. The caller chooses whether accept then waits outside the lock.
     return Listener.from_socket(socket, blocking).map_err((error) => f"cannot listen at {path}: {error}")
 
 
-def bind(path: str) -> Result[UnixListener, str]:
+def bind(path: str) -> Result[LocalListener, str]:
     """A socket listening at `path`."""
-    match UnixListener.bind(path):
+    match LocalListener.bind(path):
         Ok(socket) => return Ok(socket)
         Err(error) => return Err(f"cannot listen at {path}: {error}")
 
@@ -563,7 +618,7 @@ pub def dial_pending(error: Borrowed[Error]) -> bool:
     """Whether a failed dial can succeed when a listener starts or its queue has room."""
     kind = error.kind()
     return kind == ErrorKind.ConnectionRefused or kind == ErrorKind.WouldBlock or kind == ErrorKind.NotFound or (
-        error.raw_os_error() == Some(EINPROGRESS)
+        connect_in_progress(error)
     )
 
 
@@ -598,24 +653,28 @@ pub model SocketFile:
     """
 
     pub path: str
-    pub uid: u32
-    pub device: u64
-    pub inode: u64
+    pub owner: Owner
+    pub file: FileStatus
     pub directory: str
 
 
 pub def socket_file(path: str, directory: str) -> Result[SocketFile, str]:
-    """The owner and identity of the socket file just bound at `path`, belonging to `directory`."""
-    match symlink_metadata(path):
-        Ok(found) =>
-            return Ok(SocketFile(path=path, uid=found.uid(), device=found.dev(), inode=found.ino(), directory=directory))
+    """
+    The owner and identity of the socket file just bound at `path`, belonging to `directory`, both from one observation
+    of the entry itself. A link in its place is refused, and its target's owner is never read.
+    """
+    match entry_status(path):
         Err(error) => return Err(f"cannot read the socket {path}: {error}")
+        Ok(found) =>
+            if found.status.link:
+                return Err(f"cannot read the socket {path}: it is a link")
+            return Ok(SocketFile(path=path, owner=Owner(found.owner), file=found.status, directory=directory))
 
 
 pub def bound(socket: SocketFile) -> bool:
     """Whether the file at the socket's path is still the socket file that was bound there."""
-    match symlink_metadata(socket.path):
-        Ok(found) => return found.dev() == socket.device and found.ino() == socket.inode
+    match FileStatus.of_path(RustPath.new(socket.path), false):
+        Ok(found) => return found.same_file(socket.file)
         # A path that cannot be read no longer leads a client to the bound file.
         Err(_) => return false
 
@@ -637,21 +696,80 @@ pub def withdraw(socket: SocketFile) -> None:
 
 
 pub def session_id() -> Result[bytes, str]:
-    """Obtain one fresh 128-bit identity from the OS entropy source."""
-    mut source = open_entropy()?
-    return read_session_id(source)
+    """
+    One fresh 128-bit identity, as `entropy.fresh_identity` gives it. Kept until the base toolchain is built from a
+    tree whose standard modules no longer import this; then removed.
+    """
+    return fresh_identity()
 
 
-pub def open_entropy() -> Result[File, str]:
-    """Open the OS entropy source so greetings need no additional descriptor after accept."""
-    return File.open("/dev/urandom").map_err((error) => f"cannot open OS entropy source: {error}")
+pub def owner_of_path(path: str) -> Result[Owner, str]:
+    """The user that owns the file or directory at `path`, following a link, read as a peer's owner is."""
+    return path_owner(path).map((owner) => Owner(owner)).map_err((error) => f"cannot read the owner of {path}: {error}")
 
 
-pub def read_session_id(mut source: BorrowedMut[File]) -> Result[bytes, str]:
-    """Read exactly one identity from an open OS entropy source."""
-    mut result: bytes = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    source.read_exact(result).map_err((error) => f"cannot read OS entropy: {error}")?
-    return Ok(result)
+pub def process_owner() -> Result[Owner, str]:
+    """The user this process runs as, read as a peer's owner is; on Windows the account even when elevated."""
+    return own_owner().map((owner) => Owner(owner)).map_err((error) => f"cannot read the user of this process: {error}")
+
+
+pub def require_own_folder(folder: str, role: str) -> Result[None, str]:
+    """
+    Refuse `folder` unless the user this process runs as owns it or it does not exist yet, with the cause and the
+    remedy. `role` names it to the developer: `home`, `bakery`, `store`, or any other folder in them. A home, a bakery
+    and every folder in them are used by the user who owns them.
+    """
+    return host_require_own_folder(folder, role)
+
+
+pub def make_own_folder(folder: str, role: str) -> Result[None, str]:
+    """
+    Create `folder` and its missing parents as the own folders of the user this process runs as, one checked level at
+    a time: a level that someone else put in its place is refused with `require_own_folder`'s text and nothing is
+    created below it, a new level is private from its creation, and an existing `folder` must pass
+    `require_own_folder`. On Windows each level this call created is taken over by the account, so a machine whose
+    every process is elevated can use what Oven made.
+    """
+    return host_make_own_folder(folder, role)
+
+
+pub def make_folder_as(folder: str, role: str, running: Owner) -> Result[None, str]:
+    """`make_own_folder` for the user `running`: a test names a user that owns none of its folders."""
+    return host_make_folder_as(folder, role, running.0)
+
+
+pub def own_folder(folder: str, role: str, running: Owner) -> Result[None, str]:
+    """`require_own_folder` for the user `running`: a test names a user that owns none of its folders."""
+    return host_own_folder(folder, role, running.0)
+
+
+pub def restrict_to_owner(path: str) -> Result[None, str]:
+    """
+    Let only its owner reach the file, directory or socket at `path`: mode 0700 for a directory and 0600 otherwise on
+    Unix, one access entry for the owner on Windows.
+    """
+    return host_restrict_to_owner(path).map_err((error) => f"cannot restrict {path}: {error}")
+
+
+pub def only_owner_reaches(path: str) -> Result[bool, str]:
+    """Whether only its owner can reach the file or directory at `path`."""
+    return host_only_owner_reaches(path).map_err((error) => f"{path}: {error}")
+
+
+pub def is_socket(path: str, follow: bool) -> Result[bool, str]:
+    """
+    Whether the entry at `path` is a local socket file. With `follow`, Unix reads a link through to its target; Windows
+    always reads the entry itself, where a socket file otherwise looks like a plain file.
+    """
+    return host_is_socket(path, follow).map_err((error) => f"{path}: {error}")
+
+
+pub def short_endpoint_folder(owner: Owner) -> Result[str, str]:
+    """
+    Where `owner`'s sockets go when a home's own path is too long for a socket address: `/tmp/i-<user id>` on Unix,
+    `.incan-run` in the user's profile folder on Windows. The caller makes it private and checks its owner.
+    """
+    return host_short_endpoint_folder(owner.0).map_err((error) => f"no short folder for sockets: {error}")
 
 
 pub class Credits:
@@ -694,3 +812,17 @@ pub class Credits:
             return Err("no outstanding frame has that sequence")
         self.outstanding = [item for item in self.outstanding if item != str(sequence)]
         return Ok(None)
+
+
+pub def child_stdio(stream: LocalStream) -> Result[Stdio, str]:
+    """
+    Hand one end of a connection to a child as one of its standard streams; as its standard input, the child takes it
+    with `inherited_connection`. Refused on Windows, which cannot pass a socket to a child this way yet.
+    """
+    return stream_as_stdio(stream).map_err((error) => f"cannot hand a connection to a child: {error}")
+
+
+pub def inherited_connection() -> Result[Connection, str]:
+    """The connection a parent handed this process as its standard input with `child_stdio`."""
+    stream = inherited_stream().map_err((error) => f"cannot take the inherited connection: {error}")?
+    return Connection.from_stream(stream)
