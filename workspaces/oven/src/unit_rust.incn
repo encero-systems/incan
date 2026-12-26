@@ -5,6 +5,8 @@ from std.fs import Path
 from rust::std::rc import Rc
 from rust::std::mem import drop
 from view_lock import project_view_paths, read_view_locks
+from jec import begin as begin_work, record as record_work
+from pub::incan_platform.trace import Operation
 from view_directory import replace_view_directory, view_test_dependencies
 from verification_execution_layout import verification_dependency_views, verification_library_view
 from files import json_text, make_directory
@@ -155,7 +157,9 @@ pub def compile_incan_library(
     """
     # 1. Defaults have already contributed to the local graph's closure.
     selected = FeatureRequest(features=features, default_features=false)
+    describing = begin_work()
     mut unit = describe(Path(source), profile, selected, reader, Some(toolchain), preparation=preparation)?
+    record_work(Operation.EngineGraphStaging, "native-provider-describe", describing)
     unit.unattended = unattended
     unit.kind = "library"
     # 2. A provider sees the same selected artifacts as every other consumer in this graph.
@@ -182,9 +186,12 @@ pub def compile_incan_library(
     ready = prepare_linked(unit, toolchain)?
     # 3. The ordinary library stamp preserves a current artifact for either language's consumer.
     prepared = with_callable_products(ready, toolchain)
-    return compile_retained_library(
+    retaining = begin_work()
+    retained = compile_retained_library(
         prepared, toolchain, Path(output), compiler, provider_counts, project_view=false, caller_names=caller_names,
     )
+    record_work(Operation.EngineGraphStaging, "native-provider-library", retaining)
+    return retained
 
 
 def rebase_loaves(declared: list[UnitLoaf], providers: list[Tuple[str, str]]) -> list[UnitLoaf]:
@@ -442,19 +449,6 @@ def current_library_fact(
         if documents.matches_fact(library, store, fact)?:
             return Ok(Some(fact))
     return Ok(None)
-
-
-pub def library_is_sealed(library: UnitDescription, toolchain: Toolchain) -> Result[bool, str]:
-    """
-    Whether an ordinary compile of `library` would reuse a sealed Fact and start no compiler for it. Its dependencies
-    are prepared to answer, and what they print is dropped: the compile that follows replays it.
-    """
-    scratch = scratch_directory()?
-    mut quiet = toolchain.clone()
-    quiet.console = scratch.path().joinpath("dependencies").0
-    ready = with_callable_products(prepare_native(library, quiet)?, quiet)
-    key = unit_key(ready, quiet)?
-    return keyed_library_is_sealed(bakery()?, ready, key)
 
 
 pub def keyed_library_is_sealed(store: Path, library: UnitDescription, key: Key) -> Result[bool, str]:
@@ -829,7 +823,9 @@ pub def prepare_native(
     mut unit = described.clone()
     unit.unattended = unattended or unit.unattended
     if Path(unit.project_root).joinpath("loaf.toml").is_file():
+        resolving = begin_work()
         unit = resolve_dependencies(unit, toolchain, provider_body_work)?
+        record_work(Operation.EngineGraphStaging, "native-resolve-dependencies", resolving)
     else:
         linked = prepare_linked(unit, toolchain)?
         natives, registry = standalone_selection(unit, toolchain, Some(linked))?
@@ -853,9 +849,19 @@ pub def prepare_linked(
 
     A supplied registry is reused for the generation's search index. It does not change the unit's selected roots.
     """
+    binding = begin_work()
     unit = prepare_linked_inputs(described, toolchain, checking_interfaces, registry)?
+    record_work(Operation.EngineGraphStaging, "native-linked-inputs", binding)
+    vocabulary = begin_work()
     ready = prepare_vocabulary(unit, toolchain)?
-    return prepare_mixed_rust(with_callable_products(ready, toolchain), toolchain)
+    record_work(Operation.EngineGraphStaging, "native-vocabulary", vocabulary)
+    products = begin_work()
+    callable = with_callable_products(ready, toolchain)
+    record_work(Operation.EngineGraphStaging, "native-callable-products", products)
+    mixed = begin_work()
+    prepared = prepare_mixed_rust(callable, toolchain)
+    record_work(Operation.EngineGraphStaging, "native-mixed-rust", mixed)
+    return prepared
 
 
 pub def prepare_linked_inputs(
@@ -922,7 +928,7 @@ pub def prepare_linked_inputs(
     return Ok(unit)
 
 
-def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitDescription:
+pub def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitDescription:
     """Attach one stable checked-product selection after every semantic input has been prepared."""
     if unit.checked_context is not None:
         return unit
@@ -1043,9 +1049,13 @@ def resolve_dependencies(
     if not needs_local_preparation(prepared, declared.kind):
         return Ok(prepared)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
+    selecting = begin_work()
     rustc, facets, registry = selected_dependencies(prepared, toolchain)?
+    record_work(Operation.EngineGraphStaging, "native-selected-dependencies", selecting)
+    trusting = begin_work()
     local_trust = decide(facets, prepared.project_root, prepared.unattended, prepared.manifests)?
     decision = combine_trust(local_trust, decide_registry(registry, prepared.project_root, prepared.unattended)?)
+    record_work(Operation.EngineGraphStaging, "native-trust", trusting)
     prepared.covered_by = decision.covered_by
     prepared.trust_stop = decision.stop()
     if len(decision.missing) > 0:
@@ -1069,7 +1079,9 @@ def resolve_dependencies(
         covered_by=prepared.covered_by,
         private_rust_test_views=verification_dependency_views(prepared.project_root)?,
     )
+    building = begin_work()
     built = build_dependencies(request, facets, include_root=prepared.mixed_rust is None)?
+    record_work(Operation.EngineGraphStaging, "native-build-dependencies", building)
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.
     #    The registry's directories are in the toolchain's search index.
     mut result = prepared.clone()

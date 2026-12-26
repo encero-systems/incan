@@ -66,7 +66,7 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
             "source-documentation", "source-feature", "source-header", "source-tree", "source-positions",
             "source-capture", "carried-source-positions", "source-census", "source-member", "source-projection",
             "lowering-namespace-certificate", "carried-lowering-demand", "prior-plan-selection",
-            "restored-plan-module", "selected-plan-module",
+            "restored-plan-module", "selected-plan-module", "plan-summary", "positioned-lowering-demand",
             "rust-selection",
             "rust-replay-value",
             "native-interface",

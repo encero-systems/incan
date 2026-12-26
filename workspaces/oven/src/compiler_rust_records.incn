@@ -13,7 +13,7 @@ from bakery import bind_library_fact, claim, fact_file, find, seal, staging
 from bakery_records import Fact
 from bakery_registration import Registration
 from unit_registration import RUST_RECORDS_LABEL, TRANSIENT_RECORDS, registration_label
-from callable_products import rust_record_context, select_graph_rust_facts
+from callable_products import rust_record_context, select_graph_rust_facts, unit_path_spelling
 from compiler_facts import rust_fact_files
 from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand
 from core_process import CompilerOutput, capture_compiler
@@ -23,7 +23,6 @@ from files import json_text, parse_json, read, write
 from home_paths import bakery
 from macro_policy import MacroMode
 from observation import load_ledger
-from overlay_location import overlay_location
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store import Snapshot
 from rust_freshness import recorded_sources
@@ -181,17 +180,11 @@ def prepare_rust_records(
             macro_inputs = Some(inputs)
     if transient and not produce:
         return Ok(None)
-    mut scope = [unit.project_root, unit.source, unit.kind, unit.profile]
-    if exact:
-        scope = ["exact Rust import paths"]
-    else:
-        if let Some(location) = overlay_location(project)?:
-            scope = [
-                location.original_path(project).0,
-                location.original_path(Path(unit.source)).0,
-                unit.kind,
-                unit.profile,
-            ]
+    mut scope = ["exact Rust import paths"]
+    if not exact:
+        # The entry is named from its project, so a moved or copied project, and an editor's mirror of it, select the
+        # records of the same unit (RFC 124: a location is never an identity input).
+        scope = [unit_path_spelling(unit, unit.source)?, unit.kind, unit.profile]
     mut context = unit.rust_facts_context.clone()
     if transient:
         context = hexlify(fresh_identity()?)

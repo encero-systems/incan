@@ -1,0 +1,47 @@
+"""Verify that an observed publication traces what it writes by record kind, as identical, rewritten or new."""
+
+from loaf.error_text import store_result
+from loaf.store import begin, commit, put, snapshot, stage_put
+from loaf.store.files import observe_work
+from loaf.store.memory import root
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static KINDS: list[str] = []
+
+
+pub def test_an_observed_publication_counts_its_writes_by_kind_and_disposition() -> Result[None, str]:
+    """
+    Of three staged writes of one kind, one holds the bytes the view already holds, one replaces another value and
+    one is new; a second kind is written once. Each kind's staged writes and each disposition is one span, with its
+    records and payload bytes.
+    """
+    store = root()
+    empty = store_result(snapshot(store))?
+    held = store_result(commit(put(put(begin(empty), "fact\tsame", b"aa"), "fact\tedited", b"b")))?
+    mut writes = begin(held)
+    stage_put(writes, "fact\tsame", b"aa")
+    stage_put(writes, "fact\tedited", b"cc")
+    stage_put(writes, "fact\tadded", b"ddd")
+    stage_put(writes, "other\tadded", b"e")
+    KINDS = []
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(keep_kind)))
+    published = commit(writes)
+    observe_work(WorkObserver())
+    _ = store_result(published)?
+    expected = [
+        "fact\tstaged 7 3", "fact\tidentical 2 1", "fact\trewritten 2 1", "fact\tnew 3 1",
+        "other\tstaged 1 1", "other\tnew 1 1",
+    ]
+    assert KINDS == expected, f"the publication traced {KINDS}"
+    return Ok(None)
+
+
+def start_observation() -> Option[Clock]:
+    """Observe this test's publication."""
+    return begin_span(true)
+
+
+def keep_kind(operation: Operation, key: str, _clock: Option[Clock], bytes: int, records: int) -> None:
+    """Keep each publication kind span as its key, bytes and records."""
+    if operation == Operation.StorePublicationKind:
+        KINDS.append(f"{key} {bytes} {records}")

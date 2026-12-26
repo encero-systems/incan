@@ -19,7 +19,7 @@ from compiler_source_projection import (
     SourceProjectionRecord,
     compiled_owner_source,
     declaration_position_records,
-    project_source,
+    project_source_file,
 )
 from compiler_projection_cache import (
     cached_editable_dependency_interface_keys,
@@ -136,7 +136,7 @@ pub def source_projection(unit: UnitDescription, origin: str, module: str) -> Re
     """Recreate one already-published projection to select its logical owner and header keys."""
     path = Path(unit.project_root).joinpath(module)
     source = unit.source_text(path)?
-    return project_source(origin, module, source, unit.declared_features, Some(unit.active_features))
+    return project_source_file(origin, module, path, unit.declared_features, Some(unit.active_features), Some(source))
 
 
 pub def retained_owner_record(projection: SourceProjection, name: str) -> Result[Option[SourceProjectionRecord], str]:

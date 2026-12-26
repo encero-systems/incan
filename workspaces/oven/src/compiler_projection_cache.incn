@@ -4,12 +4,16 @@ from std.fs import Path
 from rust::std::mem import take
 from rust::incan_semantics_core::source_modules import source_module_candidate_names
 from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyOutputs
-from pub::internal_models.records import RecordKey
+from pub::internal_models.records import RecordKey, encode_record_key
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, locate_value
 from compiler_source_projection import (
     SourceProjection,
     SourceProjectionRecord,
     compiled_owner_source,
+    declaration_index_key,
     declaration_position_records,
+    owner_census_key,
     owner_signature_key,
     project_source_file,
     signature_record,
@@ -24,13 +28,22 @@ pub def projection_cache(
     lookup_modules: set[str],
     project_sources: Borrowed[Dict[str, str]],
     mut projections: Dict[str, SourceProjection],
+    selected: Option[Snapshot] = None,
+    carried: set[str] = set(),
 ) -> Result[Dict[str, SourceProjection], str]:
-    """Complete the request's projection table for its compiler evidence and move the table into publication."""
+    """
+    Complete the request's projection table for its compiler evidence and move the table into publication.
+
+    A rechecked namespace reads only the declaration index and owner census of each module it imports. A `carried`
+    import, whose capture the selected graph already holds, is not projected while the graph holds both records:
+    publication reads them from there. Every module whose owners, spans or layouts publication needs is projected.
+    """
     mut modules = lookup_modules.clone()
     for namespace in outputs.namespaces:
         modules.add(namespace.module)
         for dependency in namespace.dependencies:
-            modules.add(dependency)
+            if not held_import(selected, carried, origin, dependency)?:
+                modules.add(dependency)
     # A fallback owner's reads are its namespace's, so they are projected beside a checked owner's.
     mut reads: list[CompiledBodyDependencyRead] = []
     for value in outputs.values:
@@ -60,6 +73,18 @@ pub def projection_cache(
                         projections[key] = editable_dependency_projection(roots[package], package, dependency.module)?
             None => pass
     return Ok(take(projections))
+
+
+def held_import(selected: Option[Snapshot], carried: Borrowed[set[str]], origin: str, module: str) -> Result[bool, str]:
+    """Whether a carried import's declaration index and owner census are both in the selected graph."""
+    if module not in carried:
+        return Ok(false)
+    if let Some(graph) = selected:
+        for key in [declaration_index_key(origin, module), owner_census_key(origin, module)]:
+            if store_result(locate_value(graph, encode_record_key(key)?))? is None:
+                return Ok(false)
+        return Ok(true)
+    return Ok(false)
 
 
 pub def editable_dependency_projection_key(package: str, module: str) -> str:

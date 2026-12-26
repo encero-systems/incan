@@ -20,7 +20,7 @@ from compiler_signature_documentation import SignatureDocSelection
 from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
-    EditCutoff, EditReaders, InputReaders, ReceiptProjectionCache,
+    EditCutoff, EditReaders, InputReaders,
     retire_compiler_versions, retire_executable_predecessors, select_edit_readers, stale_readers, supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
@@ -299,7 +299,6 @@ pub def obtain(
     revision: str,
     handle: str,
     console: str,
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
     epoch: Borrowed[BuildEpoch],
     producer: str = "",
     selected_home: Option[SelectedHome] = None,
@@ -402,7 +401,7 @@ pub def obtain(
         listing_refusals=listing_refusals, report_lowering=report_lowering, for_execution=for_execution,
         rust_graph=preparation.rust_graph,
     )
-    mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
+    mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry)?
     linked.add_to(outcome)
     return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
 
@@ -438,7 +437,6 @@ def retried_record_program(
     request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
     mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
     view_retry: Option[NativeUnit], indexed_retry: Option[NativeUnit],
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[ProgramOutcome, str]:
     """
     Obtain the unit under the edit's cutoff. When publication meets a retained record the cutoff trusted that no longer
@@ -446,12 +444,12 @@ def retried_record_program(
     compiled fresh and their new records replace them. The retry is traced, journaled and counted; a
     stale record after full validation means the store itself is damaged.
     """
-    first = obtain_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
+    first = obtain_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry)?
     match first.stale:
         None => return Ok(first)
         Some(stale) =>
             stale.retried(request.store)?
-            mut second = obtain_record_program(request, epoch, admission, None, None, None, receipts, validated=true)?
+            mut second = obtain_record_program(request, epoch, admission, None, None, None, validated=true)?
             if let Some(again) = second.stale:
                 return Err(again.damaged(request.store))
             second.stale_retries = 1
@@ -462,7 +460,7 @@ def obtain_record_program(
     request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch],
     mut admission: SnapshotAdmission, previous_view: Option[Snapshot],
     view_retry: Option[NativeUnit], indexed_retry: Option[NativeUnit],
-    mut receipts: BorrowedMut[ReceiptProjectionCache], validated: bool = false,
+    validated: bool = false,
 ) -> Result[ProgramOutcome, str]:
     """Keep the request's sidecars and native claim alive through the success or failure that consumes them."""
     let ready: Borrowed[UnitDescription] = request.unit
@@ -503,7 +501,7 @@ def obtain_record_program(
     if not request.listing_refusals and not is_editor_view(request.view):
         source_modules = request.compiled_key.source_modules
     mut selected = select_program_records(
-        request, graph, projected, invalid, selection.reached, carried, source_modules, held_view, shared_link, receipts,
+        request, graph, projected, invalid, selection.reached, carried, source_modules, held_view, shared_link,
         provider_shapes,
     )?
     # Keep both request-owned directories alive through publication, beside the stable native session.
@@ -640,10 +638,10 @@ def settle_record_program(
         if len(bodies.changed_records) > 0:
             stale_readers_of_changes.extend(stale_readers(graph, bodies.changed_records)?)
             projected.keys.extend(bodies.changed_records)
-    # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
+    # What the selection read for want of a current record is recorded, so the next request keeps it without reading it.
     retiring = begin_work()
     mut mark = len(request_transaction.writes)
-    selected.stage_next_plan_selection(request_transaction)?
+    selected.stage_selection_records(request_transaction)?
     selected.interface.publish(request_transaction, graph, plan_report)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
@@ -881,7 +879,9 @@ def prepare_program_unit(
     view: str, planned: UnitDescription, toolchain: Toolchain, work: Option[ProviderBodyWork],
 ) -> Result[UnitDescription, str]:
     """Produce the program's shared library and dependencies in their existing dependency order."""
+    library = begin_work()
     described, _ = prepare_project_library(planned, toolchain, work)?
+    record_work(Operation.EngineGraphStaging, "native-project-library", library)
     return prepared_for(view, described, toolchain, work)
 
 

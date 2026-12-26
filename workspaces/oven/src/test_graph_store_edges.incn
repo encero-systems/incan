@@ -379,7 +379,8 @@ pub def test_retirement_reads_only_the_evaluation_it_replaces() -> Result[None, 
     families = sorted([read.key.split("\t")[0] for read in opened])
     expected = ["incan.engine.evaluation", "incan.engine.output/2", "incan.engine.receipt"]
     assert families == expected, f"retirement opened {families}"
-    assert len([read for read in opened if read.reads != 1]) == 0, "retirement read a frame twice"
+    twice = [f"{read.key} {read.reads}" for read in opened if read.reads != 1]
+    assert len(twice) == 0, f"retirement read a frame twice: {twice}"
     latest = store_result(commit(next))?
     assert readers_of(latest, [requests[0].key], "profile")? == [reader]
     assert len(readers_of(latest, [requests[1].key], "profile")?) == 0

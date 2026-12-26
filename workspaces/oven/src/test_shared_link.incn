@@ -11,7 +11,6 @@ from std.fs import Path
 from std.hash import file_digest, sha256
 from bakery import bind_library_fact, claim, find, find_executable_payload, seal, staging
 from compiler_facts import admit_fact
-from compiler_graph_records import ReceiptProjectionCache
 from bakery_records import record_key
 from bakery_views import ViewSelection, read_view, write_view
 from bakery_roots import collect, project_roots, register_root
@@ -21,10 +20,12 @@ from files import make_directory, read, write
 from home_paths import bakery, home
 from engine_epochs import prepare_admitted_submit
 from engine_messages import Submit
+from engine_protocol_fixtures import installed_library_environment
 from engine_programs import (
     NativeUnit, PreparedProgram, obtain, prepare_selection, program_handle, read_program, restore_program,
 )
 from incan_units import Made, obtain_executable
+from request_environment import begin_environment, end_environment
 from pub::incan_platform.store import (
     SnapshotAdmission, Transaction, begin, commit, commit_group, delete, get, keys_with_prefix,
 )
@@ -602,6 +603,20 @@ def captured_link(
     store: Path, unit: UnitDescription, toolchain: Toolchain, select_view: bool = false,
     prior: Option[NativeUnit] = None, expected_bakes: int = 1,
 ) -> Result[NativeUnit, str]:
+    """
+    Run a captured request on the installed standard library, as a client without `INCAN_STDLIB` sends it, and publish
+    its native outcome alongside its admitted inputs.
+    """
+    begin_environment(Some(installed_library_environment()))
+    linked = request_link(store, unit, toolchain, select_view, prior, expected_bakes)
+    end_environment()
+    return linked
+
+
+def request_link(
+    store: Path, unit: UnitDescription, toolchain: Toolchain, select_view: bool, prior: Option[NativeUnit],
+    expected_bakes: int,
+) -> Result[NativeUnit, str]:
     """Run a captured request and publish its native outcome alongside its admitted inputs."""
     view = match select_view:
         true => "rfc124-request-view"
@@ -628,17 +643,16 @@ def captured_link(
         sources=CompilerSourceCapture.stage(toolchain, None)?,
         whole="fixture compiler",
     )
-    mut receipts = ReceiptProjectionCache.empty()
     produced = obtain(
         store,
         admission,
         captured.revision,
         handle,
         "",
-        receipts,
         captured.epoch,
         producer,
         Some(captured.selected),
+        record_writer="fixture-records-generation",
         prepared=Some(preparation),
     )?
     assert produced.code == 0 and produced.native_bakes == expected_bakes, "unexpected native bake count"

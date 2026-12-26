@@ -20,6 +20,7 @@ from pub::incan_platform.store.record_rows import StoreRow
 from std.primitives.crumb.values import Value
 
 
+const EVALUATION_PREFIX: str = "incan.engine.evaluation\t"
 const HISTORY_PREFIX: str = "incan.engine.evaluation-history/1\t"
 # The generation that still holds an evaluation which left the current view, keyed by its evaluation key.
 pub const RETAINED_PREFIX: str = "incan.engine.evaluation-history/1\tretained\t"
@@ -57,7 +58,7 @@ pub def stage_superseded(
     Move each evaluation the transaction's slot changes leave behind out of the current view.
 
     1. Find what the transaction leaves at each key: its last write wins.
-    2. An evaluation the transaction publishes again stays.
+    2. An evaluation the transaction publishes again stays; a receipt its new evaluation no longer names leaves.
     3. An evaluation another slot's current evaluation still reads stays, marked for collection to settle.
     4. Any other leaves with its value and receipt, and one retained row names `selected`'s generation, which still
        holds all three.
@@ -70,8 +71,11 @@ pub def stage_superseded(
     retained = retained_shape()
     marked = read_shape()
     for prior in superseded:
-        # 2. A slot that names the same record again keeps it.
+        # 2. A slot that names the same record again keeps it. The evaluation's key follows the record, so the new
+        # evaluation replaces the earlier one in place; an earlier receipt it no longer names leaves with it.
         if publishes(transaction, staged, prior.output):
+            if not publishes(transaction, staged, prior.receipt_key):
+                stage_delete(transaction, prior.receipt_key)
             continue
         # 3. A reader's witness names the exact record, so the record stays where that witness is checked.
         if has_current_reader(selected, transaction, staged, edges, prior.output)?:
@@ -143,7 +147,9 @@ pub def settle_view_history(selected: Snapshot, mut transaction: Transaction) ->
     2. A kept evaluation whose slot names it again, or that has left the view, needs its mark no longer.
     3. A kept evaluation that no current evaluation reads any more leaves with its value and receipt. Collection keeps
        no generation by age, so the one that holds it expires in the same collection, and no retained row follows.
+    Before these, a receipt no evaluation of the view names leaves.
     """
+    settle_unnamed_receipts(selected, transaction)?
     rows = store_result(keys_with_prefix(selected, HISTORY_PREFIX))?
     if len(rows) == 0:
         return Ok(None)
@@ -156,6 +162,31 @@ pub def settle_view_history(selected: Snapshot, mut transaction: Transaction) ->
                 stage_delete(transaction, key)
         elif key.startswith(READ_PREFIX):
             settle_kept(selected, transaction, staged, key)?
+    return Ok(None)
+
+
+def settle_unnamed_receipts(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
+    """
+    Remove the receipts no evaluation of the view names. A receipt is reached only through the evaluation that names
+    it, so one that none names is never read again; an earlier Oven left one in the view each time a slot published
+    its record again.
+
+    Each evaluation names its own receipt, so only a view holding more receipts than evaluations holds such a receipt,
+    and only that view's evaluations are read. A view without evaluations is staging space whose receipts other
+    records name, and stays as it is.
+    """
+    evaluations = store_result(keys_with_prefix(selected, EVALUATION_PREFIX))?
+    if len(evaluations) == 0:
+        return Ok(None)
+    receipts = store_result(keys_with_prefix(selected, receipt_record_key("")))?
+    if len(receipts) <= len(evaluations):
+        return Ok(None)
+    mut named: set[str] = set()
+    for key in evaluations:
+        named.add(receipt_record_key(read_evaluation(required_value(selected, key)?)?.receipt_root))
+    for key in receipts:
+        if key not in named:
+            stage_delete(transaction, key)
     return Ok(None)
 
 

@@ -70,12 +70,17 @@ pub def test_a_retired_reader_is_checked_again_and_its_callers_are_kept() -> Res
     # The compiled units, checked bodies, their later stages and the kept bodies after each edit of `base`.
     # A new docstring reaches no code, so since d2a48db0a5 the second project keeps its executable. Readers of the
     # docstring (`oven inspect facts --docs`, hover, the API reference) take it from the admitted library's
-    # documentation record, which must hold the new text.
+    # documentation record, which must hold the new text. No reader reads where `base` lies, so a new docstring retires
+    # no reader either.
     for docstring, work in [("The base.", (1, 1, 1, 2)), ("The base, a base.", (0, 0, 0, 0))]:
         units, checked, lowered, kept = work
         write(root.joinpath("dep/src/lib.incn"), base(", step: int = 0", docstring))?
         changed = run(root.joinpath("first"), home, store)?
-        assert required_int(changed.report, "stale_readers_retired")? > 0, "the change retired no reader"
+        retired = required_int(changed.report, "stale_readers_retired")?
+        if units > 0:
+            assert retired > 0, "the new parameter retired no reader"
+        else:
+            assert retired == 0, f"the new docstring retired {retired} readers"
         assert required_int(changed.report, "unit_validations")? == 0, "a marked unit was validated again"
         after = run(root.joinpath("second"), home, store)?
         assert after.value == "22", f"after `{docstring}` the second project printed {after.value}"

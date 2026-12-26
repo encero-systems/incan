@@ -129,7 +129,16 @@ def home_socket(path: Path, named: str) -> bool:
 pub def short_digest(inputs: list[str], characters: int) -> Result[str, str]:
     """The first `characters` of the inputs' digest in lowercase base32: 5 bits a character."""
     digest = unhexlify(fingerprint(inputs)?).map_err((error) => f"cannot read a digest: {error}")?
-    return Ok(b32encode(digest).lower()[0:characters])
+    return Ok(short_name(digest, characters))
+
+
+pub def short_name(digest: bytes, characters: int) -> str:
+    """
+    The first `characters` of `digest` in lowercase base32, as the whole digest's encoding begins. Only the bytes those
+    characters are made of are encoded.
+    """
+    kept = min([(characters * 5 + 7) // 8, len(digest)])
+    return b32encode(digest[0:kept]).lower()[0:characters]
 
 
 pub def resident_socket(prefix: str, kind: str, inputs: list[str]) -> Result[str, str]:

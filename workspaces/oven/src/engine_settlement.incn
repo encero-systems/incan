@@ -12,7 +12,6 @@ from pub::incan_platform.trace import Operation, flush as flush_trace
 from apple_sdk import reset_sdk_diagnostic
 from bakery import forget_verified, verification_entries
 from core_process import Process, executable, set_environment
-from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
 from engine_channel import Channel, Envelope
 from engine_endpoint import engine_environment, transport
@@ -29,6 +28,7 @@ from native_jobs import close_request_jobs
 from native_macro_handoff import retire_native_macro_worker
 from request_environment import begin_environment, begin_request, end_environment
 from request_directory import serve_from, served
+from rust_library_items import forget_set_tables
 from store_path_conversion import store_path
 
 # Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
@@ -85,14 +85,13 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
 
 
 pub class Settlement:
-    """Own one process's request scopes, live execution pins, and bounded deferred receipt metadata."""
+    """Own one process's request scopes and live execution pins."""
 
     store: Path
     producer: str
     records: str
     channel: Channel
     pins: list[ExecutionLease] = []
-    receipt_projections: ReceiptProjectionCache = ReceiptProjectionCache.empty()
     origin: str = ""
     origin_request: bytes = zero_id()
 
@@ -151,6 +150,7 @@ pub class Settlement:
         # freed heap its allocator keeps, which only its exit returns. The next request that hands off starts one.
         retire_native_macro_worker()
         close_request_jobs()
+        forget_set_tables()
         # Request values and observations are gone. Return their free heap pages while keeping the pins.
         release_request_heap()
         return settled
@@ -191,7 +191,6 @@ pub class Settlement:
                     admission,
                     pending,
                     self.channel,
-                    self.receipt_projections,
                 )
                 # 3. The trace, including the commit and scope teardown, precedes the terminal reply.
                 released = verification_entries()

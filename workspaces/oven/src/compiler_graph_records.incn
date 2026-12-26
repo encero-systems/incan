@@ -46,9 +46,14 @@ from pub::internal_models.records import (
     encode_record_key,
 )
 pub from compiler_graph_witnesses import witness_request, witnesses_validate
-pub from compiler_receipt_projections import ReceiptProjectionCache
-from compiler_receipt_projections import authenticated_receipt, receipt_record_key, validate_receipt_authority
+from compiler_receipt_projections import (
+    authenticated_receipt, receipt_certificate, receipt_record_key, validate_receipt_authority,
+)
+from compiler_namespace_certificates import (
+    CertificateHealing, certified_family, recorded_certificate, stage_namespace_certificate,
+)
 from compiler_evaluation_history import SupersededOutput, retained_evaluation, stage_superseded
+from compiler_slot_renewal import SlotRenewal
 from compiler_graph_rows import (
     Evaluation,
     IncomingEdge,
@@ -120,6 +125,9 @@ pub model PreparedEvaluation:
     pub receipt_root: str
     pub evaluation_key: str
     pub edge_count: int
+    # The revisions the staged pointer and evaluation take in the index: digests of their bytes.
+    pub pointer_revision: str = ""
+    pub evaluation_revision: str = ""
 
 
 pub model ReusableEvaluation:
@@ -227,8 +235,15 @@ pub def prepare_staged_evaluation(
 
     stage_value(transaction, value_key, value)
     stage_value(transaction, receipt_key, receipt_value)
+    pointer = encode_pointer(value_key)?
+    staged_pointer = hexlify(sha256.digest(pointer))
+    staged_evaluation = hexlify(sha256.digest(evaluation))
     stage_put(transaction, evaluation_key, evaluation)
-    stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, encode_pointer(value_key)?)
+    stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, pointer)
+    if certified_family(receipt.preparation.output.family):
+        stage_namespace_certificate(
+            transaction, receipt.scope.profile, value_key, staged_evaluation, receipt.preparation.rank_certificate,
+        )?
     forward = forward_reads(value_key, receipt.scope.profile, edges)
     incoming = incoming_keys(forward)?
     slot = record_slot(value_key)?
@@ -243,6 +258,8 @@ pub def prepare_staged_evaluation(
             receipt_root=receipt_root,
             evaluation_key=evaluation_key,
             edge_count=len(edges),
+            pointer_revision=staged_pointer,
+            evaluation_revision=staged_evaluation,
         ),
     )
 
@@ -564,25 +581,29 @@ pub model NamespaceRecordSelection:
 
 
 pub def reusable_namespace_records(
-    selected: Snapshot, profile: str, slots: OutputSlots, cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
+    selected: Snapshot, profile: str, slots: OutputSlots, cutoff: EditCutoff, mut healing: CertificateHealing,
     frames: PlanReads,
 ) -> Result[NamespaceRecordSelection, str]:
     """Verify all selected namespace records under one shared set of witness reads."""
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    namespaces = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, receipts, frames)?
-    headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, receipts, frames)?
+    namespaces = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, healing, frames)?
+    headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, healing, frames)?
     interfaces = select_namespace_records(
-        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, receipts, frames,
+        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, healing, frames,
     )?
     return Ok(NamespaceRecordSelection(frames=namespaces, headers=headers, interfaces=interfaces))
 
 
 pub def select_namespace_records(
     selected: Snapshot, family: str, profile: str, slots: OutputSlots,
-    mut verified: Dict[str, tuple[RecordRequest, str]], cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
+    mut verified: Dict[str, tuple[RecordRequest, str]], cutoff: EditCutoff, mut healing: CertificateHealing,
     frames: PlanReads,
 ) -> Result[list[NamespaceRecord], str]:
-    """Defer namespace payloads and retain only their certified metadata when witnesses need no recheck."""
+    """
+    Defer namespace payloads and retain only their certified metadata when witnesses need no recheck. A slot's rank
+    certificate is its recorded one while that belongs to the current evaluation; otherwise it is read through the
+    receipt and recorded with the request.
+    """
     outputs = family_outputs(selected, family, profile, Some(slots), frames)?
     ordinary = [output for output in outputs if not cutoff.revalidates(output) and slots.plan_reach is None]
     frames.select_locations(selected, ordinary + [evaluation_record_key(profile, output) for output in ordinary])?
@@ -605,7 +626,7 @@ pub def select_namespace_records(
             evaluation = match completed.get(output):
                 Some(value) => value
                 None => continue
-            certificate = receipts.certificate(selected, evaluation, frames)?
+            certificate = slot_certificate(selected, profile, output, evaluation, healing, frames)?
             note_graph_demand("evaluation-frame", selected, output)
             location = match frames.location(selected, output)?:
                 Some(found) if not found.tombstone => found
@@ -613,6 +634,28 @@ pub def select_namespace_records(
             records.append(NamespaceRecord(key=key, value_digest=evaluation.value_digest, location=Some(location),
                 rank_certificate=certificate, namespace=evaluation.namespace))
     return Ok(records)
+
+
+def slot_certificate(
+    selected: Snapshot, profile: str, output: str, evaluation: Evaluation, mut healing: CertificateHealing,
+    frames: PlanReads,
+) -> Result[str, str]:
+    """
+    One kept slot's rank certificate. The receipt must be in the index; it is read only when the slot has no recorded
+    certificate of its current evaluation, and the certificate read through it is then recorded.
+    """
+    match frames.location(selected, receipt_record_key(evaluation.receipt_root))?:
+        Some(found) if not found.tombstone => pass
+        _ => return Err("selected compiler evaluation is incomplete")
+    revision = match frames.location(selected, evaluation_record_key(profile, output))?:
+        Some(found) => hexlify(found.digest)
+        None => return Err("selected compiler evaluation is incomplete")
+    if let Some(recorded) = recorded_certificate(selected, profile, output, revision, frames)?:
+        return Ok(recorded)
+    certificate = receipt_certificate(selected, evaluation, frames)?
+    healing.heal(profile, output, revision, certificate)?
+    return Ok(certificate)
+
 
 pub def reusable_checker_records(
     selected: Snapshot, profile: str, slots: Option[OutputSlots], executable: bool = true, cutoff: EditCutoff = EditCutoff(),
@@ -970,17 +1013,22 @@ pub def supersede_outputs(
     grows with edits. Each earlier evaluation then leaves the current view with its value and receipt, readable from
     the generation a retained row names, unless another slot's current evaluation still reads its record
     (`stage_superseded`).
+
+    A slot evaluated again to exactly what the view holds publishes only its output entry, which renews it, and a
+    changed slot publishes only the reverse edges whose bytes change (`SlotRenewal`).
     """
     if selected.index == "":
         return Ok(None)
     writing, slots, renewed_scopes = output_replacements(transaction.writes)
+    mut renewal = SlotRenewal.open(transaction.writes)
     mut removed_scope_edges: set[str] = set()
     mut superseded: list[SupersededOutput] = []
     for slot in sorted([key for key in slots]):
         # An earlier Oven keyed a slot's outputs by their context as well; the slot's own entry replaces them.
         for old in store_result(keys_with_prefix(selected, slot + "\t"))?:
             stage_delete(transaction, old)
-        if let Some(prior) = retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads)?:
+        retiring = retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads, renewal)?
+        if let Some(prior) = retiring:
             superseded.append(prior)
     # Independently addressed scope and Rust facts stay while the active graph has a reader.
     candidates = set(["\t".join(key.split("\t")[1:6]) for key in removed_scope_edges])
@@ -994,7 +1042,9 @@ pub def supersede_outputs(
         if not retained:
             stage_delete(transaction, slot + "\t")
     # Every reverse entry the transaction retires is staged, so a reader that remains is a current one.
-    return stage_superseded(selected, transaction, superseded)
+    stage_superseded(selected, transaction, superseded)?
+    renewal.drop_held(transaction)
+    return Ok(None)
 
 
 pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str, int], set[str], set[str]]:
@@ -1034,10 +1084,11 @@ def retire_edges(
     writing: Dict[str, int],
     mut removed_scope_edges: set[str],
     plan_reads: PlanReads,
+    mut renewal: SlotRenewal,
 ) -> Result[Option[SupersededOutput], str]:
     """
     Remove the incoming entries of an output slot's earlier evaluation that this transaction does not write again, and
-    return that evaluation.
+    return that evaluation, unless the slot is evaluated again to exactly that evaluation.
 
     The earlier evaluation is the one the selected output index names for `slot`. Its reads are its receipt's
     witnesses, normalized exactly as `prepare_evaluation` normalized them, so its reverse entries are found without a
@@ -1064,8 +1115,17 @@ def retire_edges(
     superseded = match prior_pointer:
         Some(pointer) => Some(prior_evaluation_reads(selected, profile, slot, pointer, plan_reads, earlier)?)
         None => None
+    incoming_edges = incoming_keys(earlier)?
+    if let Some(prior) = superseded:
+        if let Some(pointer) = prior_pointer:
+            if renewal.keeps_slot(
+                selected, transaction, profile, slot, pointer, prior.evaluation_key, prior.receipt_key, prior.output,
+                incoming_edges,
+            )?:
+                return Ok(None)
+    renewal.keep_held_edges(transaction, profile, earlier, incoming_edges, writing)?
     mut retired: set[str] = set()
-    for incoming in incoming_keys(earlier)?:
+    for incoming in incoming_edges:
         if incoming not in writing and incoming not in retired:
             stage_delete(transaction, incoming)
             retired.add(incoming)

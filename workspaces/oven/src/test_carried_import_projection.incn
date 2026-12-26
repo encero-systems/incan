@@ -1,0 +1,83 @@
+"""A carried import whose records the graph holds is not projected again; every other module a publication needs is."""
+
+from pub::incan_platform.store import Snapshot
+from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.error_text import io_result, store_result
+from pub::internal_models import (
+    CompiledBodyDependencyRead, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
+)
+from compiler_projection_cache import projection_cache
+from compiler_source_projection import project_source, publish_source_projection
+from scratch import scratch_directory
+from std.fs import Path
+from unit import UnitDescription
+
+const HELPER = "pub def value() -> int:\n    return 1\n"
+
+
+def project_unit(root: Path) -> Result[UnitDescription, str]:
+    """A project whose main module imports `helper.incn` and `other.incn`."""
+    io_result(root.mkdir(true, true))?
+    for name in ["main.incn", "helper.incn", "other.incn"]:
+        io_result(root.joinpath(name).write_text(HELPER, "utf-8", "strict", None))?
+    return Ok(UnitDescription(
+        source=root.joinpath("main.incn").0, project_root=root.0, source_root=root.0, package="main",
+        version="0.1.0", profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[],
+        contract_models=[], c_headers=[],
+    ))
+
+
+def importing(values: list[CompiledBodyValue]) -> CompiledBodyOutputs:
+    """The sidecar of a request that rechecked only `main.incn`, which imports both other modules."""
+    namespace = CompiledNamespaceValue(
+        module="main.incn", interface=b"interface", semantic_interface=b"01234567890123456789012345678901",
+        body_ir=b"", dependencies=["helper.incn", "other.incn"],
+    )
+    return CompiledBodyOutputs(namespaces=[namespace], values=values, fallbacks=[])
+
+
+def graph_holding(module: str) -> Result[Snapshot, str]:
+    """A graph that holds `module`'s published projection, as a request that carried it finds it."""
+    empty = store_result(store_snapshot(memory_root()))?
+    return Ok(publish_source_projection(empty, project_source("main", module, HELPER)?)?.snapshot)
+
+
+pub def test_a_carried_import_the_graph_holds_is_not_projected_and_any_other_import_is() -> Result[None, str]:
+    """
+    Only an import that is carried and whose declaration index and census the graph holds stays unprojected. An import
+    that is not carried (its bytes, features or projecting engine differ), or whose records the graph lacks, is
+    projected as before.
+    """
+    scratch = scratch_directory()?
+    unit = project_unit(scratch.path().joinpath("program"))?
+    graph = graph_holding("helper.incn")?
+    carried = set(["helper.incn", "other.incn"])
+    projections = projection_cache(unit, "main", importing([]), set(), {}, {}, Some(graph), carried)?
+    assert "helper.incn" not in projections, "a carried import the graph holds was projected again"
+    assert "other.incn" in projections, "a carried import whose records the graph lacks was not projected"
+    assert "main.incn" in projections
+
+    uncarried = projection_cache(unit, "main", importing([]), set(), {}, {}, Some(graph), set(["other.incn"]))?
+    assert "helper.incn" in uncarried, "an import whose capture is not carried was not projected"
+    return Ok(None)
+
+
+pub def test_a_carried_import_whose_owner_a_rechecked_body_reads_is_projected() -> Result[None, str]:
+    """An owner a rechecked body reads gets its module's projection, carried or not."""
+    scratch = scratch_directory()?
+    unit = project_unit(scratch.path().joinpath("program"))?
+    graph = graph_holding("helper.incn")?
+    read = CompiledBodyDependencyRead(
+        package=None, module="helper", name="value", identity="main|module:helper|value|function|module|0|() -> int",
+        reference_subject="",
+    )
+    reader = CompiledBodyValue(
+        module="main.incn", name="main", identity="main|module:main|main|function|module|0|() -> None",
+        declaration=b"", local=b"", final=b"", body_ir=b"", dependency_reads=[read], scope_names=[],
+    )
+    projections = projection_cache(
+        unit, "main", importing([reader]), set(), {"helper": "helper.incn"}, {}, Some(graph), set(["helper.incn"]),
+    )?
+    assert "helper.incn" in projections, "a carried import whose owner a rechecked body reads was not projected"
+    return Ok(None)

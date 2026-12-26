@@ -20,8 +20,9 @@ from engine_messages import Submit
 from engine_program_records import ProgramOutcome
 from engine_programs import prepare_program
 from features import FeatureRequest
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, write
 from freshness_fixtures import make_executable
+from loaf.engine_protocol_fixtures import json_text_is
 from lowering_record_fixtures import metadata_native_starts, stop_example_engine
 from project_library import RootUnit, library_key, shared_library, with_project_library
 from rust_activation import ActivationPurpose
@@ -30,9 +31,13 @@ from store_path_conversion import snapshot, store_path
 from toolchain import load_toolchain
 from unit import UnitDescription, describe
 from unit_freshness import unit_key
+from library_preparation import library_is_sealed
 from unit_rust import (
-    LibraryRecords, compile_library_unit, library_is_sealed, obtain_recorded_library, prepare_native,
+    LibraryRecords, compile_library_unit, obtain_recorded_library, prepare_native,
 )
+
+# The command process records one span of this key for each unit whose dependencies it prepares.
+const NATIVE_RESOLUTION: str = "native-resolve-dependencies"
 
 # Records each unit compile's arguments and refuses it; every other request reaches the installed driver.
 const REFUSING_DRIVER: str = """#!/bin/sh
@@ -270,3 +275,43 @@ def value_after(arguments: list[str], option: str) -> Option[str]:
         if arguments[index] == option:
             return Some(arguments[index + 1])
     return None
+
+
+pub def test_a_test_command_prepares_each_unit_once() -> Result[None, str]:
+    """
+    Asking whether the shared library is sealed prepares its dependencies; the test unit's compile then links the
+    library from that preparation. One `incan test` of a sealed library prepares two units, each once.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("project")
+    write_project(root)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("bakery")
+    trace = scratch.path().joinpath("trace")
+    make_directory(trace)?
+    result = count_sealed_preparations(binary, root, store, trace)
+    stopped = stop_example_engine(binary, store)
+    prepared = result?
+    stopped?
+    assert prepared == 2, f"one library and one test unit are prepared once each, observed {prepared} preparations"
+    return Ok(None)
+
+
+def count_sealed_preparations(binary: str, root: Path, store: Path, trace: Path) -> Result[int, str]:
+    """Seal the library with a first run, then count the native preparations of a second run's own process."""
+    arguments = ["test", "src/test_total.incn", "-k", "test_total", "--fail-on-empty"]
+    for traced in [false, true]:
+        mut command = Command.new(binary)
+        command.args(arguments).current_dir(root.0).env("INCAN_BAKERY", store.0)
+        if traced:
+            command.env("INCAN_ENGINE_TRACE", trace.0)
+        outcome = command.output().map_err((error) => str(error))?
+        assert outcome.status.success(), str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    mut prepared = 0
+    for file in io_result(trace.glob("engine-oven-*.jsonl"))?:
+        records = [parse_json(line)? for line in read(file)?.split("\n") if line != ""]
+        started = [record for record in records if json_text_is(record, "operation", "cli_start")]
+        if len([record for record in started if json_text_is(record, "key", "test")]) == 0:
+            continue
+        prepared += len([record for record in records if json_text_is(record, "key", NATIVE_RESOLUTION)])
+    return Ok(prepared)

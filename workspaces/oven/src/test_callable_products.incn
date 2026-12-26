@@ -126,6 +126,27 @@ pub def test_checked_context_keeps_features_while_lowering_keys_the_checked_body
     return Ok(None)
 
 
+pub def test_a_copied_project_keeps_its_checked_context() -> Result[None, str]:
+    """A project copied to another folder selects the same checked, lowering and Rust-fact contexts (RFC 124)."""
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    mut unit = setup.unit.clone()
+    unit.loaves = []
+    first = retain_callable_products(unit, setup.toolchain)?
+    copied = scratch.path().joinpath("elsewhere").joinpath("project")
+    io_result(copied.parent().mkdir(true, true))?
+    _ = io_result(Path(unit.project_root).copy(copied, false, true))?
+    unit.project_root = copied.0
+    unit.source = copied.joinpath("src").joinpath("main.incn").0
+    unit.source_root = copied.joinpath("src").0
+    second = retain_callable_products(unit, setup.toolchain)?
+    assert first.checked_context is not None
+    assert second.checked_context == first.checked_context
+    assert second.lowering_context == first.lowering_context
+    assert second.rust_facts_context == first.rust_facts_context
+    return Ok(None)
+
+
 pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[None, str]:
     """
     A plan product stores a Loaf's Rust-facet function by the native path its crate links it at, and is restored only

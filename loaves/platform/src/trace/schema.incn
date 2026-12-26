@@ -42,6 +42,8 @@ pub enum Operation(str):
     # A compile waiting for another compile of the same unit to release the unit's native session.
     NativeSessionWait = "native_session_wait"
     StorePublication = "store_publication"
+    # One record kind of a publication: what it staged, and of its keys what was identical, rewritten or new.
+    StorePublicationKind = "store_publication_kind"
     StoreFileSync = "store_file_sync"
     StoreFileWrite = "store_file_write"
     StoreFileRename = "store_file_rename"

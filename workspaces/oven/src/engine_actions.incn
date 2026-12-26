@@ -13,7 +13,6 @@ from pub::incan_platform.store import ReaderLease
 from rust::std::mem import drop, take
 from std.encoding.hex import hexlify
 from engine_channel import Channel
-from compiler_graph_records import ReceiptProjectionCache
 from engine_messages import BindingOutcome, Captured, Complete, CompletionStatus, Message
 from engine_overlay import is_editor_view, preparation_stop_report
 from files import discard_file, write
@@ -91,7 +90,6 @@ pub model Ready:
 
 pub def finish_request(
     store: Path, mut admission: SnapshotAdmission, mut pending: Pending, mut channel: BorrowedMut[Channel],
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[Ready, str]:
     """
     Capture installed facts once for this activation and resume reconciliation before the next request. The unit
@@ -102,7 +100,7 @@ pub def finish_request(
     serve_from(pending.directory)
     collect_reasons()
     begin_own_publications()
-    settled = settled_request(store, admission, pending, channel, receipts)
+    settled = settled_request(store, admission, pending, channel)
     end_own_publications()
     notes = "\n".join(collected_reasons())
     served()
@@ -114,7 +112,6 @@ pub def finish_request(
 
 def settled_request(
     store: Path, mut admission: SnapshotAdmission, mut pending: Pending, mut channel: BorrowedMut[Channel],
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[Ready, str]:
     """
     Settle one request without executing user code in the engine.
@@ -135,7 +132,7 @@ def settled_request(
     if pending.command == "test":
         pending.root = RootUnit.TestLibrary
     elif links_changed_library(pending.capture):
-        match settled_program_library(store, admission, pending, run, f"{console}-library", channel, receipts):
+        match settled_program_library(store, admission, pending, run, f"{console}-library", channel):
             Ok(linked) => pending.linked = linked
             Err(reason) => trace(f"records library of {pending.capture.epoch.roots[0]} unavailable: {reason}")
     # 2. The compiler owns whole-unit production; the engine holds no semantic closure after this activation.
@@ -145,7 +142,7 @@ def settled_request(
     while true:
         mut counters = pending.capture.counters.clone()
         mut produced = measured_program(
-            store, admission, pending, console, channel, receipts, counters, attempts.reruns == 0,
+            store, admission, pending, console, channel, counters, attempts.reruns == 0,
         )?
         produced.graph_conflict_reruns = attempts.reruns
         produced.graph_view_moves = attempts.moves
@@ -180,7 +177,7 @@ def links_changed_library(capture: Borrowed[CapturedRequest]) -> bool:
 
 def settled_program_library(
     store: Path, mut admission: SnapshotAdmission, program: Borrowed[Pending], run: str, console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel],
 ) -> Result[LinkedLibrary, str]:
     """
     Compile the shared library that `program` links through its own records, as a tested project's library is, so an
@@ -194,14 +191,14 @@ def settled_program_library(
     library.capture.transaction = None
     library.capture.commits = 0
     library.capture.refresh_compiler_inputs = false
-    settled = library_attempts(store, admission, library, run, console, channel, receipts)
+    settled = library_attempts(store, admission, library, run, console, channel)
     discard_console(console)
     return settled
 
 
 def library_attempts(
     store: Path, mut admission: SnapshotAdmission, mut library: Pending, run: str, console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel],
 ) -> Result[LinkedLibrary, str]:
     """
     Settle a program's shared library, again while another request changes a record it read, or seals the library
@@ -210,7 +207,7 @@ def library_attempts(
     mut attempts = GraphAttempts()
     while true:
         mut counters = CaptureCounters()
-        mut produced = measured_program(store, admission, library, console, channel, receipts, counters, false)?
+        mut produced = measured_program(store, admission, library, console, channel, counters, false)?
         if produced.sealed_meanwhile:
             discard_console(console)
             attempts.reruns += 1
@@ -238,7 +235,7 @@ def discard_console(console: str) -> None:
 
 def measured_program(
     store: Path, mut admission: SnapshotAdmission, mut pending: BorrowedMut[Pending], console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel],
     mut counters: BorrowedMut[CaptureCounters], announce: bool,
 ) -> Result[ProgramOutcome, str]:
     """Produce the request's program, counting the store reads and frozen work it took into the outcome."""
@@ -251,7 +248,7 @@ def measured_program(
     begin_graph_demands(pending.proofs)
     begin_request_reads()
     measure_frame_reads(pending.proofs)
-    produced_result = produce_program(store, admission, pending, console, channel, receipts, announce)
+    produced_result = produce_program(store, admission, pending, console, channel, announce)
     frame_reads = finish_frame_reads()
     end_request_reads()
     graph_demands = finish_graph_demands()
@@ -392,7 +389,7 @@ def settled_failure(
 
 def produce_program(
     store: Path, mut admission: SnapshotAdmission, mut pending: BorrowedMut[Pending], console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache], announce: bool = true,
+    mut channel: BorrowedMut[Channel], announce: bool = true,
 ) -> Result[ProgramOutcome, str]:
     """
     Announce the selected epoch before using its exact handle, prepared unit and deferred receipt metadata. A request
@@ -405,7 +402,7 @@ def produce_program(
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
     return obtain(
-        store, admission, pending.capture.revision, pending.handle, console, receipts, pending.capture.epoch,
+        store, admission, pending.capture.revision, pending.handle, console, pending.capture.epoch,
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
         pending.capture.readings, prepared, report_lowering=pending.proofs, for_execution=pending.command == "run",
         root=pending.root, linked=pending.linked,

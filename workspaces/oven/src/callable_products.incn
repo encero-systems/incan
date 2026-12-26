@@ -34,11 +34,12 @@ from unit_freshness import (
     toolchain_cache_identities,
 )
 from frozen_inputs import observation as frozen_observation
-from native_references import NativeAnchors, anchored_reference, closure_reference, native_anchors
+from native_references import NativeAnchor, NativeAnchors, anchored_reference, closure_reference, native_anchors
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from error_text import json_result
-from pub::incan_platform.path_components import path_within
+from pub::incan_platform.path_components import path_within, place_below, same_place
+from pub::incan_platform.path_places import is_absolute_path
 
 const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
 # A Bakery binds a library in `libraries/<layout>` beside the view that names its unit, and keeps each payload at
@@ -46,6 +47,9 @@ const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
 const BAKERY_LAYOUTS: str = "libraries"
 const BAKERY_PAYLOADS: str = "payloads"
 const DIGEST_DIGITS: str = "0123456789abcdef"
+# The anchors an identity names a location from when no published anchor holds it: the unit's own project and the home.
+const PROJECT_ANCHOR: str = "project"
+const HOME_ANCHOR: str = "home"
 
 
 pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -75,7 +79,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     mut interfaces = interface_inputs(unit, ledger, identities, locations, anchors, toolchain.native_closures)?
     caches = toolchain_cache_identities(toolchain)?
     installed = installed_toolchain_root(toolchain)?
-    native_search = native_search_inputs(unit, installed, identities, locations)?
+    native_search = native_search_inputs(unit, installed, identities, locations, anchors)?
     artifacts, facades, searches_project = rust_fact_artifacts(unit, toolchain, installed, locations)?
     # A bounded extraction from a project binding or stale provider ABI can follow types through its search closure.
     search_digest = fingerprint(native_search)?
@@ -106,7 +110,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     mut context = producer.clone()
     if unit.own_rust_signature != "":
         checked_description = semantic_description(unit, identities, locations, anchors, own_signature=true)?
-        checked_search = native_search_inputs(unit, installed, identities, locations, own_signature=true)?
+        checked_search = native_search_inputs(unit, installed, identities, locations, anchors, own_signature=true)?
         context = fingerprint(
             [CHECKED_DOMAIN, compiler_fingerprint(toolchain)?, fingerprint([checked_description])?,
              fingerprint(interfaces.complete)?, fingerprint(caches)?, fingerprint(checked_search)?],
@@ -160,8 +164,8 @@ def semantic_description(
     own_signature: bool = false,
 ) -> Result[str, str]:
     """
-    Normalize native profile policy, authenticated Loaf locations and anchored native paths, keeping other fields, and
-    name the normalized unit record by the digest of its bytes.
+    Normalize native profile policy and authenticated Loaf locations, spell every path from its anchor
+    (`path_spelling`), keep the other fields, and name the normalized unit record by the digest of its bytes.
     """
     mut normalized = unit.clone()
     normalized.profile = ""
@@ -177,16 +181,26 @@ def semantic_description(
             if native.name == unit.own_rust_facade:
                 own_records.extend([path.0 for path in linked_record_paths(native)?])
         normalized.rust_abi = [path for path in unit.rust_abi if path not in own_records]
-    normalized.rust_abi = [bakery_spelling(Path(path), locations)? for path in normalized.rust_abi]
+    # Installed records are admitted in their physical spelling and are named as written, without another stat.
+    normalized.rust_abi = [path_spelling(Path(path), locations, anchors)? for path in normalized.rust_abi]
     if let Some(index) = unit.search_index:
-        normalized.search_index = Some(bakery_spelling(Path(index), locations)?)
-    normalized.loaves = [
-        UnitLoaf(
-            key=loaf.key, name=loaf.name, dir=f"loaf:{loaf.name}", standard=loaf.standard,
-            toolchain_provided=loaf.toolchain_provided, source_root=loaf.source_root, admitted_copy=loaf.admitted_copy,
+        normalized.search_index = Some(path_spelling(Path(index), locations, anchors)?)
+    # The unit's own sources and each Loaf's sources are named from their anchors, so a moved project keeps its context.
+    normalized.source = located_spelling(unit.source, locations, anchors)?
+    normalized.project_root = located_spelling(unit.project_root, locations, anchors)?
+    normalized.source_root = located_spelling(unit.source_root, locations, anchors)?
+    mut loaves: list[UnitLoaf] = []
+    for loaf in unit.loaves:
+        mut source_root: Option[str] = None
+        if let Some(root) = loaf.source_root:
+            source_root = Some(located_spelling(root, locations, anchors)?)
+        loaves.append(
+            UnitLoaf(
+                key=loaf.key, name=loaf.name, dir=f"loaf:{loaf.name}", standard=loaf.standard,
+                toolchain_provided=loaf.toolchain_provided, source_root=source_root, admitted_copy=loaf.admitted_copy,
+            ),
         )
-        for loaf in unit.loaves
-    ]
+    normalized.loaves = loaves
     normalized.externs = [
         NativeCrate(name=item.name, path=binding_identity(item, unit, identities, locations, anchors, own_signature)?)
         for item in unit.externs
@@ -311,7 +325,7 @@ pub def rust_record_context(unit: UnitDescription, toolchain: Toolchain) -> Resu
     locations = resolved_loaves(unit)?
     installed = installed_toolchain_root(toolchain)?
     identities = ArtifactIdentities()
-    search = native_search_inputs(unit, installed, identities, locations)?
+    search = native_search_inputs(unit, installed, identities, locations, native_anchors()?)?
     context = fingerprint(native_identities(linked_natives(unit))? + loaf_identities(unit)? + search)?
     identities.verify()?
     return Ok(context)
@@ -390,6 +404,8 @@ model LoafLocations:
 
     directories: Dict[str, str] = {}
     rlibs: Dict[str, str] = {}
+    # The unit's project root in its physical spelling, which `path_spelling` names the project's own paths from.
+    project: str = ""
     # Shared by every copy of these locations, so each path is resolved once per selection.
     resolved: Rc[RefCell[ResolvedPaths]] = Rc.new(RefCell.new(ResolvedPaths()))
 
@@ -441,12 +457,26 @@ def layout_unit(directory: Path) -> Result[str, str]:
             return Ok("")
 
 
+def project_locations(unit: UnitDescription) -> Result[LoafLocations, str]:
+    """A selection that knows only the unit's project root, in its physical spelling when it exists."""
+    mut locations = LoafLocations()
+    project = Path(unit.project_root)
+    if project.exists():
+        locations.project = locations.physical(project)?.0
+    return Ok(locations)
+
+
+pub def unit_path_spelling(unit: UnitDescription, path: str) -> Result[str, str]:
+    """`path_spelling` of an existing path of `unit`, for an identity outside the checked-source context."""
+    return located_spelling(path, project_locations(unit)?, native_anchors()?)
+
+
 def resolved_loaves(unit: UnitDescription) -> Result[LoafLocations, str]:
     """
     Resolve every Loaf's directory and admitted rlib once per selection. Each native binding and search path is then
     compared against these instead of resolving every Loaf again: a closure names several bindings per Loaf.
     """
-    mut locations = LoafLocations()
+    mut locations = project_locations(unit)?
     for loaf in unit.loaves:
         directory = locations.physical(Path(loaf.dir))?.0
         if directory not in locations.directories:
@@ -475,7 +505,7 @@ def binding_identity(
         return Ok(f"loaf:{native.name}:{locations.rlibs[path.0]}")
     if let Some(member) = bakery_member(path, locations)?:
         return fingerprint([native.name] + member)
-    return fingerprint([native.name, anchored_reference(path.0, anchors), identities.identity(path)?])
+    return fingerprint([native.name, path_spelling(path, locations, anchors)?, identities.identity(path)?])
 
 
 def bakery_member(path: Path, locations: LoafLocations) -> Result[Option[list[str]], str]:
@@ -493,11 +523,40 @@ def bakery_member(path: Path, locations: LoafLocations) -> Result[Option[list[st
     return Ok(None)
 
 
-def bakery_spelling(path: Path, locations: LoafLocations) -> Result[str, str]:
-    """The content name of an artifact a Bakery holds, or its own path for any other artifact."""
-    match bakery_member(path, locations)?:
-        Some(member) => return Ok(" ".join(member))
-        None => return Ok(path.0)
+def path_spelling(path: Path, locations: LoafLocations, anchors: NativeAnchors) -> Result[str, str]:
+    """
+    The one spelling of a location in an identity, so the same inputs at another place keep their identity (RFC 124):
+    an artifact a Bakery holds by its content; a path under the toolchain or the Bakery from that anchor; one under the
+    unit's project or the home from that root, the project first. Any other path keeps its own spelling.
+
+    `path` is physical, as `locations` resolves it.
+    """
+    if let Some(member) = bakery_member(path, locations)?:
+        return Ok(" ".join(member))
+    if not is_absolute_path(path.0):
+        return Ok(path.0)
+    anchored = anchored_reference(path.0, anchors)
+    if not anchored.startswith(f"{NativeAnchor.Absolute.value()}:"):
+        return Ok(anchored)
+    for anchor, root in [(PROJECT_ANCHOR, locations.project), (HOME_ANCHOR, anchors.home)]:
+        if root == "":
+            continue
+        if same_place(path.0, root):
+            return Ok(f"{anchor}:")
+        if let Some(place) = place_below(path.0, root):
+            return Ok(f"{anchor}:{place}")
+    return Ok(path.0)
+
+
+def located_spelling(path: str, locations: LoafLocations, anchors: NativeAnchors) -> Result[str, str]:
+    """
+    `path_spelling` of a written path, resolved once per selection. A path that names nothing on disk, such as an
+    empty source root, has no physical spelling and is spelled as written.
+    """
+    written = Path(path)
+    if not written.exists():
+        return path_spelling(written, locations, anchors)
+    return path_spelling(locations.physical(written)?, locations, anchors)
 
 
 def digest_name(name: str) -> bool:
@@ -517,7 +576,7 @@ def search_identity(path: Path, locations: LoafLocations, anchors: NativeAnchors
         return Ok(f"loaf:{locations.directories[selected.0]}")
     if let Some(unit) = locations.layout(selected)?:
         return Ok(f"layout:{unit}")
-    return Ok(anchored_reference(selected.0, anchors))
+    return path_spelling(selected, locations, anchors)
 
 
 def located(directory: Path, path: str, anchors: NativeAnchors, locations: LoafLocations) -> Result[Path, str]:
@@ -531,11 +590,13 @@ def native_search_inputs(
     installed: Path,
     identities: ArtifactIdentities,
     locations: LoafLocations,
+    anchors: NativeAnchors,
     own_signature: bool = false,
 ) -> Result[list[str], str]:
     """
     Witness project-selected native search artifacts outside the already-admitted frozen toolchain generation. An
-    artifact a Bakery holds is named by its content, without its location or file generation.
+    artifact a Bakery holds is named by its content, without its location or file generation; any other by its
+    anchored spelling and its content.
     """
     mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-native"), "")
     providers = [locations.physical(Path(loaf.dir))?.0 for loaf in unit.loaves]
@@ -550,7 +611,9 @@ def native_search_inputs(
                         continue
                     match bakery_member(Path(file), locations)?:
                         Some(member) => inputs.extend(member)
-                        None => inputs.extend([file, identities.identity(Path(file))?])
+                        None => inputs.extend(
+                            [path_spelling(Path(file), locations, anchors)?, identities.identity(Path(file))?],
+                        )
     ledger.save()?
     return Ok(inputs)
 

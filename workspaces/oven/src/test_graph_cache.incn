@@ -6,7 +6,8 @@ from rust::std::time import Instant
 from std.json import JsonValue, parse
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.ipc import LocalListener
-from files import make_directory, read_bytes, write
+from files import make_directory, read, read_bytes, write
+from json_fields import required_text
 from freshness_fixtures import write as write_fixture
 from graph_cache import (
     AuthorKind,
@@ -208,16 +209,21 @@ pub def test_a_cold_question_keeps_the_source_copy_it_admits(mut env: TestEnv) -
     mut times: list[int] = []
     mut cold_repeats = 0
     for sample in range(7):
-        # 1. The source copy does not exist until the timed question admits it.
+        # 1. The provider's copy does not exist until the timed question admits it. The setup may already hold copies
+        # of other Loaves, such as those a selected standard library reaches by path; the question keeps them.
         root = scratch.path().joinpath(str(sample))
         store = root.joinpath("bakery")
         env.set("INCAN_BAKERY", store.0)
         selected, directory = graph_question(root.joinpath("app"), toolchain, external=true)?
-        assert not store.joinpath("git/local").exists()
+        provider = io_result(root.joinpath("dep").resolve())?.0
+        before = admitted_origins(store)?
+        assert provider not in before, "the provider was admitted before its question"
         started = Instant.now()
         answer = cold_graph_answer(selected, directory)?
         times.append(int(started.elapsed().as_nanos()))
-        assert store.joinpath("git/local/current").is_dir()
+        after = admitted_origins(store)?
+        assert provider in after, "the question did not admit the provider's copy"
+        assert [origin for origin in before if origin not in after] == [], "the question dropped an admitted copy"
         assert "provider_value" in answer, answer
         # 2. The repeat must find the page, with the same answer and no new preparation.
         repeated = prepare_inspection(selected)?
@@ -228,6 +234,18 @@ pub def test_a_cold_question_keeps_the_source_copy_it_admits(mut env: TestEnv) -
     println(f"Cold source-copy question: n={len(ordered)}, median={ordered[3]} ns, worst={ordered[6]} ns")
     assert cold_repeats == 0, f"{cold_repeats} unchanged questions prepared their graph again"
     return Ok(None)
+
+
+def admitted_origins(store: Path) -> Result[list[str], str]:
+    """The directories whose local Loaf the store at `store` holds an admitted copy of, from their current records."""
+    records = store.joinpath("git/local/current")
+    if not records.is_dir():
+        return Ok([])
+    mut origins: list[str] = []
+    for record in io_result(records.iterdir())?:
+        document = json_result(parse(read(record)?))?
+        origins.append(required_text(document, "directory")?)
+    return Ok(origins)
 
 
 def cold_graph_answer(selected: GraphOptions, directory: Path) -> Result[str, str]:

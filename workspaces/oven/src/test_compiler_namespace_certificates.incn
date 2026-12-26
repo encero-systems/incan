@@ -1,0 +1,131 @@
+"""A namespace slot's rank certificate is recorded beside its evaluation, so a selection leaves its receipt unread."""
+
+from std.io import BytesIO
+from pub::incan_platform.store import (
+    Snapshot, begin, commit, delete, finish_frame_reads, get, locate_value, measure_frame_reads, put,
+)
+from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.error_text import io_result, store_io_result, store_result
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.records import ReadScope, encode_record_key
+from compiler_body_keys import namespace_key
+from compiler_body_values import select_namespace_inventory_except
+from compiler_graph_records import EditCutoff, PreparedEvaluation, prepare_evaluation
+from compiler_namespace_certificates import (
+    NamespaceCertificate, encode_namespace_certificate, namespace_certificate_key,
+)
+from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_receipt_projections import authenticated_receipt
+from scratch import scratch_directory
+
+const ORIGIN = "certificates"
+const FILE = "src/left.incn"
+
+
+def published_namespace(root: str) -> Result[tuple[Snapshot, PreparedEvaluation], str]:
+    """A disk store holding one namespace evaluation, published with its certificate as every producer publishes it."""
+    empty = store_result(store_snapshot(disk_root(root)))?
+    graph = store_result(commit(put(begin(empty), "seed", b"yes")))?
+    scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
+    mut source = PreparedBodyRecordSource.open(scope)
+    receipt = source.receipt(scope, namespace_key(ORIGIN, FILE), [], "compiled-check")?
+    rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
+    mut transaction = begin(graph)
+    published = prepare_evaluation(transaction, FILE, rank, b"selected namespace page", receipt)?
+    return Ok((store_result(commit(transaction))?, published))
+
+
+def certificate_key() -> Result[str, str]:
+    """The certificate key of the fixture's namespace slot."""
+    return namespace_certificate_key(CHECKER_PROFILE, encode_record_key(namespace_key(ORIGIN, FILE))?)
+
+
+def damage_frame(graph: Snapshot, key: str) -> Result[None, str]:
+    """Flip one payload byte without changing the authenticated index or the frame's address."""
+    location = match store_result(locate_value(graph, key))?:
+        Some(found) => found
+        None => return Err("the published record has no frame")
+    segment = graph.root.joinpath("segments").joinpath(f"{location.segment}.seg")
+    stored = store_io_result(segment.store_read_bytes())?
+    last = location.offset + location.length - 1
+    mut flipped = b"\x00"
+    if stored[last:last + 1] == b"\x00":
+        flipped = b"\x01"
+    damaged = BytesIO(b"")
+    io_result(damaged.write_bytes(stored[:last]))?
+    io_result(damaged.write_bytes(flipped))?
+    io_result(damaged.write_bytes(stored[last + 1:]))?
+    store_io_result(segment.store_write_bytes(damaged.getvalue()))?
+    return Ok(None)
+
+
+pub def test_a_recorded_certificate_keeps_its_namespace_without_its_receipt() -> Result[None, str]:
+    """
+    A namespace published with its certificate is selected without reading its receipt, and nothing is recorded again.
+    In-place damage to that receipt does not stop the selection; the reader that next opens the receipt refuses it.
+    """
+    scratch = scratch_directory()?
+    graph, published = published_namespace(scratch.path().joinpath("store").0)?
+    assert store_result(get(graph, certificate_key()?))? is not None, "the namespace was published uncertified"
+    measure_frame_reads(true)
+    cutoff = EditCutoff(active=true)
+    selecting = select_namespace_inventory_except(graph, CHECKER_PROFILE, ORIGIN, [], true, cutoff, true)
+    reads = finish_frame_reads()
+    inventory = selecting?
+    assert len(inventory.pages) > 0 and len(inventory.healed) == 0
+    for read in reads:
+        assert read.key != published.receipt_key, "a namespace with a recorded certificate read its receipt"
+
+    damage_frame(graph, published.receipt_key)?
+    again = select_namespace_inventory_except(graph, CHECKER_PROFILE, ORIGIN, [], true, cutoff, true)?
+    assert len(again.pages) == len(inventory.pages), "selection by certificate opened a damaged receipt"
+    match authenticated_receipt(graph, published.receipt_key.split("\t")[1]):
+        Ok(_) => return Err("a damaged receipt was read")
+        Err(reason) => assert "digest" in reason or "integrity" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_missing_or_stale_certificate_is_read_through_the_receipt_and_recorded() -> Result[None, str]:
+    """
+    A slot whose certificate record is missing, unreadable or of another evaluation is read through its receipt once;
+    its certificate is recorded with the request, after which the next selection reads no receipt.
+    """
+    scratch = scratch_directory()?
+    graph, published = published_namespace(scratch.path().joinpath("store").0)?
+    key = certificate_key()?
+    produced = match store_result(get(graph, key))?:
+        Some(value) => value
+        None => return Err("the namespace was published without its certificate")
+    cutoff = EditCutoff(active=true)
+    missing = store_result(commit(delete(begin(graph), key)))?
+    healing = select_namespace_inventory_except(missing, CHECKER_PROFILE, ORIGIN, [], true, cutoff, true)?
+    assert [name for name in healing.healed.keys()] == [key], "a missing certificate was not recorded again"
+    assert healing.healed[key] == produced, "the recorded certificate differs from the one its producer wrote"
+    mut healed = begin(missing)
+    for name in healing.healed.keys():
+        healed = put(healed, name, healing.healed[name])
+    current = store_result(commit(healed))?
+    measure_frame_reads(true)
+    selecting = select_namespace_inventory_except(current, CHECKER_PROFILE, ORIGIN, [], true, cutoff, true)
+    reads = finish_frame_reads()
+    assert len(selecting?.healed) == 0, "a recorded certificate was read through its receipt again"
+    for read in reads:
+        assert read.key != published.receipt_key, "a healed namespace read its receipt again"
+
+    # A certificate of another evaluation of the slot keeps nothing: the slot is read through its receipt again.
+    earlier = NamespaceCertificate(
+        evaluation="0000000000000000000000000000000000000000000000000000000000000000", certificate="compiled-check",
+        profile=CHECKER_PROFILE,
+        output=encode_record_key(namespace_key(ORIGIN, FILE))?,
+    )
+    stale = encode_namespace_certificate(earlier)?
+    other = store_result(commit(put(begin(current), key, stale)))?
+    again = select_namespace_inventory_except(other, CHECKER_PROFILE, ORIGIN, [], true, cutoff, true)?
+    assert [name for name in again.healed.keys()] == [key], "a certificate of another evaluation was kept"
+    assert again.healed[key] == produced
+    unreadable = store_result(commit(put(begin(current), key, b"not a certificate")))?
+    read = select_namespace_inventory_except(unreadable, CHECKER_PROFILE, ORIGIN, [], true, cutoff, true)?
+    assert [name for name in read.healed.keys()] == [key], "an unreadable certificate was not recorded again"
+    return Ok(None)

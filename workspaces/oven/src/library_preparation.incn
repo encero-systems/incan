@@ -1,0 +1,78 @@
+"""
+A project's shared library, prepared once per test command. Asking whether the library's Fact is sealed prepares its
+dependencies; the compile that links the library afterwards reuses that preparation instead of resolving them again.
+"""
+
+from std.fs import Path
+from pub::internal_models.unit_document import encode_unit_document
+from bakery import bakery
+from compiler_worker import replay_console, withdraw_console
+from scratch import scratch_directory
+from toolchain import Toolchain
+from unit import UnitDescription
+from loaf.unit_freshness import unit_key
+from unit_rust import keyed_library_is_sealed, prepare_native, with_callable_products
+
+
+pub model PreparedLibrary:
+    """
+    A library's native preparation, the exact description it was prepared from, and what preparing it printed. The
+    printed streams are held back so that the compile which reuses the preparation shows them where it would have.
+    """
+
+    pub described: bytes
+    # Whether it was prepared unattended, which the published description leaves out.
+    pub unattended: bool = false
+    pub prepared: UnitDescription
+    pub output: bytes = b""
+    pub errors: bytes = b""
+
+    pub def reused_for(self, library: UnitDescription, toolchain: Toolchain) -> Result[Option[UnitDescription], str]:
+        """
+        This preparation, when `library` is the exact description it was prepared from, with its printed streams shown
+        on `toolchain`'s console. Any other description is prepared again: nothing is reused by name.
+        """
+        if library.unattended != self.unattended or description_bytes(library)? != self.described:
+            return Ok(None)
+        replay_console(self.output, self.errors, toolchain.console)?
+        return Ok(Some(self.prepared.clone()))
+
+
+pub model SealedLibrary:
+    """Whether an ordinary compile of a library would reuse a sealed Fact, and the preparation that answered it."""
+
+    pub sealed: bool
+    pub preparation: PreparedLibrary
+
+
+pub def library_is_sealed(library: UnitDescription, toolchain: Toolchain) -> Result[bool, str]:
+    """Whether an ordinary compile of `library` would reuse a sealed Fact and start no compiler for it."""
+    return Ok(prepare_sealed_library(library, toolchain)?.sealed)
+
+
+pub def prepare_sealed_library(library: UnitDescription, toolchain: Toolchain) -> Result[SealedLibrary, str]:
+    """
+    Prepare `library`'s dependencies and ask whether an ordinary compile of it would reuse a sealed Fact. What the
+    preparation prints is kept with it, not shown: the compile that reuses the preparation shows it.
+    """
+    scratch = scratch_directory()?
+    mut quiet = toolchain.clone()
+    quiet.console = scratch.path().joinpath("dependencies").0
+    prepared = prepare_native(library, quiet)?
+    output, errors = withdraw_console(quiet.console)?
+    ready = with_callable_products(prepared, quiet)
+    key = unit_key(ready, quiet)?
+    sealed = keyed_library_is_sealed(bakery()?, ready, key)?
+    preparation = PreparedLibrary(
+        described=description_bytes(library)?,
+        unattended=library.unattended,
+        prepared=prepared,
+        output=output,
+        errors=errors,
+    )
+    return Ok(SealedLibrary(sealed=sealed, preparation=preparation))
+
+
+def description_bytes(library: UnitDescription) -> Result[bytes, str]:
+    """The library's description as Oven publishes it, so two descriptions compare by their whole content."""
+    return encode_unit_document(library.record())

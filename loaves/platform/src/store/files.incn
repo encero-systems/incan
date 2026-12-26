@@ -28,6 +28,11 @@ pub def begin_work() -> Option[Clock]:
     return WORK.begin()
 
 
+pub def work_observed() -> bool:
+    """Whether this process observes store work, so that a caller counts what only an observation reads."""
+    return WORK.finish is not None
+
+
 pub def record_work(operation: Operation, key: str, clock: Option[Clock], bytes: int = 0, records: int = 0) -> None:
     """Complete a store operation, with the bytes and records it wrote, without importing consumer policy."""
     WORK.record(operation, key, clock, bytes, records)

@@ -345,6 +345,7 @@ def overlay_with(
     binary: str, source: Path, buffer: Path, store: Path, options: list[str], home: Option[Path] = None,
 ) -> Result[JsonValue, str]:
     """Ask the installed Oven for one overlay answer with extra request options, against a private store."""
+    # The installed standard library, as a developer's editor uses it; these tests run with the checkout's.
     mut command = Command.new(binary)
     command
         .arg("check")
@@ -352,6 +353,7 @@ def overlay_with(
         .args(["--overlay", buffer.0, "--document-version", "1", "--format", "json"])
         .args(options)
         .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_STDLIB")
     if let Some(selected) = home:
         command.env("INCAN_HOME", selected.0)
     outcome = command.output().map_err((error) => str(error))?
@@ -379,6 +381,7 @@ def records_run(
     binary: str, source: Path, store: Path, profile: str = "debug", home: Option[Path] = None,
 ) -> Result[tuple[JsonValue, str], str]:
     """Run the program through the records engine against the store, returning its proof report and its output."""
+    # The installed standard library, as a developer's run uses it; these tests run with the checkout's.
     mut command = Command.new(binary)
     command
         .arg("run")
@@ -386,6 +389,7 @@ def records_run(
         .args(["--profile", profile])
         .arg("--engine-report")
         .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_STDLIB")
     if let Some(selected) = home:
         command.env("INCAN_HOME", selected.0)
     outcome = command.output().map_err((error) => str(error))?

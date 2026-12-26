@@ -1,0 +1,219 @@
+"""A plan-module slot's summary is published with its evaluation and lets a selection keep the slot unread."""
+
+from pub::incan_platform.store import Snapshot, begin, commit, finish_frame_reads, get, measure_frame_reads, put
+from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.collection import PayloadMarking, collect_selected_records
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import failure
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.store.segment_data import StagedValue
+from pub::incan_platform.error_text import store_result
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import (
+    PreparationEvidence, ReadReceipt, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, StoreRecordSource,
+    encode_record_key,
+)
+from pub::incan_mir_plan import PlanModuleFunction, PlanModuleValue, encode_plan_module
+from compiler_graph_record_fixtures import key, record_request
+from compiler_graph_records import EditCutoff, output_index_key, prepare_staged_evaluation, publish_evaluation
+from compiler_plan_modules import plan_module_key
+from compiler_plan_summaries import (
+    SelectedPlanFunction, SelectedPlanModule, plan_summary_key, recorded_plan_summary, stage_produced_summary,
+    stage_selected_summaries,
+)
+from compiler_plan_reads import PlanReads
+from compiler_plan_values import LOWERING_PROFILE, select_plan_modules
+from bakery_records import record_key
+from scratch import scratch_directory
+from sealed_set import payload_record_prefixes
+from store_path_conversion import snapshot, store_path
+
+const ORIGIN = "summaries"
+const TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const MEBIBYTE: int = 1048576
+
+
+def lowering_receipt(selected: Snapshot, output: RecordKey, dependency: RecordRequest) -> Result[ReadReceipt, str]:
+    """Read one fixture dependency under the lowering profile and return the completed receipt of `output`."""
+    scope = ReadScope(snapshot=selected.digest, profile=LOWERING_PROFILE)
+    preparation = PreparationEvidence(
+        output=output, rank_certificate="rank-certificate", selector_witnesses="selector-witnesses",
+    )
+    source = StoreRecordSource.open(selected, scope, [encode_record_key(dependency.key)?])
+    mut reads = RecordReads.start(scope, preparation, [dependency])
+    match reads.read(source, dependency):
+        RecordRead.Failed(_) => return Err("lowering fixture dependency read failed")
+        _ => pass
+    return reads.finish().map_err((_) => "lowering fixture dependency receipt failed")
+
+
+def seeded_graph() -> Result[tuple[Snapshot, RecordRequest], str]:
+    """An in-memory graph holding the one input every fixture plan reads."""
+    empty = store_result(store_snapshot(memory_root()))?
+    seeded = key("summary-plan-input")
+    graph = store_result(commit(put(begin(empty), encode_record_key(seeded)?, b"plan input")))?
+    return Ok((graph, record_request(seeded)))
+
+
+def plan(name: str, event: bytes) -> PlanModuleValue:
+    """A plan module of one function."""
+    function = PlanModuleFunction(
+        identity=f"function:{name}::read|signature", symbol=f"native-{name}", function="read", key=TOKEN, event=event,
+    )
+    return PlanModuleValue(module=name, functions=[function])
+
+
+def produce(graph: Snapshot, name: str, value: PlanModuleValue, dependency: RecordRequest) -> Result[Snapshot, str]:
+    """Publish one plan-module evaluation and its summary as the lowering producer does, in one commit."""
+    rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=1)
+    encoded = encode_plan_module(value).map_err((_) => "plan")?
+    output = plan_module_key(ORIGIN, f"src/{name}.incn", encoded)
+    receipt = lowering_receipt(graph, output, dependency)?
+    mut writing = begin(graph)
+    evaluation = prepare_staged_evaluation(writing, "plan-" + name, rank, StagedValue.create(encoded), receipt.clone())?
+    stage_produced_summary(writing, ORIGIN, evaluation, output, value, rank.namespace, receipt)?
+    return store_result(commit(writing))
+
+
+def summary_of(name: str, value: PlanModuleValue) -> Result[str, str]:
+    """The summary key of the slot `value` is published in."""
+    encoded = encode_plan_module(value).map_err((_) => "plan")?
+    output = encode_record_key(plan_module_key(ORIGIN, f"src/{name}.incn", encoded))?
+    return Ok(plan_summary_key(output_index_key(LOWERING_PROFILE, output)?))
+
+
+def filler(size: int) -> str:
+    """Text of at least `size` bytes, doubled from one character."""
+    mut filled = "x"
+    while len(filled) < size:
+        filled = filled + filled
+    return filled
+
+
+pub def test_a_produced_summary_keeps_its_slot_unread_and_repeats_its_bytes() -> Result[None, str]:
+    """
+    A plan-module evaluation published with its summary is kept by the next selection without reading its evaluation,
+    receipt or value, and evaluating the slot again to the same value stages the summary's stored bytes unchanged.
+    """
+    graph, dependency = seeded_graph()?
+    left = plan("left", b"event")
+    published = produce(graph, "left", left, dependency)?
+    measure_frame_reads(true)
+    selecting = select_plan_modules(published, ORIGIN, [], [], cutoff=EditCutoff(active=true))
+    reads = finish_frame_reads()
+    selection = selecting?
+    assert len(selection.records) == 1 and len(selection.refreshed) == 0, "a produced summary was not kept"
+    for read in reads:
+        assert not read.key.startswith("incan.engine.evaluation\t"), "a summarized slot's evaluation was read"
+        assert not read.key.startswith("incan.engine.receipt\t"), "a summarized slot's receipt was read"
+
+    # The same evaluation again stages the bytes the store holds, which its publication keeps out as identical.
+    rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=1)
+    encoded = encode_plan_module(left).map_err((_) => "plan")?
+    output = plan_module_key(ORIGIN, "src/left.incn", encoded)
+    receipt = lowering_receipt(graph, output, dependency)?
+    mut again = begin(published)
+    evaluation = prepare_staged_evaluation(again, "plan-left", rank, StagedValue.create(encoded), receipt.clone())?
+    stage_produced_summary(again, ORIGIN, evaluation, output, left, rank.namespace, receipt)?
+    summary = summary_of("left", left)?
+    stored = match store_result(get(published, summary))?:
+        Some(value) => value
+        None => return Err("the produced summary was not published")
+    staged = [write.as_ref().copy_payload() for write in again.writes if write.as_ref().key == summary]
+    assert staged == [stored], "an unchanged evaluation staged other summary bytes"
+    return Ok(None)
+
+
+pub def test_a_stale_or_missing_summary_selects_its_slot_afresh_and_is_replaced() -> Result[None, str]:
+    """
+    A summary of an earlier evaluation, a summary under another slot's key and a missing summary each keep nothing:
+    the slot is read afresh, never refused, and its new summary is staged for the next request.
+    """
+    graph, dependency = seeded_graph()?
+    published = produce(graph, "left", plan("left", b"event"), dependency)?
+    # The slot evaluated again without a summary: the recorded one summarizes the earlier evaluation.
+    value = encode_plan_module(plan("left", b"other event")).map_err((_) => "plan")?
+    rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=1)
+    receipt = lowering_receipt(published, plan_module_key(ORIGIN, "src/left.incn", value), dependency)?
+    stale = publish_evaluation(published, "plan-left-again", rank, value, receipt)?.snapshot
+    cutoff = EditCutoff(active=true)
+    refreshed = select_plan_modules(stale, ORIGIN, [], [], cutoff=cutoff)?
+    assert [entry.module for entry in refreshed.refreshed] == ["left"], "a stale summary kept its slot"
+    mut writing = begin(stale)
+    stage_selected_summaries(writing, stale, ORIGIN, refreshed.refreshed)?
+    current = store_result(commit(writing))?
+    assert len(select_plan_modules(current, ORIGIN, [], [], cutoff=cutoff)?.refreshed) == 0
+
+    # A summary moved under another slot's key names its own slot, so it keeps nothing there.
+    other = produce(current, "right", plan("right", b"event"), dependency)?
+    left_key = summary_of("left", plan("left", b"other event"))?
+    right_key = summary_of("right", plan("right", b"event"))?
+    moved = match store_result(get(other, right_key))?:
+        Some(found) => found
+        None => return Err("the right summary was not published")
+    swapped = store_result(commit(put(begin(other), left_key, moved)))?
+    selection = select_plan_modules(swapped, ORIGIN, [], [], cutoff=cutoff)?
+    assert [entry.module for entry in selection.refreshed] == ["left"], "a summary of another slot was kept"
+    match recorded_plan_summary(swapped, left_key[len("incan.engine.plan-summary/1\t"):], PlanReads())?:
+        Some(_) => return Err("a summary of another slot was read as this slot's")
+        None => pass
+    return Ok(None)
+
+
+pub def test_the_first_request_deletes_the_retired_whole_selection() -> Result[None, str]:
+    """An earlier Oven's whole-selection record and pages of the origin are deleted; other origins' are left alone."""
+    mut seeding = begin(store_result(store_snapshot(memory_root()))?)
+    retired = [
+        f"incan.engine.plan-selection/2\t{ORIGIN}",
+        f"incan.engine.plan-selection-page/2\t{ORIGIN}\t1",
+        f"incan.engine.plan-selection-page/2\t{ORIGIN}\t2",
+    ]
+    kept = [
+        f"incan.engine.plan-selection/2\t{ORIGIN}-other",
+        f"incan.engine.plan-selection-page/2\t{ORIGIN}-other\t1",
+    ]
+    for name in retired + kept:
+        seeding = put(seeding, name, b"page")
+    graph = store_result(commit(seeding))?
+    nothing: list[SelectedPlanModule] = []
+    mut writing = begin(graph)
+    stage_selected_summaries(writing, graph, ORIGIN, nothing)?
+    current = store_result(commit(writing))?
+    for name in retired:
+        assert store_result(get(current, name))? is None, f"{name} was left"
+    for name in kept:
+        assert store_result(get(current, name))? is not None, f"{name} was deleted"
+    return Ok(None)
+
+
+pub def test_a_collection_keeps_a_plan_summary_larger_than_its_working_allowance() -> Result[None, str]:
+    """
+    The Bakery's payload marking chooses owning records by key before it decodes a frame, so a plan-module summary
+    larger than the collection's whole working allowance is kept without being decoded.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("bakery")
+    allowance = 4 * MEBIBYTE
+    indexed = f"incan.engine.output/2\t{LOWERING_PROFILE}\tlarge"
+    symbol = filler(allowance + 1)
+    large = SelectedPlanModule(
+        indexed=indexed, slot="slot", output="output", evaluation="evaluation", module="large", value_digest="digest",
+        namespace=0, certificate="certificate", bound=false,
+        functions=[SelectedPlanFunction(identity="large", symbol=symbol, function="large", key="large")],
+    )
+    selected = store_result(snapshot(root))?
+    mut writing = begin(selected)
+    stage_selected_summaries(writing, selected, ORIGIN, [large])?
+    _ = store_result(commit(writing))?
+
+    # The owning families are the Bakery's own; a summary is none of them, so its frame is never decoded.
+    marking = PayloadMarking(
+        prefixes=[record_key("")] + payload_record_prefixes(),
+        references=Some((key, _value) => Err(failure(StoreFailure.Integrity, key, "a non-owning frame was decoded"))),
+    )
+    reclaimed = store_result(collect_selected_records(store_path(root), marking, allowance))?
+    assert reclaimed.mark_peak_bytes <= allowance, f"marking peaked at {reclaimed.mark_peak_bytes} bytes"
+    match recorded_plan_summary(store_result(snapshot(root))?, indexed, PlanReads())?:
+        Some(found) => assert found.functions[0].symbol == symbol
+        None => return Err("the collection removed a plan-module summary")
+    return Ok(None)

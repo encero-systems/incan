@@ -7,12 +7,13 @@ from loaf.store.codec import (
     binding_revision, matches_value_frame,
 )
 from std.primitives.views import MappedView
-from loaf.store.files import StoreError, failure
+from loaf.store.files import StoreError, failure, work_observed
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import current_revision
 from loaf.store.index import Location
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 from loaf.store.view_layers import layer_name, visible_entries_for_keys, visible_location
+from loaf.store.publication_volume import trace_publication_kinds
 
 
 pub model ViewComparison:
@@ -100,6 +101,9 @@ def select_writes(
     mut remaining = PendingWrites()
     for group in groups:
         select_group(latest, group, Ok(group.previous), observed, remaining)?
+    if work_observed():
+        last = [group.last.clone() for group in groups]
+        trace_publication_kinds(writes, last, [group.previous is not None for group in groups], remaining.writes)
     return Ok(remaining)
 
 

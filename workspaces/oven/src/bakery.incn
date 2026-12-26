@@ -284,7 +284,8 @@ pub def payload_current(store: Path, file: FactFile) -> bool:
     if not observed.is_file() or observed.size != file.size:
         return false
     stamp = observed.stamp()
-    settled = observed.settled_for_capture(0)
+    # A time that reads as unknown (0) is no settled generation, whatever its age seems to be.
+    settled = observed.advances() and observed.settled_for_capture(0)
     receipt = verified_receipt(store, file.digest)
     if settled:
         if verified.get(file.digest, "") == stamp:
