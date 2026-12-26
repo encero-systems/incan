@@ -179,6 +179,7 @@ mod patterns;
 mod plan_indices;
 mod plan_modules;
 mod plan_product_inputs;
+mod positioned_read;
 mod primitive_traits;
 mod producer_trace;
 mod program_context;

@@ -308,7 +308,7 @@ Do not insert extra blank lines immediately after `=>` or a suite header unless 
 - inconsistent wrapping of overflowing calls, constructors, and fluent method chains
 - comment placement that would otherwise detach comments from the same-scope construct they describe
 
-Formatted files must end with exactly one trailing newline.
+Formatted files must end with exactly one trailing newline. A formatted file keeps its line breaks as its first line break spells them, CRLF or LF, and a byte-order mark at its start.
 
 ## See Also
 

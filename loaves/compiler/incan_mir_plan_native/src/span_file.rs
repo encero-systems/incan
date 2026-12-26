@@ -7,14 +7,16 @@
 //! one allocation per file exactly as the lowered plan does. Incan cannot implement serde's generic traits, so the
 //! handle lives in this facet.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
+use incan_loaf_names::path_spelling::portable_spelling;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -141,21 +143,51 @@ pub fn with_logical_span_paths<T>(root: &Path, work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Lend the source's logical name under a producer digest scope.
-pub fn logical_span_path(path: &str) -> &str {
-    DIGEST_ROOT.with(|root| {
-        root.borrow()
-            .as_deref()
-            .and_then(|root| Path::new(path).strip_prefix(root).ok())
-            .and_then(Path::to_str)
-            .unwrap_or(path)
-    })
+/// Lend the source's logical name under a producer digest scope: its path below the scope's root with `/` between
+/// components, so equal sources under two roots, or on two hosts, have one name. A path outside the root keeps its
+/// own text, with `/` between components.
+pub fn logical_span_path(path: &str) -> Cow<'_, str> {
+    DIGEST_ROOT.with(|root| logical_name(path, root.borrow().as_deref(), MAIN_SEPARATOR))
+}
+
+/// The logical name of `path` under `root` on a host whose separator is `separator`. The root is first stripped by
+/// whole components; where the separator is `\`, a path whose text spells the root with other separators, or with
+/// the verbatim prefix, is also stripped once both are spelled with `/`.
+fn logical_name<'a>(path: &'a str, root: Option<&Path>, separator: char) -> Cow<'a, str> {
+    let Some(root) = root else {
+        return portable_spelling(path, separator);
+    };
+    if let Some(below) = Path::new(path).strip_prefix(root).ok().and_then(Path::to_str) {
+        return portable_spelling(below, separator);
+    }
+    let portable = portable_spelling(path, separator);
+    if separator == '\\' {
+        let root = portable_spelling(&root.to_string_lossy(), separator).into_owned();
+        let root = root.trim_end_matches('/');
+        let below = portable
+            .split_at_checked(root.len())
+            .filter(|(head, _)| same_root(head, root))
+            .and_then(|(_, below)| below.strip_prefix('/'))
+            .filter(|below| !below.is_empty());
+        if let Some(below) = below {
+            return Cow::Owned(below.to_owned());
+        }
+    }
+    portable
+}
+
+/// Whether two roots spelled with `/` are one: the same text, but for the case of a drive letter, which Windows
+/// ignores and which no name shares.
+fn same_root(left: &str, right: &str) -> bool {
+    let drive = |text: &str| text.as_bytes().get(1) == Some(&b':');
+    left == right
+        || drive(left) && drive(right) && left[..1].eq_ignore_ascii_case(&right[..1]) && left[1..] == right[1..]
 }
 
 impl Serialize for SpanFile {
     /// Write the physical path for a transported Plan and its logical name for a producer digest.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(logical_span_path(&self.0))
+        serializer.serialize_str(&logical_span_path(&self.0))
     }
 }
 
@@ -183,8 +215,46 @@ impl Visitor<'_> for PathVisitor {
 
 #[cfg(test)]
 mod tests {
-    use super::with_decoded_span_files;
+    use super::{logical_name, with_decoded_span_files};
     use crate::{Function, Plan, PlanType, SpanFile, source_span};
+    use std::path::Path;
+
+    /// A source below the digest root has one logical name on every host and under every spelling of the root; a
+    /// source outside it keeps its own path, with `/` between components.
+    #[test]
+    fn a_logical_name_is_one_spelling_on_every_host() {
+        let unix = Path::new("/work/app");
+        assert_eq!(
+            logical_name("/work/app/src/main.incn", Some(unix), '/'),
+            "src/main.incn"
+        );
+        assert_eq!(
+            logical_name("/elsewhere/main.incn", Some(unix), '/'),
+            "/elsewhere/main.incn"
+        );
+        assert_eq!(
+            logical_name("/work/app/src/main.incn", None, '/'),
+            "/work/app/src/main.incn"
+        );
+        let windows = Path::new(r"C:\work\app");
+        for path in [
+            r"C:\work\app\src\main.incn",
+            r"C:/work/app/src\main.incn",
+            r"\\?\C:\work\app\src\main.incn",
+            r"\\?\c:\work\app\src\main.incn",
+            r"c:\work\app\src\main.incn",
+        ] {
+            assert_eq!(logical_name(path, Some(windows), '\\'), "src/main.incn", "{path}");
+        }
+        let drive = Some(Path::new(r"C:\"));
+        assert_eq!(logical_name(r"\\?\c:\main.incn", drive, '\\'), "main.incn");
+        assert_eq!(logical_name("é", Some(windows), '\\'), "é");
+        assert_eq!(logical_name(r"D:\lib\x.incn", Some(windows), '\\'), "D:/lib/x.incn");
+        assert_eq!(
+            logical_name(r"C:\work\apps\x.incn", Some(windows), '\\'),
+            "C:/work/apps/x.incn"
+        );
+    }
 
     /// Each decode shares its own path handles and releases the temporary interner at its boundary.
     #[test]

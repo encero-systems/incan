@@ -205,26 +205,97 @@ impl StagedLoafPublication {
         Ok(())
     }
 
-    /// Publish after native success by moving the already written bytes. Move the manifest last.
+    /// Publish after native success by moving the already written bytes. The last member is the manifest, which
+    /// names a complete set: the old manifest is withdrawn before any member moves and the new one moves last, so a
+    /// publication that stops between two moves leaves no manifest beside a mixed set of old and new members. On
+    /// Windows a read-only old member is made writable before it is replaced or withdrawn.
     pub fn publish(self, dir: &Path) -> CliResult<()> {
         let scratch = self
             .scratch
             .as_ref()
             .ok_or_else(|| CliError::failure("Loaf staging has no owner"))?;
-        for member in &self.members {
+        let Some((manifest, members)) = self.members.split_last() else {
+            return Ok(());
+        };
+        let withdraw = |destination: &Path| {
+            replaceable(destination)?;
+            withdraw_member(destination)
+        };
+        withdraw(&dir.join(&manifest.name))?;
+        for member in members.iter().chain([manifest]) {
             let destination = dir.join(&member.name);
             if member.written {
+                replaceable(&destination)?;
                 fs::rename(scratch.path.join(&member.name), &destination)
                     .map_err(|error| CliError::failure(format!("cannot publish {}: {error}", destination.display())))?;
             } else {
-                withdraw_member(&destination)?;
+                withdraw(&destination)?;
             }
         }
         Ok(())
     }
 }
 
+/// Make an existing member writable where a read-only file cannot be replaced or removed: on Windows, which refuses
+/// both for a file with the read-only attribute. Elsewhere a rename or removal depends on the folder alone, and the
+/// member is left as it is.
+fn replaceable(path: &Path) -> CliResult<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let failed = |error: io::Error| CliError::failure(format!("cannot replace {}: {error}", path.display()));
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
+    };
+    let mut permissions = metadata.permissions();
+    if metadata.is_file() && permissions.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).map_err(failed)?;
+    }
+    Ok(())
+}
+
 /// A transferred name can select only one direct child of the output or staging directory.
 fn is_leaf(name: &str) -> bool {
     Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PublicationScratch, StagedLoafPublication, StagedMember};
+
+    /// A publication that stops between two moves leaves no manifest: the old one is withdrawn before the first move,
+    /// so no reader takes the old manifest for the mixed set of new and old members beside it.
+    #[test]
+    fn a_stopped_publication_leaves_no_manifest_beside_a_mixed_set() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let output = root.path().join("out");
+        let stage = output.join(".incan-loaf-stage");
+        std::fs::create_dir_all(&stage)?;
+        for name in ["body", "facts", "manifest"] {
+            std::fs::write(output.join(name), b"old")?;
+        }
+        std::fs::write(stage.join("body"), b"new")?;
+        std::fs::write(stage.join("manifest"), b"new")?;
+        let member = |name: &str| StagedMember {
+            name: name.into(),
+            written: true,
+        };
+        let publication = StagedLoafPublication {
+            directory: ".incan-loaf-stage".into(),
+            members: vec![member("body"), member("facts"), member("manifest")],
+            scratch: Some(PublicationScratch {
+                path: stage.clone(),
+                owned: true,
+            }),
+        };
+        assert!(publication.publish(&output).is_err(), "the staged facts are missing");
+        assert_eq!(std::fs::read(output.join("body"))?, b"new");
+        assert_eq!(std::fs::read(output.join("facts"))?, b"old");
+        assert!(!output.join("manifest").exists(), "the old manifest names a mixed set");
+        Ok(())
+    }
 }

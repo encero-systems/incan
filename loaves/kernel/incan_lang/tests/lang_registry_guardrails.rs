@@ -285,8 +285,8 @@ fn repo_root() -> Result<PathBuf, String> {
 
 /// Collect the production Rust sources beneath one ring directory.
 ///
-/// A `tests` directory or a `tests.rs` module is test code and stays outside the guard, as it was when the roots
-/// were the root crate's `src/frontend`, `src/backend` and `src/lsp`. A root that does not exist is a broken guard,
+/// A `tests` directory, a directory whose name ends in `_tests`, and a `tests.rs` module are test code and stay outside
+/// the guard, which is about product code. A root that does not exist is a broken guard,
 /// not an empty one, so the walk refuses it instead of quietly scanning nothing.
 fn collect_rs_files(root: &Path) -> Vec<PathBuf> {
     assert!(
@@ -304,7 +304,7 @@ fn collect_rs_files(root: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
             if path.is_dir() {
-                if name != "tests" {
+                if !is_test_directory(name) {
                     stack.push(path);
                 }
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") && name != "tests.rs" {
@@ -313,6 +313,11 @@ fn collect_rs_files(root: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+/// Whether a directory named `name` holds test code: `tests`, or a name ending in `_tests`.
+fn is_test_directory(name: &str) -> bool {
+    name == "tests" || name.ends_with("_tests")
 }
 
 /// Recognize a single physical Rust symbol bound to a named owner, never an inline vocabulary decision.

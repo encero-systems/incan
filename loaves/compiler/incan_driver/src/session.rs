@@ -815,12 +815,8 @@ impl CompilationSession {
         };
         for module in modules {
             if let Some(errors) = retained.get(&module.file_path) {
-                let mut projected = CliDiagnosticFailure::from_errors(
-                    module.file_path.to_string_lossy(),
-                    &module.source,
-                    errors.clone(),
-                    diagnostics::DiagnosticPhase::Parse,
-                );
+                let mut projected =
+                    CliDiagnosticFailure::in_module(module, errors.clone(), diagnostics::DiagnosticPhase::Parse);
                 failure.diagnostics.append(&mut projected.diagnostics);
             }
         }

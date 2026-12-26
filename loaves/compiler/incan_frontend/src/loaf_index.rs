@@ -33,6 +33,7 @@ mod namespace_members;
 pub(crate) use namespace_members::NamespaceMemberSelection;
 pub use namespace_members::PublicNamespaceRecord;
 mod native_reference;
+mod private_record;
 mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
@@ -72,23 +73,20 @@ pub fn settle_retained_loaves(keep_path_artifacts: bool) {
 }
 
 /// Publish one private cache record atomically: write `bytes` to a new owner-only file beside `path`, named with this
-/// process and `suffix`, and rename it over `path`. A failed write removes the temporary file; concurrent readers see
-/// either the old record or the complete new one.
+/// process and `suffix`, and rename it over `path`. The file is owner-only on every host ([`private_record`]). A failed
+/// write removes the temporary file; concurrent readers see either the old record or the complete new one. The file is
+/// closed before it gets its name, because on Windows its creating handle shares it with nobody.
 pub(crate) fn publish_private_record(path: &Path, bytes: &[u8], suffix: &str) -> std::io::Result<()> {
     use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("the private record has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let temporary = path.with_extension(format!("{}.{suffix}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary)?;
-    let result = file.write_all(bytes).and_then(|()| std::fs::rename(&temporary, path));
+    let mut file = private_record::create_owner_only(&temporary)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temporary, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

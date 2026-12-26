@@ -14,16 +14,27 @@ use std::process::{Command, Stdio};
 use incan_frontend::typechecker::{CBindingDescriptor, CBindingEnum, CBindingStruct, CBindingType};
 use incan_lang::lang::c_abi::ScalarTypeId;
 
-use super::c_abi_capabilities::{SelectedCapability, require, selected_android_platform, selected_toolchain};
+use super::c_abi_capabilities::{
+    SelectedCapability, require, selected_android_platform, selected_toolchain, selected_windows_sdk,
+};
 use crate::unit::UnitCAbiTarget;
 
 type EnumValueProbeRequest = (String, String, String);
+
+/// The Clang and declared target triple of the Windows x86-64 ABI.
+const WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
+
+/// The most signatures one symbol's Windows probe spells: each 32-bit position has two spellings there, so a symbol
+/// with more than ten of them is refused rather than probed with thousands of alternatives.
+const MAX_SIGNATURE_SPELLINGS: usize = 1024;
 
 /// A Clang-compatible target supplied by the checked C foundation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CAbiTarget {
     /// GNU-compatible Linux x86-64 ABI.
     LinuxX86_64,
+    /// Windows x86-64 ABI of the Microsoft C runtime.
+    WindowsX86_64,
     /// Apple arm64 ABI.
     MacosArm64,
     /// Android arm64 ABI with its NDK API level.
@@ -45,6 +56,7 @@ impl CAbiTarget {
     pub fn triple(&self) -> String {
         match self {
             Self::LinuxX86_64 => "x86_64-unknown-linux-gnu".to_string(),
+            Self::WindowsX86_64 => WINDOWS_TRIPLE.to_string(),
             Self::MacosArm64 => "arm64-apple-macos11".to_string(),
             Self::AndroidArm64 { api_level } => format!("aarch64-linux-android{api_level}"),
             Self::IosArm64 {
@@ -68,6 +80,10 @@ impl CAbiTarget {
         {
             return Some(Self::LinuxX86_64);
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            return Some(Self::WindowsX86_64);
+        }
         #[allow(unreachable_code)]
         None
     }
@@ -81,6 +97,7 @@ impl CAbiTarget {
             target.deployment_target.as_deref(),
         ) {
             ("x86_64-unknown-linux-gnu", None, None) => Ok(Self::LinuxX86_64),
+            (WINDOWS_TRIPLE, None, None) => Ok(Self::WindowsX86_64),
             ("aarch64-apple-darwin", None, None) => Ok(Self::MacosArm64),
             ("aarch64-linux-android", Some(api_level), None) => Ok(Self::AndroidArm64 { api_level }),
             ("aarch64-apple-ios", None, Some(deployment_target)) => Ok(Self::IosArm64 {
@@ -92,10 +109,15 @@ impl CAbiTarget {
                 simulator: true,
             }),
             _ => Err(CAbiVerificationError::toolchain(format!(
-                "interop target `{}` is not supported by checked C ABI verification; declare one of `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `aarch64-linux-android` with Android platform facts, or `aarch64-apple-ios`/`aarch64-apple-ios-sim` with iOS platform facts",
+                "interop target `{}` is not supported by checked C ABI verification; declare one of `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `aarch64-linux-android` with Android platform facts, or `aarch64-apple-ios`/`aarch64-apple-ios-sim` with iOS platform facts",
                 target.target
             ))),
         }
+    }
+
+    /// Return whether this target has the Windows C ABI, whose `long` is 32 bits wide.
+    fn is_windows(&self) -> bool {
+        matches!(self, Self::WindowsX86_64)
     }
 
     /// Return whether this target needs Android's NDK-owned Clang wrapper rather than a host toolchain.
@@ -246,7 +268,15 @@ impl ClangToolchain {
             };
             Ok((toolchain, Some(sdk.to_string())))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let toolchain = Self {
+                executable: windows_clang()?,
+                arguments: Vec::new(),
+            };
+            Ok((toolchain, None))
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let toolchain = Self {
                 executable: PathBuf::from("clang"),
@@ -272,6 +302,7 @@ impl ClangToolchain {
         if let Some(requirement) = &declared.sdk {
             let selected = match sdk {
                 Some(name) => selected_platform_sdk(name),
+                None if declared.target == WINDOWS_TRIPLE => selected_windows_sdk(&self.executable, WINDOWS_TRIPLE),
                 None => selected_android_platform(&self.executable),
             };
             require(
@@ -294,6 +325,25 @@ impl ClangToolchain {
             arguments: Vec::new(),
         }
     }
+}
+
+/// The Clang a Windows verification runs without `INCAN_C_ABI_CLANG`: `clang.exe` on the activation's `PATH`, else
+/// where the LLVM installer puts it, which it need not add to `PATH`.
+#[cfg(windows)]
+fn windows_clang() -> Result<PathBuf, CAbiVerificationError> {
+    let setting = crate::invocation_inputs::setting;
+    let on_path = setting("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|folder| folder.join("clang.exe"));
+    let installed = setting("ProgramFiles").map(|folder| PathBuf::from(folder).join(r"LLVM\bin\clang.exe"));
+    on_path.chain(installed).find(|candidate| candidate.is_file()).ok_or_else(|| {
+        CAbiVerificationError::toolchain(
+            "no Clang for checked C bindings: `clang.exe` is not on `PATH` nor in the LLVM installer's folder under \
+             `%ProgramFiles%`; install LLVM, or set `INCAN_C_ABI_CLANG` to a Clang executable",
+        )
+    })
 }
 
 /// Read one Xcode-selected path or capability without treating its value as a package declaration.
@@ -415,7 +465,7 @@ pub fn verify_checked_c_binding(
     plan: &CAbiVerificationPlan,
     binding: &CBindingDescriptor,
 ) -> Result<CAbiVerificationReceipt, CAbiVerificationError> {
-    let source = render_verification_probe(binding)?;
+    let source = render_verification_probe(binding, plan.target())?;
     let mut command = verifier_command(toolchain, plan);
     command
         .args(["-fsyntax-only", "-"])
@@ -607,27 +657,42 @@ fn ast_constant_value(value: &serde_json::Value) -> Option<&str> {
         .and_then(|children| children.iter().find_map(ast_constant_value))
 }
 
-/// Render a deterministic, non-executable C probe from one checked descriptor.
-fn render_verification_probe(binding: &CBindingDescriptor) -> Result<String, CAbiVerificationError> {
+/// Render a deterministic, non-executable C probe from one checked descriptor for `target`. A symbol is accepted when
+/// its type is one of the signatures its declared types can spell on the target.
+fn render_verification_probe(
+    binding: &CBindingDescriptor,
+    target: &CAbiTarget,
+) -> Result<String, CAbiVerificationError> {
+    let windows = target.is_windows();
     let mut probe = format!(
         "/* Generated by the Incan checked C ABI verifier. */\n{}\n\n",
         include_directive(binding)?
     );
     for symbol in &binding.symbols {
         let native = checked_c_identifier(binding, &symbol.native, "native symbol")?;
-        let parameters = if symbol.parameters.is_empty() {
-            "void".to_string()
-        } else {
-            symbol
-                .parameters
-                .iter()
-                .map(|parameter| c_type_spelling(binding, &parameter.ty, false))
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+        let parameters = symbol
+            .parameters
+            .iter()
+            .map(|parameter| c_type_spellings(binding, &parameter.ty, false, windows))
+            .collect::<Result<Vec<_>, _>>()?;
+        let results = c_type_spellings(binding, &symbol.return_type, true, windows)?;
+        let Some(signatures) = function_pointer_spellings(&results, &parameters) else {
+            return Err(CAbiVerificationError::binding(
+                binding,
+                format!(
+                    "`{}` has more 32-bit positions than the verifier spells for `{}`, where each may be `int` or `long`",
+                    symbol.name,
+                    target.triple()
+                ),
+            ));
         };
-        let result = c_type_spelling(binding, &symbol.return_type, true)?;
+        let associations = signatures
+            .iter()
+            .map(|signature| format!("{signature}: 1"))
+            .collect::<Vec<_>>()
+            .join(", ");
         probe.push_str(&format!(
-            "_Static_assert(_Generic(&{native}, {result} (*)({parameters}): 1, default: 0), \"Incan C signature mismatch: {}.{}\");\n",
+            "_Static_assert(_Generic(&{native}, {associations}, default: 0), \"Incan C signature mismatch: {}.{}\");\n",
             binding.class_name, symbol.name
         ));
     }
@@ -635,9 +700,45 @@ fn render_verification_probe(binding: &CBindingDescriptor) -> Result<String, CAb
         render_structure_layout_probe(&mut probe, binding, structure)?;
     }
     for enumeration in &binding.enums {
-        render_enum_carrier_probes(&mut probe, binding, enumeration)?;
+        render_enum_carrier_probes(&mut probe, binding, enumeration, windows)?;
     }
     Ok(probe)
+}
+
+/// Every function pointer type `results` and `parameters` spell, one per choice of a spelling at each position, in a
+/// stable order; `None` when there would be more than [`MAX_SIGNATURE_SPELLINGS`].
+fn function_pointer_spellings(results: &[String], parameters: &[Vec<String>]) -> Option<Vec<String>> {
+    let mut lists = vec![Vec::new()];
+    for spellings in parameters {
+        if lists.len() * spellings.len() * results.len() > MAX_SIGNATURE_SPELLINGS {
+            return None;
+        }
+        lists = lists
+            .iter()
+            .flat_map(|list: &Vec<&str>| {
+                spellings.iter().map(move |spelling| {
+                    let mut list = list.clone();
+                    list.push(spelling.as_str());
+                    list
+                })
+            })
+            .collect();
+    }
+    Some(
+        results
+            .iter()
+            .flat_map(|result| {
+                lists.iter().map(move |list| {
+                    let parameters = if list.is_empty() {
+                        "void".to_string()
+                    } else {
+                        list.join(", ")
+                    };
+                    format!("{result} (*)({parameters})")
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Render one carrier check for every source-visible C enum constant.
@@ -649,12 +750,17 @@ fn render_enum_carrier_probes(
     probe: &mut String,
     binding: &CBindingDescriptor,
     enumeration: &CBindingEnum,
+    windows: bool,
 ) -> Result<(), CAbiVerificationError> {
-    let carrier = c_scalar_spelling(enumeration.carrier);
+    let carriers = c_scalar_spellings(enumeration.carrier, windows)
+        .iter()
+        .map(|carrier| format!("{carrier}: 1"))
+        .collect::<Vec<_>>()
+        .join(", ");
     for variant in &enumeration.variants {
         let native = checked_c_identifier(binding, &variant.native, "native enum constant")?;
         probe.push_str(&format!(
-            "_Static_assert(_Generic(({native}), {carrier}: 1, default: 0), \"Incan C enum carrier mismatch: {}.{}.{}\");\n",
+            "_Static_assert(_Generic(({native}), {carriers}, default: 0), \"Incan C enum carrier mismatch: {}.{}.{}\");\n",
             binding.class_name, enumeration.name, variant.name
         ));
     }
@@ -698,23 +804,40 @@ fn render_structure_layout_probe(
     Ok(())
 }
 
-/// Render one compiler-known C type without allowing source text to introduce arbitrary C fragments.
+/// Render one compiler-known C type without allowing source text to introduce arbitrary C fragments: its first
+/// spelling, the one every target has.
 fn c_type_spelling(
     binding: &CBindingDescriptor,
     ty: &CBindingType,
     allow_void: bool,
 ) -> Result<String, CAbiVerificationError> {
+    Ok(c_type_spellings(binding, ty, allow_void, false)?.swap_remove(0))
+}
+
+/// Every spelling of one compiler-known C type on a target, first the one every target has. On Windows a 32-bit
+/// integer may also be `long` or `unsigned long`, the types of Win32's `LONG` and `DWORD`, which are not `int`.
+fn c_type_spellings(
+    binding: &CBindingDescriptor,
+    ty: &CBindingType,
+    allow_void: bool,
+    windows: bool,
+) -> Result<Vec<String>, CAbiVerificationError> {
     match ty {
-        CBindingType::Void if allow_void => Ok("void".to_string()),
+        CBindingType::Void if allow_void => Ok(vec!["void".to_string()]),
         CBindingType::Void => Err(CAbiVerificationError::binding(
             binding,
             "`None` is valid only as a C function return type",
         )),
-        CBindingType::Scalar(scalar) => Ok(c_scalar_spelling(*scalar).to_string()),
+        CBindingType::Scalar(scalar) => Ok(c_scalar_spellings(*scalar, windows)
+            .iter()
+            .map(|spelling| (*spelling).to_string())
+            .collect()),
         CBindingType::Pointer { mutable, pointee } => {
-            let pointee = c_type_spelling(binding, pointee, false)?;
             let qualifier = if *mutable { "" } else { "const " };
-            Ok(format!("{qualifier}{pointee} *"))
+            Ok(c_type_spellings(binding, pointee, false, windows)?
+                .into_iter()
+                .map(|pointee| format!("{qualifier}{pointee} *"))
+                .collect())
         }
         CBindingType::Resource { resource, .. } => {
             let Some(resource) = binding.resources.iter().find(|candidate| candidate.name == *resource) else {
@@ -724,13 +847,13 @@ fn c_type_spelling(
                 ));
             };
             let native = checked_c_type_name(binding, &resource.native, "opaque resource native type")?;
-            Ok(format!("{native} *"))
+            Ok(vec![format!("{native} *")])
         }
-        CBindingType::Output { value, .. } => {
-            let value = c_type_spelling(binding, value, false)?;
-            Ok(format!("{value} *"))
-        }
-        CBindingType::Nullable(value) => c_type_spelling(binding, value, allow_void),
+        CBindingType::Output { value, .. } => Ok(c_type_spellings(binding, value, false, windows)?
+            .into_iter()
+            .map(|value| format!("{value} *"))
+            .collect()),
+        CBindingType::Nullable(value) => c_type_spellings(binding, value, allow_void, windows),
         CBindingType::Struct(name) => {
             let Some(structure) = binding.structs.iter().find(|structure| structure.name == *name) else {
                 return Err(CAbiVerificationError::binding(
@@ -738,29 +861,44 @@ fn c_type_spelling(
                     format!("C structure `{name}` is not declared by this binding"),
                 ));
             };
-            checked_c_type_name(binding, &structure.native, "plain structure native type")
+            Ok(vec![checked_c_type_name(
+                binding,
+                &structure.native,
+                "plain structure native type",
+            )?])
         }
     }
 }
 
-/// Return a target-aware builtin spelling for an exact C scalar category.
-fn c_scalar_spelling(scalar: ScalarTypeId) -> &'static str {
+/// Every spelling of a C scalar category on a target, first the one every target has: on Windows a 32-bit integer
+/// may also be the 32-bit `long` of the same signedness.
+fn c_scalar_spellings(scalar: ScalarTypeId, windows: bool) -> &'static [&'static str] {
+    match (scalar, windows) {
+        (ScalarTypeId::I32, true) => &["__INT32_TYPE__", "long"],
+        (ScalarTypeId::U32, true) => &["__UINT32_TYPE__", "unsigned long"],
+        (scalar, _) => std::slice::from_ref(c_scalar_spelling_ref(scalar)),
+    }
+}
+
+/// Return a target-aware builtin spelling for an exact C scalar category, held in a static so that it can stand as a
+/// one-element list of spellings.
+fn c_scalar_spelling_ref(scalar: ScalarTypeId) -> &'static &'static str {
     match scalar {
-        ScalarTypeId::I8 => "__INT8_TYPE__",
-        ScalarTypeId::U8 => "__UINT8_TYPE__",
-        ScalarTypeId::I16 => "__INT16_TYPE__",
-        ScalarTypeId::U16 => "__UINT16_TYPE__",
-        ScalarTypeId::I32 => "__INT32_TYPE__",
-        ScalarTypeId::U32 => "__UINT32_TYPE__",
-        ScalarTypeId::I64 => "__INT64_TYPE__",
-        ScalarTypeId::U64 => "__UINT64_TYPE__",
-        ScalarTypeId::I128 => "__int128",
-        ScalarTypeId::U128 => "unsigned __int128",
-        ScalarTypeId::F32 => "float",
-        ScalarTypeId::F64 => "double",
-        ScalarTypeId::Size => "__SIZE_TYPE__",
-        ScalarTypeId::CChar => "char",
-        ScalarTypeId::CInt => "int",
+        ScalarTypeId::I8 => &"__INT8_TYPE__",
+        ScalarTypeId::U8 => &"__UINT8_TYPE__",
+        ScalarTypeId::I16 => &"__INT16_TYPE__",
+        ScalarTypeId::U16 => &"__UINT16_TYPE__",
+        ScalarTypeId::I32 => &"__INT32_TYPE__",
+        ScalarTypeId::U32 => &"__UINT32_TYPE__",
+        ScalarTypeId::I64 => &"__INT64_TYPE__",
+        ScalarTypeId::U64 => &"__UINT64_TYPE__",
+        ScalarTypeId::I128 => &"__int128",
+        ScalarTypeId::U128 => &"unsigned __int128",
+        ScalarTypeId::F32 => &"float",
+        ScalarTypeId::F64 => &"double",
+        ScalarTypeId::Size => &"__SIZE_TYPE__",
+        ScalarTypeId::CChar => &"char",
+        ScalarTypeId::CInt => &"int",
     }
 }
 
@@ -802,11 +940,6 @@ fn checked_c_type_name(
     Ok(value.to_string())
 }
 
-/// Escape an explicit header path for one generated C include directive.
-fn escape_c_include(header: &str) -> String {
-    header.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 /// The probe's include directive for a binding's header.
 ///
 /// Oven resolves every header a package declares, and every public header of a Clove, to an absolute path, which is
@@ -814,16 +947,28 @@ fn escape_c_include(header: &str) -> String {
 /// path, never relative to the working directory, so an undeclared project file is neither read nor an unrecorded
 /// input of the unit.
 fn include_directive(binding: &CBindingDescriptor) -> Result<String, CAbiVerificationError> {
-    if std::path::Path::new(&binding.header).is_absolute() {
-        return Ok(format!("#include \"{}\"", escape_c_include(&binding.header)));
+    include_text(&binding.header, std::path::Path::new(&binding.header).is_absolute())
+        .map_err(|message| CAbiVerificationError::binding(binding, message))
+}
+
+/// The include directive of `header`, absolute or a system header. C does not unescape a header name, so an absolute
+/// header is written with `/` between its components, which every host's C compiler opens, and without its verbatim
+/// prefix; a name that holds a quote or a line break cannot be written and is refused, as is a system header that
+/// holds `>` or a line break.
+fn include_text(header: &str, absolute: bool) -> Result<String, String> {
+    if absolute {
+        if header.contains(['"', '\n', '\r']) {
+            return Err(format!(
+                "header path `{header}` holds a quote or a line break, which C cannot include"
+            ));
+        }
+        let spelled = incan_loaf_names::path_spelling::portable_spelling(header, std::path::MAIN_SEPARATOR);
+        return Ok(format!("#include \"{spelled}\""));
     }
-    if binding.header.contains(['>', '\n', '\r']) {
-        return Err(CAbiVerificationError::binding(
-            binding,
-            format!("header `{}` is not a header name", binding.header),
-        ));
+    if header.contains(['>', '\n', '\r']) {
+        return Err(format!("header `{header}` is not a header name"));
     }
-    Ok(format!("#include <{}>", binding.header))
+    Ok(format!("#include <{header}>"))
 }
 
 /// Convert source names into a private generated C identifier component.
@@ -838,4 +983,62 @@ fn c_identifier_component(value: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CAbiTarget, c_scalar_spellings, function_pointer_spellings, include_text};
+    use incan_lang::lang::c_abi::ScalarTypeId;
+
+    /// On Windows a 32-bit integer may be spelled `long`, as Win32's `LONG` and `DWORD` are; elsewhere it has one
+    /// spelling, and no other scalar gains one.
+    #[test]
+    fn a_windows_32_bit_integer_may_be_long() {
+        assert_eq!(c_scalar_spellings(ScalarTypeId::I32, true), ["__INT32_TYPE__", "long"]);
+        assert_eq!(
+            c_scalar_spellings(ScalarTypeId::U32, true),
+            ["__UINT32_TYPE__", "unsigned long"]
+        );
+        assert_eq!(c_scalar_spellings(ScalarTypeId::U32, false), ["__UINT32_TYPE__"]);
+        assert_eq!(c_scalar_spellings(ScalarTypeId::I64, true), ["__INT64_TYPE__"]);
+        assert_eq!(c_scalar_spellings(ScalarTypeId::CInt, true), ["int"]);
+        assert!(CAbiTarget::WindowsX86_64.is_windows());
+        assert_eq!(CAbiTarget::WindowsX86_64.triple(), "x86_64-pc-windows-msvc");
+    }
+
+    /// A symbol's probe names every signature its positions spell, and refuses a count past its bound.
+    #[test]
+    fn every_signature_a_symbol_spells_is_probed() {
+        let spelled = |list: &[&str]| list.iter().map(|spelling| (*spelling).to_string()).collect::<Vec<_>>();
+        let results = spelled(&["__INT32_TYPE__", "long"]);
+        let parameters = vec![spelled(&["char *"]), spelled(&["__UINT32_TYPE__", "unsigned long"])];
+        assert_eq!(
+            function_pointer_spellings(&results, &parameters),
+            Some(spelled(&[
+                "__INT32_TYPE__ (*)(char *, __UINT32_TYPE__)",
+                "__INT32_TYPE__ (*)(char *, unsigned long)",
+                "long (*)(char *, __UINT32_TYPE__)",
+                "long (*)(char *, unsigned long)",
+            ]))
+        );
+        assert_eq!(
+            function_pointer_spellings(&spelled(&["void"]), &[]),
+            Some(spelled(&["void (*)(void)"]))
+        );
+        let wide = vec![spelled(&["int", "long"]); 11];
+        assert_eq!(function_pointer_spellings(&spelled(&["void"]), &wide), None);
+    }
+
+    /// A header is included by a name C opens as written: never escaped, and refused when it cannot be written.
+    #[test]
+    fn a_header_is_included_by_a_name_c_reads_as_written() {
+        assert_eq!(
+            include_text("/usr/include/zlib.h", true),
+            Ok("#include \"/usr/include/zlib.h\"".to_string())
+        );
+        assert_eq!(include_text("zlib.h", false), Ok("#include <zlib.h>".to_string()));
+        assert!(include_text("/tmp/a\"b.h", true).is_err());
+        assert!(include_text("/tmp/a\nb.h", true).is_err());
+        assert!(include_text("a>b.h", false).is_err());
+    }
 }

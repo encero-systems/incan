@@ -102,15 +102,20 @@ pub fn read_source_for_diagnostics(file_path: &str) -> Result<String, CliDiagnos
     })
 }
 
-/// Locate the source of a published module under its declared source root.
+/// Locate the source of a published module under its declared source root, as the file system spells it.
 pub(crate) fn package_source_path(root: &Path, module_path: &[String]) -> Option<PathBuf> {
+    package_source_file(root, module_path).and_then(|path| physical_or_unresolved(&path).ok())
+}
+
+/// Locate the source of a published module under its declared source root, spelled as `root` is spelled, joined with
+/// the module's folders and the file the import order finds first.
+pub(crate) fn package_source_file(root: &Path, module_path: &[String]) -> Option<PathBuf> {
     let joined = module_path
         .iter()
         .fold(root.to_path_buf(), |path, segment| path.join(segment));
     source_module_candidates(&joined)
         .into_iter()
         .find(|candidate| candidate.is_file())
-        .and_then(|path| physical_or_unresolved(&path).ok())
 }
 
 /// Read a diagnostic excerpt's producer file from the workspace source root or selected standard installation.
@@ -194,7 +199,7 @@ pub fn read_captured_source(directory: &Path, logical: &str) -> CliResult<Option
     if let Some(source) = take_import_capture(directory, logical)? {
         return Ok(Some(source));
     }
-    let name = format!("{:x}.source", Sha256::digest(logical.as_bytes()));
+    let name = captured_source_name(logical, std::path::MAIN_SEPARATOR);
     let file = match fs::File::open(directory.join(name)) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -218,6 +223,14 @@ pub fn read_captured_source(directory: &Path, logical: &str) -> CliResult<Option
         )));
     }
     Ok(Some(source))
+}
+
+/// The snapshot file of one logical source path: the SHA-256 of the path spelled with `/` between components, so a
+/// path that resolution spelled with a mix of `\` and `/` on Windows finds the snapshot of the same file. The engine
+/// names each snapshot by the same spelling. Where the separator is `/` the path text is hashed as it is.
+fn captured_source_name(logical: &str, separator: char) -> String {
+    let spelled = incan_loaf_names::path_spelling::portable_spelling(logical, separator);
+    format!("{:x}.source", Sha256::digest(spelled.as_bytes()))
 }
 
 /// Read source once behind both legacy text errors and structured diagnostic reporting.
@@ -285,8 +298,39 @@ pub(crate) fn collect_incan_source_files_with_directories(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_incan_source_files, package_source_path, physical};
+    use super::{captured_source_name, collect_incan_source_files, package_source_file, package_source_path, physical};
     use std::{fs, io};
+
+    /// An editor document names a published module through its source root as the unit spells it, the form its
+    /// collected modules take, while a source read resolves the file through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_module_keeps_its_root_spelling_for_the_editor() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let package = scratch.path().join("package");
+        fs::create_dir(&package)?;
+        fs::write(package.join("helper.incn"), "")?;
+        let linked = scratch.path().join("linked");
+        std::os::unix::fs::symlink(&package, &linked)?;
+        let module = ["helper".to_owned()];
+        assert_eq!(package_source_file(&linked, &module), Some(linked.join("helper.incn")));
+        assert_eq!(
+            package_source_path(&linked, &module),
+            Some(physical(&package.join("helper.incn"))?)
+        );
+        Ok(())
+    }
+
+    /// Every spelling of one Windows source path names one snapshot, and a Unix path is hashed as it is.
+    #[test]
+    fn a_captured_source_is_named_by_one_spelling_of_its_path() {
+        let windows = captured_source_name("C:/x/src/a/b.incn", '\\');
+        for spelled in [r"C:\x\src\a\b.incn", r"C:/x/src\a\b.incn", r"\\?\C:\x\src\a\b.incn"] {
+            assert_eq!(captured_source_name(spelled, '\\'), windows, "{spelled}");
+        }
+        let unix = format!("{:x}.source", <sha2::Sha256 as sha2::Digest>::digest(b"/x/src\\b.incn"));
+        assert_eq!(captured_source_name(r"/x/src\b.incn", '/'), unix);
+    }
 
     /// Published lookup follows the import order, and the library walk admits sources of either suffix.
     #[test]

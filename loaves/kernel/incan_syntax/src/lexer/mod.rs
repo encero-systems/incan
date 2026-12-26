@@ -60,15 +60,28 @@ pub struct Lexer<'a> {
     tokens: Vec<Token>,
     errors: Vec<CompileError>,
     trivia: Option<Vec<Span>>,
+    /// Where the first line starts: after a UTF-8 byte-order mark at offset 0, else 0.
+    first_line: usize,
 }
 
+/// The UTF-8 byte-order mark some editors write at the start of a file. It is not part of the program.
+const BYTE_ORDER_MARK: char = '\u{FEFF}';
+
 impl<'a> Lexer<'a> {
-    /// Create a new lexer for the given source code.
+    /// Create a new lexer for the given source code. One byte-order mark at the start of `source` is skipped; spans
+    /// stay offsets into `source` as given.
     pub fn new(source: &'a str) -> Self {
+        let mut chars = source.char_indices().peekable();
+        let first_line = if source.starts_with(BYTE_ORDER_MARK) {
+            chars.next();
+            BYTE_ORDER_MARK.len_utf8()
+        } else {
+            0
+        };
         Self {
             source,
-            chars: source.char_indices().peekable(),
-            current_pos: 0,
+            chars,
+            current_pos: first_line,
             indent_stack: vec![0],
             pending_dedents: 0,
             at_line_start: true,
@@ -76,6 +89,7 @@ impl<'a> Lexer<'a> {
             tokens: Vec::new(),
             errors: Vec::new(),
             trivia: None,
+            first_line,
         }
     }
 
@@ -208,7 +222,9 @@ impl<'a> Lexer<'a> {
             '#' => {
                 self.scan_comment();
                 if self.trivia.is_some() {
-                    let line = self.source[..start].rfind('\n').map_or(0, |offset| offset + 1);
+                    let line = self.source[..start]
+                        .rfind('\n')
+                        .map_or(self.first_line, |offset| offset + 1);
                     let prefix = self.source[line..start].trim_end_matches([' ', '\t']);
                     let end = if prefix.is_empty() && self.peek() == Some('\n') {
                         self.current_pos + 1
@@ -224,7 +240,9 @@ impl<'a> Lexer<'a> {
                 // Implicit line continuation: skip newlines inside brackets
                 if self.bracket_depth > 0 {
                     if self.trivia.is_some() {
-                        let line = self.source[..start].rfind('\n').map_or(0, |offset| offset + 1);
+                        let line = self.source[..start]
+                            .rfind('\n')
+                            .map_or(self.first_line, |offset| offset + 1);
                         if self.source[line..start].trim_matches([' ', '\t', '\r']).is_empty() {
                             self.retain_trivia(line, self.current_pos);
                         }
@@ -600,6 +618,41 @@ mod tests {
             Ok(tokens) => Err(format!("expected lex error for {:?}, got tokens: {:?}", source, tokens)),
             Err(errs) => Ok(errs),
         }
+    }
+
+    /// A UTF-8 byte-order mark at the start of a file is not part of the program, and every span still counts from
+    /// the first byte of the file. A mark anywhere else stays an unexpected character.
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped_and_spans_keep_file_offsets() -> Result<(), String> {
+        let marked = lex_ok("\u{FEFF}answer = 1\n")?;
+        let plain = lex_ok("answer = 1\n")?;
+        let kinds = |tokens: &[Token]| tokens.iter().map(|token| token.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds(&marked), kinds(&plain));
+        assert_eq!(marked[0].span.start, 3);
+        assert_eq!(marked[0].span.end, 9);
+        assert!(lex_err("answer = 1\n\u{FEFF}other = 2\n").is_ok());
+        Ok(())
+    }
+
+    /// A triple-quoted string in a file with CRLF line breaks has the value it has in the same file with LF breaks,
+    /// a backslash before the break included; a CR not followed by LF is kept.
+    #[test]
+    fn a_triple_quoted_string_reads_crlf_breaks_as_lf() -> Result<(), String> {
+        let value = |source: &str| -> Result<String, String> {
+            lex_ok(source)?
+                .into_iter()
+                .find_map(|token| match token.kind {
+                    TokenKind::String(value) => Some(value),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("no string in {source:?}"))
+        };
+        let lf = "text = \"\"\"first\nsecond \\\nthird\"\"\"\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(value(&crlf)?, value(lf)?);
+        assert_eq!(value(lf)?, "first\nsecond \\\nthird");
+        assert_eq!(value("text = \"\"\"a\rb\"\"\"\n")?, "a\rb");
+        Ok(())
     }
 
     #[test]

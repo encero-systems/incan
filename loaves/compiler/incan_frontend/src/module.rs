@@ -81,9 +81,10 @@ pub enum SourceModuleImportResolution {
     /// could name. `spelling` is the module path as written (`..leaf`). Source-graph consumers refuse this at the
     /// import.
     OutsideSourceRoot { spelling: String },
-    /// The import names a source file whose path Windows cannot address without the verbatim prefix: a component
-    /// ends in a dot or a space, or is a reserved device name. `message` names the component and why. Source-graph
-    /// consumers refuse this at the import.
+    /// The import names a source file whose path Windows cannot address without the verbatim prefix (a component
+    /// ends in a dot or a space, or is a reserved device name), or names a file by a name that differs from the
+    /// file's own only in case. `message` names the component and why. Source-graph consumers refuse this at the
+    /// import.
     Unaddressable { message: String },
     /// Import is not a source-backed Incan module: a `rust::`, `pub::` or `python` import, or `import this`.
     External,

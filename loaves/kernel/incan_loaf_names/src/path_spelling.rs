@@ -1,5 +1,9 @@
-//! One spelling for a physical path and one for a published path, shared by the driver, the frontend and the code
-//! graph so that the same sources give the same records on every host.
+//! One spelling for a physical path, one for a published path and one for an authored path, shared by the driver, the
+//! frontend and the code graph so that the same sources give the same records and the same diagnostics on every host.
+//!
+//! An authored path is the path as the developer and the unit name it, not resolved through links or case, with the
+//! host's separator between its components, so that a root and the names joined to it never mix separators. A
+//! diagnostic names its file by it.
 //!
 //! A physical path is what the compiler compares and opens: the canonical path, without the verbatim prefix Windows
 //! adds to every canonical path. A published path is text that leaves the process or keys a record: it uses `/`
@@ -97,6 +101,25 @@ pub fn is_unaddressable(error: &io::Error) -> bool {
 /// Spell a path as it is published or used as a record key: `/` between components on every host.
 pub fn portable(path: &Path) -> String {
     portable_spelling(&path.to_string_lossy(), MAIN_SEPARATOR).into_owned()
+}
+
+/// Spell a path as the unit authors it: its own text, with the host's separator between its components.
+pub fn authored(path: PathBuf) -> PathBuf {
+    let respelled = match path.to_str().map(|text| authored_spelling(text, MAIN_SEPARATOR)) {
+        Some(Cow::Owned(spelled)) => Some(spelled),
+        _ => None,
+    };
+    respelled.map_or(path, PathBuf::from)
+}
+
+/// The separator step of [`authored`]: where `separator` is `\`, every `/` of a plain path becomes `\`, so that the
+/// names Windows joins to it with `\` match it; a verbatim path, where `/` is an ordinary character, is returned as it
+/// is. Where `separator` is not `\` the text is returned as it is.
+pub fn authored_spelling(text: &str, separator: char) -> Cow<'_, str> {
+    if separator != '\\' || text.starts_with(VERBATIM) || !text.contains('/') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace('/', "\\"))
 }
 
 /// The prefix step of [`physical`]. Where `separator` is `\`: a drive or network path loses its verbatim prefix,
@@ -261,8 +284,8 @@ fn is_reserved_device(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        UnaddressableName, check_addressable, is_unaddressable, physical, physical_or_unresolved, physical_spelling,
-        portable, portable_spelling, refuse_non_unicode,
+        UnaddressableName, authored_spelling, check_addressable, is_unaddressable, physical, physical_or_unresolved,
+        physical_spelling, portable, portable_spelling, refuse_non_unicode,
     };
     use std::path::{MAIN_SEPARATOR, Path};
 
@@ -292,6 +315,36 @@ mod tests {
             portable_spelling(r"\\?\C:\work\src\main.incn", '\\'),
             "C:/work/src/main.incn"
         );
+    }
+
+    /// An authored path takes the host's separator between its components and keeps every other byte; a verbatim
+    /// path, and every path on a `/` host, keeps its text.
+    #[test]
+    fn an_authored_path_has_the_host_separator_only() {
+        assert_eq!(
+            authored_spelling("C:/work/src/main.incn", '\\'),
+            r"C:\work\src\main.incn"
+        );
+        assert_eq!(
+            authored_spelling(r"C:\work/src\main.incn", '\\'),
+            r"C:\work\src\main.incn"
+        );
+        assert_eq!(
+            authored_spelling("//server/share/main.incn", '\\'),
+            r"\\server\share\main.incn"
+        );
+        assert_eq!(authored_spelling(r"\\?\C:\work/odd", '\\'), r"\\?\C:\work/odd");
+        assert_eq!(authored_spelling(r"src/a\b.incn", '/'), r"src/a\b.incn");
+    }
+
+    /// A unit root authored with `/` and a member that Windows joins to it with `\` give a path with one separator:
+    /// the root takes the host's separator when the unit is read, before anything is joined to it.
+    #[test]
+    fn a_root_and_the_members_joined_to_it_share_one_separator() {
+        let root = authored_spelling("C:/work/project/src", '\\');
+        let member = format!(r"{root}\{}", ["helpers", "text.incn"].join(r"\"));
+        assert_eq!(member, r"C:\work\project\src\helpers\text.incn");
+        assert!(!member.contains('/'));
     }
 
     /// A network path's verbatim prefix stands for its two leading separators.
