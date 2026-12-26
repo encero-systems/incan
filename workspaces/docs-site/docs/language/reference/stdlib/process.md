@@ -18,3 +18,13 @@ run(executable: Path, arguments: list[str] = []) -> Result[ProcessOutput, Union[
 | `code` | `Option[int]` | The exit code when the host reports one. |
 | `stdout` | `bytes` | The captured standard output. |
 | `stderr` | `bytes` | The captured standard error. |
+
+## Host differences
+
+### Interrupt while a program starts
+
+On Windows, Ctrl+C and Ctrl+Break do not reach a program that is still starting, which takes a few milliseconds; it then runs on until it ends by itself or its console is closed.
+
+### Program that is ended from outside
+
+A program that is ended from outside, as by Task Manager or `kill`, does not end the child it started with `run`, on any host. <!-- not run: Linux, macOS --> The child runs on until it ends by itself; on Windows it also ends when the console it shares is closed.
