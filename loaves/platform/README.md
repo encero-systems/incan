@@ -32,6 +32,10 @@ incan_platform = { path = "../../loaves/platform" }
 from pub::incan_platform.ipc import Connection, dial, listen
 ```
 
+## Children that end with their starter
+
+A started child, alone or in a process group, outlives a starter that is ended from outside. Where it must not, start it on Windows with `ProcessGroup::spawn` of the native facet and call `end_with_owner` on the group: every process of the group then ends when the group is dropped or its owner ends, however it ends, and whether or not an interrupt reached the child. Keep the group until the child has been waited for. Linux and macOS have no such group.
+
 ## Store substrate
 
 `incan_platform.store` owns the storage mechanism: canonical segment and manifest bytes, mapped reads, immutable payload files, snapshot and transaction state, claim and lease publication, collection primitives and repair. New unmanaged stores use `incan.segment-store/4`. Managed stores use `incan.segment-store/5`. A managed store pairs its typed Crumb manifest with a durable reference graph. Each view's history summary addresses an independent revision index. Exact reader registrations group by immutable backing so an unchanged view keeps the same physical reference across manifest generations. An unmanaged store without history writes `incan.segment-manifest/3`. The reader also opens legacy line-oriented managed manifests and positional release records.
