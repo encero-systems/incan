@@ -1,4 +1,4 @@
-# behavior: the runner provides `tmp_path`, a fresh directory, `tmp_workdir`, a fresh directory that is the working directory, and `env`, `std.testing`'s environment helper imported from 0.5.1's crate path, by parameter name, to tests and fixtures, as 0.5.1 does (#3149)
+# behavior: the runner provides `tmp_path`, a fresh directory, `tmp_workdir`, a fresh directory that is the working directory, and `env`, `std.testing`'s environment helper, by parameter name, to tests and fixtures, as 0.5.1 does (#3149)
 # expect-stdout-contains:
 #   test_builtin_fixtures.incn::test_tmp_path PASSED
 #   test_builtin_fixtures.incn::test_tmp_workdir PASSED
@@ -9,7 +9,7 @@
 
 from rust::std::env import current_dir
 from rust::std::path import PathBuf
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from std.testing import assert_eq, assert_is_some, fixture
 
 

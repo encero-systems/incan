@@ -1,7 +1,8 @@
 """
 Each home's own view of the physical bakery it uses (BE-01, `incan.store-view/1`).
 
-A home finds its bakery through `<home>/bakery.view`: the store's identity, its locator and the home's view key. The
+A home finds its bakery through the descriptor its store generation names, `<home>/bakery.view` for generation 4:
+the store's identity, its locator and the home's view key, so a home keeps one view per generation. The
 key is drawn once, when the home first binds the bakery, and the descriptor is configuration for finding the store,
 not a second database: copying or moving it never forks a view.
 """
@@ -13,7 +14,7 @@ from publication import publish_binary
 from store_selection_records import encode_binding
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import begin, commit, put, read_store_identity, snapshot as placed_snapshot
-from pub::incan_platform.store import store_identity
+from pub::incan_platform.store import FORMAT_GENERATION, store_identity, view_descriptor
 from pub::incan_worker_host.record_snapshot import StoreView, encode_store_binding, portable_store_view, select_store_view
 from store_path_conversion import claim, store_path
 from pub::incan_platform.error_text import store_result
@@ -39,7 +40,7 @@ pub def bind_home_view(home: Path, location: BakeryLocation) -> Result[Option[st
     if location.source == BAKERY_OVERRIDE:
         return Ok(None)
     store, identity = configured_store(location)?
-    return Ok(Some(home_view(home, store, identity)?))
+    return Ok(Some(home_view(home, store, identity, location.generation)?))
 
 
 pub def rebind_home_view(home: Path, location: BakeryLocation) -> Result[tuple[str, bool], str]:
@@ -56,13 +57,37 @@ pub def rebind_home_view(home: Path, location: BakeryLocation) -> Result[tuple[s
     if location.source == BAKERY_OVERRIDE:
         return Err(f"`{BAKERY_OVERRIDE}` selects a bakery for one invocation, which binds no home view")
     store, identity = configured_store(location)?
-    descriptor = home.joinpath("bakery.view")
+    descriptor = home.joinpath(view_descriptor(location.generation))
     # 2. The claim orders this command with a first build that binds the same home.
     _held = store_result(claim(store, f"{HOME_VIEW_RECORD}\t{home.0}"))?
     if let Binding.Kept(view) = descriptor_binding(descriptor, store, identity)?:
         return Ok((view, false))
     # 3. Only a descriptor that is absent or names another bakery reaches here.
     return Ok((new_view(descriptor, store, identity)?, true))
+
+
+pub def binding_note(home: Path, location: BakeryLocation) -> Result[Option[str], str]:
+    """
+    What `<home>/bakery.view` says when it names another place than the bakery the configuration selects, read without
+    binding or provisioning anything: a copy of this bakery, which the next build binds to the configured place, or
+    another bakery, which only `oven bakery rebind` replaces. A bakery that `INCAN_BAKERY` selects uses no view.
+    """
+    descriptor = home.joinpath(view_descriptor(location.generation))
+    if location.source == BAKERY_OVERRIDE or not descriptor.is_file():
+        return Ok(None)
+    bound = select_store_view(descriptor.0)?.binding
+    store = location.path.absolute().map_err((error) => f"cannot {error.message()}")?
+    identity = match read_store_identity(store_path(store)):
+        Ok(found) => found
+        Err(_) => ""
+    if bound.store_id == identity:
+        if bound.locator == store.0:
+            return Ok(None)
+        return Ok(Some(f"{descriptor.0} names this bakery at {bound.locator}; the next build binds it to {store.0}"))
+    return Ok(Some(
+        f"{descriptor.0} names another bakery, {bound.store_id} at {bound.locator}, not the one at {store.0}; "
+        + f"run `{REBIND_COMMAND}` to bind this home to it",
+    ))
 
 
 def configured_store(location: BakeryLocation) -> Result[tuple[Path, str], str]:
@@ -75,9 +100,9 @@ def configured_store(location: BakeryLocation) -> Result[tuple[Path, str], str]:
         Err(_) => return Ok((store, store_result(store_identity(root))?))
 
 
-pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
+pub def home_view(home: Path, store: Path, identity: str, generation: int = FORMAT_GENERATION) -> Result[str, str]:
     """
-    The home's own view of the physical bakery `store`, created when the home first binds it.
+    The home's own view of the physical bakery `store` of store `generation`, created when the home first binds it.
 
     1. A descriptor naming this store keeps its view, even after the store moved: copying or moving a descriptor
        never forks a view. A descriptor naming another store is refused with its recovery step, never silently
@@ -85,7 +110,7 @@ pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
     2. Otherwise, under the home's claim, a new view key is drawn and its root made durable; only then is the
        descriptor published.
     """
-    descriptor = home.joinpath("bakery.view")
+    descriptor = home.joinpath(view_descriptor(generation))
     # 1. An existing binding answers without a claim.
     if let Some(view) = bound_view(descriptor, store, identity)?:
         return Ok(view)

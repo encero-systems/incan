@@ -497,6 +497,9 @@ impl<'a> EntryWriter<'a> {
                 names.insert(0, format!("panic_text as {PREFIX}_panic_text"));
                 names.push(format!("rethrow_t as {PREFIX}_rethrow"));
             }
+            if !uses.directories.is_empty() {
+                names.push(format!("remove_at_exit as {PREFIX}_remove_at_exit"));
+            }
             imports.push(format!("from rust::incan_std_testing import {}", names.join(", ")));
         }
         if !uses.directories.is_empty() {
@@ -550,8 +553,11 @@ impl<'a> EntryWriter<'a> {
     }
 }
 
-/// A directory built-in fixture's helper: a fresh directory under the temporary directory, named for its process and
-/// use as 0.5.1 names it, and for `tmp_workdir` the process's working directory.
+/// A directory built-in fixture's helper: a fresh directory, named for its use, in the test process's own
+/// `incan-test-<pid>` directory under the temporary directory, and for `tmp_workdir` the process's working directory.
+/// The process's directory is removed when it exits, after a failed or panicking test too; when the runner ends the
+/// process at its time limit, or a signal ends it, the runner removes it (`testing.incn` in Oven). A test run leaves
+/// nothing in the temporary directory.
 fn directory_helper(builtin: Builtin, ty: &str, helper: &str) -> String {
     let (ok, err, _, _) = constructor_spellings();
     let (kind, enter) = match builtin {
@@ -564,7 +570,7 @@ fn directory_helper(builtin: Builtin, ty: &str, helper: &str) -> String {
         _ => ("tmp_path", String::new()),
     };
     format!(
-        "\n\ndef {helper}(label: str) -> {ty}:\n    path = {PREFIX}_temp_dir().join(f\"incan-test-{{{PREFIX}_process_id()}}-{{label}}\")\n    match {PREFIX}_create_dir_all(path.clone()):\n        {ok}(_) => pass\n        {err}(error) => {PREFIX}_fail(f\"failed to create {kind} fixture: {{error}}\")\n{enter}    return path\n"
+        "\n\ndef {helper}(label: str) -> {ty}:\n    process = {PREFIX}_temp_dir().join(f\"incan-test-{{{PREFIX}_process_id()}}\")\n    path = process.join(label)\n    match {PREFIX}_create_dir_all(path.clone()):\n        {ok}(_) => pass\n        {err}(error) => {PREFIX}_fail(f\"failed to create {kind} fixture: {{error}}\")\n    {PREFIX}_remove_at_exit(process)\n{enter}    return path\n"
     )
 }
 

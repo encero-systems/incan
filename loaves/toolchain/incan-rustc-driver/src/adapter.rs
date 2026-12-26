@@ -311,36 +311,37 @@ const OBJECT_PREFIX_ARGUMENT: &str = "-Clink-arg=-Wl,-oso_prefix,";
 
 /// Use a stable crate identity for a program or library whose every function has a record input: the content
 /// metadata a unit otherwise carries (`incan-unit-`, or a library's whole-plan `incan-library-plan-` digest that the
-/// archive-reuse receipt keeps) would make rustc start a new incremental crate directory on every edit. Only the
-/// holder of its private output uses the associated incremental session. A contender still compiles to its requested
-/// output. The session is named by the crates the unit links (`linked`) as well, see [`incremental_session`].
-/// `state` is the directory that keeps the unit's native state between builds. A compile that was given none, such as
-/// a contained one without a session of its own, takes the stable identity and keeps nothing.
+/// archive-reuse receipt keeps) would make rustc start a new incremental crate directory on every edit. A compile
+/// holds its private output and the associated incremental session for its whole run; one that finds them held waits
+/// for them, since compiling another way would give the same unit other bytes. The session is named by the crates the
+/// unit links (`linked`) as well, see [`incremental_session`]. `state` is the directory that keeps the unit's native
+/// state between builds. A compile that was given none takes the stable identity and keeps nothing. `timing` reports
+/// the wait for the private output as its own interval.
 fn native_incremental(
     args: &mut Vec<String>,
-    crate_name: &str,
-    toolchain: &str,
+    scope: &OutputScope<'_>,
     target: &str,
     state: Option<&Path>,
     linked: &[(String, PathBuf)],
+    timing: &mut crate::native_timing::Timing,
 ) -> Result<Option<PrivateOutput>, DriverError> {
     args.retain(|argument| !argument.starts_with("-Cmetadata=incan-"));
-    let compiler = native_objects_generation(toolchain)?;
-    let compiler = compiler.trim_start_matches("sha256:");
-    let mut private = match state {
-        Some(state) => PrivateOutput::acquire(state, crate_name, compiler)?,
-        None => None,
-    };
+    let named = scope.name()?;
+    timing.mark("native_arguments_prepared");
+    let mut private = state
+        .map(|state| PrivateOutput::acquire(state, &named, scope.crate_name))
+        .transpose()?;
+    timing.mark("native_output_wait");
     let metadata = incan_semantics_core::semantic_digest::semantic_digest(&vec![
-        crate_name.to_owned(),
-        toolchain.to_owned(),
+        scope.crate_name.to_owned(),
+        scope.toolchain.to_owned(),
         target.to_owned(),
     ])
     .map_err(|error| DriverError::Invocation(format!("cannot fingerprint crate identity: {error}")))?;
     args.push("-C".into());
     args.push(format!("metadata={}", metadata.trim_start_matches("sha256:")));
     if let Some((held, state)) = private.as_mut().zip(state) {
-        let incremental = held.incremental_session(state, crate_name, compiler, linked)?;
+        let incremental = held.incremental_session(state, &named, linked)?;
         args.push("-C".into());
         args.push(format!("incremental={}", incremental.display()));
         held.session = Some(incremental);
@@ -356,29 +357,53 @@ fn native_objects_generation(toolchain: &str) -> Result<String, DriverError> {
         .map_err(|error| DriverError::Invocation(format!("cannot fingerprint compiler identity: {error}")))
 }
 
-/// The directory beside a unit's plan report that keeps the native state of one crate and compiler between builds.
-pub(crate) fn native_state_directory(
-    report: &Path,
-    crate_name: &str,
-    toolchain: &str,
-) -> Result<Option<PathBuf>, DriverError> {
+/// The compiles that share one private native output and one incremental session: one crate, unit kind and requested
+/// output name under one compiler. Only compiles of one scope wait on each other, so a package's records library and
+/// each of its programs keep their own. The output's directory is no part of it: every build of a unit asks for its
+/// own staging path.
+pub(crate) struct OutputScope<'a> {
+    pub(crate) crate_name: &'a str,
+    pub(crate) kind: UnitKind,
+    /// The requested output, whose file name tells the programs of one package apart.
+    pub(crate) output: &'a Path,
+    pub(crate) toolchain: &'a str,
+}
+
+impl OutputScope<'_> {
+    /// The scope's name in its private output directory and in its sessions' names.
+    fn name(&self) -> Result<String, DriverError> {
+        let compiler = native_objects_generation(self.toolchain)?;
+        let executable = self
+            .output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| DriverError::Invocation(format!("output {} has no file name", self.output.display())))?;
+        Ok(format!(
+            "{}.{}.{executable}.{}",
+            self.crate_name,
+            self.kind.as_str(),
+            compiler.trim_start_matches("sha256:")
+        ))
+    }
+}
+
+/// The directory beside a unit's plan report that keeps the native state of one scope between builds.
+pub(crate) fn native_state_directory(report: &Path, scope: &OutputScope<'_>) -> Result<Option<PathBuf>, DriverError> {
     let Some(parent) = report.parent() else {
         return Ok(None);
     };
-    let compiler = native_objects_generation(toolchain)?;
-    let compiler = compiler.trim_start_matches("sha256:");
-    Ok(Some(private_output_directory(parent, crate_name, compiler)))
+    Ok(Some(private_output_directory(parent, &scope.name()?)))
 }
 
-/// Name a crate's private output directory beside its unit's incremental session.
-fn private_output_directory(parent: &Path, crate_name: &str, compiler: &str) -> PathBuf {
-    parent.join(format!(".{crate_name}.{compiler}.rustc-output"))
+/// Name a scope's private output directory beside its incremental sessions.
+fn private_output_directory(parent: &Path, scope: &str) -> PathBuf {
+    parent.join(format!(".{scope}.rustc-output"))
 }
 
-/// The private output of a program compiled with native incremental reuse, named by its crate and compiler alone.
-/// rustc's output filenames are an input of every codegen unit, so compiling to the build's own staging path would
-/// make every unit's code stale on every edit; the executable is published to the requested output afterwards. The
-/// lock keeps a concurrent compilation of the same crate on its own requested output.
+/// The private output of a unit compiled with native incremental reuse, named by its scope alone. rustc's output
+/// filenames are an input of every codegen unit, so compiling to the build's own staging path would make every unit's
+/// code stale on every edit; the executable is published to the requested output afterwards. The lock keeps one
+/// compile of the scope at a time; the next waits for it.
 struct PrivateOutput {
     path: PathBuf,
     _lock: std::fs::File,
@@ -386,27 +411,34 @@ struct PrivateOutput {
 }
 
 impl PrivateOutput {
-    /// Hold the private output beside the unit's incremental directory, or none while another compilation holds it.
-    fn acquire(parent: &Path, crate_name: &str, compiler: &str) -> Result<Option<Self>, DriverError> {
+    /// Hold the private output of `scope` beside its incremental sessions, waiting while another compile holds it.
+    /// What bounds the wait is the holder: a live one until its compile ends, a dead one until the system releases
+    /// the lock of its ended process. A wait says so on stderr, once, with the lock it waits on.
+    fn acquire(parent: &Path, scope: &str, crate_name: &str) -> Result<Self, DriverError> {
         let failed =
             |error: std::io::Error| DriverError::Invocation(format!("cannot hold private native output: {error}"));
-        let directory = private_output_directory(parent, crate_name, compiler);
+        let directory = private_output_directory(parent, scope);
         std::fs::create_dir_all(&directory).map_err(failed)?;
+        let path = directory.join(".lock");
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(directory.join(".lock"))
+            .open(&path)
             .map_err(failed)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Some(Self {
-                path: directory.join(crate_name),
-                _lock: lock,
-                session: None,
-            })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(failed(error)),
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!("waiting for native output {}", path.display());
+                lock.lock().map_err(failed)?;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
         }
+        Ok(Self {
+            path: directory.join(crate_name),
+            _lock: lock,
+            session: None,
+        })
     }
 
     /// Point rustc's output argument at the private output. A debug map leaves out the directory its objects were
@@ -519,7 +551,7 @@ fn compilation_arguments(
 ) -> Vec<String> {
     let overflow = if overflow_checks { "yes" } else { "no" };
     let optimization = optimization_level(overflow_checks);
-    let debuginfo = debuginfo(kind, overflow_checks);
+    let debuginfo = debuginfo(overflow_checks);
     let mut args = vec![
         "incan-rustc-driver".into(),
         "--sysroot".into(),
@@ -571,13 +603,9 @@ fn optimization_level(overflow_checks: bool) -> &'static str {
     if overflow_checks { "0" } else { "3" }
 }
 
-/// Keep source locations for debug tests, full debugger metadata for other debug units, and none for release.
-fn debuginfo(kind: UnitKind, overflow_checks: bool) -> &'static str {
-    match (kind, overflow_checks) {
-        (_, false) => "0",
-        (UnitKind::Test, true) => "line-tables-only",
-        (_, true) => "2",
-    }
+/// Keep line tables in every debug unit; Oven's profile table selects full debug information as an explicit flag.
+fn debuginfo(overflow_checks: bool) -> &'static str {
+    if overflow_checks { "line-tables-only" } else { "0" }
 }
 
 /// The unstable features a unit's description declares, each a Rust identifier the crate root enables.

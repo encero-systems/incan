@@ -1,7 +1,8 @@
 """Select the local checker receipts used by the two stages of one body publication."""
 
 from rust::std::rc import Rc
-from pub::incan_platform.store import Snapshot
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, get
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadReceipt, RecordKey, encode_record_key
 from compiler_graph_records import EditCutoff, evaluation_record_key, reusable_evaluation
@@ -27,11 +28,16 @@ model RetainedLocalReceipt:
 
 
 pub class PublicationLocalReceipts:
-    """Own the span stage's selected receipts until the same body publication finishes."""
+    """
+    Own the receipts selected for one body publication until it finishes: those of the retained owners, read once at
+    selection before the compile, and those the span stage reads, together with the declaration inputs the retained
+    owners' receipts name. Each is read from the selected graph once and used by every stage after.
+    """
 
     selection: Option[tuple[str, str, str, int, str, str]] = None
     receipts: Dict[str, RetainedLocalReceipt] = {}
     retained_bytes: int = 0
+    inputs: Dict[str, Option[bytes]] = {}
 
     @staticmethod
     pub def open(selected: Option[Snapshot], for_plan: bool) -> PublicationLocalReceipts:
@@ -42,8 +48,40 @@ pub class PublicationLocalReceipts:
                     return PublicationLocalReceipts(selection=Some(selection_identity(prior)))
         return PublicationLocalReceipts()
 
+    pub def hold_retained(
+        mut self, prior: Snapshot, key: RecordKey, cutoff: EditCutoff,
+    ) -> Result[Option[LocalReceipt], str]:
+        """
+        Select a retained owner's local receipt under the build's cutoff and keep it, whatever its size, for the stages
+        of the publication after the compile.
+        """
+        selected = match reusable_evaluation(prior, key, CHECKER_PROFILE, cutoff)?:
+            Some(value) => value
+            None => return Ok(None)
+        local = LocalReceipt(receipt=Rc.new(selected.receipt), root=selected.receipt_root)
+        encoded = encode_record_key(key)?
+        self.receipts[encoded] = RetainedLocalReceipt(receipt=local.clone(), revalidated=cutoff.revalidates(encoded))
+        self.retained_bytes += selected.receipt_bytes
+        return Ok(Some(local))
+
+    pub def hold_input(mut self, prior: Snapshot, encoded: str) -> Result[Option[bytes], str]:
+        """Read a declaration input a retained receipt names from the selected graph and keep it for the publication."""
+        value = store_result(get(prior, encoded))?
+        if self.matches(prior):
+            self.inputs[encoded] = value
+        return Ok(value)
+
+    pub def input(self, prior: Snapshot, encoded: str) -> Result[Option[bytes], str]:
+        """A declaration input a retained receipt names: the one selection read, or the selected graph's."""
+        if self.matches(prior):
+            if let Some(held) = self.inputs.get(encoded):
+                return Ok(held)
+        return store_result(get(prior, encoded))
+
     pub def for_spans(mut self, prior: Snapshot, key: RecordKey, cutoff: EditCutoff) -> Result[Option[Rc[ReadReceipt]], str]:
         """Select the local receipt under the publication's cutoff before gathering owner spans."""
+        if let Some(kept) = self.kept(prior, key, cutoff)?:
+            return Ok(Some(kept.receipt))
         selected = match reusable_evaluation(prior, key, CHECKER_PROFILE, cutoff)?:
             Some(value) => value
             None => return Ok(None)
@@ -65,13 +103,19 @@ pub class PublicationLocalReceipts:
         Use the same local authority when it suffices for this cutoff, preserving semantic demand order. The receipt's
         root lets the caller name each witness it reads back.
         """
+        if let Some(kept) = self.kept(prior, key, cutoff)?:
+            return Ok(Some(kept))
+        return select_receipt(prior, key, cutoff)
+
+    def kept(self, prior: Snapshot, key: RecordKey, cutoff: EditCutoff) -> Result[Option[LocalReceipt], str]:
+        """The receipt this publication already holds for `key`, when it serves this cutoff."""
         if self.matches(prior):
             encoded = encode_record_key(key)?
             if let Some(kept) = self.receipts.get(encoded):
                 if kept.revalidated or not cutoff.revalidates(encoded):
                     note_graph_demand("evaluation", prior, evaluation_record_key(CHECKER_PROFILE, encoded))
                     return Ok(Some(kept.receipt))
-        return select_receipt(prior, key, cutoff)
+        return Ok(None)
 
     def matches(self, prior: Borrowed[Snapshot]) -> bool:
         """A root, view or generation change requires selection under its own lease."""

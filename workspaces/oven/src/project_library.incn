@@ -12,6 +12,7 @@ from home import dependency_artifact_dir, standard_packages
 from intake import read_project
 from observation import entered, skipped_directory
 from publication import publish
+from rust_activation import ActivationPurpose
 from unit import UnitDescription, UnitLoaf, project_root_of
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
@@ -239,6 +240,16 @@ pub def is_test_module(name: str) -> bool:
     if not name.endswith(".incn"):
         return false
     return name.startswith("test_") or name.endswith("_test.incn") or name == "conftest.incn"
+
+
+pub def checked_purpose(source: Path) -> ActivationPurpose:
+    """
+    The purpose a check describes `source` for: a test module's environment, as `oven test` compiles it, so a check
+    grants the test-only dependencies the test command grants; any other source a program's or library's.
+    """
+    if is_test_module(source.name()):
+        return ActivationPurpose.Test
+    return ActivationPurpose.Normal
 
 
 pub def source_modules(

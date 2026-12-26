@@ -7,11 +7,7 @@ from request_environment import get_or
 
 pub def is_standard_manifest(manifest: str) -> bool:
     """Grant local standard intent only to a member of the selected physical standard-library tree."""
-    if let Ok(path) = Path(manifest).resolve():
-        member = path.parent()
-        mut parent = member.parent()
-        if parent.name() == "derive" and member.name() in ["incan_derive", "incan_web_macros"]:
-            parent = parent.parent()
+    if let Some(parent) = standard_tree(manifest):
         configured = get_or("INCAN_STDLIB", "")
         if configured != "":
             if let Ok(selected) = Path(configured).resolve():
@@ -21,3 +17,22 @@ pub def is_standard_manifest(manifest: str) -> bool:
             if let Ok(shipped) = toolchain.joinpath("stdlib").resolve():
                 return parent.0 == shipped.0
     return false
+
+
+pub def standard_tree_hint(manifest: str) -> str:
+    """Say what a standard Loaf outside the selected standard-library tree needs to be read from its own tree."""
+    mut tree = "the standard-library tree that holds it"
+    if let Some(parent) = standard_tree(manifest):
+        tree = parent.0
+    return f"to check, test or build a standard Loaf from a toolchain checkout, set INCAN_STDLIB to {tree}"
+
+
+def standard_tree(manifest: str) -> Option[Path]:
+    """The standard-library tree a manifest would be a member of: its Loaf's parent, past the `derive` folder."""
+    if let Ok(path) = Path(manifest).resolve():
+        member = path.parent()
+        mut parent = member.parent()
+        if parent.name() == "derive" and member.name() in ["incan_derive", "incan_web_macros"]:
+            parent = parent.parent()
+        return Some(parent)
+    return None

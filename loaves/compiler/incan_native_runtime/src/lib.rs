@@ -248,6 +248,11 @@ pub fn initialize_panic_hook() {
     panic_hook::initialize_panic_hook();
 }
 
+/// Initialize the same reporting before a collected test's body, through the test harness's output capture.
+pub fn initialize_test_panic_hook() {
+    panic_hook::initialize_test_panic_hook();
+}
+
 /// Preserve the tuple element debug spelling of an integer.
 pub fn debug_int(value: i64) -> String {
     format!("{value:?}")

@@ -77,6 +77,59 @@ pub def test_a_library_check_reports_what_its_build_refuses() -> Result[None, st
     return Ok(None)
 
 
+pub def test_a_test_module_checks_with_the_dependencies_its_tests_compile_with() -> Result[None, str]:
+    """
+    A check of a test module selects the environment the test command compiles it in, so a crate the project
+    declares under `[envs.test.dependencies]` is granted to it, as `oven test` grants it. A module that is not a test
+    is checked for production and still refused the test-only crate.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("pair")
+    support = scratch.path().joinpath("support")
+    for directory in [project.joinpath("tests"), project.joinpath("src"), support.joinpath("src")]:
+        io_result(directory.mkdir(true, true))?
+    write(
+        project.joinpath("loaf.toml"),
+        "[project]\nname = \"pair\"\nversion = \"0.1.0\"\n"
+            + "[envs.test.dependencies]\nsupport = { loaf = \"support\", path = \"../support\" }\n",
+    )?
+    write(
+        support.joinpath("loaf.toml"),
+        "[project]\nname = \"support\"\nversion = \"0.1.0\"\n[rust]\ntype = \"lib\"\n",
+    )?
+    write(support.joinpath("src/lib.rs"), "pub fn value() -> i64 { 7 }\n")?
+    imported = "from rust::support import value\n\n"
+    tested_source = imported + "def test_value() -> None:\n    assert value() == 7\n"
+    write(project.joinpath("tests/test_value.incn"), tested_source)?
+    write(project.joinpath("src/lib.incn"), imported + "pub def shown() -> int:\n    return value()\n")?
+    store = scratch.path().joinpath("store")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    tested = checked_output(binary, project, project.joinpath("tests/test_value.incn"), store)
+    production = checked_output(binary, project, project.joinpath("src/lib.incn"), store)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    test_output = tested?
+    test_report = lossy(test_output.stdout) + lossy(test_output.stderr)
+    assert test_output.status.success(), f"the check refused a test-only crate its test compiles with: {test_report}"
+    production_output = production?
+    production_report = lossy(production_output.stdout) + lossy(production_output.stderr)
+    assert not production_output.status.success(), f"a production module got a test crate: {production_report}"
+    assert "Rust crate `support` is not declared by this project" in production_report, production_report
+    return Ok(None)
+
+
+def checked_output(binary: str, project: Path, source: Path, store: Path) -> Result[Output, str]:
+    """Run `binary check` of one source of `project` against `store`."""
+    return Command
+        .new(binary)
+        .arg("check")
+        .arg(source.0)
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))
+
+
 def checked_census(greeting: str) -> str:
     """An accepted census source that calls into its sibling module, greeting with `greeting`."""
     return (

@@ -1,4 +1,4 @@
-//! Read the platform loader's address adjustment for the main executable.
+//! Read where the platform loader placed the main executable.
 
 /// Read the slide of the main executable even when the caller belongs to a shared library.
 #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
@@ -9,6 +9,83 @@ pub fn main_executable_slide() -> isize {
     }
     // SAFETY: dyld lists the main executable at image zero throughout the lifetime of the process.
     unsafe { _dyld_get_image_vmaddr_slide(0) }
+}
+
+/// The main executable's 64-bit Mach-O header followed by its load commands, as the kernel mapped them at exec;
+/// `None` when image zero is not a 64-bit little-endian Mach-O image.
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+pub fn main_executable_load_commands() -> Option<&'static [u8]> {
+    // SAFETY: libdyld declares `_dyld_get_image_header` as taking a `uint32_t` and returning a
+    // `const struct mach_header *`, which this signature matches.
+    unsafe extern "C" {
+        /// Read the address of the selected loaded image's Mach-O header.
+        fn _dyld_get_image_header(index: u32) -> *const u8;
+    }
+    // SAFETY: dyld lists the main executable at image zero throughout the lifetime of the process.
+    let header = unsafe { _dyld_get_image_header(0) };
+    if header.is_null() {
+        return None;
+    }
+    // SAFETY: the kernel maps the main executable's segments at exec, the first one beginning with its 64-bit Mach-O
+    // header, and they stay mapped for the life of the process; dyld only reports where.
+    let fixed = unsafe { std::slice::from_raw_parts(header, MACH_HEADER_BYTES) };
+    if macho_u32(fixed, 0)? != MH_MAGIC_64 {
+        return None;
+    }
+    let commands = usize::try_from(macho_u32(fixed, 20)?).ok()?;
+    // SAFETY: this relies on the loader's check at exec, which refuses an image whose `sizeofcmds` load commands do
+    // not lie, after the header, inside its mapped first segment.
+    Some(unsafe { std::slice::from_raw_parts(header, MACH_HEADER_BYTES.checked_add(commands)?) })
+}
+
+/// The whole mapped extent of one `LC_SEGMENT_64` command of the main executable, `vmsize` bytes from its slid address.
+/// The caller finds the command in [`main_executable_load_commands`] and hands it back. `None` when `command` is not
+/// one of those load commands, is not a 64-bit segment command, or its extent is empty or would wrap.
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+pub fn main_executable_mapped_segment(command: &[u8]) -> Option<&'static [u8]> {
+    const LC_SEGMENT_64: u32 = 0x19;
+    let image = main_executable_load_commands()?;
+    let start = image.as_ptr().addr().checked_add(MACH_HEADER_BYTES)?;
+    let end = image.as_ptr().addr().checked_add(image.len())?;
+    let at = command.as_ptr().addr();
+    if at < start || at.checked_add(command.len())? > end {
+        return None;
+    }
+    if macho_u32(command, 0)? != LC_SEGMENT_64 || command.len() < 72 {
+        return None;
+    }
+    let address = usize::try_from(macho_u64(command, 24)?).ok()?;
+    let mapped = usize::try_from(macho_u64(command, 32)?).ok()?;
+    let base = address.checked_add_signed(main_executable_slide())?;
+    if base == 0 || mapped == 0 {
+        return None;
+    }
+    base.checked_add(mapped)?;
+    // SAFETY: `command` is one of the main executable's own load commands. The kernel maps each of its segments at exec
+    // at its slid address with its whole `vmsize` (zero-filled past its file size) for the life of the process, and
+    // the slice covers exactly that extent.
+    Some(unsafe { std::slice::from_raw_parts(base as *const u8, mapped) })
+}
+
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+const MACH_HEADER_BYTES: usize = 32;
+
+/// Read one exact little-endian 32-bit field from bounded Mach-O bytes.
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+fn macho_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// Read one exact little-endian 64-bit field from bounded Mach-O bytes.
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+fn macho_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
+    ))
 }
 
 /// Read the load bias recorded by the ELF loader for the main executable.

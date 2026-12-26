@@ -2,7 +2,7 @@
 Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
-from rust::std::io import Error as IoError, Write, stderr, stdout
+from rust::std::io import Error as IoError, Write, pipe, stderr, stdout
 from rust::std::mem import drop
 from rust::std::ops import Deref
 from rust::std::os::unix::process import CommandExt
@@ -445,18 +445,24 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     Run native compilation from the handoff a retired worker wrote, in a fresh driver process that appends to this
     request's console sinks, and return the status it exits with; a process ended by a signal has status one. The
     handoff is removed even when that process could not start.
+
+    The driver's stdin is a pipe whose only writer this process holds until the driver ends. When this process ends
+    first, the driver sees the pipe close and exits instead of finishing a compile nobody can take, which would hold
+    the unit's native output from the request that resubmits it.
     """
     packet = Path(path)
     if let Some(code) = macro_handoff_status(toolchain, packet)?:
         return Ok(code)
     prepare_detached_native_handoff(packet)?
+    caller, watched = pipe().map_err((error) => f"cannot open the native handoff's caller pipe: {error}")?
     mut command = driver_command(toolchain)?
-    command.arg("--rustc-handoff").arg(path)
-    command.stdin(Stdio.null())
+    command.arg("--rustc-handoff").arg(path).arg("--watch-caller")
+    command.stdin(Stdio.from(caller))
     command.stdout(open_stream(f"{toolchain.console}.out")?)
     command.stderr(open_stream(f"{toolchain.console}.err")?)
     clock = begin()
     ended = wait_for_command(command, toolchain.driver)
+    drop(watched)
     record(Operation.DriverSpawn, path, clock)
     status = ended?
     if status.success():

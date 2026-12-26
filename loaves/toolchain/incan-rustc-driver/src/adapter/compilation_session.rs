@@ -11,10 +11,10 @@ use incan_driver::unit::{ToolchainAccess, UnitKind};
 use super::active_plan::NativeBodySource;
 use super::active_plan::checked_frames::CheckedNativeRoster;
 use super::{
-    COMPILATION, Callbacks, DriverError, FAILURE, MacroSelection, NATIVE_INCREMENTAL_QUALIFIED, PlanReader,
-    SYNTHETIC_SOURCE_NAME, append_native_linkage, compilation_arguments, declared_features, ensure_no_active_plan,
-    force_plan_failure_once, native_incremental, native_object_products, publish_loader_witness, run_plan_compiler,
-    validate_crate_name,
+    COMPILATION, Callbacks, DriverError, FAILURE, MacroSelection, NATIVE_INCREMENTAL_QUALIFIED, OutputScope,
+    PlanReader, SYNTHETIC_SOURCE_NAME, append_native_linkage, compilation_arguments, declared_features,
+    ensure_no_active_plan, force_plan_failure_once, native_incremental, native_object_products, publish_loader_witness,
+    run_plan_compiler, validate_crate_name,
 };
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
@@ -138,8 +138,9 @@ impl CompilationSession<'_> {
         validate_crate_name(self.crate_name)?;
         let kind = self.kind;
         let interface_report = self.plan_record_report;
-        // A library's report may only observe the compile; its products say that it is compiled with records.
-        let recorded = kind == UnitKind::Program || kind == UnitKind::Library && products.is_some();
+        // A report may only observe the compile; the products say that the unit is compiled with records, and only
+        // such a compile keeps native state. Whether a report was asked for never changes how a unit is compiled.
+        let recorded = kind != UnitKind::Test && products.is_some();
         self.compile_shared(
             Arc::clone(&roster.requirements),
             features,
@@ -211,23 +212,34 @@ impl CompilationSession<'_> {
         if self.kind == UnitKind::Library && self.reuse_library(&reader, &mut args[additional_options..])? {
             return Ok(None);
         }
+        // The compiles this one shares its private native output with.
+        let scope = OutputScope {
+            crate_name: self.crate_name,
+            kind: self.kind,
+            output: self.output,
+            toolchain: &self.identity.toolchain,
+        };
         let _capture = crate::spans::captured_source_scope(self.captured, crate::spans::CapturedSourceNames::Files)
             .map_err(DriverError::Invocation)?;
-        // A program, or a library compiled with records whose whole archive could not be reused, keeps one
-        // incremental session. A test unit never does.
+        // A program or a library compiled with records, a library only when its whole archive could not be reused,
+        // keeps one incremental session. A test unit never does. A unit compiled with records whose record inputs do
+        // not cover every function is refused: compiling it without its session would give it other bytes.
+        let keeps_session = NATIVE_INCREMENTAL_QUALIFIED && recorded && self.overflow_checks;
+        if keeps_session && self.plan_record_report.is_some() && !reader.has_record_inputs() {
+            return Err(DriverError::Invocation(format!(
+                "{} is compiled with records, but its record inputs do not name every function",
+                self.crate_name
+            )));
+        }
         let private = match self.plan_record_report {
-            Some(_)
-                if NATIVE_INCREMENTAL_QUALIFIED && recorded && self.overflow_checks && reader.has_record_inputs() =>
-            {
-                native_incremental(
-                    &mut args,
-                    self.crate_name,
-                    &self.identity.toolchain,
-                    &self.identity.target,
-                    placed.state,
-                    &all,
-                )?
-            }
+            Some(_) if keeps_session => native_incremental(
+                &mut args,
+                &scope,
+                &self.identity.target,
+                placed.state,
+                &all,
+                &mut timing,
+            )?,
             _ => None,
         };
         let stores_objects = self.shared_store.is_some()

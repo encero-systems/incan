@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Private argument through which the adapter supplies its already validated absolute native store.
 /// A governed link can use only the predecessor objects staged by Oven for this request.
 pub(crate) const ADMITTED_OBJECTS_ARGUMENT: &str = "--incan-admitted-objects=";
-/// The prefix stripped by Darwin ld to point debug maps at Oven's published object names.
-pub(crate) const DEBUG_MAP_PREFIX_ARGUMENT: &str = "--incan-debug-map-prefix=";
 /// The Linux development linker forwards to the selected compiler driver.
 pub(crate) const NATIVE_LINKER_ARGUMENT: &str = "--incan-native-linker=";
 pub(crate) const STORE_ARGUMENT: &str = "--incan-link-input-store=";
@@ -91,27 +89,23 @@ const LAUNCHER: &str = "/usr/bin/ld";
 pub(crate) fn run(arguments: &[String]) -> io::Result<i32> {
     let store = link_store(arguments)?;
     let admitted = selected_path(arguments, ADMITTED_OBJECTS_ARGUMENT)?;
-    let debug_prefix = selected_path(arguments, DEBUG_MAP_PREFIX_ARGUMENT)?;
     let mut completed = CompletedLink::open(arguments);
     let mut rewritten = stable_arguments(&store, admitted, arguments, completed.as_mut())?;
-    if let Some(prefix) = debug_prefix {
-        rewritten.push("-oso_prefix".into());
-        rewritten.push(prefix.display().to_string());
-    }
     let mut link = match selected_path(arguments, NATIVE_LINKER_ARGUMENT)? {
         Some(program) => Command::new(program),
         None => {
             let mut darwin = Command::new(linker(arguments, std::env::var_os("TOOLCHAINS").is_some()));
             // The development profile favors faster links over deduplication.
             darwin.arg("-no_deduplicate");
+            // The debug map names each input relative to the store, `link-inputs/sha256/...`, and with no
+            // timestamp: the same bytes in a Bakery at another path, or published at another time, link to the
+            // same executable. Readers of the map prepend the store they read it from.
+            rewritten.push("-oso_prefix".into());
+            rewritten.push(format!("{}/", store.display()));
+            darwin.env("ZERO_AR_DATE", "1");
             darwin
         }
     };
-    if debug_prefix.is_some() {
-        // The published bytes can already exist under the same digest with another filesystem timestamp.
-        // Darwin's OSO entries identify these objects by their content-named path alone.
-        link.env("ZERO_AR_DATE", "1");
-    }
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::run_linker", linker = %Path::new(link.get_program()).display())
             .entered();
@@ -141,7 +135,6 @@ fn stable_arguments(
         if argument.starts_with(STORE_ARGUMENT)
             || argument.starts_with(COMPLETED_ARGUMENT)
             || argument.starts_with(ADMITTED_OBJECTS_ARGUMENT)
-            || argument.starts_with(DEBUG_MAP_PREFIX_ARGUMENT)
             || argument.starts_with(NATIVE_LINKER_ARGUMENT)
         {
             continue;
@@ -572,10 +565,7 @@ impl<'a> LinkInput<'a> {
         {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "stable linker object changed while copying",
-        ))
+        Err(changed_while_copying())
     }
 }
 
@@ -599,16 +589,44 @@ fn published_content_error() -> io::Error {
     )
 }
 
-/// Copy into a new sibling, hand its bytes to the device, and make the completed store input immutable before
-/// publication.
+/// Place the verified input in a new sibling, hand it to the device, and make the completed store input immutable
+/// before publication.
 ///
-/// The copy is flushed with `fsync`, not with the full device flush `File::sync_all` asks of macOS (`F_FULLFSYNC`),
-/// which cost about 5 ms of every edit's link. The full flush is the seal's: the Bakery seals the linked unit with
-/// one full device flush before any view of it exists, and that flush covers every earlier write to the same device,
-/// this copy included. Until that seal nothing names this link's output, and a power loss in between can at worst
-/// leave a content name over wrong bytes, which [`stable_input`] replaces at its next use.
+/// Where the filesystem can clone, the placed file is a clone of the open source descriptor: its own file in the
+/// store, sharing the source's blocks until either changes, with no byte read or written. Elsewhere (another volume,
+/// a filesystem without clones) the bytes are copied. Either way it is the descriptor that was verified that is
+/// placed, never the name again.
+///
+/// The placed file is flushed with `fsync`, not with the full device flush `File::sync_all` asks of macOS
+/// (`F_FULLFSYNC`), which cost about 5 ms of every edit's link. The full flush is the seal's: the Bakery seals the
+/// linked unit with one full device flush before any view of it exists, and that flush covers every earlier write to
+/// the same device, this placement included. Until that seal nothing names this link's output, and a power loss in
+/// between can at worst leave a content name over wrong bytes, which [`stable_input`] replaces at its next use.
 fn copy_object(source: &mut LinkInput<'_>, target: &Path) -> io::Result<()> {
     source.require_current()?;
+    let cloned = clone_object(&source.file, target)?;
+    // The invocation trace keeps a span's fields as created, so the route is known before the span opens.
+    let route = if cloned.is_some() { "clone" } else { "copy" };
+    let _placement = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::place_link_input",
+        route, bytes = source.size)
+    .entered();
+    let output = match cloned {
+        Some(output) => {
+            #[cfg(test)]
+            tests::record_link_clone(source.size);
+            source.require_current()?;
+            if output.metadata()?.len() != source.size {
+                return Err(changed_while_copying());
+            }
+            output
+        }
+        None => copy_bytes(source, target)?,
+    };
+    seal_placed(&output, target)
+}
+
+/// Copy the verified input's bytes into the new file `target`, the route where the filesystem refuses a clone.
+fn copy_bytes(source: &mut LinkInput<'_>, target: &Path) -> io::Result<File> {
     source.file.rewind()?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(target)?;
     let copied = io::copy(&mut source.file, &mut output)?;
@@ -616,11 +634,13 @@ fn copy_object(source: &mut LinkInput<'_>, target: &Path) -> io::Result<()> {
     tests::record_link_copy(copied);
     source.require_current()?;
     if copied != source.size {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "stable linker object changed while copying",
-        ));
+        return Err(changed_while_copying());
     }
+    Ok(output)
+}
+
+/// Flush the placed file and make it read-only, whichever route placed it.
+fn seal_placed(output: &File, target: &Path) -> io::Result<()> {
     // SAFETY: `output` is open for the whole call, so its descriptor is valid.
     if unsafe { libc::fsync(output.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
@@ -628,6 +648,37 @@ fn copy_object(source: &mut LinkInput<'_>, target: &Path) -> io::Result<()> {
     let mut permissions = output.metadata()?.permissions();
     permissions.set_readonly(true);
     fs::set_permissions(target, permissions)
+}
+
+/// The refusal of an input whose bytes changed while they were placed.
+fn changed_while_copying() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "stable linker object changed while copying")
+}
+
+/// Clone the open `source` to the new name `target` and open the clone; `None` when the filesystem refuses a clone
+/// (another volume, or no clone support), so the caller copies the bytes instead.
+#[cfg(target_os = "macos")]
+fn clone_object(source: &File, target: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stable linker input path holds a NUL byte"))?;
+    // SAFETY: `source` stays open for the whole call, and `name` is a NUL-terminated path that outlives it.
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EXDEV | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    File::open(target).map(Some)
+}
+
+/// Other hosts copy the bytes; Linux would clone with `ioctl(FICLONE)` from the same descriptor where the
+/// filesystem supports it (Btrfs, XFS).
+#[cfg(not(target_os = "macos"))]
+fn clone_object(_: &File, _: &Path) -> io::Result<Option<File>> {
+    Ok(None)
 }
 
 /// A native input's digest, hashed once per file identity: device, inode, size, and modification and change times.
@@ -839,7 +890,10 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{LAUNCHER, linker, settle_test_inputs, settled_change, stable_input, verified_content_object};
+    use super::{
+        LAUNCHER, LinkInput, copy_bytes, linker, seal_placed, settle_test_inputs, settled_change, stable_input,
+        verified_content_object,
+    };
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs;
@@ -858,6 +912,7 @@ pub(super) mod tests {
         temporary_hash: u64,
         final_hash: u64,
         staged: u64,
+        cloned: u64,
     }
 
     impl LinkWork {
@@ -867,17 +922,32 @@ pub(super) mod tests {
             temporary_hash: 0,
             final_hash: 0,
             staged: 0,
+            cloned: 0,
         };
 
         /// Total bytes hashed regardless of where verification happens in the link.
         pub(crate) fn hashed(self) -> u64 {
             self.source_hash + self.temporary_hash + self.final_hash
         }
+
+        /// Total bytes placed in the store, by byte copy or by clone.
+        pub(crate) fn placed(self) -> u64 {
+            self.staged + self.cloned
+        }
     }
 
     thread_local! {
         static LINK_WORK: Cell<LinkWork> = const { Cell::new(LinkWork::ZERO) };
         static REPAIR_RENDEZVOUS: Cell<Option<RepairRendezvous>> = const { Cell::new(None) };
+    }
+
+    /// Record an input placed by clone, which reads and writes no byte.
+    pub(super) fn record_link_clone(bytes: u64) {
+        LINK_WORK.with(|work| {
+            let mut current = work.get();
+            current.cloned += bytes;
+            work.set(current);
+        });
     }
 
     /// Let both test callers observe the damaged target before either can claim its repair.
@@ -1033,8 +1103,8 @@ pub(super) mod tests {
         assert!(
             publication.hashed() + reuse.hashed() <= length * 2
                 && publication.read + reuse.read <= length * 3
-                && publication.staged + reuse.staged == length
-                && first_settled.staged == 0
+                && publication.placed() + reuse.placed() == length
+                && first_settled.placed() == 0
                 && first_settled.hashed() <= length * 2
                 && reuse == LinkWork::ZERO
                 && repaired_reuse == LinkWork::ZERO
@@ -1042,6 +1112,62 @@ pub(super) mod tests {
             "link work persisted across publication and reuse: {publication:?}, first settled use {first_settled:?}, {reuse:?}, repair reuse {repaired_reuse:?}, concurrent repair staging {repair_staged}"
         );
         Ok(())
+    }
+
+    /// On one volume a link input is placed by clone: no byte is copied, and the placed file is its own read-only file
+    /// with the source's bytes, which outlive the source while the source keeps its own permissions.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_input_on_the_same_volume_is_placed_by_clone() -> io::Result<()> {
+        let root = scratch("clone")?;
+        let store = root.join("store");
+        let object = root.join("unit.o");
+        let bytes = b"cloned object bytes";
+        fs::write(&object, bytes)?;
+        let source_mode = fs::metadata(&object)?.permissions();
+        let _ = take_link_work();
+        let placed = stable_input(&store, &object, "o")?;
+        let work = take_link_work();
+        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        assert_eq!(
+            (work.cloned, work.staged),
+            (length, 0),
+            "the input was not placed by clone: {work:?}"
+        );
+        assert_eq!(fs::read(&placed)?, bytes);
+        assert!(fs::metadata(&placed)?.permissions().readonly());
+        assert_eq!(fs::metadata(&object)?.permissions(), source_mode);
+        assert_ne!(fs::metadata(&placed)?.ino(), fs::metadata(&object)?.ino());
+        fs::remove_file(&object)?;
+        assert_eq!(fs::read(&placed)?, bytes);
+        fs::remove_dir_all(root)
+    }
+
+    /// Where the filesystem refuses a clone, the verified bytes are copied into a read-only file of their own.
+    #[test]
+    fn the_copy_route_places_the_same_bytes_in_a_read_only_file() -> io::Result<()> {
+        let root = scratch("copy-route")?;
+        let store = root.join("store");
+        let object = root.join("unit.o");
+        let target = root.join("placed.o");
+        let bytes = b"copied object bytes";
+        fs::write(&object, bytes)?;
+        fs::create_dir_all(&store)?;
+        let mut source = LinkInput::admit(&store, &object, None)?;
+        let _ = take_link_work();
+        let output = copy_bytes(&mut source, &target)?;
+        seal_placed(&output, &target)?;
+        let work = take_link_work();
+        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        assert_eq!(
+            (work.cloned, work.staged),
+            (0, length),
+            "the input was not placed by copy: {work:?}"
+        );
+        assert_eq!(fs::read(&target)?, bytes);
+        assert!(fs::metadata(&target)?.permissions().readonly());
+        assert_ne!(fs::metadata(&target)?.ino(), fs::metadata(&object)?.ino());
+        fs::remove_dir_all(root)
     }
 
     /// A change settles only once the file clock has left its tick; a whole-second time once its second has passed.
@@ -1120,6 +1246,6 @@ pub(super) mod tests {
         assert_ne!(fs::metadata(target)?.ino(), stale.ino());
         assert_eq!(fs::read(target)?, bytes);
         assert!(verified_content_object(store, store, target));
-        Ok(first_work.staged + second_work.staged)
+        Ok(first_work.placed() + second_work.placed())
     }
 }

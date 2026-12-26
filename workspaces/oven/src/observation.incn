@@ -78,26 +78,13 @@ const FILE_DIGEST_PART: int = 2
 const FILE_CODE_PART: int = 3
 
 
-pub def same_frozen_observation(recorded: str, current: str) -> bool:
-    """Compare the fields shared by installed observations whose content identity has been authenticated."""
-    if recorded == "" or current == "":
-        return false
-    if recorded == current:
-        return true
-    return adds_volume(recorded, current) or adds_volume(current, recorded)
-
-
-def adds_volume(legacy: str, volume_stamp: str) -> bool:
-    """The Darwin volume form prepends one field to the six fields in the earlier filesystem form."""
-    if not (volume_stamp.startswith("darwin/") or volume_stamp.startswith("snapshot/")):
-        return false
-    parts = volume_stamp.split(":")
-    return len(parts) == 7 and parts[1:] == legacy.split(":")
-
-
 pub def matches_recorded_digest(path: Path, recorded: str, current: str, digest: str) -> Result[bool, str]:
-    """Require the recorded bytes when a loose receipt lacks the fresh observation's volume field."""
-    if not same_frozen_observation(recorded, current):
+    """
+    Whether a file still holds the bytes its receipt recorded. The recorded stamp proves it without a read. Any other
+    stamp, on every host and in either form, falls back to the recorded digest: an earlier receipt without the Darwin
+    volume field, and a status change time that `chown -R`, a restore or a copy moved. Other bytes refuse.
+    """
+    if recorded == "" or current == "":
         return Ok(false)
     if recorded == current:
         return Ok(true)

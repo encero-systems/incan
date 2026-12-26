@@ -5,7 +5,10 @@ from std.environ import get_or
 from std.io import BytesIO
 from std.testing import fail
 from codegen import (
+    DEBUG_INFO_SETTING,
     compiled_arguments,
+    debug_info_level,
+    native_arguments,
     native_executable_arguments,
     rust_executable_arguments,
     rust_incremental_arguments,
@@ -17,6 +20,8 @@ from graph_dependencies import prepare_graph
 from graph_rust import inspect_rust
 from intake import ManifestReader
 from features import FeatureRequest
+from request_environment import EnvironmentEntry, begin_environment, end_environment
+from lowering_record_fixtures import stop_example_engine
 from rust_testing import build_rust_tests
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
@@ -28,6 +33,8 @@ from rust_target import decoded
 from scratch import scratch_directory
 from testing import run_rust_harness, test_sources
 from toolchain import Toolchain, load_toolchain, rust_compiler
+from unit import UnitDescription
+from unit_freshness import description_digest
 from unit_rust import compile_incan_library
 from rust::std::env::consts import OS
 from rust::std::process import Command
@@ -106,11 +113,14 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     4. Compile procedural macro unit and integration harnesses in their producer's host domain.
     5. Require optimized qualification and iteration to preserve the same edit/revert behavior.
     6. Reuse and execute the test harnesses repeatedly from another checkout.
+    7. Plan line tables for every debug unit unless the caller asks for full debug information, in the unit identity.
     """
+    verify_debug_information_policy()?
     verify_scheduler_policy()?
     temporary = scratch_directory()?
     root = temporary.path()
     verify_incremental_policy(root)?
+    verify_debug_information_selection(root.joinpath("debug-information"))?
     verify_macho_uuid_normalization()?
     project = root.joinpath("project")
     helper = root.joinpath("helper")
@@ -215,6 +225,107 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     verify_native_graph_publication(helper, toolchain)?
     verify_mixed_provider(optimized, root.joinpath("mixed-consumer"))?
     return Ok(None)
+
+
+def verify_debug_information_policy() -> Result[None, str]:
+    """A debug unit keeps a backtrace's lines by default; full debug information is a separate unit identity."""
+    lines = "-Cdebuginfo=line-tables-only"
+    assert lines in native_arguments("debug")
+    assert lines in native_executable_arguments("debug")
+    planned = compiled_arguments("debug", "sha256:fixture", "/checkout/project", true)?
+    assert lines in planned
+    for argument in native_executable_arguments("release"):
+        assert not argument.startswith("-Cdebuginfo=")
+    assert debug_info_level("") == "line-tables-only"
+    assert debug_info_level("lines") == "line-tables-only"
+    assert debug_info_level("unknown") == "line-tables-only"
+    assert debug_info_level("full") == "2"
+    for kind in ["library", "program", "test"]:
+        unit = UnitDescription(
+            source="/checkout/project/src/main.incn",
+            project_root="/checkout/project",
+            source_root="/checkout/project/src",
+            package="app",
+            version="0.1.0",
+            profile="debug",
+            kind=kind,
+            declared_features=[],
+            active_features=[],
+            loaves=[],
+            rust_crates=[],
+            contract_models=[],
+            c_headers=[],
+        )
+        default = description_digest(unit)?
+        begin_environment(Some([EnvironmentEntry(name=DEBUG_INFO_SETTING.encode(), value="full".encode())]))
+        full = description_digest(unit)
+        full_flags = native_arguments("debug")
+        end_environment()
+        assert "-Cdebuginfo=2" in full_flags
+        assert full? != default, f"a {kind} unit with full debug information must have its own identity"
+    return Ok(None)
+
+
+def verify_debug_information_selection(root: Path) -> Result[None, str]:
+    """
+    Build one program with the default, with full debug information, then with the default again; the same for a
+    standalone script without a manifest. The second build selects its own executable; the third is the first served
+    again, without a compile.
+    """
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    project = root.joinpath("project")
+    make_directory(project.joinpath("src"))?
+    mut manifest = "[project]\nname = \"debug_selection\"\nversion = \"0.1.0\"\n"
+    manifest += "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(project.joinpath("loaf.toml"), manifest)?
+    write(project.joinpath("src/main.incn"), "def main() -> None:\n    println(\"lines\")\n")?
+    script = root.joinpath("script")
+    make_directory(script)?
+    write(script.joinpath("selection.incn"), "def main() -> None:\n    println(\"lines\")\n")?
+    store = root.joinpath("bakery")
+    selections = debug_selection_builds(project, script, store, binary)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    for selected in selections?:
+        assert selected[1] != selected[0], "a full debug build must not be served the default build's executable"
+        assert selected[2] == selected[0], "the default build must be selected again after a full debug build"
+    return Ok(None)
+
+
+def debug_selection_builds(project: Path, script: Path, store: Path, binary: str) -> Result[list[list[str]], str]:
+    """The project's selected executables, then the standalone script's, for the default, full and the default."""
+    projected = debug_information_builds(project, store, binary, ["build", "--profile", "debug"], "debug_selection")?
+    standalone_build = ["build", "selection.incn", "--profile", "debug"]
+    standalone = debug_information_builds(script, store, binary, standalone_build, "selection")?
+    return Ok([projected, standalone])
+
+
+def debug_information_builds(
+    root: Path, store: Path, binary: str, arguments: list[str], name: str,
+) -> Result[list[str], str]:
+    """Each build's selected executable in `root`; the last build must be answered without a compile."""
+    mut selected: list[str] = []
+    for index, setting in enumerate(["", "full", ""]):
+        trace = root.joinpath(f"trace-{index}")
+        make_directory(trace)?
+        mut command = Command.new(binary)
+        command.args(arguments).current_dir(root.0)
+        command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+        if setting == "":
+            command.env_remove("INCAN_DEBUG_INFO")
+        else:
+            command.env("INCAN_DEBUG_INFO", setting)
+        built = command.output().map_err((error) => str(error))?
+        if not built.status.success():
+            return Err(f"debug information build {index} in {root.0} failed with {built.status.code()}")
+        executable = io_result(root.joinpath(f"target/incan/debug/bin/{name}").resolve())?
+        selected.append(executable.0)
+    mut warm = false
+    for record in io_result(root.joinpath("trace-2").iterdir())?:
+        if "engine local:" in read(record)?:
+            warm = true
+    assert warm, f"the default build in {root.0} after a full debug build compiled instead of selecting its executable"
+    return Ok(selected)
 
 
 def verify_scheduler_policy() -> Result[None, str]:

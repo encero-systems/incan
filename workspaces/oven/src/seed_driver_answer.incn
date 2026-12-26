@@ -1,0 +1,94 @@
+"""
+A seed's authenticated driver capabilities, answered by the seed's own toolchain.
+
+A store is read only by code of its own generation. When a release seed's catalog is of another store generation than
+the toolchain that needs its driver's capabilities, that toolchain asks the seed's own Oven, which authenticates the
+selected driver against its own admitted installation and answers in plain `name=value` lines.
+"""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from installation_capability import DriverProfiles
+from toolchain_types import InstalledCompiler
+
+# The internal command a toolchain answers for a newer one that inherits its driver.
+pub const SEED_DRIVER_COMMAND: str = "--internal-seed-driver-profiles"
+
+
+pub def profile_lines(profiles: DriverProfiles) -> str:
+    """The answer's lines, one capability each."""
+    return "\n".join([
+        f"plan_selection={flag_text(profiles.plan_selection)}",
+        f"library_local={flag_text(profiles.library_local)}",
+        f"provider_body_count={flag_text(profiles.provider_body_count)}",
+        f"paged_plan_selection={flag_text(profiles.paged_plan_selection)}",
+        f"native_library_reuse={flag_text(profiles.native_library_reuse)}",
+        f"checker_profile={profiles.checker_profile}",
+    ])
+
+
+def flag_text(flag: bool) -> str:
+    """A capability flag as the answer spells it."""
+    if flag:
+        return "true"
+    return "false"
+
+
+pub def read_profile_lines(text: str) -> Result[DriverProfiles, str]:
+    """Read an answer that names every capability exactly once."""
+    mut profiles = DriverProfiles()
+    mut seen: list[str] = []
+    for line in text.strip().split("\n"):
+        fields = line.split("=")
+        if len(fields) < 2:
+            return Err(f"the seed's driver answer has a line without a value: `{line}`")
+        name = fields[0]
+        value = "=".join(fields[1:])
+        if name in seen:
+            return Err(f"the seed's driver answer names `{name}` twice")
+        seen.append(name)
+        if name == "checker_profile":
+            profiles.checker_profile = value
+            continue
+        if value != "true" and value != "false":
+            return Err(f"the seed's driver answer gives `{name}` the value `{value}`, not true or false")
+        flag = value == "true"
+        if name == "plan_selection":
+            profiles.plan_selection = flag
+        elif name == "library_local":
+            profiles.library_local = flag
+        elif name == "provider_body_count":
+            profiles.provider_body_count = flag
+        elif name == "paged_plan_selection":
+            profiles.paged_plan_selection = flag
+        elif name == "native_library_reuse":
+            profiles.native_library_reuse = flag
+        else:
+            return Err(f"the seed's driver answer names the unknown capability `{name}`")
+    if len(seen) != 6:
+        return Err(f"the seed's driver answer names {len(seen)} of its 6 capabilities")
+    return Ok(profiles)
+
+
+pub def ask_seed_toolchain(seed: Path, directory: Path, compiler: InstalledCompiler) -> Result[DriverProfiles, str]:
+    """
+    Ask the Oven of the seed's installation `directory`, in its own home `seed`, for the capabilities of the driver
+    `compiler` selected. The seed refuses a driver other than the one it admitted.
+    """
+    executable = directory.joinpath("bin/incan")
+    found = match len(compiler.compiler_facts) > 0:
+        true => compiler.compiler_facts[0]
+        false => "(missing)"
+    mut command = Command.new(executable.0)
+    command.args([SEED_DRIVER_COMMAND, compiler.driver, found]).env("INCAN_HOME", seed.0)
+    for name in ["INCAN_BAKERY", "INCAN_STDLIB", "SELFBUILD_SEED_DRIVER_HOME"]:
+        command.env_remove(name)
+    output = command.output().map_err((error) => f"cannot run the seed's toolchain {executable.0}: {error}")?
+    if not output.status.success():
+        detail = RustString.from_utf8_lossy(output.stderr).into_owned().strip()
+        return Err(
+            f"the seed's toolchain {executable.0} did not report its admitted driver: {detail}. Its store is of "
+            + f"another generation, so only a seed that answers `{SEED_DRIVER_COMMAND}` can authenticate it",
+        )
+    return read_profile_lines(RustString.from_utf8_lossy(output.stdout).into_owned())

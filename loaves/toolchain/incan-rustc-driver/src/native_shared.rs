@@ -353,7 +353,7 @@ fn recipe(
     ]
     .map(|name| (name, std::env::var_os(name)));
     let description = format!(
-        "incan.native-shared/4\n{root}\n{}\n{}\n{}\n{}\n{environment:?}\n{content:?}\n{tools:?}\n{system:?}\n{system_content:?}",
+        "incan.native-shared/5\n{root}\n{}\n{}\n{}\n{}\n{environment:?}\n{content:?}\n{tools:?}\n{system:?}\n{system_content:?}",
         identity.sysroot.display(),
         identity.toolchain,
         identity.target,
@@ -485,9 +485,23 @@ fn build(
     staging: &Path,
     shared: &[(String, PathBuf)],
 ) -> Result<Library, DriverError> {
-    // ---- Source-free shared-library invocation ----
-    let (name, filename) = carrier_name(&recipe, identity);
+    let (_, filename) = carrier_name(&recipe, identity);
     let output = staging.join(&filename);
+    let args = carrier_arguments(&recipe, identity, store, &output, shared)?;
+    let inputs = compile_carrier(args, root, recipe.inputs, externs, directories, shared)?;
+    Ok(Library { path: output, inputs })
+}
+
+/// The compiler invocation of a source-free carrier of `recipe` written to `output`, before its externs.
+fn carrier_arguments(
+    recipe: &Recipe,
+    identity: &DriverIdentity,
+    store: &Path,
+    output: &Path,
+    shared: &[(String, PathBuf)],
+) -> Result<Vec<String>, DriverError> {
+    // ---- Source-free shared-library invocation ----
+    let (name, filename) = carrier_name(recipe, identity);
     let darwin = identity.target.ends_with("-apple-darwin");
     let mut args = vec![
         "incan-rustc-driver".into(),
@@ -504,6 +518,11 @@ fn build(
         output.display().to_string(),
         "incan-shared-native".into(),
     ];
+    // The compiler hashes its working directory into the crate's hash, which the carrier's metadata carries. The
+    // carrier has no source there, so it is named the same from whichever directory provisions it; otherwise one
+    // recipe would give other bytes for each requester's directory, and so would every executable that links it.
+    let directory = std::env::current_dir().map_err(io_error)?;
+    args.push(format!("--remap-path-prefix={}=.", directory.display()));
     if darwin {
         let linker = crate::adapter::development_linker().map_err(io_error)?;
         args.push(format!("-Clinker={}", linker.display()));
@@ -516,12 +535,26 @@ fn build(
             crate::adapter::stable_link::STORE_ARGUMENT,
             store.display()
         ));
+        // A carrier keeps no debug map. Its own crate has no debug information, and the map of its sysroot archives
+        // would name the store of whichever process provisioned it first, so its bytes would follow that process
+        // instead of its recipe. The symbol table stays.
+        args.push("-Clink-arg=-S".into());
     } else if let Some(linker) = &recipe.linker {
         args.push(format!("-Clinker={}", linker.display()));
     }
-
     args.extend(crate::adapter::absolute_rpaths(shared, identity, darwin));
+    Ok(args)
+}
 
+/// Compile a carrier that reexports `root` and loads the preceding `shared` carriers; the native inputs it followed.
+fn compile_carrier(
+    mut args: Vec<String>,
+    root: &str,
+    inputs: Inputs,
+    externs: &[(String, PathBuf)],
+    directories: &[PathBuf],
+    shared: &[(String, PathBuf)],
+) -> Result<Inputs, DriverError> {
     // ---- Existing implementations and preceding shared carriers ----
     let all = externs.iter().chain(shared).cloned().collect::<Vec<_>>();
     for (name, path) in &all {
@@ -531,7 +564,7 @@ fn build(
         root: root.into(),
         shared: shared.iter().map(|(name, _)| name.clone()).collect(),
         search: crate::native_search::dependencies(&all, directories),
-        inputs: recipe.inputs,
+        inputs,
     };
 
     // ---- Native compilation and input stability ----
@@ -540,10 +573,7 @@ fn build(
     if !unchanged(&callbacks.inputs) {
         return Err(refusal("native inputs changed while building a shared library"));
     }
-    Ok(Library {
-        path: output,
-        inputs: callbacks.inputs,
-    })
+    Ok(callbacks.inputs)
 }
 
 /// Derive rustc's crate and file names from the exact selected recipe.
@@ -663,6 +693,10 @@ fn native_input_digest(path: &Path) -> std::io::Result<String> {
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::native_input_digest", input = %path.display()).entered();
     crate::adapter::stable_link::file_digest(path)
 }
+
+#[cfg(test)]
+#[path = "native_shared_carrier_tests.rs"]
+mod carrier_tests;
 
 #[cfg(test)]
 mod relocation_tests {

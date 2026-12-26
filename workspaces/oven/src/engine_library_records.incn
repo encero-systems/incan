@@ -10,6 +10,7 @@ from engine_program_staging import RecordProgramRequest
 from home import dependency_artifact_dir
 from incan_units import Made
 from provider_body_work import ProviderBodyCount, ProviderBodyWork
+from retained_receipt_selection import RetainedCheck
 from unit import UnitDescription
 from unit_compiler import crate_name
 from unit_freshness import Key
@@ -51,13 +52,13 @@ pub def library_archive(unit: Borrowed[UnitDescription]) -> Path:
 pub def recorded_library(
     request: Borrowed[RecordProgramRequest], archive: Path, key: Key, pages: list[SelectedBodyPage],
     ranked: Option[RankedBuildInputs], records: Path, plan_report: Path, recompile: bool, plan_reads: PlanReads,
-    documents: SignatureDocSelection,
+    documents: SignatureDocSelection, retained_check: RetainedCheck = RetainedCheck(),
 ) -> Result[Made, str]:
     """Obtain the request's library through the records route, reported as the engine reports an executable."""
     selected = LibraryRecords(pages=pages, products=records, report=plan_report)
     obtained = obtain_recorded_library(
         request.store, request.unit, request.toolchain, archive, key, selected, ranked, plan_reads, recompile,
-        documents,
+        documents, retained_check,
     )?
     completion = obtained.completion
     evaluations = match obtained.baked or completion.code != 0:
@@ -68,7 +69,7 @@ pub def recorded_library(
         false => 0
     return Ok(Made(
         code=completion.code, rejection=completion.rejection, launch=archive, evaluations=evaluations,
-        native_bakes=bakes, ranked_methods=obtained.ranked_methods,
+        native_bakes=bakes, sealed_meanwhile=obtained.sealed_meanwhile, ranked_methods=obtained.ranked_methods,
         ranked_rust_witnesses=obtained.ranked_rust_witnesses,
         plan_module_selection_digest=completion.plan_module_selection_digest, fact=completion.library_fact,
         transaction=completion.library_transaction, claim=obtained.claim,

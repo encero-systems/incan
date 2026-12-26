@@ -1,0 +1,73 @@
+"""A toolchain uses the home it is installed in unless `INCAN_HOME` names another."""
+
+from rust::std::process import Command
+from std.fs import Path
+from closure_fixture import installed_oven
+from files import make_directory, write
+from home_paths import installed_home
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+const GENERATION: str = ".generation-abc123"
+
+
+pub def test_an_executable_in_a_home_names_that_home_and_a_lookalike_folder_names_none() -> Result[None, str]:
+    """
+    An executable reached through a home's selector, or at its generation's own path, names that home, and so does the
+    same layout copied elsewhere. A folder with the same files but no selector link, or a selector into a folder that
+    is not a reserved generation, is not a home.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = installed_layout(root.joinpath("home"), GENERATION)?
+    assert installed_home(home.joinpath("bin/incan"))? == Some(home), "the selector did not name its home"
+    member = home.joinpath(f"toolchains/{GENERATION}/bin/incan")
+    assert installed_home(member)? == Some(home), "the generation's own executable did not name its home"
+    copy = installed_layout(root.joinpath("copy"), GENERATION)?
+    assert installed_home(copy.joinpath("bin/incan"))? == Some(copy), "a copied home named another home"
+    bare = root.joinpath("bare")
+    make_directory(bare.joinpath(f"toolchains/{GENERATION}/bin"))?
+    write(bare.joinpath(f"toolchains/{GENERATION}/bin/incan"), "binary")?
+    assert installed_home(bare.joinpath(f"toolchains/{GENERATION}/bin/incan"))? is None, "a folder without a selector"
+    unreserved = installed_layout(root.joinpath("unreserved"), "generation-abc123")?
+    assert installed_home(unreserved.joinpath("bin/incan"))? is None, "a selector into an unreserved folder"
+    assert installed_home(root.joinpath("missing/bin/incan"))? is None, "a missing executable named a home"
+    return Ok(None)
+
+
+pub def test_a_copied_home_run_with_no_environment_writes_nothing_outside_itself() -> Result[None, str]:
+    """
+    A copy of the installed generation in a home of its own, run with neither `INCAN_HOME` nor `INCAN_BAKERY` set,
+    builds its Bakery inside the copy and leaves the user's folder as it was.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    installed = io_result(installed_oven()?.resolve())?
+    generation = installed.parent().parent()
+    copy = root.joinpath("copied-home")
+    make_directory(copy.joinpath("toolchains"))?
+    make_directory(copy.joinpath("bin"))?
+    cloned = Command.new("/bin/cp").args(["-c", "-R", "-p", generation.0, copy.joinpath("toolchains").0]).status()
+    assert io_result(cloned)?.success(), "the generation could not be copied"
+    io_result(copy.joinpath("bin/incan").symlink_to(Path(f"../toolchains/{generation.name()}/bin/incan")))?
+    io_result(copy.joinpath("bin/oven").symlink_to(Path("incan")))?
+    user = root.joinpath("user")
+    make_directory(user)?
+    mut command = Command.new(copy.joinpath("bin/oven").0)
+    command.args(["bakery", "gc", "--keep-days", "0"]).current_dir(root.0).env_clear()
+    command.env("PATH", "/usr/bin:/bin").env("HOME", user.0)
+    result = io_result(command.output())?
+    assert result.status.success(), f"the copied home's command failed: {result.status}"
+    written = len(io_result(user.iterdir())?)
+    assert written == 0, f"the copied home wrote {written} entries into the user's folder"
+    assert copy.joinpath("bakery").is_dir(), "the copied home did not use its own Bakery"
+    return Ok(None)
+
+
+def installed_layout(home: Path, generation: str) -> Result[Path, str]:
+    """A home's layout: one generation's executable and the selector link into it."""
+    make_directory(home.joinpath(f"toolchains/{generation}/bin"))?
+    make_directory(home.joinpath("bin"))?
+    write(home.joinpath(f"toolchains/{generation}/bin/incan"), "binary")?
+    io_result(home.joinpath("bin/incan").symlink_to(Path(f"../toolchains/{generation}/bin/incan")))?
+    return Ok(home)

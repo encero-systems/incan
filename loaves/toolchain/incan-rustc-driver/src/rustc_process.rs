@@ -113,12 +113,58 @@ impl MacroHandoff<'_> {
 }
 
 /// Run native compilation from a handoff file (`--rustc-handoff PATH`) in this fresh process, removing the file once
-/// it is read. A failure is printed and exits as the unit's short-lived command would.
+/// it is read. A failure is printed and exits as the unit's short-lived command would. With `--watch-caller`, stdin
+/// is a pipe whose other end the caller holds: once the caller is gone, nothing can take the result, so the process
+/// exits at once instead of finishing a compile that holds the unit's native output.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [path] = arguments else {
-        return Err("usage: incan-rustc-driver --rustc-handoff PATH".into());
+    let (path, watched) = match arguments {
+        [path] => (path, false),
+        [path, flag] if flag == "--watch-caller" => (path, true),
+        _ => return Err("usage: incan-rustc-driver --rustc-handoff PATH [--watch-caller]".into()),
     };
+    #[cfg(unix)]
+    if watched {
+        use std::os::fd::AsRawFd;
+        let caller = std::io::stdin().as_raw_fd();
+        std::thread::spawn(move || {
+            if caller_pipe_closed(caller) {
+                eprintln!("the request that handed off this compile is gone");
+                std::process::exit(1);
+            }
+        });
+    }
     compile_packet(Path::new(path), None)
+}
+
+/// Wait until every writer of the pipe `caller` has closed (true), or the pipe cannot be watched (false). A caller
+/// writes nothing; bytes it writes anyway are read and dropped.
+#[cfg(unix)]
+pub(crate) fn caller_pipe_closed(caller: std::os::fd::RawFd) -> bool {
+    loop {
+        let mut descriptor = libc::pollfd {
+            fd: caller,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized entry for a descriptor this process keeps open for its lifetime.
+        if unsafe { libc::poll(&mut descriptor, 1, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            return false;
+        }
+        let mut byte = [0_u8; 1];
+        // SAFETY: the buffer is one writable byte and the descriptor is open.
+        match unsafe { libc::read(caller, byte.as_mut_ptr().cast(), 1) } {
+            0 => return true,
+            read if read > 0 => continue,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
+    }
 }
 
 /// Compile through an inherited request stream. One owner holds the exchange directory and supplies exactly one
@@ -233,13 +279,7 @@ pub(crate) fn place_governed_link(
         crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
         inputs.join("objects").display(),
     ));
-    if cfg!(target_os = "macos") {
-        rustc_args.push(format!(
-            "-Clink-arg={}{}",
-            crate::adapter::stable_link::DEBUG_MAP_PREFIX_ARGUMENT,
-            prefix.display(),
-        ));
-    } else if cfg!(target_os = "linux") {
+    if cfg!(target_os = "linux") {
         let linker = crate::adapter::development_linker()?;
         let cc = installed
             .tools

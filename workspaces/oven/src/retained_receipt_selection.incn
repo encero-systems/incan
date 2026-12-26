@@ -1,0 +1,122 @@
+"""
+Check at selection, before any compile, the retained records a build hands its compiler.
+
+An edit's cutoff trusts a retained owner that read nothing the edit changed. A record an earlier request removed without
+retiring its readers breaks that trust (`StaleRetention`). Lowering publication meets such a record only after the
+native compile, so the request used to compile twice. Once the build knows it compiles, before the compile, the check
+reads each retained owner's local receipt and the declaration inputs it names once, finds an absent input, and hands
+what it read to the publication, which reads none of it again. A build that reuses its unit from the Bakery reads none
+of them.
+"""
+
+from rust::std::cell import RefCell
+from rust::std::mem import take
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from pub::incan_platform.store import Snapshot
+from pub::internal_models.records import ReadWitness, encode_record_key
+from compiler_body_keys import body_key
+from compiler_body_projection import root
+from compiler_body_values import SelectedBodyRecord
+from compiler_graph_records import EditCutoff
+from compiler_publication_local_receipts import PublicationLocalReceipts
+from compiler_source_projection import SourceFamily
+from stale_retention import StaleKind, StaleRetention
+
+
+pub def retained_declaration_families() -> list[str]:
+    """The checker inputs a retained owner's lowering reads back from the selected graph by its local receipt."""
+    return [
+        "declaration",
+        "declaration-slot",
+        "declaration-signature",
+        "module-feature-selection",
+        "declaration-index",
+        "owner-census",
+        "scope-name",
+        # Only an editable dependency's declaration is a checked owner's span read.
+        "owner-span",
+        SourceFamily.PublishedDocumentation.value(),
+    ]
+
+
+pub def select_retained_receipts(
+    prior: Snapshot, origin: str, retained: list[SelectedBodyRecord], cutoff: EditCutoff,
+) -> Result[Result[PublicationLocalReceipts, StaleRetention], str]:
+    """
+    Read the local receipt of each retained owner with Body IR under the build's cutoff, and each declaration input it
+    names. An absent input is a stale retention, found before the compile; otherwise the receipts and inputs go to the
+    publication. Each receipt and input is read once per request.
+    """
+    mut receipts = PublicationLocalReceipts.open(Some(prior.clone()), true)
+    families = retained_declaration_families()
+    for record in retained:
+        if len(record.body_ir) == 0:
+            continue
+        local_key = body_key("local", origin, record.identity, "checked", root(record.local)?)
+        local = match receipts.hold_retained(prior, local_key, cutoff)?:
+            Some(found) => found
+            None => continue
+        for witness in local.receipt.as_ref().witnesses:
+            if let ReadWitness.Found(found, _) = witness:
+                input = found.request.key
+                if input.family in families:
+                    encoded = encode_record_key(input)?
+                    if receipts.hold_input(prior, encoded)? is None:
+                        stale = StaleRetention(kind=StaleKind.AbsentInput, owner=record.identity, detail=encoded)
+                        return Ok(Err(stale))
+    return Ok(Ok(receipts))
+
+
+
+class RetainedCheckState:
+    """What one request's check is given at selection, and what it found once a bake ran it."""
+
+    pub pending: Option[tuple[Snapshot, str, list[SelectedBodyRecord], EditCutoff]] = None
+    pub receipts: Option[PublicationLocalReceipts] = None
+    pub stale: Option[StaleRetention] = None
+
+    pub def run(mut self) -> Result[bool, str]:
+        """Check once; later calls answer what the first found."""
+        match take(self.pending):
+            None => return Ok(self.stale is None)
+            Some((prior, origin, retained, cutoff)) =>
+                match select_retained_receipts(prior, origin, retained, cutoff)?:
+                    Ok(receipts) =>
+                        self.receipts = Some(receipts)
+                        return Ok(true)
+                    Err(stale) =>
+                        self.stale = Some(stale)
+                        return Ok(false)
+
+
+pub model RetainedCheck:
+    """
+    The check of one request's retained records, which a bake runs before it compiles. Its copies share one state, so
+    the request reads what the bake found. An empty check checks nothing.
+    """
+
+    state: Rc[RefCell[RetainedCheckState]] = Rc.new(RefCell.new(RetainedCheckState()))
+
+    @staticmethod
+    pub def selected(
+        prior: Snapshot, origin: str, retained: list[SelectedBodyRecord], cutoff: EditCutoff,
+    ) -> RetainedCheck:
+        """The check of the records selection retained under `cutoff`, run later by the request's bake."""
+        pending = RetainedCheckState(pending=Some((prior, origin, retained, cutoff)))
+        return RetainedCheck(state=Rc.new(RefCell.new(pending)))
+
+    pub def compiles(self) -> Result[bool, str]:
+        """Run the check once, before a compile: false when a retained record is stale, so nothing compiles."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().run()
+
+    pub def stale(self) -> Option[StaleRetention]:
+        """The stale retention the check found, if it ran and found one."""
+        held = self.state.as_ref().borrow()
+        return held.deref().stale.clone()
+
+    pub def take_receipts(self) -> Option[PublicationLocalReceipts]:
+        """The receipts and inputs the check read, for the publication after the compile; none when it did not run."""
+        mut held = self.state.as_ref().borrow_mut()
+        return take(held.deref_mut().receipts)

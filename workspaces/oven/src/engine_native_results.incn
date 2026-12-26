@@ -3,15 +3,19 @@
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, get
 from pub::incan_platform.error_text import store_result
-from bakery import fact_file, find_executable_payload, find_launch_executable_payload
+from bakery_views import read_view
+from bakery import fact_file, find, find_executable_payload, find_launch_executable_payload
 from bakery_records import Fact
 from compiler_refusals import replay_checked_warnings
 from compiler_worker import show_compiler_warnings
 from engine_program_records import NativeUnit, decode_program
 from incan_units import executable_project_root, place_executable
 from macro_policy import macro_cache_policy
+from rust_build import rust_output
 from rust_macro_inputs import declared_macro_inputs
 from shared_link import carriers_present, library_witness
+from unit import UnitDescription
+from view_directory import view_directory
 
 
 pub def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit], str]:
@@ -28,11 +32,16 @@ pub def restore_program(
     """
     Validate the exact selected launch payload and its required companions, restoring only missing or changed views.
     A request that already prepared its dependencies has already delivered that part of its diagnostics.
-    False tells the caller to resolve a missing carrier, a superseded executable, or a missing warning result.
+    Each library view the build bound and the project lost is viewed again from the Bakery, as the executable is, so
+    `target` is left as the build left it. False tells the caller to resolve a missing carrier, a superseded
+    executable, a missing warning result, a bound library unit the Bakery no longer holds, or a bound view that now
+    selects another unit.
     """
     project = Path(executable_project_root(Path(unit.binary)))
     policies, _relaxed = macro_cache_policy(project)?
     if len(policies) > 0 or len(declared_macro_inputs(project)?) > 0:
+        return Ok(false)
+    if not restore_bound_views(store, unit.views)?:
         return Ok(false)
     match find_launch_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)?:
         None => return Ok(false)
@@ -58,6 +67,63 @@ pub def restore_program(
 pub def unit_record(store: Path, unit: NativeUnit) -> Result[Option[Fact], str]:
     """Look up the immutable fact for this exact descriptor and its admitted loader generations."""
     return find_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)
+
+
+pub def program_views(unit: Borrowed[UnitDescription]) -> Result[list[str], str]:
+    """
+    The library views a program's build bound, each with the unit it selects: the directory of every native library it
+    links and of every dependency Loaf it reaches, where that directory is a whole-unit Bakery view. A frozen
+    library's view names a membership snapshot instead, which an installation owns. Each directory is read once.
+
+    A program links a library its project built from the Bakery's binding of that unit, so the view the build left in
+    the project's Rust output is found there instead: the directory of the crate that holds the linked archive's name.
+    """
+    mut directories: list[str] = []
+    mut seen: set[str] = set()
+    output = rust_output(Path(unit.project_root), unit.profile)
+    mut built: list[Path] = []
+    if output.is_dir():
+        built = output.iterdir().map_err((error) => f"cannot {error.message()}")?
+    for native in unit.externs:
+        linked = Path(native.path)
+        directories.append(linked.parent().0)
+        for candidate in built:
+            if candidate.name().startswith(f"{native.name}-") and candidate.joinpath(linked.name()).is_file():
+                directories.append(candidate.0)
+    for loaf in unit.loaves:
+        if loaf.is_dependency():
+            directories.append(loaf.dir)
+    mut views: list[str] = []
+    for directory in directories:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        if let Some(view) = read_view(Path(directory))?:
+            if view.recorded_layout() is not None:
+                continue
+            views.append(f"{directory}\t{view.identity}")
+    return Ok(views)
+
+
+def restore_bound_views(store: Path, views: list[str]) -> Result[bool, str]:
+    """
+    View each library unit a program's build bound back into its directory when that view is gone; nothing compiles.
+    False when the Bakery no longer holds a lost unit, or a view in place selects another unit than the build bound.
+    """
+    for entry in views:
+        binding = entry.split("\t")
+        if len(binding) != 2:
+            return Err("malformed bound library view")
+        directory = Path(binding[0])
+        match read_view(directory)?:
+            Some(view) =>
+                if view.identity != binding[1]:
+                    return Ok(false)
+            None =>
+                match find(store, binding[1])?:
+                    None => return Ok(false)
+                    Some(fact) => _ = view_directory(store, fact, directory)?
+    return Ok(true)
 
 
 def loader_witness(store: Path, fact: Fact, unit: NativeUnit) -> Option[Path]:

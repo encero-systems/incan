@@ -23,7 +23,7 @@ from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from loaf.runtime_source_positions import (
-    bundle_path, library_position_sources, positioned_file, runtime_positions, view_positioned_image,
+    bundle_path, debug_executable, library_position_sources, positioned_file, runtime_positions, view_positioned_image,
 )
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
@@ -70,6 +70,7 @@ from compiler_signature_documentation import (
     SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
 )
 from observation import file_digest, trace, trace_launch
+from unit_rust import SEALED_MEANWHILE
 from project_library import (
     library_loaf, library_output, program_executable_name, shared_library, without_project_library,
 )
@@ -102,6 +103,7 @@ from unit_freshness import Key, unit_key
 from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
 from unit_transport import captured_check_arguments
+from retained_receipt_selection import RetainedCheck
 from shared_link import carrier_paths, carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -247,6 +249,9 @@ pub model Made:
     pub prepared_warnings: Option[PreparedWarnings] = None
     # Authored reach of a successful shared project library.
     pub shared_provider_paths: Option[set[str]] = None
+    # Another command sealed the unit while a request with a changed capture waited for its claim. Nothing was made:
+    # the engine runs the request again on the graph that command published (`obtain_registered_executable`).
+    pub sealed_meanwhile: bool = false
 
 
 pub def compile_unit(
@@ -390,6 +395,7 @@ pub def obtain_executable(
     launch_identity: str = "",
     documentation: SignatureDocSelection = SignatureDocSelection(),
     test_worker: Option[Rc[TestWorker]] = None,
+    retained_check: RetainedCheck = RetainedCheck(),
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -404,8 +410,11 @@ pub def obtain_executable(
        With `recompile`, the capture changed what the graph's retained plans were made from: reuse nothing and
        compile, so the projections the request publishes and the records it stages come from one check (#3581).
     2. Otherwise claim the identity: one bake of it at a time, in any project or process.
-    3. A fact another command sealed while this one waited is viewed.
-    4. Compile into a private staging directory of the fact.
+    3. A fact another command sealed while this one waited is viewed. With `recompile` the request's capture was
+       compared against a graph that command has since published to: nothing is made, and the engine runs the request
+       again on that graph (`sealed_meanwhile`).
+    4. Compile into a private staging directory of the fact, once `retained_check` finds the retained records the
+       compile reads current; a stale one compiles nothing, and the caller reads it from the check.
     5. Admit the source warnings and seal the executable. With `defer_publication` the caller commits the prepared
        native fact before viewing it.
     """
@@ -446,7 +455,14 @@ pub def obtain_executable(
     admission = obtain_registered_executable(store, identity, output, unit, retry, recompile, documentation)?
     # A test executable the Bakery lacks goes to the runner's store when the runner owns its lifetime.
     runner = runner_store(unit.kind, for_execution)
+    let admitted: Borrowed[ExecutableAdmission] = admission
+    bakes = match admitted:
+        ExecutableAdmission.Held(_) => runner is None
+        _ => false
+    if bakes and not retained_check.compiles()?:
+        return Ok(Made(code=0, launch=output))
     mut made = match (admission, runner):
+        (ExecutableAdmission.SealedMeanwhile, _) => return Ok(Made(code=0, launch=output, sealed_meanwhile=true))
         (ExecutableAdmission.Reused(fact), _) => reuse_executable(
             store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution,
@@ -472,6 +488,8 @@ enum ExecutableAdmission:
 
     Reused(Fact)
     Held(LockGuard)
+    # Another command sealed the unit while a request with a changed capture waited: it runs again instead.
+    SealedMeanwhile
 
 
 def obtain_registered_executable(
@@ -487,12 +505,16 @@ def obtain_registered_executable(
     )?:
         trace(f"{label}: reused")
         return Ok(ExecutableAdmission.Reused(fact))
+    sealed_before = recompile and find(store, identity)? is not None
     held = claim(store, identity)?
     if let Some(fact) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation,
     )?:
         trace(f"{label}: reused (built meanwhile by another command)")
         return Ok(ExecutableAdmission.Reused(fact))
+    if recompile and not sealed_before and find(store, identity)? is not None:
+        trace(f"{label}: {SEALED_MEANWHILE}")
+        return Ok(ExecutableAdmission.SealedMeanwhile)
     return Ok(ExecutableAdmission.Held(held))
 
 
@@ -817,7 +839,7 @@ pub def place_executable(
     rows = runtime_positions(positions)?
     mut destination = output.clone()
     selected_view = execution or rows != ""
-    debug = output.parent().parent().name() == "debug"
+    debug = debug_executable(output)
     if selected_view:
         member = match fact_member(fact, output.name()):
             Some(file) => file

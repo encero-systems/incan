@@ -9,6 +9,10 @@ use crate::typechecker::type_info::RustTraitImportInfo;
 use incan_lang::interop::{RustItemKind, RustTraitAssoc, RustVisibility};
 use std::collections::HashSet;
 
+/// Rust paths Incan 0.5 documented and this release removed, as (crate, first module, crate path that replaced it).
+const RETIRED_RUST_PATHS: &[(&str, &str, &str)] =
+    &[("incan_stdlib", "testing", incan_lang::lang::stdlib::facets::TESTING)];
+
 impl TypeChecker {
     /// Collect a Rust crate or crate-path import and attach metadata when available.
     pub(super) fn collect_rust_crate_import(
@@ -18,7 +22,9 @@ impl TypeChecker {
         alias: Option<&Ident>,
         span: Span,
     ) {
-        if self.reject_unsupported_rust_core_alloc(crate_name, span) {
+        if self.reject_retired_rust_path(crate_name, path, span)
+            || self.reject_unsupported_rust_core_alloc(crate_name, span)
+        {
             return;
         }
 
@@ -50,7 +56,8 @@ impl TypeChecker {
         items: &[ImportItem],
         span: Span,
     ) {
-        if self.reject_unavailable_rust_crate(crate_name, span) {
+        if self.reject_retired_rust_path(crate_name, path, span) || self.reject_unavailable_rust_crate(crate_name, span)
+        {
             return;
         }
 
@@ -66,6 +73,26 @@ impl TypeChecker {
             };
             self.define_rust_import_binding(name, info, span);
         }
+    }
+
+    /// Refuse a Rust path an earlier release documented and this release removed, naming the path that replaced it.
+    ///
+    /// The refusal is the same wherever the file is checked, tested or built: no route translates the earlier path.
+    /// Returns `true` when the path is removed and an error was emitted.
+    fn reject_retired_rust_path(&mut self, crate_name: &str, path: &[Ident], span: Span) -> bool {
+        let Some(module) = path.first() else {
+            return false;
+        };
+        let Some((_, _, current)) = RETIRED_RUST_PATHS
+            .iter()
+            .find(|(retired_crate, retired_module, _)| *retired_crate == crate_name && retired_module == module)
+        else {
+            return false;
+        };
+        let retired = format!("{crate_name}::{module}");
+        self.errors
+            .push(errors::retired_rust_import_path(&retired, current, span));
+        true
     }
 
     /// Emit the RFC 005 diagnostic for unsupported `rust::core` / `rust::alloc` imports.
@@ -285,6 +312,9 @@ impl TypeChecker {
         })
     }
 }
+
+#[cfg(test)]
+mod retired_path_tests;
 
 #[cfg(test)]
 mod tests {

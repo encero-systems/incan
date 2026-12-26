@@ -622,10 +622,10 @@ def claim_session(handoff: Handoff, toolchain: Toolchain) -> Result[Option[Macro
     """
     if handoff.report == "" or handoff.records == "":
         return Ok(None)
-    return MacroSession.claim(
+    return Ok(Some(MacroSession.claim(
         Path(handoff.report).parent(), handoff.unit, [handoff.output.name(), str(handoff.library)],
         [compiler_fingerprint(toolchain)?] + handoff.artifacts.digests,
-    )
+    )?))
 
 
 def worker_key(

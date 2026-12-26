@@ -11,6 +11,7 @@ from pub::incan_platform.directory_retention import (
     verify_retained_runtime,
 )
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
+from pub::incan_platform.trace import Operation
 from rust::std::env::consts import OS
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
@@ -19,6 +20,7 @@ from std.json import JsonValue
 from pub::incan_platform.path_components import names_no_entry
 from frozen_inputs import Document
 from home_paths import home
+from jec import begin, record
 from json_fields import required_text
 from observation import file_digest, observe
 from target_selection import TARGET_SUPPORT
@@ -56,7 +58,9 @@ pub def retain_install_runtime(
             # A release still authenticates the relocated distribution that supplies the other runtime members.
             _ = read_retained_runtime_receipt(carrier.0, source.0, scope)?
             member = darwin_std_member(source.0)?
+            clock = begin()
             layout.digest = portable_tree_digest_replacing(source.0, member, asset.0)?
+            record(Operation.InstallationRuntime, source.0, clock)
             layout.dispatch = Some((member, asset))
         None =>
             if asset.exists() or asset.is_symlink():
@@ -65,7 +69,9 @@ pub def retain_install_runtime(
                 # The release claims this home's install root before the installer reserves its private generation.
                 receipt.install_scope = directory.0
                 return Ok(receipt)
+            clock = begin()
             layout.digest = portable_tree_digest(source.0)?
+            record(Operation.InstallationRuntime, source.0, clock)
     generation = retain_directory[RuntimeLayout](
         carrier.joinpath(LOCAL_CACHE).0,
         layout.digest,
@@ -93,7 +99,10 @@ def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, st
 def verify_runtime(generation: str, layout: Borrowed[RuntimeLayout]) -> Result[None, str]:
     """Check the complete member from the shared generation before it can become live."""
     selected = Path(generation).joinpath(LOCAL_MEMBER)
-    if portable_tree_digest(selected.0)? != layout.digest:
+    clock = begin()
+    digest = portable_tree_digest(selected.0)?
+    record(Operation.InstallationRuntime, selected.0, clock)
+    if digest != layout.digest:
         return Err(f"{selected.0}: retained Rust runtime differs from its configured source")
     return Ok(None)
 
@@ -128,9 +137,15 @@ pub def rebind_install_runtime(directory: Path, alias: Path) -> Result[Option[Re
 
 
 def bind_existing(generation: Path, member: str, directory: Path) -> Result[Option[RetainedRuntimeReceipt], str]:
-    """Open the same publisher claim for an alias whose retained producer layout is known."""
+    """
+    Open the same publisher claim for an alias whose retained producer layout is known. Verification reads every byte
+    of the retained tree, so the trace shows it as one runtime span on that tree.
+    """
     receipt = retained_runtime(generation.0, member, generation.name(), directory.0)?
-    return Ok(Some(verify_retained_runtime(receipt)?))
+    clock = begin()
+    verified = verify_retained_runtime(receipt)?
+    record(Operation.InstallationRuntime, verified.root(), clock)
+    return Ok(Some(verified))
 
 
 pub def runtime_document(directory: Path, alias: Path, runtime: RetainedRuntimeReceipt) -> Result[Document, str]:

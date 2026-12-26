@@ -4,7 +4,7 @@ from std.fs import Path
 from files import read
 from observation import FileMetadata, Ledger, load_ledger, observed_metadata
 from publication import publish
-from unit_freshness import Key
+from unit_freshness import Key, changed_kinds
 from unit_publication import record_imported_payload, record_verified_payload
 
 
@@ -45,6 +45,22 @@ pub def portable_reusable(
         else:
             record_verified_payload(output, key.digest, digest, before[index].stamp(), key.provenance)?
     return Ok(true)
+
+
+pub def portable_staleness(directory: Path, key: Key, why: str) -> Result[str, str]:
+    """
+    Why a producer this home has not stamped yet cannot be relocated, read from the content proof it shipped with.
+
+    A fresh home holds no location-bound stamp, so `staleness` finds no stored build. The content proof records the
+    inputs the producer was built for, so changed inputs are named as such, as they are once a stamp exists.
+    """
+    stamp = directory.joinpath("library.portable-inputs")
+    if why != "no stored build" or not stamp.is_file():
+        return Ok(why)
+    recorded = read(stamp)?.split("\n")
+    if recorded[0] == key.digest:
+        return Ok(why)
+    return Ok(f"{changed_kinds(recorded[1:], key.parts)} changed")
 
 
 pub def record_portable(

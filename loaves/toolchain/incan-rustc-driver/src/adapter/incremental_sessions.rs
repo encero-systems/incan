@@ -13,12 +13,12 @@ const INDEX: &str = ".sessions-v1";
 const FILES: &str = ".session-files-v1";
 
 impl PrivateOutput {
-    /// Select rustc's existing session path for these linked crate generations, then retire older indexed paths.
+    /// Select rustc's existing session path of `scope` for these linked crate generations, then retire older indexed
+    /// paths.
     pub(super) fn incremental_session(
         &self,
         parent: &Path,
-        crate_name: &str,
-        compiler: &str,
+        scope: &str,
         linked: &[(String, PathBuf)],
     ) -> Result<PathBuf, DriverError> {
         let mut crates = linked
@@ -32,7 +32,7 @@ impl PrivateOutput {
         crates.sort();
         let digest = incan_semantics_core::semantic_digest::semantic_digest(&crates)
             .map_err(|error| DriverError::Invocation(format!("cannot fingerprint linked crates: {error}")))?;
-        let prefix = format!(".{crate_name}.{compiler}.");
+        let prefix = format!(".{scope}.");
         let name = format!(
             "{prefix}{}.rustc-incremental",
             &digest.trim_start_matches("sha256:")[..16]
@@ -42,7 +42,7 @@ impl PrivateOutput {
             .parent()
             .ok_or_else(|| DriverError::Invocation("private incremental output has no directory".into()))?;
         let failed =
-            |error| DriverError::Invocation(format!("cannot settle incremental sessions for {crate_name}: {error}"));
+            |error| DriverError::Invocation(format!("cannot settle incremental sessions for {scope}: {error}"));
         let index = directory.join(INDEX);
         let (previous, imported) = read_sessions(parent, &index, &prefix).map_err(failed)?;
         let mut retained = BTreeSet::from([name.clone()]);
@@ -92,7 +92,7 @@ fn read_sessions(parent: &Path, index: &Path, prefix: &str) -> io::Result<(BTree
     }
 }
 
-/// Find the sessions of one crate and compiler by name.
+/// Find the sessions of one scope by name.
 fn discover_sessions(parent: &Path, prefix: &str) -> io::Result<BTreeSet<String>> {
     let mut sessions = BTreeSet::new();
     for entry in fs::read_dir(parent)? {

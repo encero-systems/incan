@@ -1,0 +1,48 @@
+"""
+A test-only dependency belongs to the test unit alone.
+
+A Loaf's test activation adds the edges of its `[envs.test.dependencies]` to its root facet, so the test program links
+them. The Loaf's own Rust library is the production unit in either activation: its command, its extern artifacts and
+its identity never name an edge that only the test environment declares.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from error_text import intake_result
+from intake import ManifestReader, read_project
+from loaf_local_graph import LocalFacet, catalog
+from rust_activation import ActivationPurpose
+
+
+pub def production_facet(facet: LocalFacet, reader: ManifestReader) -> Result[LocalFacet, str]:
+    """The facet the Loaf's own library compiles as: a test activation without the edges only the test adds."""
+    if facet.purpose != ActivationPurpose.Test:
+        return Ok(facet)
+    test_only = test_only_aliases(facet.project, reader)?
+    if len(test_only) == 0:
+        return Ok(facet)
+    mut production = facet.clone()
+    production.local = [edge for edge in facet.local if edge.alias not in test_only]
+    mut registry: list[JsonValue] = []
+    mut aliases: list[str] = []
+    for index in range(len(facet.registry_aliases)):
+        if facet.registry_aliases[index] not in test_only:
+            registry.append(facet.registry[index].clone())
+            aliases.append(facet.registry_aliases[index].clone())
+    production.registry = registry
+    production.registry_aliases = aliases
+    return Ok(production)
+
+
+def test_only_aliases(project: str, reader: ManifestReader) -> Result[set[str], str]:
+    """The aliases the test environment's catalog declares and the production catalog does not."""
+    project_intent = intake_result(read_project(Path(project), reader))?
+    intent = project_intent.intent.clone()
+    mut production: set[str] = set()
+    for declaration in catalog(intent)?.dependencies:
+        production.add(declaration.alias)
+    mut only: set[str] = set()
+    for declaration in catalog(intent, ActivationPurpose.Test.value())?.dependencies:
+        if declaration.alias not in production:
+            only.add(declaration.alias)
+    return Ok(only)

@@ -70,8 +70,8 @@ pub use modules::{
     pub_library_module_member_ambiguous, pub_library_module_not_found, pub_library_symbol_not_exported,
     pub_library_symbol_requires_features, python_import_unsupported, qualified_name_head_not_namespace,
     qualified_type_names_surface_type, qualified_type_not_declared, qualified_type_root_not_a_module,
-    rust_crate_not_declared, rust_crate_root_used_as_type, rust_item_not_in_crate, rust_item_not_public,
-    rust_item_without_admitted_facts, soft_keyword_requires_import, source_module_not_found,
+    retired_rust_import_path, rust_crate_not_declared, rust_crate_root_used_as_type, rust_item_not_in_crate,
+    rust_item_not_public, rust_item_without_admitted_facts, soft_keyword_requires_import, source_module_not_found,
     std_root_member_not_exported, stdlib_import_not_exported, unknown_pub_library, unknown_stdlib_module,
     unsupported_rust_core_alloc,
 };

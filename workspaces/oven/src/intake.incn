@@ -6,7 +6,7 @@ authorizing compilation.
 from std.toml import TomlValue
 from std.encoding.hex import hexlify
 from std.fs import Path
-from std.hash import sha256
+from project_files import admitted_lock_file
 from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
@@ -113,7 +113,8 @@ model ManifestStore:
         snapshot = decoded_manifest(raw, manifest.0)?
         current = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
         if current.stamp == observed.stamp:
-            digest = hexlify(sha256.digest(raw))
+            # The snapshot already carries the digest of these exact bytes.
+            digest = hexlify(snapshot.evidence.sha256_digest)
             self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, snapshot=snapshot)
         return Ok(snapshot)
 
@@ -128,8 +129,11 @@ model ManifestStore:
         return None
 
     pub def file_lock(mut self, path: Path) -> Result[Option[OvenLock], str]:
-        """The lock file at `path`, parsed once per file generation, or nothing when there is no file."""
-        if not path.is_file():
+        """
+        The lock file at `path`, parsed once per file generation, or nothing when there is no file. A file whose name
+        differs from the lock's only by case is refused, before a foreground command treats the lock as missing.
+        """
+        if not admitted_lock_file(path)?:
             return Ok(None)
         stamp = observe(path)?.stamp
         if path.0 in self.file_locks:

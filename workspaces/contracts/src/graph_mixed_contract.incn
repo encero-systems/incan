@@ -8,14 +8,20 @@ from run import invoke
 
 
 pub def build_mixed_fixture(incan: str, project: Path) -> Result[None, str]:
-    """Inspect before building so a prepared graph miss cannot hide the first native publication."""
+    """
+    Inspect before building so a prepared graph miss cannot hide the first native publication. The program then runs
+    again after its `target` is deleted, so the inspections read what a reused run leaves in the project.
+    """
     query = ["inspect", "codegraph", ".", "--query", "defs", "receipt_value", "--format", "json"]
     initial = invoke(incan, query, project)?
     if initial.code != Some(0):
         return Err(f"mixed fixture inspection before building failed: {initial.stderr}")
-    output = invoke(incan, mixed_fixture_run(), project)?
-    if output.code != Some(0) or output.stdout.strip() != "917":
-        return Err("mixed fixture run failed")
+    for attempt in ["first", "reused"]:
+        if attempt == "reused":
+            io_result(project.joinpath("target").remove_tree())?
+        output = invoke(incan, mixed_fixture_run(), project)?
+        if output.code != Some(0) or output.stdout.strip() != "917":
+            return Err(f"mixed fixture {attempt} run failed")
     return Ok(None)
 
 

@@ -15,6 +15,7 @@ from intake import ManifestReader, read_manifest_snapshot
 from interop_lock import interop_fact, locked_interop
 from json_fields import required_items, required_text, string_value
 from lock_format import lock_path, read_lock
+from project_files import discover_project_file
 from error_text import intake_result, json_result
 
 const RECEIPT_SCHEMA: int = 2
@@ -103,7 +104,7 @@ pub def binding_receipt(export: str, root: str, triple: str) -> Result[JsonValue
 def receipt_target(root: str, triple: str) -> Result[ReceiptTarget, str]:
     """The project's contract for `triple`, as current `oven.lock` records it, with its declared binding relations."""
     lock_file = lock_path(Path(root))
-    if not lock_file.is_file():
+    if not discover_project_file(lock_file)?:
         return Err(f"`--target {triple}` joins the locked C interop contract, but {lock_file.0} is missing; run `oven lock`")
     lock = read_lock(lock_file)?
     snapshot = intake_result(read_manifest_snapshot(Path(root), ManifestReader()))?

@@ -1,7 +1,7 @@
 """A Rust library whose sources return to an earlier state is the stored unit again, and its consumers keep working."""
 
 from std.fs import Path
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from pub::incan_platform.error_text import io_result
 from bakery import library_directory, lookup
 from bakery_records import Fact

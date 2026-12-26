@@ -4,7 +4,7 @@ files its facets select, as its own build names them, placed in the Bakery's Git
 canonical source archive and pinned by the root's lock.
 """
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from std.fs import Path
 from std.json import JsonValue
 from compiler_graph_records import ReceiptProjectionCache

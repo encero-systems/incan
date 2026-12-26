@@ -72,6 +72,8 @@ pub(crate) struct FrameDeclaration {
     span: SourceSpan,
     is_async: bool,
     program_entry: bool,
+    /// A collected test's entry installs the panic hook, as a program's entry does, and makes no other entry call.
+    test_entry: bool,
     integer_entry: Option<IntegerEntry>,
     attributes: Vec<NativeAttribute>,
     retained_result_source: i64,
@@ -82,7 +84,7 @@ pub(crate) struct FrameDeclaration {
 struct FramePrologue {
     /// The program entry loads its invocation's authority first.
     invocation: Option<ExternalFunction>,
-    /// The program entry then installs its panic hook.
+    /// The program entry, or a collected test's entry, then installs its panic hook.
     panic_hook: Option<ExternalFunction>,
     /// Every `f32` parameter is validated finite on entry through this one call.
     float_ingress: Option<ExternalFunction>,
@@ -361,7 +363,11 @@ impl FrameDeclaration {
         };
         FramePrologue {
             invocation: entry(FrameRuntimeCall::InitializeInvocation),
-            panic_hook: entry(FrameRuntimeCall::InitializePanicHook),
+            panic_hook: match (self.program_entry, self.test_entry) {
+                (true, _) => Some(FrameRuntimeCall::InitializePanicHook.declare(&self.span)),
+                (false, true) => Some(FrameRuntimeCall::InitializeTestPanicHook.declare(&self.span)),
+                (false, false) => None,
+            },
             float_ingress: self
                 .parameters
                 .iter()
@@ -444,6 +450,12 @@ pub(crate) fn prepare_frame_declaration(
         (declared_type, Ok(None))
     };
     let program_entry = is_program_entry(module, body);
+    // An async test's executor runner installs the same hook, which keeps the capture this entry selects; a generator
+    // body is never a test's entry.
+    let test_entry = !program_entry
+        && !generator
+        && matches!(role, DecoratorFrame::Normal)
+        && program.collected_tests.contains(file, &body.name);
     validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
     let parameters = frame_parameters_at(constructors, module, body, &starts, file, intrinsics, generator)?;
     let integer_entry = (program_entry && return_type == PlanType::Int)
@@ -481,6 +493,7 @@ pub(crate) fn prepare_frame_declaration(
         span,
         is_async: body.is_async,
         program_entry,
+        test_entry,
         integer_entry,
         attributes: native_attributes(body),
         retained_result_source: retained_result_source(body),
@@ -934,7 +947,8 @@ fn initialize_body_frame(
     if let Some(initializer) = module_initializer {
         initializer.emit(builder, span)?;
     }
-    // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
+    // Only the checked program entry and collected tests request panic initialization; other functions named main
+    // remain ordinary calls.
     if let Some(panic_hook) = prologue.panic_hook {
         let initialized = temporary(builder, PlanType::Unit, span);
         let panic_hook = builder.claim_declared(panic_hook, span)?;

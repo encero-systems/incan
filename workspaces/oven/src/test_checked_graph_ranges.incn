@@ -1,6 +1,6 @@
 """Typed checked graph range selection and reuse across a source edit."""
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import finish_frame_reads, keys_with_prefix, measure_frame_reads, read_counts
 from files import write

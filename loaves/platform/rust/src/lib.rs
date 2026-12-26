@@ -6,10 +6,10 @@
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
 //! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
 //! the wait for one of a set of sockets to become readable, the cancellation of a child's pending pipe transfers, the
-//! read and raise of the process's open-file limit, and the filesystem status and scratch calls that supply a
-//! physical volume identity to Oven; observation, process-tree policy, grant enforcement, publication, release policy
-//! and encoding stay in Incan. Neither supported clock advances during suspend or follows wall-clock adjustments.
-//! Values compare across processes on the same host boot.
+//! read and raise of the process's open-file limit, and the filesystem attribute and scratch calls that supply a
+//! physical volume identity and stored entry names to Oven; observation, process-tree policy, grant enforcement,
+//! publication, release policy and encoding stay in Incan. Neither supported clock advances during suspend or follows
+//! wall-clock adjustments. Values compare across processes on the same host boot.
 
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
@@ -19,7 +19,9 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
-pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
+pub use filesystem_status::{
+    anonymous_input_clock, named_entry, read_followed_status, read_opened_status, volume_scratch,
+};
 #[cfg(unix)]
 pub use process_boundary::{
     CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
@@ -731,6 +733,41 @@ mod tests {
         Ok(())
     }
 
+    /// A Darwin name lookup returns the stored spelling and type of the leaf, also for a lookup in another case on a
+    /// case-insensitive volume, and does not follow a final link; a missing entry, and every other host, give none.
+    #[test]
+    fn a_named_entry_reports_the_stored_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!("named-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let result = named_entry_cases(&directory);
+        std::fs::remove_dir_all(&directory)?;
+        result
+    }
+
+    fn named_entry_cases(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let at = |name: &str| directory.join(name).to_string_lossy().into_owned();
+        std::fs::write(directory.join("loaf.toml"), "")?;
+        std::os::unix::fs::symlink("loaf.toml", directory.join("link"))?;
+        let exact = super::named_entry(&at("loaf.toml"))?;
+        let link = super::named_entry(&at("link"))?;
+        let other_case = super::named_entry(&at("LOAF.TOML"))?;
+        assert_eq!(super::named_entry(&at("absent"))?, None);
+        assert_eq!(super::named_entry(&at("loaf.toml/inner"))?, None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(exact, Some(("loaf.toml".to_owned(), true, false)));
+            assert_eq!(link, Some(("link".to_owned(), false, true)));
+            // A case-sensitive volume has no entry under the other spelling; an insensitive one names the stored one.
+            if directory.join("LOAF.TOML").exists() {
+                assert_eq!(other_case, exact);
+            } else {
+                assert_eq!(other_case, None);
+            }
+        } else {
+            assert_eq!((exact, link, other_case), (None, None, None));
+        }
+        Ok(())
+    }
+
     /// A child this process retains instead of waiting on is reaped as it exits, with no call that polls for it, so no
     /// zombie outlives it.
     #[test]
@@ -774,6 +811,27 @@ mod filesystem_status {
         }
 
         Ok(metadata_status(fs::metadata(path)?))
+    }
+
+    /// Read a Darwin entry's stored name and whether it is a regular file or a symbolic link, without following a
+    /// final link. A case-insensitive lookup that finds the entry under another spelling returns the stored one. A
+    /// missing entry, one below a path that is no directory, and every other host give no entry: there the exact name
+    /// is all a lookup can match.
+    pub fn named_entry(path: &str) -> io::Result<Option<(String, bool, bool)>> {
+        #[cfg(target_os = "macos")]
+        {
+            match darwin::named_entry(path) {
+                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                    Ok(None)
+                }
+                result => result,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Ok(None)
+        }
     }
 
     /// Read the stamp and physical volume of the open handle whose bytes a caller will read.
@@ -870,6 +928,14 @@ mod filesystem_status {
         const EXTENDED_COMMON: u32 = 0x20;
         const RETURNED: u32 = 0x8000_0000;
         const VOLUME_UUID: u32 = 0x8004_0000;
+        // ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, FSOPT_NOFOLLOW, and the VREG and VLNK object types. A name reply holds
+        // 16 fixed bytes and a name of at most NAME_MAX UTF-8 code points, each up to 3 bytes, with its NUL.
+        const NAME: u32 = 0x1;
+        const OBJECT_TYPE: u32 = 0x8;
+        const NO_FOLLOW: u32 = 0x1;
+        const REGULAR: u32 = 1;
+        const SYMBOLIC_LINK: u32 = 5;
+        const NAMED_ENTRY_REPLY: usize = 16 + 255 * 3 + 1;
 
         // The SDK's statfs structure stores the two fsid_t words in native order.
         type Fsid = [u8; 8];
@@ -891,6 +957,30 @@ mod filesystem_status {
         /// Query the opened object's stamp and real FSID together, without looking up its name again.
         pub(super) fn opened_status(file: &File) -> io::Result<Option<Status>> {
             object_status(AttributeSource::File(file))
+        }
+
+        /// Return the leaf's stored spelling and whether it is a regular file or a symbolic link.
+        pub(super) fn named_entry(path: &str) -> io::Result<Option<(String, bool, bool)>> {
+            // The reply holds its length, the name's attribute reference (offset from the reference, then length with
+            // the terminating NUL) and the object type, in that order.
+            let path = CString::new(path)?;
+            let data = attributes::<NAMED_ENTRY_REPLY>(
+                AttributeSource::Path(&path),
+                [NAME | OBJECT_TYPE, 0, 0, 0, 0],
+                NO_FOLLOW,
+            )?;
+            let length = usize::try_from(u32_at::<0>(&data)).map_err(io::Error::other)?;
+            let offset = usize::try_from(u32_at::<4>(&data)).map_err(io::Error::other)?;
+            let name_length = usize::try_from(u32_at::<8>(&data)).map_err(io::Error::other)?;
+            let kind = u32_at::<12>(&data);
+            let name = 4usize
+                .checked_add(offset)
+                .and_then(|start| Some((start, start.checked_add(name_length)?)))
+                .and_then(|(start, end)| data.get(..length)?.get(start..end))
+                .and_then(|bytes| CStr::from_bytes_with_nul(bytes).ok())
+                .and_then(|name| name.to_str().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid named-entry attributes"))?;
+            Ok(Some((name.to_owned(), kind == REGULAR, kind == SYMBOLIC_LINK)))
         }
 
         /// Decode the same complete status for path and handle observations.

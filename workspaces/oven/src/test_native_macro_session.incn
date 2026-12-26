@@ -3,7 +3,9 @@
 from rust::std::fs import hard_link, metadata
 from rust::std::mem import drop
 from rust::std::os::unix::fs import MetadataExt
-from rust::std::process import Command
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.fs import Path
 from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, capture_compiler
@@ -51,17 +53,39 @@ pub def test_a_macro_reaches_only_the_session_of_its_own_unit_and_authority() ->
     return Ok(None)
 
 
-pub def test_a_unit_that_is_being_compiled_gives_no_second_session() -> Result[None, str]:
-    """One request holds a unit's session. A second request gets none, whatever its macros, and another unit does."""
+pub def test_a_unit_that_is_being_compiled_makes_a_second_request_wait() -> Result[None, str]:
+    """
+    One request holds a unit's session. Another unit's request is not held up; a second request of the unit, whatever
+    its macros, waits for the session instead of compiling without it.
+    """
     scratch = scratch_directory()?
     units = scratch.path()
-    held = claimed(units, "macro")?
-    for authority in ["macro", "changed macro"]:
-        assert MacroSession.claim(units, "hello", ["hello", "False"], [authority])?.is_none()
+    owner = claimed(units, "macro")?.directory.parent()
+    held = scratch.path().joinpath("held")
+    released = scratch.path().joinpath("released")
+    # The holder names its release before it lets the lock go, so a request that waited sees the name.
+    script = (
+        "use Fcntl ':flock'; open(my $f, '>>', $ARGV[0]) or die; flock($f, LOCK_EX) or die; "
+        + "open(my $h, '>', $ARGV[1]) or die; close($h); select(undef, undef, undef, 0.5); "
+        + "open(my $r, '>', $ARGV[2]) or die; close($r); close($f)"
+    )
+    mut command = Command.new("/usr/bin/env")
+    # The session's lock is the `.<name>.incan.lock` entry beside it.
+    lock = owner.joinpath(".session.incan.lock")
+    command.args(["perl", "-e", script, lock.0, held.0, released.0]).stdin(Stdio.null())
+    mut holder = command.spawn().map_err((error) => str(error))?
+    for _poll in range(30000):
+        if held.is_file() or holder.try_wait().map_err((error) => str(error))? is not None:
+            break
+        sleep(Duration.from_millis(10))
+    assert held.is_file(), "the fixture could not hold the unit's session"
     other = claimed(units, "macro", program="second")?
-    assert other.directory.parent() != held.directory.parent()
-    drop(held)
-    assert MacroSession.claim(units, "hello", ["hello", "False"], ["macro"])?.is_some(), "the unit stayed held"
+    assert other.directory.parent() != owner
+    for authority in ["changed macro", "macro"]:
+        waited = claimed(units, authority)?
+        assert released.is_file(), "a second request took a held session"
+        assert waited.directory.parent() == owner
+    _ = holder.wait().map_err((error) => str(error))?
     return Ok(None)
 
 
@@ -106,9 +130,7 @@ pub def test_a_published_product_has_no_name_its_macro_can_still_reach() -> Resu
 
 def claimed(units: Path, authority: str, program: str = "hello") -> Result[MacroSession, str]:
     """Hold the session of one program of the package `hello`."""
-    match MacroSession.claim(units, "hello", [program, "False"], [authority])?:
-        Some(session) => return Ok(session)
-        None => return Err("the unit's session is held")
+    return MacroSession.claim(units, "hello", [program, "False"], [authority])
 
 
 def copies(source: Path, destination: Path, session: MacroSession) -> Result[bool, str]:

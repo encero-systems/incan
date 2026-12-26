@@ -1,6 +1,6 @@
 """Local intake contracts; these do not establish a selected Rust compilation plan."""
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from intake import entry_source, intake, read_project, ManifestReader
 from manifest_intent import parse_intent, parse_document
 from manifest_errors import IntakeError, IntakeErrorKind
@@ -263,6 +263,28 @@ pub def test_missing_root_refuses() -> None:
         Ok(_) => fail("missing local project was accepted")
         Err(error) =>
             assert error.kind == IntakeErrorKind.Missing
+
+
+pub def test_a_standard_loaf_outside_the_selected_tree_says_how_to_select_it() -> Result[None, str]:
+    """
+    A `std/` Loaf whose tree is not the selected standard library stays refused, and the refusal names the tree that
+    INCAN_STDLIB must select to read it from a toolchain checkout.
+    """
+    scratch = scratch_directory()?
+    stdlib = scratch.path().joinpath("loaves/stdlib")
+    member = stdlib.joinpath("codecs")
+    make_directory(member)?
+    manifest = member.joinpath("loaf.toml")
+    source = "[project]\nname = 'std/codecs'\nversion = '0.6.0'\n"
+    write(manifest, source)?
+    tree = io_result(stdlib.resolve())?
+    match parse_intent(source, manifest.0):
+        Ok(_) => return Err("a standard Loaf outside the selected standard library was admitted")
+        Err(error) =>
+            assert error.kind == IntakeErrorKind.Invalid, error.message()
+            assert "scope is reserved for the toolchain's standard library" in error.detail, error.detail
+            assert f"set INCAN_STDLIB to {tree.0}" in error.detail, error.detail
+    return Ok(None)
 
 
 pub def test_a_missing_entry_is_refused_by_its_path() -> Result[None, str]:

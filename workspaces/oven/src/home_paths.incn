@@ -2,7 +2,8 @@
 Canonical home and bakery locations, independent of installation admission and compiler policy.
 
 The bakery is resolved here and only here: `INCAN_BAKERY`, then `[storage] root` in the home's `config.toml`, then
-`bakery` in the home. Every command reaches the bakery through `bakery()` or `bakery_location()`.
+`bakery` in the home. The store this toolchain uses is the folder of its store generation in that location. Every
+command reaches the bakery through `bakery()` or `bakery_location()`.
 """
 
 from std.encoding.hex import hexlify
@@ -10,9 +11,11 @@ from std.environ import get_or
 from std.hash import sha256
 from std.fs import Path
 from pub::incan_platform.toolchain_location import (
-    TOOLCHAINS, active_generation, executable_generation, selected_generation,
+    TOOLCHAINS, active_generation, executable_generation, generation_name, selected_generation,
 )
+from pub::incan_platform.store import FORMAT_GENERATION
 from rust::std::env import current_exe
+from generation_folders import generation_folder, provision_generation
 from storage_policy import StoragePolicy, policy_file, read_policy
 from target_selection import cross_target, target_support
 
@@ -49,23 +52,106 @@ model Placement:
 static PLACEMENT: Placement = Placement()
 
 
+model InstalledHome:
+    """The home this process's executable is installed in, found once; empty when it lies in none."""
+
+    known: bool = false
+    home: str = ""
+
+    def remember(mut self, home: str) -> None:
+        """Keep what the first lookup found, so later calls read no link again."""
+        self.known = true
+        self.home = home
+
+
+static INSTALLED: InstalledHome = InstalledHome()
+
+
+model ProvisionedFolder:
+    """
+    The generation folder this process has made sure of, so later selections create nothing, and the line its
+    creation left for the command to print.
+    """
+
+    path: str = ""
+    line: str = ""
+
+    def remember(mut self, path: Path, line: str) -> None:
+        """Keep the folder whose creation was settled and what its creation has to say."""
+        self.path = path.0
+        self.line = line
+
+    def take_line(mut self) -> str:
+        """The creation line, once."""
+        line = self.line.clone()
+        self.line = ""
+        return line
+
+
+static PROVISIONED: ProvisionedFolder = ProvisionedFolder()
+
+
 pub model BakeryLocation:
-    """The bakery a command uses and what selected it: `INCAN_BAKERY`, the configuration file, or `default`."""
+    """
+    The bakery a command uses and what selected it: `INCAN_BAKERY`, the configuration file, or `default`. `path` is
+    the store of `generation` in the resolved `location`; an empty `location` is `path` itself.
+    """
 
     pub path: Path
     pub source: str
+    pub location: Path = Path("")
+    pub generation: int = FORMAT_GENERATION
+
+    pub def resolved(self) -> Path:
+        """The location the selection resolved, which holds the store of every generation."""
+        if self.location.0 == "":
+            return self.path
+        return self.location
 
 
 pub def home() -> Result[Path, str]:
-    """Oven's canonical absolute home, so every spelling uses the same local admission evidence."""
+    """
+    Oven's canonical absolute home, so every spelling uses the same local admission evidence: `INCAN_HOME`, else the
+    home this Oven is installed in, else the user's default home. A toolchain therefore never uses another home than
+    its own unless `INCAN_HOME` names it.
+    """
     configured = get_or("INCAN_HOME", "")
     if configured != "":
         return resolved_location(Path(configured))
+    if not INSTALLED.known:
+        mut found = ""
+        if let Ok(running) = current_exe():
+            if let Some(installed) = installed_home(Path(str(running.to_string_lossy())))?:
+                found = installed.0
+        INSTALLED.remember(found)
+    if INSTALLED.home != "":
+        return Ok(Path(INSTALLED.home))
     for name in ["HOME", "USERPROFILE"]:
         user = get_or(name, "")
         if user != "":
             return resolved_location(Path(user).joinpath(".incan"))
     return Err("no home directory: set INCAN_HOME, or HOME")
+
+
+pub def installed_home(executable: Path) -> Result[Option[Path], str]:
+    """
+    The home an executable is installed in: with its links resolved it lies in `<home>/toolchains/<generation>/bin`,
+    and `<home>/bin/incan` is the selector link into a generation of that home. Only an installation writes that link,
+    with a reserved generation name, so a folder that merely holds a copy of a binary, or a project that happens to be
+    named like a home, is not one.
+    """
+    if not executable.exists():
+        return Ok(None)
+    physical = executable.resolve().map_err((error) => f"cannot {error.message()}")?
+    bin = physical.parent()
+    generation = bin.parent()
+    toolchains = generation.parent()
+    if bin.name() != "bin" or not generation_name(generation.name()) or toolchains.name() != TOOLCHAINS:
+        return Ok(None)
+    candidate = toolchains.parent()
+    if active_generation(candidate.0)? is None:
+        return Ok(None)
+    return Ok(Some(candidate))
 
 
 def resolved_location(path: Path) -> Result[Path, str]:
@@ -93,28 +179,65 @@ pub def bakery() -> Result[Path, str]:
 
 
 pub def bakery_location() -> Result[BakeryLocation, str]:
-    """The work bakery this process uses, with the source that selected it."""
+    """
+    The work bakery this process uses, with the source that selected it. The first selection in a process creates
+    this generation's folder when it is missing. When another generation's store is there, the line that says so is
+    kept for the command the developer ran, which prints it as it finishes; an engine never prints it.
+    """
+    location = selected_bakery()?
+    if PROVISIONED.path != location.path.0:
+        mut said = ""
+        if let Some(line) = provision_generation(location.resolved(), location.generation)?:
+            said = line
+        PROVISIONED.remember(location.path, said)
+    return Ok(location)
+
+
+pub def created_generation_line() -> Option[str]:
+    """The line this process's own creation of its generation's folder left, once; none when it created nothing."""
+    line = PROVISIONED.take_line()
+    if line == "":
+        return None
+    return Some(line)
+
+
+pub def selected_bakery() -> Result[BakeryLocation, str]:
+    """The work bakery this process uses, selected without creating anything, as a status report reads it."""
     return select_bakery(get_or(BAKERY_OVERRIDE, ""), home())
 
 
-pub def select_bakery(requested: str, directory: Result[Path, str]) -> Result[BakeryLocation, str]:
+pub def select_bakery(
+    requested: str, directory: Result[Path, str], generation: int = FORMAT_GENERATION,
+) -> Result[BakeryLocation, str]:
     """
-    Resolve the bakery for an `INCAN_BAKERY` value and the Incan home at `directory`.
+    Resolve the bakery of store `generation` for an `INCAN_BAKERY` value and the Incan home at `directory`.
 
     A nonempty `requested` path selects its one spelling, with every symbolic link in the part that exists resolved,
     for this invocation and leaves the configuration file unread and unchanged. Otherwise the home's `[storage] root`
     selects the location, or `bakery` in the home by default; an invalid configuration is refused, never replaced by
-    the default. Every location is spelled the same way.
+    the default. Every location is spelled the same way, and the store is the generation's folder in it.
     """
-    if requested != "":
-        return Ok(BakeryLocation(path=resolved_location(Path(requested))?, source=BAKERY_OVERRIDE))
-    policy = read_policy(policy_file(directory?))?
-    return Ok(BakeryLocation(path=resolved_location(Path(policy.root))?, source=policy.root_source))
+    mut source = str(BAKERY_OVERRIDE)
+    mut location = Path(requested)
+    if requested == "":
+        policy = read_policy(policy_file(directory?))?
+        source = policy.root_source
+        location = Path(policy.root)
+    resolved = resolved_location(location)?
+    return Ok(BakeryLocation(
+        path=generation_folder(resolved, generation),
+        source=source,
+        location=resolved,
+        generation=generation,
+    ))
 
 
 pub def installation_catalog() -> Result[Path, str]:
-    """The home's installed facts, shared across work bakeries just like its admitted compiler identity."""
-    return Ok(home()?.joinpath("bakery"))
+    """
+    The home's installed facts, shared across work bakeries just like its admitted compiler identity: the store of
+    this toolchain's generation in the home's `bakery`.
+    """
+    return Ok(generation_folder(home()?.joinpath("bakery"), FORMAT_GENERATION))
 
 
 pub def toolchain_directory() -> Result[Path, str]:

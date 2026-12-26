@@ -1,0 +1,126 @@
+"""A test-only dependency never enters the production Rust library's command, extern artifacts or identity."""
+
+from std.fs import Path
+from scratch import scratch_directory
+from intake import ManifestReader
+from rust_units import library_compile_arguments, require_coherent_installed_producer, rust_library_graph_key
+from rust_library_identity import RustLibrarySymbols, rust_library_producer_key
+from rust_portable import record_portable
+from rust_build import BuiltUnit, RustBuild, artifact_context, native_artifacts
+from rust_manifest import RustFacet, package_environment
+from registry_units import RegistryUnits
+from loaf_local_graph import LocalEdge, LocalFacet
+from rust_activation import ActivationPurpose, DependencyDomain
+from unit_publication import record_payload
+from unit_freshness import record, fingerprint
+from freshness_fixtures import fixture, write
+from toolchain import NativeCrate
+
+
+pub def test_a_test_only_dependency_leaves_the_production_library_unchanged() -> Result[None, str]:
+    """
+    1. A Loaf declares one production edge and one `[envs.test.dependencies]` edge; its installed library was built
+       and stamped from the production activation.
+    2. The test activation frames the same library command and producer key as the production activation.
+    3. The installed producer is reused for the test activation, not rebuilt.
+    """
+    # 1. The compiler path is deliberately not executable: a rebuild would fail rather than pass silently.
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("data")
+    write(
+        project.joinpath("loaf.toml"),
+        "[project]\nname = \"data\"\nversion = \"0.1.0\"\n\n" + "[envs.test.dependencies]\ncounted = { loaf = \"counted\", path = \"../counted\" }\n",
+    )?
+    write(project.joinpath("rust/src/lib.rs"), "pub fn value() -> u32 { 1 }\n")?
+    write(root.joinpath("counted/loaf.toml"), "[project]\nname = \"counted\"\nversion = \"0.1.0\"\n")?
+    core = root.joinpath("libcore.rlib")
+    counted = root.joinpath("libcounted.rlib")
+    write(core, "core one")?
+    record_payload(core, fingerprint(["core one"])?)?
+    write(counted, "counted one")?
+    record_payload(counted, fingerprint(["counted one"])?)?
+    core_edge = LocalEdge(alias="core", project="native-core", domain=DependencyDomain.Target)
+    counted_edge = LocalEdge(alias="counted", project=root.joinpath("counted").0, domain=DependencyDomain.Target)
+    production = LocalFacet(
+        project=project.0,
+        domain=DependencyDomain.Target,
+        features=[],
+        local=[core_edge],
+        registry=[],
+        registry_aliases=[],
+        package="data",
+        version="0.1.0",
+    )
+    mut tested = production.clone()
+    tested.local = [core_edge, counted_edge]
+    tested.purpose = ActivationPurpose.Test
+    declared = RustFacet(
+        crate_name="data",
+        kind="lib",
+        edition="2024",
+        library=project.joinpath("rust/src/lib.rs").0,
+        binaries=[],
+        package="data",
+        version="0.1.0",
+    )
+    built = {"native-core@target": BuiltUnit(crate_name="core", artifact=core.0, directory=root.0), counted_edge.key(): BuiltUnit(
+        crate_name="counted",
+        artifact=counted.0,
+        directory=root.0,
+    )}
+    installed = root.joinpath("generation")
+    artifact = installed.joinpath(f"libdata-{artifact_context(production, declared, "release")?}.rlib")
+    graph = installed.joinpath("data.incngraph")
+    dependencies = installed.joinpath("library.d")
+    write(artifact, "one installed library")?
+    write(graph, "one checked graph")?
+    write(dependencies, f"library: {declared.library}\n")?
+    mut toolchain = fixture(root.joinpath("consumer"))?.toolchain.clone()
+    toolchain.externs.append(NativeCrate(name="data", path=artifact.0))
+    request = RustBuild(
+        project=project.0,
+        profile="release",
+        rustc="must-not-run-rustc",
+        registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+        manifests=ManifestReader(),
+        native_compiler="pinned native compiler",
+        installed=native_artifacts(toolchain.externs),
+    )
+    environment = package_environment(project.0, declared, declared.crate_name)
+    production_arguments = library_compile_arguments(production, declared, installed, request, built, [], false)?
+    key = rust_library_producer_key(
+        production,
+        installed,
+        production_arguments,
+        environment,
+        request,
+        toolchain,
+        Some(RustLibrarySymbols.Seed),
+    )?
+    record(installed.joinpath("library.oven-inputs"), key, [artifact, graph, dependencies])?
+    record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
+    record_portable(installed, key, [artifact, graph, dependencies])?
+
+    # 2. The test edge is linked by the test program alone.
+    tested_arguments = library_compile_arguments(tested, declared, installed, request, built, [], false)?
+    assert tested_arguments == production_arguments, f"{tested_arguments} != {production_arguments}"
+    for argument in tested_arguments:
+        assert counted.0 not in argument, f"the production command links the test-only {argument}"
+    tested_key = rust_library_producer_key(
+        tested,
+        installed,
+        tested_arguments,
+        environment,
+        request,
+        toolchain,
+        Some(RustLibrarySymbols.Seed),
+    )?
+    assert tested_key.digest == key.digest
+
+    # 3. The installed producer stays the library both activations link.
+    match require_coherent_installed_producer(tested, declared, request, built, [])?:
+        None => assert false, "a test-only dependency asked to rebuild the installed production library"
+        Some(reused) => assert reused.reused and reused.artifact == artifact.0
+    return Ok(None)

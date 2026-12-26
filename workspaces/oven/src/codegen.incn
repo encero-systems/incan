@@ -14,6 +14,8 @@ pub const DARWIN_UUID_SALT: str = "incan.native.uuid/1"
 
 # Rust symbol namespaces select this option from the caller of a resident request.
 pub const RUST_INCREMENTAL_SETTING: str = "INCAN_RUST_INCREMENTAL"
+# Debug information of unoptimized Incan units: line tables by default, `full` for a debugger's types and locals.
+pub const DEBUG_INFO_SETTING: str = "INCAN_DEBUG_INFO"
 
 
 model CodegenProfile:
@@ -23,12 +25,44 @@ model CodegenProfile:
     rust_flags: list[str]
 
 
+pub def debug_info_level(setting: str) -> str:
+    """
+    Keep a backtrace's functions, files and lines in every debug unit; `full` adds the types and locals a debugger
+    steps through. Another value selects the default.
+    """
+    if setting == "full":
+        return "2"
+    return "line-tables-only"
+
+
+def selected_debug_info() -> str:
+    """Select the caller's debug information, including when a resident prepares its units."""
+    match environment_value(DEBUG_INFO_SETTING):
+        Ok(value) => return debug_info_level(value.unwrap_or(""))
+        Err(_) => return debug_info_level("")
+
+
+pub def debug_info_selection() -> list[str]:
+    """
+    The caller's debug information as part of what a request selects, beside its profile. A warm build or run selects
+    a captured program without describing its unit again, so a program built with the other setting is never served;
+    the default selects nothing, and requests keep the captures they had.
+    """
+    level = selected_debug_info()
+    if level == debug_info_level(""):
+        return []
+    return [f"debuginfo={level}"]
+
+
 def selected_profile(profile: str) -> CodegenProfile:
     """One profile table preserves each unit language's optimization, assertions and debug-information policy."""
-    profiles = {"debug": CodegenProfile(incan_flags=["opt-level=0", "debug-assertions=no"], rust_flags=["debuginfo=0"]), "release": CodegenProfile(
-        incan_flags=["opt-level=3"],
-        rust_flags=["opt-level=3", "debuginfo=0"],
-    )}
+    profiles = {
+        "debug": CodegenProfile(
+            incan_flags=["opt-level=0", "debug-assertions=no", f"debuginfo={selected_debug_info()}"],
+            rust_flags=["debuginfo=0"],
+        ),
+        "release": CodegenProfile(incan_flags=["opt-level=3"], rust_flags=["opt-level=3", "debuginfo=0"]),
+    }
     if profile in profiles:
         return profiles[profile]
     return CodegenProfile(incan_flags=["opt-level=0"], rust_flags=["debuginfo=0"])

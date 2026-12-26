@@ -16,6 +16,7 @@ from loaf.dwarf_line_program import line_positions
 from loaf.native_caller_positions import bind_caller_positions
 from loaf.elf_debug_positions import write_authored_elf_positions
 from loaf.files import make_directory
+from loaf.observation import trace
 from loaf.publication import place
 from loaf.target_selection import targets_apple, targets_linux
 from loaf.unit_freshness import fingerprint
@@ -61,14 +62,26 @@ pub def positioned_image_key(code: str, rows: str, debug: bool) -> Result[str, s
     if debug and targets_linux():
         return fingerprint(["incan.positioned-executable.elf-debug/1", code, rows])
     if debug and targets_apple():
-        return fingerprint(["incan.positioned-executable.darwin-debug/2", code, rows])
+        # 3: every Darwin debug view carries its authored debug bundle, so no earlier view is kept without one.
+        return fingerprint(["incan.positioned-executable.darwin-debug/3", code, rows])
     return fingerprint(["incan.positioned-executable/1", code, rows])
+
+
+pub def debug_executable(output: Path) -> bool:
+    """Whether `output` is a debug profile's executable: `<profile>/bin/<name>` or `<profile>/tests/<source>/<name>`."""
+    directory = output.parent()
+    if directory.parent().name() == "tests":
+        return directory.parent().parent().name() == "debug"
+    return directory.parent().name() == "debug"
 
 
 pub def positioned_file(output: Path, identity: str, code: str, rows: str) -> Result[Path, str]:
     """Name the image of `output` that carries the positions in `rows` beside its baked code."""
-    debug = output.parent().parent().name() == "debug"
-    return execution_file(output, identity, positioned_image_key(code, rows, debug)?)
+    return execution_file(output, identity, positioned_image_key(code, rows, debug_executable(output))?)
+
+
+# The trace line a request records each time it writes an executable's debug bundle.
+pub const DEBUG_BUNDLE_TRACE: str = "debug bundle written"
 
 
 pub def view_positioned_image(
@@ -97,11 +110,12 @@ pub def view_positioned_image(
     staged_debug = bundle_path(staged)
     target_debug = bundle_path(destination)
     mut members: list[str] = []
-    mut authored = false
-    if debug and targets_apple():
-        authored = write_authored_debug_bundle(store, staged, positions, scratch.path(), staged_debug)?
-        if authored:
-            retire_link_debug_map(staged)?
+    # Every debug executable linked here gets a bundle beside it, so its lines never depend on the Bakery's objects.
+    authored = debug and targets_apple()
+    if authored:
+        trace(f"{DEBUG_BUNDLE_TRACE} for {destination.0}")
+        write_authored_debug_bundle(store, staged, positions, scratch.path(), staged_debug)?
+        retire_link_debug_map(staged)?
     if targets_apple() or targets_linux():
         bind_caller_positions(staged, positions)?
     if targets_apple():

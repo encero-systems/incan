@@ -113,6 +113,11 @@ from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
+# The store generation `FORMAT` belongs to. A format step raises both, and each generation's store lives in a folder of
+# its own, so toolchains of two generations share a Bakery location without reading each other's format.
+pub const FORMAT_GENERATION: int = 4
+# The generation of every store written before generations had folders: its store is the Bakery location itself.
+pub const UNSUFFIXED_GENERATION: int = 4
 const MANAGED_FORMAT: str = "incan.segment-store/5"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
 const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
@@ -520,6 +525,16 @@ pub def store_format(root: Path) -> str:
     if root.managed_layouts:
         return MANAGED_FORMAT
     return FORMAT
+
+
+pub def view_descriptor(generation: int) -> str:
+    """
+    The file in an Incan home that binds the home's view of `generation`'s store. Each generation has its own, so a
+    home never rebinds when it switches between toolchains of two generations.
+    """
+    if generation <= UNSUFFIXED_GENERATION:
+        return "bakery.view"
+    return f"bakery-g{generation}.view"
 
 
 pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:

@@ -6,7 +6,7 @@ from rust::std::mem import take
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
-from codegen import RUST_INCREMENTAL_SETTING
+from codegen import RUST_INCREMENTAL_SETTING, debug_info_selection
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from engine_capture import (
     BuildEpoch,
@@ -225,6 +225,11 @@ pub def observe_submit(
     admitted = selected.admitted
     # Checks and editor saves need the source bodies. Other builds and runs can select a declared shared provider.
     project_library = submit.command != "check" and not is_editor_view(submit.view)
+    # The selection beyond the profile (a diagnosis, debug information) names its own head as well as its epoch, so a
+    # request never finds the head another selection settled. The ordinary selection adds nothing.
+    selection = InputSelection(
+        command="run", profile=submit.input_selection, features=diagnostic_features()? + debug_info_selection(),
+    )
     # Earlier heads cached manifest declarations without Rust facet edges. Reobserve those inputs once on upgrade.
     inputs = [
         "settled-source-observation/5",
@@ -233,7 +238,7 @@ pub def observe_submit(
         source.0,
         submit.input_selection,
         admitted.pin,
-    ]
+    ] + selection.features
     head = f"incan.engine.capture-head\t{fingerprint(inputs)?}"
     before = store_result(admission.open(submit.view))?
     prior_revision, prior_identity, previous = previous_epoch(before, head)?
@@ -244,7 +249,7 @@ pub def observe_submit(
     reach, reach_reads = select_capture_reach(source, submit.input_selection, previous, selected, discover_standalone)
     request = CaptureRequest(
         roots=[source.0],
-        selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()?),
+        selection=selection,
         whole_unit=true,
         reach=reach,
         project_library=project_library,

@@ -7,13 +7,17 @@ In both trees of #3869 the program `consumer` prints a `reader` Loaf's `Label`. 
 read from its dependencies is the only difference its checked records can witness.
 """
 
-from rust::std::process import Command
+from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
+from std.hash import file_digest
 from bakery import claim, fact_file, find, lookup, seal, staging
 from bakery_records import decode_unit_variants, macro_invocation_receipt, record_key
 from files import make_directory, write
+from home import owners_dir
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -82,6 +86,143 @@ pub def test_a_run_that_meets_two_outputs_under_its_unit_builds_its_own() -> Res
         None => return Err("the program's variants disappeared")
         Some(value) => verify_variant_receipts(store, value)?
     return stop_example_engine(binary(), store)
+
+
+pub def test_a_compile_that_finds_its_output_held_waits_for_it() -> Result[None, str]:
+    """
+    A compile of the second placement, which pins neither of its unit's two executables, finds the unit's native
+    output held by another process. It waits for it rather than compiling another way, whether the holder ends its
+    hold or is killed, so its executable is the first placement's and the unit keeps its two variants.
+    """
+    for killed in [false, true]:
+        scratch = scratch_directory()?
+        root = scratch.path()
+        store = root.joinpath("bakery")
+        first = equal_names_tree(root.joinpath("first"), false)?
+        assert run(first, store, "run")?.strip() == "example"
+        identity = match lookup(store, "consumer\t0.1.0\tprogram\tdebug\t")?:
+            Some(found) => found
+            None => return Err("the program's unit is not named in the Bakery")
+        second_variant(store, identity)?
+        second = equal_names_tree(root.joinpath("second"), false)?
+        lock = second.joinpath("target/incan/units").joinpath(native_output_name(first)?).joinpath(".lock")
+        make_directory(lock.parent())?
+        mut holder = hold(lock, root)?
+        mut contender = started_run(second, store)?
+        waited = waits(contender, store, lock)?
+        if killed:
+            holder.kill().map_err((error) => str(error))?
+        else:
+            write(root.joinpath("release"), "")?
+        _ = holder.wait().map_err((error) => str(error))?
+        outcome = contender.wait_with_output().map_err((error) => str(error))?
+        printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+        assert waited, f"the second placement compiled while another process held its native output: {printed}"
+        assert outcome.status.success() and printed.strip() == "example", f"the waiting run failed: {printed}"
+        retained = store_result(get(store_result(snapshot(store))?, record_key(identity)))?
+        variants = match retained:
+            None => return Err("the program's variants disappeared")
+            Some(value) => decode_unit_variants(value)?
+        assert len(variants) == 2, f"a compile that waited linked other bytes (killed holder: {killed})"
+        stop_example_engine(binary(), store)?
+    return Ok(None)
+
+
+pub def test_a_build_whose_unit_state_is_gone_yields_its_one_output() -> Result[None, str]:
+    """
+    A build whose record inputs and native state were deleted after an edit build, the unit directory under
+    `target/incan/units` removed whole, succeeds and yields the same executable, and its unit gains no output: Oven
+    provides each compile's record inputs within the request, so nothing a user deletes between builds is missing
+    from a later one.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    program = equal_names_tree(root.joinpath("tree"), false)?
+    assert run(program, store, "run")?.strip() == "example"
+    main = "from pub::reader import Reader\n\ndef main() -> None:\n    println(Reader(text=\"edited\").label().0)\n"
+    write(program.joinpath("src/main.incn"), main)?
+    assert run(program, store, "run")?.strip() == "edited"
+    executable = program.joinpath("target/incan/debug/bin/consumer")
+    edited = file_digest(executable, "sha256").map_err((error) => error.message())?
+    outputs = unit_outputs(store)?
+    units = program.joinpath("target/incan/units")
+    assert units.is_dir(), "the build kept no unit state to remove"
+    io_result(units.remove_tree())?
+    assert run(program, store, "run")?.strip() == "edited"
+    again = file_digest(executable, "sha256").map_err((error) => error.message())?
+    assert again == edited, "a build without its unit state yielded another executable"
+    assert unit_outputs(store)? == outputs, "a build without its unit state added an output to its unit"
+    return stop_example_engine(binary(), store)
+
+
+def native_output_name(program: Path) -> Result[str, str]:
+    """The private native output directory a program's build keeps in its project's unit state."""
+    for entry in io_result(program.joinpath("target/incan/units").iterdir())?:
+        if entry.name().startswith(".consumer.") and entry.name().endswith(".rustc-output"):
+            return Ok(entry.name())
+    return Err(f"{program.0} keeps no private native output")
+
+
+def hold(lock: Path, root: Path) -> Result[Child, str]:
+    """
+    Hold `lock` from another process until `release` appears in `root` or the process is killed. Returns once it holds.
+    """
+    held = root.joinpath("held")
+    script = (
+        "use Fcntl ':flock'; open(my $f, '>>', $ARGV[0]) or die; flock($f, LOCK_EX) or die; "
+        + "open(my $h, '>', $ARGV[1]) or die; close($h); "
+        + "until (-e $ARGV[2]) { select(undef, undef, undef, 0.01) }"
+    )
+    mut command = Command.new("/usr/bin/env")
+    command.args(["perl", "-e", script, lock.0, held.0, root.joinpath("release").0]).stdin(Stdio.null())
+    mut holder = command.spawn().map_err((error) => str(error))?
+    for _poll in range(30000):
+        if held.is_file():
+            return Ok(holder)
+        if holder.try_wait().map_err((error) => str(error))? is not None:
+            break
+        sleep(Duration.from_millis(10))
+    _ = holder.kill()
+    return Err(f"the fixture could not hold {lock.0}")
+
+
+def started_run(program: Path, store: Path) -> Result[Child, str]:
+    """Start `incan run src/main.incn` in the program's directory against `store` without waiting for it."""
+    mut command = Command.new(binary())
+    command.args(["run", "src/main.incn"]).current_dir(program.0).env("INCAN_BAKERY", store.0)
+    command.env_remove("INCAN_ENGINE_TRACE").stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
+    return command.spawn().map_err((error) => str(error))
+
+
+def waits(mut run: BorrowedMut[Child], store: Path, lock: Path) -> Result[bool, str]:
+    """
+    Whether the started run says it waits for `lock` before it ends. The compile says so on its own stderr: the
+    request's console when it runs in the request, or the request's sink under the home's owners when a resident
+    compiler runs it, which relays it only once the compile ends.
+    """
+    said = f"waiting for native output {lock.0}"
+    sinks = [store.joinpath("engine/console"), owners_dir()?]
+    for _poll in range(60000):
+        for sink in sinks:
+            if sink.is_dir():
+                for entry in io_result(sink.iterdir())?:
+                    if entry.name().endswith(".err") and said in entry.read_text("utf-8", "replace").unwrap_or(""):
+                        return Ok(true)
+        if run.try_wait().map_err((error) => str(error))? is not None:
+            return Ok(false)
+        sleep(Duration.from_millis(10))
+    return Ok(false)
+
+
+def unit_outputs(store: Path) -> Result[int, str]:
+    """How many outputs the Bakery holds under the program's unit identity."""
+    identity = match lookup(store, "consumer\t0.1.0\tprogram\tdebug\t")?:
+        Some(found) => found
+        None => return Err("the program's unit is not named in the Bakery")
+    match store_result(get(store_result(snapshot(store))?, record_key(identity)))?:
+        None => return Ok(0)
+        Some(value) => return Ok(len(decode_unit_variants(value)?))
 
 
 def verify_variant_receipts(store: Path, value: bytes) -> Result[None, str]:

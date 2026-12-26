@@ -6,6 +6,7 @@ no manifest; it reads this. `record()` builds the typed unit record (`incan.comp
 from request_environment import get_or
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
+from project_files import MANIFEST_NAME, discover_project_file, project_file
 from std.fs.locking import FileLock
 from pub::internal_models.unit_document import (
     UnitCoverageRecord, UnitLoafRecord, UnitRecord, encode_unit_document, unit_document_text,
@@ -351,19 +352,42 @@ pub def project_root_of(source: Path) -> Option[Path]:
     return None
 
 
+pub def command_project(operand: Path, report_retired: bool = false) -> Result[Option[Path], str]:
+    """Select a file or directory operand's project, inspecting each missed manifest before moving up."""
+    if operand.is_dir():
+        return owning_project(operand.joinpath(MANIFEST_NAME), report_retired, list_misses=true)
+    return owning_project(operand, report_retired, list_misses=true)
+
+
 pub def discovered_project(source: Path) -> Result[Option[Path], str]:
+    """Select a source's project with exact spelling, refusing a retired manifest at its point of discovery."""
+    return owning_project(source, report_retired=true, list_misses=false)
+
+
+def owning_project(
+    source: Path, report_retired: bool, list_misses: bool,
+) -> Result[Option[Path], str]:
     """
-    The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml`. A file
-    in a virtual workspace's tree that lies in none of its members belongs to none (`stands_alone`).
+    The project `source` belongs to, refusing a directory on the way that holds `incan.toml` and no `loaf.toml` when
+    `report_retired` asks for it, else stopping there with none. A file in a virtual workspace's tree that lies in
+    none of its members belongs to none (`stands_alone`). With `list_misses`, a command operand's directory that has
+    no `loaf.toml` is inspected for one named in another case before its parent is considered; internal source
+    selection runs after the command admitted its project and probes the exact name only.
     """
-    for manifest in manifest_candidates(source):
-        if manifest.is_file():
-            if stands_alone(source, manifest.parent()):
+    candidates = manifest_candidates(source)
+    for manifest in candidates:
+        directory = manifest.parent()
+        present = match list_misses:
+            true => discover_project_file(manifest)?
+            false => project_file(manifest)?
+        if present:
+            if stands_alone(source, directory):
                 return Ok(None)
-            return Ok(Some(manifest.parent()))
-        match retired_refusal(manifest.parent()):
-            Some(reason) => return Err(reason)
-            None => pass
+            return Ok(Some(directory))
+        if let Some(reason) = retired_refusal(directory):
+            if report_retired:
+                return Err(reason)
+            return Ok(None)
     return Ok(None)
 
 
@@ -397,13 +421,13 @@ pub def manifest_candidates(source: Path) -> list[Path]:
         Ok(absolute) => directory = absolute.parent()
         Err(_) => pass
     while true:
-        candidates.append(directory.joinpath("loaf.toml"))
+        candidates.append(directory.joinpath(MANIFEST_NAME))
         parent = directory.parent()
         if parent.0 == directory.0:
             return candidates
         if names_current_directory(parent.0):
             if not names_current_directory(directory.0) and not directory.0.startswith("/"):
-                candidates.append(Path("./loaf.toml"))
+                candidates.append(Path(".").joinpath(MANIFEST_NAME))
             return candidates
         directory = parent
     return candidates

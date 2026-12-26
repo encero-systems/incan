@@ -525,6 +525,24 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
     return Ok(stopped)
 
 
+pub def serving_engines(root: Path) -> Result[int, str]:
+    """
+    How many engines the store at `root` records that are still alive, of any generation: each holds its lifetime
+    lock until it ends, and the operating system releases that lock only then. Nothing is asked to stop.
+    """
+    directory = root.joinpath("engine")
+    if not directory.is_dir():
+        return Ok(0)
+    mut serving = 0
+    for record in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if not record.name().startswith(IDENTITY_RECORD):
+            continue
+        lifetime = directory.joinpath(f"service-{record.name()[len(IDENTITY_RECORD):]}.lock").0
+        if not service_available(lifetime).map_err((refusal) => refusal.detail)?:
+            serving += 1
+    return Ok(serving)
+
+
 pub def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]:
     """Read one engine's recorded identity; the store's owner is the only peer an engine admits."""
     text = record.read_text("utf-8", "strict").map_err((error) => transport(error.message()))?

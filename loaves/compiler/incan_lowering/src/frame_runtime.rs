@@ -82,6 +82,8 @@ pub(crate) enum FrameRuntimeCall {
     InitializeInvocation,
     /// Install the process panic hook for a selected entry.
     InitializePanicHook,
+    /// Install the same hook for a collected test, reporting through the test harness's capture.
+    InitializeTestPanicHook,
     /// Verify a checked f32 value at the native boundary.
     ValidateFloat,
     /// Materialize a checked decimal literal at its exact coefficient and written scale.
@@ -130,6 +132,7 @@ impl FrameRuntimeCall {
         match self {
             Self::InitializeInvocation => ("incan_native_runtime::initialize_invocation", &[], PlanType::Unit),
             Self::InitializePanicHook => ("incan_native_runtime::initialize_panic_hook", &[], PlanType::Unit),
+            Self::InitializeTestPanicHook => ("incan_native_runtime::initialize_test_panic_hook", &[], PlanType::Unit),
             Self::ValidateFloat => (REQUIRE_FINITE_F32, &[PlanType::F32], PlanType::F32),
             Self::DecimalFromParts => (
                 "incan_native_runtime::decimal_from_parts",

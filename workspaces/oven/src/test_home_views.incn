@@ -1,9 +1,10 @@
 """Every home binds its own view of the bakery its configuration selects on its first build (BE-01)."""
 
+from rust::std::process import Command
 from std.fs import Path
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
 from engine_client import admitted_installation, project_view_name, record_installation
-from home_views import REBIND_COMMAND, bind_home_view, rebind_home_view
+from home_views import REBIND_COMMAND, bind_home_view, binding_note, rebind_home_view
 from pub::incan_platform.store import HOME_VIEW, begin, commit, get, put
 from store_path_conversion import snapshot
 from scratch import scratch_directory
@@ -57,6 +58,10 @@ pub def test_a_replaced_bakery_is_refused_with_its_recovery_and_rebind_binds_the
         Err(reason) =>
             assert "the bakery was replaced" in reason, reason
             assert f"run `{REBIND_COMMAND}`" in reason, reason
+            assert home.joinpath("bakery.view").0 in reason and shared.0 in reason, reason
+    match binding_note(home, configured)?:
+        Some(note) => assert "names another bakery" in note and f"run `{REBIND_COMMAND}`" in note, note
+        None => return Err("bakery status said nothing of a replaced bakery")
     rebound, created = rebind_home_view(home, configured)?
     assert created, "rebinding a replaced bakery kept the old view"
     assert rebound != first_view, "rebinding reused the replaced bakery's view"
@@ -67,6 +72,31 @@ pub def test_a_replaced_bakery_is_refused_with_its_recovery_and_rebind_binds_the
         Ok(_) => return Err("an invocation's INCAN_BAKERY was bound to the home")
         Err(reason) => assert BAKERY_OVERRIDE in reason, reason
     assert field(home, "home_view")? == rebound
+    return Ok(None)
+
+
+pub def test_a_copied_bakery_keeps_the_view_and_is_bound_at_its_new_place() -> Result[None, str]:
+    """
+    A home whose descriptor names a bakery elsewhere, with the identity of the bakery at its configured place, as a
+    copied home's does, keeps its view and is bound to the configured place by its next build; until then bakery
+    status says so, and afterwards says nothing.
+    """
+    scratch = scratch_directory()?
+    original = scratch.path().joinpath("original")
+    copied = scratch.path().joinpath("copied")
+    home = scratch.path().joinpath("home")
+    io_result(home.mkdir(true, true))?
+    view = bound(bind_home_view(home, BakeryLocation(path=original, source="config"))?)?
+    cloned = Command.new("/bin/cp").args(["-c", "-R", "-p", original.0, copied.0]).status()
+    assert io_result(cloned)?.success(), "the bakery could not be copied"
+    configured = BakeryLocation(path=copied, source="config")
+    match binding_note(home, configured)?:
+        Some(note) => assert "names this bakery" in note and original.0 in note and copied.0 in note, note
+        None => return Err("bakery status said nothing of a descriptor naming the original bakery")
+    assert field(home, "locator")? == original.0, "reading the status rebound the home"
+    assert bound(bind_home_view(home, configured)?)? == view, "a copied bakery drew another view"
+    assert field(home, "locator")? == copied.0, "the build left the descriptor naming the original bakery"
+    assert binding_note(home, configured)? is None, "bakery status still reports a bound descriptor"
     return Ok(None)
 
 

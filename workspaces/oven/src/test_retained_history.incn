@@ -17,12 +17,12 @@ from compiler_graph_records import OutputSlots, decode_record_key, family_output
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import signature_key
 from files import make_directory, write
-from json_fields import required_int
-from lowering_record_fixtures import command_proof
+from json_fields import required_int, required_text
+from lowering_record_fixtures import command_proof, engine_trace_records
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot
-from engine_protocol_fixtures import linked_home, owner_stop
+from engine_protocol_fixtures import json_text_is, linked_home, owner_stop
 
 
 pub def test_a_removed_method_reading_a_removed_field_leaves_no_refusal_behind() -> Result[None, str]:
@@ -51,9 +51,9 @@ pub def test_a_retained_record_whose_input_is_gone_is_compiled_fresh_after_one_r
     """
     A record a retained method read is withdrawn from the store, as a request that changed it without retiring its
     readers would leave it, and the module's plans are withdrawn so the method is lowered again. The next build meets
-    the method's retained record, runs once more with every record validated, and prints what the program computes;
-    the report counts one retry, and the home's journal names it. The fresh record replaces the stale one, so the build
-    after that runs once.
+    the method's retained record at selection, selects once more with every record validated, compiles the program
+    once and prints what it computes; the report counts one retry, and the home's journal names it. The fresh record
+    replaces the stale one, so the build after that runs once.
     """
     scratch = scratch_directory()?
     home = linked_home(scratch.path().joinpath("home"))?
@@ -71,8 +71,12 @@ pub def test_a_retained_record_whose_input_is_gone_is_compiled_fresh_after_one_r
         retire_output(removal, LOWERING_PROFILE, decode_record_key(output)?)?
     _ = store_result(commit(removal))?
     write(app.joinpath("src/main.incn"), program("Ledger(kept=3, dropped=1).total()"))?
-    retried = run(app, home, store)?
+    trace = scratch.path().joinpath("trace")
+    make_directory(trace)?
+    retried = run(app, home, store, Some(trace))?
     assert retried.value == "4", f"the retried build printed {retried.value}"
+    compiled = program_compiles(trace)?
+    assert compiled == 1, f"the build that met a stale record compiled its program {compiled} times"
     assert required_int(retried.report, "stale_retries")? == 1, "the report counts another number of retries"
     journal = io_result(home.joinpath("owners/engine-stale-retries").read_text("utf-8", "strict"))?
     entries = [entry for entry in journal.split("\n") if entry != ""]
@@ -594,22 +598,35 @@ model Ran:
     pub value: str
 
 
-def run(app: Path, home: Path, store: Path) -> Result[Ran, str]:
-    """Run the program in release from `home`, as the lowering records are published, with an engine report."""
-    outcome = Command
-        .new(binary())
-        .args(["run", "src/main.incn", "--profile", "release", "--engine-report"])
-        .current_dir(app.0)
-        .env("INCAN_HOME", home.0)
-        .env("INCAN_BAKERY", store.0)
-        .env_remove("INCAN_ENGINE_TRACE")
-        .output()
-        .map_err((error) => str(error))?
+def run(app: Path, home: Path, store: Path, trace: Option[Path] = None) -> Result[Ran, str]:
+    """
+    Run the program in release from `home`, as the lowering records are published, with an engine report, and with
+    the engine's trace in `trace` when one is given.
+    """
+    mut command = Command.new(binary())
+    command.args(["run", "src/main.incn", "--profile", "release", "--engine-report"]).current_dir(app.0)
+    command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    if let Some(directory) = trace:
+        command.env("INCAN_ENGINE_TRACE", directory.0)
+    outcome = command.output().map_err((error) => str(error))?
     printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
     if not outcome.status.success():
         return Err(f"run failed: {printed}{str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
     lines = printed.split("\n")
     return Ok(Ran(report=command_proof(outcome.stdout)?, value="\n".join(lines[1:]).strip()))
+
+
+def program_compiles(trace: Path) -> Result[int, str]:
+    """How many native compiles of a program the trace's completed invocations name."""
+    mut compiles = 0
+    for record in engine_trace_records(trace)?:
+        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
+            continue
+        if required_text(record, "function")?.endswith("::native_codegen_completed"):
+            if let Some(fields) = record.get("fields"):
+                if json_text_is(fields, "kind", "Program"):
+                    compiles += 1
+    return Ok(compiles)
 
 
 def binary() -> str:

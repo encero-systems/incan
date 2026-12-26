@@ -6,7 +6,9 @@ from std.hash import sha256
 from std.json import JsonValue
 from home_paths import home
 from retained_reading_records import DESUGARER, ReadingKind
-from retained_readings import recall, retain_content
+from observation import PROVEN_STAMP_PREFIX, observe, observed_metadata
+from publication import place
+from retained_readings import INSTALLED_DIGEST, installed_content, recall, retain_content, retain_placed_digest
 from scratch import scratch_directory
 from files import json_text, parse_json, read_bytes
 from pub::incan_platform.error_text import io_result
@@ -78,3 +80,60 @@ pub def test_home_cache_reads_legacy_lock_and_publishes_typed_replacement() -> R
     io_result(typed.unlink())?
     io_result(legacy.unlink())?
     return Ok(None)
+
+
+pub def test_installed_content_hashes_each_file_generation_once() -> Result[None, str]:
+    """The bytes come with their digest; a retained generation is not hashed again, and a rewrite is."""
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("archive.a")
+    io_result(source.write_bytes(b"first generation"))?
+    content, digest = installed_content(source)?
+    assert content == b"first generation"
+    assert digest == hexlify(sha256.digest(content))
+    stamp = PROVEN_STAMP_PREFIX + observe(source)?.stamp
+    match recall(source, INSTALLED_DIGEST, stamp):
+        None => return Err("the first read retained no digest for its file generation")
+        Some(found) => assert found.as_str() == Some(digest)
+    # A retained value that no hash could give shows that the unchanged generation is not hashed again.
+    record = reading_path(source)?
+    marker = "00000000000000000000000000000000" + "00000000000000000000000000000000"
+    io_result(record.write_bytes(ReadingKind.Digest.encode(source.0, INSTALLED_DIGEST, stamp, JsonValue.string(marker))?))?
+    again, recalled = installed_content(source)?
+    assert again == content and recalled == marker
+    io_result(source.write_bytes(b"second generation"))?
+    rewritten, renewed = installed_content(source)?
+    assert rewritten == b"second generation"
+    assert renewed == hexlify(sha256.digest(rewritten))
+    io_result(record.unlink())?
+    return Ok(None)
+
+
+pub def test_a_placed_file_keeps_the_digest_hashed_before_its_move() -> Result[None, str]:
+    """A moved file keeps the digest of its staged bytes; a file written again after its hash does not."""
+    scratch = scratch_directory()?
+    staged = scratch.path().joinpath("staged.o")
+    placed = scratch.path().joinpath("placed.o")
+    io_result(staged.write_bytes(b"object bytes"))?
+    hashed = observed_metadata(staged)?
+    digest = hexlify(sha256.digest(b"object bytes"))
+    place(staged, placed)?
+    retain_placed_digest(placed, hashed, digest)
+    match recall(placed, INSTALLED_DIGEST, PROVEN_STAMP_PREFIX + observe(placed)?.stamp):
+        None => return Err("the placed file kept no digest")
+        Some(found) => assert found.as_str() == Some(digest)
+    rewritten = scratch.path().joinpath("rewritten.o")
+    changed = scratch.path().joinpath("changed.o")
+    io_result(rewritten.write_bytes(b"object bytes"))?
+    earlier = observed_metadata(rewritten)?
+    io_result(rewritten.write_bytes(b"other object bytes"))?
+    place(rewritten, changed)?
+    retain_placed_digest(changed, earlier, digest)
+    assert recall(changed, INSTALLED_DIGEST, PROVEN_STAMP_PREFIX + observe(changed)?.stamp) is None
+    io_result(reading_path(placed)?.unlink())?
+    return Ok(None)
+
+
+def reading_path(source: Path) -> Result[Path, str]:
+    """Where the home keeps the installed digest retained for `source`."""
+    name = hexlify(sha256.digest(f"{source.0}\n{INSTALLED_DIGEST}".encode("utf-8")))[:32]
+    return Ok(home()?.joinpath("cache").joinpath("retained-readings").joinpath(name + ".crumb"))

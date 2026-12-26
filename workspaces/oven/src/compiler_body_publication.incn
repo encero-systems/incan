@@ -81,6 +81,7 @@ from compiler_lowering_settlement import require_plan_refusal, settle_reported_l
 from compiler_plan_entry import stage_entry_plan
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
 from stale_retention import StaleKind, StaleRetention
+from retained_receipt_selection import retained_declaration_families
 from selected_provider_call_shapes import (
     ProviderCallShapeSelection, namespace_provider_bindings,
 )
@@ -220,12 +221,23 @@ pub def prepare_compiled_bodies(
     mut inputs: CompiledBodyInputs = CompiledBodyInputs(),
     selection: BodyPublicationSelection = BodyPublicationSelection(),
 ) -> Result[PreparedCompiledBodies, str]:
+    """Stage one successful compiler sidecar whose retained owners' receipts selection did not read beforehand."""
+    mut receipts = PublicationLocalReceipts.open(selection.selected, inputs.plan_output is not None)
+    return prepare_selected_bodies(transaction, unit, output, inputs, selection, receipts)
+
+
+pub def prepare_selected_bodies(
+    transaction: Transaction, unit: UnitDescription, output: Path,
+    mut inputs: CompiledBodyInputs, selection: BodyPublicationSelection, mut local_receipts: PublicationLocalReceipts,
+) -> Result[PreparedCompiledBodies, str]:
     """
     Stage one successful compiler sidecar through source projections and witnessed checker evaluations.
 
     `retained` are the records the engine selected for the compiler; `restored` names the owners the compiler reports
     it restored. Only an owner in both was reused: a selected record the compiler refused was checked afresh, and an
     owner the compiler names whose record the engine did not select was checked afresh too.
+    `local_receipts` hold the retained owners' local receipts and declaration inputs that selection read before the
+    compile; the publication reads none of them from the graph again.
 
     1. Authenticate the bounded sidecar through the shared checker codec.
     2. Stage each source projection and declaration value before any body receipt reads them.
@@ -248,10 +260,9 @@ pub def prepare_compiled_bodies(
     if len(authenticated.reuse.owners) > 0 or len(authenticated.reuse.namespaces) > 0:
         staged.source.bind_selected(selection.selected, inputs.cutoff)
     order = authenticated.order
-    executable, local_receipts = stage_compiled_scope_and_namespaces(
+    executable = stage_compiled_scope_and_namespaces(
         staged, unit, authenticated, origin, selection.selected, selection.retained, inputs.cutoff,
-        inputs.plan_output is not None,
-        inputs.provider_shapes, inputs.documentation,
+        inputs.provider_shapes, inputs.documentation, local_receipts,
     )?
     # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
@@ -364,9 +375,9 @@ def stage_compiled_scope_and_namespaces(
     mut staged: BorrowedMut[StagedCompiledBodySources], unit: Borrowed[UnitDescription],
     authenticated: Borrowed[AuthenticatedCompiledBodies],
     origin: str, selected: Option[Snapshot], retained: list[SelectedBodyRecord],
-    cutoff: EditCutoff, has_plan: bool, provider_shapes: Borrowed[ProviderCallShapeSelection],
-    documentation: SignatureDocSelection,
-) -> Result[tuple[ExecutableCallInputs, PublicationLocalReceipts], str]:
+    cutoff: EditCutoff, provider_shapes: Borrowed[ProviderCallShapeSelection],
+    documentation: SignatureDocSelection, mut local_receipts: BorrowedMut[PublicationLocalReceipts],
+) -> Result[ExecutableCallInputs, str]:
     """Stage scope, namespace order and namespaces in the same transaction as their dependent bodies."""
     staging_scope = begin_work()
     stage_executable_scopes(staged.transaction, staged.source, authenticated.scopes)
@@ -387,7 +398,6 @@ def stage_compiled_scope_and_namespaces(
             stage_put(staged.transaction, "incan.compiler.namespace-order\t" + position.evidence, position.certificate)
             staged_certificates.add(position.evidence)
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
-    mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     rechecked_modules = set([namespace.module for namespace in authenticated.outputs.namespaces])
     namespace_retained = [
         record for record in retained
@@ -415,7 +425,7 @@ def stage_compiled_scope_and_namespaces(
         order, executable, dependencies.modules, authenticated.layouts, authenticated.scopes,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-namespace-staging", staging_namespaces)
-    return Ok((executable, local_receipts))
+    return Ok(executable)
 
 
 def bound_rust_inputs(
@@ -896,6 +906,7 @@ def lowering_witnesses(
     if len(retained) == 0:
         return Ok(Ok(witnesses))
     reader = prepare_executable_owner_reader()?
+    families = retained_declaration_families()
     for record in retained:
         if record.identity in witnessed:
             continue
@@ -945,22 +956,11 @@ def lowering_witnesses(
                             return Err("retained lowering owner has no currently selected provider call shape")
                         signatures.append(input)
                         continue
-                    if input.family in [
-                        "declaration",
-                        "declaration-slot",
-                        "declaration-signature",
-                        "module-feature-selection",
-                        "declaration-index",
-                        "owner-census",
-                        "scope-name",
-                        # Only an editable dependency's declaration is a checked owner's span read.
-                        "owner-span",
-                        SourceFamily.PublishedDocumentation.value(),
-                    ]:
+                    if input.family in families:
                         encoded = encode_record_key(input)?
                         # The selected receipt names this read. Under the cutoff it is the first read of the frame.
                         note_graph_witness_demand(prior, local.root, ordinal, encoded)
-                        value = match store_result(get(prior, encoded))?:
+                        value = match local_receipts.input(prior, encoded)?:
                             None =>
                                 return Ok(Err(
                                     StaleRetention(kind=StaleKind.AbsentInput, owner=record.identity, detail=encoded),

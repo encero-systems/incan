@@ -1,4 +1,4 @@
-"""Fixture staging preserves declared paths and confines them to the fixtures tree."""
+"""Fixture discovery and staging preserve authored names and declared paths."""
 
 from rust::std::env::consts import OS
 from std.fs import Path
@@ -25,6 +25,49 @@ def test_discovery_ignores_only_stale_fixture_output() -> Result[None, str]:
     return Ok(None)
 
 
+def test_fixture_filenames_require_exact_spelling() -> Result[None, str]:
+    """Refuse the stored spelling of a case's reserved filenames and stage the valid project (#4553)."""
+    location = io_result(TemporaryDirectory.try_new())?
+    fixtures = location.path().joinpath("fixtures")
+    entry = fixtures.joinpath("behavior/discovery/exact_names")
+    manifest = '[project]\nname = "exact_names"\nversion = "0.1.0"\n'
+    program = '# behavior: accepts the exact filenames\n# expect-stdout:\ndef main() -> None:\n    pass\n'
+    make_directory(entry.joinpath("src"))?
+    write(entry.joinpath("src/main.incn"), program)?
+    wrong_manifest = entry.joinpath("Loaf.toml")
+    write(wrong_manifest, manifest)?
+    assert_filename_refused(fixtures, wrong_manifest, "loaf.toml")?
+    io_result(wrong_manifest.unlink())?
+    write(entry.joinpath("loaf.toml"), manifest)?
+
+    wrong_lock = entry.joinpath("Oven.lock")
+    write(wrong_lock, "")?
+    assert_filename_refused(fixtures, wrong_lock, "oven.lock")?
+    io_result(wrong_lock.unlink())?
+
+    io_result(entry.joinpath("src/main.incn").unlink())?
+    wrong_main = entry.joinpath("src/Main.incn")
+    write(wrong_main, program)?
+    assert_filename_refused(fixtures, wrong_main, "main.incn")?
+    io_result(wrong_main.unlink())?
+    write(entry.joinpath("src/main.incn"), program)?
+
+    cases = discover_family(fixtures, "behavior")?
+    assert [fixture.case_name() for fixture in cases] == ["behavior/discovery/exact_names"]
+    project = materialize(cases[0], location.path().joinpath("scratch"))?
+    assert read(project.joinpath("loaf.toml"))? == manifest
+    assert read(project.joinpath("src/main.incn"))? == program
+    return Ok(None)
+
+
+def assert_filename_refused(fixtures: Path, found: Path, expected: str) -> Result[None, str]:
+    """Require the refusal to identify both the actual entry and its canonical filename."""
+    match discover_family(fixtures, "behavior"):
+        Ok(_) => return Err(f"discovery accepted the spelling of {found.0}")
+        Err(reason) => assert reason == f"{found.0}: found `{found.name()}`; expected `{expected}`", reason
+    return Ok(None)
+
+
 def test_stages_declared_dependencies_beside_an_isolated_case() -> Result[None, str]:
     """Keep the original manifest, reuse the prepared target, and prune stale dependency inputs."""
     location = io_result(TemporaryDirectory.try_new())?
@@ -48,11 +91,14 @@ def test_stages_declared_dependencies_beside_an_isolated_case() -> Result[None, 
     assert read(first_dependency.joinpath("src/lib.incn"))? == "# shared source\n"
     assert not first_dependency.is_symlink()
     assert not first_dependency.parent().joinpath("unrelated").exists()
+    new_source = cases[0].entry.joinpath("src/added.incn")
+    write(new_source, "# added since discovery\n")?
     make_directory(first.joinpath("target"))?
     write(first.joinpath("target/kept"), "prepared output")?
     io_result(dependency.joinpath("src/lib.incn").unlink())?
     write(dependency.joinpath("src/shared.incn"), "# edited source\n")?
     _ = materialize(cases[0], scratch)?
+    assert read(first.joinpath("src/added.incn"))? == "# added since discovery\n"
     assert read(first.joinpath("target/kept"))? == "prepared output"
     assert read(first_dependency.joinpath("src/shared.incn"))? == "# edited source\n"
     assert not first_dependency.joinpath("src/lib.incn").exists()

@@ -14,8 +14,10 @@ earlier one; `target` takes the rest with it.
 from std.fs import Path
 from std.fs.locking import FileLock
 from files import make_directory
+from jec import begin as begin_work, record as record_work
 from observation import query_status, trace
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace import Operation
 from unit_freshness import fingerprint
 
 
@@ -26,22 +28,26 @@ pub model MacroSession:
     held: FileLock
 
     @staticmethod
-    pub def claim(units: Path, name: str, unit: list[str], authority: list[str]) -> Result[Option[MacroSession], str]:
+    pub def claim(units: Path, name: str, unit: list[str], authority: list[str]) -> Result[MacroSession, str]:
         """
         Hold the state that the unit `unit` of the crate `name` keeps in `units` under `authority`, its macros and its
-        compiler. While another request holds the unit there is none: that compile runs without earlier state and
-        leaves none.
+        compiler. While another request holds the unit, wait for it: a compile without the unit's state would give the
+        unit other bytes. The wait is recorded as its own operation, apart from compile time.
         """
         owner = units.joinpath(f".{name}.{fingerprint([name] + unit)?[:16]}.macro-session")
         make_directory(owner)?
         directory = owner.joinpath(fingerprint(authority)?)
-        match io_result(owner.joinpath("session").try_lock_exclusive())?:
-            None =>
-                trace(f"native macro session busy: {owner.0}")
-                return Ok(None)
-            Some(held) =>
-                make_directory(directory)?
-                return Ok(Some(MacroSession(directory=directory, held=held)))
+        lock = owner.joinpath("session")
+        if let Some(free) = io_result(lock.try_lock_exclusive())?:
+            make_directory(directory)?
+            return Ok(MacroSession(directory=directory, held=free))
+        trace(f"native macro session busy, waiting: {owner.0}")
+        waiting = begin_work()
+        waited = io_result(lock.lock_exclusive())
+        record_work(Operation.NativeSessionWait, lock.0, waiting)
+        held = waited?
+        make_directory(directory)?
+        return Ok(MacroSession(directory=directory, held=held))
 
     pub def grant(self) -> Result[str, str]:
         """Name the folder and the file object a compiler process is granted, by which a retained one is reused."""

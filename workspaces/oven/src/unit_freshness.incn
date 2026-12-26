@@ -925,7 +925,7 @@ def replaced_output(outputs: list[Path], recorded: list[str], first: int) -> Res
     return Ok("")
 
 
-def changed_kinds(recorded: list[str], parts: list[str]) -> str:
+pub def changed_kinds(recorded: list[str], parts: list[str]) -> str:
     """The kinds of input whose digest differs from the recorded one, as a list in words."""
     mut kinds: list[str] = []
     for part in parts:

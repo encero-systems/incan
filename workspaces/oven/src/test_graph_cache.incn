@@ -1,7 +1,7 @@
 """A published graph's relationships are read by the keys a term selects; its origins and digest once."""
 
 from std.fs import Path
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from rust::std::os::unix::net import UnixListener
 from rust::std::time import Instant
 from std.json import JsonValue, parse

@@ -1,0 +1,274 @@
+"""
+Each store generation keeps its own store in a Bakery location: two generations are used in turn without a manual
+step, a new generation's folder says once that it starts beside another, status lists every generation, collection
+touches only its own, and only the home's default location loses an older generation that no installed toolchain uses.
+"""
+
+from rust::std::mem import drop
+from std.fs import Path
+from bakery_generations import retire_orphaned_generations
+from bakery_roots import collect
+from files import make_directory, write
+from generation_folders import folder_generation, provision_generation
+from home_paths import BAKERY_OVERRIDE, BakeryLocation, select_bakery
+from home_views import bind_home_view
+from scratch import scratch_directory
+from store_path_conversion import snapshot
+from storage_admission import tree_bytes
+from store_status import status_text, store_status
+from pub::incan_platform.store import begin, commit, get, put, view_descriptor
+from pub::incan_platform.error_text import io_result, store_result
+
+
+def located(location: Path, source: str, generation: int) -> BakeryLocation:
+    """The store of `generation` in `location`, as a selection from `source` names it."""
+    mut path = location
+    if generation > 4:
+        path = location.joinpath(f"g{generation}")
+    return BakeryLocation(path=path, source=source, location=location, generation=generation)
+
+
+def store_record(store: Path, key: str, text: str) -> Result[None, str]:
+    """Commit one record to the store at `store`."""
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), key, text.encode("utf-8"))))?
+    return Ok(None)
+
+
+def stored(store: Path, key: str) -> Result[str, str]:
+    """The text of one record of the store at `store`, or empty when it has none."""
+    match store_result(get(store_result(snapshot(store))?, key))?:
+        Some(value) => return value.decode("utf-8").map_err((error) => str(error))
+        None => return Ok("")
+
+
+def recorded(_toolchain: Path) -> Result[bool, str]:
+    """A catalog that records every installation."""
+    return Ok(true)
+
+
+def unrecorded(_toolchain: Path) -> Result[bool, str]:
+    """A catalog that records no installation."""
+    return Ok(false)
+
+
+def listing(directory: Path, prefix: str = "") -> Result[list[str], str]:
+    """Every file below `directory` with its length, sorted."""
+    mut found: list[str] = []
+    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        name = f"{prefix}{entry.name()}"
+        if entry.is_dir() and not entry.is_symlink():
+            found = found + listing(entry, f"{name}/")?
+        else:
+            found.append(f"{name} {len(entry.read_bytes().map_err((error) => f"cannot {error.message()}")?)}")
+    return Ok(sorted(found))
+
+
+pub def test_two_store_generations_in_one_location_are_used_in_turn_without_a_manual_step() -> Result[None, str]:
+    """
+    One home configured onto one location selects the location itself for generation 4 and `g6` in it for generation
+    6. Each generation binds its own view through its own descriptor and keeps it when the home switches back and
+    forth, so neither ever asks for a rebind, and neither store sees the other's records.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    location = scratch.path().joinpath("shared")
+    make_directory(home)?
+    write(home.joinpath("config.toml"), f"[storage]\nroot = \"{location.0}\"\n")?
+    older = select_bakery("", Ok(home), 4)?
+    newer = select_bakery("", Ok(home), 6)?
+    assert older.path.0 == location.0 and older.resolved().0 == location.0, older.path.0
+    assert newer.path.0 == location.joinpath("g6").0 and newer.resolved().0 == location.0, newer.path.0
+    explicit = select_bakery(location.0, Ok(home), 6)?
+    assert explicit.path.0 == location.joinpath("g6").0 and explicit.source == BAKERY_OVERRIDE, explicit.path.0
+    mut views: list[str] = []
+    for selected in [older, newer]:
+        _ = provision_generation(selected.resolved(), selected.generation)?
+        match bind_home_view(home, selected)?:
+            Some(view) => views.append(view)
+            None => return Err("a configured location bound no view")
+    store_record(older.path, "generation", "four")?
+    store_record(newer.path, "generation", "six")?
+    for turn in range(2):
+        for index in range(2):
+            selected = [older, newer][index]
+            match bind_home_view(home, selected)?:
+                Some(view) => assert view == views[index], f"turn {turn}: generation {selected.generation} rebound"
+                None => return Err("a configured location bound no view")
+    assert home.joinpath("bakery.view").is_file() and home.joinpath("bakery-g6.view").is_file()
+    assert stored(older.path, "generation")? == "four" and stored(newer.path, "generation")? == "six"
+    return Ok(None)
+
+
+pub def test_a_generation_folder_says_once_at_creation_that_another_generation_is_beside_it() -> Result[None, str]:
+    """
+    Creating a generation's folder beside another generation's store returns one line naming both; the next selection
+    finds the folder and says nothing. A folder created in an empty location, and the unsuffixed generation, which is
+    the location itself, say nothing.
+    """
+    scratch = scratch_directory()?
+    location = scratch.path().joinpath("bakery")
+    store_record(location, "generation", "four")?
+    match provision_generation(location, 6)?:
+        None => return Err("a new generation's folder beside another store said nothing")
+        Some(line) =>
+            assert f"generation 6 starts at {location.joinpath("g6").0}" in line, line
+            assert f"generation 4 at {location.0}" in line, line
+    assert location.joinpath("g6").is_dir()
+    assert provision_generation(location, 6)? is None, "a folder that exists was announced again"
+    assert provision_generation(location, 4)? is None, "the unsuffixed generation was announced"
+    empty = scratch.path().joinpath("empty")
+    assert provision_generation(empty, 7)? is None, "a folder in an empty location was announced"
+    assert empty.joinpath("g7").is_dir()
+    for name, generation in [("g6", 6), ("g12", 12)]:
+        match folder_generation(name):
+            Some(found) => assert found == generation, name
+            None => return Err(f"{name} is no generation folder")
+    for name in ["g4", "g3", "g", "g06", "g6x", "segments", "gold"]:
+        assert folder_generation(name) is None, name
+    return Ok(None)
+
+
+pub def test_bakery_status_lists_each_store_generation_with_its_folder_and_size() -> Result[None, str]:
+    """
+    Status of either generation's store names every generation's folder and size and which one this toolchain uses;
+    in a location a setting selects, the other generation can be deleted once no toolchain of it uses it. The total
+    counts only the selected generation's store.
+    """
+    scratch = scratch_directory()?
+    location = scratch.path().joinpath("bakery")
+    older = located(location, "config", 4)
+    newer = located(location, "config", 6)
+    store_record(older.path, "generation", "four")?
+    store_record(newer.path, "generation", "six")?
+    for selected, other in [(older, newer), (newer, older)]:
+        status = store_status(selected)?
+        readable = status_text(status)
+        assert f"generation {selected.generation}: {selected.path.0}," in readable, readable
+        assert "this toolchain's" in readable, readable
+        assert f"generation {other.generation}: {other.path.0}," in readable, readable
+        note = f"can be deleted once no toolchain of generation {other.generation} uses it"
+        assert note in readable, readable
+    unsuffixed = store_status(older)?.total_bytes
+    folder = store_status(newer)?.total_bytes
+    whole = tree_bytes(location)
+    assert 0 < unsuffixed and unsuffixed < whole and 0 < folder and folder < whole, f"{unsuffixed}, {folder} of {whole}"
+    return Ok(None)
+
+
+pub def test_a_collection_touches_only_its_own_generation() -> Result[None, str]:
+    """Collecting one generation's store leaves every file of the other generation's store as it was."""
+    scratch = scratch_directory()?
+    location = scratch.path().joinpath("bakery")
+    older = located(location, "config", 4)
+    newer = located(location, "config", 6)
+    for turn in range(3):
+        store_record(older.path, f"older-{turn}", "four")?
+        store_record(newer.path, f"newer-{turn}", "six")?
+    before = listing(newer.path)?
+    _ = collect(older.path, 0)?
+    assert listing(newer.path)? == before, "collecting generation 4 changed generation 6's store"
+    unsuffixed = [entry for entry in listing(location)? if not entry.startswith("g6/")]
+    _ = collect(newer.path, 0)?
+    after = [entry for entry in listing(location)? if not entry.startswith("g6/")]
+    assert after == unsuffixed, "collecting generation 6 changed generation 4's store"
+    assert stored(older.path, "older-2")? == "four" and stored(newer.path, "newer-2")? == "six"
+    return Ok(None)
+
+
+pub def test_an_orphaned_generation_in_the_default_location_is_removed() -> Result[None, str]:
+    """
+    In the home's default location, an older generation's store stays while an installed toolchain is one this
+    generation's catalog does not record, and goes, with one line, once every installed toolchain is recorded. A newer
+    generation's store stays either way.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home.joinpath("toolchains").joinpath(".generation-a"))?
+    location = home.joinpath("bakery")
+    older = located(location, "default", 4)
+    current = located(location, "default", 6)
+    store_record(older.path, "generation", "four")?
+    store_record(current.path, "generation", "six")?
+    make_directory(location.joinpath("g7"))?
+    write(location.joinpath("g7").joinpath("FORMAT"), "incan.segment-store/7\n")?
+    kept = retire_orphaned_generations(current, home, (toolchain) => unrecorded(toolchain))?
+    assert len(kept) == 0, "a generation was removed while an installed toolchain is not recorded"
+    assert location.joinpath("CURRENT").is_file()
+    lines = retire_orphaned_generations(current, home, (toolchain) => recorded(toolchain))?
+    assert len(lines) == 1 and f"generation 4 at {location.0}" in lines[0], ", ".join(lines)
+    assert f"no toolchain installed in {home.0} uses it" in lines[0], lines[0]
+    remaining = sorted([entry.name() for entry in location.iterdir().map_err((error) => error.message())?])
+    assert remaining == ["g6", "g7"], ", ".join(remaining)
+    assert stored(current.path, "generation")? == "six"
+    again = retire_orphaned_generations(current, home, (toolchain) => recorded(toolchain))?
+    assert len(again) == 0, "a second collection removed a store again"
+    return Ok(None)
+
+
+pub def test_an_orphaned_generation_in_an_explicit_location_is_kept() -> Result[None, str]:
+    """
+    In a location `INCAN_BAKERY` or `[storage] root` selects, collection removes no generation's store, even when
+    every installed toolchain is recorded; status says the older one can be deleted once no toolchain of it uses it.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home.joinpath("toolchains").joinpath(".generation-a"))?
+    location = scratch.path().joinpath("chosen")
+    store_record(location, "generation", "four")?
+    for source in ["config", BAKERY_OVERRIDE]:
+        current = located(location, source, 6)
+        store_record(current.path, "generation", "six")?
+        removed = retire_orphaned_generations(current, home, (toolchain) => recorded(toolchain))?
+        assert len(removed) == 0, f"a location {source} selects lost a generation"
+        assert stored(location, "generation")? == "four", source
+        readable = status_text(store_status(current)?)
+        assert "can be deleted once no toolchain of generation 4 uses it" in readable, readable
+    return Ok(None)
+
+
+pub def test_an_older_store_an_engine_still_serves_is_kept_until_the_engine_ends() -> Result[None, str]:
+    """
+    In the home's default location, an older store whose own `engine` directory records a live engine stays, with one
+    line saying why, even when every installed toolchain is recorded; the collection after that engine ended removes
+    it.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home.joinpath("toolchains").joinpath(".generation-a"))?
+    location = home.joinpath("bakery")
+    current = located(location, "default", 6)
+    store_record(location, "generation", "four")?
+    store_record(current.path, "generation", "six")?
+    engines = location.joinpath("engine")
+    make_directory(engines)?
+    write(engines.joinpath("identity-0123456789abcdef0123"), "recorded\n")?
+    held = io_result(engines.joinpath("service-0123456789abcdef0123.lock").try_lock_exclusive())?
+    assert held is not None, "the test could not take the engine's lifetime lock"
+    kept = retire_orphaned_generations(current, home, (toolchain) => recorded(toolchain))?
+    assert len(kept) == 1 and f"kept the Bakery of store generation 4 at {location.0}" in kept[0], ", ".join(kept)
+    assert "1 engines" in kept[0], kept[0]
+    assert location.joinpath("CURRENT").is_file() and stored(location, "generation")? == "four"
+    drop(held)
+    removed = retire_orphaned_generations(current, home, (toolchain) => recorded(toolchain))?
+    assert len(removed) == 1 and removed[0].startswith("removed the Bakery of store generation 4"), ", ".join(removed)
+    assert not location.joinpath("CURRENT").exists() and stored(current.path, "generation")? == "six"
+    return Ok(None)
+
+
+pub def test_each_generation_binds_the_home_view_through_its_own_file() -> Result[None, str]:
+    """
+    Generation 4 binds `bakery.view` and every later generation its own file, so a home of generation 6 binds nothing
+    under generation 4's name.
+    """
+    assert view_descriptor(4) == "bakery.view" and view_descriptor(6) == "bakery-g6.view"
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    newer = located(scratch.path().joinpath("bakery"), "config", 6)
+    _ = provision_generation(newer.resolved(), newer.generation)?
+    match bind_home_view(home, newer)?:
+        Some(_) => pass
+        None => return Err("a configured location bound no view")
+    assert home.joinpath("bakery-g6.view").is_file(), "generation 6 bound no view file of its own"
+    assert not home.joinpath("bakery.view").exists(), "generation 6 wrote generation 4's view file"
+    return Ok(None)

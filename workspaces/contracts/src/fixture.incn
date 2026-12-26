@@ -5,7 +5,7 @@ A fixtures root holds one directory per family, a family one directory per area,
 An entry is one of three shapes: `<name>.incn` (a single-file program), `<name>/main.incn` (a module fixture whose
 siblings are importable modules) or `<name>/loaf.toml` (a complete project whose program is `src/main.incn`). Hidden
 entries and removed cases whose only visible child is a target directory are skipped. Unrecognized authored entries
-and empty areas are refused.
+and empty areas are refused. Fixture filenames `loaf.toml`, `main.incn` and `oven.lock` require exact spelling.
 """
 
 from rust::std::primitive import u128 as RustU128
@@ -36,6 +36,9 @@ const STAGED_TREE: str = ".fixture-tree"
 const STANDARD_SOURCE_PROJECT: str = "stdlib/source"
 # The test that obtains its own temporary directory from the built-in harness fixtures.
 const BUILTIN_SCRATCH_CASE: str = "testing/fixtures/test_builtin_fixtures"
+const LOAF_MANIFEST: str = "loaf.toml"
+const MAIN_SOURCE: str = "main.incn"
+const OVEN_LOCK: str = "oven.lock"
 
 
 pub model Fixture:
@@ -72,7 +75,7 @@ pub model Fixture:
             return directory.joinpath(STANDARD_SOURCE_PROJECT)
         if self.shape == "project":
             staged = directory.joinpath(STAGED_TREE).joinpath(self.case_name())
-            if staged.joinpath("loaf.toml").is_file():
+            if staged.joinpath(LOAF_MANIFEST).is_file():
                 return staged
         return directory
 
@@ -137,28 +140,76 @@ def discover_area(area: Path, family: str, area_name: str) -> Result[list[Fixtur
             check_name(entry, name)?
             fixtures.append(Fixture(family=family, area=area_name, name=name, shape="file", entry=entry, program=entry))
             continue
-        if entry.joinpath("loaf.toml").is_file():
-            check_name(entry, file_name)?
-            program = entry.joinpath("src").joinpath("main.incn")
-            if not program.is_file():
-                return Err(f"{entry.0}: a project fixture's program is `src/main.incn`, which it does not have")
-            fixtures.append(
-                Fixture(family=family, area=area_name, name=file_name, shape="project", entry=entry, program=program),
-            )
-            continue
-        program = entry.joinpath("main.incn")
-        if not program.is_file():
-            if entry.joinpath("target").is_dir() and len(children(entry)?) == 1:
-                continue
-            check_name(entry, file_name)?
-            return Err(
-                f"{entry.0}: a fixture directory holds `main.incn` (a module fixture) or `loaf.toml` (a project fixture)",
-            )
-        check_name(entry, file_name)?
-        fixtures.append(
-            Fixture(family=family, area=area_name, name=file_name, shape="module", entry=entry, program=program),
-        )
+        if let Some(fixture) = discover_directory(entry, family, area_name)?:
+            fixtures.append(fixture)
     return Ok(fixtures)
+
+
+def discover_directory(entry: Path, family: str, area: str) -> Result[Option[Fixture], str]:
+    """Classify a directory by its stored names and retain the same inventory for staging."""
+    entries = listed(entry)?
+    mut manifest: Option[Path] = None
+    mut main: Option[Path] = None
+    for child in entries:
+        name = checked_fixture_name(child)?
+        if name == LOAF_MANIFEST:
+            manifest = Some(child)
+        elif name == MAIN_SOURCE:
+            main = Some(child)
+    name = entry.name()
+    input = FixtureInput()
+    if listed_file(manifest):
+        check_name(entry, name)?
+        program = project_program(entry, input)?
+        input.remember_directory(entry, entries)
+        return Ok(Some(
+            Fixture(family=family, area=area, name=name, shape="project", entry=entry, program=program, input=input),
+        ))
+    if let Some(program) = main:
+        if program.is_file():
+            check_name(entry, name)?
+            input.remember_directory(entry, entries)
+            return Ok(Some(
+                Fixture(family=family, area=area, name=name, shape="module", entry=entry, program=program, input=input),
+            ))
+    if entry.joinpath("target").is_dir() and len([child for child in entries if not child.name().startswith(".")]) == 1:
+        return Ok(None)
+    check_name(entry, name)?
+    return Err(
+        f"{entry.0}: a fixture directory holds `main.incn` (a module fixture) or `loaf.toml` (a project fixture)",
+    )
+
+
+def project_program(entry: Path, input: FixtureInput) -> Result[Path, str]:
+    """Find the exact project entry in its source directory and pass that listing to staging."""
+    directory = entry.joinpath("src")
+    missing = f"{entry.0}: a project fixture's program is `src/main.incn`, which it does not have"
+    entries = listed(directory).map_err((_) => missing)?
+    mut program: Option[Path] = None
+    for child in entries:
+        if checked_fixture_name(child)? == MAIN_SOURCE:
+            program = Some(child)
+    if let Some(main) = program:
+        if main.is_file():
+            input.remember_directory(directory, entries)
+            return Ok(main)
+    return Err(missing)
+
+
+def listed_file(path: Option[Path]) -> bool:
+    """Whether an exactly named directory entry resolves to a file."""
+    match path:
+        Some(entry) => return entry.is_file()
+        None => return false
+
+
+def checked_fixture_name(entry: Path) -> Result[str, str]:
+    """Return the stored filename, refusing variants of the fixture's reserved filenames."""
+    name = entry.name()
+    expected = name.lower()
+    if name != expected and (expected == LOAF_MANIFEST or expected == MAIN_SOURCE or expected == OVEN_LOCK):
+        return Err(f"{entry.0}: found `{name}`; expected `{expected}`")
+    return Ok(name)
 
 
 def children(directory: Path) -> Result[list[Path], str]:
@@ -213,7 +264,7 @@ pub def materialize_copy(fixture: Fixture, directory: Path) -> Result[Path, str]
     # 1. Only a project fixture has authored dependency declarations.
     if fixture.shape != "project":
         return materialize_files(directory, fixture_files(fixture)?)
-    manifest = fixture.entry.joinpath("loaf.toml")
+    manifest = fixture.entry.joinpath(LOAF_MANIFEST)
     content = fixture.input.bytes(manifest).map_err((error) => f"{manifest.0}: {error}")?
     source = io_result(_decode_text(manifest, content, "utf-8", "strict"))?
     uses_tree, dependencies = staged_dependencies(fixture.entry, fixture.case_name(), source)?
@@ -226,11 +277,11 @@ pub def materialize_copy(fixture: Fixture, directory: Path) -> Result[Path, str]
     elif uses_tree:
         project = f"{STAGED_TREE}/{fixture.case_name()}"
     mut staged: Dict[str, bytes] = {}
-    mut manifest_path = "loaf.toml"
+    mut manifest_path: str = LOAF_MANIFEST
     if project != "":
-        manifest_path = f"{project}/loaf.toml"
+        manifest_path = f"{project}/{LOAF_MANIFEST}"
     staged[manifest_path] = content
-    collect(fixture.entry, project, staged, fixture.input)?
+    collect_fixture(fixture, project, staged)?
     for dependency in dependencies:
         destination: str = match dependency.relative:
             "" => STAGED_TREE
@@ -320,10 +371,10 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
         manifest = PROJECT_ONLY_MANIFEST.replace("{name}", fixture.name)
         manifest += test_authority(fixture)
     elif fixture.shape == "module":
-        collect(fixture.entry, "src", files, fixture.input)?
+        collect_fixture(fixture, "src", files)?
     else:
         collect(fixture.entry, "src/main.incn", files, fixture.input)?
-    files["loaf.toml"] = manifest.encode("utf-8")
+    files[LOAF_MANIFEST] = manifest.encode("utf-8")
     return Ok(files)
 
 
@@ -343,6 +394,14 @@ def test_authority(fixture: Fixture) -> str:
     return "\n[tool.incan.authority.environments.test]\nallow = [" + ", ".join(grants) + "]\n"
 
 
+def collect_fixture(fixture: Fixture, relative: str, mut files: Dict[str, bytes]) -> Result[None, str]:
+    """Stage the authored tree and discard any unvisited discovery inventory after a failed traversal."""
+    result = collect(fixture.entry, relative, files, fixture.input)
+    if result.is_err():
+        fixture.input.discard_directories()
+    return result
+
+
 def collect(
     source: Path,
     relative: str,
@@ -357,8 +416,15 @@ def collect(
         if relative not in files:
             files[relative] = input.bytes(source).map_err((error) => f"{source.0}: {error}")?
         return Ok(None)
-    for entry in listed(source)?:
-        name = entry.name()
+    inventory = input.take_directory(source)
+    check_names = inventory is None
+    entries = match inventory:
+        Some(discovered) => discovered
+        None => listed(source)?
+    for entry in entries:
+        name = match check_names:
+            true => checked_fixture_name(entry)?
+            false => entry.name()
         if relative == "":
             collect(entry, name, files, input, declaration)?
         else:

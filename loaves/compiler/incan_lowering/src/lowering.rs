@@ -297,6 +297,7 @@ pub fn program_context(
         described: Arc::default(),
         recorded: Arc::default(),
         dependency_diagnostics: Arc::default(),
+        collected_tests: Arc::default(),
     })
 }
 
@@ -585,6 +586,7 @@ fn prepared_lowering(
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
+    program.collect_tests(&inputs.files[entry], inputs.tests);
     program.nominal_signatures = Arc::new(nominal_signatures);
     Ok(PreparedLowering {
         entry,
