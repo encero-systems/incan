@@ -434,6 +434,15 @@ impl SourceAccesses<'_, '_> {
         }
         let source = self.place(value)?;
         match argument.access {
+            IncanInputAccess::Owned | IncanInputAccess::Inferred
+                if let Some((place, through)) = &source
+                    && matches!(
+                        super::super::builtins::view_call(value).node,
+                        Expr::Call(..) | Expr::MethodCall(..)
+                    ) =>
+            {
+                self.view_argument_access(value, place, *through, argument.access)?;
+            }
             IncanInputAccess::Owned => {
                 if let Some((place, _)) = source {
                     self.constrained.insert(place.root);
@@ -448,6 +457,25 @@ impl SourceAccesses<'_, '_> {
             IncanInputAccess::Inferred => self.expression(value, false)?,
         }
         Ok(())
+    }
+
+    /// Replay a returned view passed as an ordinary or `Owned[T]` argument: the view call evaluates, then the
+    /// argument reads its source place through the view's result loan, or moves it for an owned slot. The source
+    /// root is not constrained: the view only borrows it. Refuses when the retained event differs.
+    fn view_argument_access(
+        &mut self,
+        value: &Spanned<Expr>,
+        place: &flow::Place,
+        through: Option<flow::LoanId>,
+        access: IncanInputAccess,
+    ) -> Result<(), &'static str> {
+        self.expression(value, false)?;
+        let expected = if access == IncanInputAccess::Owned {
+            flow::Access::Move
+        } else {
+            flow::Access::Read
+        };
+        self.access(value.span, place, through, expected)
     }
 
     /// A selected equality or index operator must keep the original receiver and its single right operand at slot

@@ -33,7 +33,12 @@ pub(super) fn write_type_name(
         Some(id) => f.write_str(style.collection_name(id)),
         None => {
             let name = match style {
-                TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) => names.nominal(name),
+                TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) => {
+                    if let Some(module) = names.qualifier.and_then(|qualifier| qualifier(name)) {
+                        write!(f, "{module}.")?;
+                    }
+                    names.nominal(name)
+                }
                 _ => name,
             };
             write_nominal_name(f, name)
@@ -61,6 +66,8 @@ pub(crate) fn diagnostic_nominal_name<'a>(name: &'a str, identities: &'a dyn Nom
 pub(super) struct DiagnosticNames<'a> {
     identities: &'a dyn NominalLookup,
     provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
+    /// The module a nominal type is written with, where its name alone would name another declaration.
+    qualifier: Option<&'a dyn Fn(&str) -> Option<String>>,
 }
 
 impl<'a> DiagnosticNames<'a> {
@@ -273,6 +280,7 @@ impl ResolvedType {
             style: TypeNameStyle::Diagnostic(DiagnosticNames {
                 identities,
                 provider_name,
+                qualifier: None,
             }),
         }
     }
@@ -289,7 +297,33 @@ impl ResolvedType {
             style: TypeNameStyle::SourceDiagnostic(DiagnosticNames {
                 identities,
                 provider_name,
+                qualifier: None,
             }),
+        }
+    }
+
+    /// Borrow a checked type for a diagnostic of one module, as [`Self::for_diagnostic`] or, with `source`, as
+    /// [`Self::for_source_diagnostic`] shows it, with each nominal type for which `qualifier` gives a module written
+    /// as `module.Name`: a type whose name alone names another declaration in that module.
+    pub(crate) fn for_module_diagnostic<'a>(
+        &'a self,
+        identities: &'a dyn NominalLookup,
+        provider_name: &'a dyn Fn(&str) -> Option<&'a str>,
+        qualifier: &'a dyn Fn(&str) -> Option<String>,
+        source: bool,
+    ) -> impl std::fmt::Display + 'a {
+        let names = DiagnosticNames {
+            identities,
+            provider_name: Some(provider_name),
+            qualifier: Some(qualifier),
+        };
+        DisplayType {
+            ty: self,
+            style: if source {
+                TypeNameStyle::SourceDiagnostic(names)
+            } else {
+                TypeNameStyle::Diagnostic(names)
+            },
         }
     }
 

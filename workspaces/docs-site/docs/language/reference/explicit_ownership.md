@@ -176,6 +176,36 @@ def main() -> None:
     address.city = "Rotterdam"  # accepted: writes customer.address.city
 ```
 
+A view passed as an argument is passed as its place, and the source stays borrowed until the call returns. A plain parameter reads the place. A `mut` parameter changes it. `Borrowed[T]` and `BorrowedMut[T]` parameters borrow it. An `Owned[T]` parameter is refused with `INCAN-T0126`, because the view only borrows its place; pass `.clone()` of the view for an owned copy. A `mut` parameter of type `int`, `float` or `bool` changes only its own copy, for a view as for the place itself, so `bump(counter.value())` leaves the source unchanged, while `mut n = counter.value()` followed by `n += 1` writes through.
+
+```incan
+model Counter:
+    pub count: int
+    pub lines: list[str]
+
+    pub def value(mut self) -> Reference[int] from self.count:
+        return self.count
+
+    pub def rows(mut self) -> Reference[list[str]] from self.lines:
+        return self.lines
+
+
+def add_line(mut lines: list[str]) -> None:
+    lines.append("next")
+
+
+def bump(mut value: int) -> None:
+    value += 1
+
+
+def main() -> None:
+    mut counter = Counter(count=1, lines=[])
+    add_line(counter.rows())  # writes counter.lines
+    bump(counter.value())  # counter.count stays 1: the int parameter is a copy
+    mut n = counter.value()
+    n += 1  # counter.count becomes 2
+```
+
 A returned view can itself be the source of a further view or a fluent call; every derived view keeps the original source dependency. A view placed in a `Result`, an `Option`, a tuple or another value keeps its dependency through that value.
 
 ### Carried views

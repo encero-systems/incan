@@ -121,7 +121,8 @@ impl TypeChecker {
                 });
         }
         let root = self.trait_adoption_root_info(adoption)?;
-        self.load_supertrait_sources(Some(&root), &root.supertraits);
+        let edges = self.supertrait_edges_here(&root);
+        self.load_supertrait_sources(Some(&root), &edges);
         let instantiated = if adoption.type_args.is_empty() {
             root
         } else {
@@ -289,3 +290,7 @@ impl TypeChecker {
         filtered.into_iter().next()
     }
 }
+
+#[cfg(test)]
+#[path = "same_module_adoption_tests.rs"]
+mod same_module_adoption_tests;

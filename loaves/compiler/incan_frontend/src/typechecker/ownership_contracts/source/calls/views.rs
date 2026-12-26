@@ -2,7 +2,7 @@
 
 use super::super::retained_results::RetainedResult;
 use super::super::{
-    Builder, Event, LoanId, LoanKind, OwnershipMode, Path, Place, Projection, Root, SourceSlot, Unavailable,
+    Access, Builder, Event, LoanId, LoanKind, OwnershipMode, Path, Place, Projection, Root, SourceSlot, Unavailable,
     ViewRelation, ViewSource, error_view_try,
 };
 use crate::ast::{Expr, Receiver, Spanned};
@@ -153,6 +153,32 @@ impl Builder<'_> {
                 reason: "bound carried view needs `?` or a match to take the view out".into(),
             }),
         }
+    }
+
+    /// Access a returned view passed as an argument as its substituted source place, through the view's result loan.
+    /// The view call takes that loan and it ends with this one access, as the access of a place argument ends its
+    /// use of the place. A read observes the place; a move is what an `Owned[T]` slot asks, which the loan does not
+    /// grant, so the conflict analysis refuses it as it refuses a bound view. Returns the access event's outgoing
+    /// edge and the place, which the invocation records as the argument's source; refuses when the view cannot be
+    /// evaluated as a place.
+    pub(in crate::typechecker::ownership_contracts::source) fn access_view_argument(
+        &mut self,
+        expression: &Spanned<Expr>,
+        view: ViewSource,
+        access: Access,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, Place), Unavailable> {
+        let (incoming, path) = self.evaluate_view_source(expression, view, incoming)?;
+        let outgoing = self.event(
+            incoming,
+            Event::Access {
+                place: path.place.clone(),
+                access,
+                through: path.through,
+            },
+            expression.span,
+        );
+        Ok((outgoing, path.place))
     }
 
     /// The returned view relation of a selected call itself, direct or carried, read from its callee's contract

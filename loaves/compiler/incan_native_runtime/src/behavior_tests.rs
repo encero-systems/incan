@@ -6,31 +6,32 @@
 
 use crate::{
     FrozenBytesCarrier, FrozenCarrier, absolute_integer, add_newtype_sum, all_int_generator, any_int_generator,
-    any_text_callable_generator, append_list, assert_failure, batch_generator, begin_unit_module_initialization,
-    bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or, borrow_list_mut, borrow_mut_dict,
-    callable_name, chain_generators, checked_add_u8, checked_json_result, checked_mul_u8, checked_newtype_result,
-    checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload, clone_dict, clone_list, clone_set,
-    clone_zip, concat_list, concat_text, contains_dict, contains_list, contains_set, contains_text, copy_frozen_bytes,
-    count_generator, count_list, debug_bool, debug_float, debug_int, debug_model, debug_text, debug_unit, debug_value,
-    decimal_from_parts, decode_replacement_policy, default_dict, deserialize_model, display_type_parameter,
-    display_value, empty_dict, empty_generator, empty_list, empty_set, end_unit_module_initialization, ends_text,
-    enumerate_bytes, enumerate_generator, enumerate_slice, enumerate_text, equal_decimal, equal_dict, equal_list,
-    equal_model, equal_set, equal_text, extend_dict, extend_list, extend_list_set, extend_set, filter_bool_generator,
-    filter_float_generator, filter_int_generator, find_int_generator, flat_map_int_generator, flat_map_int_generators,
-    flat_map_int_set_generator, flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8,
-    float_step_generator, float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool,
-    format_carrier, format_decimal, format_f32, format_f64, format_float, format_frozen, format_i8, format_int,
-    format_isize, format_u128, format_usize, format_validation_error, freeze_list, frozen_dict_contains,
-    frozen_dict_get, frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains,
-    frozen_dict_text_get, frozen_dict_text_keys, frozen_list_byte_items, frozen_list_items, frozen_list_length,
-    frozen_list_length_ref, frozen_list_text_items, frozen_set_items, frozen_set_length, frozen_set_length_ref,
-    frozen_set_text_items, get_dict, get_list, greater_decimal, greater_equal_decimal, greater_equal_model,
-    greater_equal_text, greater_model, greater_text, index_list, initialize_binding, insert_dict, insert_set,
-    int_callable_step_generator, int_f32, int_f64, int_i16, int_i128, int_isize, int_step_generator, int_u8, int_u64,
-    int_u128, int_usize, invalid_decoder_options, invalid_utf8_error, is_finite_f32, is_finite_f64, is_nan_f32,
-    is_nan_f64, item_callable_step_generator, join_text, keys_dict, length_dict, length_frozen_bytes, length_list,
-    length_set, length_text, less_decimal, less_equal_decimal, less_equal_model, less_equal_text, less_model,
-    less_text, list_generator, lower_text, make_coded_validation_error, make_validation_error, map_bool_generator,
+    any_text_callable_generator, append_list, assert_failure, assert_raises_value, batch_generator,
+    begin_unit_module_initialization, bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or,
+    borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_json_result,
+    checked_mul_u8, checked_newtype_result, checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload,
+    clone_dict, clone_list, clone_set, clone_zip, concat_bytes, concat_list, concat_text, contains_dict, contains_list,
+    contains_set, contains_text, copy_frozen_bytes, count_generator, count_list, debug_bool, debug_float, debug_int,
+    debug_model, debug_text, debug_unit, debug_value, decimal_from_parts, decode_replacement_policy, default_dict,
+    deserialize_model, display_type_parameter, display_value, empty_dict, empty_generator, empty_list, empty_set,
+    end_unit_module_initialization, ends_text, enumerate_bytes, enumerate_generator, enumerate_slice, enumerate_text,
+    equal_decimal, equal_dict, equal_list, equal_model, equal_set, equal_text, extend_dict, extend_list,
+    extend_list_set, extend_set, filter_bool_generator, filter_float_generator, filter_int_generator,
+    find_int_generator, flat_map_int_generator, flat_map_int_generators, flat_map_int_set_generator,
+    flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8, float_step_generator,
+    float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool, format_carrier, format_decimal,
+    format_f32, format_f64, format_float, format_frozen, format_i8, format_int, format_isize, format_u128,
+    format_usize, format_validation_error, freeze_list, frozen_bytes_view, frozen_dict_contains, frozen_dict_get,
+    frozen_dict_keys, frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get,
+    frozen_dict_text_keys, frozen_list_byte_items, frozen_list_items, frozen_list_length, frozen_list_length_ref,
+    frozen_list_text_items, frozen_set_items, frozen_set_length, frozen_set_length_ref, frozen_set_text_items,
+    get_dict, get_list, greater_decimal, greater_equal_decimal, greater_equal_model, greater_equal_text, greater_model,
+    greater_text, index_list, initialize_binding, insert_dict, insert_set, int_callable_step_generator, int_f32,
+    int_f64, int_i16, int_i128, int_isize, int_step_generator, int_u8, int_u64, int_u128, int_usize,
+    invalid_decoder_options, invalid_utf8_error, is_finite_f32, is_finite_f64, is_nan_f32, is_nan_f64,
+    item_callable_step_generator, join_text, keys_dict, length_dict, length_frozen_bytes, length_list, length_set,
+    length_text, less_decimal, less_equal_decimal, less_equal_model, less_equal_text, less_model, less_text,
+    list_generator, lower_text, make_coded_validation_error, make_validation_error, map_bool_generator,
     map_float_generator, map_int_generator, map_text_callable_generator, maximum_bool, maximum_float, maximum_int,
     maximum_text, minimum_bool, minimum_float, minimum_int, minimum_text, missing_err, missing_ok, missing_some,
     missing_some_with, negate_i8, negate_i128, negate_isize, not_contains_text, nth_dict, nth_set, once_generator,
@@ -391,13 +392,13 @@ mod numbers {
 
 mod texts {
     use super::{
-        FrozenBytesCarrier, FrozenCarrier, concat_text, contains_text, copy_frozen_bytes, decode_replacement_policy,
-        ends_text, enumerate_bytes, enumerate_slice, enumerate_text, equal_text, format_frozen, greater_equal_text,
-        greater_text, invalid_decoder_options, invalid_utf8_error, join_text, length_frozen_bytes, length_text,
-        less_equal_text, less_text, lower_text, not_contains_text, panic_message, replace_text, slice_text,
-        slice_text_bounds, split_default_text, split_text, split_whitespace_text, starts_text, strip_text, text,
-        text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width,
-        unequal_text, upper_text, validate_encoder_label,
+        FrozenBytesCarrier, FrozenCarrier, concat_bytes, concat_text, contains_text, copy_frozen_bytes,
+        decode_replacement_policy, ends_text, enumerate_bytes, enumerate_slice, enumerate_text, equal_text,
+        format_frozen, frozen_bytes_view, greater_equal_text, greater_text, invalid_decoder_options,
+        invalid_utf8_error, join_text, length_frozen_bytes, length_text, less_equal_text, less_text, lower_text,
+        not_contains_text, panic_message, replace_text, slice_text, slice_text_bounds, split_default_text, split_text,
+        split_whitespace_text, starts_text, strip_text, text, text_codec_encoding_valid, text_codec_errors_valid,
+        text_items, text_scalar_at, text_scalar_width, unequal_text, upper_text, validate_encoder_label,
     };
 
     /// Strip, case changes, length, slicing (bounds, negative starts and steps), replace and concatenation work on
@@ -513,6 +514,16 @@ mod texts {
         assert_eq!(format_frozen(FrozenCarrier::new("frozen")), "frozen");
         assert_eq!(length_frozen_bytes(FrozenBytesCarrier::new(b"abc")), 3);
         assert_eq!(copy_frozen_bytes(FrozenBytesCarrier::new(b"abc")), b"abc".to_vec());
+        assert_eq!(frozen_bytes_view(&FrozenBytesCarrier::new(b"abc")), b"abc");
+    }
+
+    /// Two bytes join in order into one buffer of exactly their joined length, empty operands included.
+    #[test]
+    fn bytes_join_allocates_the_joined_length() {
+        let joined = concat_bytes(b"ab", frozen_bytes_view(&FrozenBytesCarrier::new(b"\xffc")));
+        assert_eq!(joined, b"ab\xffc".to_vec());
+        assert_eq!(joined.capacity(), 4);
+        assert_eq!(concat_bytes(b"", b""), Vec::<u8>::new());
     }
 }
 

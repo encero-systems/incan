@@ -668,31 +668,56 @@ fn signature_block_admits_only_exact_mutable_cloneable_local_reads() -> Result<(
         "ordinary argument requires inferred access or mutable binding facts",
         "budget",
     )?;
-    require_unavailable(
-        "@derive(Clone)\nmodel Budget:\n    value: int\n@derive(Clone)\nmodel Holder:\n    budget: Budget\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut holder = Holder(budget=Budget(value=1))\n    return charge(holder.budget)\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "holder.budget",
-    )?;
-    require_unavailable(
-        "def numbers() -> Generator[int]:\n    yield 1\ndef charge(mut values: Generator[int]) -> int:\n    return 1\ndef inspect(seed: Owned[int]) -> int:\n    mut values = numbers()\n    return charge(values)\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "values",
-    )?;
+    Ok(())
+}
 
-    require_unavailable(
+/// A caller-visible `mut` slot whose argument is a place the caller may change borrows that place exclusively in a
+/// body that makes an explicit call, as in any other body (RFC 129): the callee's writes reach the place. A live
+/// shared borrow or an earlier transfer of that place is then an ordinary conflict.
+#[test]
+fn signature_block_lends_a_mutable_place_to_a_write_through_mut_slot() -> Result<(), Box<dyn std::error::Error>> {
+    for (source, place) in [
+        (
+            "@derive(Clone)\nmodel Budget:\n    value: int\n@derive(Clone)\nmodel Holder:\n    budget: Budget\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut holder = Holder(budget=Budget(value=1))\n    return charge(holder.budget)\n",
+            "holder",
+        ),
+        (
+            "def numbers() -> Generator[int]:\n    yield 1\ndef charge(mut values: Generator[int]) -> int:\n    return 1\ndef inspect(seed: Owned[int]) -> int:\n    mut values = numbers()\n    return charge(values)\n",
+            "values",
+        ),
+    ] {
+        let graph = checked_graph(source, "inspect")?;
+        let argument = graph
+            .invocations
+            .values()
+            .find(|invocation| invocation.callee.declaration_name == "charge")
+            .and_then(|invocation| invocation.arguments.first())
+            .ok_or("missing charge argument")?;
+        assert_eq!(argument.access, incan_semantics_core::IncanInputAccess::Exclusive);
+        let loan = argument
+            .loan
+            .and_then(|loan| graph.loans.get(loan.0))
+            .ok_or("write-through argument has no loan")?;
+        assert!(loan.writable && loan.kind == flow::LoanKind::Exclusive, "{loan:?}");
+        assert!(
+            matches!(&loan.source.root, flow::Root::Binding(identity) if identity.declaration_name == place),
+            "{loan:?}"
+        );
+    }
+    for source in [
         "@derive(Clone)\nmodel Budget:\n    value: int\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut budget = Budget(value=1)\n    held: Borrowed[Budget] = budget\n    result = charge(budget)\n    return result + held.value\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "budget",
-    )?;
-    require_unavailable(
         "@derive(Clone)\nmodel Budget:\n    value: int\ndef take(value: Owned[Budget]) -> None:\n    pass\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut budget = Budget(value=1)\n    take(budget)\n    return charge(budget)\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "budget",
-    )?;
+    ] {
+        let checker = checked(source)?;
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|error| error.stable_code() == Some("INCAN-T0126")),
+            "{source}\n{:?}",
+            checker.errors
+        );
+    }
     Ok(())
 }
 

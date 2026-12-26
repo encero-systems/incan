@@ -18,6 +18,8 @@ struct MaterializedArgument {
     loan: Option<LoanId>,
     result: RetainedResult,
     reserved: bool,
+    /// The source place of a returned view passed as this argument, when the argument expression names no place.
+    view_place: Option<super::super::Place>,
 }
 
 impl Builder<'_> {
@@ -466,6 +468,7 @@ impl Builder<'_> {
             closed_enum_parameter_observer,
             incoming,
         )?;
+        let source = source.or_else(|| value.view_place.take());
         let (evaluation, incoming) = self.finish_argument_evaluation(
             expression.span,
             start_node,
@@ -562,6 +565,7 @@ impl Builder<'_> {
         let mode = argument_mode(access, reserved);
         let computed_dependency = self.retaining_call_projection(expression);
         let mut loan = None;
+        let mut view_place = None;
         let result = if (projecting || computed_dependency)
             && let Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) = mode
         {
@@ -611,6 +615,13 @@ impl Builder<'_> {
                         loans: Vec::new(),
                     }
                 }
+                super::ArgumentEvaluation::ViewPlace(incoming, place) => {
+                    view_place = Some(place);
+                    RetainedResult {
+                        incoming,
+                        loans: Vec::new(),
+                    }
+                }
                 super::ArgumentEvaluation::Inferred(incoming) => {
                     return self.materialize_inferred_argument(site, expression, slot, access, source, incoming);
                 }
@@ -628,11 +639,14 @@ impl Builder<'_> {
             loan,
             result,
             reserved,
+            view_place,
         })
     }
 
     /// Continue place analysis after executable admission has stopped at an ordinary argument. Mutation uses the
-    /// checked destination. Observable transfers of noncopyable values defer to the selected Body IR parameter.
+    /// checked destination in both profiles: a write-through `mut` slot takes an exclusive loan of its place. Other
+    /// inferred settlements need the ordinary source profile. Observable transfers of noncopyable values defer to the
+    /// selected Body IR parameter.
     fn materialize_inferred_argument(
         &mut self,
         site: &CallSite<'_>,
@@ -651,7 +665,11 @@ impl Builder<'_> {
         if resolved == access && !copied && !held && !Self::ordinary_source_input(resolved, site.call, slot) {
             return Err(stop);
         }
-        self.require_source_profile(stop)?;
+        // A caller-visible `mut` slot whose argument the mutation check settled as a place the caller may change
+        // borrows that place exclusively in either profile; the write reaches the caller (RFC 129).
+        if resolved != IncanInputAccess::Exclusive {
+            self.require_source_profile(stop)?;
+        }
         if resolved == IncanInputAccess::Exclusive {
             let reserved = self.reborrowed_exclusive_argument(expression)?;
             let (result, loan) = self.evaluate_prospective_loan(expression, site.span, incoming, !reserved, true)?;
@@ -660,6 +678,7 @@ impl Builder<'_> {
                 loan: Some(loan),
                 result,
                 reserved,
+                view_place: None,
             });
         }
         let access = if copied || self.argument_supplies_copy(expression) {
@@ -679,6 +698,7 @@ impl Builder<'_> {
             loan: None,
             result,
             reserved: false,
+            view_place: None,
         })
     }
 

@@ -15,7 +15,7 @@
 #   The language defines no arithmetic on decimal values; compare decimal values or keep them as they are.
 #   A bool has no sign; write int(flag) for its 0 or 1.
 #   range counts in integers; a float bound is not part of range.
-#   An u64 bound may not fit in int; write value.try_resize[int]() and range over the Some value.
+#   A `u64` bound may not fit in int; write value.try_resize[int]() and range over the Some value.
 #   --> <project>/src/main.incn:32:16
 #   --> <project>/src/main.incn:37:16
 #   --> <project>/src/main.incn:42:16

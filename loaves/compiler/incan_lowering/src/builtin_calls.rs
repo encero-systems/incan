@@ -419,6 +419,9 @@ pub fn lower_runtime_helper(
         HelperOp::StrSplit => return lower_split_helper(builder, arguments, destination, span),
         HelperOp::StrJoin => return lower_join_helper(builder, arguments, destination, span),
         HelperOp::ListConcat => return lower_list_concat(builder, arguments, destination, span),
+        HelperOp::BytesConcat => {
+            return crate::bytes_plan::lower_bytes_concat(builder, arguments, destination, span);
+        }
         HelperOp::ListRepeat | HelperOp::RangeListFill => {
             return lower_list_repeat(builder, arguments, destination, span);
         }

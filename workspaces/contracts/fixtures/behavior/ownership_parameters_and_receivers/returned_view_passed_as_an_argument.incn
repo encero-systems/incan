@@ -1,0 +1,62 @@
+# behavior: a returned view passed as an argument is passed as its place: a plain parameter reads it, a `mut` parameter writes it, `Borrowed[T]` and `BorrowedMut[T]` borrow it, and a `mut` int parameter changes only its own copy (RFC 129, RFC 164)
+# expect-stdout:
+#   1
+#   1
+#   9 7
+#   1
+#   1
+#   3
+#   2
+
+
+model Counter:
+    pub count: int
+    pub lines: list[int]
+
+    pub def rows(mut self) -> Reference[list[int]] from self.lines:
+        return self.lines
+
+    pub def counter(mut self) -> Reference[int] from self.count:
+        return self.count
+
+
+def total(values: list[int]) -> int:
+    return len(values)
+
+
+def grow(mut values: list[int]) -> None:
+    values.append(9)
+
+
+def peek(values: Borrowed[list[int]]) -> int:
+    return len(values)
+
+
+def poke(mut values: BorrowedMut[list[int]]) -> None:
+    values.append(7)
+
+
+def show(value: int) -> None:
+    println(value)
+
+
+def bump(mut value: int) -> None:
+    value += 1
+
+
+def main() -> None:
+    mut c = Counter(count=1, lines=[])
+    grow(c.rows())
+    println(total(c.rows()))
+    println(peek(c.rows()))
+    poke(c.rows())
+    println(f"{c.lines[0]} {c.lines[1]}")
+    show(c.counter())
+    bump(c.counter())
+    println(c.count)
+    mut v = c.rows()
+    grow(v)
+    println(len(c.lines))
+    mut n = c.counter()
+    n += 1
+    println(c.count)

@@ -5,8 +5,8 @@ use incan_lang::numeric_values::common_lossless_integer_type;
 
 use super::args::fixed_elements;
 use super::primitives::{
-    collection_comparison_borrows, collection_helper_for_binop, is_string_like, lower_binary_op,
-    string_helper_for_binop,
+    bytes_helper_for_binop, collection_comparison_borrows, collection_helper_for_binop, is_string_like,
+    lower_binary_op, string_helper_for_binop,
 };
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundPlaceRead, HirSourceSpan, IncanPrimitiveType,
@@ -642,7 +642,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if is_string_like(lhs_ty) && is_string_like(rhs_ty) && string_helper_for_binop(op).is_some() {
             return true;
         }
-        if collection_helper_for_binop(op, lhs_ty, rhs_ty).is_some() {
+        if collection_helper_for_binop(op, lhs_ty, rhs_ty).is_some()
+            || bytes_helper_for_binop(op, lhs_ty, rhs_ty).is_some()
+        {
             return true;
         }
         // A builtin collection with no collection helper is *not* refused here. `==` on two lists is the case that
@@ -658,8 +660,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Emit the result of a binary operator given already-lowered operands, preferring an explicit
     /// [`bir::Callee::Helper`] call (with runtime requirements recorded) over a primitive whenever the operand types
     /// make the operator a runtime operation -- Body IR's compiler-owned-runtime-operation requirement (#653
-    /// criterion 3). Two helper families qualify: string operands with a [`string_helper_for_binop`] mapping, and
-    /// builtin collections with a [`collection_helper_for_binop`] mapping. Everything else becomes a plain
+    /// criterion 3). Three helper families qualify: string operands with a [`string_helper_for_binop`] mapping, two
+    /// bytes operands joined by `+` ([`bytes_helper_for_binop`]), and builtin collections with a
+    /// [`collection_helper_for_binop`] mapping. Everything else becomes a plain
     /// [`bir::Rvalue::BinaryOp`], with a division/modulo panic fact recorded when [`bir::BinOp::may_panic`] holds. A
     /// primitive whose checked result is a float carrier first assigns each mixed operand to a temporary of that
     /// carrier (see [`promotes_operands_to_float_result`]), so its operands and result share one checked type; a mixed
@@ -701,6 +704,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return self.push_call_temp(
                 bir::Callee::Helper(helper),
                 fixed_elements(arguments),
+                result_ty,
+                scope,
+                span,
+                false,
+                out,
+            );
+        }
+
+        if let Some(helper) = bytes_helper_for_binop(op, lhs_ty, rhs_ty) {
+            self.record_runtime_requirement(AbiV0RuntimeRequirement::RuntimeHelper(helper.as_str().to_string()));
+            self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
+            return self.push_call_temp(
+                bir::Callee::Helper(helper),
+                fixed_elements(vec![lhs_operand, rhs_operand]),
                 result_ty,
                 scope,
                 span,

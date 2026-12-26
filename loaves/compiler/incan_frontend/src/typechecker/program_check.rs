@@ -272,6 +272,7 @@ impl TypeChecker {
         self.source_type_declaration_names = Self::collect_source_type_declaration_names(&program.declarations);
         self.source_type_alias_names = Self::collect_source_type_alias_names(&program.declarations);
         self.const_decls.clear();
+        self.frozen_spelled_consts.clear();
         self.local_static_declarations.clear();
         self.local_function_decls.clear();
         self.receiver_plan_inputs = Default::default();

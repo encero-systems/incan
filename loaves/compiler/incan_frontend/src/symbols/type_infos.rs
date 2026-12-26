@@ -242,8 +242,10 @@ pub struct TraitInfo {
     pub type_params: Vec<String>,
     /// Direct supertraits from `with Trait, Other[T]` (RFC 042), after resolving type arguments.
     ///
-    /// Each entry is `(trait_name, type_arguments)`; use an empty `type_arguments` list for a non-generic supertrait.
-    pub supertraits: Vec<(String, Vec<ResolvedType>)>,
+    /// Each entry is held by its declaration: the name the declaring module spells it by, with the supertrait's own
+    /// module and declaration name and its type arguments. A module that reads the trait names each supertrait through
+    /// [`crate::typechecker::TypeChecker::bound_name_here`], never by the spelling alone.
+    pub supertraits: Vec<TypeBoundInfo>,
     pub methods: HashMap<String, MethodInfo>,
     pub method_aliases: HashMap<String, String>,
     pub properties: HashMap<String, PropertyInfo>,

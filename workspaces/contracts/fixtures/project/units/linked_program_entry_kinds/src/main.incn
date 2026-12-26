@@ -10,5 +10,6 @@ from values import answer
 
 
 async def main() -> None:
-    """Print the library's value from an async entry."""
+    """Print the library's value and the next one from an async entry."""
     println(answer())
+    println(answer() + 1)

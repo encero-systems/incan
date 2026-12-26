@@ -3,9 +3,9 @@
 use super::{
     BinaryOp, CallArg, CollectionTypeId, ConstructorId, Expr, NumericTy, NumericTypeId, ResolvedOperatorKind,
     ResolvedType, Span, Spanned, TypeChecker, binary_operator_dunder, collection_type_id, comparison_dunders,
-    decimal_shape, errors, integer_literal_fits, is_exact_integer_type, is_str_like, is_unsuffixed_integer_literal,
-    numeric_only_operator_dunder, numeric_op_from_ast, numeric_ty_from_resolved, numeric_type_id_for_compat, numerics,
-    pow_exponent_kind_from_ast, result_numeric_type,
+    decimal_shape, errors, integer_literal_fits, is_bytes_like, is_exact_integer_type, is_str_like,
+    is_unsuffixed_integer_literal, numeric_only_operator_dunder, numeric_op_from_ast, numeric_ty_from_resolved,
+    numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
 };
 use crate::typechecker::helpers::is_none_literal;
 use crate::typechecker::receiver_change::ReceiverUse;
@@ -395,6 +395,11 @@ impl TypeChecker {
         let (left, left_ty) = left;
         let (right, right_ty) = right;
         if let Some(result) =
+            self.check_bytes_concatenation((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
+        {
+            return result;
+        }
+        if let Some(result) =
             self.check_string_concatenation((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
         {
             return result;
@@ -485,25 +490,8 @@ impl TypeChecker {
         if !lhs_is_str && !rhs_is_str {
             return None;
         }
-        if self.is_user_operator_receiver(left_ty)
-            && let Some(method) = binary_operator_dunder(op)
-        {
-            let args = vec![CallArg::Positional(right.clone())];
-            let arg_types = vec![right_ty.clone()];
-            if let Some(result) = self.resolve_receiver_operator_dunder(
-                left,
-                left_ty,
-                method,
-                ReceiverUse::Binary(op),
-                &args,
-                &arg_types,
-                span,
-                expected,
-            ) {
-                self.type_info
-                    .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
-                return Some(result);
-            }
+        if let Some(result) = self.user_receiver_addition((left, left_ty), op, (right, right_ty), span, expected) {
+            return Some(result);
         }
         self.errors.push(errors::type_mismatch(
             "str",
@@ -516,6 +504,84 @@ impl TypeChecker {
             span,
         ));
         Some(ResolvedType::Unknown)
+    }
+
+    /// Check bytes addition before text addition: two bytes operands, owned or frozen in any combination, join into a
+    /// new `bytes`, exactly as two text operands join into a new `str`.
+    ///
+    /// Returns `None` when neither operand is bytes. Bytes beside text is refused with the encode-or-decode remedy,
+    /// since neither converts into the other implicitly; bytes beside any other type is refused as a mismatch unless a
+    /// source receiver on the left declares the operator. A refusal is recorded and yields `Unknown`.
+    pub(super) fn check_bytes_concatenation(
+        &mut self,
+        left: (&Spanned<Expr>, &ResolvedType),
+        op: BinaryOp,
+        right: (&Spanned<Expr>, &ResolvedType),
+        span: Span,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        if !matches!(op, BinaryOp::Add) {
+            return None;
+        }
+        let (left_ty, right_ty) = (left.1, right.1);
+        let lhs_is_bytes = is_bytes_like(left_ty);
+        let rhs_is_bytes = is_bytes_like(right_ty);
+        if lhs_is_bytes && rhs_is_bytes {
+            return Some(ResolvedType::Bytes);
+        }
+        if !lhs_is_bytes && !rhs_is_bytes {
+            return None;
+        }
+        let (left_name, right_name) = (self.diagnostic_type(left_ty), self.diagnostic_type(right_ty));
+        if is_str_like(left_ty) || is_str_like(right_ty) {
+            self.errors.push(errors::bytes_and_text_operands(
+                &left_name,
+                &op.to_string(),
+                &right_name,
+                span,
+            ));
+            return Some(ResolvedType::Unknown);
+        }
+        if let Some(result) = self.user_receiver_addition(left, op, right, span, expected) {
+            return Some(result);
+        }
+        self.errors.push(errors::type_mismatch(
+            "bytes",
+            &format!("{left_name} {op} {right_name}"),
+            span,
+        ));
+        Some(ResolvedType::Unknown)
+    }
+
+    /// Resolve `left + right` through the operator a source receiver on the left declares, recording the selected
+    /// call. Returns `None` when the left operand is not such a receiver or declares no matching operator.
+    fn user_receiver_addition(
+        &mut self,
+        (left, left_ty): (&Spanned<Expr>, &ResolvedType),
+        op: BinaryOp,
+        (right, right_ty): (&Spanned<Expr>, &ResolvedType),
+        span: Span,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        if !self.is_user_operator_receiver(left_ty) {
+            return None;
+        }
+        let method = binary_operator_dunder(op)?;
+        let args = vec![CallArg::Positional(right.clone())];
+        let arg_types = vec![right_ty.clone()];
+        let result = self.resolve_receiver_operator_dunder(
+            left,
+            left_ty,
+            method,
+            ReceiverUse::Binary(op),
+            &args,
+            &arg_types,
+            span,
+            expected,
+        )?;
+        self.type_info
+            .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
+        Some(result)
     }
 
     /// Admit same-type runtime list addition only when its elements can be copied or cloned.
@@ -1000,3 +1066,7 @@ mod optional_text_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "bytes_join_tests.rs"]
+mod bytes_join_tests;

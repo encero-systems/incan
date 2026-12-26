@@ -100,7 +100,7 @@ impl TypeChecker {
                 adoption.source_name.as_deref(),
                 protocol,
             ) || self
-                .semantic_supertrait_closure(&adoption.name)
+                .adoption_supertrait_closure(adoption)
                 .iter()
                 .any(|(supertrait, _)| self.names_json_protocol(supertrait, None, None, protocol))
         })

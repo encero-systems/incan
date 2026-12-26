@@ -242,7 +242,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
                 .traits
                 .iter()
                 .zip(supertraits)
-                .map(|(bound, (_, type_args))| checked_trait_bound(&bound.node, type_args.clone(), checker))
+                .map(|(bound, supertrait)| checked_trait_bound(&bound.node, supertrait.type_args.clone(), checker))
                 .collect(),
         ),
         requires: sorted_requires,
@@ -450,12 +450,20 @@ pub(super) fn checked_trait_adoption_closure(
             continue;
         }
         let substitutions = type_param_subst_map(&trait_info.type_params, &direct_args);
-        for (name, type_args) in checker.semantic_supertrait_closure(&adoption.name) {
-            let source_name = checker.trait_bound_source_name(&name);
+        // Each implied supertrait is published by its declaration, as the adopted trait records it: a supertrait this
+        // module never names still carries its own module, so a consumer that declares a same-named trait reads it as
+        // the supertrait's declaration.
+        for supertrait in checker.supertrait_declarations_of(trait_info) {
+            let name = supertrait.name;
             let implied = CheckedTypeBound {
-                module_path: checker.trait_bound_module_path(&name),
-                source_name,
-                type_args: type_args
+                module_path: supertrait
+                    .module_path
+                    .or_else(|| checker.trait_bound_module_path(&name)),
+                source_name: supertrait
+                    .source_name
+                    .or_else(|| checker.trait_bound_source_name(&name)),
+                type_args: supertrait
+                    .type_args
                     .iter()
                     .map(|arg| substitute_resolved_type(arg, &substitutions))
                     .collect(),

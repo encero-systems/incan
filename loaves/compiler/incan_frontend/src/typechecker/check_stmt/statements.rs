@@ -5,6 +5,7 @@ use super::{
     Statement, SymbolKind, TupleAssignStmt, TupleUnpackStmt, TypeChecker, compound_assignment_fallback_dunder, errors,
     numeric_op_from_ast, numeric_ty_from_resolved,
 };
+use crate::typechecker::helpers::{is_bytes_like, is_str_like};
 
 impl TypeChecker {
     // ========================================================================
@@ -17,7 +18,8 @@ impl TypeChecker {
     /// the assignment rule. So `s *= s` on an `f32` binding keeps `f32`, and `n += 1` and `n |= 1` on an `i32` binding
     /// combine two `i32` values, and all are accepted, while `x /= 2` on an `int` binding stays refused because its
     /// `float` result is not assignable to `int` (#1812). A user operator receiver resolves through its in-place or
-    /// binary hook, and any other value must be assignable to the binding.
+    /// binary hook, and any other value must be assignable to the binding. `+=` between bytes and text is refused with
+    /// the encode-or-decode remedy, as `+` between them is.
     pub(super) fn check_compound_assignment_value(
         &mut self,
         compound: &CompoundAssignmentStmt,
@@ -26,6 +28,17 @@ impl TypeChecker {
         stmt_span: Span,
     ) {
         let binop = compound.op.binary_op();
+        if matches!(binop, BinaryOp::Add)
+            && ((is_bytes_like(var_ty) && is_str_like(value_ty)) || (is_str_like(var_ty) && is_bytes_like(value_ty)))
+        {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(var_ty),
+                compound.op.source_spelling(),
+                &self.diagnostic_type(value_ty),
+                compound.value.span,
+            ));
+            return;
+        }
         if let (Some(lhs), Some(rhs)) = (numeric_ty_from_resolved(var_ty), numeric_ty_from_resolved(value_ty)) {
             let result_ty = if numeric_op_from_ast(&binop).is_some() {
                 let target = Spanned::new(Expr::Ident(compound.name.clone()), compound.name_span);

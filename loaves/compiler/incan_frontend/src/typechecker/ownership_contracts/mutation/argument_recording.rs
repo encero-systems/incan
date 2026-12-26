@@ -219,7 +219,11 @@ impl TypeChecker {
             if let Some(identity) = info.methods.get(method).and_then(|method| method.identity.clone()) {
                 return Some(identity);
             }
-            pending.extend(info.supertraits.iter().map(|(name, _)| name.clone()));
+            pending.extend(
+                info.supertraits
+                    .iter()
+                    .map(|supertrait| self.bound_name_here(supertrait)),
+            );
         }
         None
     }
@@ -324,6 +328,7 @@ impl TypeChecker {
         let root = match &node.node {
             Expr::Ident(name) => name.as_str(),
             Expr::SelfExpr => keywords::as_str(KeywordId::SelfKw),
+            Expr::Call(..) | Expr::MethodCall(..) => return self.returned_view_argument_place(node, through_element),
             _ => return ArgumentPlace::Temporary,
         };
         let Some(symbol) = self.lookup_symbol(root) else {
@@ -375,5 +380,36 @@ impl TypeChecker {
         ArgumentPlace::Immutable {
             binding: matches!(expr.node, Expr::Ident(_)).then(|| root.to_string()),
         }
+    }
+
+    /// Classify a call argument by the place its returned view names. An exclusive direct view is its caller's
+    /// source place itself, so a change through it reaches that place, as a change to the place would; its
+    /// forwarded parameter is the one its receiver reaches. An element of it reaches the callee as a copy, as an
+    /// element of a place does. A shared view, a carried view and any other call result stay a temporary.
+    fn returned_view_argument_place(&self, call: &Spanned<Expr>, through_element: bool) -> ArgumentPlace {
+        let Some(view) = self.type_info.selected_returned_view(call.span) else {
+            return ArgumentPlace::Temporary;
+        };
+        if view.access != incan_semantics_core::IncanInputAccess::Exclusive
+            || view.carried.is_some()
+            || !view.component.is_empty()
+        {
+            return ArgumentPlace::Temporary;
+        }
+        if through_element {
+            return ArgumentPlace::Detached {
+                place: MutArgumentPlace::Element,
+            };
+        }
+        let forwarded_param = match (&view.source.slot, &call.node) {
+            (crate::ownership_metadata::SourceSlot::Receiver, Expr::MethodCall(receiver, ..)) => {
+                match self.classify_argument_place(receiver) {
+                    ArgumentPlace::Mutable { forwarded_param } => forwarded_param,
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        ArgumentPlace::Mutable { forwarded_param }
     }
 }

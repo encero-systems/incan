@@ -8,6 +8,7 @@ use crate::diagnostics::errors::{self, HashedCollectionRole};
 use crate::symbols::{ResolvedType, TypeInfo};
 use crate::typechecker::helpers::{collection_type_id, dict_ty, list_ty, set_ty};
 use incan_lang::lang::types::collections::CollectionTypeId;
+use incan_semantics_core::SemanticSourceTargetKind;
 
 use super::TypeChecker;
 
@@ -275,14 +276,16 @@ impl TypeChecker {
         ));
     }
 
-    /// Validate a collection member against a contextual element type, or merge it into the inferred member type.
+    /// Validate the collection member `member` of type `value_ty` against a contextual element type, or merge the
+    /// type a runtime literal stores for it into the inferred member type.
     fn check_collection_member_type(
         &mut self,
         hinted_ty: Option<&ResolvedType>,
         member_ty: &mut ResolvedType,
         value_ty: ResolvedType,
-        span: Span,
+        member: &Spanned<Expr>,
     ) {
+        let span = member.span;
         if let Some(expected) = hinted_ty {
             if !self.types_compatible(&value_ty, expected) {
                 self.errors.push(errors::type_mismatch(
@@ -299,28 +302,46 @@ impl TypeChecker {
             }
             return;
         }
-        let value_ty = self.runtime_member_type(value_ty);
+        let value_ty = self.runtime_member_type(&member.node, value_ty);
         self.merge_collection_member_type(member_ty, value_ty, span);
     }
 
-    /// The type a runtime literal stores for a member of type `ty`: a const's frozen text or bytes, alone or as a
-    /// tuple element, is stored as `str` or `bytes`, the type its declaration spells, so a literal built from consts
-    /// has the type of the same literal built from runtime values. A const initializer keeps its frozen members.
-    pub(in crate::typechecker::check_expr) fn runtime_member_type(&self, ty: ResolvedType) -> ResolvedType {
+    /// The type a runtime literal stores for the member `member` of type `ty`.
+    ///
+    /// A member that reads a const whose declaration spells `str` or `bytes`, or names no type, stores that `str` or
+    /// `bytes` in place of the const's frozen text, alone or as a tuple element, so a literal built from such consts
+    /// has the type of the same literal built from runtime values. A const declared `FrozenStr` or `FrozenBytes`,
+    /// every other frozen value and every member of a const initializer keep their type. A tuple literal settles its
+    /// own elements where it is built, so its type is returned as it is.
+    pub(in crate::typechecker::check_expr) fn runtime_member_type(
+        &self,
+        member: &Expr,
+        ty: ResolvedType,
+    ) -> ResolvedType {
         if self.checking_const_initializer {
             return ty;
         }
-        match ty {
-            ResolvedType::FrozenStr => ResolvedType::Str,
-            ResolvedType::FrozenBytes => ResolvedType::Bytes,
-            ResolvedType::Tuple(elements) => ResolvedType::Tuple(
-                elements
-                    .into_iter()
-                    .map(|element| self.runtime_member_type(element))
-                    .collect(),
-            ),
-            ty => ty,
+        let mut read = member;
+        while let Expr::Paren(inner) = read {
+            read = &inner.node;
         }
+        match read {
+            Expr::Ident(name) if self.reads_runtime_text_const(name) => runtime_text_type(ty),
+            _ => ty,
+        }
+    }
+
+    /// Whether `name` reads a const whose frozen text a runtime literal stores as `str` or `bytes`: a const of this
+    /// module unless its declaration spells `FrozenStr` or `FrozenBytes`, or an imported const, whose declaration
+    /// this module's check does not hold.
+    fn reads_runtime_text_const(&self, name: &str) -> bool {
+        if self.active_binding_is_const(name) {
+            return !self.frozen_spelled_consts.contains(name);
+        }
+        self.symbols
+            .lookup(name)
+            .and_then(|id| self.symbols.identity_of(id))
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Const)
     }
 
     /// Refine holes that originate in an empty collection literal, preserving concrete leaves and source witnesses.
@@ -406,7 +427,7 @@ impl TypeChecker {
                     {
                         Self::refine_empty_collection_member(&mut elem_ty, &value_ty, seed);
                     }
-                    self.check_collection_member_type(hinted_elem_ty.as_ref(), &mut elem_ty, value_ty, value.span);
+                    self.check_collection_member_type(hinted_elem_ty.as_ref(), &mut elem_ty, value_ty, value);
                 }
                 ListEntry::Spread(value) => {
                     let expected_spread = hinted_elem_ty.clone().map(list_ty);
@@ -417,12 +438,7 @@ impl TypeChecker {
                     }
                     if let ResolvedType::Tuple(item_types) = spread_ty {
                         for item_ty in item_types {
-                            self.check_collection_member_type(
-                                hinted_elem_ty.as_ref(),
-                                &mut elem_ty,
-                                item_ty,
-                                value.span,
-                            );
+                            self.check_collection_member_type(hinted_elem_ty.as_ref(), &mut elem_ty, item_ty, value);
                         }
                     } else if let ResolvedType::Generic(name, item_types) = &spread_ty
                         && collection_type_id(name.as_str()) == Some(CollectionTypeId::Tuple)
@@ -432,11 +448,11 @@ impl TypeChecker {
                                 hinted_elem_ty.as_ref(),
                                 &mut elem_ty,
                                 item_ty.clone(),
-                                value.span,
+                                value,
                             );
                         }
                     } else if let Some(value_ty) = Self::list_spread_element_type(&spread_ty) {
-                        self.check_collection_member_type(hinted_elem_ty.as_ref(), &mut elem_ty, value_ty, value.span);
+                        self.check_collection_member_type(hinted_elem_ty.as_ref(), &mut elem_ty, value_ty, value);
                     } else {
                         self.errors.push(errors::type_mismatch(
                             "List[_] or tuple[...]",
@@ -469,9 +485,10 @@ impl TypeChecker {
         let elem_types: Vec<_> = elems.iter().map(|e| self.check_expr(e)).collect();
         Self::never_after_operands(&elem_types).unwrap_or_else(|| {
             ResolvedType::Tuple(
-                elem_types
-                    .into_iter()
-                    .map(|element| self.runtime_member_type(element))
+                elems
+                    .iter()
+                    .zip(elem_types)
+                    .map(|(element, ty)| self.runtime_member_type(&element.node, ty))
                     .collect(),
             )
         })
@@ -562,7 +579,7 @@ impl TypeChecker {
                     let observed_key_ty = self.check_expr_with_expected(key, hinted_key_ty.as_ref());
                     let observed_value_ty = self.check_expr_with_expected(value, hinted_value_ty.as_ref());
                     member_types.extend([observed_key_ty.clone(), observed_value_ty.clone()]);
-                    self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, key.span);
+                    self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, key);
                     if !hinted_value_ty.as_ref().is_some_and(|expected| {
                         self.check_stored_collection_callable(value, &observed_value_ty, expected, "dict value")
                     }) {
@@ -570,7 +587,7 @@ impl TypeChecker {
                             hinted_value_ty.as_ref(),
                             &mut val_ty,
                             observed_value_ty,
-                            value.span,
+                            value,
                         );
                     }
                 }
@@ -592,13 +609,8 @@ impl TypeChecker {
                         ));
                         continue;
                     };
-                    self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, value.span);
-                    self.check_collection_member_type(
-                        hinted_value_ty.as_ref(),
-                        &mut val_ty,
-                        observed_value_ty,
-                        value.span,
-                    );
+                    self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, value);
+                    self.check_collection_member_type(hinted_value_ty.as_ref(), &mut val_ty, observed_value_ty, value);
                 }
             }
         }
@@ -659,7 +671,7 @@ impl TypeChecker {
         for (index, elem) in elems.iter().enumerate() {
             let observed = self.check_expr_with_expected(elem, expected_elem);
             if let Some(element) = frozen_element {
-                self.check_collection_member_type(Some(element), &mut elem_ty, observed.clone(), elem.span);
+                self.check_collection_member_type(Some(element), &mut elem_ty, observed.clone(), elem);
             } else if index == 0 {
                 if !annotation_reported {
                     self.refuse_unhashable_collection_member(HashedCollectionRole::SetElement, &observed, elem.span);
@@ -667,7 +679,7 @@ impl TypeChecker {
                 elem_ty = if expected_elem.is_some() {
                     observed.clone()
                 } else {
-                    self.runtime_member_type(observed.clone())
+                    self.runtime_member_type(&elem.node, observed.clone())
                 };
             }
             member_types.push(observed);
@@ -747,6 +759,16 @@ pub(in crate::typechecker) fn fill_open_result_parts(
             }
         }
         _ => {}
+    }
+}
+
+/// A const's frozen text or bytes, alone or as a tuple element, as the `str` or `bytes` a runtime literal stores.
+fn runtime_text_type(ty: ResolvedType) -> ResolvedType {
+    match ty {
+        ResolvedType::FrozenStr => ResolvedType::Str,
+        ResolvedType::FrozenBytes => ResolvedType::Bytes,
+        ResolvedType::Tuple(elements) => ResolvedType::Tuple(elements.into_iter().map(runtime_text_type).collect()),
+        ty => ty,
     }
 }
 

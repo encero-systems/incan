@@ -1,0 +1,18 @@
+# behavior: an `Owned[T]` parameter refuses a returned view passed directly, as it refuses a bound one: the view only borrows its place, and `.clone()` of the view gives an owned copy (RFC 164)
+# expect-diagnostic: INCAN-T0126
+
+
+model Counter:
+    pub lines: list[int]
+
+    pub def rows(mut self) -> Reference[list[int]] from self.lines:
+        return self.lines
+
+
+def take(values: Owned[list[int]]) -> int:
+    return len(values)
+
+
+def main() -> None:
+    mut c = Counter(lines=[1])
+    println(take(c.rows()))

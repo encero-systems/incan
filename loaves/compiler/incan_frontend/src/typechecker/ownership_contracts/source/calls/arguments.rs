@@ -4,6 +4,8 @@
 /// Materialized source input, or an ordinary slot left for passing-mode settlement.
 enum ArgumentEvaluation {
     Selected(Vec<usize>, Option<LoanId>),
+    /// A returned view accessed as its source place, which the invocation records as the argument's source.
+    ViewPlace(Vec<usize>, Place),
     Inferred(Vec<usize>),
 }
 
@@ -39,11 +41,28 @@ impl Builder<'_> {
                 ))
             }
             Some(OwnershipMode::Owned) => {
+                // A returned view is its source place under the view's loan, as a bound view is: taking it moves
+                // through that loan, which the loan does not grant (RFC 164: owned materialization stays explicit).
+                if let Some(view) = self.view_source(expression)? {
+                    return self
+                        .access_view_argument(expression, view, Access::Move, incoming)
+                        .map(|(outgoing, place)| ArgumentEvaluation::ViewPlace(outgoing, place));
+                }
                 if let Some(source) = self.optional_place(expression)? {
                     self.constrained.insert(source.place.root);
                 }
                 self.expression(expression, incoming, true)
                     .map(|outgoing| ArgumentEvaluation::Selected(outgoing, None))
+            }
+            // A returned view is its source place: a plain slot, or a scalar `mut` slot that changes only its own
+            // copy, reads that place under the view's result loan, which ends with this argument's read.
+            None if ordinary_callee
+                && (!parameter.is_mut || self.copy_value(&parameter.ty))
+                && let Some(view) = self.view_source(expression)?
+                && self.argument_supplies_copy(expression) =>
+            {
+                self.access_view_argument(expression, view, Access::Read, incoming)
+                    .map(|(outgoing, place)| ArgumentEvaluation::ViewPlace(outgoing, place))
             }
             None if self.copy_value(&parameter.ty) && !parameter.is_mut => self
                 .expression(expression, incoming, false)

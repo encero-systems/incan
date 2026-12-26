@@ -213,8 +213,8 @@ impl TypeChecker {
                 TypeInfo::TypeAlias | TypeInfo::Builtin => {}
             },
             SymbolKind::Trait(info) => {
-                for (_, type_args) in &mut info.supertraits {
-                    for type_arg in type_args {
+                for supertrait in &mut info.supertraits {
+                    for type_arg in &mut supertrait.type_args {
                         Self::remap_resolved_type_with_import_aliases(type_arg, imported_type_aliases);
                     }
                 }

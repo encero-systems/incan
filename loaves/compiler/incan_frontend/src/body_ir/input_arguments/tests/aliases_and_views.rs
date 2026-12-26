@@ -262,6 +262,24 @@ fn aliases_and_views_admitted_cases() {
 }
 
 const ALIASES_AND_VIEWS_ADMITTED_CASES: &[SourceRow<bir::BodyIrModule>] = &[
+    // A returned view passed to a plain or a `mut` parameter lowers as its source place, with no gap.
+    SourceRow {
+        name: "returned_view_arguments_lower_as_their_source_place",
+        source: "model Counter:\n    pub lines: list[int]\n\n    pub def rows(mut self) -> Reference[list[int]] from self.lines:\n        return self.lines\n\ndef total(values: list[int]) -> int:\n    return len(values)\n\ndef grow(mut values: list[int]) -> None:\n    values.append(9)\n\ndef main() -> None:\n    mut c = Counter(lines=[])\n    grow(c.rows())\n    println(total(c.rows()))\n    println(len(c.lines))\n",
+        check: |_source, module| {
+            let body = module
+                .bodies
+                .iter()
+                .find(|body| body.name == "main")
+                .ok_or("no main body")?;
+            assert!(
+                body.first_representation_gap().is_none(),
+                "{:?}",
+                body.first_representation_gap()
+            );
+            Ok(())
+        },
+    },
     // A plain Copy helper keeps its inferred declaration ABI, while an explicit local in a body whose signature needs
     // the proof still gives its caller a profile.
     // Native persistence of that local-only obligation is a separate representation acceptance gate.

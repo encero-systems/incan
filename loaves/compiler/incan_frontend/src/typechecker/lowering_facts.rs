@@ -119,10 +119,8 @@ impl TypeChecker {
         for (id, sym) in self.symbols.all_symbols().iter().enumerate() {
             match &sym.kind {
                 SymbolKind::Trait(info) => {
-                    self.type_info
-                        .traits
-                        .direct_supertraits
-                        .insert(sym.name.clone(), info.supertraits.clone());
+                    let edges = self.supertrait_edges_here(info);
+                    self.type_info.traits.direct_supertraits.insert(sym.name.clone(), edges);
                     self.type_info
                         .traits
                         .type_params
@@ -177,7 +175,8 @@ impl TypeChecker {
         }
         for adoption in &adopted_traits {
             if let Some(info) = self.lookup_trait_adoption_info(adoption).cloned() {
-                self.load_supertrait_sources(Some(&info), &info.supertraits);
+                let edges = self.supertrait_edges_here(&info);
+                self.load_supertrait_sources(Some(&info), &edges);
             }
         }
         self.record_standard_trait_metadata_for_lowering();
@@ -186,7 +185,7 @@ impl TypeChecker {
             let Some(info) = self.lookup_trait_adoption_info(&adoption).cloned() else {
                 continue;
             };
-            let trait_key = self.adoption_lowering_trait_key(&adoption);
+            let trait_key = self.bound_name_here(&adoption);
             for (method_name, method) in &info.methods {
                 self.type_info.traits.record_method(&trait_key, method_name, method);
             }
@@ -208,30 +207,16 @@ impl TypeChecker {
         self.record_newtype_construction_metadata(newtype_construction);
     }
 
-    /// The trait key under which lowering retains the methods of the trait `adoption` adopts: the adoption's spelling,
-    /// or, where that spelling binds another trait declaration here (see
-    /// [`Self::adoption_spelling_binds_another_trait`]), the adopted trait's module-qualified name, as dependency
-    /// traits are retained, so the adopted trait's methods never replace those of the same-named trait of this module.
-    fn adoption_lowering_trait_key(&self, adoption: &TypeBoundInfo) -> String {
-        match (&adoption.module_path, &adoption.source_name) {
-            (Some(module_path), source_name) if self.adoption_spelling_binds_another_trait(adoption) => format!(
-                "{}.{}",
-                module_path.join("."),
-                source_name.as_deref().unwrap_or(adoption.name.as_str())
-            ),
-            _ => adoption.name.clone(),
-        }
-    }
-
     /// Retain the dependency methods and the explicitly published supertrait and binder tables under their
     /// qualified names, so a lexical alias cannot replace the provider's metadata.
     fn record_dependency_trait_metadata_for_lowering(&mut self) {
         for (qualified_trait_name, info) in &self.dependency_module_traits {
             if qualified_trait_name.starts_with("pub::") {
+                let edges = self.supertrait_edges_here(info);
                 self.type_info
                     .traits
                     .direct_supertraits
-                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
+                    .insert(qualified_trait_name.clone(), edges);
                 self.type_info
                     .traits
                     .type_params
@@ -371,10 +356,8 @@ impl TypeChecker {
                 continue;
             };
             let key = format!("{}.{name}", module.join("."));
-            self.type_info
-                .traits
-                .direct_supertraits
-                .insert(key.clone(), info.supertraits.clone());
+            let edges = self.supertrait_edges_here(&info);
+            self.type_info.traits.direct_supertraits.insert(key.clone(), edges);
             self.type_info
                 .traits
                 .type_params

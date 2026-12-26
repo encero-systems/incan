@@ -26,6 +26,7 @@ mod source_flow;
 mod source_flow_materialization;
 mod stored_borrows;
 mod trait_inputs;
+mod view_arguments;
 mod writable_alias_stores;
 
 /// Project actual checked source so CFG tests cannot bypass canonical root/type lookup with hand-built facts.

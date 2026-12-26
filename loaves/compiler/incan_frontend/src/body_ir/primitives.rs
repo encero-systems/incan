@@ -46,6 +46,24 @@ pub(super) fn is_string_like(ty: &IncanType) -> bool {
         _ => false,
     }
 }
+/// Map `+` between two checked bytes values, owned or frozen in any combination, to [`bir::HelperOp::BytesConcat`],
+/// or `None` for any other operator or operand pair.
+///
+/// Only the join is a helper: comparison of bytes stays the primitive that reads both buffers in place, so this does
+/// not widen what reaches the string helpers or the collection helpers.
+pub(super) fn bytes_helper_for_binop(
+    op: ast::BinaryOp,
+    lhs_ty: &IncanType,
+    rhs_ty: &IncanType,
+) -> Option<bir::HelperOp> {
+    let bytes = |ty: &IncanType| {
+        matches!(
+            ty,
+            IncanType::Primitive(IncanPrimitiveType::Bytes | IncanPrimitiveType::FrozenBytes)
+        )
+    };
+    (op == ast::BinaryOp::Add && bytes(lhs_ty) && bytes(rhs_ty)).then_some(bir::HelperOp::BytesConcat)
+}
 /// Map a string-typed binary operator to its compiler-owned helper operation, or `None` for operators that have no
 /// string-specific helper (arithmetic-only operators never reach here because `lower_binary` only checks this for
 /// string-like operand types).

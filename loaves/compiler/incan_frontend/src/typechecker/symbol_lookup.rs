@@ -603,6 +603,9 @@ impl TypeChecker {
         {
             return Some(info);
         }
+        if let Some(info) = self.dependency_trait_named_by_module(name) {
+            return Some(info);
+        }
         let infos = self.transitive_pub_traits.get(name)?;
         if infos.len() != 1 {
             return None;
@@ -639,6 +642,42 @@ impl TypeChecker {
             return Some(info);
         }
         self.lookup_semantic_trait_info(&adoption.name).or_else(exact)
+    }
+
+    /// The trait a module-qualified name (`parts.Labeled`) of a dependency module names, as
+    /// [`Self::bound_name_here`] names a supertrait whose spelling binds another trait here. Returns `None` for an
+    /// undotted name or a module that is no dependency here.
+    fn dependency_trait_named_by_module(&self, name: &str) -> Option<&TraitInfo> {
+        let (module, trait_name) = name.rsplit_once('.')?;
+        self.dependency_module_traits.get(name).or_else(|| {
+            let module_path: Vec<String> = module.split('.').map(str::to_owned).collect();
+            self.dependency_member_trait(&module_path, trait_name)
+        })
+    }
+
+    /// The name by which this module reads the trait a bound, an adoption or a supertrait edge names: its spelling, or,
+    /// where that spelling binds another trait declaration here (see
+    /// [`Self::adoption_spelling_binds_another_trait`]), its module-qualified declaration name, which
+    /// [`Self::lookup_semantic_trait_info`] reads as that declaration. A supertrait `Labeled` of `parts`
+    /// read in a module that declares its own `Labeled` is `parts.Labeled` there.
+    pub(in crate::typechecker) fn bound_name_here(&self, bound: &TypeBoundInfo) -> String {
+        match &bound.module_path {
+            Some(module_path) if self.adoption_spelling_binds_another_trait(bound) => format!(
+                "{}.{}",
+                module_path.join("."),
+                bound.source_name.as_deref().unwrap_or(bound.name.as_str())
+            ),
+            _ => bound.name.clone(),
+        }
+    }
+
+    /// The direct supertraits of `info`, each named as this module reads it (see [`Self::bound_name_here`]), with its
+    /// type arguments.
+    pub(in crate::typechecker) fn supertrait_edges_here(&self, info: &TraitInfo) -> Vec<(String, Vec<ResolvedType>)> {
+        info.supertraits
+            .iter()
+            .map(|supertrait| (self.bound_name_here(supertrait), supertrait.type_args.clone()))
+            .collect()
     }
 
     /// The trait `name` that the dependency module `module_path` declares or binds, read from the module's member
@@ -702,10 +741,7 @@ impl TypeChecker {
             .is_some_and(|path| path.first().is_none_or(|root| root != stdlib::STDLIB_ROOT))
             && !adoption.name.contains('.')
             && self.lookup_trait_info(&adoption.name).is_some()
-            && !self.type_bound_names_match(
-                adoption,
-                &crate::typechecker::nominal_type_param_bounds::builtin_bound(&adoption.name),
-            )
+            && !self.type_bound_names_match(adoption, &self.trait_bound_here(&adoption.name))
     }
 
     /// Whether `adoption` adopts the trait that `trait_name` names in this module.
@@ -716,12 +752,26 @@ impl TypeChecker {
     /// names.
     pub(in crate::typechecker) fn adoption_names_trait(&self, adoption: &TypeBoundInfo, trait_name: &str) -> bool {
         if self.adoption_spelling_binds_another_trait(adoption) {
-            return self.type_bound_names_match(
-                adoption,
-                &crate::typechecker::nominal_type_param_bounds::builtin_bound(trait_name),
-            );
+            return self.type_bound_names_match(adoption, &self.trait_bound_here(trait_name));
         }
         self.trait_name_matches(&adoption.name, trait_name)
+    }
+
+    /// The bound the trait name `name` gives in this module, its module and declaration name read by
+    /// [`Self::trait_bound_module_path`] and [`Self::trait_bound_source_name`], the two readings that recorded every
+    /// adoption collected here.
+    ///
+    /// An adoption of a trait of this module, or of one this module imports, is then the same declaration as the
+    /// trait its name gives here wherever the module is placed. In a module of a package the checked trait's module is
+    /// the package's (`pub.proof.lease`), while the module path the checker reads a bare name in is `lease`;
+    /// comparing an adoption against the bare name read through that path took a trait of this module for another
+    /// declaration, and its methods were not found on its own adopters.
+    fn trait_bound_here(&self, name: &str) -> TypeBoundInfo {
+        TypeBoundInfo {
+            source_name: self.trait_bound_source_name(name),
+            module_path: self.trait_bound_module_path(name),
+            ..crate::typechecker::nominal_type_param_bounds::builtin_bound(name)
+        }
     }
 
     /// The transitive supertraits of the trait `adoption` adopts, as [`Self::semantic_supertrait_closure`] gives them
@@ -782,16 +832,28 @@ impl TypeChecker {
     }
 
     /// Expand the transitive supertraits of the trait declaration `root`, with type arguments substituted along each
-    /// edge. Each supertrait is named as `root` records it and read by that name here.
-    fn expand_supertraits_of(&self, root: &TraitInfo) -> Vec<(String, Vec<ResolvedType>)> {
+    /// edge, each named as this module reads it (see [`Self::bound_name_here`]).
+    pub(in crate::typechecker) fn expand_supertraits_of(&self, root: &TraitInfo) -> Vec<(String, Vec<ResolvedType>)> {
+        self.supertrait_declarations_of(root)
+            .into_iter()
+            .map(|supertrait| (self.bound_name_here(&supertrait), supertrait.type_args))
+            .collect()
+    }
+
+    /// The transitive supertraits of the trait declaration `root`, each held by its declaration as its declaring
+    /// trait records it, with type arguments substituted along each edge. Each edge is followed to the supertrait's
+    /// declaration (read by [`Self::lookup_trait_adoption_info`]), never to a same-named trait of this module.
+    pub(crate) fn supertrait_declarations_of(&self, root: &TraitInfo) -> Vec<TypeBoundInfo> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         let mut work = root.supertraits.clone();
 
-        while let Some((supertrait_name, supertrait_args)) = work.pop() {
+        while let Some(supertrait) = work.pop() {
             let key = format!(
-                "{supertrait_name}<{}>",
-                supertrait_args
+                "{}<{}>",
+                self.bound_name_here(&supertrait),
+                supertrait
+                    .type_args
                     .iter()
                     .map(std::string::ToString::to_string)
                     .collect::<Vec<_>>()
@@ -800,19 +862,20 @@ impl TypeChecker {
             if !seen.insert(key) {
                 continue;
             }
-            result.push((supertrait_name.clone(), supertrait_args.clone()));
-            let Some(supertrait_info) = self.lookup_semantic_trait_info(supertrait_name.as_str()) else {
-                continue;
-            };
-            let subst =
-                crate::resolved_type_subst::type_param_subst_map(&supertrait_info.type_params, &supertrait_args);
-            for (nested_name, nested_args) in &supertrait_info.supertraits {
-                let mapped = nested_args
-                    .iter()
-                    .map(|arg| crate::resolved_type_subst::substitute_resolved_type(arg, &subst))
-                    .collect();
-                work.push((nested_name.clone(), mapped));
+            if let Some(supertrait_info) = self.lookup_trait_adoption_info(&supertrait) {
+                let subst = crate::resolved_type_subst::type_param_subst_map(
+                    &supertrait_info.type_params,
+                    &supertrait.type_args,
+                );
+                for nested in &supertrait_info.supertraits {
+                    let mut nested = nested.clone();
+                    for arg in &mut nested.type_args {
+                        *arg = crate::resolved_type_subst::substitute_resolved_type(arg, &subst);
+                    }
+                    work.push(nested);
+                }
             }
+            result.push(supertrait);
         }
 
         result

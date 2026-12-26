@@ -13,13 +13,43 @@ use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_ty
 use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
 impl TypeChecker {
-    /// Render a checked type with descriptor spellings and the declarations retained for its nominal types.
+    /// Render a checked type with descriptor spellings and the declarations retained for its nominal types, each
+    /// written with its module where its name alone names another declaration here (see
+    /// [`Self::diagnostic_shadowed_module`]).
     pub(super) fn diagnostic_type(&self, ty: &ResolvedType) -> String {
-        ty.for_diagnostic(
+        ty.for_module_diagnostic(
             &self.type_info.declarations.named_type_identities,
-            Some(&|name| self.diagnostic_provider_type_name(name)),
+            &|name| self.diagnostic_provider_type_name(name),
+            &|name| self.diagnostic_shadowed_module(name),
+            false,
         )
         .to_string()
+    }
+
+    /// The name a diagnostic gives the nominal type `key`, as [`Self::diagnostic_type`] writes it: `parts.Lookup` for
+    /// the enum `Lookup` of `parts` in a module that declares its own `Lookup`, and never the checker's carrier key.
+    pub(super) fn diagnostic_nominal_type(&self, key: &str) -> String {
+        self.diagnostic_type(&ResolvedType::Named(key.to_owned()))
+    }
+
+    /// The module of the declaration behind the nominal key `key`, where the declaration's name binds another
+    /// declaration in the module being checked, or `None` where it names this one or nothing here.
+    ///
+    /// A diagnostic then writes the type as `module.Name`: a consumer that declares its own `Meters` and binds a
+    /// `Meters` of `parts` reads "expected 'Meters', found 'parts.Meters'", never two types that print alike.
+    fn diagnostic_shadowed_module(&self, key: &str) -> Option<String> {
+        use incan_semantics_core::body_ir::NominalLookup;
+        let declaration = self.type_info.declarations.named_type_identities.binding(key)?;
+        let module_path = match &declaration.origin {
+            incan_semantics_core::SymbolOrigin::Module(path) => path,
+            incan_semantics_core::SymbolOrigin::Package { module_path, .. } => module_path,
+            _ => return None,
+        };
+        let here = self
+            .symbols
+            .lookup(&declaration.declaration_name)
+            .and_then(|symbol| self.symbols.identity_of(symbol))?;
+        (here.origin != declaration.origin && !module_path.is_empty()).then(|| module_path.join("."))
     }
 
     /// Render a call argument mismatch with enough provider qualification to distinguish two declarations.
@@ -66,9 +96,11 @@ impl TypeChecker {
     /// Render a checked type as the program spells it, for a diagnostic that names it in code to write or in a trait
     /// instantiation (`Tag[int]`), with carriers named by their declarations.
     pub(super) fn diagnostic_source_type(&self, ty: &ResolvedType) -> String {
-        ty.for_source_diagnostic(
+        ty.for_module_diagnostic(
             &self.type_info.declarations.named_type_identities,
-            Some(&|name| self.diagnostic_provider_type_name(name)),
+            &|name| self.diagnostic_provider_type_name(name),
+            &|name| self.diagnostic_shadowed_module(name),
+            true,
         )
         .to_string()
     }

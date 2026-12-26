@@ -618,7 +618,7 @@ impl TypeChecker {
         let errors_before_payloads = self.errors.len();
         if let Some(parameters) = parameters {
             self.validate_callable_arg_bindings(
-                &format!("{enum_name}.{}", call.method),
+                &format!("{}.{}", self.diagnostic_nominal_type(enum_name), call.method),
                 &parameters,
                 call.args,
                 arg_types,
