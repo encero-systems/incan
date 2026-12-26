@@ -78,6 +78,7 @@ from verification_options import (
 )
 from rust_std_dispatch import require_rust_std_dispatch
 from release_paths import place_in, placed_path, relative_text
+from rust_facets import owns_rust_facet
 
 const GIB: int = 1073741824
 # What one Rust facet's release test build reserves: 2 GiB, or what a facet in LARGE_FACET_RESERVATIONS needs. The
@@ -1265,15 +1266,6 @@ def command_environment(installation: Installation) -> Dict[str, str]:
         environment[str(TEST_EXECUTION_ROOT)] = installation.test_state
         environment[str(TEST_STATE_ROOT)] = installation.test_state
     return environment
-
-
-def owns_rust_facet(manifest: str) -> bool:
-    """Return whether a production Loaf manifest declares a Rust library or binary facet."""
-    for line in manifest.split("\n"):
-        selected = line.split("#")[0].strip()
-        if selected == "[rust]" or selected == "[[rust.bin]]":
-            return true
-    return false
 
 
 def retain_input_digests(run: Path, oven: Path, lsp: Path) -> Result[None, str]:

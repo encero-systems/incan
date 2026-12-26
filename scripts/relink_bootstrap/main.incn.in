@@ -6,8 +6,11 @@ from std.environ import get_or
 from std.fs import Path
 from check_support import write_stderr
 from relink import Relink, relink_arguments, run_bootstrap
-from relink_install_mode import installs
-from relink_support_check import SUPPORT_OPTION, run_support_check
+from relink_install_mode import DriverInstall, driver_install, installs
+from relink_support_check import (
+    CHECK_BEFORE_OPTION, CHECK_COMPILER_OPTION, CHECK_RUST_OPTION, SINCE_OPTION, SUPPORT_OPTION, batch_loaves,
+    check_manifests, run_support_check,
+)
 from toolchain_native import run_native_support
 
 
@@ -16,6 +19,13 @@ def main() -> Result[None, str]:
     arguments = [argument for argument in args()]
     if len(arguments) >= 8 and arguments[1] == "--relink-home":
         mut options = arguments[8:]
+        # `--check-rust` and `--check-before` take `--since COMMIT` and install nothing.
+        for batch in [CHECK_RUST_OPTION, CHECK_BEFORE_OPTION]:
+            if batch in options:
+                return check_batch(arguments, options, batch)
+        # `--check-compiler` follows the Oven route build and installs nothing.
+        if CHECK_COMPILER_OPTION in options:
+            return check_compiler(arguments, [option for option in options if option != CHECK_COMPILER_OPTION])
         # `--support LOAF...` installs nothing: its options end where the Loaves it tests begin.
         mut loaves: Option[list[str]] = None
         if SUPPORT_OPTION in options:
@@ -39,13 +49,51 @@ def main() -> Result[None, str]:
 def relink(arguments: list[str], profile: str, standard: bool) -> Result[None, str]:
     """Bind the parsed relink options to the source view and helper the launcher selected."""
     selected, helper = selected_relink(arguments, profile, standard)?
-    return run_bootstrap(selected, helper, arguments[7] == "true")
+    _ = run_bootstrap(selected, helper, arguments[7] == "true")?
+    return Ok(None)
+
+
+def check_compiler(arguments: list[str], options: list[str]) -> Result[None, str]:
+    """
+    Build this tree's driver and Oven as the Oven route does, then check the checkout's Loaves with them in a private
+    home, installing nothing.
+    """
+    profile, standard = relink_arguments(options, false)?
+    if standard:
+        return Err(f"{CHECK_COMPILER_OPTION} installs nothing, so it takes no --standard")
+    if driver_install()? != DriverInstall.Oven:
+        return Err(f"{CHECK_COMPILER_OPTION} checks with the Oven route's builds: set INCAN_DRIVER_INSTALL=oven")
+    selected, helper = selected_relink(arguments, profile, false)?
+    built = run_bootstrap(selected, helper, arguments[7] == "true")?
+    return run_support_check(selected, helper, [], compiler=Some(built))
 
 
 def check_support(arguments: list[str], profile: str, loaves: list[str]) -> Result[None, str]:
     """Compile the checkout's support crates against the installation and run the named Loaves' Rust tests."""
     selected, helper = selected_relink(arguments, profile, false)?
     return run_support_check(selected, helper, loaves)
+
+
+def check_batch(arguments: list[str], options: list[str], batch: str) -> Result[None, str]:
+    """
+    Run the Rust suites of the Loaves the changes since `--since COMMIT` reach, after checking the standard Loaves for
+    `--check-before`, in one private home with this one bootstrap.
+    """
+    at = options.index(batch)
+    rest = options[:at] + options[at + 1:]
+    if SINCE_OPTION not in rest or rest.index(SINCE_OPTION) + 1 >= len(rest):
+        return Err(f"{batch} needs {SINCE_OPTION} COMMIT")
+    since_at = rest.index(SINCE_OPTION)
+    since = rest[since_at + 1]
+    profile, standard = relink_arguments(rest[:since_at] + rest[since_at + 2:], false)?
+    if standard:
+        return Err(f"{batch} installs nothing, so it takes no --standard")
+    selected, helper = selected_relink(arguments, profile, false)?
+    if batch == CHECK_BEFORE_OPTION:
+        check_manifests(selected.repo)?
+    loaves = batch_loaves(selected.repo, since)?
+    println(f"{batch} since {since}: {len(loaves)} Loaves with Rust suites: {", ".join(loaves)}")
+    return run_support_check(selected, helper, loaves, standard_checks=batch == CHECK_BEFORE_OPTION)
 
 
 def selected_relink(arguments: list[str], profile: str, standard: bool) -> Result[tuple[Relink, Path], str]:

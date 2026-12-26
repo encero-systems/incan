@@ -8,40 +8,89 @@ from the installation, the same steps a relink takes when its tree changes the i
 Loaf's Rust tests against that home. Every Rust test harness links the standard Loaves' debug build, so the check builds
 that one profile of them too, from the seed's standard modules where the checkout's differ, as the relink's provider
 step does. It builds no driver and no Oven, and the real home is only read.
+
+Two batch forms use the same private home and bootstrap. `--check-rust --since COMMIT` runs the Rust suites of the
+facet Loaves the changes since `COMMIT` reach (`rust_facets.incn`), once per batch. `--check-before --since COMMIT`
+also checks each standard Loaf of the checkout against the checkout's Rust facets first, which a whole relink otherwise
+meets only after it has built its driver and Oven.
+
+`--check-compiler` runs after the Oven route has built this tree's driver and Oven. It puts that driver in the private
+home's toolchain, publishes the support closure with them, and checks every standard Loaf, the Platform, and each kernel
+and compiler Loaf with Incan sources with this tree's compiler, as the relink's candidate compiles them. The standard
+Loaves go in the candidate's build order, each published once checked, so the next ones read it. Every Loaf is checked
+and the refusal lists each refused one with its log.
 """
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from check_support import io_result, read
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from check_support import io_result, make_directory, read, write
+from release_git import command_text
 from native_build import (
     NativeContext,
     StandardProfile,
+    build_standard_package,
     build_standard_packages,
     common_environment,
     publish_support,
     readmit_build_home,
     require_native_step,
     require_unique_runtime_root,
+    standard_build_waves,
+    standard_package_root,
+    standard_profile_name,
     step,
 )
 from relink import (
+    DriverBuild,
+    DriverRustRecords,
     Relink,
+    absolute,
     bind_seed_version,
+    driver_unit_schema,
+    install_driver,
     manifest_text,
     read_manifest,
     seed_candidate_toolchain,
     standard_context,
     withdraw_seed_providers,
 )
-from release_support import installed_toolchain
+from std.toml import TomlValue
+from registry_checksums import PreparedRegistrySupply
+from registry_supply import offer_coverage
+from release_helpers import host_target, read_json
+from release_support import STANDARD_PACKAGES, installed_toolchain
+from relink_registry import declare_tree_registry
 from relink_seed_standard import seed_standard_context
+from rust_facets import changed_facet_loaves
 
 # The option that selects this form, followed by the Loaves whose Rust tests run.
 pub const SUPPORT_OPTION: str = "--support"
+# The batch forms, each followed by `--since COMMIT`.
+pub const CHECK_RUST_OPTION: str = "--check-rust"
+pub const CHECK_BEFORE_OPTION: str = "--check-before"
+# The form that checks the checkout's Loaves with the driver and Oven the Oven route built.
+pub const CHECK_COMPILER_OPTION: str = "--check-compiler"
+pub const SINCE_OPTION: str = "--since"
 
 
-pub def run_support_check(relink: Relink, helper: Path, loaves: list[str]) -> Result[None, str]:
+pub model SupportCheck:
+    """What one private-home check runs: the Loaves whose Rust tests run, and whether standard Loaves are checked."""
+
+    pub loaves: list[str]
+    pub standard_checks: bool = false
+    # This tree's driver and Oven, when the check is `--check-compiler`'s.
+    pub compiler: Option[DriverBuild] = None
+
+
+pub def run_support_check(
+    relink: Relink,
+    helper: Path,
+    loaves: list[str],
+    standard_checks: bool = false,
+    compiler: Option[DriverBuild] = None,
+) -> Result[None, str]:
     """
     1. Start a private home under the relink's work folder from the installed toolchain.
     2. Publish the checkout's support closure there with the installed compiler, and run the named Loaves' Rust tests.
@@ -51,6 +100,8 @@ pub def run_support_check(relink: Relink, helper: Path, loaves: list[str]) -> Re
         relink: The relink whose home is read and whose builder runs every step.
         helper: The support helper the launcher built from the installation's sources.
         loaves: Checkout-relative Loaf directories whose Rust tests run; none compiles the closure only.
+        standard_checks: Whether each standard Loaf of the checkout is checked against the published closure first.
+        compiler: This tree's driver and Oven, which then build and check everything in the private home.
     """
     # 1. The private home starts from the installation, as a relink's changed-provider home does.
     toolchain = installed_toolchain(relink.toolchain_home)?
@@ -63,33 +114,52 @@ pub def run_support_check(relink: Relink, helper: Path, loaves: list[str]) -> Re
     context.seed_driver_home = relink.toolchain_home.0
     context.private_home = true
     # 2. The checks themselves; their outcome waits for the private home's removal.
-    outcome = check_support(context, toolchain, version, relink.seed_source, helper, loaves)
+    check = SupportCheck(loaves=loaves, standard_checks=standard_checks, compiler=compiler)
+    mut builder = Path(relink.builder)
+    if let Some(built) = compiler:
+        if let Some(oven) = built.tools.conductor:
+            builder = oven
+    outcome = check_support(context, toolchain, version, relink.seed_source, helper, check)
     # 3. Engines started for the private home end with it.
-    removed = remove_resident_scratch(Path(relink.builder), private)
+    removed = remove_resident_scratch(builder, private)
     outcome?
     return removed
 
 
 def check_support(
-    context: NativeContext, toolchain: Path, version: str, seed: str, helper: Path, loaves: list[str],
+    mut context: NativeContext, toolchain: Path, version: str, seed: str, helper: Path, check: SupportCheck,
 ) -> Result[None, str]:
     """
-    Publish the checkout's support closure and the standard profiles its requested tests read, then run each
-    named Loaf's Rust tests there.
+    Publish the checkout's support closure, check the checkout's standard Loaves against it when asked, then build the
+    standard profiles the requested tests read and run each named Loaf's Rust tests there. Every check and every Loaf
+    runs; the refusal names each one that failed, with its log.
     """
     candidate = context.toolchain_directory()
     seed_candidate_toolchain(toolchain, candidate)?
     bind_seed_version(candidate, version)?
+    if let Some(built) = check.compiler:
+        context.builder = install_tree_compiler(candidate, built)?.0
+        # The private home selects this tree's driver, not the installation's, as a relink's candidate home does.
+        context.seed_driver_home = ""
+    supply = declare_tree_registry(candidate, context.repo)?
+    mut failed: list[str] = []
+    if check.standard_checks:
+        failed += uncovered_registry_supply(candidate, supply)?
     withdraw_seed_providers(context.home)?
     readmit_build_home(context, helper, "support-check-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     println(f"support crates compiled: {context.toolchain_directory().0}")
-    if len(loaves) == 0:
-        return Ok(None)
+    if check.compiler is not None:
+        failed += check_compiler_loaves(context, helper)?
+    if len(check.loaves) == 0 and not check.standard_checks:
+        return refused(failed)
+    # The standard modules a check or a test imports are the seed's, published over the checkout's Rust facets.
     standards = seed_standard_context(context, seed, toolchain.joinpath("stdlib"))?
-    build_standard_packages(standards, helper, "support-check-", support_profiles(loaves))?
-    for loaf in loaves:
+    build_standard_packages(standards, helper, "support-check-", support_profiles(check.loaves))?
+    if check.standard_checks:
+        failed += check_loaves(context, standard_loaves(context.repo)?, "check-standard")?
+    for loaf in check.loaves:
         project = context.repo.joinpath(loaf)
         name = loaf.replace("/", "-")
         log = context.evidence.joinpath(f"support-test-{name}.log")
@@ -98,12 +168,203 @@ def check_support(
             context, f"support-test-{name}", context.builder, ["test", "--rust-only", project.0],
             common_environment(context), context.repo, log,
         )
-        # A failing Loaf still reports its counts before the check stops.
         outcome = require_native_step(context, test)
         if log.is_file():
             println(f"{loaf}: {outcome_counts(read(log)?)}; log: {log.0}")
-        outcome?
+        if outcome.is_err():
+            failed.append(f"{loaf}: log {log.0}")
+    return refused(failed)
+
+
+def refused(failed: list[str]) -> Result[None, str]:
+    """The check's refusal listing every failed step with its log, or success when none failed."""
+    if len(failed) > 0:
+        return Err("support check failures:\n" + "\n".join(failed))
     return Ok(None)
+
+
+def install_tree_compiler(toolchain: Path, built: DriverBuild) -> Result[Path, str]:
+    """
+    Select this tree's driver in the private home's `toolchain`, as the relink's candidate selects it, and return this
+    tree's Oven, which builds and checks with it there.
+    """
+    oven = match built.tools.conductor:
+        Some(path) => path
+        None => return Err(f"{CHECK_COMPILER_OPTION}: the Oven route built no Oven of this tree")
+    sysroot = absolute(manifest_text(read_manifest(toolchain)?, "sysroot")?, toolchain.0)
+    schema = driver_unit_schema(built.executable)?
+    _ = install_driver(toolchain, built.executable, built.companion, sysroot, DriverRustRecords(), schema)?
+    println(f"{CHECK_COMPILER_OPTION}: this tree's driver selected in {toolchain.0}")
+    return Ok(oven)
+
+
+def uncovered_registry_supply(toolchain: Path, supply: PreparedRegistrySupply) -> Result[list[str], str]:
+    """
+    The registry crates the checkout declares that the installed home holds no compiled entry for, one line each. A
+    relink compiles those only in its candidate, after its driver is built, so a driver that links one stops there.
+    """
+    closure = read_json(toolchain.joinpath("registry/closure.json"))?
+    _, missing = offer_coverage(supply.offers, closure, host_target()?)?
+    if len(missing) == 0:
+        println(f"registry supply: the installed home covers all {len(supply.offers)} declared crates")
+    return Ok([uncovered_line(offer) for offer in missing])
+
+
+def uncovered_line(offer: RegistryOffer) -> str:
+    """One line naming a declared registry crate the installed home has not compiled."""
+    request = offer.request
+    return f"registry supply: {request.loaf} {offer.version} ({request.description()}) is not compiled in the home"
+
+
+pub def check_manifests(repo: Path) -> Result[None, str]:
+    """
+    Read every tracked manifest the workspace builds, the root's, its members' and the scripts' (fixtures and examples
+    stand alone), with the TOML reader Oven reads them with, and refuse at the first one it refuses: a whole relink
+    meets such a manifest only at the build that reaches it.
+    """
+    patterns = ["loaf.toml", "loaves/*loaf.toml", "workspaces/*loaf.toml", "scripts/*loaf.toml"]
+    manifests = [path for path in tracked(repo, patterns)? if not stands_alone(path)]
+    for manifest in manifests:
+        text = read(repo.joinpath(manifest))?
+        _ = TomlValue.parse(text).map_err((error) => f"check-manifests: {manifest}: {error.message()}")?
+    println(f"check-manifests: {len(manifests)} manifests read")
+    return Ok(None)
+
+
+def stands_alone(path: str) -> bool:
+    """Whether a manifest is a fixture's or an example's, a project the workspace does not build."""
+    for name in ["tests", "test", "fixtures", "examples", "testdata"]:
+        if f"/{name}/" in f"/{path}":
+            return true
+    return false
+
+
+def standard_loaves(repo: Path) -> Result[list[str], str]:
+    """The standard Loaves of the checkout: the Loaves directly under its `loaves/stdlib`."""
+    manifests = tracked(repo, ["loaves/stdlib/*/loaf.toml"])?
+    return Ok([manifest[:-len("/loaf.toml")] for manifest in manifests if len(manifest.split("/")) == 4])
+
+
+def check_compiler_loaves(context: NativeContext, helper: Path) -> Result[list[str], str]:
+    """
+    Check every Loaf the relink's candidate compiles from Incan sources with this tree's compiler, going on past a
+    refused one, and return one line per refusal with its log.
+
+    1. The standard Loaves, the Platform among them, go in the candidate's build order. Each one checked is published
+       as the debug standard package the next ones read, as the candidate publishes it. A refused one is not, so a Loaf
+       that reads it is refused too, and its log names what it cannot read.
+    2. A standard Loaf outside that order is checked after them.
+    3. The kernel and compiler Loaves are checked last, against every published one and, when every standard Loaf was
+       published, the callers' view of them.
+    """
+    profile = standard_profile_name(StandardProfile.Debug)
+    standards = context.evidence.joinpath("check-compiler-standards")
+    make_directory(standards)?
+    admitted = standards.joinpath(f"{profile}-admitted.txt")
+    write(admitted, "")?
+    mut failed: list[str] = []
+    mut ordered: list[str] = []
+    mut published = true
+    # 1. Primitives first, then each dependency-ready wave, as the candidate builds them.
+    mut packages = [STANDARD_PACKAGES[0]]
+    for wave in standard_build_waves():
+        packages += wave
+    for package in packages:
+        loaf = standard_package_root(context.repo, package).0[len(context.repo.0) + 1:]
+        ordered.append(loaf)
+        refused = check_loaves(context, [loaf], "check-compiler")?
+        if len(refused) > 0:
+            failed += refused
+            published = false
+            continue
+        match build_standard_package(context, helper, package, profile, admitted, "check-compiler-", true):
+            Ok(_) => pass
+            Err(reason) =>
+                failed.append(f"{loaf}: checked but not published: {reason.split("\n")[0]}")
+                published = false
+    # The callers' view of the standard library, as the candidate records it once every standard Loaf is published.
+    if published:
+        phase = f"check-compiler-standard-caller-{profile}"
+        log = context.evidence.joinpath(f"{phase}.log")
+        caller = step(
+            context, phase, context.builder, ["--internal-standard-caller", profile], common_environment(context),
+            context.repo, log,
+        )
+        if require_native_step(context, caller).is_err():
+            failed.append(f"the standard library's caller view: log {log.0}")
+    # 2. A standard Loaf the build order does not name is still checked.
+    remaining = [loaf for loaf in standard_loaves(context.repo)? if loaf not in ordered]
+    failed += check_loaves(context, remaining, "check-compiler")?
+    # 3. The Loaves that read the standard library as a toolchain's caller.
+    failed += check_loaves(context, compiler_loaves(context.repo)?, "check-compiler")?
+    return Ok(failed)
+
+
+def compiler_loaves(repo: Path) -> Result[list[str], str]:
+    """
+    Each kernel and compiler Loaf the relink's candidate compiles from Incan sources: one with a tracked Incan source
+    under `src` other than a test. A Rust Loaf whose only Incan files are tests or fixtures is not one.
+    """
+    mut loaves: list[str] = []
+    for manifest in tracked(repo, ["loaves/kernel/*/loaf.toml", "loaves/compiler/*/loaf.toml"])?:
+        parts = manifest.split("/")
+        if len(parts) != 4:
+            continue
+        loaf = "/".join(parts[:3])
+        sources = [source for source in tracked(repo, [f"{loaf}/src/*.incn"])? if not is_test_source(source)]
+        if len(sources) > 0:
+            loaves.append(loaf)
+    return Ok(loaves)
+
+
+def is_test_source(source: str) -> bool:
+    """Whether a checkout-relative Incan source is a test file."""
+    return source.split("/")[-1].startswith("test_")
+
+
+def check_loaves(context: NativeContext, loaves: list[str], prefix: str) -> Result[list[str], str]:
+    """
+    Check each of `loaves`, checkout-relative Loaf directories, with the context's Oven and compiler, going on past a
+    refused one; return one line per refused Loaf with its log. A whole relink compiles these sources only after its
+    driver and Oven are built. Against the installed compiler, a refusal can also be a language form that compiler
+    does not know yet; its log says which.
+    """
+    mut failed: list[str] = []
+    for loaf in loaves:
+        name = f"{prefix}-{loaf.replace("/", "-")}"
+        log = context.evidence.joinpath(f"{name}.log")
+        checked = step(
+            context, name, context.builder, ["check", context.repo.joinpath(loaf).0], common_environment(context),
+            context.repo, log,
+        )
+        if require_native_step(context, checked).is_err():
+            failed.append(f"{loaf}: log {log.0}")
+        else:
+            println(f"{loaf}: checked")
+    return Ok(failed)
+
+
+pub def batch_loaves(repo: Path, since: str) -> Result[list[str], str]:
+    """
+    The facet Loaves whose Rust suites the changes since `since` reach: committed changes, working-tree edits and
+    untracked files alike.
+    """
+    if since == "":
+        return Err(f"{SINCE_OPTION} needs the commit the batch starts from")
+    changed = lines(command_text("git", ["-C", repo.0, "diff", "--name-only", since])?)
+    untracked = lines(command_text("git", ["-C", repo.0, "ls-files", "--others", "--exclude-standard"])?)
+    manifests = tracked(repo, ["loaves/*loaf.toml"])?
+    return changed_facet_loaves(repo, manifests, changed + untracked)
+
+
+def tracked(repo: Path, patterns: list[str]) -> Result[list[str], str]:
+    """The checkout-relative paths of the tracked files that match `patterns`."""
+    return Ok(lines(command_text("git", ["-C", repo.0, "ls-files", "--"] + patterns)?))
+
+
+def lines(text: str) -> list[str]:
+    """The nonempty lines of a command's output."""
+    return [line.strip() for line in text.split("\n") if line.strip() != ""]
 
 
 pub def outcome_counts(report: str) -> str:

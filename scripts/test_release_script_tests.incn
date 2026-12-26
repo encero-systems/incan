@@ -128,6 +128,39 @@ def test_a_script_test_does_not_inherit_the_verifier_s_test_state_root() -> Resu
     return Ok(None)
 
 
+def test_scripts_that_reach_a_standard_loaf_by_path_select_the_checkout_s_standard_library() -> Result[None, str]:
+    """
+    The scripts reach the checkout's Platform by path, and the Platform reaches a standard Loaf: that admits only under
+    the checkout's standard library, so the gate selects it. Scripts that reach none keep the gate's empty selection.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_pass.incn", PASSING)?
+    logs = gate.evidence.joinpath(GATE)
+    scratch = temporary.path().joinpath("scratch")
+    make_directory(scratch)?
+    sources = [gate.root.joinpath("scripts/test_pass.incn")]
+    alone = gate.plan(sources, logs, scratch, "")?
+    assert alone[0].environment["INCAN_STDLIB"] == "", str(alone[0].environment)
+    write(
+        gate.root,
+        "scripts/loaf.toml",
+        "[project]\nname = \"scripts\"\n\n[dependencies]\nplatform = { path = \"../loaves/platform\" }\n",
+    )?
+    write(
+        gate.root,
+        "loaves/platform/loaf.toml",
+        "[project]\nname = \"platform\"\n\n[dependencies]\n"
+        + "primitives = { loaf = \"std/primitives\", path = \"../stdlib/primitives\" }\n",
+    )?
+    second = temporary.path().joinpath("scratch-2")
+    make_directory(second)?
+    reaching = gate.plan(sources, logs, second, "")?
+    stdlib = gate.root.joinpath("loaves/stdlib").0
+    assert reaching[0].environment["INCAN_STDLIB"] == stdlib, str(reaching[0].environment)
+    return Ok(None)
+
+
 def test_a_degraded_gate_keeps_settled_rows_and_releases_unowned_scratch() -> Result[None, str]:
     """Force the second log open to fail after the first child has finished."""
     temporary = io_result(TemporaryDirectory.try_new())?

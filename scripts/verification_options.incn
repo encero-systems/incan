@@ -22,9 +22,10 @@ pub def loaf_test_environment(shared: Dict[str, str], root: Path, loaf: Path) ->
     root for a Loaf that is a standard Loaf of the checkout or reaches one.
 
     A standard Loaf claims the `std` scope, which a compiler admits only under the selected standard library. So the
-    checkout's root is selected for a Loaf inside that tree, at any depth, and for a Loaf whose own manifest names a
-    path dependency, ordinary or test, that resolves inside it. Every other Loaf, and Oven's own sources, keep the
-    step's selection. A manifest that cannot be read or parsed names no dependency here; the test command reports it.
+    checkout's root is selected for a Loaf inside that tree, at any depth, and for a Loaf whose path dependencies reach
+    into it, directly or through other path dependencies (the Platform's dependency on the primitives brings every
+    project that uses the checkout's Platform). Every other Loaf keeps the step's selection. A manifest that cannot be
+    read or parsed names no dependency here; the test command reports it.
     """
     stdlib = root.joinpath("loaves/stdlib").0
     if is_below(loaf.0, stdlib) or reaches(loaf, stdlib):
@@ -40,24 +41,53 @@ pub def standard_library_environment(shared: Dict[str, str], root: Path) -> Dict
 
 
 def reaches(loaf: Path, directory: str) -> bool:
-    """Whether a Loaf's manifest names a path dependency, ordinary or test, that resolves inside a directory."""
+    """
+    Whether a Loaf's path dependencies reach inside a directory: its own ordinary and test dependencies, then the
+    ordinary dependencies of each Loaf those name.
+    """
+    for dependency in path_closure(loaf):
+        if is_below(dependency, directory):
+            return true
+    return false
+
+
+pub def path_closure(loaf: Path) -> list[str]:
+    """
+    The folded folders a Loaf's path dependencies name: its own ordinary and test dependencies, then the ordinary
+    dependencies of each Loaf those name, each manifest read once. A folder that holds no readable manifest is listed
+    and names nothing further.
+    """
+    mut seen: set[str] = set([loaf.0])
+    mut closure: list[str] = []
+    mut pending = path_dependencies(loaf, list(TEST_DEPENDENCY_TABLES))
+    while len(pending) > 0:
+        dependency = pending.pop()
+        if dependency in seen:
+            continue
+        seen.add(dependency)
+        closure.append(dependency)
+        pending += path_dependencies(Path(dependency), ["dependencies"])
+    return closure
+
+
+def path_dependencies(loaf: Path, tables: list[str]) -> list[str]:
+    """The folded paths a Loaf's manifest names in `tables`; none when the manifest cannot be read or parsed."""
     text = match read(loaf.joinpath("loaf.toml")):
         Ok(contents) => contents
-        Err(_) => return false
+        Err(_) => return []
     manifest = match TomlValue.parse(text):
         Ok(document) => document
-        Err(_) => return false
-    for table in TEST_DEPENDENCY_TABLES:
+        Err(_) => return []
+    mut paths: list[str] = []
+    for table in tables:
         match manifest.get_value(table).and_then((value) => value.as_table()):
             Ok(entries) =>
                 for entry in entries.values():
                     match entry.get_optional[str]("path"):
-                        Ok(Some(path)) =>
-                            if is_below(folded_path(loaf.0, path), directory):
-                                return true
+                        Ok(Some(path)) => paths.append(folded_path(loaf.0, path))
                         _ => pass
             Err(_) => pass
-    return false
+    return paths
 
 
 def is_below(path: str, directory: str) -> bool:

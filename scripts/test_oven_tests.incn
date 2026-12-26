@@ -360,6 +360,39 @@ def test_a_standard_loaf_s_own_tests_run_under_the_stdlib_root_it_belongs_to() -
     assert standard_library_environment(shared, root) == {"INCAN_BAKERY": "/builder/bakery", "INCAN_STDLIB": stdlib}
     for other in ["elsewhere", "malformed", "absent"]:
         assert loaf_test_environment(shared, root, root.joinpath(f"loaves/compiler/{other}")) == shared, other
+    # 5. A Loaf that reaches a standard Loaf through another Loaf's path dependency gets the root, and a cycle of path
+    # dependencies ends; a dependency's test dependencies are not its dependents' and select nothing.
+    write(
+        root,
+        "loaves/platform/loaf.toml",
+        "[project]\nname = \"platform\"\n\n[dependencies]\nuser = { path = \"../compiler/user\" }\n"
+        + "primitives = { loaf = \"std/primitives\", path = \"../stdlib/primitives\" }\n",
+    )?
+    write(
+        root,
+        "loaves/compiler/user/loaf.toml",
+        "[project]\nname = \"user\"\n\n[dependencies]\nplatform = { path = \"../../platform\" }\n",
+    )?
+    write(
+        root,
+        "loaves/compiler/tested/loaf.toml",
+        "[project]\nname = \"tested\"\n\n[dependencies]\nuser = { path = \"../user\" }\n"
+        + "[envs.test.dependencies]\n",
+    )?
+    write(
+        root,
+        "loaves/compiler/lending/loaf.toml",
+        "[project]\nname = \"lending\"\n\n[envs.test.dependencies]\nchecked = { path = \"../checked\" }\n",
+    )?
+    write(
+        root,
+        "loaves/compiler/borrower/loaf.toml",
+        "[project]\nname = \"borrower\"\n\n[dependencies]\nlending = { path = \"../lending\" }\n",
+    )?
+    for chained in ["user", "tested"]:
+        selected = loaf_test_environment(shared, root, root.joinpath(f"loaves/compiler/{chained}"))
+        assert selected == {"INCAN_BAKERY": "/builder/bakery", "INCAN_STDLIB": stdlib}, chained
+    assert loaf_test_environment(shared, root, root.joinpath("loaves/compiler/borrower")) == shared
     return Ok(None)
 
 def test_invocations_follow_the_declared_order_and_package_ownership() -> Result[None, str]:

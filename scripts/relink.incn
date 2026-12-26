@@ -35,13 +35,14 @@ from native_build import (
     standard_profiles,
 )
 from oven_test_program import default_jobs, host_memory, shared_memory
-from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
+from registry_checksums import link_seed_entries
 from release_git import command_text
 from release_helpers import host_target
 from release_registry_supply import clear_relink_registry_scratch, publish_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
+from relink_registry import declare_tree_registry
 from relink_home import (
     RelinkTools, build_relink_tools, candidate_tools, commit_candidate, install_release_archive, pack_release_home,
     place_tool, require_one_generation, stopped_before_commit,
@@ -169,10 +170,9 @@ pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[s
     return Ok((profile, standard))
 
 
-pub def run_bootstrap(relink: Relink, helper: Path, rebuild_native: bool) -> Result[None, str]:
-    """Use the already built executable for the first native support build."""
-    _ = run_relink(relink, Some((helper, rebuild_native)))?
-    return Ok(None)
+pub def run_bootstrap(relink: Relink, helper: Path, rebuild_native: bool) -> Result[DriverBuild, str]:
+    """Use the already built executable for the first native support build; returns what the relink built."""
+    return run_relink(relink, Some((helper, rebuild_native)))
 
 
 pub def release_relink(relink: Relink) -> Result[DriverBuild, str]:
@@ -354,6 +354,8 @@ def publish_relink_providers(
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain, private=true)?
     bind_seed_version(toolchain, seed_version)?
+    # The relinked driver builds in this home and resolves the registry crates this tree declares.
+    _ = declare_tree_registry(toolchain, context.repo)?
     withdraw_seed_providers(context.home)?
     readmit_build_home(context, support, "relink-bootstrap-readmit")?
     publish_support(context, support)?
@@ -468,9 +470,12 @@ def commit_installed_relink(relink: Relink, relinked: InstalledRelink) -> Result
     oven = relinked.conductor.unwrap_or(relink.toolchain_home.joinpath(program_name("bin/incan")))
     candidate = open_candidate(relink.toolchain_home, oven)?
     building = relink.in_candidate(candidate)
-    archive = build_candidate(building, relinked, relink.toolchain_home.0).map_err(
-        (reason) => stopped_before_commit(reason, candidate),
-    )?
+    # A candidate that stops keeps its files for the next relink, but no engine or worker of it outlives this one.
+    built = build_candidate(building, relinked, relink.toolchain_home.0)
+    if built.is_err():
+        residents = ReleaseResidents.build(candidate.joinpath(program_name("bin/incan")), candidate)
+        _ = residents.finish(built.clone()).map_err((reason) => stopped_before_commit(reason, candidate))?
+    archive = built?
     # 6. The commit, then the compiler home follows the installation, which names its natives inside it now.
     home = standard_context(relink)?
     commit_candidate(standard_context(building)?, home, archive)?
@@ -489,8 +494,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     """
     toolchain = building.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
     target = host_target()?
-    supply = read_registry_supply(building.repo, building.repo)?
-    prepare_seed_registry(toolchain, supply.pins, supply.offers, target)?
+    supply = declare_tree_registry(toolchain, building.repo)?
     timings = standard_context(building)?.timings
     driver = install_driver(
         toolchain,
@@ -1160,7 +1164,7 @@ pub def driver_unit_schema(driver: Path) -> Result[str, str]:
     return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")
 
 
-model DriverRustRecords with RustRecordExtractor:
+pub model DriverRustRecords with RustRecordExtractor:
     """Read standard Rust records from the installed driver."""
 
     def extract(self, driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
@@ -1215,7 +1219,7 @@ def manifest_entries(manifest: JsonValue, key: str) -> Result[list[JsonValue], s
         None => return Ok([])
 
 
-def absolute(path: str, base: str) -> str:
+pub def absolute(path: str, base: str) -> str:
     """A manifest path made absolute against the toolchain directory that names it."""
     return placed_path(Path(base), path).0
 

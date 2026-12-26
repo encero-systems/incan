@@ -416,6 +416,7 @@ pub def invocations(
     if scratch != "":
         shared["OVEN_TEST_SCRATCH"] = scratch
     residents = shared_places(get_or("INCAN_HOME", ""), builder_bakery, scratch)
+    oven_shared = loaf_test_environment(shared, root, oven)
     private_dependencies = disposable_verification_views()
     root_user = tests_run_as_root()?
     for source in sources:
@@ -434,7 +435,7 @@ pub def invocations(
             unit, directory, PROJECT_RESERVATION_BYTES, logs, len(planned), source, alone, projects,
         )
         planned_source.timeout_seconds = timeout_seconds
-        planned_source.environment = invocation_environment(shared, execution, len(planned))
+        planned_source.environment = invocation_environment(oven_shared, execution, len(planned))
         planned_source.owned_execution = planned_source.environment.get(str(EXECUTION_ROOT), "")
         planned_source.private_dependency_views = private_dependencies
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"

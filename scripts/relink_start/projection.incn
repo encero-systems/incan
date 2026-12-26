@@ -1,5 +1,7 @@
 """Compose the release scripts and seed-native helper in one Oven workspace."""
 
+from host_programs import program_name
+from rust::std::process import Command
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
@@ -7,7 +9,9 @@ from options import RelinkLocation
 from release_git import command_text
 from seed_projection_inputs import LiveSources
 from seed_projection_witness import ProjectionWitness
-from support_closure import PLATFORM, local_edges, local_project, read_manifest, support_paths
+from support_closure import (
+    PLATFORM, STANDARD_SCOPE, installed_place, local_edges, local_project, read_manifest, support_paths,
+)
 
 # The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
@@ -16,8 +20,6 @@ pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
 # Where a projection keeps its copies of installed Platform sources, one per installed generation.
 const INSTALLED_PLATFORMS: str = "installed-platform"
 const WORKSPACE_MANIFEST: str = "loaf.toml"
-# The scope of the toolchain's standard Loaves, which only the installed standard library holds.
-const STANDARD_SCOPE: str = "std/"
 # The helper's own program declaration in a seed Oven manifest that builds it beside the Oven.
 const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
 
@@ -25,18 +27,24 @@ const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\
 pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
     """
     1. Materialize the native helper's source view without a Git checkout.
-    2. Bind its platform dependency to the installed Platform sources and add the calling checkout's scripts.
+    2. Bind its platform dependency to the installed Platform sources and each other Loaf the installed generation holds
+       to that installed Loaf, then add the calling checkout's scripts.
     3. Expose both entry points under a private package identity in the staged manifest.
     """
     # 1. Use the same native helper source that the support build would have used.
     root = location.lane.joinpath("relink-bootstrap")
     make_directory(root)?
     project = root.joinpath("workspaces/oven")
-    archive_support(location.repo, root, seed)?
+    installed = archive_support(location.repo, root, seed, io_result(platform.resolve())?.parent())?
     # 2. Every relative Platform edge selects the installation's own copy of its Platform sources.
     projected = root.joinpath(PLATFORM)
     make_directory(projected.parent())?
     io_result(projected.symlink_to(platform_copy(root, platform)?))?
+    # Every other Loaf the installation holds is the installed one, as the installed standard library reaches it.
+    for place, holder in installed:
+        link = root.joinpath(place)
+        make_directory(link.parent())?
+        io_result(link.symlink_to(holder))?
     sources = project.joinpath("src")
     stage_scripts(location.repo.joinpath("scripts"), sources)?
     # 3. Give this helper its own compiler graph origin in the same Bakery as the shipped Oven.
@@ -65,15 +73,34 @@ def name_bootstrap_package(manifest: Path) -> Result[None, str]:
 
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path) -> Result[None, str]:
-    """Keep the one project locator while the launcher holds the projection lock."""
+    """
+    Keep the one project locator while the launcher holds the projection lock.
+
+    A source Loaf the installed generation holds is the installation's, as in the bootstrap's projection: the installed
+    standard library reaches that copy, so an exported second one would name the same Loaf twice. It is linked to the
+    installed copy, not exported, and is no workspace member.
+    """
     paths = ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]
+    generation = io_result(platform.resolve())?.parent()
+    mut exported: list[str] = []
+    mut installed: list[(str, Path)] = []
+    for path in paths:
+        match installed_place(generation, path):
+            Some(holder) => installed.append((path, holder))
+            None => exported.append(path)
     git = ["-C", repo.0, "rev-parse"]
     objects = command_text("git", git + ["HEAD"] + [f"HEAD:{path}" for path in paths])?.strip().split("\n")
     head = objects[0]
-    live = LiveSources.capture(repo, head, paths)?
+    # A linked Loaf is witnessed by its installed place, so a projection that exported it is made again.
+    mut sources = objects[1:]
+    for index in range(len(paths)):
+        for path, holder in installed:
+            if path == paths[index]:
+                sources[index] = f"installed {holder.0}"
+    live = LiveSources.capture(repo, head, exported)?
     physical = platform_copy(root, platform)?.0
     witness = ProjectionWitness(
-        scripts=objects[1], loaf_names=objects[2], registry_contract=objects[3],
+        scripts=sources[0], loaf_names=sources[1], registry_contract=sources[2],
         live=live.digest, shipped_platform=physical,
     ).canonical()?
     admission = root.joinpath("projection.comic")
@@ -85,9 +112,12 @@ pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path) -> Result[N
     make_directory(root)?
     temporary = io_result(TemporaryDirectory.try_new_with(".seed-sources-", "", Some(root.parent())))?
     staged = temporary.path()
-    archive_paths(repo, staged, head, paths)?
+    archive_paths(repo, staged, head, exported)?
     live.place(staged)?
-    write(staged.joinpath(WORKSPACE_MANIFEST), workspace_manifest(paths))?
+    for path, holder in installed:
+        make_directory(staged.joinpath(path).parent())?
+        io_result(staged.joinpath(path).symlink_to(holder))?
+    write(staged.joinpath(WORKSPACE_MANIFEST), workspace_manifest(exported))?
     io_result(staged.joinpath("loaves/platform").symlink_to(Path(physical)))?
     return replace_seed_projection(root, staged, paths + ["loaves/platform", WORKSPACE_MANIFEST], admission, witness)
 
@@ -217,9 +247,12 @@ model InstalledClosure:
         return Ok(InstalledClosure(copied=copied, linked=linked))
 
 
-def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
-    """Export the helper's selected local Loaves and overlay any live source edits."""
-    closure = support_paths(repo, seed)?
+def archive_support(repo: Path, root: Path, seed: str, generation: Path) -> Result[list[(str, Path)], str]:
+    """
+    Export the helper's selected local Loaves and overlay any live source edits. Returns the places of the Loaves the
+    installed `generation` holds, each with its installed directory, which are linked rather than exported.
+    """
+    closure = support_paths(repo, seed, generation)?
     paths = closure.paths
     children = ["loaves", "workspaces/oven/src"]
     for child in children:
@@ -227,7 +260,8 @@ def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
         if projected.is_dir():
             io_result(projected.remove_tree())?
     if seed != "":
-        return archive_paths(repo, root, seed, paths)
+        archive_paths(repo, root, seed, paths)?
+        return Ok(closure.installed)
     head = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
     remaining = paths + [f":(exclude,literal){name}" for name in closure.live_manifests.keys()]
     live = LiveSources.capture(repo, head, remaining)?
@@ -240,7 +274,7 @@ def archive_support(repo: Path, root: Path, seed: str) -> Result[None, str]:
         manifest = root.joinpath(name)
         make_directory(manifest.parent())?
         write(manifest, closure.live_manifests[name])?
-    return Ok(None)
+    return Ok(closure.installed)
 
 
 def archive_paths(repo: Path, root: Path, revision: str, paths: list[str]) -> Result[None, str]:
@@ -266,3 +300,12 @@ def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
                 return Err(f"{name} names both a relink script and a native support module")
             _ = io_result(script.copy(destination, true, false))?
     return Ok(None)
+
+
+pub def bootstrap_build(home: Path, project: Path) -> Command:
+    """The relink bootstrap's build with the home's own compiler and installed standard library."""
+    incan = home.joinpath(program_name("bin/incan"))
+    mut build = Command.new(incan.0)
+    build.env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
+    build.args(["build", project.joinpath("src/main.incn").0, "--profile", "release"])
+    return build
