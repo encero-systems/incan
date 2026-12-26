@@ -15,8 +15,7 @@ fn main() -> ExitCode {
         eprintln!("incan-link: {error}");
         return ExitCode::from(1);
     }
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match stable_link::run(&arguments) {
+    match stable_link::received(std::env::args().skip(1).collect()).and_then(|arguments| stable_link::run(&arguments)) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1).max(1)),
         Err(error) => {

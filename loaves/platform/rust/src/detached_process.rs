@@ -64,12 +64,19 @@ mod windows {
     }
 
     /// Create the file at `path` for its owner alone, in place of an earlier one. A service that still writes to the
-    /// earlier file keeps it, without a name.
+    /// earlier file keeps it, without a name. Of services that start at once each gets a file, and the last has the
+    /// name.
     pub(super) fn private_file(path: &str) -> io::Result<File> {
-        match fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => crate::create_private(path),
+        let mut fresh = [0; 8];
+        crate::windows_ownership::random(&mut fresh)?;
+        let staged = format!("{path}.{:016x}", u64::from_ne_bytes(fresh));
+        let file = crate::create_private(&staged)?;
+        if let Err(error) = fs::rename(&staged, path) {
+            drop(file);
+            let _ = fs::remove_file(&staged);
+            return Err(error);
         }
+        Ok(file)
     }
 
     /// Stop children from inheriting this process's own standard handles. Every start in this process inherits what
@@ -302,6 +309,32 @@ mod tests {
         assert!(private);
         assert!(spawn_detached(&mut command, Some(path.to_owned()))?.wait()?.success());
         assert!(!file.exists());
+        Ok(())
+    }
+
+    /// Services that start at once each get a private file for their errors, and one file stays at the name.
+    #[cfg(windows)]
+    #[test]
+    fn services_that_start_at_once_each_keep_their_errors() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+
+        let folder = std::env::temp_dir().join(format!("incan-detached-many-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let file = folder.join("service.errors");
+        let path = file.to_str().ok_or("the temporary folder is not Unicode")?;
+        let made = std::thread::scope(|scope| {
+            let starts = [(); 8].map(|()| {
+                scope.spawn(|| (0..50).try_for_each(|_| super::windows::private_file(path)?.write_all(b"an error\n")))
+            });
+            starts.map(|start| start.join().map_err(|_| "a start panicked"))
+        });
+        let left = std::fs::read_dir(&folder)?.count();
+        let (text, private) = (std::fs::read_to_string(&file), crate::only_owner_reaches(path));
+        std::fs::remove_dir_all(&folder)?;
+        for start in made {
+            start??;
+        }
+        assert_eq!((left, text?.as_str(), private?), (1, "an error\n", true));
         Ok(())
     }
 

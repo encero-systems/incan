@@ -4,6 +4,9 @@
 //! process. The hook reads them from memory, so it needs no file, path or right, and a program whose file was moved or
 //! deleted after it started still finds its positions. The standard primitives own the raw reads, each bounded by the
 //! image itself; this module walks the load commands, once, and parses the bytes the primitives return.
+//!
+//! Windows has no such mapped table: Oven appends it to the program's file, which Windows never maps, so the hook reads
+//! the file there, at the path the running program has now.
 
 pub(super) use incan_std_primitives::__private::main_executable_load_commands as load_commands;
 use incan_std_primitives::__private::main_executable_mapped_segment;

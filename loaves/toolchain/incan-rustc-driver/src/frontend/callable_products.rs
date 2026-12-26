@@ -5,7 +5,7 @@
 //! or concurrently replaced product is an ordinary miss.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use incan_driver::session::{CallableBodySource, CompilationSession};
@@ -212,16 +212,7 @@ fn publish(
     let bytes = super::callable_crumb::encode(&products, module, source)?;
     drop(products);
     std::fs::create_dir_all(path.parent().ok_or("callable products have no owning directory")?)?;
-    let temporary = path.with_extension(format!("{}.pending", std::process::id()));
-    let mut output = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
-    output.write_all(&bytes)?;
-    output.flush()?;
-    drop(output);
-    std::fs::rename(temporary, path)?;
+    crate::adapter::stable_link::whole_file::publish(path, [bytes])?;
     Ok(())
 }
 

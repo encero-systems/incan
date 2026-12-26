@@ -79,6 +79,36 @@ fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dy
     Ok(())
 }
 
+/// A governed Windows link goes through the stable linker with its admitted objects, its store and its own linker,
+/// and is refused without that linker; a target with no development link gets no stable-linker argument at all.
+#[test]
+fn a_governed_windows_link_names_its_store_and_its_linker() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::adapter::stable_link::{ADMITTED_OBJECTS_ARGUMENT, NATIVE_LINKER_ARGUMENT, STORE_ARGUMENT};
+    let objects = Path::new(r"C:\exchange\in\objects");
+    let store = Path::new(r"C:\exchange\out\cache\objects\C\bakery\native-shared");
+    let native = Path::new(r"C:\VC\bin\Hostx64\x64\link.exe");
+    let arguments = super::governed_link_arguments("x86_64-pc-windows-msvc", objects, store, Some(native))?;
+    let linker = crate::adapter::development_linker()?;
+    assert_eq!(
+        arguments,
+        [
+            format!("-Clink-arg={ADMITTED_OBJECTS_ARGUMENT}{}", objects.display()),
+            format!("-Clinker={}", linker.display()),
+            "-Clinker-flavor=msvc".into(),
+            format!("-Clink-arg={NATIVE_LINKER_ARGUMENT}{}", native.display()),
+            format!("-Clink-arg={STORE_ARGUMENT}{}", store.display()),
+        ]
+    );
+    assert!(super::governed_link_arguments("x86_64-pc-windows-msvc", objects, store, None).is_err());
+    let darwin = super::governed_link_arguments("aarch64-apple-darwin", objects, store, None)?;
+    assert_eq!(
+        darwin,
+        [format!("-Clink-arg={ADMITTED_OBJECTS_ARGUMENT}{}", objects.display())]
+    );
+    assert!(super::governed_link_arguments("x86_64-unknown-freebsd", objects, store, Some(native))?.is_empty());
+    Ok(())
+}
+
 /// Transfer the issued receipt through the selected placement and check that its refusal precedes codegen.
 fn verify_received_selection_refusal(
     identity: &crate::identity::DriverIdentity,

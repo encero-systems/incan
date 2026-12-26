@@ -364,8 +364,7 @@ impl StagedOutput {
 
     /// Select the staged output as one file after the native result is known.
     fn publish(self) -> Result<(), Box<dyn std::error::Error>> {
-        self.file
-            .persist(&self.destination)
+        crate::adapter::publish_staged(self.file, &self.destination)
             .map_err(|error| format!("cannot publish Rust codegraph {}: {error}", self.destination.display()))?;
         Ok(())
     }

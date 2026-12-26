@@ -8,7 +8,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use rustc_ast as ast;
@@ -24,7 +23,6 @@ use crate::identity::DriverIdentity;
 
 type Inputs = Vec<(PathBuf, String)>;
 type Record = (PathBuf, String, Inputs);
-static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 /// Content identities already proved for an exact filesystem generation in this resident compiler worker.
 static CONTENT_IDENTITIES: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -78,6 +76,9 @@ pub(crate) fn libraries(
     installed: &InstalledNative,
 ) -> Result<Vec<(String, PathBuf)>, DriverError> {
     // ---- Carrier store, selected SDK and dependency-compatible root order ----
+    if !crate::adapter::development_link::shares_carriers(&identity.target) {
+        return Ok(Vec::new());
+    }
     let carriers = installed.store.as_deref().unwrap_or(store);
     if !store.is_absolute() || !carriers.is_absolute() {
         return Err(refusal("the shared native store must be absolute"));
@@ -273,19 +274,37 @@ fn prepared(
     lock.lock().map_err(io_error)?;
 
     // ---- Completed native evidence ----
-    if let Some(library) = cached(&index, &recipe, home) {
+    if let Some(library) = cached(&index, &recipe, home, &identity.target) {
         return Ok(library);
     }
 
     // ---- New shared library ----
-    let number = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
-    let staging = store.join(format!(".staged-{}-{number}", std::process::id()));
-    fs::create_dir(&staging).map_err(io_error)?;
-    let built = build(root, recipe, externs, directories, identity, store, &staging, shared);
+    let staging = staging_folder(store).map_err(io_error)?;
+    let built = build(
+        root,
+        recipe,
+        externs,
+        directories,
+        identity,
+        store,
+        staging.path(),
+        shared,
+    );
     let result = built.and_then(|library| publish(store, &index, library, home));
     // This directory and every file in it belong to this invocation; no completed store entry is removed here.
-    let _ = fs::remove_dir_all(&staging);
+    drop(staging);
     result
+}
+
+/// Make a folder in `store` that only this preparation uses, whatever a stopped one with the same process id left. It
+/// goes with the result.
+fn staging_folder(store: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix(".staged-").tempdir_in(store)
+}
+
+/// Install a completed carrier's index in one step, also while another process reads the earlier one.
+fn write_index(index: &Path, record: &Record) -> std::io::Result<()> {
+    crate::adapter::stable_link::whole_file::publish(index, [serde_json::to_vec(record)?])
 }
 
 /// Bind a carrier recipe to its exact input generation, pinned compiler, target, SDK and preceding carriers.
@@ -345,13 +364,10 @@ fn recipe(
         tools.push(content_identity(store, &input)?);
         inputs.push(input);
     }
-    let environment = [
-        "MACOSX_DEPLOYMENT_TARGET",
-        "DEVELOPER_DIR",
-        "LIBRARY_PATH",
-        "TOOLCHAINS",
-    ]
-    .map(|name| (name, std::env::var_os(name)));
+    let environment = link_environment(&identity.target)
+        .iter()
+        .map(|&name| (name, std::env::var_os(name)))
+        .collect::<Vec<_>>();
     let description = format!(
         "incan.native-shared/5\n{root}\n{}\n{}\n{}\n{}\n{environment:?}\n{content:?}\n{tools:?}\n{system:?}\n{system_content:?}",
         identity.sysroot.display(),
@@ -370,6 +386,31 @@ fn recipe(
     })
 }
 
+/// The environment a carrier's link reads where nothing else in its recipe names it: on Apple and Linux targets the
+/// deployment target, the developer folder, the library search path and the selected toolchain; on Windows the
+/// library and reference search paths and the selected Visual C++ tools and Windows SDK, which `link.exe` and rustc's
+/// own search for them read.
+fn link_environment(target: &str) -> &'static [&'static str] {
+    if target.ends_with("-windows-msvc") {
+        &[
+            "LIB",
+            "LIBPATH",
+            "VCINSTALLDIR",
+            "VCToolsInstallDir",
+            "VCToolsVersion",
+            "WindowsSdkDir",
+            "WindowsSDKVersion",
+        ]
+    } else {
+        &[
+            "MACOSX_DEPLOYMENT_TARGET",
+            "DEVELOPER_DIR",
+            "LIBRARY_PATH",
+            "TOOLCHAINS",
+        ]
+    }
+}
+
 /// The programs a carrier's link runs, as that link selects them, so the caller's raw search path is not itself an
 /// input. On Darwin they are the development linker beside this driver, which rustc runs by path, and the `ld` the
 /// stable linker selects for the SDK. Elsewhere rustc runs the search path's `cc`, which Oven names as an invocation
@@ -386,15 +427,16 @@ fn link_tools(sdk: &str, target: &str, installed: &InstalledNative) -> Result<Ve
 }
 
 /// Reuse only a completed carrier and transitive native inputs whose complete filesystem generations still match.
-fn cached(index: &Path, recipe: &Recipe, home: Option<&Path>) -> Option<Library> {
+fn cached(index: &Path, recipe: &Recipe, home: Option<&Path>, target: &str) -> Option<Library> {
     let (path, stamp, inputs): Record = serde_json::from_slice(&fs::read(index).ok()?).ok()?;
     let path = located(&path, home);
     let inputs = inputs
         .iter()
         .map(|(input, generation)| (located(input, home), generation.clone()))
         .collect::<Inputs>();
-    let expected = format!("libincan_debug_shared_{}", &recipe.key[..16]);
-    if path.file_stem()?.to_str()? != expected || path.parent()?.parent()? != index.parent()? {
+    if path.file_name()?.to_str()? != carrier_file_name(&recipe.key, target)
+        || path.parent()?.parent()? != index.parent()?
+    {
         return None;
     }
     if !recipe.inputs.iter().all(|input| inputs.contains(input)) {
@@ -576,16 +618,49 @@ fn compile_carrier(
     Ok(callbacks.inputs)
 }
 
-/// Derive rustc's crate and file names from the exact selected recipe.
+/// Derive rustc's crate and file names from the exact selected recipe, for the target of `identity`.
 fn carrier_name(recipe: &Recipe, identity: &DriverIdentity) -> (String, String) {
-    let name = format!("incan_debug_shared_{}", &recipe.key[..16]);
-    let extension = if identity.target.ends_with("-apple-darwin") {
-        "dylib"
-    } else {
-        "so"
+    (
+        carrier_crate_name(&recipe.key),
+        carrier_file_name(&recipe.key, &identity.target),
+    )
+}
+
+/// The crate name of the carrier of recipe `key`.
+fn carrier_crate_name(key: &str) -> String {
+    format!("incan_debug_shared_{}", &key[..16])
+}
+
+/// The file name of the carrier of recipe `key` for `target`, with the prefix and suffix the target gives a shared
+/// library: `libX.dylib` on Apple targets, `libX.so` on Linux, `X.dll` on Windows.
+fn carrier_file_name(key: &str, target: &str) -> String {
+    let Some(described) = crate::adapter::development_link::described(target) else {
+        let extension = if target.ends_with("-apple-darwin") {
+            "dylib"
+        } else {
+            "so"
+        };
+        return format!("lib{}.{extension}", carrier_crate_name(key));
     };
-    let filename = format!("lib{name}.{extension}");
-    (name, filename)
+    format!(
+        "{}{}{}",
+        described.options.dll_prefix,
+        carrier_crate_name(key),
+        described.options.dll_suffix
+    )
+}
+
+/// The files the linker writes beside a carrier for a target whose consumers link through them: on Windows the
+/// import library (`X.dll.lib`) and the debug file (`X.pdb`). They are published with the carrier.
+fn carrier_companions(carrier: &Path) -> Vec<PathBuf> {
+    let mut companions = Vec::new();
+    if let Some(name) = carrier.file_name().and_then(|name| name.to_str())
+        && name.ends_with(".dll")
+    {
+        companions.push(carrier.with_file_name(format!("{name}.lib")));
+        companions.push(carrier.with_extension("pdb"));
+    }
+    companions
 }
 
 /// Publish by the completed library's content digest, then atomically install its generation-guarded index.
@@ -601,11 +676,20 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
     let path = directory.join(name);
     if path.exists() {
         if crate::adapter::stable_link::file_digest(&path).map_err(io_error)? != digest {
-            // A content-addressed cache entry is regenerable: atomically repair exactly these verified bytes.
-            fs::rename(&library.path, &path).map_err(io_error)?;
+            // A content-addressed cache entry is regenerable: atomically repair exactly these verified bytes. A
+            // Windows carrier may be loaded by a running program, so it is replaced aside.
+            crate::adapter::replace_program(&library.path, &path).map_err(io_error)?;
         }
     } else {
-        fs::rename(&library.path, &path).map_err(io_error)?;
+        crate::adapter::rename_staged(&library.path, &path).map_err(io_error)?;
+    }
+    // The files consumers link through and debug with go beside the carrier, wherever it was placed from.
+    for companion in carrier_companions(&library.path) {
+        if companion.is_file()
+            && let Some(name) = companion.file_name()
+        {
+            crate::adapter::replace_program(&companion, &directory.join(name)).map_err(io_error)?;
+        }
     }
 
     // ---- Completed recipe witness ----
@@ -616,10 +700,7 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
         .map(|(input, generation)| (recorded(input, home), generation.clone()))
         .collect::<Inputs>();
     let record = (recorded(&path, home), stamp, inputs);
-    let bytes = serde_json::to_vec(&record).map_err(|error| refusal(&error.to_string()))?;
-    let temporary = index.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes).map_err(io_error)?;
-    fs::rename(temporary, index).map_err(io_error)?;
+    write_index(index, &record).map_err(io_error)?;
     Ok(Library {
         path,
         inputs: library.inputs,
@@ -699,8 +780,92 @@ fn native_input_digest(path: &Path) -> std::io::Result<String> {
 mod carrier_tests;
 
 #[cfg(test)]
+mod staging_tests {
+    use super::{staging_folder, write_index};
+    use std::path::PathBuf;
+
+    /// A preparation gets a folder of its own beside those that stopped ones with the same process id left.
+    #[test]
+    fn a_leftover_folder_stops_no_preparation() -> Result<(), Box<dyn std::error::Error>> {
+        let store = tempfile::tempdir()?;
+        let leftovers = (0..64).map(|number| store.path().join(format!(".staged-{}-{number}", std::process::id())));
+        let leftovers: Vec<PathBuf> = leftovers.collect();
+        for leftover in &leftovers {
+            std::fs::create_dir(leftover)?;
+        }
+        let (first, second) = (staging_folder(store.path())?, staging_folder(store.path())?);
+        assert_ne!(first.path(), second.path());
+        drop((first, second));
+        assert_eq!(std::fs::read_dir(store.path())?.count(), leftovers.len());
+        Ok(())
+    }
+
+    /// An index that another process holds open for a moment, as a scanner does, is replaced once it lets go.
+    #[cfg(windows)]
+    #[test]
+    fn an_index_held_for_a_moment_is_replaced() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let store = tempfile::tempdir()?;
+        let index = store.path().join("key.json");
+        std::fs::write(&index, "old")?;
+        // Read sharing alone: the holder lets nobody replace the file.
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(1).open(&index)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        write_index(&index, &(PathBuf::from("carrier"), "stamp".into(), Vec::new()))?;
+        assert_eq!(std::fs::read_to_string(&index)?, r#"["carrier","stamp",[]]"#);
+        release.join().map_err(|_| "the holder failed")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod relocation_tests {
-    use super::{Library, Recipe, cached, fs, observed, publish};
+    use super::{
+        Library, Recipe, cached, carrier_companions, carrier_file_name, fs, link_environment, observed, publish,
+    };
+
+    /// A carrier is named as its target names a shared library, Windows carriers publish their import library and
+    /// debug file with them, and a Windows carrier's key names the Windows tool selection, not the Apple variables.
+    #[test]
+    fn a_carrier_takes_its_targets_names_and_environment() {
+        let key = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            carrier_file_name(&key, "aarch64-apple-darwin"),
+            "libincan_debug_shared_0123456789abcdef.dylib"
+        );
+        assert_eq!(
+            carrier_file_name(&key, "x86_64-unknown-linux-gnu"),
+            "libincan_debug_shared_0123456789abcdef.so"
+        );
+        assert_eq!(
+            carrier_file_name(&key, "x86_64-pc-windows-msvc"),
+            "incan_debug_shared_0123456789abcdef.dll"
+        );
+        let carrier = std::path::Path::new("staged").join("incan_debug_shared_0123456789abcdef.dll");
+        assert_eq!(
+            carrier_companions(&carrier),
+            [
+                std::path::Path::new("staged").join("incan_debug_shared_0123456789abcdef.dll.lib"),
+                std::path::Path::new("staged").join("incan_debug_shared_0123456789abcdef.pdb"),
+            ]
+        );
+        assert!(carrier_companions(std::path::Path::new("libx.so")).is_empty());
+        assert!(link_environment("x86_64-pc-windows-msvc").contains(&"LIB"));
+        assert!(!link_environment("x86_64-pc-windows-msvc").contains(&"LIBRARY_PATH"));
+        assert_eq!(
+            link_environment("aarch64-apple-darwin"),
+            [
+                "MACOSX_DEPLOYMENT_TARGET",
+                "DEVELOPER_DIR",
+                "LIBRARY_PATH",
+                "TOOLCHAINS"
+            ]
+        );
+    }
 
     /// A carrier published in one home is read, not derived again, after that home moves to another path.
     #[test]
@@ -734,8 +899,13 @@ mod relocation_tests {
             linker: None,
         };
         let store = moved.join("cache/native-shared");
-        let read = cached(&store.join(format!("{}.json", recipe.key)), &recipe, Some(&moved))
-            .ok_or("carrier derived again")?;
+        let read = cached(
+            &store.join(format!("{}.json", recipe.key)),
+            &recipe,
+            Some(&moved),
+            "aarch64-apple-darwin",
+        )
+        .ok_or("carrier derived again")?;
         assert!(read.path.starts_with(&store) && read.path.ends_with(&name));
         Ok(())
     }

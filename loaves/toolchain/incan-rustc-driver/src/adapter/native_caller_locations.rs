@@ -18,6 +18,8 @@ use std::sync::Mutex;
 use thin_vec::{ThinVec, thin_vec};
 
 const CELL_SECTION: &str = "incan_loc";
+/// The same section in a COFF object, whose section names hold at most 8 characters.
+const COFF_CELL_SECTION: &str = "incnloc";
 const WITNESS: &str = "INCLOC01";
 const HEADER_BYTES: u64 = 16;
 const CELL_BYTES: u64 = 24;
@@ -66,8 +68,50 @@ impl Drop for Scope {
 pub(super) fn supported(session: &Session) -> bool {
     session.opts.incremental.is_none()
         && session.target.pointer_width == 64
-        && matches!(session.target.os.desc_symbol().as_str(), "macos" | "linux")
+        && CellFormat::of(&session.target).is_some()
         && session.target.data_layout.starts_with('e')
+}
+
+/// The object format whose section the caller cells are written into, by the target the compiler describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellFormat {
+    MachO,
+    Elf,
+    Coff,
+}
+
+impl CellFormat {
+    /// macOS, Linux and Windows with the MSVC linker; other targets do not publish the section.
+    fn of(target: &rustc_target::spec::Target) -> Option<Self> {
+        if target.is_like_msvc {
+            return Some(Self::Coff);
+        }
+        match target.os {
+            rustc_target::spec::Os::MacOs => Some(Self::MachO),
+            rustc_target::spec::Os::Linux => Some(Self::Elf),
+            _ => None,
+        }
+    }
+
+    /// The directive that opens the cell section, the prefix the format gives a C symbol, and the section the
+    /// bitcode goes into. A COFF section name holds at most 8 characters, so Windows names it `.incnloc`; it takes no
+    /// symbol prefix on 64-bit targets, and the compiler that writes a Windows object places its bitcode itself, so
+    /// it has no bitcode section here.
+    fn section(self) -> (String, &'static str, &'static str) {
+        match self {
+            Self::MachO => (
+                format!(".section __DATA,__{CELL_SECTION},regular"),
+                "_",
+                "\n.section __LLVM,__bitcode,regular,debug\n",
+            ),
+            Self::Elf => (
+                format!(".section .{CELL_SECTION},\"aw\",@progbits"),
+                "",
+                "\n.section .llvmbc,\"e\",@progbits\n",
+            ),
+            Self::Coff => (format!(".section .{COFF_CELL_SECTION},\"dw\""), "", ""),
+        }
+    }
 }
 
 /// Add an opaque foreign allocation before name resolution. LLVM sees its address, never its initial contents.
@@ -280,62 +324,72 @@ pub(super) fn append_object(session: &Session, compiled: &mut CompiledModules) -
 }
 
 impl Locations {
-    /// Put the live cells first and a bounded file selection for every cell after them. Each file is stored once.
+    /// The assembly of this invocation's cells for the session's target ([`cell_assembly`]).
     fn assembly(&self, session: &Session) -> Result<(String, &'static str), String> {
-        let mut size = witness_base_bytes(self.sites.len())?;
-        let darwin = session.target.is_like_darwin;
-        let mut output = String::new();
-        let (prefix, bitcode) = if darwin {
+        let format = CellFormat::of(&session.target).ok_or("caller locations are not published for this target")?;
+        let deployment = (format == CellFormat::MachO).then(|| {
             let min = session.apple_deployment_target();
-            writeln!(
-                output,
-                ".build_version macos, {}, {}, {}",
-                min.major, min.minor, min.patch
-            )
-            .map_err(fmt_error)?;
-            writeln!(output, ".section __DATA,__{CELL_SECTION},regular").map_err(fmt_error)?;
-            ("_", "\n.section __LLVM,__bitcode,regular,debug\n")
-        } else {
-            writeln!(output, ".section .{CELL_SECTION},\"aw\",@progbits").map_err(fmt_error)?;
-            ("", "\n.section .llvmbc,\"e\",@progbits\n")
-        };
-        let base = format!("{prefix}{}", self.symbol);
-        let labels = format!("L{}", self.symbol);
-        writeln!(output, ".p2align 3\n.globl {base}\n{base}:\n.ascii \"{WITNESS}\"").map_err(fmt_error)?;
-        writeln!(output, ".long {labels}_end-{base}\n.long {}", self.sites.len()).map_err(fmt_error)?;
-        let mut files = BTreeMap::new();
-        let mut order = Vec::new();
-        for site in &self.sites {
-            let file = match files.entry(site.file) {
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    size = add_witness_filename(size, site.file.as_str().len())?;
-                    let slot = order.len();
-                    order.push(site.file);
-                    *entry.insert(slot)
-                }
-            };
-            writeln!(
-                output,
-                ".quad {labels}_file_{file}\n.quad {}\n.long {}\n.long {}",
-                site.file.as_str().len(),
-                site.line,
-                site.column
-            )
-            .map_err(fmt_error)?;
-        }
-        for site in &self.sites {
-            let file = files[&site.file];
-            writeln!(output, ".long {labels}_file_{file}-{base}").map_err(fmt_error)?;
-        }
-        for (index, file) in order.into_iter().enumerate() {
-            writeln!(output, "{labels}_file_{index}:").map_err(fmt_error)?;
-            super::location_object::append_bytes(&mut output, file.as_str().as_bytes()).map_err(fmt_error)?;
-            output.push_str(".byte 0\n");
-        }
-        writeln!(output, ".p2align 3\n{labels}_end:").map_err(fmt_error)?;
-        Ok((output, bitcode))
+            format!("{}, {}, {}", min.major, min.minor, min.patch)
+        });
+        let sites: Vec<_> = self
+            .sites
+            .iter()
+            .map(|site| (site.file.as_str(), site.line, site.column))
+            .collect();
+        cell_assembly(format, deployment, self.symbol.as_str(), &sites)
     }
+}
+
+/// The assembly that publishes caller cells in `format` under `symbol`, and the bitcode section to follow it: the live
+/// cells (`file`, `line`, `column` in `sites`) first and a bounded file selection for every cell after them, each file
+/// stored once. A Mach-O object also names its `deployment` target (`major, minor, patch`). Needs no compiler session.
+fn cell_assembly(
+    format: CellFormat,
+    deployment: Option<String>,
+    symbol: &str,
+    sites: &[(&str, u32, u32)],
+) -> Result<(String, &'static str), String> {
+    let mut size = witness_base_bytes(sites.len())?;
+    let mut output = String::new();
+    if let Some(deployment) = deployment.filter(|_| format == CellFormat::MachO) {
+        writeln!(output, ".build_version macos, {deployment}").map_err(fmt_error)?;
+    }
+    let (section, prefix, bitcode) = format.section();
+    writeln!(output, "{section}").map_err(fmt_error)?;
+    let base = format!("{prefix}{symbol}");
+    let labels = format!("L{symbol}");
+    writeln!(output, ".p2align 3\n.globl {base}\n{base}:\n.ascii \"{WITNESS}\"").map_err(fmt_error)?;
+    writeln!(output, ".long {labels}_end-{base}\n.long {}", sites.len()).map_err(fmt_error)?;
+    let mut files = BTreeMap::new();
+    let mut order = Vec::new();
+    for &(file_name, line, column) in sites {
+        let file = match files.entry(file_name) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                size = add_witness_filename(size, file_name.len())?;
+                let slot = order.len();
+                order.push(file_name);
+                *entry.insert(slot)
+            }
+        };
+        writeln!(
+            output,
+            ".quad {labels}_file_{file}\n.quad {}\n.long {line}\n.long {column}",
+            file_name.len()
+        )
+        .map_err(fmt_error)?;
+    }
+    for &(file_name, _, _) in sites {
+        let file = files[file_name];
+        writeln!(output, ".long {labels}_file_{file}-{base}").map_err(fmt_error)?;
+    }
+    for (index, file) in order.into_iter().enumerate() {
+        writeln!(output, "{labels}_file_{index}:").map_err(fmt_error)?;
+        super::location_object::append_bytes(&mut output, file.as_bytes()).map_err(fmt_error)?;
+        output.push_str(".byte 0\n");
+    }
+    writeln!(output, ".p2align 3\n{labels}_end:").map_err(fmt_error)?;
+    Ok((output, bitcode))
 }
 
 /// Reserve the header, fixed per-site fields, and worst-case terminal alignment before rendering any cells.
@@ -365,7 +419,65 @@ fn fmt_error(error: std::fmt::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BYTES, add_witness_filename, witness_base_bytes};
+    use super::{CellFormat, MAX_BYTES, add_witness_filename, witness_base_bytes};
+    use rustc_target::spec::{Target, TargetTuple};
+
+    /// Each published target gets its own section line; Windows gets an 8-character COFF name, no symbol prefix and
+    /// no bitcode section, and the existing Mach-O and ELF lines stay as they were.
+    #[test]
+    fn caller_cells_take_the_section_of_their_object_format() {
+        let format = |triple| CellFormat::of(&Target::expect_builtin(&TargetTuple::from_tuple(triple)));
+        assert_eq!(format("x86_64-pc-windows-msvc"), Some(CellFormat::Coff));
+        assert_eq!(format("aarch64-pc-windows-msvc"), Some(CellFormat::Coff));
+        assert_eq!(format("aarch64-apple-darwin"), Some(CellFormat::MachO));
+        assert_eq!(format("x86_64-unknown-linux-gnu"), Some(CellFormat::Elf));
+        assert_eq!(format("x86_64-unknown-freebsd"), None);
+        let (section, prefix, bitcode) = CellFormat::Coff.section();
+        assert_eq!(
+            (section.as_str(), prefix, bitcode),
+            (".section .incnloc,\"dw\"", "", "")
+        );
+        assert!(".incnloc".len() <= 8);
+        let (section, prefix, bitcode) = CellFormat::Elf.section();
+        assert_eq!(section, ".section .incan_loc,\"aw\",@progbits");
+        assert_eq!((prefix, bitcode), ("", "\n.section .llvmbc,\"e\",@progbits\n"));
+        let (section, prefix, bitcode) = CellFormat::MachO.section();
+        assert_eq!(section, ".section __DATA,__incan_loc,regular");
+        assert_eq!((prefix, bitcode), ("_", "\n.section __LLVM,__bitcode,regular,debug\n"));
+    }
+
+    /// The whole assembly of one small table, in every object format: the header, three cells of which two share a
+    /// file, their file offsets, each file once, and the end label. The Windows reader is tested against this text.
+    #[test]
+    fn a_small_cell_table_is_assembled_exactly() -> Result<(), String> {
+        let sites = [("a.incn", 3, 5), ("b.incn", 7, 1), ("a.incn", 9, 2)];
+        let body = |base: &str| {
+            format!(
+                ".p2align 3\n.globl {base}\n{base}:\n.ascii \"INCLOC01\"\n.long Lcells_end-{base}\n.long 3\n\
+                 .quad Lcells_file_0\n.quad 6\n.long 3\n.long 5\n\
+                 .quad Lcells_file_1\n.quad 6\n.long 7\n.long 1\n\
+                 .quad Lcells_file_0\n.quad 6\n.long 9\n.long 2\n\
+                 .long Lcells_file_0-{base}\n.long Lcells_file_1-{base}\n.long Lcells_file_0-{base}\n\
+                 Lcells_file_0:\n.byte 97,46,105,110,99,110\n.byte 0\n\
+                 Lcells_file_1:\n.byte 98,46,105,110,99,110\n.byte 0\n\
+                 .p2align 3\nLcells_end:\n"
+            )
+        };
+        let (coff, bitcode) = super::cell_assembly(CellFormat::Coff, None, "cells", &sites)?;
+        assert_eq!(coff, format!(".section .incnloc,\"dw\"\n{}", body("cells")));
+        assert_eq!(bitcode, "");
+        let (elf, _) = super::cell_assembly(CellFormat::Elf, None, "cells", &sites)?;
+        assert_eq!(elf, format!(".section .incan_loc,\"aw\",@progbits\n{}", body("cells")));
+        let (macho, _) = super::cell_assembly(CellFormat::MachO, Some("11, 0, 0".into()), "cells", &sites)?;
+        assert_eq!(
+            macho,
+            format!(
+                ".build_version macos, 11, 0, 0\n.section __DATA,__incan_loc,regular\n{}",
+                body("_cells")
+            )
+        );
+        Ok(())
+    }
 
     /// The table and one shared name may fill the extent, and neither component may overflow it.
     #[test]

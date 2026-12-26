@@ -86,7 +86,15 @@ fn replace_transport(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error
     let parent = path.parent().ok_or("staged transport has no publication directory")?;
     let mut pending = tempfile::NamedTempFile::new_in(parent)?;
     pending.write_all(bytes)?;
-    pending.as_file().set_permissions(fs::metadata(path)?.permissions())?;
-    pending.persist(path)?;
+    let permissions = fs::metadata(path)?.permissions();
+    pending.as_file().set_permissions(permissions.clone())?;
+    // Windows refuses to replace a read-only file. The staged file carries the attribute over.
+    #[cfg(windows)]
+    if permissions.readonly() {
+        let mut writable = permissions;
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable)?;
+    }
+    crate::adapter::publish_staged(pending, path)?;
     Ok(())
 }

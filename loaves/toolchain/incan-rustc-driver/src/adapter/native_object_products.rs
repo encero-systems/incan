@@ -1,17 +1,19 @@
 //! Preserve one ordinary link's regular products for a later, independently selected request.
 
 use super::PrivateOutput;
+use super::stable_link::issued_note::NOTE_PREFIX;
 use super::stable_link::{
     COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, RegularDigestMemo, content_object_digest, content_object_path,
-    file_identity, remember_regular_digest,
+    file_identity, file_name, open_unfollowed, remember_regular_digest,
 };
 use crate::byte_lengths::recorded_length;
+use incan_platform_clock::create_private;
+use internal_models_bindings::FileStatus;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 #[path = "saved_link_slots.rs"]
@@ -42,20 +44,23 @@ impl<'a> LinkCapture<'a> {
     ) -> Option<Self> {
         let (held, native_store) = environment?;
         let incremental = held.session.as_deref()?;
-        let receipt = tempfile::Builder::new()
-            .prefix(".incan-completed-objects-")
-            .tempfile_in(held.path.parent()?)
+        let receipt = issue_note(held.path.parent()?)
+            .inspect_err(|reason| eprintln!("warning: the next link cannot reuse this link's objects: {reason}"))
             .ok()?;
-        let metadata = receipt.as_file().metadata().ok()?;
+        let status = FileStatus::of_file(receipt.as_file()).ok()?;
         arguments.push(format!(
-            "-Clink-arg={COMPLETED_ARGUMENT}{}:{}:{}",
-            metadata.dev(),
-            metadata.ino(),
+            "-Clink-arg={COMPLETED_ARGUMENT}{}:{}",
+            file_name(&status),
             receipt.path().display(),
         ));
         let selected = match admitted {
             Some(root) => read_admitted(root).map(SelectedLink::Canonical),
-            None => locator.and_then(|path| read_previous(path, native_store)),
+            None => locator.and_then(|path| {
+                read_previous(path, native_store).unwrap_or_else(|reason| {
+                    eprintln!("warning: this link does not reuse the previous link's objects: {reason}");
+                    None
+                })
+            }),
         };
         let previous = previous(selected, native_store, incremental, admitted);
         Some(Self {
@@ -78,6 +83,16 @@ impl<'a> LinkCapture<'a> {
     pub(super) fn store_result(self, output: &Path) {
         store_result(self.receipt.as_file(), output, self.native_store, self.incremental);
     }
+}
+
+/// Create the note of one link in `folder`, which its owner alone can reach from its first moment.
+fn issue_note(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().prefix(NOTE_PREFIX).make_in(folder, |path| {
+        create_private(
+            path.to_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the output folder is not Unicode"))?,
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -150,11 +165,8 @@ fn legacy_products(selected: LegacyLink, native_store: &Path, incremental: &Path
         if !regular_name(&product.saved_name) || content_object_digest(native_store, &product.selected).is_none() {
             continue;
         }
-        if !fs::symlink_metadata(selected.finalized.join(&product.saved_name)).is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.dev() == product.device
-                && metadata.ino() == product.inode
-                && file_identity(&metadata) == record.saved_identity
+        if !FileStatus::of_path(&selected.finalized.join(&product.saved_name), false).is_ok_and(|status| {
+            status.regular && product.names(&status) && file_identity(&status) == record.saved_identity
         }) {
             continue;
         }
@@ -176,7 +188,7 @@ struct SlotWork {
 struct ObservedSlot {
     relative: PathBuf,
     path: PathBuf,
-    metadata: fs::Metadata,
+    status: FileStatus,
     memo: RegularDigestMemo,
     digest: Option<String>,
     rejected: Option<String>,
@@ -187,16 +199,16 @@ impl ObservedSlot {
     fn open(root: &Path, relative: &Path, name: &str, store: &Path, work: &mut SlotWork) -> Option<Self> {
         let path = root.join(relative).join(name);
         work.probes += 1;
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() {
+        let status = FileStatus::of_path(&path, false).ok()?;
+        if !status.regular {
             return None;
         }
-        let memo = RegularDigestMemo::new(store, &metadata);
+        let memo = RegularDigestMemo::new(store, &status);
         let digest = memo.recall();
         Some(Self {
             relative: relative.to_owned(),
             path,
-            metadata,
+            status,
             memo,
             digest,
             rejected: None,
@@ -208,20 +220,13 @@ impl ObservedSlot {
         match self.digest.as_deref() {
             Some(memoized) => memoized == digest,
             None if self.rejected.as_deref() == Some(digest) => false,
-            None => self.memo.settle(&self.path, &self.metadata, digest),
+            None => self.memo.settle(&self.path, &self.status, digest),
         }
     }
 
     /// Construct the linker's local observation of a saved slot.
     fn previous(&self, saved_name: String, selected: PathBuf) -> PreviousObject {
-        PreviousObject {
-            saved_name,
-            selected,
-            device: self.metadata.dev(),
-            inode: self.metadata.ino(),
-            length: self.metadata.len(),
-            modified: (self.metadata.mtime(), self.metadata.mtime_nsec()),
-        }
+        PreviousObject::observed(saved_name, selected, &self.status)
     }
 }
 
@@ -409,22 +414,55 @@ fn read_admitted(root: &Path) -> Option<StoredLink> {
     serde_json::from_slice(&read_regular(&root.join(PREDECESSOR_LOCATOR), PRODUCT_LIMIT)?).ok()
 }
 
-/// Resolve only the named CAS member, and admit it by the independent selected publication's digest.
-fn read_previous(locator: &Path, native_store: &Path) -> Option<SelectedLink> {
+/// Resolve only the named CAS member, and admit it by the independent selected publication's digest. A record that
+/// another user could have read or replaced is refused with the reason; one that is absent or names nothing usable
+/// gives nothing, whoever can reach its folder: a first link has no record and is no cause for a warning.
+fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<SelectedLink>, String> {
+    let Some((request, products)) = request_folders(locator) else {
+        return Ok(None);
+    };
+    let (Ok(request_metadata), Ok(products_metadata)) = (fs::symlink_metadata(request), fs::symlink_metadata(products))
+    else {
+        return Ok(None);
+    };
+    if !request_metadata.is_dir() || !products_metadata.is_dir() || fs::symlink_metadata(locator).is_err() {
+        return Ok(None);
+    }
+    if !one_private_owner(request, &request_metadata, products, &products_metadata) {
+        return Err(format!("another user can reach {}", request.display()));
+    }
+    let Some(record) = open_record(locator)? else {
+        return Ok(None);
+    };
+    Ok(read_open(record, locator, 16 * 1024).and_then(|record| selected_link(&record, native_store)))
+}
+
+/// The request folder and its products folder, by the names Oven gives them.
+fn request_folders(locator: &Path) -> Option<(&Path, &Path)> {
     let products = locator.parent()?;
     let request = products.parent()?;
-    let products_metadata = fs::symlink_metadata(products).ok()?;
-    let request_metadata = fs::symlink_metadata(request).ok()?;
-    if products.file_name()? != "products"
-        || !products_metadata.is_dir()
-        || !request_metadata.is_dir()
-        || request_metadata.mode() & 0o777 != 0o700
-        || products_metadata.uid() != request_metadata.uid()
-        || !request.file_name()?.to_str()?.starts_with("plan-admission-")
-    {
-        return None;
+    (products.file_name()? == "products" && request.file_name()?.to_str()?.starts_with("plan-admission-"))
+        .then_some((request, products))
+}
+
+/// Open the record of the previous link, if there is one. On Windows each file has an access list of its own, so the
+/// open file is checked too; on Unix the folder already keeps every other user out.
+fn open_record(locator: &Path) -> Result<Option<File>, String> {
+    let record = match open_unfollowed(OpenOptions::new().read(true), locator) {
+        Ok(record) => record,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", locator.display())),
+    };
+    #[cfg(windows)]
+    if !incan_platform_clock::only_owner_opens(&record).map_err(|error| format!("{}: {error}", locator.display()))? {
+        return Err(format!("another user can read or write {}", locator.display()));
     }
-    let selected: SelectedReceipt = serde_json::from_slice(&read_regular(locator, 16 * 1024)?).ok()?;
+    Ok(Some(record))
+}
+
+/// Read the link that a record selects, from the store member that carries exactly its digest.
+fn selected_link(record: &[u8], native_store: &Path) -> Option<SelectedLink> {
+    let selected: SelectedReceipt = serde_json::from_slice(record).ok()?;
     let digest = selected.sha256.as_str();
     if digest.len() != 64
         || !digest
@@ -442,6 +480,37 @@ fn read_previous(locator: &Path, native_store: &Path) -> Option<SelectedLink> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether only one user reaches the request folder and that user owns the products folder inside it too.
+#[cfg(unix)]
+fn one_private_owner(
+    _request: &Path,
+    request_metadata: &fs::Metadata,
+    _products: &Path,
+    products_metadata: &fs::Metadata,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    request_metadata.mode() & 0o777 == 0o700 && products_metadata.uid() == request_metadata.uid()
+}
+
+/// Whether only one user reaches the request folder and that user owns the products folder inside it too. Windows
+/// keeps this in a folder's access list and owner, not in its metadata; a folder whose list cannot be read is refused.
+#[cfg(windows)]
+fn one_private_owner(request: &Path, _: &fs::Metadata, products: &Path, _: &fs::Metadata) -> bool {
+    use incan_platform_clock::{only_owner_reaches, path_owner};
+
+    request
+        .to_str()
+        .zip(products.to_str())
+        .is_some_and(|(request, products)| {
+            only_owner_reaches(request).unwrap_or(false)
+                && path_owner(request)
+                    .ok()
+                    .zip(path_owner(products).ok())
+                    .is_some_and(|(request, products)| request == products)
+        })
 }
 
 /// Rustc uses a crate-specific child of the driver-owned incremental root.
@@ -463,21 +532,22 @@ fn finalized_name(path: &Path) -> bool {
 
 /// Only a complete regular file from the same observed physical generation can supply optional evidence.
 fn read_regular(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let before = file.metadata().ok()?;
-    if !before.is_file() || before.len() > limit {
+    read_open(open_unfollowed(OpenOptions::new().read(true), path).ok()?, path, limit)
+}
+
+/// Read a file opened from `path`, while that path still holds it.
+fn read_open(mut file: File, path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let before = FileStatus::of_file(&file).ok()?;
+    let length = before.size.cast_unsigned();
+    if !before.regular || length > limit {
         return None;
     }
     let original = file_identity(&before);
     let mut bytes = Vec::new();
     (&mut file).take(limit + 1).read_to_end(&mut bytes).ok()?;
-    (recorded_length(bytes.len()) == before.len()
-        && file_identity(&file.metadata().ok()?) == original
-        && file_identity(&fs::symlink_metadata(path).ok()?) == original)
+    (recorded_length(bytes.len()) == length
+        && file_identity(&FileStatus::of_file(&file).ok()?) == original
+        && file_identity(&FileStatus::of_path(path, false).ok()?) == original)
         .then_some(bytes)
 }
 
@@ -507,7 +577,7 @@ fn store_result(receipt: &File, output: &Path, native_store: &Path, incremental:
     drop(writer);
     let mut member = name.to_owned();
     member.push(".native-objects.json");
-    if file.persist(parent.join(member)).is_ok() {
+    if super::publish_staged(file, &parent.join(member)).is_ok() {
         let _ = slots.publish(incremental);
     }
 }
@@ -534,14 +604,11 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
             continue;
         };
         if let Some(relative) = relative
-            && let Ok(metadata) = fs::symlink_metadata(linked.finalized.join(&complete.saved_name))
-            && metadata.is_file()
-            && metadata.dev() == complete.device
-            && metadata.ino() == complete.inode
-            && metadata.len() == complete.length
-            && (metadata.mtime(), metadata.mtime_nsec()) == complete.modified
+            && let Ok(status) = FileStatus::of_path(&linked.finalized.join(&complete.saved_name), false)
+            && status.regular
+            && complete.describes(&status)
         {
-            remember_regular_digest(native_store, &metadata, digest);
+            remember_regular_digest(native_store, &status, digest);
             slots.insert(&complete.saved_name, digest, relative);
         }
         products.push(StoredProduct {
@@ -566,15 +633,16 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
 #[cfg(test)]
 mod tests {
     use super::{
-        FORMAT, StoredLink, canonical_products, collect_canonical_products, content_object_path, fs, linked_products,
-        saved_link_slots::LOCATOR,
+        FORMAT, FileStatus, LinkCapture, PrivateOutput, StoredLink, canonical_products, collect_canonical_products,
+        content_object_path, fs, issue_note, linked_products, read_previous, saved_link_slots::LOCATOR,
     };
     use crate::adapter::stable_link::tests::take_link_work;
     use crate::adapter::stable_link::{
-        CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, settle_test_inputs,
+        CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, file_name, issued_note,
+        settle_test_inputs,
     };
+    use incan_platform_clock::restrict_to_owner;
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -592,6 +660,111 @@ mod tests {
         assert_eq!(witness["products"][0]["saved_name"], "regular.o");
         assert_eq!(witness["products"][0]["sha256"], hex::encode(Sha256::digest(OBJECT)));
         assert_eq!(witness["products"][0].as_object().map(|member| member.len()), Some(3));
+        Ok(())
+    }
+
+    /// The linker accepts the note as the compiler makes it, in a folder that other users can reach.
+    #[test]
+    fn an_issued_note_is_accepted_by_the_linker() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let mut note = issue_note(scratch.path())?;
+        std::io::Write::write_all(&mut note, OBJECT)?;
+        let issued = file_name(&FileStatus::of_file(note.as_file())?);
+        let (_, status) = issued_note::open(note.path(), &issued, 1024)?;
+        assert_eq!(status.size, FileStatus::of_file(note.as_file())?.size);
+        Ok(())
+    }
+
+    /// A note that cannot be made, here because the output folder is gone, gives no capture and leaves the arguments
+    /// as they were, so the link runs without one.
+    #[test]
+    fn a_note_that_cannot_be_made_leaves_the_arguments_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let session = scratch.path().join("session");
+        fs::create_dir(&session)?;
+        let held = PrivateOutput {
+            path: scratch.path().join("missing").join("program"),
+            _lock: fs::File::create(scratch.path().join("lock"))?,
+            session: Some(session),
+        };
+        let store = scratch.path().join("native-shared");
+        let mut arguments = vec!["--crate-name".to_owned(), "program".to_owned()];
+        let before = arguments.clone();
+        assert!(LinkCapture::issue(Some((&held, &store)), &mut arguments, None, None).is_none());
+        assert_eq!(arguments, before);
+        Ok(())
+    }
+
+    /// A request folder with one right of the group or of other users, whichever, is refused with the reason, so the
+    /// link warns and reuses nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_previous_link_with_one_shared_right_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = tempfile::tempdir()?;
+        let store = scratch.path().join("native-shared");
+        for (index, mode) in [0o750, 0o730, 0o710, 0o705, 0o703, 0o701].into_iter().enumerate() {
+            let request = scratch.path().join(format!("plan-admission-{index}"));
+            let locator = request.join("products/native-link-predecessor.json");
+            fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+            fs::write(&locator, b"{}")?;
+            fs::set_permissions(&request, fs::Permissions::from_mode(mode))?;
+            let reason = read_previous(&locator, &store)
+                .err()
+                .ok_or("a shared folder was used")?;
+            assert!(reason.starts_with("another user can reach "), "{mode:o}: {reason}");
+        }
+        Ok(())
+    }
+
+    /// The record of the previous link is used while its owner alone reaches it and refused with a reason otherwise;
+    /// a record that is not there is no refusal.
+    #[test]
+    fn a_previous_link_that_others_can_reach_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let store = scratch.path().join("native-shared");
+        let payload = serde_json::to_vec(&StoredLink {
+            format: FORMAT,
+            products: Vec::new(),
+        })?;
+        let digest = hex::encode(Sha256::digest(&payload));
+        let stored = scratch.path().join("payloads").join(&digest[..2]).join(&digest);
+        fs::create_dir_all(stored.parent().ok_or("no parent")?)?;
+        fs::write(&stored, payload)?;
+
+        let request = scratch.path().join("plan-admission-1");
+        let locator = request.join("products/native-link-predecessor.json");
+        fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+        restrict_to_owner(request.to_str().ok_or("not Unicode")?)?;
+        assert!(matches!(read_previous(&locator, &store), Ok(None)));
+        fs::write(
+            &locator,
+            serde_json::to_vec(&serde_json::json!({ "path": stored, "sha256": digest }))?,
+        )?;
+        assert!(matches!(read_previous(&locator, &store), Ok(Some(_))));
+
+        #[cfg(windows)]
+        {
+            // A move keeps the access list that the file had in the other folder.
+            let elsewhere = scratch.path().join("elsewhere");
+            fs::copy(&locator, &elsewhere)?;
+            fs::rename(&elsewhere, &locator)?;
+            let reason = read_previous(&locator, &store).err().ok_or("the record was used")?;
+            assert!(reason.starts_with("another user can read or write "), "{reason}");
+            fs::remove_file(&locator)?;
+        }
+        let open_request = scratch.path().join("plan-admission-2");
+        let locator = open_request.join("products/native-link-predecessor.json");
+        fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+        // A first link has no record: nothing is used and nothing is reported, also in an open folder.
+        assert!(matches!(read_previous(&locator, &store), Ok(None)));
+        fs::write(
+            &locator,
+            serde_json::to_vec(&serde_json::json!({ "path": stored, "sha256": digest }))?,
+        )?;
+        let reason = read_previous(&locator, &store).err().ok_or("an open folder was used")?;
+        assert!(reason.starts_with("another user can reach "), "{reason}");
         Ok(())
     }
 
@@ -700,21 +873,22 @@ mod tests {
                     .open(&source)?
                     .set_times(fs::FileTimes::new().set_modified(modified))?;
             }
-            let metadata = fs::metadata(&source)?;
+            let status = FileStatus::of_path(&source, true)?;
             let store = root.join("native-shared");
             let digest = hex::encode(Sha256::digest(OBJECT));
             let selected = content_object_path(&store, &digest).ok_or("invalid content name")?;
             let entry = CompletedObject {
                 group: "regular".into(),
                 source: source.clone(),
-                source_identity: file_identity(&metadata),
+                source_identity: file_identity(&status),
                 cached_source: restored.then(|| source.clone()),
                 same_cache_file: restored,
                 saved_name: "regular.o".into(),
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                length: metadata.len(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                device: status.volume.cast_unsigned(),
+                inode: status.file_id.cast_unsigned(),
+                inode_high: status.file_id_high.cast_unsigned(),
+                length: status.size.cast_unsigned(),
+                modified: (status.modified_seconds, status.modified_nanos),
             };
             let handoff = LinkedObjects {
                 finalized,
@@ -744,7 +918,7 @@ mod tests {
 
         /// Read an identity memo directly so admission cannot hide when it was written.
         fn memoized(&self) -> std::io::Result<bool> {
-            let memo = RegularDigestMemo::new(&self.store, &fs::metadata(&self.source)?);
+            let memo = RegularDigestMemo::new(&self.store, &FileStatus::of_path(&self.source, true)?);
             Ok(memo.recall().as_deref() == Some(self.digest.as_str()))
         }
 
