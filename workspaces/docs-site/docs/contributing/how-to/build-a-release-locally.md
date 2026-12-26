@@ -16,7 +16,7 @@ Use this procedure to produce the toolchain archive for your host from one commi
 From the repository root:
 
 ```sh
-incan run scripts/release.incn -- "$(git rev-parse HEAD)" /path/to/new/output
+incan run scripts/relink_start/release.incn -- "$(git rev-parse HEAD)" /path/to/new/output
 ```
 
 The commit must be written as its full lowercase SHA, which `git rev-parse` prints.
@@ -43,9 +43,9 @@ A run started with `--verify-installed` or `--verify-pinned` records one step, `
 
 ## Use an intermediate toolchain as the seed
 
-1. Select the published seed pinned by the stage commit and run `incan run scripts/release.incn -- STAGE /path/to/stage-output --build-stage`. The stage builds its closure, packs the archive, and installs it in `stage-output/verification-home`. Its `stage-installed` receipt records the archive and installed identities.
+1. Select the published seed pinned by the stage commit and run `incan run scripts/relink_start/release.incn -- STAGE /path/to/stage-output --build-stage`. The stage builds its closure, packs the archive, and installs it in `stage-output/verification-home`. Its `stage-installed` receipt records the archive and installed identities.
 2. In the top commit's `build-toolchain.comic`, set `stage_source` to the full stage commit and `stage_<target>` to that host's archive digest with the `sha256:` prefix. Keep the published seed pin for that host.
-3. Set `INCAN_HOME` to the stage's `verification-home` and run `incan run scripts/release.incn -- TOP /path/to/top-output --stage-seed-release /path/to/stage-output --prove-fixed-point`. The top authenticates the stage and runs its fixed point and installed gates.
+3. Set `INCAN_HOME` to the stage's `verification-home` and run `incan run scripts/relink_start/release.incn -- TOP /path/to/top-output --stage-seed-release /path/to/stage-output --prove-fixed-point`. The top authenticates the stage and runs its fixed point and installed gates.
 
 ## What the release does
 

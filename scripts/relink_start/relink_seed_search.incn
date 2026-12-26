@@ -2,7 +2,7 @@
 
 from rust::std::collections import HashMap
 from rust::std::fs import File
-from rust::std::io import BufRead, BufReader, Read
+from rust::std::io import BufRead, BufReader, Read, Write, stderr
 from rust::std::mem import drop, take
 from rust::std::primitive import u64 as RustU64
 from rust::std::process import ChildStdout, Command, Stdio
@@ -12,17 +12,28 @@ from rust::std::vec import Vec
 from std.encoding.hex import hexlify
 from std.fs import IoError, Path
 from std.hash import sha256
+from std.primitives.crumb import Budget, TextContext, TextDescription, TextDocument, TextRootValue, print_comic
+from std.primitives.crumb import read_comic_text
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.identity import member_identity
+from std.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, ScalarKind, TypeNode
+from std.primitives.crumb.values import Metadata, Value, ValueField
 from std.json import JsonError, JsonValue
-from std.tempfile import NamedTemporaryFile
+from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from std.toml import TomlError, TomlValue
 
 pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
+# Variables by which a caller selects its own repository; the search's private clone must not inherit them.
+const CALLER_GIT_SELECTION: FrozenList[str] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]
 const PLATFORM_PROJECT: str = "loaves/platform"
 # The source that names the unit record Oven writes, the declaration there that names it, and the prefix every
 # generation of that record's name has.
 pub const UNIT_RECORD_SOURCE: str = "loaves/compiler/internal_models_native/src/unit_document.rs"
 const UNIT_RECORD_DECLARATION: str = "UNIT_RECORD_PROFILE: &str = \""
 const UNIT_RECORD_PREFIX: str = "incan.compiler-unit/"
+# The rule of the Oven source identity an installation records, and the Oven question that names a tree's.
+const OVEN_SOURCE_RULE: str = "incan.project.sources/1"
+const SOURCE_IDENTITY_OPTION: str = "--source-identity"
 
 
 pub trait SeedSourceRules:
@@ -61,14 +72,18 @@ pub def select_seed_source[Rules with SeedSourceRules](
 
     The helper writes the units the installed compiler reads, so a helper from sources whose unit record is not the
     one that compiler states is never selected: a compiler from before unit records takes its helper from an ancestor
-    from before them too.
+    from before them too. Where the installation records its Oven's source identity, an ancestor is the seed only when
+    its Oven sources, with every Loaf they import, have that identity: the helper is built from those sources, and one
+    newer than the installation writes records the installed compiler cannot read.
     """
     # 1. An explicit commit has the same authority as a release's --seed-source.
     if explicit != "":
         return bindings.commit(repo, explicit, SEED_SOURCE_OPTION)
     # 2. Rust producer proofs alone cannot identify changes to the helper's Incan Platform bindings.
     toolchain = helper_home.joinpath(bindings.generation(helper_home.0)?)
-    installed_record = installed_unit_record(toolchain)?
+    # The installation's manifest is read once; the unit record, native producers and Oven identity come from it.
+    manifest = installed_manifest(toolchain)?
+    installed_record = installed_unit_record(manifest)?
     same_record = source_unit_record(read_optional(repo.joinpath(UNIT_RECORD_SOURCE))?) == installed_record
     live_helper = same_record and not rebuild_native and (previous == "" or previous == candidate)
     mut authored: list[NativeSourceProof] = []
@@ -84,14 +99,20 @@ pub def select_seed_source[Rules with SeedSourceRules](
             if live_helper:
                 return Ok("")
     # 3. Match the shipped Platform alongside the native providers that the helper will link.
-    proofs = installed_proofs(repo, toolchain, bindings)? + authored
-    match matching_ancestor(repo, previous, candidate, proofs, installed_record, bindings)?:
+    proofs = installed_proofs(repo, toolchain, manifest, bindings)? + authored
+    expected = installed_oven_identity(manifest)?
+    recorded = recorded_source(toolchain)?
+    match matching_ancestor(
+        repo, previous, candidate, proofs, installed_record, helper_home, expected, recorded, bindings,
+    )?:
         Some(commit) => return Ok(commit)
         None =>
-            sought = ", ".join([f"{proof.crate_name} ({proof.digest})" for proof in proofs])
+            mut sought = ", ".join([f"{proof.crate_name} ({proof.digest})" for proof in proofs])
+            if expected != "":
+                sought += f", Oven sources ({expected})"
             return Err(
                 f"the installed toolchain was not built from a commit in this history (searched for {sought}); "
-                + f"{SEED_SOURCE_OPTION}=<commit> names the commit it was built from",
+                + f"{SEED_SOURCE_OPTION}=<full commit name> names the commit it was built from",
             )
 
 
@@ -138,7 +159,7 @@ def read_source_proof[Rules with SeedSourceRules](directory: Path, bindings: Rul
 
 pub def native_sources_changed[Rules with SeedSourceRules](repo: Path, toolchain: Path, bindings: Rules) -> Result[bool, str]:
     """Compare the candidate's actual source bytes against the installed support producers' input proofs."""
-    for proof in installed_proofs(repo, toolchain, bindings, false)?:
+    for proof in installed_proofs(repo, toolchain, installed_manifest(toolchain)?, bindings, false)?:
         project = repo.joinpath(proof.project)
         mut facts: list[str] = []
         for path in proof.paths:
@@ -153,10 +174,9 @@ pub def native_sources_changed[Rules with SeedSourceRules](repo: Path, toolchain
 
 
 def installed_proofs[Rules with SeedSourceRules](
-    repo: Path, toolchain: Path, bindings: Rules, require_all: bool = true,
+    repo: Path, toolchain: Path, manifest: Borrowed[JsonValue], bindings: Rules, require_all: bool = true,
 ) -> Result[list[NativeSourceProof], str]:
     """Read the selected artifact and producer proof for each native project the seed source overlays."""
-    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     externs = json_result(manifest.require("externs").and_then((entry) => entry.expect_array()))?
     if len(externs) == 0 and not require_all:
         return Ok([])
@@ -199,11 +219,30 @@ pub def manifest_field(text: Borrowed[str], field: Borrowed[str]) -> Result[str,
 
 
 def matching_ancestor[Rules with SeedSourceRules](
-    repo: Path, previous: str, candidate: str, proofs: list[NativeSourceProof], unit_record: str, bindings: Rules,
+    repo: Path, previous: str, candidate: str, proofs: list[NativeSourceProof], unit_record: str, home: Path,
+    oven_identity: str, recorded: str, bindings: Rules,
 ) -> Result[Option[str], str]:
-    """Try HEAD before opening the Git ancestry stream for the nearest remaining candidate."""
+    """
+    Try the commit the installation records it was built from, then HEAD, before opening the Git ancestry stream for
+    the nearest remaining candidate. The log says which route the search took.
+    """
     head = git_text(repo, ["rev-parse", "HEAD"])?.strip()
-    mut seen = SourceProofs(unit_record=unit_record)
+    # The private checkout that names a candidate's Oven sources lives only as long as the search.
+    scratch = io_result(TemporaryDirectory.try_new())?
+    sources = OvenSources(home=home, expected=oven_identity, checkout=scratch.path().joinpath("sources"))
+    mut seen = SourceProofs(unit_record=unit_record, sources=sources)
+    # The recorded commit is checked as any candidate is: it must be in this history and match every proof.
+    if recorded == "":
+        search_note("the installation records no source commit; searching its ancestry")
+    elif not in_history(repo, recorded, head):
+        search_note(f"the installation records {recorded}, which is not in this history; searching its ancestry")
+    else:
+        match seen.check(repo, recorded, previous, candidate, proofs, bindings)?:
+            ProofState.Matched =>
+                search_note(f"took {recorded}, the commit the installation records")
+                _ = scratch
+                return Ok(Some(recorded))
+            _ => search_note(f"the recorded {recorded} does not match the installation; searching its ancestry")
     match seen.check(repo, head, previous, candidate, proofs, bindings)?:
         ProofState.Matched => return Ok(Some(head))
         ProofState.Cutoff => return Ok(None)
@@ -216,6 +255,7 @@ def matching_ancestor[Rules with SeedSourceRules](
         None => Err("Git did not provide its seed ancestry stream")
     # Closing the stream stops Git when the search settles before the last parent row.
     waited = child.wait().map_err((error) => f"cannot reap the seed ancestry reader: {error}")
+    _ = scratch
     return match result:
         Ok(found) => waited.map((_) => found)
         Err(error) => Err(error)
@@ -236,6 +276,8 @@ class SourceProofs:
     producers: Dict[str, bool] = {}
     # The unit record the installed compiler reads; a matching commit's Oven writes the same one.
     pub unit_record: str = ""
+    # The installed Oven's source identity, compared last, on commits whose native sources already match.
+    pub sources: OvenSources = OvenSources()
 
     pub def check[Rules with SeedSourceRules](
         mut self, repo: Path, commit: str, previous: str, candidate: str, proofs: list[NativeSourceProof],
@@ -249,6 +291,8 @@ class SourceProofs:
         match outcome:
             ProofState.Matched =>
                 if commit_unit_record(repo, commit) != self.unit_record:
+                    return Ok(ProofState.Continue)
+                if not self.sources.matches(repo, commit)?:
                     return Ok(ProofState.Continue)
             _ => pass
         return Ok(outcome)
@@ -293,6 +337,104 @@ class SourceProofs:
         return Ok(true)
 
 
+class OvenSources:
+    """
+    Compare a candidate commit's Oven sources with the installation's recorded Oven source identity.
+
+    The installed Oven names a tree's identity itself (`incan build workspaces/oven --source-identity`), in a private
+    shared clone checked out at the candidate, so the rule is never restated here. The identity covers Oven's sources
+    and every Loaf they import, so outcomes are kept per tree state of those folders: a run of commits that changed
+    neither is named once.
+    """
+
+    pub home: Path = Path("")
+    # Empty when the installation records no identity of this rule; then no commit is compared.
+    pub expected: str = ""
+    pub checkout: Path = Path("")
+    outcomes: Dict[str, bool] = {}
+    # How many identities the search had the installed Oven name.
+    pub named: int = 0
+
+    pub def matches(mut self, repo: Path, commit: str) -> Result[bool, str]:
+        """Whether `commit`'s Oven sources have the installed identity, naming each tree state once."""
+        if self.expected == "":
+            return Ok(true)
+        trees = git_text(repo, ["rev-parse", f"{commit}:loaf.toml", f"{commit}:workspaces/oven", f"{commit}:loaves"])?
+        state = trees.strip()
+        if let Some(found) = self.outcomes.get(state):
+            return Ok(found)
+        if not self.checkout.joinpath(".git").exists():
+            # The repository itself, not its working directory: a caller's `GIT_DIR` may name it from elsewhere.
+            common = git_text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.strip()
+            clone = ["clone", "--quiet", "--shared", "--no-checkout", common, self.checkout.0]
+            _ = private_git_text(self.checkout.parent(), clone)?
+        _ = private_git_text(self.checkout, ["checkout", "--quiet", "--force", "--detach", commit])?
+        outcome = self.name(commit)? == self.expected
+        self.named += 1
+        # The count is the search's cost in Oven questions; one line each keeps it visible in the relink's log.
+        mut err = stderr()
+        line = f"seed search: named the Oven sources of {commit} ({self.named})\n"
+        _ = err.write_all(RustString.from(line).into_bytes())
+        self.outcomes[state] = outcome
+        return Ok(outcome)
+
+    def name(self, commit: str) -> Result[str, str]:
+        """Ask the installed Oven for the checked-out tree's Oven source identity, with that tree's standard Loaves."""
+        mut command = Command.new(self.home.joinpath("bin/incan").0)
+        command.current_dir(self.checkout.0).env("INCAN_HOME", self.home.0)
+        command.env("INCAN_STDLIB", self.checkout.joinpath("loaves/stdlib").0).env("INCAN_NO_BANNER", "1")
+        command.env("OVEN_OWNER", "off").env_remove("INCAN_BAKERY")
+        for name in CALLER_GIT_SELECTION:
+            command.env_remove(name)
+        command.args(["build", self.checkout.joinpath("workspaces/oven").0, "--profile", "release"])
+        command.arg(SOURCE_IDENTITY_OPTION)
+        output = command.output().map_err((error) => f"cannot name the Oven sources of {commit}: {error}")?
+        if not output.status.success():
+            stderr = str(RustString.from_utf8_lossy(output.stderr).into_owned())
+            return Err(f"the installed Oven cannot name the Oven sources of {commit}: {stderr}")
+        # Cutover: JSON is what every installed Oven prints here; see `installed_oven_identity`.
+        answer = json_result(JsonValue.parse(str(RustString.from_utf8_lossy(output.stdout).into_owned())))?
+        if required_text(answer, "rule")? != OVEN_SOURCE_RULE:
+            return Err(f"the installed Oven named the Oven sources of {commit} under another rule")
+        return required_text(answer, "digest")
+
+
+def in_history(repo: Path, commit: str, head: str) -> bool:
+    """Whether `commit` names a commit of this repository that `head` descends from."""
+    status = Command.new("git").current_dir(repo.0).args(["merge-base", "--is-ancestor", commit, head]).status()
+    return match status:
+        Ok(exited) => exited.success()
+        Err(_) => false
+
+
+def search_note(message: str) -> None:
+    """One line of the search's route on standard error, beside the Oven questions it asks."""
+    mut err = stderr()
+    line = f"seed search: {message}\n"
+    _ = err.write_all(RustString.from(line).into_bytes())
+
+
+def installed_manifest(toolchain: Path) -> Result[JsonValue, str]:
+    """The installation's `toolchain.json`, parsed once per operation and passed to each reader of its fields."""
+    return json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))
+
+
+def installed_oven_identity(manifest: Borrowed[JsonValue]) -> Result[str, str]:
+    """
+    The installation's recorded Oven source digest under the compared rule, or empty when it records none.
+
+    Cutover: every installed Oven, the seed's and this line's, records its source identity in `toolchain.json` and
+    prints a tree's as JSON (`name` below). This reader and that one go with the commit whose Oven writes and prints
+    the identity as a typed record, once the seed is a release that contains it.
+    """
+    match manifest.get("oven_source_identity"):
+        Some(identity) =>
+            if required_text(identity, "rule")? == OVEN_SOURCE_RULE:
+                return required_text(identity, "digest")
+            return Ok("")
+        None => return Ok("")
+
+
 def complete_sources(proof: NativeSourceProof, files: Dict[str, str]) -> bool:
     """Require the exact authored Platform inventory or every recorded Rust producer input."""
     if proof.authored_platform:
@@ -333,12 +475,11 @@ def wait_for_ancestor[Rules with SeedSourceRules](
     return Ok(None)
 
 
-pub def installed_unit_record(toolchain: Path) -> Result[str, str]:
+pub def installed_unit_record(manifest: Borrowed[JsonValue]) -> Result[str, str]:
     """
     The unit record the installed compiler states it reads, or empty for a compiler from before unit records, which
     states a field-named schema or none.
     """
-    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     match manifest.get("unit_descriptor_schema"):
         Some(value) =>
             stated = json_result(value.expect_str())?
@@ -454,10 +595,23 @@ def git_text(repo: Path, arguments: list[str]) -> Result[str, str]:
     return git_bytes(repo, arguments)?.decode("utf-8", "strict").map_err((_) => "seed history is not UTF-8")
 
 
+def private_git_text(checkout: Path, arguments: list[str]) -> Result[str, str]:
+    """Run Git in the search's own clone, never in a repository the caller's environment selects."""
+    return run_git(checkout, arguments, true)?.decode("utf-8", "strict").map_err((_) => "seed history is not UTF-8")
+
+
 def git_bytes(repo: Path, arguments: list[str]) -> Result[bytes, str]:
     """Read a Git object without checkout filters or lossy text conversion."""
+    return run_git(repo, arguments, false)
+
+
+def run_git(directory: Path, arguments: list[str], private: bool) -> Result[bytes, str]:
+    """Run Git in `directory`; a private run drops the caller's repository selection."""
     mut child = Command.new("git")
-    child.current_dir(repo.0)
+    child.current_dir(directory.0)
+    if private:
+        for name in CALLER_GIT_SELECTION:
+            child.env_remove(name)
     for argument in arguments:
         child.arg(argument)
     output = child.output().map_err((error) => f"cannot read seed history: {error}")?
@@ -491,6 +645,123 @@ def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
 
 def toml_result[T](result: Result[T, TomlError]) -> Result[T, str]:
     """Keep the TomlError diagnostic while this module is shared by scripts and the seed launcher."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+# The installed source record: the commit an installation was built from, one typed COMIC record beside its manifest.
+# A relink writes it only from a clean checkout and a release from its source commit; the Oven's pack ships it.
+pub const INSTALLED_SOURCE_FILE: str = "installed-source.comic"
+const INSTALLED_SOURCE_TYPE: str = "incan.InstalledSource"
+const INSTALLED_SOURCE_FIELD: str = "commit"
+# One short record: a commit name well under a kilobyte.
+const RECORD_BUDGET_BYTES: int = 65536
+const RECORD_BUDGET_ELEMENTS: int = 1024
+const RECORD_BUDGET_DEPTH: int = 8
+
+
+pub def record_installed_source(toolchain: Path, commit: str) -> Result[None, str]:
+    """
+    Record the commit `toolchain` is built from, or, with no commit (a checkout with changes), remove any record, so an
+    installation never names a commit its sources are not.
+    """
+    record = toolchain.joinpath(INSTALLED_SOURCE_FILE)
+    if commit == "":
+        if record.is_file():
+            io_result(record.unlink())?
+        return Ok(None)
+    text = installed_source_text(commit)?
+    return io_result(record.write_text(text, "utf-8", "strict", None))
+
+
+pub def clean_commit(repo: Path) -> Result[str, str]:
+    """HEAD when the checkout has no changes and no untracked files, so that its sources are a commit's; else empty."""
+    if git_text(repo, ["status", "--porcelain"])?.strip() != "":
+        return Ok("")
+    return Ok(git_text(repo, ["rev-parse", "--verify", "HEAD^{commit}"])?.strip())
+
+
+pub def recorded_source(toolchain: Path) -> Result[str, str]:
+    """The commit the installation records it was built from; empty when it records none."""
+    record = toolchain.joinpath(INSTALLED_SOURCE_FILE)
+    if not record.is_file():
+        return Ok("")
+    return read_installed_source(read(record)?).map_err((error) => f"{record.0}: {error}")
+
+
+def record_budget() -> Result[Budget, str]:
+    """A fresh budget for one read or print of the record."""
+    return crumb_result(
+        Budget.create(bytes=RECORD_BUDGET_BYTES, elements=RECORD_BUDGET_ELEMENTS, depth=RECORD_BUDGET_DEPTH),
+    )
+
+
+def installed_source_description(mut work: Budget) -> Result[TextDescription, str]:
+    """The record's one field, a required string."""
+    identity = crumb_result(member_identity(INSTALLED_SOURCE_FIELD, work))?
+    field = FieldShape(
+        identity=identity,
+        storage_type=TypeNode.Scalar(ScalarKind.String),
+        canonical=true,
+        absent=AbsentPolicy.Required,
+        name=str(INSTALLED_SOURCE_FIELD),
+        renamed_from=[],
+    )
+    return Ok(
+        TextDescription(
+            path=str(INSTALLED_SOURCE_TYPE),
+            kind="Record",
+            shape=NominalKind.Record,
+            identity=None,
+            properties=Metadata.Map([]),
+            fields=[field],
+            variants=[],
+        ),
+    )
+
+
+pub def installed_source_text(commit: str) -> Result[str, str]:
+    """The record of `commit` as its one canonical COMIC document."""
+    mut work = record_budget()?
+    description = installed_source_description(work)?
+    value = ValueField(
+        identity=description.fields[0].identity, canonical=true, absent=AbsentPolicy.Required, value=Value.Text(commit),
+    )
+    root = TextRootValue(
+        storage_type=TypeNode.Nominal(NominalKind.Record, str(INSTALLED_SOURCE_TYPE), None, []),
+        value=Value.Record([value]),
+    )
+    document = TextDocument(descriptions=[description], values=[root])
+    context = crumb_result(TextContext.core(work))?
+    printed = print_comic(document, context, work).map_err((error) => error.message())?
+    return printed.decode("utf-8").map_err((error) => str(error))
+
+
+pub def read_installed_source(text: str) -> Result[str, str]:
+    """The commit of a record in its canonical text; any other document is refused."""
+    mut work = record_budget()?
+    context = crumb_result(TextContext.core(work))?
+    document = read_comic_text(text, context, work).map_err((error) => error.message())?
+    if len(document.descriptions) != 1 or document.descriptions[0].path != INSTALLED_SOURCE_TYPE:
+        return Err(f"must hold exactly one {INSTALLED_SOURCE_TYPE} record")
+    if len(document.values) != 1:
+        return Err(f"must hold exactly one {INSTALLED_SOURCE_TYPE} record")
+    mut commit = ""
+    match document.values[0].value:
+        Value.Record(fields) =>
+            for field in fields:
+                match field.value:
+                    Value.Text(value) => commit = value
+                    _ => return Err(f"its {INSTALLED_SOURCE_FIELD} must be a string")
+        _ => return Err(f"must hold a {INSTALLED_SOURCE_TYPE} record")
+    if commit == "" or installed_source_text(commit)? != text:
+        return Err("is not the canonical text of an installed source record")
+    return Ok(commit)
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """A Crumb failure in this module's text errors."""
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())

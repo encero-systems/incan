@@ -1,0 +1,38 @@
+"""Verify that a tracked symbolic link is refused by its path, except the one allowed tooling link."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_tracked_links import check
+from check_support import filesystem_error, git, io_result, make_directory, repository_from_working_directory
+from check_test_support import write
+
+
+def test_the_repository_tracks_no_refused_link() -> Result[None, str]:
+    """The checkout itself passes."""
+    assert check(repository_from_working_directory()?)? == []
+    return Ok(None)
+
+
+def test_an_added_link_is_named_and_its_removal_passes() -> Result[None, str]:
+    """A staged source link is refused by its path; the allowed tooling link and regular files are not."""
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path()
+    _ = git(root, ["init", "-q"])?
+    write(root, "scripts/shared.incn", "pub const SHARED: int = 1\n")?
+    write(root, ".agents/skills/README.md", "skills\n")?
+    make_directory(root.joinpath(".claude"))?
+    io_result(root.joinpath(".claude/skills").symlink_to(Path("../.agents/skills")))?
+    _ = git(root, ["add", "."])?
+    assert check(root)? == []
+
+    linked = root.joinpath("scripts/linked.incn")
+    io_result(linked.symlink_to(Path("shared.incn")))?
+    _ = git(root, ["add", "scripts/linked.incn"])?
+    findings = check(root)?
+    refusal = "a tracked symbolic link; check in the file itself, or import the module from its Loaf"
+    expected = f"scripts/linked.incn: {refusal}"
+    assert findings == [expected], "\n".join(findings)
+
+    _ = git(root, ["rm", "-q", "--cached", "scripts/linked.incn"])?
+    assert check(root)? == []
+    return Ok(None)

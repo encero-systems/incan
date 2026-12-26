@@ -3,15 +3,15 @@
 from rust::std::env import args
 from rust::std::process import Command, exit
 from rust::std::time import Instant
-from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue
-from bootstrap_io import io_result, json_result, make_directory, read, required_text, write_stderr
+from pub::incan_platform.toolchain_location import selected_generation
+from bootstrap_io import io_result, make_directory, write_stderr
 from options import RelinkLocation, relink_location
 from projection import prepare_seed_scripts
-from relink_seed_search import SEED_SOURCE_OPTION, manifest_field
-from relink_seed_selection import select_seed_source
-from toolchain_location import selected_generation
+from relink_seed_search import SEED_SOURCE_OPTION
+
+# The first bundle that ships its Platform sources, which the launcher and the seed projection bind.
+const FIRST_PLATFORM_BUNDLE: str = "0.6.0-dev.16"
 
 
 pub def installed(home: Path) -> Result[Path, str]:
@@ -19,14 +19,61 @@ pub def installed(home: Path) -> Result[Path, str]:
     return Ok(home.joinpath(selected_generation(home.0, "")?))
 
 
+pub def installed_platform(home: Path) -> Result[Path, str]:
+    """The Platform sources the installation selected by this home ships, or the one refusal of an older bundle."""
+    toolchain = installed(home)?
+    platform = toolchain.joinpath("platform")
+    if not platform.joinpath("loaf.toml").is_file():
+        return Err(
+            f"the installed toolchain at {toolchain.0} ships no Platform sources: it is a bundle older than "
+            + f"{FIRST_PLATFORM_BUNDLE}; install the {FIRST_PLATFORM_BUNDLE} bundle or a later one in this home",
+        )
+    return Ok(platform)
+
+
 pub def run_seed_script(entry: str) -> None:
     """Forward the public entry's arguments and return the seed program's status."""
     arguments = [argument for argument in args()]
-    match relink_location().and_then((location) => seed_script(location, "run", entry, ["--"] + arguments[1:])):
+    forward(entry, arguments[1:])
+
+
+pub def run_seed_check() -> None:
+    """Run the check program named by the first argument with the rest of the arguments, and return its status."""
+    arguments = [argument for argument in args()]
+    if len(arguments) < 2:
+        write_stderr("usage: check.incn -- scripts/CHECK.incn [ARGUMENT...]\n")
+        exit(2)
+    if arguments[1] not in CHECK_ENTRIES:
+        checks = ", ".join([check for check in CHECK_ENTRIES])
+        write_stderr(f"{arguments[1]} is not a repository check; the checks are: {checks}\n")
+        exit(2)
+    forward(arguments[1], arguments[2:])
+
+
+def forward(entry: str, arguments: list[str]) -> None:
+    """Run `entry` on the seed with `arguments` and exit with its status, or with 1 and why it could not start."""
+    match relink_location().and_then((location) => seed_script(location, "run", entry, ["--"] + arguments)):
         Ok(code) => exit(code)
         Err(reason) =>
             write_stderr(f"{reason}\n")
             exit(1)
+
+
+# The public release and Oven test entries, as callers name them from the checkout root.
+pub const RELEASE_ENTRY: str = "scripts/relink_start/release.incn"
+pub const OVEN_TESTS_ENTRY: str = "scripts/relink_start/oven_tests.incn"
+
+# The repository checks, which read this checkout from the working directory. They compile on the seed's Platform as
+# the release scripts do, so a checkout whose Platform differs from the installed one still runs them.
+pub const CHECK_ENTRIES: FrozenList[str] = [
+    "scripts/check_changed_rustdocs.incn",
+    "scripts/check_agents_doc_sync.incn",
+    "scripts/check_script_inventory.incn",
+    "scripts/check_oven_test_list.incn",
+    "scripts/check_launcher_copies.incn",
+    "scripts/check_tracked_links.incn",
+    "scripts/check_seed_facets.incn",
+]
 
 
 # Programs a release has the seed build from this checkout with the seed's own shipped standard Loaves: the contract
@@ -38,35 +85,31 @@ const SEED_BUILT_PROGRAMS: FrozenList[str] = [
 
 
 pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
-    """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
+    """Run or check a release entry or a repository check with the seed's Platform and shipped standard Loaves."""
     started = Instant.now()
     if entry in SEED_BUILT_PROGRAMS:
         if action != "check":
             return Err(f"--seed-scripts only checks {entry}; the release builds it")
         return check_seed_built(location, entry)
-    program = match entry:
-        "scripts/release.incn" => "scripts/release_program.incn"
-        "scripts/oven_tests.incn" => "scripts/oven_test_program.incn"
-        _ => return Err(f"--seed-scripts has no entry {entry}")
+    mut program = "scripts/release_program.incn"
+    if entry == OVEN_TESTS_ENTRY:
+        program = "scripts/oven_test_program.incn"
+    elif entry in CHECK_ENTRIES:
+        program = entry
+    elif entry != RELEASE_ENTRY:
+        return Err(f"--seed-scripts has no entry {entry}")
     make_directory(location.lane)?
     held = io_result(location.lane.joinpath("seed-scripts").lock_exclusive())?
     home = location.helper_home.clone()
-    toolchain = installed(home)?
-    platform = toolchain.joinpath("platform")
-    mut seed = ""
-    if not platform.joinpath("loaf.toml").is_file():
-        manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
-        previous = required_text(manifest, "name")?
-        candidate = manifest_field(read(location.repo.joinpath("scripts/loaf.toml"))?, "project.version")?
-        explicit = seed_source_option(entry, arguments)?
-        seed = select_seed_source(location.repo, home, explicit, previous, candidate, true)?
+    platform = installed_platform(home)?
     project = location.lane.joinpath("seed-script-source")
-    prepare_seed_scripts(location.repo, project, platform, seed)?
+    prepare_seed_scripts(location.repo, project, platform)?
     mut command = Command.new(home.joinpath("bin/incan").0)
     command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
-    command.env(SEED_SOURCE_OPTION, seed)
+    # Platform comes from the installation, so no seed commit selects the program's sources.
+    command.env(SEED_SOURCE_OPTION, "")
     command.args([action, project.joinpath(program).0]).args(arguments)
-    if entry == "scripts/release.incn" and action == "run":
+    if entry == RELEASE_ENTRY and action == "run":
         command.env("INCAN_RELEASE_SEED_PROJECTION_NS", str(int(started.elapsed().as_nanos())))
     status = command.status().map_err((error) => f"cannot start {entry} with the seed toolchain: {error}")?
     _ = held
@@ -82,16 +125,3 @@ def check_seed_built(location: RelinkLocation, entry: str) -> Result[i32, str]:
     command.args(["check", location.repo.joinpath(entry).0])
     status = command.status().map_err((error) => f"cannot check {entry} with the seed toolchain: {error}")?
     return Ok(status.code().unwrap_or(1))
-
-
-def seed_source_option(entry: str, arguments: list[str]) -> Result[str, str]:
-    """Keep the caller's explicit release seed through Platform projection and final pin admission."""
-    mut selected = get_or(SEED_SOURCE_OPTION, "")
-    if entry != "scripts/release.incn":
-        return Ok(selected)
-    for index in range(len(arguments)):
-        if arguments[index] == "--seed-source":
-            if index + 1 >= len(arguments):
-                return Err("--seed-source needs a full lowercase source commit")
-            selected = str(arguments[index + 1])
-    return Ok(selected)

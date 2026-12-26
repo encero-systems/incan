@@ -1,0 +1,124 @@
+"""
+Compile a checkout's native support crates against the installed toolchain and run their Rust tests, installing nothing.
+
+This is the relink's `--support` form. A changed support crate (the native runtime, the standard primitives, the
+Platform's Rust facet) is otherwise compiled only late in a whole relink, and `incan test` rightly refuses it against an
+installation built from other sources. The check publishes the checkout's support closure in a private home started
+from the installation, the same steps a relink takes when its tree changes the installed providers, and runs each named
+Loaf's Rust tests against that home. Every Rust test harness links the standard Loaves' debug build, so the check builds
+that one profile of them too, from the seed's standard modules where the checkout's differ, as the relink's provider
+step does. It builds no driver and no Oven, and the real home is only read.
+"""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from check_support import io_result, read
+from native_build import (
+    NativeContext,
+    StandardProfile,
+    build_standard_packages,
+    common_environment,
+    publish_support,
+    readmit_build_home,
+    require_native_step,
+    require_unique_runtime_root,
+    step,
+)
+from relink import (
+    Relink,
+    bind_seed_version,
+    manifest_text,
+    read_manifest,
+    seed_candidate_toolchain,
+    seed_standard_context,
+    standard_context,
+    withdraw_seed_providers,
+)
+from release_support import installed_toolchain
+
+# The option that selects this form, followed by the Loaves whose Rust tests run.
+pub const SUPPORT_OPTION: str = "--support"
+
+
+pub def run_support_check(relink: Relink, helper: Path, loaves: list[str]) -> Result[None, str]:
+    """
+    1. Start a private home under the relink's work folder from the installed toolchain.
+    2. Publish the checkout's support closure there with the installed compiler, and run the named Loaves' Rust tests.
+    3. Remove the private home and its processes on every outcome.
+
+    Args:
+        relink: The relink whose home is read and whose builder runs every step.
+        helper: The support helper the launcher built from the installation's sources.
+        loaves: Checkout-relative Loaf directories whose Rust tests run; none compiles the closure only.
+    """
+    # 1. The private home starts from the installation, as a relink's changed-provider home does.
+    toolchain = installed_toolchain(relink.toolchain_home)?
+    version = manifest_text(read_manifest(toolchain)?, "name")?
+    lane = relink.bootstrap.parent()
+    temporary = io_result(TemporaryDirectory.try_new_with(".support-check-", "", Some(lane)))?
+    private = io_result(temporary.persist())?
+    mut context = standard_context(relink)?
+    context.home = private
+    context.seed_driver_home = relink.toolchain_home.0
+    # 2. The checks themselves; their outcome waits for the private home's removal.
+    outcome = check_support(context, toolchain, version, relink.seed_source, helper, loaves)
+    # 3. Engines started for the private home end with it.
+    removed = remove_resident_scratch(Path(relink.builder), private)
+    outcome?
+    return removed
+
+
+def check_support(
+    context: NativeContext, toolchain: Path, version: str, seed: str, helper: Path, loaves: list[str],
+) -> Result[None, str]:
+    """
+    Publish the checkout's support closure and the standard Loaves' debug build in the private home, then run each
+    named Loaf's Rust tests there.
+    """
+    candidate = context.toolchain_directory()
+    seed_candidate_toolchain(toolchain, candidate)?
+    bind_seed_version(candidate, version)?
+    withdraw_seed_providers(context.home)?
+    readmit_build_home(context, helper, "support-check-readmit")?
+    publish_support(context, helper)?
+    require_unique_runtime_root(context)?
+    println(f"support crates compiled: {context.toolchain_directory().0}")
+    if len(loaves) == 0:
+        return Ok(None)
+    standards = seed_standard_context(context, seed, toolchain.joinpath("stdlib"))?
+    build_standard_packages(standards, helper, "support-check-", [StandardProfile.Debug])?
+    for loaf in loaves:
+        project = context.repo.joinpath(loaf)
+        name = loaf.replace("/", "-")
+        log = context.evidence.joinpath(f"support-test-{name}.log")
+        # The checkout's standard sources name a standard Loaf under test as the toolchain's own.
+        test = step(
+            context, f"support-test-{name}", context.builder, ["test", "--rust-only", project.0],
+            common_environment(context), context.repo, log,
+        )
+        # A failing Loaf still reports its counts before the check stops.
+        outcome = require_native_step(context, test)
+        if log.is_file():
+            println(f"{loaf}: {outcome_counts(read(log)?)}; log: {log.0}")
+        outcome?
+    return Ok(None)
+
+
+pub def outcome_counts(report: str) -> str:
+    """
+    The outcome counts of one `incan test` report, one per test, from its `FILE::TEST OUTCOME` console lines.
+
+    A Rust test's report also holds libtest's own line for it, `test PATH ... OUTCOME`, whose path holds `::` too;
+    only the console line, whose first word names the test, is counted.
+    """
+    words = ["PASSED", "FAILED", "SKIPPED", "XFAIL", "XPASS"]
+    mut outcomes: list[str] = []
+    for line in report.split("\n"):
+        fields = line.strip().split(" ")
+        if len(fields) >= 2 and "::" in fields[0]:
+            outcomes.append(fields[1])
+    mut counted: list[str] = []
+    for word in words:
+        counted.append(f"{len([outcome for outcome in outcomes if outcome == word])} {word.lower()}")
+    return ", ".join(counted)

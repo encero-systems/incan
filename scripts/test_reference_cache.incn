@@ -2,12 +2,12 @@
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from pub::incan_reference_cache_storage.storage import LEGACY_ORIGIN, ORIGIN, prune_censuses
 from check_support import git, io_result, make_directory, read
 from reference_cache import (
     CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, reference_cache_root,
     reuse_census, store_census,
 )
-from reference_cache_storage import LEGACY_ORIGIN, ORIGIN, prune_censuses
 from release_git import command_text
 from release_support import FAMILIES
 

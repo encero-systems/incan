@@ -86,6 +86,8 @@ const FROM_PROFILE: str = "../../../"
 # The producer record of a native document names the builder's bytes; the archive restates that document, so the
 # record stays behind.
 const RESTATED_RECORD_SUFFIX: str = "native.json.oven-unit"
+# The typed record of the commit an installation was built from, which its builder writes beside the manifest.
+const INSTALLED_SOURCE_RECORD: str = "installed-source.comic"
 pub const PACK_USAGE: str = "incan toolchain pack OUT"
 pub const INSTALL_USAGE: str = "incan toolchain install ARCHIVE"
 pub const VERIFY_USAGE: str = "incan toolchain verify ASSET"
@@ -209,6 +211,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     mut description = portable_description(driver, abi, externs, search)
     if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
         description = replaced(description, DISPATCH_DIGEST, JsonValue.string(dispatch))?
+    stage_installed_source(directory, stage)?
     installed = read_json(directory.joinpath("toolchain.json"))?
     if let Some(value) = installed.get(LIBRARY_SOURCES):
         description = replaced(description, LIBRARY_SOURCES, value)?
@@ -685,6 +688,14 @@ def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str],
         return Err(f"{source.0}: expected a regular macOS Rust standard library")
     link_file(source, stage.joinpath(DISPATCH_LIBRARY))?
     return Ok(Some(file_digest(source)?))
+
+
+pub def stage_installed_source(directory: Path, stage: Path) -> Result[None, str]:
+    """Ship the typed record of the commit the installation was built from, where its builder wrote one."""
+    source = directory.joinpath(INSTALLED_SOURCE_RECORD)
+    if source.is_file():
+        link_file(source, stage.joinpath(INSTALLED_SOURCE_RECORD))?
+    return Ok(None)
 
 
 pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:

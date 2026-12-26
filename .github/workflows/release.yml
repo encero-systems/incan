@@ -151,7 +151,7 @@ jobs:
           else
             mode=(--verify-pinned "$PINNED_BUNDLE")
           fi
-          env -u INCAN_STDLIB incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
+          env -u INCAN_STDLIB incan run scripts/relink_start/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
             --jobs "$jobs" --timeout 3600
       - name: Name the release phase and gates that were running
         if: always()
@@ -435,7 +435,7 @@ jobs:
             sampler=$!
             trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
-          env -u INCAN_STDLIB incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
+          env -u INCAN_STDLIB incan run scripts/relink_start/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
             --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
       - name: Name the release phase and gates that were running
         if: always()

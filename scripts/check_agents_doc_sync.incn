@@ -2,12 +2,12 @@
 
 from rust::std::process import exit
 from std.fs import Path
-from check_support import compile_pattern, filesystem_error, read, repository_root, write_stderr
+from check_support import compile_pattern, filesystem_error, read, repository_from_working_directory, write_stderr
 
 
 def main() -> None:
     """Check the repository skill inventory and exit with its result."""
-    match repository_root().and_then((root) => check(root)):
+    match repository_from_working_directory().and_then((root) => check(root)):
         Ok(code) =>
             if code == 0:
                 exit(0)

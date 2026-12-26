@@ -16,10 +16,10 @@ The composite install action performs only work that must happen before an Incan
 
 ## Release qualification
 
-`scripts/release.incn` creates a clean detached checkout of a full source SHA and builds the candidate without publishing it. The released Oven that runs the program and the toolchain under `INCAN_HOME` are the seed. Worker and timeout choices are arguments, and the fixed-point gate is explicit:
+`scripts/relink_start/release.incn` creates a clean detached checkout of a full source SHA and builds the candidate without publishing it. The released Oven that runs the program and the toolchain under `INCAN_HOME` are the seed. Worker and timeout choices are arguments, and the fixed-point gate is explicit:
 
 ```sh
-incan run scripts/release.incn -- "$(git rev-parse HEAD)" target/release \
+incan run scripts/relink_start/release.incn -- "$(git rev-parse HEAD)" target/release \
   --prove-fixed-point --jobs 6 --timeout 600
 ```
 

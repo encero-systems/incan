@@ -75,6 +75,31 @@ def test_a_relink_candidate_names_the_c_compiler_its_seed_installed() -> Result[
     return Ok(None)
 
 
+def test_a_private_provider_home_holds_the_seed_registry_receipt() -> Result[None, str]:
+    """
+    A private provider home writes no registry receipt of its own and links the seed's entries, so it holds a copy of
+    the seed's receipt: a library built there names its entries by this home's path, and the next build in the home
+    authenticates them instead of compiling the library again. Nothing it writes reaches the seed.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed = temporary.path().joinpath("seed").joinpath(TOOLCHAIN_DIRECTORY)
+    for relative in INSTALLED_FILES:
+        file = seed.joinpath(relative)
+        make_directory(file.parent())?
+        write(file, relative)?
+    for relative in INSTALLED_DIRECTORIES:
+        make_directory(seed.joinpath(relative))?
+    write(seed.joinpath("toolchain.json"), INSTALLED_MANIFEST)?
+    private = temporary.path().joinpath("private").joinpath(TOOLCHAIN_DIRECTORY)
+    seed_candidate_toolchain(seed, private, private=true)?
+    receipt = private.joinpath("registry/closure.json")
+    assert receipt.is_file() and not receipt.is_symlink(), "the private home holds no receipt of its own"
+    assert read(receipt)? == "registry/closure.json", "the private home's receipt is not the seed's"
+    write(receipt, "rewritten")?
+    assert read(seed.joinpath("registry/closure.json"))? == "registry/closure.json", "a private write reached the seed"
+    return Ok(None)
+
+
 def packed_path(toolchain: Path, path: str) -> Path:
     """A manifest path as packing reads it: absolute as written, otherwise inside the toolchain directory."""
     if path.startswith("/"):

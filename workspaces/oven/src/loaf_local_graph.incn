@@ -197,21 +197,11 @@ pub model LocalDemand:
                 RustDependencySource.Registry(_) =>
                     match issued:
                         Some(provider) =>
-                            if (
-                                self.domain == DependencyDomain.Target
-                                and self.project in provider.selection.installed_target_edges
-                                and edge.alias in provider.selection.installed_target_edges[self.project]
-                            ):
-                                registry.append(request(edge, edge_features, defaults, edge.alias)?)
-                                aliases.append(edge.alias)
-                            else:
-                                select = provider.select
-                                located = select(provider.selection, self, edge, edge_features, defaults)?
-                                selected = self.selected_child(edge, edge_features, defaults, located, reader)?
-                                local.append(
-                                    LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain),
-                                )
-                                children.append(selected)
+                            select = provider.select
+                            located = select(provider.selection, self, edge, edge_features, defaults)?
+                            selected = self.selected_child(edge, edge_features, defaults, located, reader)?
+                            local.append(LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain))
+                            children.append(selected)
                         None =>
                             registry.append(request(edge, edge_features, defaults, edge.alias)?)
                             aliases.append(edge.alias)
@@ -254,8 +244,6 @@ pub model IssuedSourceSelection:
     pub mode: str
     pub candidates: list[IssuedSourceCandidate]
     pub edges: Dict[str, Path] = {}
-    # The staged release identifies a compiled target edge by its admitted physical parent and alias.
-    pub installed_target_edges: Dict[str, list[str]] = {}
 
 
 pub model IssuedSourceResolver:

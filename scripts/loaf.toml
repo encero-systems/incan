@@ -10,6 +10,7 @@ memory_budget = "memory_budget.incn"
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../loaves/kernel/incan_loaf_names" }
 incan_platform = { path = "../loaves/platform" }
 incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract" }
+incan_reference_cache_storage = { path = "reference_cache_storage" }
 
 [envs.test.dependencies]
 internal_models_bindings = { path = "../loaves/compiler/internal_models_bindings" }

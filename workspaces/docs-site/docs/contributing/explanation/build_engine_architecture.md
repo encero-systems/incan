@@ -922,7 +922,7 @@ The platform is one Loaf, `incan_platform` in `loaves/platform`, between foundat
 | Readers | Engine query surface | Reused in part: `workspaces/oven/src/graph_context_index.incn`, `workspaces/contracts/src/graph.incn` (#2484) | `Query` / `Page`, typed cursors; graph reads through an RFC 166 `GraphRead` adapter over stored relationships | In-memory node and link structures duplicate the store; replaced by the `GraphRead` adapter in S3 |
 | Profiling and proofs | Engine over platform tracing | To be built | `oven inspect run <id> --proofs`, `--engine-report` | See tracing flag |
 | Engine selector | Engine entry in `workspaces/oven/src/main.incn` | Removed in 0.6.0-dev.10 | `INCAN_ENGINE=legacy\|records` while both engines existed | Temporary by design; removed at E7 |
-| Toolchain release | `oven bake` of the toolchain's Loaf graph | To be built; `scripts/release.incn` currently supplies a typed, hand-ordered native-build graph | Bake the driver, runtime and std as units in dependency order; pack the admitted set | E3 replaces the hand-ordered graph inside the Incan release program; no shell release authority remains |
+| Toolchain release | `oven bake` of the toolchain's Loaf graph | To be built; `scripts/relink_start/release.incn` currently supplies a typed, hand-ordered native-build graph | Bake the driver, runtime and std as units in dependency order; pack the admitted set | E3 replaces the hand-ordered graph inside the Incan release program; no shell release authority remains |
 
 ## Language and platform boundary
 

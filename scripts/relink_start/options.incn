@@ -29,7 +29,7 @@ pub def relink_location() -> Result[RelinkLocation, str]:
             RelinkLocation(repo=lane.joinpath("incan"), home=home, lane=lane, builder=builder, helper_home=helper),
         )
     repo = io_result(Path(".").resolve())?
-    if not repo.joinpath("scripts/relink_driver.incn").is_file():
+    if not repo.joinpath("scripts/relink_start/relink_driver.incn").is_file():
         return Err("start the stock relink from the root of the Incan checkout")
     home = io_result(Path(get_or("SELFBUILD_HOME", selected.0)).resolve())?
     builder = Path(get_or("SELFBUILD_OVEN", home.joinpath("bin/incan").0))

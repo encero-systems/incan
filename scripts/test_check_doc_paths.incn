@@ -206,6 +206,7 @@ def run(arguments: list[str]) -> Result[i32, str]:
         ["run", "scripts/check_std_reexports.incn"],
         ["run", "scripts/check_oven_test_list.incn"],
         ["run", "scripts/check_launcher_copies.incn"],
+        ["run", "scripts/check_tracked_links.incn"],
         ["run", "scripts/check_script_inventory.incn"],
         ["run", "scripts/check_seed_facets.incn"],
     ]:

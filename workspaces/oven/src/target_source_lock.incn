@@ -200,7 +200,7 @@ def activate_target_sources(
         IssuedSourceCandidate(loaf=unit.source.loaf, version=unit.source.version, root=unit.root)
         for unit in sources.values()
     ]
-    selection = IssuedSourceSelection(project=root.0, mode=mode, candidates=candidates, installed_target_edges={})
+    selection = IssuedSourceSelection(project=root.0, mode=mode, candidates=candidates)
     resolver = IssuedSourceResolver(selection=selection, select=source_for)
     demand = LocalDemand(project=root.0, domain=DependencyDomain.Target, features=[], defaults=true)
     mut manifests: Dict[str, str] = {}

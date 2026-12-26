@@ -1,98 +1,84 @@
-"""Verify that a shared launcher source is refused by name unless it is a relative link to its physical original."""
+"""Verify that a shared source copy is refused by name when it differs from its original or is no named copy."""
 
-from rust::std::fs import read_link
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_launcher_copies import check, launcher_links
+from check_launcher_copies import check, launcher_copies
 from check_support import filesystem_error, io_result, read, repository_from_working_directory
 from check_test_support import write
 
 
-def test_the_repository_links_resolve_to_their_originals() -> Result[None, str]:
+def test_the_repository_copies_equal_their_originals() -> Result[None, str]:
     """The checkout itself passes."""
     assert check(repository_from_working_directory()?)? == []
     return Ok(None)
 
 
-def test_a_physical_copy_is_named() -> Result[None, str]:
-    """Each entry is refused by its own path when it holds its original's text as a file of its own."""
-    for entry in launcher_links():
+def test_an_edited_copy_is_named() -> Result[None, str]:
+    """Each copy is refused by its own path when a line is added after its imports."""
+    for entry in launcher_copies():
         temporary = scratch()?
         root = temporary.path()
-        link = root.joinpath(entry.link)
-        io_result(link.unlink())?
-        write(root, entry.link, read(root.joinpath(entry.original))?)?
+        append(root, entry.copy, "\n# drifted\n")?
         findings = check(root)?
-        expected = f"{entry.link}: a copy of {entry.original}; make it a relative link to that file"
+        expected = f"{entry.copy}: the text after its imports differs from {entry.original}"
         assert findings == [expected], "\n".join(findings)
     return Ok(None)
 
 
-def test_a_missing_link_is_named() -> Result[None, str]:
-    """A removed link is named with the original it must link to."""
+def test_an_edited_original_is_named_but_imports_may_differ() -> Result[None, str]:
+    """A copy's imports are its own; a change to its original after them is refused."""
     temporary = scratch()?
     root = temporary.path()
-    entry = launcher_links()[0]
-    io_result(root.joinpath(entry.link).unlink())?
+    entry = launcher_copies()[0]
+    text = read(root.joinpath(entry.copy))?
+    imports = "from std.fs import Path\nfrom std.json import JsonValue\n"
+    write(root, entry.copy, text.replace("from std.fs import Path\n", imports))?
+    assert check(root)? == []
+    append(root, entry.original, "\n\ndef extra() -> None:\n    pass\n")?
     findings = check(root)?
-    assert findings == [f"{entry.link}: missing; make it a relative link to {entry.original}"], "\n".join(findings)
+    assert findings == [f"{entry.copy}: the text after its imports differs from {entry.original}"], "\n".join(findings)
     return Ok(None)
 
 
-def test_an_absolute_link_is_named() -> Result[None, str]:
-    """A link that reaches its original by an absolute path would break in every other checkout."""
+def test_a_copy_that_does_not_name_its_original_is_named() -> Result[None, str]:
+    """A copy's docstring names its original and the check, so the next reader knows where it comes from."""
     temporary = scratch()?
     root = temporary.path()
-    entry = launcher_links()[0]
-    link = root.joinpath(entry.link)
-    io_result(link.unlink())?
-    original = io_result(root.joinpath(entry.original).resolve())?
-    io_result(link.symlink_to(original))?
+    entry = launcher_copies()[1]
+    text = read(root.joinpath(entry.copy))?
+    write(root, entry.copy, text.replace(entry.original, "another file"))?
     findings = check(root)?
-    assert len(findings) == 1, "\n".join(findings)
-    assert findings[0].startswith(f"{entry.link}: links to the absolute path "), findings[0]
+    check_name = "scripts/check_launcher_copies.incn"
+    expected = f"{entry.copy}: its docstring must name its original {entry.original} and {check_name}"
+    assert findings == [expected], "\n".join(findings)
     return Ok(None)
 
 
-def test_a_link_to_another_file_is_named() -> Result[None, str]:
-    """A link that resolves elsewhere, or nowhere, is refused with its target."""
-    for target in ["../release_git.incn", "../absent.incn"]:
-        temporary = scratch()?
-        root = temporary.path()
-        entry = launcher_links()[2]
-        link = root.joinpath(entry.link)
-        io_result(link.unlink())?
-        io_result(link.symlink_to(Path(target)))?
-        findings = check(root)?
-        assert findings == [f"{entry.link}: links to {target}, not to {entry.original}"], "\n".join(findings)
-    return Ok(None)
-
-
-def test_a_linked_original_is_named() -> Result[None, str]:
-    """The original is the one physical source; making it a link of its own is refused."""
+def test_a_linked_copy_is_named() -> Result[None, str]:
+    """A copy is a regular file: a symbolic link to its original is refused."""
     temporary = scratch()?
     root = temporary.path()
-    entry = launcher_links()[3]
-    original = root.joinpath(entry.original)
-    write(root, "scripts/moved_release_git.incn", read(original)?)?
-    io_result(original.unlink())?
-    io_result(original.symlink_to(Path("moved_release_git.incn")))?
+    entry = launcher_copies()[2]
+    copy = root.joinpath(entry.copy)
+    io_result(copy.unlink())?
+    io_result(copy.symlink_to(root.joinpath(entry.original)))?
     findings = check(root)?
-    assert findings == [f"{entry.link}: its original {entry.original} must be a physical file"], "\n".join(findings)
+    expected = f"{entry.copy}: must be a regular file holding a copy of {entry.original}"
+    assert findings == [expected], "\n".join(findings)
     return Ok(None)
 
 
 def scratch() -> Result[TemporaryDirectory, str]:
-    """A scratch root holding every original as a file and every link with this checkout's target."""
+    """A scratch root holding every copy and every original from this checkout."""
     temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     repository = repository_from_working_directory()?
-    for entry in launcher_links():
-        if not root.joinpath(entry.original).is_file():
-            write(root, entry.original, read(repository.joinpath(entry.original))?)?
-    for entry in launcher_links():
-        source = repository.joinpath(entry.link)
-        target = read_link(source.0).map_err((error) => f"cannot read {source.0}: {error}")?
-        root.joinpath(entry.link).parent().mkdir(true, true).map_err(filesystem_error)?
-        io_result(root.joinpath(entry.link).symlink_to(Path(str(target.to_string_lossy()))))?
+    for entry in launcher_copies():
+        for name in [entry.copy, entry.original]:
+            write(root, name, read(repository.joinpath(name))?)?
     return Ok(temporary)
+
+
+def append(root: Path, name: str, text: str) -> Result[None, str]:
+    """Add `text` to the end of the scratch file `name`."""
+    return write(root, name, read(root.joinpath(name))? + text)

@@ -4,6 +4,8 @@ name: CI
 # stack_checks.yml instead.
 
 # Steps that run `incan` install the host bundle pinned in build-toolchain.comic with Rust 1.98.0 and rustc-dev.
+# The check programs start through scripts/relink_start/check.incn, which builds them on the pinned seed's Platform, as
+# a release builds the release scripts: a line whose Platform differs from the pin's still runs them.
 
 on:
   push:
@@ -53,16 +55,18 @@ jobs:
           else
             base_ref="HEAD^"
           fi
-          incan run scripts/check_changed_rustdocs.incn -- --base "$base_ref"
+          incan run scripts/relink_start/check.incn -- scripts/check_changed_rustdocs.incn --base "$base_ref"
       - name: Check the AGENTS.md skill table
-        run: incan run scripts/check_agents_doc_sync.incn
+        run: incan run scripts/relink_start/check.incn -- scripts/check_agents_doc_sync.incn
       - name: Check the release-script inventory
-        run: incan run scripts/check_script_inventory.incn
+        run: incan run scripts/relink_start/check.incn -- scripts/check_script_inventory.incn
       - name: Check the Oven test list
-        run: incan run scripts/check_oven_test_list.incn
-      - name: Check the launcher links
-        run: incan run scripts/check_launcher_copies.incn
+        run: incan run scripts/relink_start/check.incn -- scripts/check_oven_test_list.incn
+      - name: Check the launcher copies
+        run: incan run scripts/relink_start/check.incn -- scripts/check_launcher_copies.incn
+      - name: Check that no tracked file is a symbolic link
+        run: incan run scripts/relink_start/check.incn -- scripts/check_tracked_links.incn
       - name: Check the standard facets the seed's modules call
-        run: incan run scripts/check_seed_facets.incn
+        run: incan run scripts/relink_start/check.incn -- scripts/check_seed_facets.incn
       - name: Lint the Rust facets with clippy
         run: make lint

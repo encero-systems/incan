@@ -1,0 +1,49 @@
+"""
+`INCAN_DRIVER_INSTALL`: whether a home relink installs what it builds, and where a relink that installs nothing stops.
+
+- `1` (the default) relinks the home: driver, Oven, support crates and standard Loaves, packed, installed and committed.
+- `0` builds the driver only, and installs nothing.
+- `oven` builds the driver, then this tree's Oven, and installs nothing. It is the compile proof of the tree's Oven
+  project by the home's Oven and compiler, the same build a home relink runs when the home's Oven source identity
+  differs. It cannot prove:
+  1. that the new driver compiles the Oven: the Oven is built by the home's compiler, before the driver changes, so a
+     checker change in the new driver is not exercised;
+  2. anything a relink does from the candidate on: its pack and install, the support crates and standard Loaves
+     rebuilt by the relinked compiler, the round-trip program, and the commit;
+  3. the candidate's support reader, which a relink builds when the Platform sources change: Platform sources are
+     proved only as far as the Oven project links them;
+  4. that the Oven it built runs a program.
+"""
+
+from std.environ import get_or
+
+pub const DRIVER_INSTALL_OPTION: str = "INCAN_DRIVER_INSTALL"
+
+
+pub enum DriverInstall(str):
+    """What a relink leaves installed, and where a relink that installs nothing stops."""
+
+    Home = "1"
+    DriverOnly = "0"
+    Oven = "oven"
+
+
+pub def driver_install() -> Result[DriverInstall, str]:
+    """The form `INCAN_DRIVER_INSTALL` selects."""
+    return driver_install_form(get_or(DRIVER_INSTALL_OPTION, "1"))
+
+
+pub def driver_install_form(value: str) -> Result[DriverInstall, str]:
+    """The form `value` names; a value that names none is refused rather than read as a relink that installs."""
+    match value:
+        "1" => return Ok(DriverInstall.Home)
+        "0" => return Ok(DriverInstall.DriverOnly)
+        "oven" => return Ok(DriverInstall.Oven)
+        _ =>
+            forms = "1 installs, 0 builds the driver only, oven builds the driver and this tree's Oven"
+            return Err(f"{DRIVER_INSTALL_OPTION}={value} names no relink form: {forms}")
+
+
+pub def installs() -> Result[bool, str]:
+    """Whether this relink installs what it builds."""
+    return Ok(driver_install()? == DriverInstall.Home)

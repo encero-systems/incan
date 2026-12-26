@@ -56,5 +56,6 @@ pre-commit:
 	@$(INCAN) run scripts/check_std_reexports.incn
 	@$(INCAN) run scripts/check_oven_test_list.incn
 	@$(INCAN) run scripts/check_launcher_copies.incn
+	@$(INCAN) run scripts/check_tracked_links.incn
 	@$(INCAN) run scripts/check_script_inventory.incn
 	@$(INCAN) run scripts/check_seed_facets.incn

@@ -3,8 +3,8 @@ name = "incan_relink_start"
 version = "0.1.0"
 
 [project.scripts]
-main = "main.incn"
+main = "relink_driver.incn"
 
-# The projection tests stage scratch checkouts and run Git in them.
+# Relink launcher tests make fixture Git repositories and installations in scratch directories.
 [tool.incan.authority.environments.test]
 mode = "permissive"

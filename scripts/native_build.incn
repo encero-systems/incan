@@ -818,6 +818,19 @@ pub def require_native_step(context: NativeContext, child: Step) -> Result[None,
     return Ok(None)
 
 
+def traced_environment(context: NativeContext) -> Dict[str, str]:
+    """
+    A project-scale tool build's environment, with its engine trace written into the evidence folder that holds the
+    step's log: per unit, its `reason` records say what the build reused or compiled and why, and its `native_timing`
+    records what each native phase took. Neither setting is part of any unit's identity: they select the engine that
+    serves the build, and two builds with equal settings share one.
+    """
+    mut environment = common_environment(context)
+    environment["INCAN_ENGINE_TRACE"] = context.evidence.0
+    environment["INCAN_NATIVE_TIMING"] = "1"
+    return environment
+
+
 pub def common_environment(context: NativeContext) -> Dict[str, str]:
     """Pair the selected builder and its workers with the release home and its admitted driver authority."""
     mut environment = {
@@ -880,9 +893,7 @@ pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase:
         stamp = Path(f"{output.0}.oven-inputs")
         if stamp.is_file():
             io_result(stamp.unlink())?
-    mut environment = common_environment(context)
-    environment["OVEN_TRACE"] = "-"
-    child = tool_build_step(context, project, environment, phase, name)
+    child = tool_build_step(context, project, traced_environment(context), phase, name)
     return Ok(
         NativeBuildPlan(
             name=name,
@@ -979,7 +990,7 @@ def support_plan(
 ) -> NativeBuildPlan:
     """The support helper's build in `project`, whose executable it names `executable`."""
     program = bundle_programs().native_support
-    mut environment = common_environment(context)
+    mut environment = traced_environment(context)
     environment["INCAN_HOME"] = builder_home.0
     if let Some(selected) = bakery:
         environment["INCAN_BAKERY"] = selected.0

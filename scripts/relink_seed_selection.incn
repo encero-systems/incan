@@ -1,16 +1,16 @@
 """
 Bind the common seed selection to this release entry's admitted inputs.
 
-The relink launcher and the release scripts both read this file, the launcher through its link in
-`scripts/relink_start`. Its imports name modules both directories hold: Platform's two through links, so it needs no
-dependency the launcher cannot have.
+The relink launcher keeps a copy of this file, `scripts/relink_start/relink_seed_selection.incn`, that
+`scripts/check_launcher_copies.incn` compares with it. It imports Platform's two modules from Platform itself: the
+release scripts declare Platform, and the launcher, which declares none, reads the installed seed's own.
 """
 
 from std.fs import Path
-from native_source_evidence import (
+from pub::incan_platform.native_source_evidence import (
     SOURCE_PROOFS, dependency_inputs, fingerprint, recorded_sources_part, relative_source_binding,
 )
-from toolchain_location import selected_generation
+from pub::incan_platform.toolchain_location import selected_generation
 from release_git import SEED_GENERATION_SOURCES, require_commit
 from relink_seed_search import SeedSourceRules
 from relink_seed_search import native_sources_changed as compare_sources
